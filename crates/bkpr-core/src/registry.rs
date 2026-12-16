@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -204,6 +205,29 @@ impl State {
         }
     }
 }
+const MAX_INTEGRATION_OBSERVATIONS: usize = 256;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct IntegrationKey {
+    pub(super) pane_id: String,
+    pub(super) kind: &'static str,
+    pub(super) pid: u32,
+    pub(super) birth: String,
+}
+pub(super) struct IntegrationObservation {
+    pub(super) launch_selector: Option<String>,
+    pub(super) durable: Option<bool>,
+    pub(super) pending: bool,
+    pub(super) last_used: u64,
+}
+pub(super) struct IntegrationProbe {
+    pub(super) key: IntegrationKey,
+    pub(super) kind: HarnessKind,
+    pub(super) pid: i32,
+    pub(super) data_root: PathBuf,
+    pub(super) home: PathBuf,
+    pub(super) cwd: Option<PathBuf>,
+}
+
 struct Inner {
     root: PathBuf,
     session: SessionInfo,
@@ -228,6 +252,11 @@ struct Inner {
     session_end_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     status_wake: crossbeam_channel::Sender<()>,
     status_events: crossbeam_channel::Receiver<()>,
+    integration_observations: Mutex<BTreeMap<IntegrationKey, IntegrationObservation>>,
+    integration_tick: std::sync::atomic::AtomicU64,
+    integration_wake: Mutex<Option<crossbeam_channel::Sender<IntegrationProbe>>>,
+    integration_cancel: Arc<std::sync::atomic::AtomicBool>,
+    integration_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     project_wake: crossbeam_channel::Sender<()>,
     project_cancel: Arc<std::sync::atomic::AtomicBool>,
     project_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -561,6 +590,49 @@ impl Clone for Registry {
         }
     }
 }
+fn integration_present(probe: &IntegrationProbe) -> Option<bool> {
+    let environment = crate::harness_process::environment(probe.pid);
+    if probe.kind == HarnessKind::Omp {
+        let mut environment = environment?;
+        let arguments = crate::harness_process::arguments(probe.pid)?;
+        if let Some(profile) =
+            bkpr_protocol::integration::omp_profile_override(arguments.get(1..).unwrap_or_default())
+                .ok()?
+        {
+            environment.insert(OsString::from("OMP_PROFILE"), profile);
+        }
+        let home = environment
+            .get(OsStr::new("HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| probe.home.clone());
+        let cwd = probe.cwd.clone().unwrap_or_else(|| home.clone());
+        let loader = bkpr_protocol::integration::omp_agent_directory(&home, &cwd, &environment)
+            .ok()?
+            .join("extensions/bkpr.ts");
+        let data_root = bkpr_protocol::integration::integration_data_root_from_environment(
+            &probe.home,
+            &environment,
+        )?;
+        bkpr_protocol::integration::durable_integration_present(
+            &data_root,
+            probe.kind,
+            Some(&loader),
+        )
+    } else {
+        let data_root = match &environment {
+            Some(environment) => {
+                bkpr_protocol::integration::integration_data_root_from_environment(
+                    &probe.home,
+                    environment,
+                )?
+            }
+            None => probe.data_root.clone(),
+        };
+        bkpr_protocol::integration::durable_integration_present(&data_root, probe.kind, None)
+    }
+}
+
 impl Drop for Registry {
     fn drop(&mut self) {
         if self.lifecycle_owner
@@ -578,11 +650,52 @@ impl Drop for Registry {
             }
             self.stop_projects();
             self.stop_ci();
+            self.stop_integration_worker();
         }
     }
 }
 
 impl Registry {
+    pub(super) fn start_integration_worker(&self) -> Result<()> {
+        let (sender, receiver) = crossbeam_channel::bounded(64);
+        *self.inner.integration_wake.lock().unwrap() = Some(sender);
+        let weak = Arc::downgrade(&self.inner);
+        let cancel = Arc::clone(&self.inner.integration_cancel);
+        let worker = std::thread::Builder::new()
+            .name("bkpr-integration".into())
+            .spawn(move || {
+                while !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    let Ok(probe) = receiver.recv() else {
+                        break;
+                    };
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let result = integration_present(&probe);
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let mut observations = inner.integration_observations.lock().unwrap();
+                    if let Some(entry) = observations.get_mut(&probe.key)
+                        && entry.pending
+                    {
+                        entry.pending = false;
+                        entry.durable = result;
+                    }
+                }
+            })?;
+        *self.inner.integration_worker.lock().unwrap() = Some(worker);
+        Ok(())
+    }
+    pub(super) fn stop_integration_worker(&self) {
+        self.inner
+            .integration_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.inner.integration_wake.lock().unwrap().take();
+        // Advisory filesystem probes do not own registry state or the state-root lease;
+        // detach so blocked I/O can never stall session teardown.
+        drop(self.inner.integration_worker.lock().unwrap().take());
+    }
     pub(crate) fn lease_released(&self) -> Arc<LeaseReleased> {
         self.inner._lease.released.clone()
     }
@@ -745,6 +858,11 @@ impl Registry {
                 session_end_waker: Mutex::new(None),
                 status_wake,
                 status_events,
+                integration_observations: Mutex::new(BTreeMap::new()),
+                integration_tick: std::sync::atomic::AtomicU64::new(0),
+                integration_wake: Mutex::new(None),
+                integration_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                integration_worker: Mutex::new(None),
                 project_wake,
                 project_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 project_worker: Mutex::new(None),
@@ -798,6 +916,7 @@ impl Registry {
         registry.inner.roles.start(&registry)?;
         registry.start_projects(project_events)?;
         registry.start_ci(ci_events)?;
+        registry.start_integration_worker()?;
         Ok(registry)
     }
     /// Whether no persisted registry record existed when this handle was opened.
@@ -2669,6 +2788,7 @@ impl Registry {
         let forwarding_shutdown = forwarding.map(|relay| relay.shutdown()).transpose();
         self.stop_projects();
         self.stop_ci();
+        self.stop_integration_worker();
         let (checkpoint, checkpoint_error) = match coordinator_checkpoint {
             Ok(checkpoint) => (checkpoint, None),
             Err(error) => (None, Some(error)),

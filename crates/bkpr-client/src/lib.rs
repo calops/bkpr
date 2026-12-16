@@ -17,6 +17,7 @@ mod download_paths;
 mod finder;
 mod form_fields;
 mod graphical_view;
+mod harness_hint;
 mod keyguide;
 mod metadata;
 mod notification_updates;

@@ -64,7 +64,7 @@ fn update_harness(
     root: &Path,
     reports: &mut Vec<Report>,
 ) -> Result<()> {
-    let profiles = root.join("profiles");
+    let profiles = root.join(bkpr_protocol::integration::INTEGRATION_PROFILES_DIR);
     safe_path(&profiles)?;
     if !profiles.try_exists()? {
         return Ok(());
@@ -83,7 +83,11 @@ fn update_harness(
             }
         };
         match entry.file_type() {
-            Ok(ty) if ty.is_dir() => candidates.push(entry.path().join("manifest.json")),
+            Ok(ty) if ty.is_dir() => candidates.push(
+                entry
+                    .path()
+                    .join(bkpr_protocol::integration::INTEGRATION_MANIFEST_FILE),
+            ),
             Ok(ty) if ty.is_symlink() => {
                 let path = entry.path();
                 let error =

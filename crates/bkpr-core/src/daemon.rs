@@ -23,7 +23,7 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Trusted host paths and the matching utility used by session-local wrappers.
+/// Trusted host paths and the matching utility configured for session-owned panes.
 pub struct HostConfig {
     /// Private host control socket; its parent contains derived session sockets.
     pub socket: PathBuf,

@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use bkpr_protocol::*;
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -11,8 +12,34 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(crate) struct SpawnEnvironment {
     pub socket: PathBuf,
-    pub wrappers: PathBuf,
+    /// Private directory exposing only the matching `bkpr` utility.
+    pub utilities: PathBuf,
     pub executable: PathBuf,
+}
+/// Integration data root for a pane's environment, relative to `XDG_DATA_HOME` or HOME.
+fn integration_data_root_with(
+    home: &Path,
+    isolated_environment: bool,
+    xdg_data_home: Option<&OsStr>,
+) -> PathBuf {
+    let base = if isolated_environment {
+        home.join("data")
+    } else {
+        xdg_data_home
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"))
+    };
+    base.join(bkpr_protocol::integration::INTEGRATION_DATA_SUBDIR)
+}
+/// Resolve the durable integration ownership root for one pane environment.
+pub(crate) fn integration_data_root(home: &Path, isolated_environment: bool) -> PathBuf {
+    integration_data_root_with(
+        home,
+        isolated_environment,
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+    )
 }
 #[derive(Clone)]
 pub(crate) struct Launch {
@@ -578,56 +605,44 @@ pub(crate) fn provision(root: &Path, socket: &Path, executable: &Path) -> Result
             && meta.permissions().mode() & 0o022 == 0,
         "bkpr must be an executable not writable by other users"
     );
-    let wrappers = root.join("harness-bin");
-    if !wrappers.exists() {
-        std::fs::create_dir(&wrappers)?;
-        std::fs::set_permissions(&wrappers, std::fs::Permissions::from_mode(0o700))?;
+    let utilities = root.join("utility-bin");
+    if !utilities.exists() {
+        std::fs::create_dir(&utilities)?;
+        std::fs::set_permissions(&utilities, std::fs::Permissions::from_mode(0o700))?;
     }
-    let meta = std::fs::symlink_metadata(&wrappers)?;
+    let meta = std::fs::symlink_metadata(&utilities)?;
     ensure!(
         meta.is_dir()
             && meta.uid() == unsafe { libc::geteuid() }
             && meta.permissions().mode() & 0o077 == 0,
-        "wrapper directory must be private and user-owned"
+        "utility directory must be private and user-owned"
     );
-    for name in [
-        "bkpr",
-        "claude",
-        "claude-code",
-        "codex",
-        "omp",
-        "agy",
-        "antigravity",
-        "opencode",
-        "opencode2",
-        "cursor-agent",
-        "copilot",
-        "copilot-cli",
-        "github-copilot",
-        "aider",
-        "cline",
-        "goose",
-    ] {
-        let path = wrappers.join(name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) => {
-                ensure!(
-                    m.file_type().is_symlink() && m.uid() == unsafe { libc::geteuid() },
-                    "refusing foreign wrapper entry"
-                );
-                if std::fs::read_link(&path)? == executable {
-                    continue;
-                }
+    for entry in std::fs::read_dir(&utilities)? {
+        ensure!(
+            entry?.file_name() == "bkpr",
+            "refusing foreign utility entry"
+        );
+    }
+    let path = utilities.join("bkpr");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(
+                meta.file_type().is_symlink() && meta.uid() == unsafe { libc::geteuid() },
+                "refusing foreign utility entry"
+            );
+            if std::fs::read_link(&path)? != executable {
                 std::fs::remove_file(&path)?;
+                symlink(executable, &path)?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
         }
-        symlink(executable, path)?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            symlink(executable, &path)?;
+        }
+        Err(error) => return Err(error.into()),
     }
     Ok(SpawnEnvironment {
         socket: socket.to_owned(),
-        wrappers,
+        utilities,
         executable: executable.to_owned(),
     })
 }
@@ -1060,5 +1075,189 @@ mod tests {
         assert_eq!(contexts.clock, 1);
         assert_eq!(contexts.entries.len(), 1);
         assert!(contexts.contains("clock-rollover"));
+    }
+    #[test]
+    fn integration_data_root_follows_pane_environment() {
+        let home = Path::new("/home/fixture");
+        assert_eq!(
+            integration_data_root_with(home, true, Some(OsStr::new("/ignored"))),
+            PathBuf::from("/home/fixture/data/bkpr/integrations")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, Some(OsStr::new("/data"))).join("claude"),
+            PathBuf::from("/data/bkpr/integrations/claude")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, Some(OsStr::new("relative"))),
+            PathBuf::from("/home/fixture/.local/share/bkpr/integrations")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, Some(OsStr::new(""))),
+            PathBuf::from("/home/fixture/.local/share/bkpr/integrations")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, None),
+            PathBuf::from("/home/fixture/.local/share/bkpr/integrations")
+        );
+    }
+    #[test]
+    fn durable_integration_presence_requires_valid_private_owned_manifest_records() {
+        use bkpr_protocol::integration::{
+            INTEGRATION_MANIFEST_FILE, INTEGRATION_PENDING_FILE, durable_integration_present,
+            manifest_path, omp_agent_directory,
+        };
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let private = |path: &Path| {
+            std::fs::create_dir_all(path).unwrap();
+            for directory in path
+                .ancestors()
+                .take_while(|dir| dir.starts_with(temp.path()))
+            {
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+        };
+        let data = temp.path().join("integrations");
+        let kind = HarnessKind::Claude;
+        let manifest_path = manifest_path(&data, kind, &[]);
+        let profile = manifest_path.parent().unwrap();
+        private(profile);
+        let root = data.join("claude/versions/root");
+        private(&root);
+        assert_eq!(durable_integration_present(&data, kind, None), Some(false));
+        let valid = serde_json::json!({
+            "schema": 1,
+            "kind": "claude",
+            "program": "/bin/bkpr",
+            "version": "test",
+            "root": root,
+            "assets": [],
+            "entries": [],
+            "files": [],
+            "removals": [],
+        });
+        std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), Some(true));
+        let pending = manifest_path.with_file_name(INTEGRATION_PENDING_FILE);
+        std::fs::write(&pending, b"{}").unwrap();
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+        std::fs::remove_file(&pending).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), Some(true));
+        assert_eq!(
+            durable_integration_present(&data, HarnessKind::Codex, None),
+            Some(false)
+        );
+        assert_eq!(
+            durable_integration_present(&data, HarnessKind::Cursor, None),
+            None
+        );
+        std::fs::write(&manifest_path, b"{}").unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+        std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+        std::fs::remove_file(&manifest_path).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), Some(false));
+        std::fs::write(&pending, b"{}").unwrap();
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+        std::fs::remove_file(&pending).unwrap();
+        let manifest = manifest_path.with_file_name(INTEGRATION_MANIFEST_FILE);
+        symlink("/missing-manifest", &manifest).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+
+        let omp_data = temp.path().join("omp-integrations");
+        let omp_home = temp.path().join("omp-home");
+        private(&omp_home);
+        let environment = std::collections::BTreeMap::new();
+        let default_loader = omp_agent_directory(&omp_home, &omp_home, &environment)
+            .unwrap()
+            .join("extensions/bkpr.ts");
+        let omp_manifest = bkpr_protocol::integration::manifest_path(
+            &omp_data,
+            HarnessKind::Omp,
+            &[&default_loader],
+        );
+        private(omp_manifest.parent().unwrap());
+        let omp_root = omp_data.join("omp/versions/root");
+        private(&omp_root);
+        let omp_valid = serde_json::json!({
+            "schema": 1,
+            "kind": "omp",
+            "program": "/bin/bkpr",
+            "version": "test",
+            "root": omp_root,
+            "assets": [],
+            "entries": [],
+            "files": [{
+                "id": "extension",
+                "path": default_loader,
+                "digest": "00",
+                "executable": false,
+            }],
+            "removals": [],
+        });
+        std::fs::write(&omp_manifest, serde_json::to_vec(&omp_valid).unwrap()).unwrap();
+        std::fs::set_permissions(&omp_manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            durable_integration_present(&omp_data, HarnessKind::Omp, Some(&default_loader)),
+            Some(true)
+        );
+        let mut environment = std::collections::BTreeMap::new();
+        environment.insert("OMP_PROFILE".into(), "review".into());
+        let review_loader = omp_agent_directory(&omp_home, &omp_home, &environment)
+            .unwrap()
+            .join("extensions/bkpr.ts");
+        assert_eq!(
+            durable_integration_present(&omp_data, HarnessKind::Omp, Some(&review_loader)),
+            Some(false)
+        );
+        assert_eq!(
+            durable_integration_present(&omp_data, HarnessKind::Omp, None),
+            None
+        );
+    }
+
+    #[test]
+    fn observed_environment_scope_helpers_match_installer_rules() {
+        use bkpr_protocol::integration::{
+            integration_data_root_from_environment, omp_profile_override,
+        };
+        use std::{collections::BTreeMap, ffi::OsString};
+        let mut environment = BTreeMap::new();
+        environment.insert(OsString::from("HOME"), OsString::from("/home/observed"));
+        assert_eq!(
+            integration_data_root_from_environment(Path::new("/fallback"), &environment),
+            Some(PathBuf::from(
+                "/home/observed/.local/share/bkpr/integrations"
+            ))
+        );
+        environment.insert(OsString::from("XDG_DATA_HOME"), OsString::from("/data"));
+        assert_eq!(
+            integration_data_root_from_environment(Path::new("/fallback"), &environment),
+            Some(PathBuf::from("/data/bkpr/integrations"))
+        );
+        environment.insert(OsString::from("XDG_DATA_HOME"), OsString::from("relative"));
+        assert_eq!(
+            integration_data_root_from_environment(Path::new("/fallback"), &environment),
+            None
+        );
+        let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            omp_profile_override(&arguments(&["--profile", "review"])).unwrap(),
+            Some(OsString::from("review"))
+        );
+        assert_eq!(
+            omp_profile_override(&arguments(&["--profile=work"])).unwrap(),
+            Some(OsString::from("work"))
+        );
+        assert_eq!(
+            omp_profile_override(&arguments(&["--", "--profile", "ignored"])).unwrap(),
+            None
+        );
+        assert!(omp_profile_override(&arguments(&["--profile"])).is_err());
     }
 }

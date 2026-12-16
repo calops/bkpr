@@ -22,7 +22,7 @@ struct Cli {
     /// Private host metadata root; named sessions retain independent roots.
     #[arg(long)]
     state_root: Option<PathBuf>,
-    /// Bkpr utility executable used by private automatic harness wrappers.
+    /// Matching Bkpr utility executable for managed harness launches.
     #[arg(long)]
     bkpr: Option<PathBuf>,
     /// An explicit fixture home scrubs inherited credentials/environment.

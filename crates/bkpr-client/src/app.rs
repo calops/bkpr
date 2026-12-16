@@ -1,5 +1,6 @@
 use crate::appearance::Region;
 use crate::graphical_view;
+use crate::harness_hint;
 use crate::metadata::ProjectSpan;
 use crate::themes::ThemeId;
 use crate::transport::{Endpoint, RegisteredClient};
@@ -443,6 +444,7 @@ struct AppRuntime {
     tree: Arc<Mutex<Tree>>,
     toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
+    harness_hints: Arc<Mutex<harness_hint::Seen>>,
 }
 struct HeldKey {
     pane: String,
@@ -630,6 +632,8 @@ struct App {
     overlays: OverlayStack<OverlayFocus>,
     toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
+    harness_hints: Arc<Mutex<harness_hint::Seen>>,
+    pending_hints: Vec<(toast::ToastId, harness_hint::LaunchKey)>,
     pub(super) session_diagnostic: Option<diagnostics::DiagnosticId>,
     diagnostic_view: Option<diagnostics::Viewer>,
     guide: GuideCache,
@@ -2034,6 +2038,81 @@ impl App {
             self.activate_layout();
         }
         self.state.reconcile(&self.registry);
+        self.present_harness_hints(selected);
+    }
+
+    pub(super) fn present_harness_hints(&mut self, selected: bool) {
+        if !selected || self.backgrounded {
+            return;
+        }
+        let hints = self
+            .registry
+            .panes
+            .iter()
+            .filter_map(harness_hint::for_pane)
+            .collect::<Vec<_>>();
+        let live = hints
+            .iter()
+            .map(|hint| hint.key.clone())
+            .collect::<HashSet<_>>();
+        let now = Instant::now();
+        let mut seen = self.harness_hints.lock().unwrap();
+        seen.reconcile(&live);
+        let mut toasts = self.toasts.lock().unwrap();
+        self.pending_hints
+            .retain(|(id, _)| toasts.card_visibility(*id).is_some());
+        for hint in hints {
+            if seen.contains(&hint.key)
+                || self
+                    .pending_hints
+                    .iter()
+                    .any(|(_, pending)| pending == &hint.key)
+            {
+                continue;
+            }
+            if !toasts.has_capacity() {
+                break;
+            }
+            let message = hint.message();
+            let id = toasts.push(&message, now, harness_hint::HINT_LIFETIME);
+            self.pending_hints.push((id, hint.key));
+        }
+    }
+
+    /// Promote queued hints only after the framework positions their card for submission.
+    pub(super) fn settle_harness_hints(&mut self) {
+        if self.pending_hints.is_empty() {
+            return;
+        }
+        let states = {
+            let toasts = self.toasts.lock().unwrap();
+            self.pending_hints
+                .iter()
+                .map(|(id, key)| (*id, key.clone(), toasts.card_visibility(*id)))
+                .collect::<Vec<_>>()
+        };
+        let mut seen = self.harness_hints.lock().unwrap();
+        let mut remaining = Vec::new();
+        for (id, key, visibility) in states {
+            match visibility {
+                Some(true) => seen.mark_presented(key),
+                Some(false) => remaining.push((id, key)),
+                None => {}
+            }
+        }
+        self.pending_hints = remaining;
+    }
+
+    /// Withdraw hints that never reached a complete visible presentation before backgrounding.
+    pub(super) fn withdraw_pending_harness_hints(&mut self) {
+        self.settle_harness_hints();
+        if self.pending_hints.is_empty() {
+            return;
+        }
+        let mut toasts = self.toasts.lock().unwrap();
+        for (id, _) in self.pending_hints.drain(..) {
+            toasts.dismiss(id);
+        }
     }
 
     fn focus(&mut self, pane: String) {
@@ -5929,6 +6008,12 @@ impl App {
             // do not leave a session-local UI capture behind on its old App.
             self.sidebar_resize_hover = false;
             self.update_resize_hover(size, None);
+            if matches!(
+                toast_route,
+                toast::PointerRoute::Dismissed(_) | toast::PointerRoute::Activated(_)
+            ) {
+                self.present_harness_hints(true);
+            }
             return Ok(());
         }
         if !self.diagnostic_active()
@@ -6931,6 +7016,7 @@ impl App {
             tree,
             toasts,
             diagnostics,
+            harness_hints,
         } = runtime;
         let chat = chat::Chat::new(&socket);
         Self {
@@ -7003,6 +7089,8 @@ impl App {
             overlays: OverlayStack::default(),
             toasts,
             diagnostics,
+            harness_hints,
+            pending_hints: Vec::new(),
             session_diagnostic: None,
             diagnostic_view: None,
             guide: GuideCache::default(),
@@ -8133,8 +8221,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             app.theme_search(&mut search_surface, &theme, search_query);
             let sidebar_active = tree.active;
             drop(tree);
+            let expired = shared_toasts.lock().unwrap().expire(Instant::now());
+            if expired {
+                app.present_harness_hints(true);
+            }
             let mut toasts = shared_toasts.lock().unwrap();
-            toasts.expire(Instant::now());
             crate::appearance::update_theme(&mut toast_theme, ui_colors);
             toasts.paint(
                 size,
@@ -8207,6 +8298,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
             }
             drop(toasts);
+            app.settle_harness_hints();
             let faint_background = popup
                 && (consent_open || app.theme_picker.is_none())
                 && crate::appearance::MODAL_BACKGROUND_FAINT;
@@ -9972,6 +10064,8 @@ pub(super) mod tests {
                 overlays: OverlayStack::default(),
                 toasts: Arc::new(Mutex::new(toast::ToastStack::default())),
                 diagnostics: Arc::new(Mutex::new(diagnostics::Store::default())),
+                harness_hints: Arc::new(Mutex::new(harness_hint::Seen::default())),
+                pending_hints: Vec::new(),
                 session_diagnostic: None,
                 diagnostic_view: None,
                 guide: GuideCache::default(),
@@ -11940,6 +12034,7 @@ pub(super) mod tests {
             window::PopupRim::Outline,
             |_, _, _| false,
         );
+        app.settle_harness_hints();
     }
 
     #[test]
@@ -15086,6 +15181,335 @@ pub(super) mod tests {
             ));
         }
     }
+    #[test]
+    fn unmanaged_launch_hint_renders_once_per_launch_and_stays_dismissed() {
+        let (mut app, _) = fixture();
+        let size = size();
+        let pane = |birth: &str, pid: u32, durable_integration: bool| PaneInfo {
+            id: "pane-hint".into(),
+            workspace_id: None,
+            window_id: None,
+            title: "shell".into(),
+            status: PaneStatus::Running,
+            exit_code: None,
+            cwd: "/work".into(),
+            foreground_cwd: Some("/work".into()),
+            harness: Some(HarnessInfo {
+                kind: HarnessKind::Claude,
+                pid,
+                birth: birth.into(),
+                cwd: "/work".into(),
+                managed: None,
+                launch_selector: None,
+                durable_integration: Some(durable_integration),
+                integration_resolved: true,
+            }),
+            harness_status: None,
+            harness_status_changed_at_ms: None,
+            project: None,
+            home: "/work".into(),
+            isolated_environment: false,
+        };
+        let publish = |app: &mut App, pane: PaneInfo, selected: bool| {
+            app.registry.panes = vec![pane];
+            app.registry.revision += 1;
+            let registry = app.registry.clone();
+            app.apply_registry_update(
+                RegistryUpdate {
+                    registry,
+                    gui_selection: None,
+                },
+                selected,
+            );
+        };
+
+        publish(&mut app, pane("birth-a", 41, false), false);
+        paint_test_toasts(&mut app, size);
+        assert!(app.toasts.lock().unwrap().is_empty());
+
+        let expected = harness_hint::for_pane(&pane("birth-a", 41, false))
+            .unwrap()
+            .message();
+        let compact = |text: &str| {
+            text.chars()
+                .filter(|c| c.is_ascii() && !c.is_whitespace() && !matches!(c, '[' | ']'))
+                .collect::<String>()
+        };
+
+        publish(&mut app, pane("birth-a", 41, false), true);
+        paint_test_toasts(&mut app, size);
+        let (id, deadline, text, dismiss) = {
+            let toasts = app.toasts.lock().unwrap();
+            let card = toasts.cards().next().expect("launch hint");
+            let text = card
+                .surface
+                .frame
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| cell.text.as_str())
+                .collect::<String>();
+            (card.id, toasts.next_deadline().unwrap(), text, card.dismiss)
+        };
+        // The separately painted dismiss button occupies its own columns and its glyph
+        // interleaves with successive text rows when the card frame is flattened.
+        let rendered = compact(&text).replace('x', "");
+        assert_eq!(rendered, compact(&expected).replace('x', ""));
+        assert!(dismiss.width > 0, "hint must be dismissible");
+
+        // Metadata/status updates for the same launch never repeat the hint or renew its deadline.
+        publish(&mut app, pane("birth-a", 41, false), true);
+        {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            assert_eq!(toasts.next_deadline(), Some(deadline));
+        }
+
+        app.toasts.lock().unwrap().dismiss(id);
+        publish(&mut app, pane("birth-a", 41, false), true);
+        assert!(app.toasts.lock().unwrap().is_empty());
+
+        // A new execution in the same pane gets one fresh hint; installed integrations omit install guidance.
+        let expected_installed = harness_hint::for_pane(&pane("birth-b", 41, true))
+            .unwrap()
+            .message();
+        publish(&mut app, pane("birth-b", 41, true), true);
+        paint_test_toasts(&mut app, size);
+        let text = {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            toasts
+                .cards()
+                .next()
+                .unwrap()
+                .surface
+                .frame
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(
+            compact(&text).replace('x', ""),
+            compact(&expected_installed).replace('x', "")
+        );
+        assert!(!expected_installed.contains("bkpr install"));
+    }
+
+    #[test]
+    fn launch_hints_wait_for_capacity_without_evicting_unseen_launches() {
+        let (mut app, _) = fixture();
+        let pointer = PointerFixture::new(&mut app);
+        let kinds = [
+            HarnessKind::Claude,
+            HarnessKind::Codex,
+            HarnessKind::Omp,
+            HarnessKind::Pi,
+        ];
+        app.registry.panes = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("pane-hint-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 100 + index as u32,
+                    birth: format!("birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(true),
+                    integration_resolved: true,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, pointer.size);
+        let (dismiss, deadline) = {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 3);
+            let first = toasts.cards().next().unwrap();
+            (first.dismiss, toasts.next_deadline().unwrap())
+        };
+        // Repeated status/registry observations neither evict pending launches nor renew deadlines.
+        app.present_harness_hints(true);
+        {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 3);
+            assert_eq!(toasts.next_deadline(), Some(deadline));
+        }
+        pointer.send(&mut app, 0, dismiss.x, dismiss.y, false);
+        pointer.send(&mut app, 0, dismiss.x, dismiss.y, true);
+        paint_test_toasts(&mut app, pointer.size);
+        let texts = |app: &App| {
+            app.toasts
+                .lock()
+                .unwrap()
+                .cards()
+                .map(|card| {
+                    card.surface
+                        .frame
+                        .rows
+                        .iter()
+                        .flat_map(|row| &row.cells)
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let after = texts(&app);
+        assert_eq!(after.len(), 3);
+        assert!(after.iter().any(|text| text.contains("Pi")), "{after:?}");
+        assert!(
+            !after.iter().any(|text| text.contains("Claude")),
+            "{after:?}"
+        );
+        // The dismissed live launch stays suppressed instead of re-entering the queue.
+        app.present_harness_hints(true);
+        assert_eq!(texts(&app).len(), 3);
+        assert!(!texts(&app).iter().any(|text| text.contains("Claude")));
+    }
+
+    #[test]
+    fn hidden_hint_cards_are_not_marked_presented_until_visible() {
+        let (mut app, _) = fixture();
+        let small = Size {
+            cols: 80,
+            rows: 12,
+            ..size()
+        };
+        app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("small-pane-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 200 + index as u32,
+                    birth: format!("small-birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(false),
+                    integration_resolved: true,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        let deadline = {
+            let toasts = app.toasts.lock().unwrap();
+            assert!(!toasts.is_empty());
+            toasts.next_deadline().unwrap()
+        };
+        assert!(
+            !app.pending_hints.is_empty(),
+            "small viewport must retain incomplete guidance pending"
+        );
+        {
+            let mut toasts = app.toasts.lock().unwrap();
+            assert!(toasts.expire(deadline));
+        }
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert!(app.pending_hints.is_empty());
+        let texts = app
+            .toasts
+            .lock()
+            .unwrap()
+            .cards()
+            .map(|card| {
+                card.surface
+                    .frame
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("Omp"), "{texts:?}");
+        // Re-presenting after visibility does not duplicate the now-visible launch.
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert_eq!(app.toasts.lock().unwrap().cards().count(), 1);
+    }
+
+    #[test]
+    fn backgrounding_withdraws_unpresented_hint_cards() {
+        let (mut app, _) = fixture();
+        let small = Size {
+            cols: 80,
+            rows: 12,
+            ..size()
+        };
+        app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("withdraw-pane-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 300 + index as u32,
+                    birth: format!("withdraw-birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(false),
+                    integration_resolved: true,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert!(!app.pending_hints.is_empty());
+        let before = app.toasts.lock().unwrap().cards().count();
+        app.withdraw_pending_harness_hints();
+        assert!(app.pending_hints.is_empty());
+        assert!(app.toasts.lock().unwrap().cards().count() < before);
+    }
+
     include!("diagnostic_tests.rs");
     include!("attach_shutdown_tests.rs");
     include!("search_tests.rs");

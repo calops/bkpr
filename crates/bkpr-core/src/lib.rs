@@ -1726,8 +1726,7 @@ fn run_pane(
         }
         if let Some(environment) = &shared.spawn_environment {
             cmd.env("BKPR_SOCKET", &environment.socket);
-            cmd.env("BKPR_HARNESS_WRAPPER_DIR", &environment.wrappers);
-            let mut paths = vec![environment.wrappers.clone()];
+            let mut paths = vec![environment.utilities.clone()];
             paths.extend(std::env::split_paths(
                 &std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
             ));

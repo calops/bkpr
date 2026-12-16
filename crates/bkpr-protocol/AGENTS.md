@@ -15,6 +15,7 @@ Shared domain types, pure validation, control schemas and bounded codecs. Every 
 - `scene_wire.rs` encodes canonical frames and complete changed-row replacements. `DecodedScene::apply` checks fallible baseline prerequisites before mutating the consumer's frame/revision.
 - `path_wire.rs` preserves non-UTF-8 Unix path bytes at JSON boundaries. `Payload`/`PanePayload` keep binary scenes separate from metadata; JSON conversion is diagnostic, not a native fallback.
 - `image_source.rs` names `planus_v1_sources`, selects an image's original PNG/zlib payload when it is no larger than its pixels, and decodes such payloads with bounds: exact-length zlib inflation in 64KiB turns rejecting trailing data, and PNG expansion to the engine's RGBA with dimensions checked before pixel allocation.
+- `integration.rs` owns portable durable ownership record types, path hashing, pure scope validation, observed environment data-root resolution and shared Omp agent/argument profile selection. Its `unix-integration` feature gates native file reads and presence checks (with optional `libc` for Unix euid/no-follow checks); core and the CLI enable it while GUI/browser consumers retain the portable default for wasm builds. It carries no authority, launch grant or writable filesystem mutation; callers enforce timing, profile scope and publication. Interrupted pending journals remain unknown rather than absent. `HarnessInfo.integration_resolved` distinguishes pending probes from settled unknown evidence for legacy-safe hint gating.
 
 ## Contracts and pitfalls
 

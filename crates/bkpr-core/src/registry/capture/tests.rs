@@ -260,6 +260,10 @@ fn managed_peer_fixture() {
     fs::write(home.join("restored"), b"ready").unwrap();
     await_file(&home.join("end"));
     assert_eq!(wire(&socket, event(CaptureEvent::End))["ok"], true);
+    if home.join("end-handshake").exists() {
+        fs::write(home.join("end-accepted"), b"accepted").unwrap();
+        await_file(&home.join("continue-end"));
+    }
     assert_eq!(
         wire(
             &socket,
@@ -305,12 +309,20 @@ impl Fixture {
         fs::copy("/bin/sh", home.join("nested/claude")).unwrap();
         fs::copy("/bin/sh", home.join("runtime/node")).unwrap();
         fs::create_dir(home.join("native-cwd")).unwrap();
+        fs::create_dir(home.join("launchers")).unwrap();
         Self {
             registry,
             _root: root,
             socket,
             home,
         }
+    }
+    fn launcher(&self, name: &str) -> PathBuf {
+        let path = self.home.join("launchers").join(name);
+        if !path.exists() {
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &path).unwrap();
+        }
+        path
     }
     fn snapshot(&self, pane_id: &str) -> PaneSnapshot {
         serde_json::from_value(
@@ -345,15 +357,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
         .inner
         .observer_started
         .store(true, Ordering::Release);
-    let wrapper = registry
-        .inner
-        .spawn_environment
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .wrappers
-        .join("claude");
+    let wrapper = fixture.launcher("claude");
     let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (resume, resume_rx) = std::sync::mpsc::sync_channel(1);
     *registry.inner.persist_barrier.lock().unwrap() = Some(Arc::new(SpawnBarrier {
@@ -361,7 +365,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
         resume: Mutex::new(resume_rx),
     }));
     let request = Request::new(Operation::PaneSpawn { workspace_id: None, window_id: None, expected_revision: None, panes: vec![PaneSpawnEntry { reference: "pane".into(), spec: PaneSpawnSpec {
-        argv: vec!["/bin/sh".into(), "-c".into(), "\"$1\" --ignored --exact registry::capture::tests::managed_peer_fixture --nocapture --test-threads=1; printf RETURNED; exec sleep 60".into(), "fixture".into(), wrapper.to_str().unwrap().into()],
+        argv: vec!["/bin/sh".into(), "-c".into(), "\"$1\" run claude --ignored --exact registry::capture::tests::managed_peer_fixture --nocapture --test-threads=1; printf RETURNED; exec sleep 60".into(), "fixture".into(), wrapper.to_str().unwrap().into()],
         cwd: fixture.home.clone(), home: fixture.home.clone(), title: None, isolated_environment: true,
         size: Size { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
     } }], layout: None });
@@ -625,7 +629,14 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
         fixture.snapshot(&pane_id).program_status.is_empty(),
         "old OSC must not resurrect after foreground return"
     );
+    fs::write(fixture.home.join("end-handshake"), b"enabled").unwrap();
     fs::write(fixture.home.join("end"), b"go").unwrap();
+    await_file(&fixture.home.join("end-accepted"));
+    assert!(
+        registry.snapshot().unwrap().panes[0].harness.is_none(),
+        "authenticated End must immediately clear the managed harness without another observation"
+    );
+    fs::write(fixture.home.join("continue-end"), b"go").unwrap();
     await_file(&fixture.home.join("ended"));
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -695,6 +706,9 @@ fn restored_foreground_facts_are_stripped_and_metadata_writes_do_not_persist_the
             pid: 123,
             birth: "stale".into(),
             cwd: fixture.home.clone(),
+            launch_selector: None,
+            durable_integration: Some(false),
+            integration_resolved: true,
             managed: Some(ManagedHarness {
                 launch_id: "not-live".into(),
                 conversation: Some(NativeConversation {
@@ -924,15 +938,7 @@ fn direct_root_capture_begin_waits_for_real_spawn_publication_without_launcher_r
         .inner
         .observer_started
         .store(true, Ordering::Release);
-    let wrapper = registry
-        .inner
-        .spawn_environment
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .wrappers
-        .join("claude");
+    let wrapper = fixture.launcher("claude");
     let bound = crate::transport::bind(&fixture.socket).unwrap();
     let server_registry = registry.clone();
     let mut server = ServerGuard {
@@ -956,6 +962,8 @@ fn direct_root_capture_begin_waits_for_real_spawn_publication_without_launcher_r
             spec: PaneSpawnSpec {
                 argv: vec![
                     wrapper.to_str().unwrap().into(),
+                    "run".into(),
+                    "claude".into(),
                     "--ignored".into(),
                     "--exact".into(),
                     "registry::capture::tests::fast_root_capture_fixture".into(),
@@ -1020,19 +1028,11 @@ fn stale_observation_cannot_replace_newer_authenticated_native_binding() {
         socket: fixture.socket.clone(),
         worker: Some(thread::spawn(move || bound.serve(server_registry))),
     };
-    let wrapper = registry
-        .inner
-        .spawn_environment
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .wrappers
-        .join("claude");
+    let wrapper = fixture.launcher("claude");
     let result = registry.request(Request::new(Operation::PaneSpawn { workspace_id: None, window_id: None, expected_revision: None, panes: vec![PaneSpawnEntry { reference: "pane".into(), spec: PaneSpawnSpec {
         argv: vec![
             "/bin/sh".into(), "-c".into(),
-            "\"$1\" --ignored --exact registry::capture::tests::managed_peer_fixture --nocapture --test-threads=1; exec sleep 60".into(),
+            "\"$1\" run claude --ignored --exact registry::capture::tests::managed_peer_fixture --nocapture --test-threads=1; exec sleep 60".into(),
             "fixture".into(), wrapper.to_str().unwrap().into(),
         ],
         cwd: fixture.home.clone(),
@@ -1097,6 +1097,224 @@ fn stale_observation_cannot_replace_newer_authenticated_native_binding() {
         Some(&expected),
         "an older queued foreground sample must not demote the newer authenticated binding"
     );
+}
+
+#[test]
+fn managed_shells_receive_only_matching_bkpr_utility_without_harness_wrappers() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let executable = std::env::current_exe().unwrap();
+    registry
+        .configure_harnesses(&fixture.socket, &executable)
+        .unwrap();
+    let utilities = fixture._root.path().join("utility-bin");
+    assert!(!fixture._root.path().join("harness-bin").exists());
+    let mut entries = fs::read_dir(&utilities)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    entries.sort();
+    assert_eq!(entries, vec![std::ffi::OsString::from("bkpr")]);
+    assert_eq!(fs::read_link(utilities.join("bkpr")).unwrap(), executable);
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    registry
+        .request(Request::new(Operation::PaneSpawn {
+            workspace_id: None,
+            window_id: None,
+            expected_revision: None,
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: PaneSpawnSpec {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        r#"printf '%s' "$PATH" > managed-shell-path; command -v bkpr > managed-shell-bkpr; env > managed-shell-env.tmp; mv managed-shell-env.tmp managed-shell-env; exec sleep 60"#.into(),
+                    ],
+                    cwd: fixture.home.clone(),
+                    home: fixture.home.clone(),
+                    title: None,
+                    isolated_environment: true,
+                    size: Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            }],
+            layout: None,
+        }))
+        .unwrap();
+    await_file(&fixture.home.join("managed-shell-env"));
+    await_file(&fixture.home.join("managed-shell-bkpr"));
+    let inherited = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let expected_path = std::env::join_paths(
+        std::iter::once(utilities.clone()).chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(fixture.home.join("managed-shell-path")).unwrap(),
+        expected_path.to_string_lossy()
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.home.join("managed-shell-bkpr"))
+            .unwrap()
+            .trim(),
+        utilities.join("bkpr").to_string_lossy()
+    );
+    let environment = fs::read_to_string(fixture.home.join("managed-shell-env")).unwrap();
+    let socket = environment
+        .lines()
+        .find_map(|line| line.strip_prefix("BKPR_SOCKET="))
+        .expect("managed pane keeps its private session socket");
+    assert_eq!(Path::new(socket), fixture.socket);
+    assert!(!environment.contains("BKPR_HARNESS_WRAPPER_DIR"));
+}
+
+#[test]
+fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let binary_dir = fixture.home.join("recognized-claude");
+    fs::create_dir_all(&binary_dir).unwrap();
+    fs::set_permissions(&binary_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = binary_dir.join("claude");
+    fs::copy("/bin/sh", &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let alias = binary_dir.join("claude-code");
+    std::os::unix::fs::symlink(&binary, &alias).unwrap();
+    let spawn = |executable: &Path, reference: &str, ready: &str| {
+        registry
+            .request(Request::new(Operation::PaneSpawn {
+                workspace_id: None,
+                window_id: None,
+                expected_revision: None,
+                panes: vec![PaneSpawnEntry {
+                    reference: reference.into(),
+                    spec: PaneSpawnSpec {
+                        argv: vec![
+                            executable.to_str().unwrap().into(),
+                            "-c".into(),
+                            format!("printf ready > \"$HOME/{ready}\"; IFS= read -r hold"),
+                        ],
+                        cwd: fixture.home.clone(),
+                        home: fixture.home.clone(),
+                        title: None,
+                        isolated_environment: true,
+                        size: Size {
+                            cols: 80,
+                            rows: 24,
+                            cell_width: 8,
+                            cell_height: 16,
+                        },
+                    },
+                }],
+                layout: None,
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap()["pane_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let observe = |pane_id: &str, expected: Option<bool>| -> HarnessInfo {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            registry.observe_processes();
+            if let Some(harness) = registry
+                .snapshot()
+                .unwrap()
+                .panes
+                .into_iter()
+                .find(|pane| pane.id == pane_id)
+                .and_then(|pane| pane.harness)
+                && harness.integration_resolved
+                && harness.durable_integration == expected
+            {
+                return harness;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "integration observation did not complete for {pane_id}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let first = spawn(&binary, "first", "first-ready");
+    await_file(&fixture.home.join("first-ready"));
+    let first_harness = observe(&first, Some(false));
+    assert_eq!(first_harness.kind, HarnessKind::Claude);
+    assert!(first_harness.managed.is_none());
+    assert_eq!(first_harness.launch_selector.as_deref(), Some("claude"));
+    assert_eq!(first_harness.durable_integration, Some(false));
+
+    let alias_pane = spawn(&alias, "alias", "alias-ready");
+    await_file(&fixture.home.join("alias-ready"));
+    let alias_harness = observe(&alias_pane, Some(false));
+    assert_eq!(alias_harness.kind, HarnessKind::Claude);
+    assert_eq!(
+        alias_harness.launch_selector.as_deref(),
+        Some("claude-code")
+    );
+
+    let data = crate::harness::integration_data_root(&fixture.home, true);
+    let manifest_path = bkpr_protocol::integration::manifest_path(&data, HarnessKind::Claude, &[]);
+    let profile = manifest_path.parent().unwrap();
+    fs::create_dir_all(profile).unwrap();
+    for directory in profile
+        .ancestors()
+        .take_while(|directory| directory.starts_with(&fixture.home))
+    {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let root = data.join("claude/versions/fixture");
+    fs::create_dir_all(&root).unwrap();
+    let manifest = serde_json::json!({
+        "schema": 1,
+        "kind": "claude",
+        "program": "/bin/bkpr",
+        "version": "test",
+        "root": root,
+        "assets": [],
+        "entries": [],
+        "files": [],
+        "removals": [],
+    });
+    fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let second = spawn(&binary, "second", "second-ready");
+    await_file(&fixture.home.join("second-ready"));
+    let second_harness = observe(&second, Some(true));
+    assert_eq!(second_harness.kind, HarnessKind::Claude);
+    assert_eq!(second_harness.launch_selector.as_deref(), Some("claude"));
+    assert_eq!(second_harness.durable_integration, Some(true));
+    registry.observe_processes();
+    let snapshot = registry.snapshot().unwrap();
+    for (pane_id, selector) in [(&first, "claude"), (&alias_pane, "claude-code")] {
+        let harness = snapshot
+            .panes
+            .iter()
+            .find(|pane| &pane.id == pane_id)
+            .unwrap()
+            .harness
+            .as_ref()
+            .unwrap();
+        assert_eq!(harness.durable_integration, Some(false));
+        assert_eq!(harness.launch_selector.as_deref(), Some(selector));
+    }
 }
 
 #[cfg(target_os = "linux")]

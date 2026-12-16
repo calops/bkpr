@@ -1303,6 +1303,8 @@ fn native_fixed_resume_refusal_preserves_owned_intent_and_independent_restoratio
     let mut spec = sleeping_spec(&fixture);
     spec.argv = vec![
         executable.to_str().unwrap().into(),
+        "run".into(),
+        "codex".into(),
         "--ignored".into(),
         "--exact".into(),
         "owned_native_fixture".into(),

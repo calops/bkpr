@@ -63,6 +63,7 @@ pub struct ToastCard {
     action_text: String,
     deadline: Instant,
     rows: Vec<String>,
+    complete: bool,
     spans: [RoleSpan; 6],
     painted: Option<(Size, window::PopupRim)>,
     painted_buttons: Option<[State; 2]>,
@@ -221,6 +222,7 @@ impl ToastStack {
             // preferable to retaining an unschedulable notification forever.
             deadline: now.checked_add(lifetime).unwrap_or(now),
             rows: Vec::new(),
+            complete: true,
             spans: [RoleSpan {
                 rect: Rect::default(),
                 role: Role::Panel,
@@ -256,6 +258,11 @@ impl ToastStack {
         changed
     }
 
+    /// Returns whether one more notice can be retained without evicting an existing card.
+    pub fn has_capacity(&self) -> bool {
+        self.cards.len() < MAX_CARDS
+    }
+
     /// Returns the earliest retained expiry for event-loop scheduling.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.cards.iter().map(|card| card.deadline).min()
@@ -282,6 +289,15 @@ impl ToastStack {
         self.cards
             .iter()
             .filter(|card| card.outer.width != 0 && card.outer.height != 0)
+    }
+
+    /// Whether a retained card is currently positioned for submission.
+    /// Returns `None` once the card was dismissed, expired or evicted.
+    pub fn card_visibility(&self, id: ToastId) -> Option<bool> {
+        self.cards
+            .iter()
+            .find(|card| card.id == id)
+            .map(|card| card.outer.width != 0 && card.outer.height != 0 && card.complete)
     }
 
     /// Current control styles in dismiss, then action order. Suitable as a
@@ -408,6 +424,7 @@ impl ToastStack {
             card.dismiss = Rect::default();
             card.action = None;
             card.action_text.clear();
+            card.complete = false;
             if width == 0 || y >= screen.rows {
                 continue;
             }
@@ -429,11 +446,13 @@ impl ToastStack {
                 .clamp(1, MAX_LINES)
                 .min(available_rows - footer_rows);
             let dismiss_width = dismiss_width(body_width);
-            card.rows = wrap(
+            let (rows, complete) = wrap_complete(
                 &card.message,
                 text_width(body_width, dismiss_width),
                 max_rows,
             );
+            card.rows = rows;
+            card.complete = complete;
             let height = (card.rows.len() as u16).max(1) + inset + footer_rows;
             card.outer = Rect {
                 x: (screen.cols - width) / 2,
@@ -611,8 +630,12 @@ fn columns(value: &str) -> usize {
 }
 
 fn wrap(message: &str, width: u16, max_rows: u16) -> Vec<String> {
+    wrap_complete(message, width, max_rows).0
+}
+
+fn wrap_complete(message: &str, width: u16, max_rows: u16) -> (Vec<String>, bool) {
     if width == 0 || max_rows == 0 {
-        return Vec::new();
+        return (Vec::new(), message.is_empty());
     }
     let width = usize::from(width);
     let mut rows = Vec::new();
@@ -626,7 +649,7 @@ fn wrap(message: &str, width: u16, max_rows: u16) -> Vec<String> {
             used = 0;
             if rows.len() == usize::from(max_rows) {
                 ellipsize(rows.last_mut().expect("full wrapped rows"), width);
-                return rows;
+                return (rows, false);
             }
         }
         if used == 0 && (advance == 0 || grapheme.chars().all(char::is_whitespace)) {
@@ -642,13 +665,13 @@ fn wrap(message: &str, width: u16, max_rows: u16) -> Vec<String> {
         if used == width && graphemes.peek().is_some() && rows.len() + 1 == usize::from(max_rows) {
             ellipsize(&mut row, width);
             rows.push(row);
-            return rows;
+            return (rows, false);
         }
     }
     if !row.is_empty() {
         rows.push(row);
     }
-    rows
+    (rows, true)
 }
 
 fn ellipsize(row: &mut String, width: usize) {

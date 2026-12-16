@@ -191,6 +191,29 @@ pub struct ManagedHarness {
     #[serde(default)]
     pub first_prompt_submitted_at_ms: Option<u64>,
 }
+/// Supported explicit `bkpr run` selectors.
+pub const RUN_SELECTORS: &[&str] = &[
+    "claude",
+    "claude-code",
+    "claude.exe",
+    "codex",
+    "omp",
+    "agy",
+    "antigravity",
+    "opencode",
+    "opencode2",
+    "cursor",
+    "cursor-agent",
+    "copilot",
+    "copilot-cli",
+    "github-copilot",
+    "aider",
+    "cline",
+    ".cline",
+    "goose",
+    "pi",
+];
+
 /// Observed foreground harness process and any associated managed-launch facts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessInfo {
@@ -205,6 +228,23 @@ pub struct HarnessInfo {
     pub cwd: PathBuf,
     /// Associated managed launch, absent for recognized unmanaged executions.
     pub managed: Option<ManagedHarness>,
+    /// Recognized explicit `bkpr run` selector for this process, preserving a supported
+    /// invoked alias when known.
+    #[serde(default)]
+    pub launch_selector: Option<String>,
+    /// Durable native integration ownership evidence: `Some(true)` a valid owned record matches
+    /// the observed family (and Omp profile when observable), `Some(false)` confirmed absent for
+    /// that scope, `None` unknown, pending, unreadable, incomplete, managed-launch or unsupported.
+    /// Family-wide records do not prove the active native profile loaded its settings.
+    #[serde(default)]
+    pub durable_integration: Option<bool>,
+    /// Whether the off-path integration probe has settled this execution's observation. Legacy
+    /// frames omit it and default to settled so unknown guidance remains run-only.
+    #[serde(default = "default_true")]
+    pub integration_resolved: bool,
+}
+fn default_true() -> bool {
+    true
 }
 /// Process identity qualified by birth to distinguish reused PIDs.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

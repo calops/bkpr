@@ -3,15 +3,16 @@
 #[cfg(target_os = "macos")]
 use anyhow::Context;
 use anyhow::{Result, bail};
-use bkpr_protocol::HarnessKind;
+use bkpr_protocol::{HarnessKind, RUN_SELECTORS};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 const MAX_PROCESSES: usize = 32768;
 const MAX_LINEAGE: usize = 128;
 const MAX_ARGUMENT_BYTES: usize = 65536;
+const MAX_ENVIRONMENT_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Process {
     pub pid: i32,
@@ -333,6 +334,50 @@ pub(crate) fn owned_opencode_worker(child: &Process, owner: &Process) -> Result<
             .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
             .any(|argument| argument == "--standalone" || argument == "--standalone=true"))
 }
+fn run_selector(name: &str, kind: HarnessKind) -> bool {
+    RUN_SELECTORS.contains(&name) && HarnessKind::from_command(name) == Some(kind)
+}
+/// Resolve a recognized process to an explicit supported `bkpr run` selector, when known.
+pub(crate) fn environment(pid: i32) -> Option<BTreeMap<OsString, OsString>> {
+    platform::environment(pid).ok().flatten()
+}
+pub(crate) fn arguments(pid: i32) -> Option<Vec<OsString>> {
+    platform::arguments(pid).ok()
+}
+pub(crate) fn launch_selector(pid: i32, kind: HarnessKind) -> Option<String> {
+    let args = platform::arguments(pid).ok();
+    if let Some(name) = args
+        .as_ref()
+        .and_then(|args| args.first())
+        .and_then(|argument| argument.to_str())
+        .and_then(|argv0| Path::new(argv0).file_name())
+        .and_then(OsStr::to_str)
+        && run_selector(name, kind)
+    {
+        return Some(name.to_owned());
+    }
+    let executable = platform::executable(pid).ok()?;
+    let name = executable_name(&executable)?;
+    if run_selector(name, kind) {
+        return Some(name.to_owned());
+    }
+    if matches!(name, "node" | "nodejs" | "bun") {
+        let args = args?;
+        let entry = js_entrypoint(&args).ok().flatten()?;
+        let name = Path::new(entry).file_name()?.to_str()?;
+        if run_selector(name, kind) {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+fn explicit_launcher(args: &[OsString], kind: HarnessKind) -> bool {
+    args.get(1).is_some_and(|argument| argument == "run")
+        && args
+            .get(2)
+            .and_then(|argument| argument.to_str())
+            .is_some_and(|selector| run_selector(selector, kind))
+}
 pub(crate) fn is_launcher(pid: i32, executable: &Path, kind: HarnessKind) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let expected = std::fs::metadata(executable)?;
@@ -340,19 +385,7 @@ pub(crate) fn is_launcher(pid: i32, executable: &Path, kind: HarnessKind) -> Res
     if expected.dev() != actual.dev() || expected.ino() != actual.ino() {
         return Ok(false);
     }
-    let args = platform::arguments(pid)?;
-    let Some(first) = args.first().and_then(|s| s.to_str()) else {
-        return Ok(false);
-    };
-    if HarnessKind::from_command(first) == Some(kind) {
-        return Ok(true);
-    }
-    Ok(args.get(1).is_some_and(|s| s == "run")
-        && args
-            .get(2)
-            .and_then(|s| s.to_str())
-            .and_then(HarnessKind::from_command)
-            == Some(kind))
+    Ok(explicit_launcher(&platform::arguments(pid)?, kind))
 }
 
 #[cfg(target_os = "linux")]
@@ -734,6 +767,32 @@ mod platform {
     pub fn executable(pid: i32) -> Result<PathBuf> {
         Ok(fs::read_link(format!("/proc/{pid}/exe"))?)
     }
+    pub fn environment(pid: i32) -> Result<Option<BTreeMap<OsString, OsString>>> {
+        let mut bytes = Vec::new();
+        File::open(format!("/proc/{pid}/environ"))?
+            .take((MAX_ENVIRONMENT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_ENVIRONMENT_BYTES {
+            return Ok(None);
+        }
+        let mut environment = BTreeMap::new();
+        for field in bytes
+            .split(|byte| *byte == 0)
+            .filter(|field| !field.is_empty())
+        {
+            let Some(separator) = field.iter().position(|byte| *byte == b'=') else {
+                continue;
+            };
+            if environment.len() >= 4096 {
+                return Ok(None);
+            }
+            environment.insert(
+                OsString::from_vec(field[..separator].to_vec()),
+                OsString::from_vec(field[separator + 1..].to_vec()),
+            );
+        }
+        Ok(Some(environment))
+    }
     pub fn arguments(pid: i32) -> Result<Vec<OsString>> {
         let mut bytes = Vec::new();
         File::open(format!("/proc/{pid}/cmdline"))?
@@ -1050,6 +1109,10 @@ mod platform {
         let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
         Ok(PathBuf::from(OsString::from_vec(bytes[..end].to_vec())))
     }
+    pub fn environment(_pid: i32) -> Result<Option<BTreeMap<OsString, OsString>>> {
+        // Darwin KERN_PROCARGS2 environment parsing is not implemented; Omp scope stays unknown.
+        Ok(None)
+    }
     pub fn arguments(pid: i32) -> Result<Vec<OsString>> {
         let mut mib = [libc::CTL_KERN, 49, pid];
         let mut bytes = vec![0_u8; MAX_ARGUMENT_BYTES];
@@ -1144,6 +1207,9 @@ mod platform {
     }
     pub fn executable(_: i32) -> Result<PathBuf> {
         bail!("verified process identity unsupported")
+    }
+    pub fn environment(_: i32) -> Result<Option<BTreeMap<OsString, OsString>>> {
+        Ok(None)
     }
     pub fn arguments(_: i32) -> Result<Vec<OsString>> {
         bail!("verified process identity unsupported")
@@ -1460,6 +1526,34 @@ mod tests {
             assert_eq!(observed_binding.unwrap(), expected);
             assert_eq!(kind(child.id() as i32).unwrap(), None);
         }
+    }
+    #[test]
+    fn launcher_requires_explicit_run_selector_not_harness_argv0() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!explicit_launcher(
+            &args(&["claude", "capture", "harness.begin"]),
+            HarnessKind::Claude
+        ));
+        assert!(!explicit_launcher(
+            &args(&["bkpr", "capture", "harness.begin"]),
+            HarnessKind::Claude
+        ));
+        assert!(explicit_launcher(
+            &args(&["bkpr", "run", "claude", "capture"]),
+            HarnessKind::Claude
+        ));
+        assert!(explicit_launcher(
+            &args(&["bkpr", "run", "opencode2"]),
+            HarnessKind::Opencode
+        ));
+        assert!(!explicit_launcher(
+            &args(&["bkpr", "run", "codex"]),
+            HarnessKind::Claude
+        ));
+        assert!(!explicit_launcher(
+            &args(&["bkpr", "run", ".claude-wrapped"]),
+            HarnessKind::Claude
+        ));
     }
     #[test]
     fn lineage_binds_birth_and_foreground_tty() {

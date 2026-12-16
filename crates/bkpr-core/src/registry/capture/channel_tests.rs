@@ -394,6 +394,8 @@ fn launch_spec_for(root: &Path, name: &str, native: &str, fixture: &str) -> Pane
     PaneSpawnSpec {
         argv: [
             root.join("omp").to_str().unwrap().to_owned(),
+            "run".into(),
+            "omp".into(),
             "--ignored".into(),
             "--exact".into(),
             fixture.to_owned(),

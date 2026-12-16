@@ -24,7 +24,7 @@ impl Registry {
         Ok(launch)
     }
 
-    /// Configure public shell context and private symlink wrappers before any pane starts.
+    /// Configure the private session socket and matching utility before any pane starts.
     pub fn configure_harnesses(&self, socket: &Path, executable: &Path) -> Result<()> {
         {
             let state = self.inner.state.lock().unwrap();
@@ -485,6 +485,9 @@ impl Registry {
                 birth: caller.identity,
                 cwd,
                 managed: Some(managed),
+                launch_selector: None,
+                durable_integration: None,
+                integration_resolved: true,
             }),
             None,
         ) {
@@ -544,9 +547,7 @@ impl Registry {
                 .and_then(|managed| managed.conversation.as_ref())
                 .is_some_and(|conversation| conversation.generation == 1);
         let ended = managed.is_none();
-        let supervisor =
-            visible.pid == original.root.pid as u32 && visible.birth == original.root.identity;
-        if ended && supervisor {
+        if ended {
             info.harness = None;
         } else {
             info.harness.as_mut().unwrap().managed = managed;
@@ -621,6 +622,109 @@ impl Registry {
                 Some((id, pane, root))
             })
             .collect()
+    }
+    /// Resolve a launch's selector and cached integration observation, queueing a probe on miss.
+    fn observe_launch(
+        &self,
+        pane_id: &str,
+        kind: HarnessKind,
+        pid: u32,
+        birth: &str,
+        cwd: Option<&Path>,
+        probe_integration: bool,
+    ) -> (Option<String>, Option<bool>, bool) {
+        let key = IntegrationKey {
+            pane_id: pane_id.to_owned(),
+            kind: kind.as_str(),
+            pid,
+            birth: birth.to_owned(),
+        };
+        let now = self
+            .inner
+            .integration_tick
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        {
+            let mut observations = self.inner.integration_observations.lock().unwrap();
+            if let Some(observation) = observations.get_mut(&key) {
+                observation.last_used = now;
+                return (
+                    observation.launch_selector.clone(),
+                    (!observation.pending)
+                        .then_some(observation.durable)
+                        .flatten(),
+                    !observation.pending,
+                );
+            }
+        }
+        if !probe_integration {
+            return (None, None, false);
+        }
+        let (home, isolated_environment) = {
+            let state = self.inner.state.lock().unwrap();
+            let Some(info) = state
+                .record
+                .registry
+                .panes
+                .iter()
+                .find(|info| info.id == pane_id)
+            else {
+                return (None, None, false);
+            };
+            (info.home.clone(), info.isolated_environment)
+        };
+        let data_root = harness::integration_data_root(&home, isolated_environment);
+        let selector = proc::launch_selector(pid as i32, kind);
+        let Some(sender) = self.inner.integration_wake.lock().unwrap().clone() else {
+            return (selector, None, false);
+        };
+        let mut observations = self.inner.integration_observations.lock().unwrap();
+        if let Some(observation) = observations.get_mut(&key) {
+            observation.last_used = now;
+            return (
+                observation.launch_selector.clone(),
+                (!observation.pending)
+                    .then_some(observation.durable)
+                    .flatten(),
+                !observation.pending,
+            );
+        }
+        if observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS {
+            let victim = observations
+                .iter()
+                .filter(|(_, observation)| !observation.pending)
+                .min_by_key(|(_, observation)| observation.last_used)
+                .or_else(|| {
+                    observations
+                        .iter()
+                        .min_by_key(|(_, observation)| observation.last_used)
+                })
+                .map(|(key, _)| key.clone());
+            if let Some(victim) = victim {
+                observations.remove(&victim);
+            }
+        }
+        observations.insert(
+            key.clone(),
+            IntegrationObservation {
+                launch_selector: selector.clone(),
+                durable: None,
+                pending: true,
+                last_used: now,
+            },
+        );
+        let probe = IntegrationProbe {
+            key: key.clone(),
+            kind,
+            pid: pid as i32,
+            data_root,
+            home,
+            cwd: cwd.map(Path::to_path_buf),
+        };
+        if sender.try_send(probe).is_err() {
+            observations.remove(&key);
+        }
+        (selector, None, false)
     }
     fn publish_facts(
         &self,
@@ -923,25 +1027,37 @@ impl Registry {
         }
     }
     pub(super) fn observe_processes(&self) {
-        self.observe_processes_with(|panes| {
-            #[cfg(target_os = "linux")]
-            return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = panes;
-                None
-            }
-        });
+        self.observe_processes_with_options(
+            |panes| {
+                #[cfg(target_os = "linux")]
+                return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = panes;
+                    None
+                }
+            },
+            true,
+        );
     }
 
     /// Observe recovery directories from a full process snapshot before termination.
     pub(super) fn checkpoint_processes(&self) {
-        self.observe_processes_with(|_| None);
+        self.observe_processes_with_options(|_| None, false);
     }
 
+    #[cfg(test)]
     fn observe_processes_with(
         &self,
         scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
+    ) {
+        self.observe_processes_with_options(scoped_snapshot, true);
+    }
+
+    fn observe_processes_with_options(
+        &self,
+        scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
+        probe_integration: bool,
     ) {
         let panes = self.running_panes();
         if panes.is_empty() {
@@ -1017,10 +1133,23 @@ impl Registry {
             self.inner.channels.reconcile_retired_work();
             self.role_launches_changed();
         }
-        if !self.publish_process_sample(&panes, &valid_launches, table, version, scoped.is_some())
-            && let Ok(full) = proc::fresh_snapshot()
+        if !self.publish_process_sample(
+            &panes,
+            &valid_launches,
+            table,
+            version,
+            scoped.is_some(),
+            probe_integration,
+        ) && let Ok(full) = proc::fresh_snapshot()
         {
-            self.publish_process_sample(&panes, &valid_launches, &full, version, false);
+            self.publish_process_sample(
+                &panes,
+                &valid_launches,
+                &full,
+                version,
+                false,
+                probe_integration,
+            );
         }
     }
 
@@ -1031,6 +1160,7 @@ impl Registry {
         table: &HashMap<i32, Process>,
         version: u64,
         scoped: bool,
+        probe_integration: bool,
     ) -> bool {
         let mut foreground: HashMap<u64, Vec<&Process>> = HashMap::new();
         for p in table
@@ -1125,13 +1255,30 @@ impl Registry {
                 }
                 continue;
             }
+            let unmanaged = managed.is_none();
             let info = selected.and_then(|(_, p, kind)| {
-                cwd.clone().map(|cwd| HarnessInfo {
+                let cwd = cwd.clone()?;
+                let (launch_selector, durable_integration, integration_resolved) = if unmanaged {
+                    self.observe_launch(
+                        id,
+                        kind,
+                        p.pid as u32,
+                        &p.identity,
+                        Some(&cwd),
+                        probe_integration,
+                    )
+                } else {
+                    (None, None, true)
+                };
+                Some(HarnessInfo {
                     kind,
                     pid: p.pid as u32,
                     birth: p.identity.clone(),
                     cwd,
                     managed: managed.map(|l| l.managed),
+                    launch_selector,
+                    durable_integration,
+                    integration_resolved,
                 })
             });
             if !publish(cwd, info) {

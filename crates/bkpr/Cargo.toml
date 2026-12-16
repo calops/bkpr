@@ -34,7 +34,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "net", "process", "si
 tokio-util = { version = "0.7", features = ["rt"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 bkpr-client = { path = "../bkpr-client" }
-bkpr-protocol = { path = "../bkpr-protocol" }
+bkpr-protocol = { path = "../bkpr-protocol", features = ["unix-integration"] }
 bkpr-rfb = { path = "../bkpr-rfb" }
 bkpr-tui-framework = { path = "../bkpr-tui-framework" }
 

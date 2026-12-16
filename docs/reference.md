@@ -129,12 +129,14 @@ canonical-name symlink to that distribution's `opencode2` executable; it does no
 include OpenCode 1.
 
 Inside a Bkpr pane, use explicit managed launches such as `bkpr run claude`
-or `bkpr run pi` when testing the supported adapters. `nix develop` can place
-native executables ahead of Bkpr's private PATH wrappers, so a bare command is
-not proof of managed capture. `bkpr run opencode` uses OpenCode 2's private
-native standalone service with launch-local Bkpr MCP/capture configuration.
-Explicit external-service and utility modes remain native and unmanaged.
-See [Harness capture](#harness-capture) for the supported native behavior.
+or `bkpr run pi` when testing the supported adapters. Bare shell commands run
+the native executable without Bkpr capture or tools; when Bkpr recognizes one
+of the six managed-capable harness families this way it shows a one-time
+dismissible hint in that TUI session. `bkpr run opencode` uses OpenCode 2's
+private native standalone service with launch-local Bkpr MCP/capture
+configuration. Explicit external-service and utility modes remain native and
+unmanaged. See [Harness capture](#harness-capture) for the supported native
+behavior.
 
 ## Native CLI
 
@@ -245,7 +247,7 @@ mode `0600`; a live listener is never replaced, and one daemon exclusively owns
 each state root. Keep Unix socket paths short. Explicit `--home` selects a
 scrubbed fixture environment, not an OS/filesystem sandbox. `--bkprd PATH`
 selects the server executable; `bkprd --bkpr PATH` selects the matching utility
-and harness wrappers when testing independently staged binaries.
+configured for managed harness launches when testing independently staged binaries.
 
 The host control socket is `$XDG_RUNTIME_DIR/bkpr/d`; named session data sockets
 remain `$XDG_RUNTIME_DIR/bkpr/<name-hash>/s`. The host owns
@@ -521,18 +523,21 @@ enough for its `.agent` companion; both must fit the portable Unix socket limit.
 
 ### Harness capture
 
-Managed shells receive private PATH wrappers, without edits to shell profiles or
-the harnesses' persistent configuration. Use ordinary commands, or launch explicitly:
+Managed launches use `bkpr run HARNESS` without edits to shell profiles or the
+harnesses' persistent configuration. Managed shells prepend only a private
+matching `bkpr` utility to `PATH` and do not receive harness PATH wrappers; use
+explicit commands:
 
 ```sh
-claude
-codex
-omp
+bkpr run claude
+bkpr run codex
+bkpr run omp
 bkpr run codex -- resume
 bkpr run omp -- --help
 ```
 
-`bkpr run HARNESS [--] ARGS...` preserves native arguments and exit behavior.
+`bkpr run HARNESS [--] ARGS...` is the explicit managed launch path and preserves
+native arguments and exit behavior.
 Claude, Codex, Omp, OpenCode 2, Pi and Antigravity have managed conversation adapters:
 
 | Harness | Native binding mechanism |
@@ -602,8 +607,15 @@ Installation stores code references and ownership records, never launch IDs,
 tokens, sockets, or live bindings. Managed launches supply private
 credentials separately. Outside a valid managed launch, installed extensions
 and hooks stay inactive and the installed MCP exposes no tools. Durable
-installation does not adopt an unwrapped process: ordinary Bkpr wrappers or
-`bkpr run HARNESS` still establish launch authority.
+installation does not adopt an unwrapped process: only `bkpr run HARNESS`
+establishes launch authority. A recognized bare harness from a managed-capable
+family running without a managed launch gets one dismissible TUI hint per
+launch for that TUI session, pointing at `bkpr run` and at `bkpr install` when
+no matching valid ownership record is found for the observed family (and the
+Omp profile when observable); incomplete or unreadable ownership state does
+not recommend installation, and the hint never changes the harness or its
+configuration. An ownership record confirms only durable installation
+evidence, not that the active native profile loaded its settings successfully.
 
 Normal launches do not install or update profiles. Missing installations retain
 the private launch-local path where supported; stale, edited or conflicting
@@ -657,8 +669,8 @@ OSC 7501 status, titles and composer remain unchanged. Explicit `--server` and
 utility/headless modes keep native behavior without capture or injected MCP.
 Native configuration, instructions and plugins are preserved. Channel wakes use
 the native future-turn queue, not simulated typing or active-turn interruption.
-`bkpr run opencode2` and the in-pane `opencode2` wrapper select that executable,
-not a different `opencode` found on `PATH`.
+`bkpr run opencode2` selects that executable, not a different `opencode` found
+on `PATH`.
 
 Backend recovery opens the exact saved, existing native conversation through
 OpenCode's public routing API, with no fresh-session fallback or adoption of old
@@ -693,8 +705,13 @@ path; semantic summaries are pushed even for panes with no active view. Linux
 managed capture requires kernel peer-PIDFD support and fails closed when
 unavailable. macOS capture is not runtime-verified.
 
-Wrappers depend on their PATH entry surviving shell/direnv changes; they do not
-rewrite those environments to force interception. Explicit `bkpr run` remains
+Managed launches are explicit and do not rewrite shell or direnv environments.
+When foreground recognition observes a managed-capable harness running without
+a managed launch, the TUI shows one dismissible hint per launch for that TUI
+session, pointing at `bkpr run` and, when no matching valid ownership record is
+found, at `bkpr install`. Unknown, interrupted or unreadable ownership state
+stays unknown rather than claiming installation is missing. The hint never
+changes the harness or its configuration. `bkpr run` remains
 available through the matching executable. Native first-run trust, account and
 terms prompts remain the user's responsibility; Bkpr does not approve them.
 
