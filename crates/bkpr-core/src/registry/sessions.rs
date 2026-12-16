@@ -236,13 +236,14 @@ impl Registry {
     ) -> Option<(u64, Option<crate::ssh_agent::Source>)> {
         let selected = clients
             .values()
-            .filter(|client| {
+            .filter_map(|client| Some((client, client.agent_socket.get()?.as_ref()?)))
+            .filter(|(client, _)| {
                 client.is_active()
                     && client.owner.is_alive()
                     && crate::transport::lifetime_connected(&client.lifetime)
             })
-            .max_by_key(|client| client.activation_order.load(Ordering::Acquire));
-        let identity = selected.map(|client| &client.id);
+            .max_by_key(|(client, _)| client.activation_order.load(Ordering::Acquire));
+        let identity = selected.map(|(client, _)| &client.id);
         let mut previous = self.inner.ssh_agent_selected.lock().unwrap();
         if previous.as_ref() == identity {
             return None;
@@ -253,17 +254,16 @@ impl Registry {
             .ssh_agent_sequence
             .fetch_add(1, Ordering::AcqRel)
             .saturating_add(1);
-        let source = selected.and_then(|client| {
-            let path = client.agent_socket.get()?.as_ref()?.clone();
+        let source = selected.map(|(client, path)| {
             let client = client.clone();
-            Some(crate::ssh_agent::Source {
-                path,
+            crate::ssh_agent::Source {
+                path: path.clone(),
                 live: Arc::new(move || {
                     client.is_active()
                         && client.owner.is_alive()
                         && crate::transport::lifetime_connected(&client.lifetime)
                 }),
-            })
+            }
         });
         Some((sequence, source))
     }

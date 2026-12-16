@@ -1719,7 +1719,7 @@ fn a_closed_pending_attachment_cannot_take_over_existing_clients() {
 }
 
 #[test]
-fn forwarding_tracks_selected_attachments_without_retiring_an_unrelated_signing_connection() {
+fn forwarding_ignores_attachments_without_an_agent_offer() {
     use std::{io::Read, os::unix::net::UnixListener};
     let server = Server::new("forwarding");
     server
@@ -1752,86 +1752,65 @@ fn forwarding_tracks_selected_attachments_without_retiring_an_unrelated_signing_
         );
         assert_eq!(result["ok"], true, "{result}");
     };
+    let detach = |client: &Client| {
+        assert_eq!(server.managed(client, Operation::ClientDetach)["ok"], true);
+    };
     let forwarding_path = server._root.path().join("daemon.sock.agent");
     let inode = fs::metadata(&forwarding_path).unwrap().ino();
+    let connect = || {
+        let stream = UnixStream::connect(&forwarding_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+    let round_trip = |consumer: &mut UnixStream, upstream: &mut UnixStream| {
+        let identities_request = [0, 0, 0, 1, 11];
+        consumer.write_all(&identities_request).unwrap();
+        let mut received = [0; 5];
+        upstream.read_exact(&mut received).unwrap();
+        assert_eq!(received, identities_request);
+        let empty_identities = [0, 0, 0, 5, 12, 0, 0, 0, 0];
+        upstream.write_all(&empty_identities).unwrap();
+        let mut response = [0; 9];
+        consumer.read_exact(&mut response).unwrap();
+        assert_eq!(response, empty_identities);
+    };
     let first = server.register();
     activate(&first, Some(agent_path.clone()));
-    let mut old = UnixStream::connect(&forwarding_path).unwrap();
-    old.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let _old_upstream = accept();
+    let mut old = connect();
+    let mut old_upstream = accept();
+    round_trip(&mut old, &mut old_upstream);
     let second = server.register();
-    activate(&second, Some(agent_path.clone()));
+    activate(&second, Some(agent_path));
     assert_eq!(old.read(&mut [0]).unwrap(), 0);
 
-    let mut consumer = UnixStream::connect(&forwarding_path).unwrap();
-    consumer
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    let mut consumer = connect();
     let mut upstream = accept();
-    let first_id = first.authority.client_id.clone();
-    drop(first);
-    eventually(|| {
-        !server
-            .registry
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .contains_key(&first_id)
-    });
-    let identities_request = [0, 0, 0, 1, 11];
-    consumer.write_all(&identities_request).unwrap();
-    let mut received = [0; 5];
-    upstream.read_exact(&mut received).unwrap();
-    assert_eq!(received, identities_request);
-    let empty_identities = [0, 0, 0, 5, 12, 0, 0, 0, 0];
-    upstream.write_all(&empty_identities).unwrap();
-    let mut response = [0; 9];
-    consumer.read_exact(&mut response).unwrap();
-    assert_eq!(response, empty_identities);
+    round_trip(&mut consumer, &mut upstream);
+    let no_agent = server.register();
+    activate(&no_agent, None);
+    round_trip(&mut consumer, &mut upstream);
+    let mut fresh = connect();
+    let mut fresh_upstream = accept();
+    round_trip(&mut fresh, &mut fresh_upstream);
+    detach(&no_agent);
+    round_trip(&mut consumer, &mut upstream);
+    round_trip(&mut fresh, &mut fresh_upstream);
 
     let no_agent = server.register();
     activate(&no_agent, None);
+    detach(&second);
     assert_eq!(consumer.read(&mut [0]).unwrap(), 0);
-    let mut denied = UnixStream::connect(&forwarding_path).unwrap();
-    denied
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    assert_eq!(denied.read(&mut [0]).unwrap(), 0);
-    let no_agent_id = no_agent.authority.client_id.clone();
-    drop(no_agent);
-    eventually(|| {
-        !server
-            .registry
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .contains_key(&no_agent_id)
-    });
-    let mut resumed = UnixStream::connect(&forwarding_path).unwrap();
-    resumed
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let _resumed_upstream = accept();
-    let second_id = second.authority.client_id.clone();
-    drop(second);
-    eventually(|| {
-        !server
-            .registry
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .contains_key(&second_id)
-    });
+    assert_eq!(fresh.read(&mut [0]).unwrap(), 0);
+    let mut resumed = connect();
+    let mut resumed_upstream = accept();
+    round_trip(&mut resumed, &mut resumed_upstream);
+
+    drop(first);
     assert_eq!(resumed.read(&mut [0]).unwrap(), 0);
     assert_eq!(fs::metadata(&forwarding_path).unwrap().ino(), inode);
-    let mut detached = UnixStream::connect(&forwarding_path).unwrap();
-    detached
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    assert_eq!(detached.read(&mut [0]).unwrap(), 0);
+    assert_eq!(connect().read(&mut [0]).unwrap(), 0);
 }
 
 #[test]
