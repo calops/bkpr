@@ -31,10 +31,7 @@ export component ImageViewer inherits Rectangle {
     private property <length> pan-y: 0px;
     private property <bool> pinching;
     private property <bool> dragging;
-    private property <bool> tap-down;
-    private property <bool> tap-pending;
     private property <bool> gesture-moved;
-    private property <bool> gesture-pinched;
     private property <float> pinch-start-zoom: 1.0;
     private property <length> pinch-start-pan-x: 0px;
     private property <length> pinch-start-pan-y: 0px;
@@ -65,10 +62,7 @@ export component ImageViewer inherits Rectangle {
         root.pan-y = 0px;
         root.pinching = false;
         root.dragging = false;
-        root.tap-down = false;
-        root.tap-pending = false;
         root.gesture-moved = false;
-        root.gesture-pinched = false;
     }
     function clamp-pan() {
         root.pan-x = clamp(root.pan-x, -root.max-pan-x, root.max-pan-x);
@@ -91,19 +85,17 @@ export component ImageViewer inherits Rectangle {
 
     public function focus-viewer() { viewer-keys.focus(); }
 
-    tap-timeout := Timer {
-        interval: 300ms;
-        running: root.tap-pending;
-        triggered => { root.tap-pending = false; }
-    }
-
     viewer-keys := FocusScope {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
         focus-on-click: false;
         key-pressed(event) => {
             if (!root.visible) { return reject; }
             if (event.text == Key.Tab || event.text == Key.Backtab) {
-                if (close.enabled) { close.focus-action(); }
+                if (close.action-has-focus && zoom-action.enabled) {
+                    zoom-action.focus-action();
+                } else if (close.enabled) {
+                    close.focus-action();
+                }
                 return accept;
             }
             if (event.text == Key.Escape) {
@@ -136,10 +128,24 @@ export component ImageViewer inherits Rectangle {
                 activated => { root.dismiss(); }
             }
             Text {
-                x: 60px; y: 0px; width: max(0px, parent.width - 72px); height: parent.height;
+                x: 60px; y: 0px; width: max(0px, zoom-action.x - self.x - 8px); height: parent.height;
                 text: root.title != "" ? root.title : root.fallback-label;
                 color: #ffffff.with-alpha(0.88); font-size: 14px; font-weight: 600;
                 vertical-alignment: center; overflow: elide;
+            }
+            zoom-action := ActionSurface {
+                x: parent.width - self.width - 8px; y: 6px; width: 108px; height: 44px;
+                label: root.zoom > 1.5 ? "Reset zoom" : "Zoom in";
+                enabled: root.open && root.state.available;
+                border-radius: self.height / 2;
+                background: self.interaction-color(#ffffff.with-alpha(0.10), #ffffff.with-alpha(0.20), #ffffff.with-alpha(0.28));
+                Text {
+                    width: parent.width; height: parent.height;
+                    text: zoom-action.label; color: #ffffff; font-size: 14px; font-weight: 600;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    accessible-role: none;
+                }
+                activated => { root.toggle-zoom(); }
             }
         }
 
@@ -180,14 +186,16 @@ export component ImageViewer inherits Rectangle {
             }
 
             area := TouchArea {
+                width: parent.width; height: parent.height;
                 enabled: root.open && root.state.available && !root.pinching;
                 mouse-cursor: pointer;
+                double-clicked => {
+                    if (!root.gesture-moved && !root.pinching) { root.toggle-zoom(); }
+                }
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         root.dragging = false;
                         root.gesture-moved = false;
-                        root.gesture-pinched = false;
-                        root.tap-down = true;
                         root.drag-start-pan-x = root.pan-x;
                         root.drag-start-pan-y = root.pan-y;
                     } else if (event.kind == PointerEventKind.move && self.pressed) {
@@ -201,38 +209,18 @@ export component ImageViewer inherits Rectangle {
                             root.pan-x = clamp(root.drag-start-pan-x + dx, -root.max-pan-x, root.max-pan-x);
                             root.pan-y = clamp(root.drag-start-pan-y + dy, -root.max-pan-y, root.max-pan-y);
                         }
-                    } else if (event.kind == PointerEventKind.up) {
+                    } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                         root.dragging = false;
-                        root.clamp-pan();
-                        let tap = root.tap-down && !root.gesture-moved
-                            && !root.pinching && !root.gesture-pinched;
-                        root.tap-down = false;
-                        if (tap) {
-                            if (root.tap-pending) {
-                                root.tap-pending = false;
-                                root.toggle-zoom();
-                            } else {
-                                root.tap-pending = true;
-                            }
-                        } else {
-                            root.tap-pending = false;
-                        }
-                    } else if (event.kind == PointerEventKind.cancel) {
-                        root.dragging = false;
-                        root.tap-down = false;
-                        root.tap-pending = false;
                         root.clamp-pan();
                     }
                 }
             }
 
             pinch := ScaleRotateGestureHandler {
+                width: parent.width; height: parent.height;
                 enabled: root.open && root.state.available;
                 started => {
                     root.pinching = true;
-                    root.gesture-pinched = true;
-                    root.tap-down = false;
-                    root.tap-pending = false;
                     root.pinch-start-zoom = root.zoom;
                     root.pinch-start-pan-x = root.pan-x;
                     root.pinch-start-pan-y = root.pan-y;
