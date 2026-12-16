@@ -40,11 +40,8 @@ component ChatImageSlot inherits ActionSurface {
     in property <int> occurrence: 0;
     in property <bool> full: true;
     in property <bool> watching: true;
-    in property <bool> inline-size: false;
-    in property <length> card-height: 56px;
     in property <length> viewport-top;
     in property <length> viewport-height;
-    height: root.inline-size ? min(260px, root.width * 0.75) : root.card-height;
     enabled: root.watching;
     background: transparent;
     private property <int> resource: ChatImages.projection >= 0 && root.post-id != "" && root.attachment-id != ""
@@ -120,7 +117,11 @@ component MarkdownBlock inherits VerticalLayout {
     if root.image: VerticalLayout {
         slot := ChatImageSlot {
             width: parent.width;
-            inline-size: true;
+            private property <length> height-limit: min(260px, self.width * 0.75);
+            height: self.image-state.available
+                ? min(self.height-limit, self.width * self.image-state.image.height
+                    / max(1, self.image-state.image.width))
+                : self.height-limit;
             post-id: root.post-id; attachment-id: root.block.attachment; full: true;
             occurrence: root.block.image-slot;
             label: "Open image: " + root.block.label;
@@ -200,7 +201,7 @@ component AttachmentCard inherits Rectangle {
         HorizontalLayout {
             spacing: 9px;
             if root.attachment.previewable: thumb := ChatImageSlot {
-                width: 56px; card-height: 56px;
+                width: 56px; height: 56px;
                 post-id: root.post-id; attachment-id: root.attachment.id; full: false;
                 occurrence: root.occurrence;
                 label: "Open image: " + (root.attachment.description != "" ? root.attachment.description : root.attachment.name);

@@ -17,14 +17,14 @@ component MarkdownTableCell inherits Rectangle {
     content := VerticalLayout {
         padding-left: 10px; padding-right: 10px;
         padding-top: 7px; padding-bottom: 7px;
-        alignment: center;
+        alignment: start;
         label := StyledText {
             min-width: 0px;
             default-color: Theme.ink; default-font-size: 14px;
             link-color: Theme.accent;
             horizontal-alignment: root.cell.alignment == ChatTableAlignment.right ? right
                 : root.cell.alignment == ChatTableAlignment.center ? center : left;
-            vertical-alignment: center;
+            vertical-alignment: top;
             text: root.cell.text;
         }
     }
