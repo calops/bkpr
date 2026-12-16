@@ -25,7 +25,7 @@ public final class BkprActivity extends NativeActivity {
 
     private BackRegistration back;
     private boolean resumed;
-    private Runnable notificationPermissionChanged;
+    private final java.util.List<Runnable> notificationPermissionCallbacks = new java.util.ArrayList<>();
     private final AttachmentDownloads downloads = new AttachmentDownloads(this);
     private final AttachmentPicker attachments = new AttachmentPicker(this);
 
@@ -91,10 +91,19 @@ public final class BkprActivity extends NativeActivity {
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                     && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
                         != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                if (notificationPermissionChanged == null) {
-                    notificationPermissionChanged = changed;
-                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
-                            NOTIFICATION_PERMISSION);
+                boolean prompt = notificationPermissionCallbacks.isEmpty();
+                notificationPermissionCallbacks.add(changed);
+                if (prompt) {
+                    try {
+                        requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                                NOTIFICATION_PERMISSION);
+                    } catch (RuntimeException unavailable) {
+                        Runnable[] pending = notificationPermissionCallbacks.toArray(new Runnable[0]);
+                        notificationPermissionCallbacks.clear();
+                        for (Runnable callback : pending) {
+                            callback.run();
+                        }
+                    }
                 }
             } else {
                 changed.run();
@@ -104,15 +113,29 @@ public final class BkprActivity extends NativeActivity {
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code == NOTIFICATION_PERMISSION && notificationPermissionChanged != null) {
-            Runnable changed = notificationPermissionChanged;
-            notificationPermissionChanged = null;
-            changed.run();
+        if (code == NOTIFICATION_PERMISSION && !notificationPermissionCallbacks.isEmpty()) {
+            Runnable[] pending = notificationPermissionCallbacks.toArray(new Runnable[0]);
+            notificationPermissionCallbacks.clear();
+            for (Runnable changed : pending) {
+                changed.run();
+            }
         }
     }
 
-    private boolean exportAttachment(int fd, String name, String mime) {
-        return downloads.save(fd, name, mime);
+    private boolean exportAttachment(int fd, String name, String mime, long transfer) {
+        return downloads.save(fd, name, mime, transfer);
+    }
+
+    private void attachmentTransferStarted(long transfer, String name) {
+        downloads.started(transfer, name);
+    }
+
+    private void attachmentTransferProgress(long transfer, long copied, long total) {
+        downloads.progress(transfer, copied, total);
+    }
+
+    private void attachmentTransferEnded(long transfer) {
+        downloads.ended(transfer);
     }
 
     private void initializeDownloads(long owner) {

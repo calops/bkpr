@@ -5,9 +5,9 @@ use super::{Catalog, Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
     AttachmentDescriptor, AttachmentId, ChannelEntry, ChannelPage, ChannelUpdate,
-    DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
-    download_attachment, list_workspace_channels, new_post_key, read_channel_history,
-    upload_channel_file, watch_channel,
+    DownloadedAttachment, HistoryBound, MAX_ATTACHMENT_BYTES, MessageEntry, PostIntent,
+    SessionRefused, download_attachment_with_progress, list_workspace_channels, new_post_key,
+    read_channel_history, upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
     ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow,
@@ -19,7 +19,10 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,12 +32,69 @@ const LIVE_PAGE_ROWS: usize = 64;
 const LIVE_PAGE_BYTES: usize = 256 * 1024;
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(600);
+static NEXT_TRANSFER: AtomicU64 = AtomicU64::new(1);
 
-type Export = dyn Fn(&DownloadedAttachment) -> anyhow::Result<()>;
+type Export = dyn Fn(u64, &DownloadedAttachment) -> anyhow::Result<()>;
+
+/// Lifecycle of one explicit attachment download before platform handoff.
+///
+/// `started` runs on the foreground event thread. `progress` and `ended` may
+/// run on a download or foreground thread, so implementations must be cheap,
+/// thread-safe and must not call back into the browser.
+pub trait AttachmentExportObserver: Send + Sync {
+    /// One verified download started with its display name.
+    fn started(&self, transfer: u64, name: &str);
+    /// Cumulative bytes written to the private download file and its exact total.
+    fn progress(&self, transfer: u64, copied: u64, total: u64);
+    /// The transfer ended without platform handoff because it failed or was cancelled.
+    fn ended(&self, transfer: u64);
+}
+
+struct NoopObserver;
+
+impl AttachmentExportObserver for NoopObserver {
+    fn started(&self, _: u64, _: &str) {}
+    fn progress(&self, _: u64, _: u64, _: u64) {}
+    fn ended(&self, _: u64) {}
+}
+
+struct ExportTransfer {
+    transfer: u64,
+    observer: Arc<dyn AttachmentExportObserver>,
+    handed_off: bool,
+}
+
+impl ExportTransfer {
+    fn new(transfer: u64, observer: Arc<dyn AttachmentExportObserver>) -> Self {
+        Self {
+            transfer,
+            observer,
+            handed_off: false,
+        }
+    }
+
+    fn hand_off(mut self) {
+        self.handed_off = true;
+    }
+}
+
+impl Drop for ExportTransfer {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            self.observer.ended(self.transfer);
+        }
+    }
+}
+
+struct DownloadedExport {
+    attachment: DownloadedAttachment,
+    transfer: ExportTransfer,
+}
 
 pub(super) struct AttachmentExport {
     directory: PathBuf,
     publish: Box<Export>,
+    observer: Arc<dyn AttachmentExportObserver>,
 }
 
 #[derive(Clone)]
@@ -975,9 +1035,26 @@ impl PaneBrowser {
         directory: PathBuf,
         publish: impl Fn(&DownloadedAttachment) -> anyhow::Result<()> + 'static,
     ) {
+        self.configure_attachment_export_with_observer(
+            directory,
+            move |_, attachment| publish(attachment),
+            NoopObserver,
+        );
+    }
+
+    /// Configure an explicit user-facing file export and observe its download
+    /// lifecycle before platform handoff. `publish` receives the transfer identity
+    /// so the platform can continue the same transfer while copying the handled file.
+    pub fn configure_attachment_export_with_observer(
+        &self,
+        directory: PathBuf,
+        publish: impl Fn(u64, &DownloadedAttachment) -> anyhow::Result<()> + 'static,
+        observer: impl AttachmentExportObserver + 'static,
+    ) {
         self.attachment_export.replace(Some(AttachmentExport {
             directory,
             publish: Box::new(publish),
+            observer: Arc::new(observer),
         }));
         self.view.set_attachment_export_supported(true);
     }
@@ -1012,20 +1089,39 @@ impl PaneBrowser {
         ))
     }
 
+    fn attachment_name(&self, post: &str, id: &str) -> Option<String> {
+        let remotes = self.remotes.borrow();
+        let catalog = remotes.selected()?;
+        let row = catalog
+            .chat
+            .history
+            .pages
+            .iter()
+            .flat_map(|page| page.model.iter())
+            .find(|row| row.id == post)?;
+        row.attachments
+            .iter()
+            .find(|attachment| attachment.id == id)
+            .map(|attachment| attachment.name.as_str().to_owned())
+    }
+
     fn save_attachment(self: &Rc<Self>, post: &str, id: &str) {
         let current = self.view.get_chat_preview();
         if current.saving && current.busy {
             return;
         }
-        let Some(directory) = self
+        let Some((directory, observer)) = self
             .attachment_export
             .borrow()
             .as_ref()
-            .map(|export| export.directory.clone())
+            .map(|export| (export.directory.clone(), export.observer.clone()))
         else {
             return;
         };
         let Some((endpoint, panes, channel)) = self.attachment_target(post, id, false) else {
+            return;
+        };
+        let Some(name) = self.attachment_name(post, id) else {
             return;
         };
         let pending = ChatPreview {
@@ -1036,12 +1132,16 @@ impl PaneBrowser {
             ..Default::default()
         };
         self.view.set_chat_preview(pending.clone());
+        let transfer = NEXT_TRANSFER.fetch_add(1, Ordering::Relaxed);
+        observer.started(transfer, &name);
+        let export = ExportTransfer::new(transfer, observer.clone());
+        let progress_observer = observer;
         let attachment = AttachmentId(id.to_owned());
         let weak = Rc::downgrade(self);
         let started = self.runtime.borrow_mut().lookup_chat_attachment(
             move || async move {
                 let file = tempfile::tempfile_in(directory)?;
-                download_attachment(
+                let attachment = download_attachment_with_progress(
                     &endpoint.config,
                     &endpoint.pin,
                     &endpoint.identity,
@@ -1050,8 +1150,16 @@ impl PaneBrowser {
                     attachment,
                     file,
                     Duration::from_secs(600),
+                    MAX_ATTACHMENT_BYTES,
+                    move |copied, total| {
+                        progress_observer.progress(transfer, copied, total);
+                    },
                 )
-                .await
+                .await?;
+                Ok(DownloadedExport {
+                    attachment,
+                    transfer: export,
+                })
             },
             {
                 let pending = pending.clone();
@@ -1070,7 +1178,7 @@ impl PaneBrowser {
     fn complete_attachment_export(
         &self,
         mut pending: ChatPreview,
-        result: anyhow::Result<DownloadedAttachment>,
+        result: anyhow::Result<DownloadedExport>,
     ) {
         if !self.attachment_is_current(&pending) {
             return;
@@ -1080,10 +1188,15 @@ impl PaneBrowser {
             let export = handler
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("File export unavailable"))?;
-            (export.publish)(&download)
+            let transfer = download.transfer.transfer;
+            (export.publish)(transfer, &download.attachment)?;
+            Ok(download.transfer)
         });
         match exported {
-            Ok(()) => self.view.set_chat_preview(ChatPreview::default()),
+            Ok(transfer) => {
+                transfer.hand_off();
+                self.view.set_chat_preview(ChatPreview::default());
+            }
             Err(error) => {
                 pending.busy = false;
                 pending.status = slint::format!("Could not save file: {error:#}");
@@ -2120,5 +2233,40 @@ mod tests {
         assert!(Rc::ptr_eq(&cached, &history.pages.front().unwrap().model));
         assert_eq!(bodies(&history), expected(["1", "2", "3", "4", "5", "6"]));
         assert_eq!(history.bound(1), None);
+    }
+
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<String>>);
+
+    impl AttachmentExportObserver for Recorded {
+        fn started(&self, transfer: u64, name: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("started:{transfer}:{name}"));
+        }
+
+        fn progress(&self, transfer: u64, copied: u64, total: u64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("progress:{transfer}:{copied}/{total}"));
+        }
+
+        fn ended(&self, transfer: u64) {
+            self.0.lock().unwrap().push(format!("ended:{transfer}"));
+        }
+    }
+
+    #[test]
+    fn export_transfer_observes_end_only_before_handoff() {
+        let observer = Arc::new(Recorded::default());
+        let transfer = ExportTransfer::new(7, observer.clone());
+        drop(transfer);
+        assert_eq!(*observer.0.lock().unwrap(), ["ended:7"]);
+
+        let transfer = ExportTransfer::new(8, observer.clone());
+        transfer.hand_off();
+        assert_eq!(*observer.0.lock().unwrap(), ["ended:7"]);
     }
 }

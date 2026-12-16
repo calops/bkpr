@@ -830,6 +830,41 @@ pub struct DownloadedAttachment {
     pub mime_type: String,
 }
 
+/// Largest attachment file the native bulk transfer admits, inclusive.
+pub const MAX_ATTACHMENT_BYTES: u64 = bulk::MAX_BYTES;
+
+/// Cumulative bytes accepted by one bulk receiver and its exact total length.
+struct ProgressWriter<W, P> {
+    inner: W,
+    written: u64,
+    total: u64,
+    progress: P,
+}
+
+impl<W, P> ProgressWriter<W, P> {
+    fn new(inner: W, total: u64, progress: P) -> Self {
+        Self {
+            inner,
+            written: 0,
+            total,
+            progress,
+        }
+    }
+}
+
+impl<W: std::io::Write, P: FnMut(u64, u64)> std::io::Write for ProgressWriter<W, P> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let count = self.inner.write(bytes)?;
+        self.written += count as u64;
+        (self.progress)(self.written, self.total);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Stream an attachment into a fresh private, disposable file. Verify the
 /// exact session, attachment, length, ordered FIN, and SHA-256 before returning it.
 /// The caller must not publish the file independently on error or cancellation.
@@ -843,6 +878,41 @@ pub async fn download_attachment(
     attachment_id: AttachmentId,
     destination: std::fs::File,
     deadline: Duration,
+) -> Result<DownloadedAttachment> {
+    download_attachment_with_progress(
+        config,
+        pin,
+        identity,
+        session,
+        channel,
+        attachment_id,
+        destination,
+        deadline,
+        MAX_ATTACHMENT_BYTES,
+        |_, _| {},
+    )
+    .await
+}
+
+/// Stream an attachment exactly like [`download_attachment`], rejecting a
+/// resolved file whose exact length exceeds `max_bytes` before receiving bulk
+/// bytes, and reporting every cumulative byte count written to `destination`
+/// and the exact total length.
+///
+/// `progress` runs on the blocking receive task; a failed verification or
+/// cancelled future keeps the caller's provisional file unpublished.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_attachment_with_progress(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    channel: &ChannelEntry,
+    attachment_id: AttachmentId,
+    destination: std::fs::File,
+    deadline: Duration,
+    max_bytes: u64,
+    progress: impl FnMut(u64, u64) + Send + 'static,
 ) -> Result<DownloadedAttachment> {
     use std::io::{Read, Seek};
     use tokio_util::{compat::FuturesAsyncReadCompatExt as _, io::SyncIoBridge};
@@ -879,14 +949,16 @@ pub async fn download_attachment(
                 file.session_id == session.session_id,
                 "attachment belongs to a different session"
             );
+            let total = u64::from(attachment.byte_len);
+            ensure!(total <= max_bytes, "attachment exceeds the download limit");
             let mut bridge = SyncIoBridge::new(stream);
             tokio::task::spawn_blocking(move || {
                 let mut destination = destination;
-                let digest = bkpr_protocol::bulk::receive(
-                    &mut bridge,
-                    &mut destination,
-                    u64::from(attachment.byte_len),
-                )?;
+                let mut progress = progress;
+                let digest = {
+                    let mut output = ProgressWriter::new(&mut destination, total, &mut progress);
+                    bkpr_protocol::bulk::receive(&mut bridge, &mut output, total)?
+                };
                 ensure!(bridge.read(&mut [0])? == 0, "bytes after attachment FIN");
                 let expected = file.sha256.as_bytes();
                 ensure!(
@@ -1301,6 +1373,31 @@ mod tests {
         ChannelChange, ChannelMessage, ChannelSummary, MembershipMode, MessageId, MessageSummary,
         Participant, ParticipantId, ParticipantKind,
     };
+
+    #[test]
+    fn bulk_progress_reports_cumulative_written_bytes() {
+        use std::io::Cursor;
+
+        let content = vec![0x5a; bulk::CHUNK_BYTES + 5];
+        let total = content.len() as u64;
+        let mut wire = Vec::new();
+        bulk::send(&mut content.as_slice(), &mut wire, total, |_| Ok(())).unwrap();
+        let mut wire = Cursor::new(wire);
+        let mut output = Vec::new();
+        let mut seen = Vec::new();
+        {
+            let mut writer =
+                ProgressWriter::new(&mut output, total, |written, len| seen.push((written, len)));
+            let digest = bulk::receive(&mut wire, &mut writer, total).unwrap();
+            assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&content)));
+        }
+        assert_eq!(output, content);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen,
+            vec![(bulk::CHUNK_BYTES as u64, total), (total, total)]
+        );
+    }
 
     fn listed(rows: &[(&str, &str)], next_after: Option<&str>) -> ChannelResponse {
         ChannelResponse::Listed {
