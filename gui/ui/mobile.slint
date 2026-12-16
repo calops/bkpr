@@ -1182,6 +1182,13 @@ export component ForegroundPane inherits PhoneWindow {
     }
     changed profile-initial => { root.invalidate-back-preview(); }
     public function restore-navigation-focus() { root.focus-navigation(); }
+    public function set-viewer-content(post: string, attachment: string, title: string, fallback: string) {
+        root.viewer-post = post;
+        root.viewer-attachment = attachment;
+        root.viewer-title = title;
+        root.viewer-fallback = fallback;
+    }
+    public function set-viewer-open(open: bool) { root.viewer-open = open; }
     catalog := ForegroundCatalog {
         width: root.usable-width; height: root.usable-height;
         visible: root.manual-connection;

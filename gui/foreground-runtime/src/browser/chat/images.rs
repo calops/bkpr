@@ -913,32 +913,36 @@ impl PaneBrowser {
     }
 
     pub(crate) fn reset_chat_viewer_props(&self) {
-        self.view.set_viewer_open(false);
-        self.view.set_viewer_post("".into());
-        self.view.set_viewer_attachment("".into());
-        self.view.set_viewer_title("".into());
-        self.view.set_viewer_fallback("".into());
+        self.view.invoke_set_viewer_open(false);
+        self.view
+            .invoke_set_viewer_content("".into(), "".into(), "".into(), "".into());
     }
 
     pub(super) fn clear_chat_images(&self) {
-        let changed = self
-            .remotes
-            .try_borrow()
-            .ok()
-            .and_then(|remotes| remotes.selected())
-            .is_some_and(|catalog| catalog.chat.images.clear());
+        let changed = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            catalog.chat.images.clear()
+        };
         if changed {
             self.publish_chat_images();
         }
     }
 
     pub(super) fn pause_chat_images(&self) {
-        let changed = self
-            .remotes
-            .try_borrow()
-            .ok()
-            .and_then(|remotes| remotes.selected())
-            .is_some_and(|catalog| catalog.chat.images.pause_loading());
+        let changed = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            catalog.chat.images.pause_loading()
+        };
         if changed {
             self.publish_chat_images();
         }
@@ -948,14 +952,15 @@ impl PaneBrowser {
         if !self.view.get_can_connect() || self.page.get() != Page::History {
             return;
         }
-        let (changed, requests) = self
-            .remotes
-            .try_borrow()
-            .ok()
-            .and_then(|remotes| remotes.selected())
-            .map_or((false, Vec::new()), |catalog| {
-                catalog.chat.images.start_wanted()
-            });
+        let (changed, requests) = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            catalog.chat.images.start_wanted()
+        };
         if changed {
             self.publish_chat_images();
         }
@@ -982,7 +987,7 @@ impl PaneBrowser {
         let file = row
             .attachments
             .iter()
-            .find(|attachment| attachment.id.as_str() == attachment)?;
+            .find(|file| file.id.as_str() == attachment)?;
         if previewable_only && !file.previewable {
             return None;
         }
@@ -1073,12 +1078,15 @@ impl PaneBrowser {
             );
             return;
         }
-        let submitted = self
-            .remotes
-            .try_borrow()
-            .ok()
-            .and_then(|remotes| remotes.selected())
-            .is_some_and(|catalog| catalog.chat.images.submit(request, op, sender));
+        let submitted = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            catalog.chat.images.submit(request, op, sender)
+        };
         let _ = submitted;
     }
 
@@ -1222,12 +1230,15 @@ impl PaneBrowser {
     pub(super) fn clear_attachment_preview(&self) {
         self.view.set_chat_preview(ChatPreview::default());
         self.runtime.borrow_mut().cancel_chat_attachment();
-        let changed = self
-            .remotes
-            .try_borrow()
-            .ok()
-            .and_then(|remotes| remotes.selected())
-            .is_some_and(|catalog| catalog.chat.images.set_preview(None).0);
+        let changed = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            catalog.chat.images.set_preview(None).0
+        };
         if changed {
             self.publish_chat_images();
         }
@@ -1245,11 +1256,12 @@ impl PaneBrowser {
             return;
         };
         let key = Key::full(&target.post, &target.attachment);
-        self.view.set_viewer_post(target.post.as_str().into());
-        self.view
-            .set_viewer_attachment(target.attachment.as_str().into());
-        self.view.set_viewer_title(target.title().into());
-        self.view.set_viewer_fallback(target.fallback().into());
+        self.view.invoke_set_viewer_content(
+            target.post.as_str().into(),
+            target.attachment.as_str().into(),
+            target.title().into(),
+            target.fallback().into(),
+        );
         let (_, requests) = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
@@ -1259,7 +1271,7 @@ impl PaneBrowser {
             };
             catalog.chat.images.set_viewer(Some(key))
         };
-        self.view.set_viewer_open(true);
+        self.view.invoke_set_viewer_open(true);
         self.publish_chat_images();
         self.launch_image_requests(requests);
     }
@@ -1267,21 +1279,22 @@ impl PaneBrowser {
     fn close_chat_image(&self) {
         // Keep the viewer identity and image through the Back animation. The
         // settled callback clears them after the outgoing paint has finished.
-        self.view.set_viewer_open(false);
+        self.view.invoke_set_viewer_open(false);
     }
 
     fn finish_chat_image_close(&self) {
-        self.view.set_viewer_open(false);
-        self.view.set_viewer_post("".into());
-        self.view.set_viewer_attachment("".into());
-        self.view.set_viewer_title("".into());
-        self.view.set_viewer_fallback("".into());
-        let changed = self
-            .remotes
-            .try_borrow()
-            .ok()
-            .and_then(|remotes| remotes.selected())
-            .is_some_and(|catalog| catalog.chat.images.set_viewer(None).0);
+        self.view.invoke_set_viewer_open(false);
+        self.view
+            .invoke_set_viewer_content("".into(), "".into(), "".into(), "".into());
+        let changed = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            catalog.chat.images.set_viewer(None).0
+        };
         if changed {
             self.publish_chat_images();
         }
