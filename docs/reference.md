@@ -972,8 +972,10 @@ through 1 GiB inclusive, not URLs or symlink sources. It stages a snapshot
 under channel access controls and returns `attachment.id`. Include that ID in
 `channel_post.attachments` for the same channel. Use a shared workspace
 channel; direct channels do not support attachment transfers.
-For an inline PNG illustration, put `![description](attachment:ATTACHMENT_ID)`
-in the Markdown body and include that same ID in `channel_post.attachments`.
+Leave bulk screenshots and deliverables as attachments. To show a requested
+image or a PNG that directly illustrates the message, put
+`![description](attachment:ATTACHMENT_ID)` in the Markdown body and include
+that same ID in `channel_post.attachments`.
 The image appears at that point in the answer. All attachment cards and their
 usual file actions stay at the bottom of the message. References resolve only
 against that post's attachments. Other image sources remain inert alt text.
