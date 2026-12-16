@@ -334,6 +334,14 @@ pub(super) struct DisplayedWindow {
     focused: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Zoom {
+    workspace: String,
+    window: String,
+    pane: String,
+    layout: LayoutNode,
+}
+
 pub struct Controller {
     pub workspace: Option<String>,
     pub window: Option<String>,
@@ -347,6 +355,7 @@ pub struct Controller {
     /// Provenance of this controller's owner; never used to route another group.
     pub remote: Option<(String, String)>,
     pub(crate) session_spinner: char,
+    zoom: Option<Zoom>,
 }
 impl Controller {
     pub fn new(registry: &RegistrySnapshot) -> Self {
@@ -377,6 +386,7 @@ impl Controller {
             sidebar: Sidebar::default(),
             remote: None,
             session_spinner: ' ',
+            zoom: None,
         };
         state.reconcile(registry);
         state
@@ -466,6 +476,18 @@ impl Controller {
         if let (Some(window), Some(pane)) = (&self.window, &self.focused) {
             self.remembered.insert(window.clone(), pane.clone());
         }
+        let keep_zoom = self.zoom.as_ref().is_some_and(|zoom| {
+            self.workspace.as_deref() == Some(zoom.workspace.as_str())
+                && self.window.as_deref() == Some(zoom.window.as_str())
+                && self.focused.as_deref() == Some(zoom.pane.as_str())
+                && self
+                    .current_window(registry)
+                    .and_then(|window| window.layout.as_ref())
+                    == Some(&zoom.layout)
+        });
+        if !keep_zoom {
+            self.zoom = None;
+        }
         self.sidebar.reconcile(
             registry,
             self.workspace.as_deref(),
@@ -474,10 +496,68 @@ impl Controller {
         );
     }
     pub fn focus(&mut self, pane: String) {
+        if self.focused.as_deref() != Some(pane.as_str()) {
+            self.zoom = None;
+        }
         self.focused = Some(pane.clone());
         if let Some(window) = &self.window {
             self.remembered.insert(window.clone(), pane);
         }
+    }
+
+    /// Focused pane displayed over the whole window, if any.
+    pub(crate) fn zoom_pane(&self) -> Option<&str> {
+        self.zoom.as_ref().map(|zoom| zoom.pane.as_str())
+    }
+
+    /// Whether the zoomed presentation is currently active.
+    pub(crate) fn zoomed(&self) -> bool {
+        self.zoom.is_some()
+    }
+
+    /// Drop the local zoom presentation without changing the authoritative layout.
+    pub(crate) fn clear_zoom(&mut self) {
+        self.zoom = None;
+    }
+
+    /// Whether the focused pane can toggle zoom, including unzooming an active pane.
+    pub(crate) fn can_toggle_zoom(&self, registry: &RegistrySnapshot) -> bool {
+        if self.zoom.is_some() {
+            return true;
+        }
+        let Some(window) = self.current_window(registry) else {
+            return false;
+        };
+        let Some(pane) = self.focused.as_deref() else {
+            return false;
+        };
+        zoomable_layout(window.layout.as_ref(), pane)
+    }
+
+    /// Toggle the focused pane between full-window presentation and the backend layout.
+    /// Returns `false` when a single pane already fills the window.
+    pub(crate) fn toggle_zoom(&mut self, registry: &RegistrySnapshot) -> bool {
+        if self.zoom.take().is_some() {
+            return true;
+        }
+        let Some(window) = self.current_window(registry) else {
+            return false;
+        };
+        let (Some(workspace), Some(pane)) = (self.workspace.as_ref(), self.focused.as_ref()) else {
+            return false;
+        };
+        let Some(layout) = window.layout.as_ref().filter(|layout| {
+            matches!(layout, LayoutNode::Split { .. }) && contains_leaf(Some(layout), pane)
+        }) else {
+            return false;
+        };
+        self.zoom = Some(Zoom {
+            workspace: workspace.clone(),
+            window: window.id.clone(),
+            pane: pane.clone(),
+            layout: layout.clone(),
+        });
+        true
     }
     pub fn switch(&mut self, id: String, registry: &RegistrySnapshot) {
         if self.workspace.as_ref() != Some(&id) {
@@ -533,6 +613,9 @@ impl Controller {
     }
     pub fn cancel(&mut self) {
         if let Some(form) = self.form.take() {
+            if self.focused.as_deref() != form.restore.as_deref() {
+                self.zoom = None;
+            }
             self.focused = form.restore;
         }
     }
@@ -556,6 +639,13 @@ fn initial_window<'a>(workspace: &'a Workspace, registry: &RegistrySnapshot) -> 
         .iter()
         .find(|window| has_running_projection(window.layout.as_ref(), registry))
         .or_else(|| workspace.windows.first())
+}
+
+/// Whether this layout has another pane to hide while zooming `pane`.
+pub(crate) fn zoomable_layout(layout: Option<&LayoutNode>, pane: &str) -> bool {
+    layout.is_some_and(|layout| {
+        matches!(layout, LayoutNode::Split { .. }) && contains_leaf(Some(layout), pane)
+    })
 }
 
 pub(super) fn contains_leaf(layout: Option<&LayoutNode>, pane: &str) -> bool {
@@ -1062,6 +1152,20 @@ pub(crate) fn tree_popup_target(
     }
 }
 
+fn zoom_label(
+    state: &Controller,
+    rects: &[(String, Rect)],
+    pane_graphics: &[Rect],
+) -> Option<(Rect, &'static str)> {
+    let pane = state.zoom_pane()?;
+    let (_, rect) = rects.iter().find(|(id, _)| id == pane)?;
+    // Ready raised material is the fancy zoom cue; plain/fallback borders keep
+    // the text badge instead of reserving a title band over the material.
+    (!pane_graphics.contains(rect))
+        .then(|| bkpr_tui_framework::window::zoom_label(*rect))
+        .flatten()
+}
+
 pub struct ChromeContext<'a> {
     pub size: Size,
     pub state: &'a Controller,
@@ -1500,6 +1604,7 @@ fn render_chrome(
     let ChromeContext {
         size,
         state,
+        rects,
         pane_graphics,
         guide_rows,
         ..
@@ -1656,6 +1761,9 @@ fn render_chrome(
         }
     }
     bkpr_tui_framework::window::tiled_border_rows(size, &inactive, active, &mut lines);
+    if let Some((rect, label)) = zoom_label(state, rects, pane_graphics) {
+        lines.push((rect, label.to_owned(), false));
+    }
     surface.paint(size, lines, Some(cursor));
 }
 
@@ -1676,6 +1784,7 @@ pub(crate) fn theme_tree_chrome(
         active,
     } = context;
     let ChromeContext {
+        state,
         rects,
         pane_graphics,
         guide_rows,
@@ -2060,6 +2169,12 @@ pub(crate) fn theme_tree_chrome(
                     }),
             );
         }
+    }
+    if let Some((rect, _)) = zoom_label(state, rects, pane_graphics) {
+        spans.push(RoleSpan {
+            rect,
+            role: Role::Warning,
+        });
     }
     for project in projects {
         let (role, foreground) = palette.ink(project.slot, muted);
@@ -5077,5 +5192,174 @@ mod tests {
                 .any(|cell| cell.text != " " && cell.style.inverse)
         );
         assert_eq!(surface.frame.rows[row].cells[1].text, " ");
+    }
+
+    fn zoom_registry() -> (RegistrySnapshot, LayoutNode) {
+        let (pane, _) = capture_fixture();
+        let mut second = pane.clone();
+        second.id = "second".into();
+        let layout = LayoutNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(leaf(&pane.id)),
+            second: Box::new(leaf("second")),
+        };
+        let registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
+            revision: 1,
+            workspaces: vec![Workspace {
+                id: "work".into(),
+                name: "Work".into(),
+                revision: 1,
+                windows: vec![Window {
+                    id: "work-window".into(),
+                    name: "Window".into(),
+                    revision: 1,
+                    layout: Some(layout.clone()),
+                }],
+            }],
+            panes: vec![pane, second],
+        };
+        (registry, layout)
+    }
+
+    #[test]
+    fn zoom_is_local_and_ends_on_focus_close_or_external_layout_change() {
+        let (registry, layout) = zoom_registry();
+        let mut state = Controller::new(&registry);
+        assert_eq!(state.focused.as_deref(), Some("pane"));
+        assert!(state.can_toggle_zoom(&registry));
+        assert!(state.toggle_zoom(&registry));
+        assert_eq!(state.zoom_pane(), Some("pane"));
+        assert!(state.zoomed());
+        assert_eq!(
+            serde_json::to_value(&registry).unwrap()["workspaces"][0]["windows"][0]["layout"],
+            serde_json::to_value(&layout).unwrap()
+        );
+        assert!(state.toggle_zoom(&registry));
+        assert_eq!(state.zoom_pane(), None);
+
+        assert!(state.toggle_zoom(&registry));
+        state.focus("second".into());
+        assert_eq!(state.zoom_pane(), None);
+        state.focus("pane".into());
+        assert!(state.toggle_zoom(&registry));
+        state.cycle_pane(&registry);
+        assert_eq!(state.zoom_pane(), None);
+        state.focus("pane".into());
+        assert!(state.toggle_zoom(&registry));
+        state.switch_window("work-window".into(), &registry);
+        assert_eq!(state.zoom_pane(), Some("pane"));
+
+        let mut changed = registry.clone();
+        changed.workspaces[0].windows[0].revision += 1;
+        if let Some(LayoutNode::Split { ratio, .. }) = &mut changed.workspaces[0].windows[0].layout
+        {
+            *ratio = 700;
+        }
+        state.reconcile(&changed);
+        assert_eq!(state.zoom_pane(), None);
+
+        state.focus("pane".into());
+        assert!(state.toggle_zoom(&changed));
+        let mut closed = changed.clone();
+        closed.panes.retain(|pane| pane.id != "pane");
+        closed.workspaces[0].windows[0].revision += 1;
+        closed.workspaces[0].windows[0].layout = Some(leaf("second"));
+        state.reconcile(&closed);
+        assert_eq!(state.zoom_pane(), None);
+        assert_eq!(state.focused.as_deref(), Some("second"));
+        assert!(!state.can_toggle_zoom(&closed));
+        assert!(!state.toggle_zoom(&closed));
+    }
+
+    #[test]
+    fn zoom_badge_is_visible_in_plain_and_fallback_chrome_and_replaced_by_raised_material() {
+        let (registry, _) = zoom_registry();
+        let mut state = Controller::new(&registry);
+        assert!(state.toggle_zoom(&registry));
+        let size = capture_surface().frame.size;
+        let (_, area) = screen_geometry(size, state.sidebar.preferred_columns);
+        let rects = vec![("pane".into(), area)];
+        let label_row = |surface: &UiSurface| {
+            surface.frame.rows[usize::from(area.y)].cells
+                [usize::from(area.x + 1)..usize::from(area.x + 7)]
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+        for (pane_graphics, material_ready) in
+            [(&[][..], false), (std::slice::from_ref(&area), true)]
+        {
+            let mut surface = capture_surface();
+            let context = || FixtureChrome {
+                size,
+                state: &state,
+                registry: &registry,
+                rects: &rects,
+                pane_graphics,
+                guide_rows: 0,
+                sidebar_popup: None,
+            };
+            paint_fixture(
+                &mut surface,
+                context(),
+                |_| None,
+                |_| None,
+                |_| None,
+                &mut Vec::new(),
+            );
+            let mut theme = Theme::default();
+            crate::appearance::update_theme(&mut theme, &Default::default());
+            style_fixture(
+                &mut surface,
+                &theme,
+                context(),
+                |_| None,
+                &ProjectPalette::default(),
+                &[],
+                &mut Vec::new(),
+            );
+            let row = &surface.frame.rows[usize::from(area.y)];
+            if material_ready {
+                assert!(
+                    label_row(&surface).trim().is_empty(),
+                    "raised fancy material replaces the border and ZOOM label"
+                );
+                assert_ne!(
+                    row.cells[usize::from(area.x + 2)].style.foreground_source,
+                    theme.ink(Role::Warning, false)
+                );
+                assert!(
+                    row.cells[usize::from(area.x)].text.trim().is_empty(),
+                    "fancy material replaces the border glyphs"
+                );
+            } else {
+                assert_eq!(label_row(&surface), " ZOOM ");
+                assert_eq!(
+                    row.cells[usize::from(area.x + 2)].style.foreground_source,
+                    theme.ink(Role::Warning, false)
+                );
+            }
+        }
+        assert!(state.toggle_zoom(&registry));
+        let mut unzoomed = capture_surface();
+        paint_fixture(
+            &mut unzoomed,
+            FixtureChrome {
+                size,
+                state: &state,
+                registry: &registry,
+                rects: &rects,
+                pane_graphics: &[],
+                guide_rows: 0,
+                sidebar_popup: None,
+            },
+            |_| None,
+            |_| None,
+            |_| None,
+            &mut Vec::new(),
+        );
+        assert_eq!(label_row(&unzoomed), "──────");
     }
 }

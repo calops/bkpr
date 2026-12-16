@@ -54,6 +54,7 @@ fn cached_input_failure_is_one_episode_but_distinct_receipts_are_not_coalesced()
         lane: updates::InputLane::Commands,
         stopped: true,
         unknown_outcome: true,
+        capacity: false,
         not_dispatched: 0,
         error: "fixture receipt ended before a result".into(),
     };

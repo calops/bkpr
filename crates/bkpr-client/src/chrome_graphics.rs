@@ -104,6 +104,22 @@ impl PaneGeometry {
         }
     }
 
+    fn geometry(
+        &self,
+        index: usize,
+        inset: Option<[u32; 2]>,
+    ) -> Option<(Rect, DecorationGeometry)> {
+        let (&rect, &geometry) = self.rects.get(index).zip(self.placements.get(index))?;
+        if rect.width < 3 || rect.height < 3 {
+            return None;
+        }
+        let geometry = match inset {
+            Some(inset) => inset_geometry(geometry, inset)?,
+            None => geometry,
+        };
+        Some((rect, geometry))
+    }
+
     fn place(
         &self,
         graphics: &SvgGraphics,
@@ -113,17 +129,30 @@ impl PaneGeometry {
         style: DecorationStyle,
         exclusions: &[Rect],
     ) -> bool {
-        let Some((&rect, &geometry)) = self.rects.get(index).zip(self.placements.get(index)) else {
+        let Some((rect, geometry)) = self.geometry(index, None) else {
             return false;
         };
-        rect.width >= 3
-            && rect.height >= 3
-            && graphics
-                .decorate_window_with_geometry(frame, rect, style, base, exclusions, geometry)
+        graphics.decorate_window_with_geometry(frame, rect, style, base, exclusions, geometry)
     }
 }
 
+fn inset_geometry(geometry: DecorationGeometry, inset: [u32; 2]) -> Option<DecorationGeometry> {
+    let [ix, iy] = inset.map(i64::from);
+    let [left, top, right, bottom] = geometry.bounds_px;
+    let bounds_px = [
+        left.checked_add(ix)?,
+        top.checked_add(iy)?,
+        right.checked_sub(ix)?,
+        bottom.checked_sub(iy)?,
+    ];
+    (bounds_px[0] < bounds_px[2] && bounds_px[1] < bounds_px[3]).then_some(DecorationGeometry {
+        bounds_px,
+        ..geometry
+    })
+}
+
 const NATIVE_PANE: usize = 0;
+const RAISED_PANE: usize = 1;
 const SIDEBAR_EDGE_PANE: usize = 11;
 const CHAT_PANE: usize = 12;
 const CYAN_PANE: usize = 13;
@@ -448,6 +477,7 @@ impl ChromeGraphics {
         index: usize,
         base: u32,
         transparent_left_gutter: bool,
+        exclusions: &[Rect],
     ) -> bool {
         let Some(styles) = self.1.as_ref() else {
             return false;
@@ -461,7 +491,40 @@ impl ChromeGraphics {
             && self
                 .3
                 .workspace
-                .place(&self.0, frame, index, base, style, &[])
+                .place(&self.0, frame, index, base, style, exclusions)
+    }
+
+    /// Paint a pane with the shared raised popup material, inset to the same
+    /// contour as recessed panes so the bevel hugs the content. The pane rect,
+    /// clip, terminal cells and hit geometry are unchanged; callers exclude the
+    /// native content rectangle so only the frame/padding band is decorated.
+    pub(crate) fn decorate_raised_pane(
+        &self,
+        frame: &mut Frame,
+        rect: Rect,
+        index: usize,
+        base: u32,
+        exclusions: &[Rect],
+    ) -> bool {
+        let Some(styles) = self.1.as_ref() else {
+            return false;
+        };
+        let Some((cached, geometry)) = self
+            .3
+            .workspace
+            .geometry(index, Some(styles[NATIVE_PANE].inset_px))
+        else {
+            return false;
+        };
+        cached == rect
+            && self.0.decorate_window_with_geometry(
+                frame,
+                rect,
+                styles[RAISED_PANE],
+                base,
+                exclusions,
+                geometry,
+            )
     }
 
     /// Paint the tiled sections in the native graphics frame, beneath any overlays.
@@ -716,6 +779,126 @@ impl ChromeGraphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raised_pane_reuses_shared_material_without_moving_cells_or_content() {
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        let size = Size {
+            cols: 48,
+            rows: 14,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let rect = Rect {
+            x: 5,
+            y: 2,
+            width: 32,
+            height: 9,
+        };
+        let body = Rect {
+            x: 7,
+            y: 3,
+            width: 28,
+            height: 7,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        chrome.prepare_panes(size, std::iter::once(rect));
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(chrome.drain().unwrap());
+
+        let mut raised = bkpr_tui_framework::blank(size);
+        bkpr_tui_framework::text(&mut raised, 9, 5, "native terminal content", false);
+        let original = raised.clone();
+        assert!(chrome.decorate_raised_pane(&mut raised, rect, 0, 64, &[body]));
+        assert_eq!(raised.rows, original.rows);
+        assert_eq!(raised.cursor, original.cursor);
+        assert_eq!(raised.images.len(), 1);
+
+        let pixel_bounds = |rect: Rect| {
+            [
+                i64::from(rect.x) * 10,
+                i64::from(rect.y) * 20,
+                i64::from(rect.x + rect.width) * 10,
+                i64::from(rect.y + rect.height) * 20,
+            ]
+        };
+        let bounds = |placement: &bkpr_protocol::Placement| {
+            let left = i64::from(placement.col) * 10 + i64::from(placement.offset_x);
+            let top = i64::from(placement.row) * 20 + i64::from(placement.offset_y);
+            [
+                left,
+                top,
+                left + i64::from(placement.width),
+                top + i64::from(placement.height),
+            ]
+        };
+        let pane = pixel_bounds(rect);
+        let body_px = pixel_bounds(body);
+        for placement in &raised.placements {
+            let [left, top, right, bottom] = bounds(placement);
+            assert!(
+                left >= pane[0] && top >= pane[1] && right <= pane[2] && bottom <= pane[3],
+                "raised halo must stay clipped to the pane rect: {placement:?}"
+            );
+            assert!(
+                right <= body_px[0]
+                    || left >= body_px[2]
+                    || bottom <= body_px[1]
+                    || top >= body_px[3],
+                "raised material covers native content: {placement:?}"
+            );
+        }
+        assert!(
+            raised.placements.iter().any(|placement| {
+                let [left, top, right, bottom] = bounds(placement);
+                left < body_px[0] || top < body_px[1] || right > body_px[2] || bottom > body_px[3]
+            }),
+            "raised material should occupy the frame/padding band"
+        );
+        let geometry = chrome.3.workspace.placements[0];
+        let reference_geometry = DecorationGeometry {
+            bounds_px: [60, 50, 360, 210],
+            clip_px: geometry.clip_px,
+        };
+        let mut reference = bkpr_tui_framework::blank(size);
+        bkpr_tui_framework::text(&mut reference, 9, 5, "native terminal content", false);
+        assert!(chrome.decorate_window_with_geometry(
+            &mut reference,
+            rect,
+            true,
+            64,
+            &[body],
+            reference_geometry,
+        ));
+        assert_eq!(raised.placements, reference.placements);
+
+        let mut recessed = bkpr_tui_framework::blank(size);
+        assert!(chrome.decorate_pane(&mut recessed, rect, 0, 64, false, &[body]));
+        assert!(!std::sync::Arc::ptr_eq(
+            &raised.images[0],
+            &recessed.images[0]
+        ));
+
+        chrome.set_enabled(false);
+        chrome.prepare(&host, size, &[]);
+        let mut plain = bkpr_tui_framework::blank(size);
+        let plain_original = plain.clone();
+        assert!(!chrome.decorate_raised_pane(&mut plain, rect, 0, 64, &[body]));
+        assert_eq!(plain, plain_original);
+    }
 
     #[test]
     fn usage_popup_renders_the_prepared_shared_guide_chrome() {
@@ -976,7 +1159,7 @@ mod tests {
             markers.push((artwork, frame, effects, original, image));
         }
         let mut rich = bkpr_tui_framework::blank(size);
-        assert!(chrome.decorate_pane(&mut rich, rect, 0, 64, false));
+        assert!(chrome.decorate_pane(&mut rich, rect, 0, 64, false, &[]));
         for raised in [false, true] {
             assert!(chrome.decorate_window_in_clipped(&mut rich, rect, raised, 128, &[]));
             assert!(chrome.decorate_window_with_geometry(
@@ -1040,7 +1223,14 @@ mod tests {
         let mut native = bkpr_tui_framework::graphics_frame(size);
         chrome.prepare_panes(size, absolute.into_iter());
         for (index, rect) in absolute.into_iter().enumerate() {
-            assert!(chrome.decorate_pane(&mut native, rect, index, 1 + index as u32 * 64, false));
+            assert!(chrome.decorate_pane(
+                &mut native,
+                rect,
+                index,
+                1 + index as u32 * 64,
+                false,
+                &[]
+            ));
         }
         assert_eq!(chat.images.len(), 1);
         assert_ne!(chat.images[0].pixels, native.images[0].pixels);
@@ -1081,7 +1271,7 @@ mod tests {
         let mut plain = bkpr_tui_framework::blank(size);
         bkpr_tui_framework::text(&mut plain, 1, 1, "retained title and content", false);
         let original = plain.clone();
-        assert!(!chrome.decorate_pane(&mut plain, rect, 0, 64, false));
+        assert!(!chrome.decorate_pane(&mut plain, rect, 0, 64, false, &[]));
         assert_eq!(
             chrome.decorate_chat_panes(&mut plain, origin, &sections, 1, &[], [None; 2]),
             0
@@ -1126,7 +1316,7 @@ mod tests {
             ));
             assert!(std::sync::Arc::ptr_eq(image, &effects.images[0]));
         }
-        assert!(chrome.decorate_pane(&mut plain, rect, 0, 64, false));
+        assert!(chrome.decorate_pane(&mut plain, rect, 0, 64, false, &[]));
     }
 
     #[test]
