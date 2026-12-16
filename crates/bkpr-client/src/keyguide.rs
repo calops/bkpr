@@ -2008,6 +2008,7 @@ struct ShortcutHint {
     contexts: u32,
     action: Action,
     chord: Chord<'static>,
+    description: &'static str,
     priority: u8,
 }
 
@@ -2018,6 +2019,7 @@ static SHORTCUT_HINTS: &[ShortcutHint] = &[ShortcutHint {
         key: "Ctrl-b z",
         modifiers: &[],
     },
+    description: "zoom pane",
     priority: 2,
 }];
 
@@ -2115,7 +2117,7 @@ pub fn hints_with(context: Context, supported: impl Fn(Action) -> bool) -> Vec<H
             &mut hints,
             shortcut.action,
             shortcut.chord,
-            shortcut.action.description(context),
+            shortcut.description,
             shortcut.priority,
             None,
         );
@@ -3256,7 +3258,7 @@ mod tests {
                     .any(|member| member.action == A::ToggleZoom)
             })
             .expect("normal hints expose the zoom trigger");
-        assert_eq!(toggle.description, "toggle pane zoom");
+        assert_eq!(toggle.description, "zoom pane");
         assert_eq!(toggle.priority, 2);
         assert_eq!(toggle.members[0].aliases, [plain("Ctrl-b z")]);
         assert!(!normal.iter().any(|hint| {
@@ -3269,7 +3271,7 @@ mod tests {
             normal_guide
                 .expanded
                 .iter()
-                .any(|row| row.contains("Ctrl-b z") && row.contains("toggle pane zoom")),
+                .any(|row| row.contains("Ctrl-b z") && row.contains("zoom pane")),
             "{:?}",
             normal_guide.expanded
         );
@@ -3317,7 +3319,7 @@ mod tests {
             zoomed_guide
                 .expanded
                 .iter()
-                .any(|row| { row.contains("Ctrl-b z") && row.contains("toggle pane zoom") })
+                .any(|row| row.contains("Ctrl-b z") && row.contains("zoom pane"))
         );
 
         let escape = event("Escape", "", 0, KeyAction::Press);

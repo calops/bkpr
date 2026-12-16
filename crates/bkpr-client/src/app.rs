@@ -16581,7 +16581,7 @@ pub(super) mod tests {
         let normal_rows = app.guide.content.expanded.len();
         let normal = app.guide.content.expanded.join("\n");
         assert!(
-            normal.contains("Ctrl-b z") && normal.contains("toggle pane zoom"),
+            normal.contains("Ctrl-b z") && normal.contains("zoom pane"),
             "{normal}"
         );
         assert!(!normal.contains("exit zoom"), "{normal}");
@@ -16597,7 +16597,7 @@ pub(super) mod tests {
             "{zoomed}"
         );
         assert!(
-            zoomed.contains("Ctrl-b z") && zoomed.contains("toggle pane zoom"),
+            zoomed.contains("Ctrl-b z") && zoomed.contains("zoom pane"),
             "{zoomed}"
         );
         assert!(
