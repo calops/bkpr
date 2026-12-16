@@ -29,6 +29,7 @@ const SPOOL_QUEUE_CHUNKS: usize = 128;
 const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_SUFFIX_EDITS: usize = 1024;
+const LOST_SUFFIX: &str = "Draft changed; input queued after clipboard paste was not applied";
 const REQUEST_PREFIX: &str = "composer_paste_";
 pub(super) const JOB_PREFIX: &str = "composer-paste:";
 
@@ -217,6 +218,19 @@ impl Capture {
         )
     }
 
+    fn edits_waiting(&self) -> bool {
+        self.awaits_text() || !self.suffix.is_empty()
+    }
+
+    fn should_defer(&self, edit: &ComposerEdit<'_>) -> bool {
+        // Inserts at the anchor can stay visible while the MIME is unknown.
+        // An edit or movement needs the preceding content, and later inserts
+        // must not overtake it.
+        self.edits_waiting()
+            || matches!(self.phase, Phase::Listing(_))
+                && !matches!(edit, ComposerEdit::Insert(..) | ComposerEdit::Paste(_))
+    }
+
     fn can_defer(&self, bytes: usize) -> bool {
         self.suffix.len() < MAX_SUFFIX_EDITS && bytes <= MAX_INPUT_BYTES - self.suffix_bytes
     }
@@ -342,11 +356,22 @@ impl App {
             self.cancel_composer_paste(Some("Clipboard format unsupported; use Attach files"));
             return;
         };
-        if format != Format::Text && !self.chat.draft_has_file_slot(&capture.target) {
-            self.cancel_composer_paste(Some(
-                "This draft is full; remove an attachment before pasting files",
-            ));
-            return;
+        if format != Format::Text {
+            // File content is staged independently at the tracked anchor. Now
+            // that no text will be inserted first, release the ordered edits.
+            capture.suffix_bytes = 0;
+            let edits = std::mem::take(&mut capture.suffix);
+            if !self.chat.apply_composer_edits(&capture.target, edits) {
+                self.cancel_composer_paste(None);
+                self.notify(LOST_SUFFIX.into());
+                return;
+            }
+            if !self.chat.draft_has_file_slot(&capture.target) {
+                self.cancel_composer_paste(Some(
+                    "This draft is full; remove an attachment before pasting files",
+                ));
+                return;
+            }
         }
         mimes.clear();
         mimes.push(mime.clone());
@@ -606,9 +631,7 @@ impl App {
                 .chat
                 .apply_composer_edits(&capture.target, capture.suffix)
             {
-                self.notify(
-                    "Draft changed; input queued after clipboard paste was not applied".into(),
-                );
+                self.notify(LOST_SUFFIX.into());
             }
             capture.cancel.cancel();
             self.chat.end_stage(&capture.target);
@@ -624,23 +647,14 @@ impl App {
         event: &termwiz::input::MouseEvent,
         button: bkpr_protocol::MouseButton,
     ) -> bool {
-        if !self.composer_edits_waiting() {
+        if !self.current_composer_capture().is_some_and(|capture| {
+            matches!(capture.phase, Phase::Listing(_)) || capture.edits_waiting()
+        }) {
             return false;
         }
-        let Some(edit) =
-            self.chat
-                .composer_scroll_edit(event.x, event.y, button, self.options.read_only)
-        else {
-            return false;
-        };
-        let capture = self.composer_paste.as_mut().unwrap();
-        if capture.can_defer(edit.byte_len()) {
-            capture.defer(edit);
-            true
-        } else {
-            self.release_full_composer_suffix();
-            false
-        }
+        self.chat
+            .composer_scroll_edit(event.x, event.y, button, self.options.read_only)
+            .is_some_and(|edit| self.defer_composer_edit(edit))
     }
 
     pub(super) fn composer_paste_key(&mut self, event: &KeyEvent) -> bool {
@@ -670,33 +684,43 @@ impl App {
             }
             return true;
         }
-        if self.composer_edits_waiting() {
-            if self.chat.context() == KeyContext::Chat
-                && keyguide::lookup(KeyContext::Chat, event) == Some(Action::Chat(ChatAction::Send))
-            {
-                self.notify("Finish or cancel the pending paste before sending".into());
-                return true;
-            }
-            let Some(edit) = self.chat.composer_input_edit(event, self.options.read_only) else {
-                return false;
-            };
-            let capture = self.composer_paste.as_mut().unwrap();
-            if capture.can_defer(edit.byte_len()) {
-                capture.defer(edit);
-                return true;
-            }
-            self.release_full_composer_suffix();
+        let Some(capture) = self.current_composer_capture() else {
+            return false;
+        };
+        if capture.edits_waiting()
+            && self.chat.context() == KeyContext::Chat
+            && keyguide::lookup(KeyContext::Chat, event) == Some(Action::Chat(ChatAction::Send))
+        {
+            self.notify("Finish or cancel the pending paste before sending".into());
+            return true;
         }
-        false
+        let Some(edit) = self.chat.composer_input_edit(event, self.options.read_only) else {
+            return false;
+        };
+        capture.should_defer(&edit) && self.defer_composer_edit(edit)
+    }
+
+    fn current_composer_capture(&self) -> Option<&Capture> {
+        self.composer_paste.as_ref().filter(|capture| {
+            self.chat
+                .is_current_draft_target(&capture.target, self.options.read_only)
+        })
     }
 
     pub(super) fn composer_edits_waiting(&self) -> bool {
-        self.composer_paste.as_ref().is_some_and(|capture| {
-            capture.awaits_text()
-                && self
-                    .chat
-                    .is_current_draft_target(&capture.target, self.options.read_only)
-        })
+        self.current_composer_capture()
+            .is_some_and(Capture::edits_waiting)
+    }
+
+    fn defer_composer_edit(&mut self, edit: ComposerEdit<'_>) -> bool {
+        let capture = self.composer_paste.as_mut().unwrap();
+        if capture.can_defer(edit.byte_len()) {
+            capture.defer(edit);
+            true
+        } else {
+            self.release_full_composer_suffix();
+            false
+        }
     }
 
     pub(super) fn defer_composer_text(&mut self, text: String) -> Option<String> {
@@ -988,6 +1012,33 @@ mod tests {
     }
 
     #[test]
+    fn listing_phase_backspace_erases_the_paste_not_the_preceding_draft_text() {
+        let (mut app, channel, _) = composer();
+        app.chat.paste("abc", false);
+        start_offer(&mut app);
+        app.key(key("Backspace"), &mut io::sink(), size(), &[])
+            .unwrap();
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        finish_read(&mut app, TEXT, "WA==");
+        assert_eq!(posted_text(&mut app, &channel), "abc");
+    }
+
+    #[test]
+    fn lifting_the_listing_fence_keeps_backspace_cursor_motion_and_typing_in_order() {
+        let (mut app, channel, _) = composer();
+        app.chat.paste("abc", false);
+        start_offer(&mut app);
+        let mut typed = key("KeyY");
+        typed.text = "Y".into();
+        for event in [key("Backspace"), key("ArrowLeft"), typed] {
+            app.key(event, &mut io::sink(), size(), &[]).unwrap();
+        }
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        finish_read(&mut app, TEXT, "WA==");
+        assert_eq!(posted_text(&mut app, &channel), "abYc");
+    }
+
+    #[test]
     fn composer_paste_wheel_waits_for_pending_paste_text() {
         let (mut app, channel, _) = composer();
         let draft = "line\n".repeat(12);
@@ -1134,19 +1185,23 @@ mod tests {
         start_offer(&mut app);
         type_key(&mut app, "A");
         assert!(surface(&mut app).contains("Before A"));
+        for event in [key("Backspace"), key("ArrowLeft"), key("ArrowRight")] {
+            app.key(event, &mut io::sink(), size, &[]).unwrap();
+        }
+        type_key(&mut app, "D");
         let png = "aW1hZ2UvcG5n";
         assert!(!finish_offer(&mut app, png).is_empty());
         type_key(&mut app, "B");
-        assert!(surface(&mut app).contains("Before AB"));
+        assert!(surface(&mut app).contains("Before DB"));
         finish_read(&mut app, png, "AAECAw==");
         type_key(&mut app, "C");
-        assert!(surface(&mut app).contains("Before ABC"));
+        assert!(surface(&mut app).contains("Before DBC"));
         let jobs = std::mem::replace(&mut app.jobs, jobs::Scope::new(1).unwrap());
         for receipt in jobs.finish().unwrap() {
             app.complete_composer_paste(receipt);
         }
         let visible = surface(&mut app);
-        assert!(visible.contains("Before [Image 1]ABC"), "{visible}");
+        assert!(visible.contains("Before [Image 1]DBC"), "{visible}");
         assert!(visible.contains("clipboard.png"), "{visible}");
     }
 

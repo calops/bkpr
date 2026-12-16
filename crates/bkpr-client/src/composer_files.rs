@@ -73,6 +73,12 @@ impl DraftFile {
     pub(super) fn name(&self) -> &str {
         &self.0.name
     }
+
+    /// Retained media type used for upload and presentation.
+    pub(super) fn mime(&self) -> &str {
+        &self.0.mime
+    }
+
     pub(super) fn attachment_kind(&self) -> bkpr_protocol::channels::AttachmentKind {
         use bkpr_protocol::channels::AttachmentKind;
         if self

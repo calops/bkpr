@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
 mod chat_markdown;
-pub use chat_markdown::{chat_markdown, chat_markdown_with_attachments};
+pub use chat_markdown::{AttachmentCaption, chat_markdown, chat_markdown_with_attachments};
 mod usage;
 pub use usage::{UsageProjection, usage_projection};
 mod recording;

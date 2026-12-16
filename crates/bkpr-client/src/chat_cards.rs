@@ -4,8 +4,7 @@ use super::{Chat, CopyAction, Hit, Paint, chat_images};
 use crate::attachment_desktop;
 use bkpr_protocol::channels::*;
 use bkpr_tui_framework::{Rect, Theme, tile};
-use devicons::{File, FileIcon, icon_for_file};
-use std::{path::Path, sync::LazyLock};
+use std::sync::LazyLock;
 
 impl CopyAction {
     pub(in crate::app::chat) const fn button(self) -> tile::Action {
@@ -38,10 +37,11 @@ const OPEN: tile::Action = tile::Action {
     enabled: true,
 };
 
+/// Prepare the card and the matching glyph for inline references.
 pub(super) fn file_label(
     copy: CopyAction,
     attachment: &AttachmentDescriptor,
-) -> tile::Content<'static> {
+) -> (tile::Content<'static>, char) {
     let file = attachment.file.as_ref();
     let (name, mime) = file.map_or_else(
         || {
@@ -62,7 +62,7 @@ pub(super) fn file_label(
         display_label(mime.as_bytes()),
         FileSize(attachment.byte_len).to_string(),
     ];
-    tile::Content::new(lines, copy.actions(), icon)
+    (tile::Content::new(lines, copy.actions(), icon), icon.glyph)
 }
 
 struct FileSize(u32);
@@ -84,79 +84,12 @@ impl std::fmt::Display for FileSize {
     }
 }
 
-fn file_icon(name: &str, mime: &str) -> tile::Icon {
-    if let Some(icon) = catalog_icon(name) {
-        let color = icon
-            .color
-            .strip_prefix('#')
-            .filter(|hex| hex.len() == 6)
-            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .map(|rgb| {
-                let [_, r, g, b] = rgb.to_be_bytes();
-                [r, g, b]
-            });
-        return tile::Icon {
-            glyph: icon.icon,
-            color,
-        };
-    }
+/// Resolve the catalog or MIME icon for both cards and captions.
+pub(super) fn file_icon(name: &str, mime: &str) -> tile::Icon {
+    let icon = bkpr_file_icons::resolve(name, mime);
     tile::Icon {
-        glyph: mime_icon(mime),
-        color: None,
-    }
-}
-
-fn catalog_icon(name: &str) -> Option<FileIcon> {
-    fn lookup(key: &str) -> Option<FileIcon> {
-        static MISS: LazyLock<FileIcon> = LazyLock::new(|| icon_for_file(File::new("/"), &None));
-        // devicons 0.6.13 looks up the public name first. On a miss, the fixed
-        // trailing slash short-circuits its directory check before any I/O.
-        let mut file = File::new("/");
-        file.name = key;
-        let icon = icon_for_file(file, &None);
-        (icon != *MISS).then_some(icon)
-    }
-
-    let basename = Path::new(name).file_name()?.to_str()?;
-    lookup(basename).or_else(|| {
-        let (_, ext) = basename.rsplit_once('.')?;
-        if ext.is_empty() {
-            return None;
-        }
-        lookup(ext).or_else(|| {
-            if !ext.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                return None;
-            }
-            let mut lowercase = [0; MAX_ALT_TEXT_BYTES];
-            let lowercase = lowercase.get_mut(..ext.len())?;
-            lowercase.copy_from_slice(ext.as_bytes());
-            lowercase.make_ascii_lowercase();
-            lookup(std::str::from_utf8(lowercase).ok()?)
-        })
-    })
-}
-
-fn mime_icon(mime: &str) -> char {
-    let essence = mime.split(';').next().unwrap_or(mime).trim();
-    let family = essence.split_once('/').map_or("", |(family, _)| family);
-    match essence {
-        "application/pdf" => '\u{f0226}', // file-pdf-box
-        "application/zip"
-        | "application/gzip"
-        | "application/x-tar"
-        | "application/x-bzip2"
-        | "application/x-xz"
-        | "application/x-7z-compressed"
-        | "application/vnd.rar"
-        | "application/x-rar-compressed"
-        | "application/zstd" => '\u{f06eb}', // folder-zip
-        "text/markdown" | "text/x-markdown" => '\u{f0354}', // language-markdown
-        "application/json" | "application/xml" | "text/html" => '\u{f022e}', // file-code
-        _ if family.eq_ignore_ascii_case("image") => '\u{f021f}', // file-image
-        _ if family.eq_ignore_ascii_case("audio") => '\u{f0223}', // file-music
-        _ if family.eq_ignore_ascii_case("video") => '\u{f022b}', // file-video
-        _ if family.eq_ignore_ascii_case("text") => '\u{f0219}', // file-document
-        _ => '\u{f0214}',                 // file
+        glyph: icon.glyph,
+        color: icon.color,
     }
 }
 
@@ -548,7 +481,7 @@ mod tests {
     #[test]
     fn catalog_prefers_named_files_and_extensions_to_mime() {
         for (name, key) in [("tmux.conf", "tmux.conf"), ("notes.TXT", "txt")] {
-            let expected = icon_for_file(Path::new(key), &None);
+            let expected = devicons::icon_for_file(std::path::Path::new(key), &None);
             let icon = file_icon(name, "audio/mpeg");
             let [r, g, b] = icon.color.expect("catalog match");
             assert_eq!(format!("#{r:02x}{g:02x}{b:02x}"), expected.color);
@@ -584,7 +517,7 @@ mod tests {
         let mut fixture = Fixture::new(30);
         let top = 2;
         let file = attachment("résumé.pdf", "/private/temp/snapshot");
-        let label = file_label(CopyAction::Save, &file);
+        let (label, _) = file_label(CopyAction::Save, &file);
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
         let idle = fixture.paint.cards.visible[0].tile.layout;
@@ -658,7 +591,7 @@ mod tests {
                 &mut wanted,
                 &channel,
                 &file,
-                &file_label(CopyAction::Save, &file),
+                &file_label(CopyAction::Save, &file).0,
                 CardKey { slot, ..KEY },
                 tile::Dimensions {
                     width: 29,
@@ -691,7 +624,7 @@ mod tests {
         let metadata = file.file.as_mut().unwrap();
         metadata.mime_type = "application/octet-stream".into();
         metadata.download_only = true;
-        let label = file_label(CopyAction::Save, &file);
+        let (label, _) = file_label(CopyAction::Save, &file);
         let other = CardKey { slot: 1, ..KEY };
         let draw = |f: &mut Fixture| {
             f.draw(KEY, 2, &file, &label);

@@ -9,11 +9,11 @@ use bkpr_foreground_transport::{
     read_channel_history, upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
-    ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow,
+    AttachmentCaption, ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow,
     chat_markdown_with_attachments,
 };
 pub(super) use composer::Composer;
-use slint::{Model, ModelRc, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -30,6 +30,12 @@ const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(600);
 
 type Export = dyn Fn(&DownloadedAttachment) -> anyhow::Result<()>;
+
+fn file_glyph(name: &str, mime: &str) -> SharedString {
+    let glyph = bkpr_file_icons::resolve(name, mime).glyph;
+    let mut buffer = [0; 4];
+    SharedString::from(&*glyph.encode_utf8(&mut buffer))
+}
 
 pub(super) struct AttachmentExport {
     directory: PathBuf,
@@ -65,6 +71,7 @@ pub(super) struct AttachmentFlow {
     next_pick: i32,
     pending_pick: Option<PendingPick>,
     pending_upload: Option<PendingUpload>,
+    active_upload: Option<(AttachmentTarget, u64)>,
 }
 
 struct RemoveFile(PathBuf);
@@ -290,6 +297,7 @@ impl Rows {
                             .iter()
                             .any(|span| span.attachment_id == attachment.id);
                     ChatAttachment {
+                        glyph: file_glyph(&attachment.name, &attachment.mime_type),
                         id: attachment.id.as_ref().into(),
                         inline_action: if positioned {
                             slint::format!("bkpr-inline:{id}:{slot}")
@@ -309,10 +317,11 @@ impl Rows {
                     let attachment = attachments
                         .iter()
                         .find(|attachment| attachment.id.as_str() == span.attachment_id.as_ref())?;
-                    (!attachment.inline_action.is_empty()).then_some((
-                        span.start as usize..span.end as usize,
-                        attachment.inline_action.as_str(),
-                    ))
+                    (!attachment.inline_action.is_empty()).then_some(AttachmentCaption {
+                        range: span.start as usize..span.end as usize,
+                        action_key: attachment.inline_action.as_str(),
+                        glyph: Some(attachment.glyph.as_str()),
+                    })
                 }),
             );
             ChatRow {
@@ -887,6 +896,7 @@ impl PaneBrowser {
         let cleanup = pending.temp;
         let target = pending.target.clone();
         let upload_id = pending.upload_id;
+        self.attachment.borrow_mut().active_upload = Some((target.clone(), upload_id));
         let endpoint = pending.target.endpoint;
         let panes = pending.target.panes;
         let channel = pending.target.channel;
@@ -933,6 +943,15 @@ impl PaneBrowser {
         upload_id: u64,
         result: anyhow::Result<AttachmentDescriptor>,
     ) {
+        let mut flow = self.attachment.borrow_mut();
+        if flow.active_upload.as_ref().is_some_and(|(active, id)| {
+            *id == upload_id
+                && active.host == target.host
+                && Arc::ptr_eq(&active.endpoint, &target.endpoint)
+        }) {
+            flow.active_upload = None;
+        }
+        drop(flow);
         let visible = self.attachment_target_current(&target);
         let authority_changed = result
             .as_ref()
@@ -952,6 +971,9 @@ impl PaneBrowser {
             upload_id,
             result.map_err(|error| format!("{error:#}")),
         );
+        if matches!(completion, composer::UploadCompletion::Stale) {
+            return;
+        }
         if authority_changed {
             drop(remotes);
             let message = slint::format!(
@@ -965,7 +987,7 @@ impl PaneBrowser {
             }
             return;
         }
-        if visible && !matches!(completion, composer::UploadCompletion::Stale) {
+        if visible {
             if let composer::UploadCompletion::Removed(range) = completion {
                 self.restore_composer_after_marker_removal(catalog, range);
             }
@@ -974,6 +996,28 @@ impl PaneBrowser {
                 self.view
                     .set_chat_post_status(slint::format!("Attachment upload failed: {error}"));
             }
+        }
+    }
+
+    fn cancel_composer_upload(&self, host: &str, endpoint: &Arc<EndpointRequest>, id: u64) {
+        let same_target = |target: &AttachmentTarget| {
+            target.host == host && Arc::ptr_eq(&target.endpoint, endpoint)
+        };
+        let mut flow = self.attachment.borrow_mut();
+        if flow
+            .pending_upload
+            .as_ref()
+            .is_some_and(|pending| pending.upload_id == id && same_target(&pending.target))
+        {
+            flow.pending_upload = None;
+        }
+        let active = flow
+            .active_upload
+            .as_ref()
+            .is_some_and(|(target, active_id)| *active_id == id && same_target(target));
+        drop(flow);
+        if active {
+            self.runtime.borrow_mut().stop_chat_upload();
         }
     }
 
@@ -1336,6 +1380,7 @@ impl PaneBrowser {
         self.view.set_chat_post_status(Default::default());
         self.view.set_chat_can_send(false);
         self.view.set_chat_can_attach(false);
+        self.view.set_chat_draft_files(Default::default());
         self.view.set_chat_can_discard(false);
         self.view.set_chat_cached(false);
         self.set_chat_error("".into(), false);

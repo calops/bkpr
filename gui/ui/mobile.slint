@@ -4,7 +4,8 @@ import { RouteCard } from "components/route-card.slint";
 import { ConsentDialog } from "components/consent-dialog.slint";
 import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
-import { Composer } from "components/composer.slint";
+import { Composer, DraftEdit, DraftFileRow } from "components/composer.slint";
+export { DraftEdit, DraftFileRow } from "components/composer.slint";
 import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow, ChatPreview } from "components/workspace-chat.slint";
 export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatAttachment, ChatPreview }
     from "components/workspace-chat.slint";
@@ -12,6 +13,7 @@ export { ChatTableRow, ChatTableCell, ChatTableAlignment } from "components/mark
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalKeys } from "components/terminal-keys.slint";
 import { TerminalFont } from "components/terminal-font.slint";
+export { TerminalFont } from "components/terminal-font.slint";
 export { Recording, GridRow, GridGlyph, GridImage } from "components/terminal-scene.slint";
 import { SessionCard, SessionFixture } from "components/session-card.slint";
 import { PreviewRemote, PreviewRemotePage } from "components/host-config.slint";
@@ -742,7 +744,7 @@ export component AppWindow inherits PhoneWindow {
                 select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
                 edit-draft(text, old-anchor, old-caret, new-anchor, new-caret) => {
                     root.edit-draft(root.selected-workspace, root.channel, text);
-                    return text;
+                    return { text: text, accepted: true };
                 }
                 post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
                 attach => { root.attach-sample(root.selected-workspace, root.channel); }
@@ -997,6 +999,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> chat-can-send;
     in property <bool> chat-attachments-supported;
     in property <bool> chat-can-attach;
+    in property <[DraftFileRow]> chat-draft-files;
     out property <int> chat-caret-byte-offset: connected-chat.caret-byte-offset;
     out property <int> chat-anchor-byte-offset: connected-chat.anchor-byte-offset;
     callback attach-chat();
@@ -1013,7 +1016,8 @@ export component ForegroundPane inherits PhoneWindow {
     callback save-attachment(string, string, string);
     callback read-page(int);
     callback retry-chat();
-    callback edit-chat-draft(string, string, int, int, int, int) -> string;
+    callback edit-chat-draft(string, string, int, int, int, int) -> DraftEdit;
+    callback remove-chat-draft-file(string, string);
     callback restore-chat-draft(string, int, int);
     restore-chat-draft(text, anchor, caret) => { connected-chat.replace-draft(text, anchor, caret); }
     callback submit-chat-post(string);
@@ -1325,7 +1329,9 @@ export component ForegroundPane inherits PhoneWindow {
             can-send: root.chat-can-send;
             attachments-supported: root.chat-attachments-supported;
             can-attach: root.chat-can-attach;
+            draft-files: root.chat-draft-files;
             attach => { root.attach-chat(); }
+            remove-draft-file(key) => { root.remove-chat-draft-file(root.chat-channel-id, key); }
             can-discard: root.chat-can-discard; post-status: root.chat-post-status;
             session-name: root.chat-session; workspace-name: root.chat-workspace;
             channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;

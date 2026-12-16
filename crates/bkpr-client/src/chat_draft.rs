@@ -318,8 +318,36 @@ impl Draft {
         Ok(())
     }
 
-    fn units(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &str)> {
-        let text = &self.input.value;
+    /// The display-only label for one atomic attachment at this wrap width.
+    pub(super) fn reference_label(&self, slot: usize, columns: usize) -> &str {
+        let attachment = &self.files[slot];
+        let full = &self.input.value[attachment.bytes.clone()];
+        if full.len() <= columns {
+            return full;
+        }
+        const IMAGES: [&str; MAX_ATTACHMENTS] = [
+            "[I1]", "[I2]", "[I3]", "[I4]", "[I5]", "[I6]", "[I7]", "[I8]",
+        ];
+        const FILES: [&str; MAX_ATTACHMENTS] = [
+            "[F1]", "[F2]", "[F3]", "[F4]", "[F5]", "[F6]", "[F7]", "[F8]",
+        ];
+        let compact = match attachment.file.attachment_kind() {
+            AttachmentKind::Image => IMAGES[slot],
+            AttachmentKind::File => FILES[slot],
+        };
+        const ORDINALS: [&str; MAX_ATTACHMENTS] = ["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧"];
+        match columns {
+            0 | 1 => ORDINALS[slot],
+            2 | 3 => &compact[1..3],
+            _ => compact,
+        }
+    }
+
+    /// Source-ordered plain slices and attachment atoms for a range with whole atoms.
+    pub(super) fn display_runs(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (Range<usize>, Option<usize>)> + '_ {
         let mut offsets = [0; MAX_ATTACHMENTS];
         let mut count = 0;
         for (slot, file) in self.files.iter().enumerate() {
@@ -330,26 +358,64 @@ impl Draft {
         }
         offsets[..count].sort_unstable_by_key(|&slot| self.files[slot].bytes.start);
         let mut index = 0;
-        let mut byte = range.start;
-        let mut gap_start = byte;
+        let mut start = range.start;
+        std::iter::from_fn(move || {
+            if start == range.end {
+                return None;
+            }
+            if index < count {
+                let slot = offsets[index];
+                let atom = &self.files[slot].bytes;
+                if atom.start == start {
+                    start = atom.end;
+                    index += 1;
+                    return Some((atom.clone(), Some(slot)));
+                }
+                let plain = start..atom.start;
+                start = atom.start;
+                return Some((plain, None));
+            }
+            let tail = start..range.end;
+            start = range.end;
+            Some((tail, None))
+        })
+    }
+
+    /// Display width of a source range whose endpoints do not split attachment atoms.
+    pub(super) fn display_width(&self, range: Range<usize>, columns: usize) -> usize {
+        if self.files.is_empty() {
+            return text_width(&self.input.value[range]);
+        }
+        self.display_runs(range)
+            .map(|(range, slot)| {
+                slot.map_or_else(
+                    || text_width(&self.input.value[range]),
+                    |slot| text_width(self.reference_label(slot, columns)),
+                )
+            })
+            .sum()
+    }
+
+    fn units(
+        &self,
+        range: Range<usize>,
+        columns: usize,
+    ) -> impl Iterator<Item = (Range<usize>, &str)> {
+        let mut runs = self.display_runs(range);
+        let mut gap_start = 0;
         let mut gap = "".grapheme_indices(true);
         std::iter::from_fn(move || {
             loop {
                 if let Some((offset, glyph)) = gap.next() {
-                    return Some((gap_start + offset, glyph));
+                    let start = gap_start + offset;
+                    return Some((start..start + glyph.len(), glyph));
                 }
-                if byte == range.end {
-                    return None;
+                let (range, slot) = runs.next()?;
+                if let Some(slot) = slot {
+                    return Some((range, self.reference_label(slot, columns)));
                 }
-                let atom = (index < count).then(|| &self.files[offsets[index]].bytes);
-                if let Some(atom) = atom.filter(|atom| atom.start == byte) {
-                    index += 1;
-                    byte = atom.end;
-                    return Some((atom.start, &text[atom.clone()]));
-                }
-                gap_start = byte;
-                byte = atom.map_or(range.end, |atom| atom.start);
-                gap = text[gap_start..byte].grapheme_indices(true);
+                gap_start = range.start;
+                gap = self.input.value[range].grapheme_indices(true);
             }
         })
     }
@@ -626,7 +692,7 @@ impl Draft {
         }
         let mut lines = 1usize;
         let mut width = 0usize;
-        for (_, value) in self.units(0..self.input.value.len()) {
+        for (_, value) in self.units(0..self.input.value.len(), columns) {
             if value == "\n" {
                 lines += 1;
                 if lines > maximum {
@@ -653,7 +719,8 @@ impl Draft {
         let mut lines = Vec::new();
         let mut start = 0;
         let mut width = 0;
-        for (index, value) in self.units(0..self.input.value.len()) {
+        for (range, value) in self.units(0..self.input.value.len(), columns) {
+            let index = range.start;
             if value == "\n" {
                 lines.push(start..index);
                 start = index + 1;
@@ -675,12 +742,24 @@ impl Draft {
         (lines, line)
     }
 
-    pub(super) fn minimum_wrap(&self) -> u16 {
+    /// Width required to show all attachment captions without abbreviation.
+    pub(super) fn attachment_wrap(&self) -> u16 {
         self.files
             .iter()
             .map(|file| file.bytes.len() as u16)
             .max()
-            .unwrap_or_else(|| if self.has_wide_grapheme() { 2 } else { 1 })
+            .unwrap_or(0)
+    }
+
+    pub(super) fn minimum_wrap(&self) -> u16 {
+        let attachment = self.attachment_wrap();
+        if attachment > 0 {
+            attachment
+        } else if self.has_wide_grapheme() {
+            2
+        } else {
+            1
+        }
     }
 
     /// Whether any non-newline grapheme occupies more than one terminal cell.
@@ -696,7 +775,8 @@ impl Draft {
         let mut lines = 1usize;
         let mut caret_line = 0usize;
         let mut width = 0usize;
-        for (index, value) in self.units(0..self.input.value.len()) {
+        for (range, value) in self.units(0..self.input.value.len(), columns) {
+            let index = range.start;
             if value == "\n" {
                 lines += 1;
                 if index < caret {
@@ -731,19 +811,25 @@ impl Draft {
         visible
     }
 
-    fn move_cursor_to_line(&mut self, lines: &[Range<usize>], current: usize, index: usize) {
+    fn move_cursor_to_line(
+        &mut self,
+        lines: &[Range<usize>],
+        current: usize,
+        index: usize,
+        columns: usize,
+    ) {
         let target = &lines[index];
-        let mut cells = text_width(&self.input.value[lines[current].start..self.input.cursor]);
+        let mut cells = self.display_width(lines[current].start..self.input.cursor, columns);
         let mut cursor = target.start;
         let mut last = cursor;
-        for (at, unit) in self.units(target.clone()) {
+        for (range, unit) in self.units(target.clone(), columns) {
             let width = text_width(unit);
             if cells < width {
                 break;
             }
             cells -= width;
-            last = at;
-            cursor = at + unit.len();
+            last = range.start;
+            cursor = range.end;
         }
         if cursor == target.end
             && lines
@@ -762,7 +848,7 @@ impl Draft {
         if current == index {
             return;
         }
-        self.move_cursor_to_line(&lines, current, index);
+        self.move_cursor_to_line(&lines, current, index, columns);
     }
 
     /// Scrolls the viewport by `delta` visual rows, moving the caret only when it would leave view.
@@ -783,7 +869,7 @@ impl Draft {
                 next.saturating_add(rows).saturating_sub(1)
             }
             .min(lines.len().saturating_sub(1));
-            self.move_cursor_to_line(&lines, current, target);
+            self.move_cursor_to_line(&lines, current, target, columns);
         }
         self.scroll = next;
         true

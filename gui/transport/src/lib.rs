@@ -53,7 +53,8 @@ mod usage;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
 pub use bkpr_protocol::channels::{
-    AttachmentDescriptor, AttachmentId, AttachmentKind, AttachmentReference, PostIntent,
+    AttachmentDescriptor, AttachmentId, AttachmentKind, AttachmentReference, MAX_ATTACHMENTS,
+    PostIntent,
 };
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
 pub use bkpr_protocol::usage::{UsageThresholds, UsageView};

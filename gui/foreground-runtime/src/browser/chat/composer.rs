@@ -1,10 +1,11 @@
 use super::{Catalog, PaneBrowser};
 use crate::{EndpointRequest, browser::Page};
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, ChannelAttachmentSpan, ChannelEntry, MAX_POST_BYTES, PaneCatalog,
-    PostOutcome, new_post_key, post_channel,
+    AttachmentDescriptor, ChannelAttachmentSpan, ChannelEntry, MAX_ATTACHMENTS, MAX_POST_BYTES,
+    PaneCatalog, PostOutcome, new_post_key, post_channel,
 };
-use slint::SharedString;
+use bkpr_mobile_preview::{DraftEdit, DraftFileRow};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 // Refuse a new draft rather than evicting an existing unsent one.
@@ -51,16 +52,18 @@ struct Draft {
     channel: String,
     text: SharedString,
     phase: Phase,
-    attachment: Option<DraftAttachment>,
+    files: Vec<DraftAttachment>,
 }
 
 struct DraftAttachment {
+    id: u64,
+    row: DraftFileRow,
     range: Range<usize>,
     stage: Stage,
 }
 
 enum Stage {
-    Uploading { id: u64, label: String },
+    Uploading,
     Ready(AttachmentDescriptor),
 }
 
@@ -115,6 +118,19 @@ enum Phase {
 }
 
 impl Draft {
+    fn new(target: Target<'_>, text: SharedString) -> Self {
+        Self {
+            session: target.session.to_owned(),
+            daemon: target.daemon.to_owned(),
+            instance: target.instance.to_owned(),
+            workspace: target.workspace.to_owned(),
+            channel: target.channel.to_owned(),
+            text,
+            phase: Phase::Idle,
+            files: Vec::new(),
+        }
+    }
+
     fn target(&self) -> Target<'_> {
         Target {
             session: &self.session,
@@ -131,15 +147,50 @@ impl Draft {
 
     fn status(&self) -> SharedString {
         match &self.phase {
-            Phase::Idle => match self.attachment.as_ref().map(|attachment| &attachment.stage) {
-                Some(Stage::Uploading { label, .. }) => slint::format!("Uploading {label}…"),
-                _ => SharedString::default(),
-            },
+            Phase::Idle => self.uploading().map_or_else(SharedString::default, |file| {
+                slint::format!("Uploading {}…", file.row.name)
+            }),
             Phase::Sending => "Sending…".into(),
             Phase::Accepted => "Message sent".into(),
             Phase::Rejected(error) => slint::format!("Not sent: {error}"),
             Phase::Unknown => POST_UNKNOWN.into(),
         }
+    }
+
+    fn uploading(&self) -> Option<&DraftAttachment> {
+        self.files
+            .iter()
+            .find(|file| matches!(file.stage, Stage::Uploading))
+    }
+
+    fn renumber(&mut self, text: SharedString) {
+        let mut changed = None;
+        for (index, file) in self.files.iter().enumerate() {
+            let at = file.range.end - 2;
+            let number = &"12345678"[index..index + 1];
+            if &text[at..at + 1] != number {
+                changed
+                    .get_or_insert_with(|| text.to_string())
+                    .replace_range(at..at + 1, number);
+            }
+        }
+        self.text = changed.map_or(text, SharedString::from);
+    }
+
+    fn remove_file(&mut self, index: usize) -> DraftAttachment {
+        let file = self.files.remove(index);
+        for later in &mut self.files {
+            if later.range.start >= file.range.end {
+                later.range.start -= file.range.len();
+                later.range.end -= file.range.len();
+            }
+        }
+        self.renumber(
+            [&self.text[..file.range.start], &self.text[file.range.end..]]
+                .concat()
+                .into(),
+        );
+        file
     }
 }
 
@@ -260,42 +311,48 @@ impl Composer {
         let mut removed_upload = None;
         if let Some(index) = index {
             let draft = &mut self.drafts[index];
-            if draft.text == text {
+            if draft.text == text
+                && before
+                    .range(&draft.text)
+                    .is_none_or(|range| range.is_empty())
+            {
                 return Ok(None);
             }
-            if let Some(attachment) = &mut draft.attachment {
-                match reconcile_marker(&draft.text, &text, &attachment.range, before, after)? {
-                    MarkerEdit::KeepAt(start) => {
-                        attachment.range = start..start + attachment.range.len();
-                    }
-                    MarkerEdit::Remove => {
-                        if let Stage::Uploading { id, .. } =
-                            draft.attachment.take().expect("marker present").stage
-                        {
-                            removed_upload = Some(id);
-                        }
-                    }
-                    MarkerEdit::Partial => return Err(PARTIAL_MARKER.into()),
-                }
-            }
             if text.is_empty() {
+                removed_upload = draft.uploading().map(|file| file.id);
                 self.drafts.swap_remove(index);
             } else {
-                draft.text = text;
+                // Check the whole splice before moving any markers. Ambiguity
+                // for one file must not mutate another file in the same edit.
+                let mut edits = [MarkerEdit::Remove; MAX_ATTACHMENTS];
+                for (file, edit) in draft.files.iter().zip(&mut edits) {
+                    *edit = reconcile_marker(&draft.text, &text, &file.range, before, after)?;
+                    if *edit == MarkerEdit::Partial {
+                        return Err(PARTIAL_MARKER.into());
+                    }
+                }
+                let mut edits = edits.into_iter();
+                draft
+                    .files
+                    .retain_mut(|file| match edits.next().expect("bounded draft files") {
+                        MarkerEdit::KeepAt(start) => {
+                            file.range = start..start + file.range.len();
+                            true
+                        }
+                        MarkerEdit::Remove => {
+                            if matches!(file.stage, Stage::Uploading) {
+                                removed_upload = Some(file.id);
+                            }
+                            false
+                        }
+                        MarkerEdit::Partial => unreachable!("checked before editing"),
+                    });
+                draft.renumber(text);
                 draft.phase = Phase::Idle;
             }
         } else if !text.is_empty() {
             self.make_room()?;
-            self.drafts.push(Draft {
-                session: target.session.to_owned(),
-                daemon: target.daemon.to_owned(),
-                instance: target.instance.to_owned(),
-                workspace: target.workspace.to_owned(),
-                channel: target.channel.to_owned(),
-                text,
-                phase: Phase::Idle,
-                attachment: None,
-            });
+            self.drafts.push(Draft::new(target, text));
         } else {
             return Ok(None);
         }
@@ -339,15 +396,18 @@ impl Composer {
         if !self.can_upload(target) {
             return Err("The draft cannot accept an attachment right now.".into());
         }
+        let index = self.index(target);
         let text = self.text(target).unwrap_or_default();
-        let marker = if mime
+        let slot = 1 + index.map_or(0, |index| self.drafts[index].files.len());
+        let kind = if mime
             .split_once('/')
             .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("image"))
         {
-            "[Image 1]"
+            "Image"
         } else {
-            "[File 1]"
+            "File"
         };
+        let marker = format!("[{kind} {slot}]");
         let caret = usize::try_from(caret)
             .ok()
             .filter(|&caret| text.is_char_boundary(caret))
@@ -358,15 +418,45 @@ impl Composer {
                 "Attachment not added: the draft exceeds {MAX_POST_BYTES} UTF-8 bytes."
             ));
         }
-        let text = [&text[..caret], marker, &text[caret..]].concat().into();
-        self.edit_at(target, text, Selection::default(), Selection::default())?;
+        if let Some(index) = index
+            && self.drafts[index]
+                .files
+                .iter()
+                .any(|file| file.range.start < caret && caret < file.range.end)
+        {
+            return Err(PARTIAL_MARKER.into());
+        }
+        let text = [&text[..caret], &marker, &text[caret..]].concat().into();
         self.next_upload += 1;
         let id = self.next_upload;
-        let index = self.index(target).expect("marker inserted into draft");
-        self.drafts[index].attachment = Some(DraftAttachment {
+        let index = if let Some(index) = index {
+            index
+        } else {
+            self.make_room()?;
+            self.drafts
+                .push(Draft::new(target, SharedString::default()));
+            self.drafts.len() - 1
+        };
+        let draft = &mut self.drafts[index];
+        draft.phase = Phase::Idle;
+        draft.text = text;
+        for file in &mut draft.files {
+            if caret <= file.range.start {
+                file.range.start += marker.len();
+                file.range.end += marker.len();
+            }
+        }
+        draft.files.push(DraftAttachment {
+            id,
+            row: DraftFileRow {
+                key: slint::format!("{}:{id}", target.instance),
+                glyph: super::file_glyph(&label, mime),
+                name: label.into(),
+            },
             range: caret..end,
-            stage: Stage::Uploading { id, label },
+            stage: Stage::Uploading,
         });
+        self.draft_revision += 1;
         Ok((id, end as i32))
     }
 
@@ -377,24 +467,21 @@ impl Composer {
         upload_id: u64,
         result: Result<AttachmentDescriptor, String>,
     ) -> UploadCompletion {
-        let Some(index) = self.index(target).filter(|&index| {
-            matches!(
-                self.drafts[index].attachment.as_ref().map(|attachment| &attachment.stage),
-                Some(Stage::Uploading { id, .. }) if *id == upload_id
-            )
+        let Some((index, slot)) = self.index(target).and_then(|index| {
+            let slot = self.drafts[index]
+                .files
+                .iter()
+                .position(|file| file.id == upload_id && matches!(file.stage, Stage::Uploading))?;
+            Some((index, slot))
         }) else {
             return UploadCompletion::Stale;
         };
         match result {
             Ok(descriptor) => {
-                self.drafts[index]
-                    .attachment
-                    .as_mut()
-                    .expect("upload matched")
-                    .stage = Stage::Ready(descriptor);
+                self.drafts[index].files[slot].stage = Stage::Ready(descriptor);
                 UploadCompletion::Ready
             }
-            Err(_) => UploadCompletion::Removed(self.remove_upload(index).0),
+            Err(_) => UploadCompletion::Removed(self.remove_file(index, slot).0.range),
         }
     }
 
@@ -407,17 +494,15 @@ impl Composer {
         let mut index = 0;
         while index < self.drafts.len() {
             let draft = &self.drafts[index];
-            if matches!(
-                draft
-                    .attachment
-                    .as_ref()
-                    .map(|attachment| &attachment.stage),
-                Some(Stage::Uploading { .. })
-            ) {
+            if let Some(slot) = draft
+                .files
+                .iter()
+                .position(|file| matches!(file.stage, Stage::Uploading))
+            {
                 let is_selected = Some(draft.target()) == selected;
-                let (range, pruned) = self.remove_upload(index);
+                let (file, pruned) = self.remove_file(index, slot);
                 if is_selected {
-                    selected_range = Some(range);
+                    selected_range = Some(file.range);
                 }
                 if pruned {
                     continue;
@@ -428,22 +513,25 @@ impl Composer {
         selected_range
     }
 
-    fn remove_upload(&mut self, index: usize) -> (Range<usize>, bool) {
+    fn remove_file(&mut self, index: usize, slot: usize) -> (DraftAttachment, bool) {
         let draft = &mut self.drafts[index];
-        let range = draft
-            .attachment
-            .take()
-            .expect("upload marker present")
-            .range;
-        draft.text = [&draft.text[..range.start], &draft.text[range.end..]]
-            .concat()
-            .into();
+        let file = draft.remove_file(slot);
         let pruned = draft.text.is_empty();
         if pruned {
             self.drafts.swap_remove(index);
         }
         self.draft_revision += 1;
-        (range, pruned)
+        (file, pruned)
+    }
+
+    fn remove(&mut self, target: Target<'_>, key: &str) -> Option<DraftAttachment> {
+        let index = self.index(target)?;
+        let draft = &self.drafts[index];
+        if !draft.editable() {
+            return None;
+        }
+        let slot = draft.files.iter().position(|file| file.row.key == key)?;
+        Some(self.remove_file(index, slot).0)
     }
 
     fn text(&self, target: Target<'_>) -> Option<SharedString> {
@@ -456,7 +544,9 @@ impl Composer {
             && match self.index(target) {
                 Some(index) => {
                     let draft = &self.drafts[index];
-                    draft.editable() && draft.attachment.is_none()
+                    draft.editable()
+                        && draft.files.len() < MAX_ATTACHMENTS
+                        && draft.uploading().is_none()
                 }
                 None => self.has_room(),
             }
@@ -464,12 +554,9 @@ impl Composer {
 
     /// Whether this exact upload still owns the draft's marker.
     pub(in crate::browser) fn is_uploading(&self, target: Target<'_>, upload_id: u64) -> bool {
-        self.index(target).is_some_and(|index| {
-            matches!(
-                self.drafts[index].attachment.as_ref().map(|attachment| &attachment.stage),
-                Some(Stage::Uploading { id, .. }) if *id == upload_id
-            )
-        })
+        self.index(target)
+            .and_then(|index| self.drafts[index].uploading())
+            .is_some_and(|file| file.id == upload_id)
     }
 
     fn begin(&mut self, target: Target<'_>) -> Option<PostRequest> {
@@ -481,22 +568,23 @@ impl Composer {
         if !draft.editable() {
             return None;
         }
-        let (attachments, attachment_spans) = match &draft.attachment {
-            Some(DraftAttachment {
-                range,
-                stage: Stage::Ready(descriptor),
-            }) => (
-                vec![descriptor.clone()],
-                vec![ChannelAttachmentSpan {
-                    start: range.start as u32,
-                    end: range.end as u32,
-                    attachment_id: descriptor.id.clone(),
-                }],
-            ),
-            Some(_) => return None,
-            None if draft.text.trim().is_empty() => return None,
-            None => (Vec::new(), Vec::new()),
-        };
+        if draft.uploading().is_some() || (draft.files.is_empty() && draft.text.trim().is_empty()) {
+            return None;
+        }
+        let mut attachments = Vec::with_capacity(draft.files.len());
+        let mut attachment_spans = Vec::with_capacity(draft.files.len());
+        for file in &draft.files {
+            let Stage::Ready(descriptor) = &file.stage else {
+                unreachable!("no upload pending")
+            };
+            attachments.push(descriptor.clone());
+            attachment_spans.push(ChannelAttachmentSpan {
+                start: file.range.start as u32,
+                end: file.range.end as u32,
+                attachment_id: descriptor.id.clone(),
+            });
+        }
+        attachment_spans.sort_unstable_by_key(|span| span.start);
         draft.phase = Phase::Sending;
         Some(PostRequest {
             text: draft.text.clone(),
@@ -510,7 +598,7 @@ impl Composer {
         let draft = &mut self.drafts[index];
         if matches!(phase, Phase::Accepted) {
             draft.text = SharedString::default();
-            draft.attachment = None;
+            draft.files.clear();
             self.draft_revision += 1;
         }
         draft.phase = phase;
@@ -561,17 +649,26 @@ impl PaneBrowser {
         owner.view.on_edit_chat_draft(
             move |id, text, old_anchor, old_caret, new_anchor, new_caret| {
                 let Some(owner) = weak.upgrade().filter(|owner| owner.is_channel(&id)) else {
-                    return text;
+                    return DraftEdit {
+                        text,
+                        accepted: false,
+                    };
                 };
                 let mut remotes = owner.remotes.borrow_mut();
                 let Some(catalog) = remotes.selected_mut() else {
-                    return text;
+                    return DraftEdit {
+                        text,
+                        accepted: false,
+                    };
                 };
                 let Some(target) =
                     writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
                         .filter(|target| target.channel == id.as_str())
                 else {
-                    return text;
+                    return DraftEdit {
+                        text,
+                        accepted: false,
+                    };
                 };
                 let edit = catalog.composer.edit_at(
                     target,
@@ -585,28 +682,50 @@ impl PaneBrowser {
                         caret: new_caret,
                     },
                 );
-                let retained = catalog.composer.text(target).unwrap_or_default();
+                let text = catalog.composer.text(target).unwrap_or_default();
                 owner.publish_composer(catalog);
+                let cancellation = match &edit {
+                    Ok(Some(id)) => Some((catalog.row.id.clone(), catalog.endpoint.clone(), *id)),
+                    _ => None,
+                };
                 drop(remotes);
-                match edit {
-                    Err(notice) => owner.view.set_chat_post_status(notice),
-                    Ok(Some(upload_id)) => {
-                        let mut flow = owner.attachment.borrow_mut();
-                        if flow
-                            .pending_upload
-                            .as_ref()
-                            .is_some_and(|upload| upload.upload_id == upload_id)
-                        {
-                            flow.pending_upload.take();
-                        }
-                        drop(flow);
-                        owner.cancel_attachment_work(false);
-                    }
-                    Ok(None) => {}
+                let accepted = edit.is_ok();
+                if let Some((host, endpoint, id)) = cancellation {
+                    owner.cancel_composer_upload(&host, &endpoint, id);
                 }
-                retained
+                if let Err(notice) = edit {
+                    owner.view.set_chat_post_status(notice);
+                }
+                DraftEdit { text, accepted }
             },
         );
+        let weak = Rc::downgrade(owner);
+        owner.view.on_remove_chat_draft_file(move |channel, file| {
+            let Some(owner) = weak.upgrade().filter(|owner| owner.is_channel(&channel)) else {
+                return;
+            };
+            let mut remotes = owner.remotes.borrow_mut();
+            let Some(catalog) = remotes.selected_mut() else {
+                return;
+            };
+            let Some(target) =
+                writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
+                    .filter(|target| target.channel == channel.as_str())
+            else {
+                return;
+            };
+            let Some(file) = catalog.composer.remove(target, &file) else {
+                return;
+            };
+            owner.restore_composer_after_marker_removal(catalog, file.range);
+            owner.publish_composer(catalog);
+            let cancellation = matches!(file.stage, Stage::Uploading)
+                .then(|| (catalog.row.id.clone(), catalog.endpoint.clone(), file.id));
+            drop(remotes);
+            if let Some((host, endpoint, id)) = cancellation {
+                owner.cancel_composer_upload(&host, &endpoint, id);
+            }
+        });
         let weak = Rc::downgrade(owner);
         owner.view.on_submit_chat_post(move |id| {
             if let Some(owner) = weak.upgrade()
@@ -694,13 +813,19 @@ impl PaneBrowser {
             .set_chat_draft_editable(draft.is_none_or(Draft::editable));
         self.view
             .set_chat_can_discard(draft.is_some_and(|draft| matches!(draft.phase, Phase::Unknown)));
-        let uploading = matches!(
-            draft.and_then(|draft| draft
-                .attachment
-                .as_ref()
-                .map(|attachment| &attachment.stage)),
-            Some(Stage::Uploading { .. })
-        );
+        let files = draft.map_or(&[][..], |draft| draft.files.as_slice());
+        let shown = self.view.get_chat_draft_files();
+        if shown.row_count() != files.len()
+            || shown.iter().zip(files).any(|(row, file)| row != file.row)
+        {
+            self.view.set_chat_draft_files(ModelRc::new(VecModel::from(
+                files
+                    .iter()
+                    .map(|file| file.row.clone())
+                    .collect::<Vec<_>>(),
+            )));
+        }
+        let uploading = draft.and_then(Draft::uploading).is_some();
         let can_upload = target.is_some_and(|target| catalog.composer.can_upload(target));
         self.view.set_chat_can_attach(
             self.attachment_picker_configured()
@@ -1193,6 +1318,141 @@ mod tests {
                 attachment_id: file.id,
             }]
         );
+    }
+
+    #[test]
+    fn byte_identical_replacement_detaches_only_a_selected_real_marker() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        composer.edit(desk, "猫 / [File 1]".into()).unwrap();
+        let (id, _) = composer
+            .begin_upload(desk, "notes.txt".into(), 3, "text/plain")
+            .unwrap();
+        let descriptor = descriptor("notes.txt", 12);
+        assert!(matches!(
+            composer.finish_upload(desk, id, Ok(descriptor)),
+            UploadCompletion::Ready
+        ));
+        let body = composer.text(desk).unwrap();
+        let literal = body.rfind("[File 1]").unwrap() as i32;
+        let end = body.len() as i32;
+        composer
+            .edit_at(
+                desk,
+                body.clone(),
+                selection(literal, end),
+                selection(end, end),
+            )
+            .unwrap();
+        assert_eq!(
+            composer.index(desk).map(|i| composer.drafts[i].files.len()),
+            Some(1)
+        );
+        composer
+            .edit_at(desk, body.clone(), selection(3, 11), selection(11, 11))
+            .unwrap();
+        let post = composer.begin(desk).unwrap();
+        assert_eq!(post.text, body);
+        assert!(post.attachments.is_empty());
+    }
+
+    #[test]
+    fn empty_native_replacement_retires_marker_even_without_caret_evidence() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        let (id, _) = composer
+            .begin_upload(desk, "notes.txt".into(), 0, "text/plain")
+            .unwrap();
+        let unknown = selection(-1, -1);
+        assert_eq!(
+            composer.edit_at(desk, "".into(), unknown, unknown).unwrap(),
+            Some(id)
+        );
+        assert!(matches!(
+            composer.finish_upload(desk, id, Ok(descriptor("notes.txt", 12))),
+            UploadCompletion::Stale
+        ));
+        assert!(composer.begin(desk).is_none());
+    }
+
+    #[test]
+    fn removing_one_file_preserves_other_slot_identity_and_exact_numbering() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        composer.edit(desk, "猫 [File 1]".into()).unwrap();
+        let (pdf, _) = composer
+            .begin_upload(desk, "notes.pdf".into(), 3, "application/pdf")
+            .unwrap();
+        let first = descriptor("notes.pdf", 12);
+        composer.finish_upload(desk, pdf, Ok(first.clone()));
+        let (image, _) = composer
+            .begin_upload(desk, "photo.png".into(), 0, "image/png")
+            .unwrap();
+        let second = descriptor("photo.png", 13);
+        composer.finish_upload(desk, image, Ok(second.clone()));
+        let post = composer.begin(desk).unwrap();
+        assert_eq!(post.text.as_str(), "[Image 2]猫[File 1] [File 1]");
+        assert_eq!(post.attachments, [first, second.clone()]);
+        assert_eq!(post.attachment_spans[0].attachment_id, second.id);
+        composer.finish(Phase::Rejected("retry".into()));
+
+        let first_key = format!("instance:{pdf}");
+        let second_key = format!("instance:{image}");
+        assert_eq!(
+            composer.remove(desk, &first_key).unwrap().row.name.as_str(),
+            "notes.pdf"
+        );
+        assert!(composer.remove(desk, &first_key).is_none());
+        let index = composer.index(desk).unwrap();
+        assert_eq!(composer.drafts[index].files[0].row.key, second_key.as_str());
+        let post = composer.begin(desk).unwrap();
+        assert_eq!(post.text.as_str(), "[Image 1]猫 [File 1]");
+        assert_eq!(post.attachments.as_slice(), std::slice::from_ref(&second));
+        assert_eq!(
+            post.attachment_spans,
+            [ChannelAttachmentSpan {
+                start: 0,
+                end: 9,
+                attachment_id: second.id
+            }]
+        );
+        composer.finish(Phase::Unknown);
+        assert!(composer.remove(desk, &second_key).is_none());
+    }
+
+    #[test]
+    fn composer_admits_every_protocol_slot_and_refuses_the_next() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        for slot in 1..=MAX_ATTACHMENTS {
+            let name = format!("file-{slot}.txt");
+            let (id, _) = composer
+                .begin_upload(desk, name.clone(), 0, "text/plain")
+                .unwrap();
+            assert!(matches!(
+                composer.finish_upload(desk, id, Ok(descriptor(&name, slot as u32))),
+                UploadCompletion::Ready
+            ));
+        }
+        assert!(
+            composer
+                .begin_upload(desk, "extra.txt".into(), 0, "text/plain")
+                .is_err()
+        );
+        let post = composer.begin(desk).unwrap();
+        assert!(post.text.starts_with("[File 8][File 7]"));
+        let ids = post
+            .attachments
+            .into_iter()
+            .map(|file| file.id)
+            .collect::<Vec<_>>();
+        ChannelAttachmentSpan::validate_all(
+            &post.attachment_spans,
+            &post.text,
+            &ids,
+            std::iter::empty(),
+        )
+        .unwrap();
     }
 
     #[test]

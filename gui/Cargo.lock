@@ -518,6 +518,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bkpr-file-icons"
+version = "0.17.0"
+dependencies = [
+ "devicons",
+]
+
+[[package]]
 name = "bkpr-foreground-pane"
 version = "0.1.0"
 dependencies = [
@@ -533,6 +540,7 @@ name = "bkpr-foreground-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bkpr-file-icons",
  "bkpr-foreground-transport",
  "bkpr-mobile-preview",
  "bkpr-protocol",
@@ -1333,6 +1341,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "devicons"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "777b2f88eb5418ba48f117570ecd0320404da0bdc39c66edf23d4d23550354b7"
+dependencies = [
+ "lazy_static",
 ]
 
 [[package]]

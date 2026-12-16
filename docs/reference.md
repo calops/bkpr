@@ -978,9 +978,10 @@ and readable `post.source` pages use the same shape and each has its own
 continuation. `channel_post` does not accept positioned spans; use the inline
 PNG syntax when posting from a tool.
 
-If Omp clips a long body line in the displayed tool result, use
-`channel_read` with a smaller `max_body_bytes` (for example 256), then
-continue with `next_offset`. The stored text and byte offsets do not change.
+If Omp clips a long body line in the displayed tool result, retry `channel_read`
+from the same `offset` with a smaller `max_bytes` (for example 256), then
+continue with `next_offset`. Expanded wake pages use `max_body_bytes` instead.
+The stored text and byte offsets do not change.
 
 The descriptor's `file` includes `display_name`, `mime_type`, `session_id`
 and `sha256` when available. A `host_path` is usable only on a local connection

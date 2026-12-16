@@ -2,6 +2,7 @@
 members = [
     "crates/bkpr",
     "crates/bkpr-client",
+    "crates/bkpr-file-icons",
     "crates/bkpr-tui-framework",
     "crates/bkpr-server",
     "crates/bkpr-core",

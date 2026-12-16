@@ -114,6 +114,8 @@ pub struct MessageAttachment {
     pub name: String,
     /// Optional description from the sender.
     pub description: Option<String>,
+    /// Original media type, with `image/png` for legacy inline PNGs.
+    pub mime_type: String,
     /// Exact stored byte count.
     pub byte_len: u32,
     /// Whether Bkpr supports a bounded thumbnail for this attachment.
@@ -626,6 +628,10 @@ fn post_outcome(
                         .as_ref()
                         .map_or_else(|| "PNG image".to_owned(), |file| file.display_name.clone()),
                     description: attachment.alt_text.clone(),
+                    mime_type: attachment
+                        .file
+                        .as_ref()
+                        .map_or_else(|| "image/png".to_owned(), |file| file.mime_type.clone()),
                     byte_len: attachment.byte_len,
                     previewable: attachment.may_have_thumbnail(),
                 })
@@ -1350,15 +1356,18 @@ fn project_history(
                     .map(|(slot, attachment)| {
                         let previewable = attachment.may_have_thumbnail();
                         let reference = attachment.reference(slot);
+                        let (name, mime_type) = attachment.file.map_or_else(
+                            || ("PNG image".to_owned(), "image/png".to_owned()),
+                            |file| (file.display_name, file.mime_type),
+                        );
                         MessageAttachment {
                             id: attachment.id,
                             reference,
                             byte_len: attachment.byte_len,
                             description: attachment.alt_text,
                             previewable,
-                            name: attachment
-                                .file
-                                .map_or_else(|| "PNG image".to_owned(), |file| file.display_name),
+                            name,
+                            mime_type,
                         }
                     })
                     .collect(),

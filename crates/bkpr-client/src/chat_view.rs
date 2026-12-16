@@ -40,12 +40,13 @@ pub(in crate::app) struct Entry {
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
     inline_files: Vec<Option<usize>>,
-    references: Vec<Reference>,
+    references: Vec<Reference<String>>,
 }
 
-struct Reference {
-    label: String,
+struct Reference<L> {
+    label: L,
     kind: AttachmentKind,
+    glyph: char,
 }
 
 struct ReferencePaint {
@@ -63,26 +64,25 @@ fn reference_face(kind: AttachmentKind) -> crate::chrome_graphics::FormControlFa
     }
 }
 
-fn paint_reference(
-    frame: &mut bkpr_protocol::Frame,
-    theme: &Theme,
-    rect: Rect,
-    label: &str,
-    kind: AttachmentKind,
-    state: ButtonState,
-    graphical: bool,
-) {
-    let icon = match kind {
-        AttachmentKind::Image => "\u{f021f}",
-        AttachmentKind::File => "\u{f0214}",
-    };
-    let button = Button::graphical_icon_caption(icon, label);
-    match kind {
-        AttachmentKind::Image => {
-            button.paint(frame, rect, theme.style(Role::Accent), state, graphical)
-        }
-        AttachmentKind::File => {
-            button.paint_with_ink(frame, rect, theme.style(Role::Info), state, graphical)
+impl<L: AsRef<str>> Reference<L> {
+    fn paint(
+        &self,
+        frame: &mut Frame,
+        theme: &Theme,
+        rect: Rect,
+        state: ButtonState,
+        graphical: bool,
+    ) {
+        let mut utf8 = [0; 4];
+        let glyph = self.glyph.encode_utf8(&mut utf8);
+        let button = Button::graphical_icon_caption(glyph, self.label.as_ref());
+        match self.kind {
+            AttachmentKind::Image => {
+                button.paint(frame, rect, theme.style(Role::Accent), state, graphical)
+            }
+            AttachmentKind::File => {
+                button.paint_with_ink(frame, rect, theme.style(Role::Info), state, graphical)
+            }
         }
     }
 }
@@ -95,23 +95,23 @@ impl Entry {
             .map(|span| span.start as usize..span.end as usize)
             .collect::<Vec<_>>();
         let document = markdown::Document::parse_highlighted_with_atoms(&message.text, &spans);
-        let files = message
-            .attachments
-            .iter()
-            .map(|file| cards::file_label(copy, file))
-            .collect();
-        let references = message
+        let (files, references) = message
             .attachments
             .iter()
             .enumerate()
             .map(|(slot, attachment)| {
+                let (file, glyph) = cards::file_label(copy, attachment);
                 let reference = attachment.reference(slot);
-                Reference {
-                    label: reference.to_string(),
-                    kind: reference.kind,
-                }
+                (
+                    file,
+                    Reference {
+                        label: reference.to_string(),
+                        kind: reference.kind,
+                        glyph,
+                    },
+                )
             })
-            .collect();
+            .unzip();
         let inline_files: Vec<_> = document
             .images()
             .iter()
@@ -533,6 +533,10 @@ struct ComposerMetrics {
     side_wrap: Option<u16>,
 }
 
+fn prompt_columns(prompt: &str) -> u16 {
+    text_width(prompt) as u16 + u16::from(!prompt.is_empty())
+}
+
 fn composer_input_width(
     width: u16,
     max_rows: u16,
@@ -559,8 +563,7 @@ fn composer_input_width(
     };
     let reserve = if block == 0 { 0 } else { block + 2 };
     let input_width = width.checked_sub(reserve)?;
-    let prompt_width = u16::try_from(text_width(prompt)).ok()?;
-    let base_wrap = input_width.checked_sub(prompt_width.checked_add(2)?)?;
+    let base_wrap = input_width.checked_sub(prompt_columns(prompt) + 1)?;
     let minimum = if block > 0 { 2 } else { 1 };
     (base_wrap >= minimum).then_some((block, input_width, base_wrap))
 }
@@ -1370,31 +1373,29 @@ impl Chat {
                 }
                 let graphical = place(effects, rect, state, reference_face(reference.kind));
                 if *presentation != Some((state, graphical)) {
-                    paint_reference(
-                        &mut paint.surface.frame,
-                        theme,
-                        rect,
-                        &reference.label,
-                        reference.kind,
-                        state,
-                        graphical,
-                    );
+                    reference.paint(&mut paint.surface.frame, theme, rect, state, graphical);
                     *presentation = Some((state, graphical));
                 }
             }
             if let Some(draft) = self.drafts.get(&active.id) {
                 for &(rect, slot) in &paint.draft_references {
-                    let file = &draft.files[slot];
-                    let range = &file.bytes;
-                    let label = &draft.input.value[range.start + 1..range.end - 1];
-                    let kind = file.file.attachment_kind();
+                    let file = &draft.files[slot].file;
+                    let caption = draft.reference_label(slot, usize::from(paint.composer_width));
+                    let kind = file.attachment_kind();
                     let graphical = place(effects, rect, ButtonState::Idle, reference_face(kind));
-                    paint_reference(
+                    let reference = Reference {
+                        label: &caption[1..caption.len() - 1],
+                        kind,
+                        glyph: if graphical {
+                            cards::file_icon(file.name(), file.mime()).glyph
+                        } else {
+                            ' '
+                        },
+                    };
+                    reference.paint(
                         &mut paint.surface.frame,
                         theme,
                         rect,
-                        label,
-                        kind,
                         ButtonState::Idle,
                         graphical,
                     );
@@ -1879,6 +1880,7 @@ impl Chat {
                             wrap_width.saturating_add(1)
                         };
                         if next_width < composer.min_wrap
+                            || draft.is_some_and(|draft| next_width < draft.attachment_wrap())
                             || (next_width < 2 && draft.is_some_and(Draft::has_wide_grapheme))
                         {
                             local = false;
@@ -2392,16 +2394,26 @@ impl Chat {
         let detail_rows = u16::from(status.is_some() && size.rows > 1 + catalog_rows);
         let status_rows = catalog_rows + detail_rows;
         let has_composer = writing && size.rows > 1 + status_rows;
-        let inset = u16::from(has_composer && columns >= 5 && size.rows >= 6 + status_rows);
+        let atom_width = draft.map_or(0, Draft::attachment_wrap);
+        let channels_in_composer = has_composer && (atom_width == 0 || columns != atom_width);
+        let minimum_composer = atom_width + u16::from(!channels_wide && channels_in_composer);
+        let preserves_caption = |width| columns < atom_width || width >= minimum_composer;
+        let inset = u16::from(
+            has_composer
+                && columns >= 5
+                && size.rows >= 6 + status_rows
+                && preserves_caption(columns.saturating_sub(2)),
+        );
         let history_inset = u16::from(
             columns >= 3 && size.rows >= 3.max(2 + status_rows) && (!has_composer || inset != 0),
         );
         let composer_columns = columns.saturating_sub(2 * inset);
-        let composer_padding = u16::from(composer_columns >= 6);
+        let composer_padding =
+            u16::from(composer_columns >= 6 && preserves_caption(composer_columns - 1));
         let (button, button_width) = if channels_wide {
             ("", 0)
-        } else if has_composer {
-            narrow_channels_button(composer_columns - composer_padding, 8)
+        } else if channels_in_composer {
+            narrow_channels_button(composer_columns - composer_padding, 8.max(atom_width))
         } else {
             let thread_columns = Rect {
                 width: columns.saturating_sub(2 * history_inset),
@@ -2411,8 +2423,18 @@ impl Chat {
             .width;
             narrow_channels_button(thread_columns, 34)
         };
-        let history_indent = if has_composer { 0 } else { button_width };
-        let available_width = composer_columns.saturating_sub(button_width + composer_padding);
+        let history_indent = if channels_in_composer {
+            0
+        } else {
+            button_width
+        };
+        let composer_button_width = if channels_in_composer {
+            button_width
+        } else {
+            0
+        };
+        let available_width =
+            composer_columns.saturating_sub(composer_button_width + composer_padding);
         let available_rows = if has_composer {
             size.rows - 1 - status_rows - 2 * inset - history_inset
         } else {
@@ -2720,8 +2742,8 @@ impl Chat {
                 outer
             };
             let area = Rect {
-                x: body.x + button_width + composer_padding,
-                width: body.width - button_width - composer_padding,
+                x: body.x + composer_button_width + composer_padding,
+                width: body.width - composer_button_width - composer_padding,
                 ..body
             };
             let composer = ComposerPaint {
@@ -2748,7 +2770,7 @@ impl Chat {
             };
             paint.composer = Some(composer);
             paint.target(composer.area, Hit::Composer);
-            if button_width > 0 {
+            if composer_button_width > 0 {
                 paint.channels_button(
                     theme,
                     row(body.x, body.y, text_width(button) as u16),
@@ -3043,6 +3065,11 @@ fn resolve_composer_layout(
                 .flatten()
         })
         .or_else(|| {
+            composer_draft
+                .filter(|draft| !draft.files.is_empty())
+                .and_then(|_| resolve(""))
+        })
+        .or_else(|| {
             attempt_composer_layout(
                 available_width,
                 max_composer_rows,
@@ -3062,12 +3089,25 @@ fn resolve_composer_layout(
                 false,
             )
         })
+        .or_else(|| {
+            attempt_composer_layout(
+                available_width,
+                max_composer_rows,
+                composer_draft,
+                "",
+                [None, None],
+                false,
+            )
+        })
         .unwrap_or_else(|| {
-            let text = ComposerText::new(composer_draft, 1);
+            // At the minimum width the text gets every available cell, including
+            // the usual trailing caret position. Only here can a caption abbreviate.
+            let wrap_width = available_width.max(1);
+            let text = ComposerText::new(composer_draft, wrap_width);
             ComposerMetrics {
-                prompt: COMPOSER_FALLBACK_PROMPT,
+                prompt: "",
                 input_width: available_width,
-                wrap_width: 1,
+                wrap_width,
                 scrollbar: false,
                 rows: text.rows(max_composer_rows),
                 min_rows: 1,
@@ -3112,9 +3152,9 @@ fn paint_composer(
         background,
     );
     let scrollbar = u16::from(composer.scrollbar);
-    let text_left = left.saturating_add(prompt_width).saturating_add(1);
-    let text_columns =
-        columns.saturating_sub(prompt_width.saturating_add(1).saturating_add(scrollbar));
+    let text_left = left.saturating_add(prompt_columns(prompt));
+    let text_columns = columns.saturating_sub(prompt_columns(prompt) + scrollbar);
+    let wrap_width = usize::from(paint.composer_width);
     if composer.scrollbar && columns > 0 {
         let total = draft_text.lines.len().max(1);
         let visible = usize::from(composer.rows);
@@ -3141,6 +3181,7 @@ fn paint_composer(
         paint.controls_key = None;
     }
     if let Some(draft) = draft {
+        let base_style = card_style(theme, Role::Base, background);
         let mention_style = card_style(theme, Role::Secondary, background);
         for (i, line) in draft_text
             .lines
@@ -3151,31 +3192,41 @@ fn paint_composer(
         {
             let y = top + (i - visible_from) as u16;
             let bounds = row(text_left, y, text_columns);
-            paint.card_line(
-                theme,
-                bounds,
-                &draft.input.value[line.clone()],
-                Role::Base,
-                false,
-                background,
-            );
-            for (slot, attachment) in draft.files.iter().enumerate() {
-                let span = &attachment.bytes;
-                if span.start < line.start || span.end > line.end {
-                    continue;
-                }
-                let x = bounds.x
-                    + (text_width(&draft.input.value[line.start..span.start]) as u16)
-                        .min(bounds.width);
-                let width = span.len() as u16;
-                if width <= bounds.x + bounds.width - x {
-                    paint.draft_references.push((row(x, y, width), slot));
-                    paint.controls_key = None;
+            if draft.files.is_empty() {
+                paint.styled_line(bounds, &draft.input.value[line.clone()], &base_style, false);
+            } else {
+                let mut x = text_left;
+                let right = text_left + text_columns;
+                for (range, slot) in draft.display_runs(line.clone()) {
+                    let value = slot.map_or_else(
+                        || &draft.input.value[range],
+                        |slot| draft.reference_label(slot, wrap_width),
+                    );
+                    let cells = text_width(value) as u16;
+                    let width = cells.min(right - x);
+                    if let Some(slot) = slot {
+                        if width < cells {
+                            break;
+                        }
+                        let rect = row(x, y, width);
+                        if value.starts_with('[') {
+                            paint.draft_references.push((rect, slot));
+                            paint.controls_key = None;
+                        }
+                        let role = match draft.files[slot].file.attachment_kind() {
+                            AttachmentKind::Image => Role::Accent,
+                            AttachmentKind::File => Role::Info,
+                        };
+                        paint.card_line(theme, rect, value, role, false, background);
+                    } else {
+                        paint.styled_line(row(x, y, width), value, &base_style, false);
+                    }
+                    x += width;
                 }
             }
             for span in draft.highlighted(line) {
                 let x = bounds.x
-                    + (text_width(&draft.input.value[line.start..span.start]) as u16)
+                    + (draft.display_width(line.start..span.start, wrap_width) as u16)
                         .min(bounds.width);
                 let width = (text_width(&draft.input.value[span]) as u16)
                     .min(bounds.x.saturating_add(bounds.width).saturating_sub(x));
@@ -3190,7 +3241,7 @@ fn paint_composer(
                 draft_text
                     .lines
                     .get(caret)
-                    .map(|line| text_width(&draft.input.value[line.start..draft.input.cursor]))
+                    .map(|line| draft.display_width(line.start..draft.input.cursor, wrap_width))
             })
             .unwrap_or(0);
         paint.surface.frame.cursor = Cursor {
@@ -4321,17 +4372,21 @@ mod tests {
         assert_eq!(chat.current_draft().unwrap().input.value, literal);
     }
 
-    fn file_rows(chat: &mut Chat, names: &[&str]) {
-        let files = names
-            .iter()
-            .map(|name| {
+    fn draft_file_rows<'a>(chat: &mut Chat, files: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let files = files
+            .into_iter()
+            .map(|(name, mime)| {
                 let mut spool = crate::app::composer_files::Spool::new().unwrap();
                 spool.write_chunk(b"draft sample").unwrap();
-                spool.finish((*name).into(), "text/plain".into()).unwrap()
+                spool.finish(name.into(), mime.into()).unwrap()
             })
             .collect();
         let target = chat.draft_target(false).unwrap();
         chat.stage_files(&target, files).unwrap();
+    }
+
+    fn file_rows(chat: &mut Chat, names: &[&str]) {
+        draft_file_rows(chat, names.iter().map(|&name| (name, "text/plain")));
     }
 
     #[test]
@@ -5357,6 +5412,41 @@ mod tests {
     }
 
     #[test]
+    fn a_24_column_composer_reclaims_prompt_room_before_abbreviating_an_image() {
+        let screen = Size {
+            cols: 24,
+            rows: 18,
+            ..size()
+        };
+        let theme = Theme::default();
+        for (sidebar, caption) in [(12, "[I1]"), (11, "[Image 1]"), (10, "[Image 1]")] {
+            let (mut app, _) = fixture();
+            app.state.sidebar.preferred_columns = Some(sidebar);
+            open_channel(&mut app.chat, 0);
+            app.chat.paste("abc", false);
+            draft_file_rows(&mut app.chat, [("diagram.png", "image/png")]);
+            let outer = app.chat_content(app.screen_geometry(screen).1);
+            app.chat
+                .paint(outer, screen, &theme, false, false, true, BACKGROUNDS);
+            paint_plain_buttons(&mut app.chat, &theme);
+            let input = app.chat.paint.composer.unwrap().input;
+            assert!((input.y..input.y + input.height).any(|y| {
+                rect_text(&app.chat.surface().frame, row(input.x, y, input.width)).contains(caption)
+            }));
+            assert_eq!(
+                app.chat.current_draft().unwrap().input.value,
+                "abc[Image 1]"
+            );
+            app.chat.key(&key("ArrowLeft"), false);
+            assert_eq!(app.chat.current_draft().unwrap().input.cursor, "abc".len());
+            app.chat.key(&key("ArrowRight"), false);
+            app.chat.key(&key("Backspace"), false);
+            assert_eq!(app.chat.current_draft().unwrap().input.value, "abc");
+            assert_eq!(app.chat.active_file_count(), 0);
+        }
+    }
+
+    #[test]
     fn narrow_reply_prompt_survives_when_buttons_do_not_fit() {
         let mut chat = Chat::default();
         open_channel(&mut chat, 0);
@@ -6152,6 +6242,51 @@ mod tests {
                 end: start + caption.len() as u32,
                 attachment_id: message.attachments[slot].id.clone(),
             });
+    }
+
+    #[test]
+    fn draft_and_posted_pills_use_catalog_glyphs_without_moving_plain_captions_or_hits() {
+        let files = [
+            ("report.pdf", "application/pdf"),
+            ("tmux.conf", "text/plain"),
+        ];
+        let mut message = attachment_post(1, &files.map(|(name, _)| name)).message;
+        message.attachments[1].file.as_mut().unwrap().mime_type = "text/plain".into();
+        message.text = "Before [File 1] [File 2] after".into();
+        let captions = ["[File 1]", "[File 2]"];
+        for (slot, caption) in captions.into_iter().enumerate() {
+            annotate_attachment(&mut message, slot, caption);
+        }
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        draft_file_rows(&mut chat, files);
+
+        let mut renderer = AttachmentPaint::new(size());
+        renderer.paint(&mut chat);
+        let hit = |slot| Hit::FileReference(CardKey { sequence: 1, slot });
+        let posted = [0, 1].map(|slot| hit_rect(&chat, hit(slot)).unwrap());
+        let draft = [0, 1].map(|slot| chat.paint.draft_references[slot]);
+        for slot in 0..2 {
+            assert_eq!(
+                rect_text(&chat.surface().frame, posted[slot]),
+                captions[slot]
+            );
+            assert_eq!(
+                rect_text(&chat.surface().frame, draft[slot].0),
+                captions[slot]
+            );
+        }
+
+        renderer.load_materials();
+        renderer.paint(&mut chat);
+        let keys = ["pdf", "tmux.conf"];
+        for slot in 0..2 {
+            let glyph = devicons::icon_for_file(std::path::Path::new(keys[slot]), &None).icon;
+            let expected = format!("{glyph} File {}", slot + 1);
+            assert_eq!(hit_rect(&chat, hit(slot)), Some(posted[slot]));
+            assert_eq!(chat.paint.draft_references[slot], draft[slot]);
+            assert_eq!(rect_text(&chat.surface().frame, posted[slot]), expected);
+            assert_eq!(rect_text(&chat.surface().frame, draft[slot].0), expected);
+        }
     }
 
     #[test]

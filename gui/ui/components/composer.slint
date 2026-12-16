@@ -1,5 +1,9 @@
 import { ActionSurface, GlassSurface } from "controls.slint";
 import { Theme } from "theme.slint";
+import { TerminalFont } from "terminal-font.slint";
+
+export struct DraftEdit { text: string, accepted: bool }
+export struct DraftFileRow { key: string, name: string, glyph: string }
 
 component ComposerActionButton inherits ActionSurface {
     in property <bool> primary;
@@ -49,7 +53,8 @@ export component Composer inherits GlassSurface {
     in property <string> editor-label: root.placeholder;
     in property <string> action-label;
     in property <string> attach-label: "Attach file";
-    in property <string> attachment-label;
+    in property <[DraftFileRow]> files;
+    in property <bool> settle-native-edits;
     in property <bool> editor-enabled;
     in property <bool> editor-read-only;
     in property <bool> can-submit;
@@ -75,20 +80,24 @@ export component Composer inherits GlassSurface {
     private property <string> committed-text;
     private property <int> committed-anchor;
     private property <int> committed-caret;
+    private property <bool> native-edit-pending;
 
-    callback edit-with-selection(string, int, int, int, int) -> string;
-    edit-with-selection(text, old-anchor, old-caret, new-anchor, new-caret) => { return text; }
+    callback edit-with-selection(string, int, int, int, int) -> DraftEdit;
+    edit-with-selection(text, old-anchor, old-caret, new-anchor, new-caret) => {
+        return { text: text, accepted: true };
+    }
     callback relinquish-focus();
     callback submit();
     callback attach();
-    callback clear-attachment();
+    callback remove-file(string);
 
     function submit-if-ready() {
         if (!root.can-submit) { return; }
         root.edit-rejected = false;
         // Android commits the native composing span synchronously on focus-out.
         if (root.commit-by-blurring && root.editor-has-focus) { root.relinquish-focus(); }
-        if (!root.edit-rejected && root.can-submit) { root.submit(); }
+        if (root.settle-native-edits) { root.flush-native-edit(); }
+        if (!root.edit-rejected && !root.composing && root.can-submit) { root.submit(); }
     }
 
     function attach-if-ready() {
@@ -97,18 +106,59 @@ export component Composer inherits GlassSurface {
         if (root.composing && root.attach-commits-preedit && root.editor-has-focus) {
             root.relinquish-focus();
         }
+        if (root.settle-native-edits) { root.flush-native-edit(); }
         if (!root.edit-rejected && !root.composing && root.can-attach) { root.attach(); }
     }
 
-    // Native TextInput can report the new caret before reporting its edit.
     function remember-selection() {
-        if (entry.text == root.committed-text) {
+        if (!root.composing && entry.text == root.committed-text) {
             root.committed-anchor = entry.anchor-position-byte-offset;
             root.committed-caret = entry.cursor-position-byte-offset;
         }
     }
 
+    // Android dispatches edited before installing the final selection, and an
+    // empty whole-buffer update only changes the text property. Changed
+    // handlers run after the native event, not between those two operations.
+    changed text => { if (root.settle-native-edits) { root.flush-native-edit(); } }
+    changed composing => { if (root.settle-native-edits) { root.flush-native-edit(); } }
+    changed anchor-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
+    changed caret-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
+    changed native-edit-pending => { if (root.native-edit-pending) { root.flush-native-edit(); } }
+
+    public function flush-native-edit() {
+        if (root.composing) { return; }
+        if (root.native-edit-pending || entry.text != root.committed-text) {
+            root.native-edit-pending = false;
+            root.reconcile-edit();
+        } else {
+            root.remember-selection();
+        }
+    }
+
+    function reconcile-edit() {
+        let caret = entry.cursor-position-byte-offset;
+        let anchor = entry.anchor-position-byte-offset;
+        let old-caret = root.committed-caret;
+        let old-anchor = root.committed-anchor;
+        let proposed = root.allow-newlines
+            ? entry.text
+            : entry.text.replace-all("\n", "").replace-all("\u{d}", "");
+        let result = root.edit-with-selection(proposed, old-anchor, old-caret, anchor, caret);
+        if (!result.accepted) {
+            root.edit-rejected = true;
+            root.replace-text(result.text, old-anchor, old-caret);
+        } else if (entry.text != result.text) {
+            let removed = entry.text.character-count - proposed.character-count;
+            root.replace-text(result.text, max(0, anchor - removed), max(0, caret - removed));
+        } else {
+            root.committed-text = result.text;
+            root.remember-selection();
+        }
+    }
+
     public function replace-text(text: string, anchor: int, caret: int) {
+        root.native-edit-pending = false;
         root.committed-text = text;
         if (entry.text != text) { entry.text = text; }
         // Native selection offsets clamp to the text's UTF-8 length.
@@ -150,14 +200,8 @@ export component Composer inherits GlassSurface {
     private property <length> side-room: max(0px,
         root.width - root.pad-left - root.pad-right - root.side-actions - root.text-gap - root.scroll-gutter);
     private property <length> line-height: max(1px, measure.font-metrics.ascent - measure.font-metrics.descent);
-    private property <float> chip-progress: root.attachment-label != "" ? 1 : 0;
-    animate chip-progress { duration: Theme.feedback; easing: Theme.curve; }
-    private property <string> chip-caption;
-    changed attachment-label => {
-        if (root.attachment-label != "") { root.chip-caption = root.attachment-label; }
-    }
-    private property <length> chip-height: 28px * root.chip-progress;
-    private property <length> chip-gap: 6px * root.chip-progress;
+    private property <length> chip-height: min(root.files.length, 3) * 28px;
+    private property <length> chip-gap: root.chip-height > 0px ? 6px : 0px;
     private property <length> side-content-height: max(root.line-height, measure.preferred-height);
     private property <length> stacked-min-height: 2 * root.action-size + root.action-gap + 2 * root.pad-y;
     private property <bool> draft-wrapped: root.side-content-height > root.line-height * 1.5;
@@ -228,42 +272,45 @@ export component Composer inherits GlassSurface {
         accessible-role: none;
     }
 
-    attachment := Rectangle {
-        visible: root.chip-progress > 0;
-        opacity: root.chip-progress;
-        x: root.pad-left;
-        y: root.pad-y;
-        width: root.text-room;
-        height: root.chip-height;
-        border-radius: root.chip-height / 2;
-        background: Theme.pill-tint;
-        clip: true;
-        Text {
-            x: 12px;
-            width: max(0px, parent.width - 48px);
-            height: parent.height;
-            text: root.attachment-label != "" ? root.attachment-label : root.chip-caption;
-            color: Theme.secondary;
-            font-size: 13px;
-            vertical-alignment: center;
-            overflow: elide;
-            accessible-role: none;
-        }
-        clear-action := ActionSurface {
-            x: parent.width - 32px;
-            y: (parent.height - self.height) / 2;
-            width: 32px; height: 28px;
-            label: "Remove attachment " + root.chip-caption;
-            enabled: root.editor-enabled && !root.editor-read-only && root.attachment-label != "";
-            activated => { root.clear-attachment(); }
-            Text {
-                width: parent.width; height: parent.height;
-                text: "×";
-                color: clear-action.enabled ? Theme.secondary : Theme.muted;
-                font-size: 17px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                accessible-role: none;
+    attachments := Flickable {
+        visible: root.files.length > 0;
+        x: root.pad-left; y: root.pad-y;
+        width: root.text-room; height: root.chip-height;
+        content-width: self.width; content-height: root.files.length * 28px;
+        interactive: self.content-height > self.height;
+        accessible-role: region; accessible-label: "Draft attachments";
+        for file[index] in root.files: Rectangle {
+            y: index * 28px;
+            width: attachments.width; height: 26px;
+            border-radius: 13px;
+            background: Theme.pill-tint;
+            HorizontalLayout {
+                x: 12px; width: max(0px, parent.width - 48px); height: parent.height; spacing: 5px;
+                if file.glyph != "": Text {
+                    text: file.glyph; font-family: TerminalFont.family; color: Theme.secondary;
+                    font-size: 13px; vertical-alignment: center; accessible-role: none;
+                }
+                Text {
+                    text: file.name; color: Theme.secondary; font-size: 13px; horizontal-stretch: 1;
+                    vertical-alignment: center; overflow: elide; accessible-role: none;
+                }
+            }
+            clear-action := ActionSurface {
+                x: parent.width - 32px;
+                width: 32px; height: parent.height;
+                label: "Remove attachment " + file.name;
+                activation-key: file.key;
+                enabled: root.editor-enabled && !root.editor-read-only;
+                activated => { root.remove-file(file.key); }
+                Text {
+                    width: parent.width; height: parent.height;
+                    text: "×";
+                    color: clear-action.enabled ? Theme.secondary : Theme.muted;
+                    font-size: 17px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
             }
         }
     }
@@ -317,12 +364,13 @@ export component Composer inherits GlassSurface {
                     auto-complete: !root.literal-input,
                 };
                 cursor-position-changed(pos) => {
-                    root.remember-selection();
+                    if (!root.settle-native-edits) { root.remember-selection(); }
                     root.caret-y = pos.y;
                     root.reveal-caret();
                 }
                 key-pressed(event) => {
-                    root.remember-selection();
+                    if (root.settle-native-edits) { root.flush-native-edit(); }
+                    else { root.remember-selection(); }
                     let enter = event.text == Key.Return || event.text == "\u{d}";
                     if (root.literal-input) {
                         if (event.modifiers.control || event.modifiers.meta
@@ -337,30 +385,8 @@ export component Composer inherits GlassSurface {
                     return reject;
                 }
                 edited => {
-                    let raw-cursor = self.cursor-position-byte-offset;
-                    // Focus-out can collapse a selection before committing Android preedit.
-                    let old-caret = root.committed-caret;
-                    let old-anchor = self.has-focus ? root.committed-anchor : old-caret;
-                    let proposed = root.allow-newlines
-                        ? self.text
-                        : self.text.replace-all("\n", "").replace-all("\u{d}", "");
-                    let retained = root.edit-with-selection(proposed, old-anchor, old-caret,
-                        self.anchor-position-byte-offset, raw-cursor);
-                    let rejected = retained != proposed;
-                    let accepted = root.allow-newlines
-                        ? retained
-                        : retained.replace-all("\n", "").replace-all("\u{d}", "");
-                    if (rejected) {
-                        root.edit-rejected = true;
-                        root.replace-text(accepted, old-anchor, old-caret);
-                    } else if (self.text != accepted) {
-                        let removed = self.text.character-count - proposed.character-count;
-                        let cursor = max(0, raw-cursor - removed);
-                        root.replace-text(accepted, cursor, cursor);
-                    } else {
-                        root.committed-text = accepted;
-                        root.remember-selection();
-                    }
+                    if (root.settle-native-edits) { root.native-edit-pending = true; }
+                    else { root.reconcile-edit(); }
                 }
                 accepted => { root.submit-if-ready(); }
             }
