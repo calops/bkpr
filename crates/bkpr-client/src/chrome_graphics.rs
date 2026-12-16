@@ -448,6 +448,7 @@ impl ChromeGraphics {
         index: usize,
         base: u32,
         transparent_left_gutter: bool,
+        exclusions: &[Rect],
     ) -> bool {
         let Some(styles) = self.1.as_ref() else {
             return false;
@@ -461,7 +462,7 @@ impl ChromeGraphics {
             && self
                 .3
                 .workspace
-                .place(&self.0, frame, index, base, style, &[])
+                .place(&self.0, frame, index, base, style, exclusions)
     }
 
     /// Paint the tiled sections in the native graphics frame, beneath any overlays.
@@ -976,7 +977,7 @@ mod tests {
             markers.push((artwork, frame, effects, original, image));
         }
         let mut rich = bkpr_tui_framework::blank(size);
-        assert!(chrome.decorate_pane(&mut rich, rect, 0, 64, false));
+        assert!(chrome.decorate_pane(&mut rich, rect, 0, 64, false, &[]));
         for raised in [false, true] {
             assert!(chrome.decorate_window_in_clipped(&mut rich, rect, raised, 128, &[]));
             assert!(chrome.decorate_window_with_geometry(
@@ -1040,7 +1041,14 @@ mod tests {
         let mut native = bkpr_tui_framework::graphics_frame(size);
         chrome.prepare_panes(size, absolute.into_iter());
         for (index, rect) in absolute.into_iter().enumerate() {
-            assert!(chrome.decorate_pane(&mut native, rect, index, 1 + index as u32 * 64, false));
+            assert!(chrome.decorate_pane(
+                &mut native,
+                rect,
+                index,
+                1 + index as u32 * 64,
+                false,
+                &[]
+            ));
         }
         assert_eq!(chat.images.len(), 1);
         assert_ne!(chat.images[0].pixels, native.images[0].pixels);
@@ -1081,7 +1089,7 @@ mod tests {
         let mut plain = bkpr_tui_framework::blank(size);
         bkpr_tui_framework::text(&mut plain, 1, 1, "retained title and content", false);
         let original = plain.clone();
-        assert!(!chrome.decorate_pane(&mut plain, rect, 0, 64, false));
+        assert!(!chrome.decorate_pane(&mut plain, rect, 0, 64, false, &[]));
         assert_eq!(
             chrome.decorate_chat_panes(&mut plain, origin, &sections, 1, &[], [None; 2]),
             0
@@ -1126,7 +1134,7 @@ mod tests {
             ));
             assert!(std::sync::Arc::ptr_eq(image, &effects.images[0]));
         }
-        assert!(chrome.decorate_pane(&mut plain, rect, 0, 64, false));
+        assert!(chrome.decorate_pane(&mut plain, rect, 0, 64, false, &[]));
     }
 
     #[test]

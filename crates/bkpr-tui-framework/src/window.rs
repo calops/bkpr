@@ -526,6 +526,35 @@ pub fn tiled_border_rows(
     }
 }
 
+/// Single-row badge identifying a zoomed pane on its top border.
+///
+/// `pane` is the pane's outer rectangle in screen cells. Returns the absolute
+/// label rectangle and label text, or `None` when the frame has no top rim or
+/// is narrower than six cells (four interior cells).
+pub fn zoom_label(pane: Rect) -> Option<(Rect, &'static str)> {
+    if pane.width < 3 || pane.height < 3 {
+        return None;
+    }
+    let interior = pane.width - 2;
+    let label = if interior >= 6 {
+        " ZOOM "
+    } else if interior >= 4 {
+        "ZOOM"
+    } else {
+        return None;
+    };
+    let width = u16::try_from(crate::text_width(label)).ok()?;
+    Some((
+        Rect {
+            x: pane.x + 1,
+            y: pane.y,
+            width,
+            height: 1,
+        },
+        label,
+    ))
+}
+
 /// Decorate an existing local frame, preserving its content and cursor state.
 pub fn decorate(frame: &mut Frame, title: &str, border: Border) -> Rect {
     for (rect, label, selected) in border_rows(frame.size, title, border) {
@@ -1101,6 +1130,31 @@ mod tests {
         assert!(!below.contains(0, 1));
         assert_eq!(beside(size(1, 1), 1, 0, 10, 10), None);
     }
+    #[test]
+    fn zoom_label_uses_the_top_rim_and_omits_tiny_frames() {
+        let pane = Rect {
+            x: 4,
+            y: 2,
+            width: 20,
+            height: 8,
+        };
+        assert_eq!(
+            zoom_label(pane),
+            Some((
+                Rect {
+                    x: 5,
+                    y: 2,
+                    width: 6,
+                    height: 1
+                },
+                " ZOOM "
+            ))
+        );
+        assert_eq!(zoom_label(Rect { width: 6, ..pane }).unwrap().1, "ZOOM");
+        assert!(zoom_label(Rect { width: 5, ..pane }).is_none());
+        assert!(zoom_label(Rect { height: 2, ..pane }).is_none());
+    }
+
     #[test]
     fn minimal_frames_have_no_border_or_lost_content() {
         assert!(border_rows(size(2, 8), "title", Border::Rounded).is_empty());

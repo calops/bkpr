@@ -327,6 +327,7 @@ struct Attached {
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
     queued_colors: Option<(u64, ThemeId, u64)>,
     retirement_requested: bool,
+    suspended: bool,
     retirement_policy: RetirementPolicy,
     retirement_focus_out: bool,
     retirement_error: Option<anyhow::Error>,
@@ -985,6 +986,55 @@ impl App {
         self.state.reconcile(&self.registry);
         self.synchronize_tree_focus();
     }
+    fn zoom_target_available(&self, target: &SidebarTarget) -> bool {
+        let SidebarTarget::Pane { workspace, pane } = target else {
+            return false;
+        };
+        let Some(workspace) = self
+            .registry
+            .workspaces
+            .iter()
+            .find(|candidate| candidate.id == *workspace)
+        else {
+            return false;
+        };
+        let window_id = self
+            .registry
+            .panes
+            .iter()
+            .find(|info| {
+                info.id == *pane && info.workspace_id.as_deref() == Some(workspace.id.as_str())
+            })
+            .and_then(|info| info.window_id.as_deref())
+            .or_else(|| {
+                self.registry
+                    .graphical_panes
+                    .iter()
+                    .find(|info| info.id == *pane && info.workspace_id == workspace.id)
+                    .map(|info| info.window_id.as_str())
+            });
+        window_id.is_some_and(|window_id| {
+            workspace
+                .windows
+                .iter()
+                .find(|window| window.id == *window_id)
+                .is_some_and(|window| {
+                    crate::controller::zoomable_layout(window.layout.as_ref(), pane)
+                })
+        })
+    }
+    fn toggle_zoom(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            !self.chat.visible(),
+            "pane zoom is unavailable while a workspace chat is open"
+        );
+        self.retire_resize();
+        if self.state.toggle_zoom(&self.registry) {
+            Ok(())
+        } else {
+            bail!("focused pane already fills this window")
+        }
+    }
     fn toggle_chrome(&mut self) {
         self.chrome_graphics_enabled = !self.chrome_graphics_enabled;
         self.notify(
@@ -1115,6 +1165,17 @@ impl App {
             if !self.options.read_only && display.is_none() {
                 actions.push(item("󰏫", "Rename", Action::RenameSelected));
             }
+        }
+        if let TreeNode::Native(native) = &target.node
+            && let SidebarTarget::Pane { pane, .. } = native
+            && self.zoom_target_available(native)
+        {
+            let zoomed = self.state.zoom_pane() == Some(pane.as_str());
+            actions.push(item(
+                if zoomed { "󰡍" } else { "󰊓" },
+                if zoomed { "Unzoom pane" } else { "Zoom pane" },
+                Action::ToggleZoom,
+            ));
         }
         if self.options.read_only
             && matches!(target.node, TreeNode::Native(SidebarTarget::Pane { .. }))
@@ -1313,6 +1374,7 @@ impl App {
                     | Action::RemovePaneFromLayout
                     | Action::MovePane(_)
                     | Action::FocusPane(_)
+                    | Action::ToggleZoom
             )
         {
             return false;
@@ -1467,8 +1529,19 @@ impl App {
             | Action::SplitHorizontal
             | Action::SplitVertical
             | Action::RemovePaneFromLayout
-            | Action::MovePane(_)
-            | Action::StartResize => !self.options.read_only,
+            | Action::MovePane(_) => !self.options.read_only,
+            Action::StartResize => !self.options.read_only && !self.state.zoomed(),
+            Action::ToggleZoom if self.state.sidebar.active => self
+                .sidebar_target
+                .as_ref()
+                .and_then(|target| match &target.node {
+                    TreeNode::Native(native) => Some(native),
+                    TreeNode::Session => None,
+                })
+                .is_some_and(|target| self.zoom_target_available(target)),
+            Action::ToggleZoom => {
+                !self.chat.visible() && self.state.can_toggle_zoom(&self.registry)
+            }
             Action::CopySelection => {
                 self.options.clipboard_policy != "deny"
                     && (!self.chat.visible()
@@ -2309,6 +2382,7 @@ impl App {
         if self.chat.workspace() != Some(workspace.as_str()) {
             self.switch(workspace.clone());
         }
+        self.state.clear_zoom();
         self.retire_resize();
         self.selection_focus_lost();
         self.close_search();
@@ -2877,7 +2951,7 @@ impl App {
     fn poll_views(&mut self) {
         let mut failed = Vec::new();
         for (pane, view) in &mut self.views {
-            if self.view_failures.contains_key(pane) {
+            if self.view_failures.contains_key(pane) || !view.spec.visible {
                 continue;
             }
             let result = view.pump.latest().and_then(|snapshot| {
@@ -3280,7 +3354,7 @@ impl App {
             kitty_graphics: self.colors.graphics.supported(),
         }
     }
-    fn rects(&self, size: Size) -> Vec<(String, Rect)> {
+    fn layout_rects(&self, size: Size) -> Vec<(String, Rect)> {
         let (_, content) = self.screen_geometry(size);
         let mut rects = Vec::new();
         if self.chat.visible() {
@@ -3290,6 +3364,19 @@ impl App {
             layout_rects(window.layout.as_ref(), content, &mut rects);
         }
         rects
+    }
+    fn zoom_presentation(&self, size: Size) -> Option<(String, Rect)> {
+        if self.chat.visible() {
+            return None;
+        }
+        let pane = self.state.zoom_pane()?;
+        Some((pane.to_owned(), self.screen_geometry(size).1))
+    }
+    fn rects(&self, size: Size) -> Vec<(String, Rect)> {
+        if let Some(pane) = self.zoom_presentation(size) {
+            return vec![pane];
+        }
+        self.layout_rects(size)
     }
     fn pane_retiring(&self, pane: &str) -> bool {
         self.retiring
@@ -3620,7 +3707,7 @@ impl App {
     fn sync_graphical_views(
         &mut self,
         size: Size,
-        rects: &[(String, Rect)],
+        presented: &[(String, Rect)],
         visible: &HashSet<String>,
         foreground: bool,
     ) {
@@ -3645,7 +3732,7 @@ impl App {
         });
         let Some(runtime) = runtime else { return };
         let mut failed = Vec::new();
-        for (pane, outer) in rects {
+        for (pane, outer) in presented {
             if !visible.contains(pane) {
                 continue;
             }
@@ -3704,8 +3791,14 @@ impl App {
         }
     }
 
-    fn sync_views(&mut self, size: Size, rects: &[(String, Rect)], foreground: bool) -> Result<()> {
-        let visible = rects
+    fn sync_views(
+        &mut self,
+        size: Size,
+        layout: &[(String, Rect)],
+        presented: &[(String, Rect)],
+        foreground: bool,
+    ) -> Result<()> {
+        let visible = presented
             .iter()
             .filter(|(_, outer)| {
                 let body = self.pane_content(*outer);
@@ -3713,6 +3806,17 @@ impl App {
             })
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
+        let layout_visible = (layout != presented).then(|| {
+            layout
+                .iter()
+                .filter(|(_, outer)| {
+                    let body = self.pane_content(*outer);
+                    body.height != 0 && body.width != 0
+                })
+                .map(|(id, _)| id.clone())
+                .collect::<HashSet<_>>()
+        });
+        let layout_visible = layout_visible.as_ref().unwrap_or(&visible);
         self.lease_pending.retain(|pane| visible.contains(pane));
         if self
             .focus_intent
@@ -3736,7 +3840,7 @@ impl App {
                     .iter()
                     .any(|pane| pane.id == *id && pane.managed)
         });
-        self.sync_graphical_views(size, rects, &visible, foreground);
+        self.sync_graphical_views(size, presented, &visible, foreground);
         if activate_display
             && self.state.focused.as_ref().is_some_and(|id| {
                 !self.lease_pending.contains(id)
@@ -3748,12 +3852,32 @@ impl App {
         {
             self.claim_display_focus();
         }
-        self.pane_feedback.retain(|pane, _| visible.contains(pane));
+        self.pane_feedback
+            .retain(|pane, _| visible.contains(pane) || layout_visible.contains(pane));
+        let hidden_views: Vec<(String, String)> = self
+            .views
+            .iter()
+            .filter(|(pane, attached)| {
+                !attached.retirement_requested
+                    && attached.spec.visible
+                    && layout_visible.contains(*pane)
+                    && !visible.contains(*pane)
+            })
+            .map(|(pane, attached)| (pane.clone(), attached.view.clone()))
+            .collect();
+        if !hidden_views.is_empty() {
+            let mut cleanup = Ok(());
+            for (pane, view) in &hidden_views {
+                self.cancel_pointer(pane, view);
+            }
+            accumulate_cleanup(&mut cleanup, self.flush_pointer_releases());
+            self.scope_input_result(cleanup)?;
+        }
         let removed = self
             .views
             .keys()
             .filter(|id| {
-                !visible.contains(*id)
+                !(visible.contains(*id) || layout_visible.contains(*id))
                     || self.views[*id].retirement_requested
                     || self.view_failures.contains_key(*id)
                     || self
@@ -3786,6 +3910,43 @@ impl App {
             let result = self.retire_view(&id, true);
             self.scope_input_result(result)?;
         }
+        let hidden_specs: Vec<(String, ViewSpec)> = self
+            .views
+            .iter()
+            .filter_map(|(pane, attached)| {
+                if attached.retirement_requested
+                    || !layout_visible.contains(pane)
+                    || visible.contains(pane)
+                    || self.view_failures.contains_key(pane)
+                {
+                    return None;
+                }
+                (attached.spec.visible || attached.spec.interactive || attached.spec.clipboard)
+                    .then(|| {
+                        let mut spec = attached.spec.clone();
+                        spec.visible = false;
+                        spec.interactive = false;
+                        spec.clipboard = false;
+                        (pane.clone(), spec)
+                    })
+            })
+            .collect();
+        for (pane, spec) in hidden_specs {
+            let Some(view) = self.views.get(&pane).map(|attached| attached.view.clone()) else {
+                continue;
+            };
+            if self.queue_control(
+                &pane,
+                PaneRequest::Update {
+                    view_id: view,
+                    spec: spec.clone(),
+                },
+            )? {
+                let attached = self.views.get_mut(&pane).unwrap();
+                attached.spec = spec;
+                attached.suspended = true;
+            }
+        }
         let mut index = 0;
         while index < self.retiring_candidates.len() {
             let candidate = &mut self.retiring_candidates[index];
@@ -3807,14 +3968,14 @@ impl App {
                 }
             }
         }
-        let focused = rects
+        let focused = presented
             .iter()
             .position(|(id, _)| Some(id) == self.state.focused.as_ref());
         for index in focused
             .into_iter()
-            .chain((0..rects.len()).filter(|index| Some(*index) != focused))
+            .chain((0..presented.len()).filter(|index| Some(*index) != focused))
         {
-            let (id, rect) = &rects[index];
+            let (id, rect) = &presented[index];
             let rect = self.pane_content(*rect);
             if rect.width == 0 || rect.height == 0 {
                 continue;
@@ -3855,10 +4016,12 @@ impl App {
                     || attached.spec.input != spec.input
                     || attached.spec.clipboard != spec.clipboard
                     || attached.spec.kitty_graphics != spec.kitty_graphics
+                    || attached.suspended
                     || self.lease_pending.contains(id)
                 {
                     let view = attached.view.clone();
-                    let activate = self.lease_pending.contains(id) && spec.interactive;
+                    let activate =
+                        (self.lease_pending.contains(id) || attached.suspended) && spec.interactive;
                     let request = if activate {
                         PaneRequest::Activate {
                             view_id: view,
@@ -3873,7 +4036,9 @@ impl App {
                     let reassert_focus =
                         activate && spec.input && self.state.focused.as_ref() == Some(id);
                     if self.queue_control(id, request)? {
-                        self.views.get_mut(id).unwrap().spec = spec;
+                        let attached = self.views.get_mut(id).unwrap();
+                        attached.spec = spec;
+                        attached.suspended = false;
                         self.lease_pending.remove(id);
                         if reassert_focus
                             && let Some(intent) = &mut self.focus_intent
@@ -5056,6 +5221,7 @@ impl App {
                 | Action::SplitHorizontal
                 | Action::SplitVertical
                 | Action::RemovePaneFromLayout
+                | Action::ToggleZoom
                 | Action::MovePane(_)
                 | Action::FocusPane(_)
                 | Action::PreviousWorkspace
@@ -5132,6 +5298,11 @@ impl App {
             self.state.sidebar.select(target.clone());
             self.selection_epoch = self.selection_epoch.wrapping_add(1);
         }
+        if action == Action::ToggleZoom
+            && let Some(pane) = self.state.focused.clone()
+        {
+            self.focus(pane);
+        }
         match action {
             Action::ActivateSelected => {
                 let target = target.context("no selected native tree target")?;
@@ -5181,9 +5352,10 @@ impl App {
                     layout: remove_leaf(window.layout, pane),
                 })?;
             }
+            Action::ToggleZoom => self.toggle_zoom()?,
             Action::MovePane(direction) => self.move_directional(direction.key(), size)?,
             Action::FocusPane(direction) => {
-                let rects = self.rects(size);
+                let rects = self.layout_rects(size);
                 self.directional(direction.key(), &rects);
             }
             Action::PreviousWorkspace | Action::NextWorkspace => {
@@ -5316,7 +5488,7 @@ impl App {
         if self.options.read_only {
             bail!("read-only client cannot rearrange panes");
         }
-        let rects = self.rects(size);
+        let rects = self.layout_rects(size);
         let Some(target) = self.directional_target(key, &rects) else {
             self.notify("No pane in that direction; layout unchanged".into());
             return Ok(());
@@ -5867,6 +6039,7 @@ impl App {
                         layout,
                     })?;
                 }
+                Some(Action::ToggleZoom) => self.toggle_zoom()?,
                 Some(Action::PreviousWorkspace) => {
                     self.chat.close();
                     self.retire_resize();
@@ -5891,7 +6064,10 @@ impl App {
                 Some(Action::MovePane(direction)) => {
                     self.move_directional(direction.key(), size)?
                 }
-                Some(Action::FocusPane(direction)) => self.directional(direction.key(), rects),
+                Some(Action::FocusPane(direction)) => {
+                    let layout_rects = self.layout_rects(size);
+                    self.directional(direction.key(), &layout_rects);
+                }
                 Some(Action::Cancel) => {}
                 _ => self.notify("Unknown Ctrl-b command; press Ctrl-b for bindings".into()),
             };
@@ -7229,6 +7405,7 @@ fn attach(
         transports: Vec::new(),
         queued_colors: None,
         retirement_requested: false,
+        suspended: false,
         retirement_policy: RetirementPolicy::Visible,
         retirement_focus_out: false,
         retirement_error: None,
@@ -7654,22 +7831,37 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             tree_artwork.reset(size);
             app.validate_sidebar_resize(size);
             app.validate_resize(size);
-            let rects = app.rects(size);
+            let layout_rects = app.layout_rects(size);
+            let zoom_entry = app.zoom_presentation(size);
+            let zoomed_rect = zoom_entry.as_ref().map(|(_, rect)| *rect);
+            let zoom_rects = zoom_entry.map(|entry| [entry]);
+            let rects: &[(String, Rect)] = zoom_rects
+                .as_ref()
+                .map_or(layout_rects.as_slice(), |entries| &entries[..]);
+            let zoom_cue = zoomed_rect.and_then(bkpr_tui_framework::window::zoom_label);
             let chat_frame = app.chat.visible().then(|| app.screen_geometry(size).1);
+            let zoom_extra = app
+                .state
+                .zoom_pane()
+                .filter(|pane| !layout_rects.iter().any(|(id, _)| id == *pane));
+            let scoped_count = layout_rects.len() + usize::from(zoom_extra.is_some());
+            let scoped_ids = || {
+                layout_rects
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .chain(zoom_extra)
+            };
             if resource_namespace != Some((attachment, generation))
-                || scoped_panes.len() != rects.len()
+                || scoped_panes.len() != scoped_count
                 || scoped_panes
                     .iter()
-                    .zip(&rects)
-                    .any(|(old, (id, _))| old != id)
+                    .map(String::as_str)
+                    .zip(scoped_ids())
+                    .any(|(old, id)| old != id)
             {
-                renderer.set_resource_namespace(
-                    attachment,
-                    generation,
-                    rects.iter().map(|(id, _)| id.as_str()),
-                );
+                renderer.set_resource_namespace(attachment, generation, scoped_ids());
                 scoped_panes.clear();
-                scoped_panes.extend(rects.iter().map(|(id, _)| id.clone()));
+                scoped_panes.extend(scoped_ids().map(str::to_owned));
                 resource_namespace = Some((attachment, generation));
                 placeholders.clear();
             }
@@ -7684,9 +7876,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             let chat_rect = chat_frame.map(|outer| app.chat_content(outer));
             app.poll_graphical_views(&mut graphical_transports);
-            app.sync_views(size, &rects, terminal.observed_focus() != Some(false))?;
+            app.sync_views(
+                size,
+                &layout_rects,
+                rects,
+                terminal.observed_focus() != Some(false),
+            )?;
             app.poll_views();
-            app.sync_pane_feedback(size, &rects);
+            app.sync_pane_feedback(size, &layout_rects);
             let search = app.flush_search();
             app.scope_input_result(search)?;
             let tick = app.selection_tick();
@@ -7763,7 +7960,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     native: crate::controller::ChromeContext {
                         size,
                         state: &app.state,
-                        rects: &rects,
+                        rects,
                         chat_frame,
                         pane_graphics: &pane_graphics,
                         guide_rows,
@@ -7785,7 +7982,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     native: crate::controller::ChromeContext {
                         size,
                         state: &app.state,
-                        rects: &rects,
+                        rects,
                         chat_frame,
                         pane_graphics: &pane_graphics,
                         guide_rows,
@@ -7825,12 +8022,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             next_pane_graphics.clear();
             let sidebar_width = app.screen_geometry(size).0.width;
             for (index, rect) in frames.enumerate() {
+                let exclusions: &[Rect] = if Some(rect) == zoomed_rect {
+                    zoom_cue
+                        .as_ref()
+                        .map(|(band, _)| std::slice::from_ref(band))
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                };
                 if graphics.decorate_pane(
                     &mut chrome_surface.frame,
                     rect,
                     index,
                     pane_placement_base + index as u32 * 64,
                     rect.x == sidebar_width,
+                    exclusions,
                 ) {
                     next_pane_graphics.push(rect);
                 }
@@ -7845,7 +8051,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         native: crate::controller::ChromeContext {
                             size,
                             state: &app.state,
-                            rects: &rects,
+                            rects,
                             chat_frame,
                             pane_graphics: &pane_graphics,
                             guide_rows,
@@ -7865,7 +8071,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         native: crate::controller::ChromeContext {
                             size,
                             state: &app.state,
-                            rects: &rects,
+                            rects,
                             chat_frame,
                             pane_graphics: &pane_graphics,
                             guide_rows,
@@ -8645,7 +8851,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 None
             };
             terminal.set_background(&mut out, background)?;
-            app.paint_pane_feedback(size, &rects, &theme);
+            app.paint_pane_feedback(size, rects, &theme);
             let chat_focused = app.host_focused
                 && !sidebar_active
                 && !popup
@@ -8769,7 +8975,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             ]);
             fds.extend_from_slice(&session_fds);
             for (pane, view) in &app.views {
-                if view.retirement_requested || app.view_failures.contains_key(pane) {
+                if view.retirement_requested
+                    || app.view_failures.contains_key(pane)
+                    || !view.spec.visible
+                {
                     continue;
                 }
                 fds.push(libc::pollfd {
@@ -8886,7 +9095,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     }
                     surfaces.push(surface);
                 }
-                for (id, outer) in &rects {
+                for (id, outer) in rects {
                     let rect = app.pane_content(*outer);
                     if rect.height == 0 || rect.width == 0 {
                         continue;
@@ -9689,7 +9898,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.sidebar_resize_hover = false;
             }
             let resized_rects = (input_size != size).then(|| app.rects(input_size));
-            let input_rects = resized_rects.as_deref().unwrap_or(&rects);
+            let input_rects = resized_rects.as_deref().unwrap_or(rects);
             if !PhysicalInputTurn::ready(&fds[0]) {
                 let parts = if last_input.elapsed() > Duration::from_millis(50) {
                     vec![InputPart::Keys(demux.flush_escape())]
@@ -11538,7 +11747,9 @@ pub(super) mod tests {
         let (mut app, received) = fixture();
         unavailable_fixture(&mut app);
         let before = serde_json::to_value(&app.registry).unwrap();
-        app.sync_views(size(), &app.rects(size()), true).unwrap();
+        let layout = app.layout_rects(size());
+        let rects = app.rects(size());
+        app.sync_views(size(), &layout, &rects, true).unwrap();
         assert!(!app.jobs.contains("attach:focused-pane"));
         assert!(app.active().is_none());
         reopen_key(&mut app).unwrap();
@@ -11917,6 +12128,7 @@ pub(super) mod tests {
                 transports: Vec::new(),
                 queued_colors: None,
                 retirement_requested: false,
+                suspended: false,
                 retirement_policy: RetirementPolicy::Visible,
                 retirement_focus_out: false,
                 retirement_error: None,
@@ -13128,7 +13340,7 @@ pub(super) mod tests {
                 height: size().rows,
             };
             let rects = vec![("focused-pane".into(), rect), ("beta".into(), rect)];
-            app.sync_views(size(), &rects, true).unwrap();
+            app.sync_views(size(), &rects, &rects, true).unwrap();
             assert!(!app.jobs.contains("attach:focused-pane"));
             while let Ok(operation) = capture.try_recv() {
                 assert!(matches!(operation, Operation::Pane { pane_id, .. } if pane_id == "beta"));
@@ -13141,7 +13353,7 @@ pub(super) mod tests {
                 _ => drop(done),
             }
             app.reap_retiring().unwrap();
-            app.sync_views(size(), &rects, true).unwrap();
+            app.sync_views(size(), &rects, &rects, true).unwrap();
             if completion == 0 {
                 assert!(app.jobs.contains("attach:focused-pane"));
                 assert!(!app.view_failures.contains_key("focused-pane"));
@@ -16195,6 +16407,550 @@ pub(super) mod tests {
         );
         assert_eq!(app.recent_directories.len(), RECENT_DIRECTORY_LIMIT);
         assert_eq!(app.recent_directories[0], PathBuf::from("/tmp/recent-3"));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CapturedPaneUpdate {
+        pane: String,
+        size: Size,
+        kind: &'static str,
+        visible: bool,
+        interactive: bool,
+        clipboard: bool,
+        input: bool,
+    }
+
+    fn captured_pane_updates(capture: &updates::Capture) -> Vec<CapturedPaneUpdate> {
+        let mut updates = Vec::new();
+        while let Ok(operation) = capture.try_recv() {
+            let Operation::Pane {
+                pane_id, request, ..
+            } = operation
+            else {
+                panic!("unexpected non-pane operation");
+            };
+            let (kind, spec) = match request {
+                PaneRequest::Update { spec, .. } => ("update", spec),
+                PaneRequest::Activate { spec, .. } => ("activate", spec),
+                _ => panic!("unexpected pane request"),
+            };
+            updates.push(CapturedPaneUpdate {
+                pane: pane_id,
+                size: spec.size,
+                kind,
+                visible: spec.visible,
+                interactive: spec.interactive,
+                clipboard: spec.clipboard,
+                input: spec.input,
+            });
+        }
+        updates
+    }
+
+    fn pane_update(
+        pane: &str,
+        size: Size,
+        kind: &'static str,
+        visible: bool,
+        interactive: bool,
+        clipboard: bool,
+    ) -> CapturedPaneUpdate {
+        CapturedPaneUpdate {
+            pane: pane.into(),
+            size,
+            kind,
+            visible,
+            interactive,
+            clipboard,
+            input: true,
+        }
+    }
+
+    #[test]
+    fn pane_zoom_projects_full_window_and_revokes_hidden_sibling_authority() {
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let area = app.screen_geometry(pointer.size).1;
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        let original = app.views["focused-pane"].spec.size;
+        let peer = app.views["beta"].spec.size;
+        let registry_before = serde_json::to_value(&app.registry).unwrap();
+
+        app.toggle_zoom().unwrap();
+        assert_eq!(app.state.zoom_pane(), Some("focused-pane"));
+        assert_eq!(
+            serde_json::to_value(&app.registry).unwrap(),
+            registry_before
+        );
+        let zoomed = app.rects(pointer.size);
+        assert_eq!(zoomed, vec![("focused-pane".into(), area)]);
+        assert_eq!(app.layout_rects(pointer.size), layout);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        let full = app.pane_content(area).size(pointer.size);
+        assert_ne!(full, original);
+        assert_eq!(
+            captured_pane_updates(&capture),
+            vec![
+                pane_update("beta", peer, "update", false, false, false),
+                pane_update("focused-pane", full, "update", true, true, true),
+            ]
+        );
+        assert_eq!(app.views["beta"].spec.size, peer);
+        assert!(!app.views["beta"].spec.visible);
+        assert!(!app.views["beta"].spec.interactive);
+        assert!(!app.views["beta"].spec.clipboard);
+        assert!(app.views["beta"].spec.input);
+        assert!(app.retiring.is_empty());
+        assert!(app.resize_feedback(pointer.size).is_empty());
+        assert!(app.begin_keyboard_resize(pointer.size).is_err());
+
+        app.toggle_zoom().unwrap();
+        assert_eq!(app.state.zoom_pane(), None);
+        let unzoomed = app.rects(pointer.size);
+        assert_eq!(unzoomed, layout);
+        app.sync_views(pointer.size, &layout, &unzoomed, true)
+            .unwrap();
+        assert_eq!(
+            captured_pane_updates(&capture),
+            vec![
+                pane_update("focused-pane", original, "update", true, true, true),
+                pane_update("beta", peer, "activate", true, true, true),
+            ]
+        );
+        assert_eq!(app.views["beta"].spec.size, peer);
+        assert!(app.views["beta"].spec.visible);
+        assert!(app.views.contains_key("beta"));
+        assert!(app.retiring.is_empty());
+    }
+
+    #[test]
+    fn zoom_action_is_advertised_in_keyguide_and_pane_context_menu() {
+        use crate::keyguide::{Action, Context};
+        let (mut app, _capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        assert!(app.supports_action(Action::ToggleZoom));
+        let mut z = key("KeyZ");
+        z.text = "z".into();
+        assert_eq!(
+            crate::keyguide::lookup(Context::CommandPrefix, &z),
+            Some(Action::ToggleZoom)
+        );
+        app.state.prefix = true;
+        app.refresh_guide(pointer.size);
+        assert!(
+            app.guide
+                .content
+                .expanded
+                .iter()
+                .any(|row| row.contains("toggle pane zoom")),
+            "keyguide rows: {:?}",
+            app.guide.content.expanded
+        );
+        app.key(z, &mut Vec::new(), pointer.size, &pointer.rects)
+            .unwrap();
+        assert!(app.state.zoomed());
+        app.toggle_zoom().unwrap();
+        assert!(!app.state.zoomed());
+
+        publish_test_tree(&mut app);
+        let target = TreeTarget {
+            owner: app.tree_owner(),
+            node: TreeNode::Native(SidebarTarget::Pane {
+                workspace: "resize".into(),
+                pane: "focused-pane".into(),
+            }),
+        };
+        let menu_text = |app: &mut App| {
+            app.open_sidebar_menu(Some(target.clone()), (0, 0), pointer.size);
+            let menu = app.sidebar_menu.as_mut().expect("pane context menu");
+            let placement = menu.widget.placement(pointer.size).expect("menu fits");
+            menu.widget.paint(
+                placement.outer.size(pointer.size),
+                &Theme::default(),
+                bkpr_tui_framework::window::PopupRim::Outline,
+            );
+            menu.widget
+                .frame()
+                .expect("painted menu")
+                .rows
+                .iter()
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let dispatch = |app: &mut App| {
+            let menu = app.sidebar_menu.as_mut().expect("open pane menu");
+            let mut found = false;
+            for _ in 0..32 {
+                if menu.widget.selected() == Some(&Action::ToggleZoom) {
+                    found = true;
+                    break;
+                }
+                menu.widget.navigate(true);
+            }
+            assert!(found, "zoom action missing from the rendered pane menu");
+            app.choose_sidebar_menu(Action::ToggleZoom, pointer.size);
+            let Some(SessionAction::Tree {
+                target,
+                action,
+                size,
+                preserve_hover,
+            }) = app.session_action.take()
+            else {
+                panic!("expected sidebar tree action");
+            };
+            let TreeNode::Native(native) = target.node else {
+                panic!("expected native pane target");
+            };
+            app.dispatch_tree_action(Some(&native), action, size, preserve_hover)
+                .unwrap();
+        };
+        assert!(menu_text(&mut app).contains("Zoom pane"));
+        dispatch(&mut app);
+        assert!(app.state.zoomed());
+        assert!(menu_text(&mut app).contains("Unzoom pane"));
+        dispatch(&mut app);
+        assert!(!app.state.zoomed());
+        app.open_chat("resize".into());
+        assert!(app.chat.visible());
+        assert!(menu_text(&mut app).contains("Zoom pane"));
+        dispatch(&mut app);
+        assert!(app.state.zoomed());
+        assert!(!app.chat.visible());
+    }
+
+    #[test]
+    fn pane_menu_zoom_targets_unfocused_sibling_through_focus_lease() {
+        use crate::keyguide::Action;
+        let (mut app, _capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        publish_test_tree(&mut app);
+        let target = TreeTarget {
+            owner: app.tree_owner(),
+            node: TreeNode::Native(SidebarTarget::Pane {
+                workspace: "resize".into(),
+                pane: "beta".into(),
+            }),
+        };
+        app.open_sidebar_menu(Some(target), (0, 0), pointer.size);
+        let menu = app.sidebar_menu.as_mut().expect("pane context menu");
+        let mut found = false;
+        for _ in 0..32 {
+            if menu.widget.selected() == Some(&Action::ToggleZoom) {
+                found = true;
+                break;
+            }
+            menu.widget.navigate(true);
+        }
+        assert!(found);
+        app.choose_sidebar_menu(Action::ToggleZoom, pointer.size);
+        let Some(SessionAction::Tree {
+            target,
+            action,
+            size,
+            preserve_hover,
+        }) = app.session_action.take()
+        else {
+            panic!("expected sidebar tree action");
+        };
+        let TreeNode::Native(native) = target.node else {
+            panic!("expected native pane target");
+        };
+        app.dispatch_tree_action(Some(&native), action, size, preserve_hover)
+            .unwrap();
+        assert_eq!(app.state.focused.as_deref(), Some("beta"));
+        assert_eq!(app.state.zoom_pane(), Some("beta"));
+        assert!(app.lease_pending.contains("beta"));
+        assert!(
+            app.focus_intent
+                .as_ref()
+                .is_some_and(|intent| intent.pane == "beta")
+        );
+    }
+
+    #[test]
+    fn pane_zoom_ends_on_focus_external_layout_and_pane_close() {
+        use crate::keyguide::Action;
+        let (mut app, _capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        app.toggle_zoom().unwrap();
+        assert!(app.state.zoomed());
+        app.focus("beta".into());
+        assert!(!app.state.zoomed());
+        assert_eq!(app.rects(pointer.size).len(), 2);
+
+        app.toggle_zoom().unwrap();
+        assert!(app.state.zoomed());
+        let mut external = app.registry.clone();
+        external.revision += 1;
+        external.workspaces[0].windows[0].revision += 1;
+        if let Some(LayoutNode::Split { ratio, .. }) = &mut external.workspaces[0].windows[0].layout
+        {
+            *ratio = 650;
+        }
+        app.apply_registry_update(
+            RegistryUpdate {
+                registry: external,
+                gui_selection: None,
+            },
+            true,
+        );
+        assert!(!app.state.zoomed());
+        assert_eq!(app.rects(pointer.size).len(), 2);
+
+        app.toggle_zoom().unwrap();
+        assert!(app.state.zoomed());
+        let mut closed = app.registry.clone();
+        closed.revision += 1;
+        closed.workspaces[0].windows[0].revision += 1;
+        closed.workspaces[0].windows[0].layout = Some(LayoutNode::Leaf {
+            pane_id: "focused-pane".into(),
+        });
+        closed.panes.retain(|pane| pane.id != "beta");
+        app.apply_registry_update(
+            RegistryUpdate {
+                registry: closed,
+                gui_selection: None,
+            },
+            true,
+        );
+        assert!(!app.state.zoomed());
+        assert_eq!(app.state.focused.as_deref(), Some("focused-pane"));
+        assert_eq!(app.rects(pointer.size).len(), 1);
+        assert!(!app.supports_action(Action::ToggleZoom));
+    }
+
+    #[test]
+    fn pane_zoom_retains_second_pane_when_split_collapses() {
+        let (mut app, _capture) = fixture();
+        attach_fixture(&mut app);
+        attach_named_fixture(&mut app, "beta", "beta-view");
+        app.registry.workspaces = vec![Workspace {
+            id: "resize".into(),
+            name: "resize".into(),
+            revision: 1,
+            windows: vec![Window {
+                id: "resize-window".into(),
+                name: "Resize".into(),
+                revision: 1,
+                layout: Some(LayoutNode::Split {
+                    axis: Axis::Vertical,
+                    ratio: 500,
+                    first: Box::new(LayoutNode::Leaf {
+                        pane_id: "focused-pane".into(),
+                    }),
+                    second: Box::new(LayoutNode::Leaf {
+                        pane_id: "beta".into(),
+                    }),
+                }),
+            }],
+        }];
+        for pane in &mut app.registry.panes {
+            pane.workspace_id = Some("resize".into());
+            pane.window_id = Some("resize-window".into());
+        }
+        app.state = Controller::new(&app.registry);
+        app.focus("beta".into());
+        app.toggle_zoom().unwrap();
+        let tiny = Size {
+            cols: 30,
+            rows: 4,
+            ..size()
+        };
+        let layout = app.layout_rects(tiny);
+        assert_eq!(
+            layout
+                .iter()
+                .map(|(pane, _)| pane.as_str())
+                .collect::<Vec<_>>(),
+            ["focused-pane"]
+        );
+        let presented = app.rects(tiny);
+        assert_eq!(
+            presented
+                .iter()
+                .map(|(pane, _)| pane.as_str())
+                .collect::<Vec<_>>(),
+            ["beta"]
+        );
+        app.sync_views(tiny, &layout, &presented, true).unwrap();
+        assert!(app.views.contains_key("beta"));
+        assert!(!app.views["beta"].retirement_requested);
+        assert!(
+            !app.retiring
+                .iter()
+                .any(|retired| retired.attached.metadata.pane_id == "beta")
+        );
+        app.sync_views(tiny, &layout, &presented, true).unwrap();
+        assert!(app.views.contains_key("beta"));
+        assert!(!app.jobs.contains("attach:beta"));
+    }
+
+    #[test]
+    fn pane_zoom_settles_captured_pointer_in_hidden_sibling() {
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        let beta = content(pointer.rects[1].1);
+        pointer.send(&mut app, 2, beta.x + 2, beta.y + 2, false);
+        assert!(matches!(
+            capture.try_recv().unwrap(),
+            Operation::Pane {
+                pane_id,
+                request: PaneRequest::Mouse { event, .. },
+                ..
+            } if pane_id == "beta" && event.action == MouseAction::Press
+        ));
+        assert!(matches!(app.pointer_capture, Some(PointerCapture::Pane(_))));
+
+        app.toggle_zoom().unwrap();
+        let zoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        assert!(app.pressed_pointers.borrow().is_empty());
+        assert!(!matches!(
+            app.pointer_capture,
+            Some(PointerCapture::Pane(_))
+        ));
+        let mut release = false;
+        let mut hidden = false;
+        while let Ok(operation) = capture.try_recv() {
+            match operation {
+                Operation::Pane {
+                    pane_id,
+                    request: PaneRequest::Mouse { event, .. },
+                    ..
+                } if pane_id == "beta" && event.action == MouseAction::Release => release = true,
+                Operation::Pane {
+                    pane_id,
+                    request: PaneRequest::Update { spec, .. },
+                    ..
+                } if pane_id == "beta" && !spec.visible => hidden = true,
+                _ => {}
+            }
+        }
+        assert!(
+            release,
+            "captured pointer release must reach its original view"
+        );
+        assert!(hidden, "hidden sibling must lose its visible grant");
+    }
+
+    #[test]
+    fn pane_zoom_suspends_hidden_loading_indicator_deadline() {
+        let (mut app, _capture) = fixture();
+        attach_fixture(&mut app);
+        let screen = size();
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 6,
+        };
+        app.begin_pane_attach("focused-pane", rect.size(screen));
+        let rects = [("focused-pane".to_string(), rect)];
+        app.paint_pane_feedback(screen, &rects, &Theme::default());
+        let future = Instant::now() + Duration::from_secs(10);
+        assert_eq!(app.pane_feedback_timeout(1000, future), 0);
+        app.paint_pane_feedback(screen, &[], &Theme::default());
+        assert_eq!(app.pane_feedback_timeout(1000, future), 1000);
+    }
+
+    #[test]
+    fn sidebar_zoom_availability_follows_the_selected_pane_window() {
+        let (mut app, _capture) = fixture();
+        attach_fixture(&mut app);
+        attach_named_fixture(&mut app, "beta", "beta-view");
+        let mut solo = app.registry.panes[0].clone();
+        solo.id = "solo".into();
+        solo.workspace_id = Some("solo".into());
+        solo.window_id = Some("solo-window".into());
+        app.registry.panes.push(solo);
+        app.registry.workspaces = vec![
+            Workspace {
+                id: "resize".into(),
+                name: "resize".into(),
+                revision: 1,
+                windows: vec![Window {
+                    id: "resize-window".into(),
+                    name: "Resize".into(),
+                    revision: 1,
+                    layout: Some(LayoutNode::Split {
+                        axis: Axis::Horizontal,
+                        ratio: 500,
+                        first: Box::new(LayoutNode::Leaf {
+                            pane_id: "focused-pane".into(),
+                        }),
+                        second: Box::new(LayoutNode::Leaf {
+                            pane_id: "beta".into(),
+                        }),
+                    }),
+                }],
+            },
+            Workspace {
+                id: "solo".into(),
+                name: "solo".into(),
+                revision: 1,
+                windows: vec![Window {
+                    id: "solo-window".into(),
+                    name: "Solo".into(),
+                    revision: 1,
+                    layout: Some(LayoutNode::Leaf {
+                        pane_id: "solo".into(),
+                    }),
+                }],
+            },
+        ];
+        for pane in &mut app.registry.panes[..2] {
+            pane.workspace_id = Some("resize".into());
+            pane.window_id = Some("resize-window".into());
+        }
+        app.state = Controller::new(&app.registry);
+        app.state.sidebar.active = true;
+        app.sidebar_backend_available = true;
+        let owner = app.tree_owner();
+        let select = |app: &mut App, workspace: &str, pane: &str| {
+            app.sidebar_target = Some(TreeTarget {
+                owner,
+                node: TreeNode::Native(SidebarTarget::Pane {
+                    workspace: workspace.into(),
+                    pane: pane.into(),
+                }),
+            });
+        };
+        select(&mut app, "solo", "solo");
+        assert!(
+            !app.supports_action(crate::keyguide::Action::ToggleZoom),
+            "single-pane target cannot zoom from a split display"
+        );
+        select(&mut app, "resize", "beta");
+        assert!(
+            app.supports_action(crate::keyguide::Action::ToggleZoom),
+            "split-window pane target stays zoomable"
+        );
+        app.state.switch("solo".into(), &app.registry);
+        assert_eq!(app.state.focused.as_deref(), Some("solo"));
+        select(&mut app, "resize", "beta");
+        assert!(
+            app.supports_action(crate::keyguide::Action::ToggleZoom),
+            "availability resolves the target window, not the displayed one"
+        );
+        select(&mut app, "solo", "solo");
+        assert!(!app.supports_action(crate::keyguide::Action::ToggleZoom));
     }
 
     include!("diagnostic_tests.rs");

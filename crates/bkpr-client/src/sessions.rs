@@ -1367,7 +1367,8 @@ impl Coordinator {
             app.retire_resize();
             app.selection_focus_lost();
             app.close_search();
-            let retired = app.sync_views(size, &[], false);
+            app.state.clear_zoom();
+            let retired = app.sync_views(size, &[], &[], false);
             app.scope_input_result(retired)?;
             transfer_terminal(app, &mut self.offline);
             self.offline.host_focused = host_focused;
@@ -1634,7 +1635,7 @@ impl Coordinator {
                     if index != self.selected {
                         // Complete late attaches directly into retirement, never
                         // poll their frames or acquire hidden size/device leases.
-                        let retired = app.sync_views(size, &[], false);
+                        let retired = app.sync_views(size, &[], &[], false);
                         app.scope_input_result(retired)?;
                     }
                     Ok(())
@@ -2865,6 +2866,56 @@ mod tests {
             session.app = Some(app);
         }
         (coordinator, [first_input, second_input])
+    }
+
+    #[test]
+    fn switching_sessions_clears_the_backgrounded_controller_zoom() {
+        let (mut coordinator, _input) = coordinator_fixture();
+        let app = coordinator.sessions[0].app.as_mut().unwrap();
+        let leaf = |pane_id: &str| LayoutNode::Leaf {
+            pane_id: pane_id.into(),
+        };
+        app.registry.workspaces = vec![Workspace {
+            id: "workspace".into(),
+            name: "Workspace".into(),
+            revision: 1,
+            windows: vec![Window {
+                id: "window".into(),
+                name: "Window".into(),
+                revision: 1,
+                layout: Some(LayoutNode::Split {
+                    axis: Axis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(leaf("focused-pane")),
+                    second: Box::new(leaf("other")),
+                }),
+            }],
+        }];
+        app.registry.panes[0].workspace_id = Some("workspace".into());
+        app.registry.panes[0].window_id = Some("window".into());
+        app.state = Controller::new(&app.registry);
+        app.toggle_zoom().unwrap();
+        assert!(app.state.zoomed());
+        coordinator.select(1, size()).unwrap();
+        assert_eq!(
+            coordinator.sessions[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .state
+                .zoom_pane(),
+            None
+        );
+        coordinator.select(0, size()).unwrap();
+        assert_eq!(
+            coordinator.sessions[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .state
+                .zoom_pane(),
+            None
+        );
     }
 
     #[test]

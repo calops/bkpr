@@ -28,6 +28,7 @@ Panes: Ctrl-b, then
   w / W / o       Choose workspace / window / pane (including hidden panes)
   e               Resize: arrows 1 cell, Shift-arrows 5; Enter/Esc finish
   x               Remove from layout; keep the process running
+  z               Toggle pane zoom (full window)
   R               Reopen unavailable pane as a shell
 
 History and presentation: Ctrl-b, then
