@@ -266,9 +266,8 @@ impl Registry {
                     }
                     let binding = self.inner.captures.lock().unwrap().launches[&launch_id]
                         .binding_snapshot();
-                    drop(_transaction);
                     if let Some((workspace, target)) = coordinator {
-                        self.restore_coordinator(workspace, target);
+                        self.queue_coordinator_restore(&workspace, target);
                     }
                     Ok(json!({"accepted":true, "binding":binding}))
                 } else {

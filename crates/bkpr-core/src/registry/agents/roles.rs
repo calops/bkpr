@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAX_PENDING: usize = 64;
 const MAX_RECEIPTS: usize = 256;
+const ROLE_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::registry) struct CoordinatorCheckpoint {
@@ -24,6 +25,8 @@ pub(in crate::registry) struct CoordinatorResume {
     conversation_id: String,
     participant: ParticipantId,
     origin: RoleOrigin,
+    #[serde(skip)]
+    binding: Option<ChannelMentionBinding>,
 }
 
 impl CoordinatorResume {
@@ -180,7 +183,7 @@ impl RoleService {
                         fresh: false,
                         lifecycle_owner: false,
                     };
-                    if registry.session_end_requested() {
+                    if registry.role_service_closed() {
                         break;
                     }
                     deadline = registry.maintain_roles_at(Instant::now());
@@ -215,47 +218,33 @@ impl Registry {
     pub(in crate::registry) fn checkpoint_coordinators(
         &self,
     ) -> Result<Option<CoordinatorCheckpoint>> {
+        // New decisions must fail their binding fence, but those that already
+        // hold the writer can still commit. Take their resulting snapshot.
         {
-            let _transaction = self.inner.transaction.lock().unwrap();
-            if !self.inner.roles.grants_present.load(Ordering::Acquire) {
-                self.inner.state.lock().unwrap().closing = true;
-                return Ok(None);
-            }
-        }
-        // Take the store before the registry transaction, just as Set and Decide do.
-        self.inner.channels.with_channel_store(&|| false, |store| {
             let _transaction = self.inner.transaction.lock().unwrap();
             let mut state = self.inner.state.lock().unwrap();
             healthy(&state)?;
-            if self.session_end_requested() || state.closing {
+            if self.session_end_requested() {
                 return Ok(None);
             }
+            state.closing = true;
+            self.inner.changed.notify_all();
+        }
+        self.inner.channels.invalidate();
+        self.inner.channels.with_stopping_store(|store| {
+            let Some(store) = store else { return Ok(None) };
+            let _transaction = self.inner.transaction.lock().unwrap();
+            let state = self.inner.state.lock().unwrap();
+            healthy(&state)?;
             let agents = self.inner.agents.state.lock().unwrap();
             let captures = self.inner.captures.lock().unwrap();
             let assignments: BTreeMap<_, _> = store
                 .role_grants()
                 .filter_map(|grant| {
                     let workspace = &grant.workspace_id;
-                    if !workspace_exists(&state, workspace)
-                        || state.closing_workspaces.contains(workspace)
-                    {
-                        return None;
-                    }
-                    let launch = captures.launches.get(&grant.holder.launch_id)?;
-                    let pane = channel_pane(&state, &launch.grant.pane_id)?;
-                    let (current, _) = live_channel_agent(
-                        &state,
-                        pane,
-                        workspace,
-                        &agents,
-                        &captures,
-                        Some(&grant.holder.participant_id),
-                    )?;
-                    if !std::ptr::eq(current, launch)
-                        || current.binding_generation != grant.holder.binding_generation
-                    {
-                        return None;
-                    }
+                    let (pane, current, _, _) =
+                        exact_role_target(&state, &agents, &captures, workspace, &grant.holder)
+                            .ok()?;
                     let native = current.managed.conversation.as_ref()?;
                     let descriptor = state.record.automatic.get(&pane.id)?;
                     let saved = state.record.channel_participants.get(&pane.id)?;
@@ -274,11 +263,11 @@ impl Registry {
                             conversation_id: native.id.clone(),
                             participant: saved.id.clone(),
                             origin: grant.origin,
+                            binding: None,
                         },
                     ))
                 })
                 .collect();
-            state.closing = true;
             Ok((!assignments.is_empty()).then(|| CoordinatorCheckpoint {
                 session_id: self.inner.session.session_id.clone(),
                 assignments,
@@ -286,24 +275,56 @@ impl Registry {
         })
     }
 
-    pub(in crate::registry) fn restore_coordinator(
+    pub(in crate::registry) fn queue_coordinator_restore(
         &self,
-        workspace: String,
+        workspace: &str,
         target: ChannelMentionBinding,
     ) {
+        if let Some(saved) = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .pending_coordinators
+            .get_mut(workspace)
+        {
+            saved.binding = Some(target);
+            self.inner.roles.signal();
+        }
+    }
+
+    fn role_service_closed(&self) -> bool {
+        self.session_end_requested() || self.inner.state.lock().unwrap().closing
+    }
+
+    fn restore_coordinator_at(&self, clock: Instant) -> Option<Instant> {
+        let (workspace, target) = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .pending_coordinators
+            .iter()
+            .find_map(|(workspace, saved)| {
+                saved
+                    .binding
+                    .clone()
+                    .map(|target| (workspace.clone(), target))
+            })?;
         let restored =
             self.inner
                 .channels
-                .with_channel_store(&|| self.session_end_requested(), |store| {
-                    let _binding =
+                .try_channel_store(&|| self.role_service_closed(), |store| {
+                    let binding =
                         self.fence_user_mentions(&workspace, std::slice::from_ref(&target))?;
-                    let Some(saved) = self
+                    let saved = self
                         .inner
                         .state
                         .lock()
                         .unwrap()
                         .pending_coordinators
-                        .remove(&workspace)
+                        .remove(&workspace);
+                    let Some(saved) = saved.filter(|saved| saved.binding.as_ref() == Some(&target))
                     else {
                         return Ok(());
                     };
@@ -314,27 +335,37 @@ impl Registry {
                     let grant = new_grant(
                         workspace.clone(),
                         WorkspaceRole::Coordinator,
-                        target,
+                        target.clone(),
                         participant.display_name,
                         saved.origin,
                     );
-                    let former = store.set_role(grant.clone())?;
+                    let former = store.set_role(grant.clone()).inspect_err(|error| {
+                        eprintln!("bkprd: could not restore Coordinator: {error:#}");
+                    })?;
                     self.inner
                         .roles
                         .grants_present
                         .store(true, Ordering::Release);
+                    drop(binding);
                     self.role_grant_changed(&workspace, former, Some(&grant));
                     Ok(())
                 });
         if let Err(error) = restored {
+            if error.is::<crate::channels::ChannelAdmission>()
+                && self.channel_binding_live(&target.launch_id, target.binding_generation)
+            {
+                return Some(clock + ROLE_RETRY);
+            }
             self.inner
                 .state
                 .lock()
                 .unwrap()
                 .pending_coordinators
                 .remove(&workspace);
-            eprintln!("bkprd: could not restore Coordinator: {error:#}");
         }
+        // At most one tenure commit per turn, even when many workspaces bind together.
+        self.inner.roles.signal();
+        None
     }
 
     pub(in crate::registry) fn role_roster_changed(&self) {
@@ -690,38 +721,13 @@ impl Registry {
         target: &ChannelMentionBinding,
     ) -> Result<(Participant, String)> {
         let state = self.inner.state.lock().unwrap();
-        let name = state
-            .record
-            .registry
-            .workspaces
-            .iter()
-            .find(|w| w.id == workspace)
-            .filter(|_| !state.closing_workspaces.contains(workspace))
-            .context("role workspace unavailable")?;
         let agents = self.inner.agents.state.lock().unwrap();
         let captures = self.inner.captures.lock().unwrap();
-        let launch = captures
-            .launches
-            .get(&target.launch_id)
-            .context("role target is not live")?;
-        let pane =
-            channel_pane(&state, &launch.grant.pane_id).context("role target pane is not live")?;
-        let (current, agent) = live_channel_agent(
-            &state,
-            pane,
-            workspace,
-            &agents,
-            &captures,
-            Some(&target.participant_id),
-        )
-        .filter(|(current, _)| {
-            std::ptr::eq(*current, launch)
-                && current.binding_generation == target.binding_generation
-        })
-        .context("role target binding changed")?;
+        let (pane, launch, agent, workspace) =
+            exact_role_target(&state, &agents, &captures, workspace, target)?;
         Ok((
-            channel_agent(current, agent, &state, pane),
-            name.name.clone(),
+            channel_agent(launch, agent, &state, pane),
+            workspace.name.clone(),
         ))
     }
 
@@ -1019,11 +1025,14 @@ impl Registry {
                     });
             if result.is_err() {
                 roles.check_retired.store(true, Ordering::Release);
-                let retry = Instant::now() + Duration::from_millis(250);
+                let retry = Instant::now() + ROLE_RETRY;
                 return Some(deadline.map_or(retry, |deadline| deadline.min(retry)));
             }
         }
-        deadline
+        match (deadline, self.restore_coordinator_at(clock)) {
+            (Some(approval), Some(restore)) => Some(approval.min(restore)),
+            (approval, restore) => approval.or(restore),
+        }
     }
 
     fn queue_role_wake(&self, grant: &RoleGrant, change: RoleWakeChange) {
@@ -1040,6 +1049,42 @@ impl Registry {
             },
         );
     }
+}
+
+fn exact_role_target<'a>(
+    state: &'a State,
+    agents: &'a AgentState,
+    captures: &'a crate::harness::Captures,
+    workspace: &str,
+    target: &ChannelMentionBinding,
+) -> Result<(&'a PaneInfo, &'a Launch, &'a Agent, &'a Workspace)> {
+    let owner = state
+        .record
+        .registry
+        .workspaces
+        .iter()
+        .find(|entry| entry.id == workspace)
+        .filter(|_| !state.closing_workspaces.contains(workspace))
+        .context("role workspace unavailable")?;
+    let launch = captures
+        .launches
+        .get(&target.launch_id)
+        .context("role target is not live")?;
+    let pane =
+        channel_pane(state, &launch.grant.pane_id).context("role target pane is not live")?;
+    let (current, agent) = live_channel_agent(
+        state,
+        pane,
+        workspace,
+        agents,
+        captures,
+        Some(&target.participant_id),
+    )
+    .filter(|(current, _)| {
+        std::ptr::eq(*current, launch) && current.binding_generation == target.binding_generation
+    })
+    .context("role target binding changed")?;
+    Ok((pane, current, agent, owner))
 }
 
 fn new_grant(

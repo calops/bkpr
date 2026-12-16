@@ -34,6 +34,7 @@ const PERMIT_WAIT: Duration = Duration::from_secs(5);
 const STORE_WAIT: Duration = Duration::from_secs(1);
 /// Longer durable store bound for native wake and notification paths.
 const WAKE_STORE_WAIT: Duration = Duration::from_secs(5);
+const STOP_STORE_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const STALE_USER_MENTION: &str = "selected channel mention changed or left the channel; refresh the roster and select it again; nothing was posted";
 
 /// Current workspace participant supplied by the authenticated owner, not the request.
@@ -636,6 +637,32 @@ impl ChannelEngine {
         })
     }
 
+    pub(crate) fn try_channel_store<T>(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        work: impl FnOnce(&mut store::Store) -> Result<T>,
+    ) -> Result<T> {
+        let _permit = self.requests.acquire_immediate(cancelled)?;
+        self.with_available_store_admission(Instant::now(), cancelled, |writer| {
+            work(writer.store.as_mut().unwrap())
+        })
+    }
+
+    /// After closing admission, wait for the already admitted writer without
+    /// queueing behind ordinary requests or opening a store that has no live roles.
+    pub(crate) fn with_stopping_store<T>(
+        &self,
+        work: impl FnOnce(Option<&store::Store>) -> Result<T>,
+    ) -> Result<T> {
+        let writer = self
+            .checkout_store(Instant::now() + STOP_STORE_WAIT, &|| false)
+            .map_err(StoreAdmission::into_error)
+            .map_err(|error| {
+                error.context("could not checkpoint Coordinator during orderly stop")
+            })?;
+        work(writer.store.as_ref())
+    }
+
     fn with_store_request<T>(
         &self,
         cancelled: &impl Fn() -> bool,
@@ -786,28 +813,36 @@ impl ChannelEngine {
         deadline: Instant,
         cancelled: &impl Fn() -> bool,
     ) -> std::result::Result<StoreGuard<'_>, StoreAdmission> {
+        let mut writer = self.checkout_store(deadline, cancelled)?;
+        if writer.store.is_none() {
+            let mut store =
+                store::Store::open_for(&self.root, &self.session_id, self.uploads.clone())
+                    .map_err(StoreAdmission::Storage)?;
+            store.launch_active = Some(self.launch_active.clone());
+            writer.store = Some(store);
+        }
+        if cancelled() {
+            return Err(StoreAdmission::Cancelled);
+        }
+        Ok(writer)
+    }
+
+    fn checkout_store(
+        &self,
+        deadline: Instant,
+        cancelled: &impl Fn() -> bool,
+    ) -> std::result::Result<StoreGuard<'_>, StoreAdmission> {
         loop {
             if cancelled() {
                 return Err(StoreAdmission::Cancelled);
             }
             let mut slot = self.store.lock().unwrap();
             if let StoreSlot::Idle(store) = &mut *slot {
-                let mut writer = StoreGuard {
+                let writer = StoreGuard {
                     engine: self,
                     store: store.take(),
                 };
                 *slot = StoreSlot::Busy;
-                drop(slot);
-                if writer.store.is_none() {
-                    let mut store =
-                        store::Store::open_for(&self.root, &self.session_id, self.uploads.clone())
-                            .map_err(StoreAdmission::Storage)?;
-                    store.launch_active = Some(self.launch_active.clone());
-                    writer.store = Some(store);
-                }
-                if cancelled() {
-                    return Err(StoreAdmission::Cancelled);
-                }
                 return Ok(writer);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());

@@ -193,6 +193,16 @@ impl State {
             self.pending_coordinators.remove(workspace);
         }
     }
+
+    fn discard_coordinator_in(&mut self, workspace: &str, pane_id: &str) {
+        if self
+            .pending_coordinators
+            .get(workspace)
+            .is_some_and(|intent| intent.pane_id == pane_id)
+        {
+            self.pending_coordinators.remove(workspace);
+        }
+    }
 }
 struct Inner {
     root: PathBuf,
@@ -1527,7 +1537,7 @@ impl Registry {
                     let pane = state.live.get(&pane_id).cloned().context("pane execution unavailable; reopen it or explicitly close its window/workspace")?;
                     (pane, info.workspace_id.clone(), info.window_id.clone())
                 };
-                pane.request(PaneRequest::Shutdown)?;
+                pane.terminate_unattached()?;
                 self.record_completion(&pane_id)?;
                 let state = self.inner.state.lock().unwrap();
                 Ok(json!({
@@ -3650,6 +3660,13 @@ impl Write for RecordSize {
     }
 }
 fn persist(root: &Path, record: &Record) -> Result<()> {
+    persist_with_directory_sync(root, record, |root| File::open(root)?.sync_all())
+}
+fn persist_with_directory_sync(
+    root: &Path,
+    record: &Record,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(temporary.as_file_mut(), &durable_record(record))?;
     temporary.as_file_mut().flush()?;
@@ -3659,7 +3676,12 @@ fn persist(root: &Path, record: &Record) -> Result<()> {
     );
     temporary.as_file().sync_all()?;
     temporary.persist(root.join("registry.json"))?;
-    File::open(root)?.sync_all()?;
+    let synced = sync_directory(root);
+    if record.coordinator_checkpoint.is_some() {
+        synced.context("Coordinator checkpoint durability unknown after replacing registry")?;
+    } else {
+        synced?;
+    }
     Ok(())
 }
 fn project_title(state: &State, id: &str, title: &mut String) {

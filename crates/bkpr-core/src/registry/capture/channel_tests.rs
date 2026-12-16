@@ -48,24 +48,27 @@ fn channel_peer_fixture() {
     if home.join("hold-native-bind").exists() {
         await_file(&home.join("release-native-bind"));
     }
-    let response = wire(
-        &socket,
-        Operation::HarnessEvent {
-            launch_id: grant.launch_id.clone(),
-            token: grant.token.clone(),
-            event: CaptureEvent::Bind {
-                conversation_id: native,
-                source: ConversationSource::OmpExtension,
-                expected_revision: None,
+    let bind = |conversation_id| {
+        wire(
+            &socket,
+            Operation::HarnessEvent {
+                launch_id: grant.launch_id.clone(),
+                token: grant.token.clone(),
+                event: CaptureEvent::Bind {
+                    conversation_id,
+                    source: ConversationSource::OmpExtension,
+                    expected_revision: None,
+                },
             },
-        },
-    );
+        )
+    };
+    let mut response = bind(native);
     fs::write(
         home.join("channel-stage"),
         format!("bind: {}", response["error"]),
     )
     .unwrap();
-    if home.join("expect-bind-refused").exists() {
+    if let Ok(expected) = fs::read_to_string(home.join("expect-bind-refused")) {
         assert_eq!(response["ok"], false, "{response}");
         assert!(
             response["error"]
@@ -73,8 +76,8 @@ fn channel_peer_fixture() {
                 .unwrap()
                 .contains("different conversation")
         );
-        fs::write(home.join("bind-refused"), []).unwrap();
-        return;
+        fs::write(home.join("bind-refused"), &grant.launch_id).unwrap();
+        response = bind(expected);
     }
     assert_eq!(response["ok"], true, "{response}");
     fs::write(home.join("bound.tmp"), &grant.launch_id).unwrap();

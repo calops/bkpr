@@ -233,7 +233,11 @@ fn recover_as_fixture(
         fs::write(spec.home.join("hold-native-bind"), []).unwrap();
     }
     if native != expected.conversation_id {
-        fs::write(spec.home.join("expect-bind-refused"), []).unwrap();
+        fs::write(
+            spec.home.join("expect-bind-refused"),
+            &expected.conversation_id,
+        )
+        .unwrap();
     }
     let home = spec.home.clone();
     registry
@@ -254,6 +258,20 @@ fn recover_as_fixture(
         .unwrap();
     await_file(&home.join("native-ready"));
     home
+}
+
+fn await_coordinator(registry: &Registry, client: &ClientLease) -> RoleGrant {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let [grant] = snapshot(registry, client).0.as_mut_slice() {
+            return grant.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "verified coordinator was not restored"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn assign_fixture_coordinator(registry: &Registry, launch: &Launch) -> RoleGrant {
@@ -292,13 +310,19 @@ fn coordinator_recovery_replaces_the_tenure_but_not_its_archived_authority() {
     let home = recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", true);
     assert!(snapshot(&registry, &client).0.is_empty());
     assert!(channel(&registry, None, history(&original.channel_id)).is_ok());
-    fs::write(home.join("release-native-bind"), []).unwrap();
-    let recovered = live(&registry, &home);
-    let (grants, approvals) = snapshot(&registry, &client);
-    let [restored] = grants.as_slice() else {
-        panic!("expected exactly one recovered grant")
-    };
-    assert!(approvals.is_empty());
+    // Exhaust both the normal permit lane and its store while the native
+    // subprocess binds; its receipt must let it reach the live marker anyway.
+    let recovered = registry
+        .inner
+        .channels
+        .with_stopping_store(|_store| {
+            Ok(registry.inner.channels.with_request_capacity_exhausted(|| {
+                fs::write(home.join("release-native-bind"), []).unwrap();
+                live(&registry, &home)
+            }))
+        })
+        .unwrap();
+    let restored = await_coordinator(&registry, &client);
     assert_eq!(restored.workspace_id, original.workspace_id);
     assert_ne!(restored.id, original.id);
     assert_ne!(restored.channel_id, original.channel_id);
@@ -329,26 +353,41 @@ fn coordinator_recovery_does_not_override_an_explicit_clear_or_replacement() {
         let (client, _stream) = registry.test_role_client();
         activity(&registry, &client, true);
         let home = recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", true);
-        let replacement = replace.then(|| {
+        if replace {
             let other = add_channel_peer(&registry, launch_spec(root.path(), "new", "replacement"));
-            grant(
-                user(
+            agent(&registry, &other, AgentRequest::RoleRequest { role: ROLE });
+            let prompt = snapshot(&registry, &client).1.pop().unwrap();
+            let replacement = grant(user(&registry, &client, approval(&prompt, true)).unwrap());
+            assert_eq!(
+                snapshot(&registry, &client).0,
+                std::slice::from_ref(&replacement)
+            );
+            assert_eq!(
+                agent(
                     &registry,
-                    &client,
-                    set(&original.workspace_id, Some(&other)),
-                )
-                .unwrap(),
-            )
-        });
-        if !replace {
+                    &other,
+                    AgentRequest::RoleRelease {
+                        role: ROLE,
+                        grant_id: replacement.id,
+                    }
+                )["released"],
+                true
+            );
+        } else {
             user(&registry, &client, set(&original.workspace_id, None)).unwrap();
         }
         fs::write(home.join("release-native-bind"), []).unwrap();
         let recovered = live(&registry, &home);
         assert!(status(&registry, &recovered)["grant"].is_null());
-        assert_eq!(
-            snapshot(&registry, &client).0,
-            replacement.into_iter().collect::<Vec<_>>()
+        assert!(snapshot(&registry, &client).0.is_empty());
+        assert!(
+            !registry
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .pending_coordinators
+                .contains_key(&original.workspace_id)
         );
     }
 }
@@ -370,9 +409,22 @@ fn coordinator_recovery_is_spent_even_when_the_automatic_bind_fails() {
         "different",
         false,
     );
-    await_file(&home.join("bind-refused"));
-    let (client, _stream) = registry.test_role_client();
-    assert!(snapshot(&registry, &client).0.is_empty());
+    let recovered = live(&registry, &home);
+    assert_eq!(
+        fs::read_to_string(home.join("bind-refused")).unwrap(),
+        recovered.grant.launch_id
+    );
+    assert_eq!(recovered.channel_participant, first.channel_participant);
+    assert!(status(&registry, &recovered)["grant"].is_null());
+    assert!(
+        registry
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .pending_coordinators
+            .is_empty()
+    );
     stop_for_recovery(&registry, &server);
     drop(server);
     drop(registry);
@@ -383,6 +435,247 @@ fn coordinator_recovery_is_spent_even_when_the_automatic_bind_fails() {
     let recovered = live(&registry, &home);
     assert_eq!(recovered.channel_participant, first.channel_participant);
     assert!(status(&registry, &recovered)["grant"].is_null());
+}
+
+#[test]
+fn coordinator_recovery_does_not_follow_an_explicit_native_resume() {
+    let root = private_root();
+    let (registry, server, first, _) = open_channel_pair(root.path());
+    let original = assign_fixture_coordinator(&registry, &first);
+    stop_for_recovery(&registry, &server);
+    drop(server);
+    drop(registry);
+
+    let (registry, _server) = open(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0);
+    let window = channel_peer_window(&workspace, &first);
+    let source = &first.grant.pane_id;
+    let expected = registry
+        .recovery_candidates()
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.pane_id == *source)
+        .unwrap()
+        .harness;
+    let spec = launch_spec(root.path(), "first", "first");
+    registry
+        .spawn_inner(
+            SpawnTarget::Reopen {
+                workspace_id: workspace.id.clone(),
+                window_id: window.id.clone(),
+                expected_revision: window.revision,
+                pane_id: source.clone(),
+            },
+            spec.clone(),
+            Some(recovery::ResumeAttempt {
+                source: source.clone(),
+                expected,
+                workspace: None,
+            }),
+            None,
+        )
+        .unwrap();
+    let resumed = live(&registry, &spec.home);
+    assert_ne!(resumed.grant.pane_id, *source);
+    assert_eq!(resumed.channel_participant, first.channel_participant);
+    assert!(status(&registry, &resumed)["grant"].is_null());
+    assert!(channel(&registry, Some(&resumed), history(&original.channel_id)).is_err());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn coordinator_recovery_waits_for_an_admitted_first_approval() {
+    let root = private_root();
+    let (registry, server, first, _) = open_channel_pair(root.path());
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    agent(&registry, &first, AgentRequest::RoleRequest { role: ROLE });
+    let prompt = snapshot(&registry, &client).1.pop().unwrap();
+    let (entered, paused) = std::sync::mpsc::sync_channel(0);
+    let (resume, release) = std::sync::mpsc::sync_channel(0);
+    registry.inner.roles.pause_prepare(Arc::new(SpawnBarrier {
+        entered,
+        resume: Mutex::new(release),
+    }));
+    let approved = thread::scope(|scope| {
+        let deciding =
+            scope.spawn(|| grant(user(&registry, &client, approval(&prompt, true)).unwrap()));
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        let stopping = scope.spawn(|| stop_for_recovery(&registry, &server));
+        let closing = registry.test_wait_for_closing();
+        resume.send(()).unwrap();
+        assert!(closing);
+        let approved = deciding.join().unwrap();
+        stopping.join().unwrap();
+        approved
+    });
+    drop(server);
+    drop(registry);
+
+    let (registry, _server) = open(root.path());
+    let (client, _stream) = registry.test_role_client();
+    let home = recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", false);
+    let recovered = live(&registry, &home);
+    let after = await_coordinator(&registry, &client);
+    assert_eq!(approved.origin, RoleOrigin::Approval);
+    assert_eq!(after.origin, approved.origin);
+    assert_eq!(after.holder, binding(&recovered));
+    assert_ne!(after.id, approved.id);
+}
+
+#[test]
+fn coordinator_recovery_reports_an_unknown_post_rename_checkpoint() {
+    let root = private_root();
+    let (registry, server, first, _) = open_channel_pair(root.path());
+    let original = assign_fixture_coordinator(&registry, &first);
+    stop_for_recovery(&registry, &server);
+    drop(server);
+    let mut saved = read_record(&registry.inner.root).unwrap().unwrap();
+    saved.registry.revision += 1;
+    let error = persist_with_directory_sync(&registry.inner.root, &saved, |_| {
+        Err(std::io::Error::other("fixture directory sync failure"))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("checkpoint durability unknown"));
+    drop(registry);
+
+    let (registry, _server) = open(root.path());
+    let (client, _stream) = registry.test_role_client();
+    assert!(registry.snapshot().unwrap().revision >= saved.registry.revision);
+    assert!(snapshot(&registry, &client).0.is_empty());
+    let home = recover_as_fixture(&registry, root.path(), &first.grant.pane_id, "first", false);
+    let recovered = live(&registry, &home);
+    let after = await_coordinator(&registry, &client);
+    assert_eq!(after.holder, binding(&recovered));
+    assert_ne!(after.id, original.id);
+}
+
+#[test]
+fn coordinator_recovery_spends_a_missing_directory_before_native_spawn() {
+    let root = private_root();
+    let (registry, server, first, second) = open_channel_pair(root.path());
+    let original = assign_fixture_coordinator(&registry, &first);
+    send(
+        &registry,
+        Operation::PaneTerminate {
+            pane_id: second.grant.pane_id,
+        },
+    );
+    stop_for_recovery(&registry, &server);
+    drop(server);
+    drop(registry);
+    fs::rename(root.path().join("first"), root.path().join("removed-first")).unwrap();
+
+    let (registry, _server) = open(root.path());
+    let bootstrap = registry
+        .bootstrap(launch_spec(root.path(), "unused", "unused"))
+        .unwrap();
+    assert!(
+        bootstrap["failures"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("working directory is missing")
+    );
+    assert_eq!(
+        registry.recovery_candidates().unwrap()[0].pane_id,
+        first.grant.pane_id
+    );
+    assert!(
+        !registry
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .pending_coordinators
+            .contains_key(&original.workspace_id)
+    );
+    let (client, _stream) = registry.test_role_client();
+    assert!(snapshot(&registry, &client).0.is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn coordinator_recovery_rejects_late_explicit_pane_termination() {
+    for with_view in [false, true] {
+        let root = private_root();
+        let (registry, server, first, _) = open_channel_pair(root.path());
+        let original = assign_fixture_coordinator(&registry, &first);
+        let pane_id = &first.grant.pane_id;
+        let pane = registry.inner.state.lock().unwrap().live[pane_id].clone();
+        let request = if with_view {
+            let view = send(
+                &registry,
+                Operation::Pane {
+                    pane_id: pane_id.clone(),
+                    request: PaneRequest::Attach {
+                        spec: bkpr_protocol::ViewSpec {
+                            size: Size {
+                                cols: 80,
+                                rows: 24,
+                                cell_width: 8,
+                                cell_height: 16,
+                            },
+                            visible: true,
+                            interactive: true,
+                            input: true,
+                            clipboard: false,
+                            kitty_graphics: false,
+                        },
+                    },
+                },
+            );
+            Operation::Pane {
+                pane_id: pane_id.clone(),
+                request: PaneRequest::Terminate {
+                    view_id: view["view_id"].as_str().unwrap().into(),
+                },
+            }
+        } else {
+            Operation::PaneTerminate {
+                pane_id: pane_id.clone(),
+            }
+        };
+        let (entered, paused) = std::sync::mpsc::sync_channel(0);
+        let (resume, release) = std::sync::mpsc::sync_channel(0);
+        let release = Mutex::new(release);
+        let mut callback = pane.shared.before_terminate.lock().unwrap();
+        let revoke = callback.take().unwrap();
+        *callback = Some(Arc::new(move || {
+            entered.send(()).unwrap();
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            revoke()
+        }));
+        drop(callback);
+        thread::scope(|scope| {
+            let terminating = scope.spawn(|| wire(&server.socket, request));
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            let stopping = scope.spawn(|| stop_for_recovery(&registry, &server));
+            let closing = registry.test_wait_for_closing();
+            resume.send(()).unwrap();
+            assert!(closing);
+            let response = terminating.join().unwrap();
+            assert_eq!(response["ok"], false, "{response}");
+            assert!(
+                response["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("pane termination was not accepted"),
+                "{response}"
+            );
+            stopping.join().unwrap();
+        });
+        drop(pane);
+        drop(server);
+        drop(registry);
+        let (registry, _server) = open(root.path());
+        let (client, _stream) = registry.test_role_client();
+        recover_as_fixture(&registry, root.path(), pane_id, "first", false);
+        assert_ne!(await_coordinator(&registry, &client).id, original.id);
+    }
 }
 
 #[test]

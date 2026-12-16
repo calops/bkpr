@@ -284,6 +284,7 @@ enum Mutation {
         action: SearchAction,
     },
     Terminate,
+    Shutdown,
 }
 fn release_cleanup(mutation: &Mutation) -> bool {
     matches!(
@@ -346,13 +347,16 @@ fn completed_command(published: &Published, mutation: &Mutation) -> CommandResul
         published.lifecycle.as_str(),
         "draining" | "exited" | "terminated"
     ) {
-        if matches!(mutation, Mutation::Terminate | Mutation::Focus(..))
+        if matches!(mutation, Mutation::Shutdown | Mutation::Focus(..))
             || matches!(mutation, Mutation::Mouse(_, event, _)
                 if event.action == bkpr_protocol::MouseAction::Release)
             || matches!(mutation, Mutation::Key(_, event, _)
                 if event.action == bkpr_protocol::KeyAction::Release)
         {
             return Ok(CommandOutcome::Completed);
+        }
+        if matches!(mutation, Mutation::Terminate) {
+            return Err("pane execution completed before explicit termination was accepted".into());
         }
         return Err("pane execution has completed; input was not accepted".into());
     }
@@ -662,14 +666,15 @@ impl Pane {
             let _gate = self.shared.command_gate.lock().unwrap();
             let published = self.shared.published.lock().unwrap();
             if self.shared.finished.load(Ordering::Acquire)
-                && matches!(&mutation, Mutation::Terminate)
+                && matches!(&mutation, Mutation::Terminate | Mutation::Shutdown)
             {
                 drop(published);
                 drop(_gate);
-                return self.retry_cleanup();
+                return self.retry_cleanup(matches!(mutation, Mutation::Terminate));
             }
             if self.shared.finished.load(Ordering::Acquire)
-                || (published.lifecycle != "running" && !matches!(&mutation, Mutation::Terminate))
+                || (published.lifecycle != "running"
+                    && !matches!(&mutation, Mutation::Terminate | Mutation::Shutdown))
             {
                 return completed_command(&published, &mutation).map_err(anyhow::Error::msg);
             }
@@ -687,10 +692,18 @@ impl Pane {
             .context("pane command timed out; outcome unknown, do not retry input")?
             .map_err(anyhow::Error::msg)
     }
-    fn retry_cleanup(&self) -> Result<CommandOutcome> {
-        let before_terminate = self.shared.before_terminate.lock().unwrap().clone();
-        if let Some(before_terminate) = before_terminate {
-            before_terminate()?;
+    fn terminate_unattached(&self) -> Result<()> {
+        self.cancel_clipboard(None);
+        self.command_authorized(Mutation::Terminate, None, None)?;
+        Ok(())
+    }
+
+    fn retry_cleanup(&self, explicit: bool) -> Result<CommandOutcome> {
+        if explicit {
+            let before_terminate = self.shared.before_terminate.lock().unwrap().clone();
+            if let Some(before_terminate) = before_terminate {
+                before_terminate()?;
+            }
         }
         let mut cleanup = self.shared.cleanup.lock().unwrap();
         if let Some(child) = cleanup.as_mut()
@@ -1202,7 +1215,7 @@ impl Pane {
             }
             Request::Shutdown => {
                 self.cancel_clipboard(None);
-                let completed = matches!(command(Mutation::Terminate)?, CommandOutcome::Completed);
+                let completed = matches!(command(Mutation::Shutdown)?, CommandOutcome::Completed);
                 self.shared.changes.notify();
                 Ok(json!({"shutdown":true,"already_completed":completed}))
             }
@@ -2051,13 +2064,15 @@ fn run_pane(
                             .send(Err("client attachment detached before execution".into()));
                         continue;
                     }
-                    if matches!(&command.mutation, Mutation::Terminate) {
-                        let before_terminate = shared.before_terminate.lock().unwrap().clone();
-                        if let Some(before_terminate) = before_terminate
-                            && let Err(error) = before_terminate()
-                        {
-                            let _ = command.result.send(Err(format!("{error:#}")));
-                            continue;
+                    if matches!(&command.mutation, Mutation::Terminate | Mutation::Shutdown) {
+                        if matches!(&command.mutation, Mutation::Terminate) {
+                            let before_terminate = shared.before_terminate.lock().unwrap().clone();
+                            if let Some(before_terminate) = before_terminate
+                                && let Err(error) = before_terminate()
+                            {
+                                let _ = command.result.send(Err(format!("{error:#}")));
+                                continue;
+                            }
                         }
                         *termination_reply = Some(command.result);
                         // portable-pty's writer Drop emits LF/VEOF. Reap the
@@ -2393,7 +2408,7 @@ fn run_pane(
                                 }
                                 return Ok(CommandOutcome::Searched(generation));
                             }
-                            Mutation::Terminate => {}
+                            Mutation::Terminate | Mutation::Shutdown => {}
                         }
                         if write_id.is_none() {
                             route_effects(terminal.drain_effects()?, &writer, &shared, None)?;

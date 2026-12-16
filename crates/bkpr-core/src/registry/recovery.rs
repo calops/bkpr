@@ -694,8 +694,8 @@ impl Registry {
         let inherited = source
             .as_ref()
             .and_then(|source| next.recovery_titles.remove(source));
-        if let Some(source) = source {
-            next.remove_recovery(&source);
+        if let Some(source) = &source {
+            next.remove_recovery(source);
         }
         if replaced {
             next.recovery_titles.remove(pane_id);
@@ -721,8 +721,11 @@ impl Registry {
         validate_record(&next)?;
         commit(&self.inner, next, |state| {
             state.resuming.remove(pane_id);
-            if coordinator.is_none() {
-                state.discard_coordinator_resume(pane_id);
+            if coordinator.is_none()
+                && source.as_ref() == Some(pane_id)
+                && let Some(participant) = &participant
+            {
+                state.discard_coordinator_in(&participant.workspace_id, pane_id);
             }
             let mut captures = self.inner.captures.lock().unwrap();
             if let Some(current) = captures.launches.get_mut(&launch.grant.launch_id)
@@ -774,11 +777,14 @@ impl Registry {
         let _transaction = self.inner.transaction.lock().unwrap();
         let mut next = {
             let mut state = self.inner.state.lock().unwrap();
-            // Daemon shutdown must clean up native processes without consuming
-            // recoverable intent. Unpublished spawns never install this callback.
-            if state.closing || !state.live.contains_key(pane_id) {
-                return Ok(());
-            }
+            ensure!(
+                !state.closing && !self.session_end_requested(),
+                "session is closing; pane termination was not accepted"
+            );
+            ensure!(
+                state.live.contains_key(pane_id),
+                "pane execution is unavailable"
+            );
             healthy(&state)?;
             ensure!(
                 !state
