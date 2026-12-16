@@ -75,11 +75,16 @@ In **Bkpr Foreground Lab**, open **Manage sessions** and create a device key. Th
 The private host is ready after it seeds 65 unread demo posts in **#desk** through the released Bkpr CLI. Open **#desk** to see the latest posts, then load older history to find **Archived maple note**. To try a live update while chat is open, run the launcher’s printed `docker exec … --append 'New live demo message'` command from another terminal, with your own quoted text. It targets only that disposable container and prints the committed post ID and sequence; it does not mark anything read. If the command fails without a receipt, check the chat before sending again.
 
 Channel chat renders Markdown and shows Report, Question, Reply and other post
-metadata. **Show preview** fetches only a bounded PNG preview. **Save file**
-verifies the original over SSH and saves it without leaving chat. The default
-on Android 10 and newer is **Downloads**. Use **Settings → Download folder**
-to choose a different folder once. On Android 8–9, choose a folder before
-saving; Bkpr does not request broad storage access.
+metadata. Tap an inline PNG to open the original in a zoomable viewer. PNG
+attachment cards show a thumbnail; their preview button expands the original
+when available.
+
+**Save file** verifies the original over SSH and saves it without leaving chat.
+With notifications enabled, Android shows download progress and keeps a
+dismissible notification when the file is ready. Tap it to open the saved
+file. The default on Android 10 and newer is **Downloads**. Use **Settings →
+Download folder** to choose a different folder once. On Android 8–9, choose a
+folder before saving; Bkpr does not request broad storage access.
 
 ### Stream the actual emulator to a browser
 
