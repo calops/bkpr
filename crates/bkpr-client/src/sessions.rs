@@ -197,6 +197,7 @@ struct Session {
     membership: Membership,
     presentation: Option<Arc<crate::tree::Session>>,
     stop: StopState,
+    harness_hints: Arc<Mutex<crate::harness_hint::Seen>>,
 }
 
 impl Session {
@@ -228,6 +229,7 @@ impl Session {
             membership: Membership::default(),
             presentation: None,
             stop: StopState::None,
+            harness_hints: Arc::new(Mutex::new(crate::harness_hint::Seen::default())),
         }
     }
 
@@ -661,6 +663,7 @@ impl Coordinator {
                 tree: Arc::clone(&tree),
                 toasts: Arc::clone(&toasts),
                 diagnostics: Arc::clone(&diagnostics),
+                harness_hints: Arc::new(Mutex::new(crate::harness_hint::Seen::default())),
             },
         );
         let sessions = targets
@@ -1355,6 +1358,7 @@ impl Coordinator {
         let old = self.selected;
         self.remember_origins();
         if let Some(app) = self.sessions[old].app.as_mut() {
+            app.withdraw_pending_harness_hints();
             app.backgrounded = true;
             app.chat.hide_previews();
             app.role_activity(Some(false), false);
@@ -1373,6 +1377,7 @@ impl Coordinator {
         if let Some(app) = self.sessions[index].app.as_mut() {
             transfer_terminal(&mut self.offline, app);
             app.backgrounded = false;
+            app.present_harness_hints(true);
         }
         Ok(())
     }
@@ -1506,6 +1511,7 @@ impl Coordinator {
                                     tree: Arc::clone(&self.tree),
                                     toasts: Arc::clone(&self.toasts),
                                     diagnostics: Arc::clone(&self.diagnostics),
+                                    harness_hints: Arc::clone(&self.sessions[index].harness_hints),
                                 },
                             )
                         });
@@ -1548,6 +1554,9 @@ impl Coordinator {
                     match crate::usage_updates::start(app.socket.clone()) {
                         Ok(observer) => session.usage = Some(observer),
                         Err(error) => app.usage.unavailable(&format!("{error:#}")),
+                    }
+                    if index == self.selected {
+                        app.present_harness_hints(true);
                     }
                     session.app = Some(app);
                     session.failures = 0;
@@ -1607,6 +1616,7 @@ impl Coordinator {
                     }
                     app.reap_retiring()?;
                     app.reap_responses();
+                    app.poll_path_completion();
                     let pointer = app.flush_pointer_releases();
                     app.scope_input_result(pointer)?;
                     let selection = app.flush_selection_release();
@@ -1812,6 +1822,10 @@ impl Coordinator {
                     .as_ref()
                     .filter(|_| index != self.selected)
                     .map(|app| app.input.wake.as_raw_fd()),
+                session
+                    .app
+                    .as_ref()
+                    .and_then(|app| app.path_completion_fd()),
             ]
             .into_iter()
             .flatten()

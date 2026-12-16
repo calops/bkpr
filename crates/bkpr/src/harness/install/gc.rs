@@ -4,9 +4,9 @@ use super::*;
 /// Collect obsolete bundles while the harness installation's exclusive lease is held.
 pub(super) fn collect(paths: &Paths, kind: HarnessKind, uninstall: bool) -> Result<Vec<String>> {
     let root = paths.data.join(kind.as_str());
-    let versions = root.join("versions");
+    let versions = root.join(bkpr_protocol::integration::INTEGRATION_VERSIONS_DIR);
     let mut referenced = BTreeSet::new();
-    let profiles = root.join("profiles");
+    let profiles = root.join(bkpr_protocol::integration::INTEGRATION_PROFILES_DIR);
     if profiles.exists() {
         safe_path(&profiles)?;
         for profile in fs::read_dir(&profiles)? {
@@ -15,10 +15,16 @@ pub(super) fn collect(paths: &Paths, kind: HarnessKind, uninstall: bool) -> Resu
             if !profile.is_dir() {
                 continue;
             }
-            if let Some(manifest) = record(&profile.join("manifest.json"), kind)? {
+            if let Some(manifest) = record(
+                &profile.join(bkpr_protocol::integration::INTEGRATION_MANIFEST_FILE),
+                kind,
+            )? {
                 referenced.insert(manifest.root);
             }
-            if let Some(journal) = journal(&profile.join("pending.json"), kind)? {
+            if let Some(journal) = journal(
+                &profile.join(bkpr_protocol::integration::INTEGRATION_PENDING_FILE),
+                kind,
+            )? {
                 referenced.extend(journal.owners.into_iter().map(|owner| owner.root));
             }
             if fs::read_dir(&profile)?.next().is_none() {
@@ -63,7 +69,9 @@ pub(super) fn collect(paths: &Paths, kind: HarnessKind, uninstall: bool) -> Resu
 
 fn remove_bundle(root: &Path) -> Result<bool> {
     safe_path(root)?;
-    let Some(assets): Option<Vec<StoredFile>> = ownership(&root.join(".bundle.json"))? else {
+    let Some(assets): Option<Vec<StoredFile>> =
+        ownership(&root.join(bkpr_protocol::integration::INTEGRATION_BUNDLE_FILE))?
+    else {
         if fs::read_dir(root)?.next().is_none() {
             fs::remove_dir(root)?;
             return Ok(true);
@@ -77,7 +85,10 @@ fn remove_bundle(root: &Path) -> Result<bool> {
         Err(error) => return Err(error.into()),
     }
     let _lease = Lease(lease);
-    let mut allowed = BTreeSet::from([root.join(".bundle.json"), root.join(".lease")]);
+    let mut allowed = BTreeSet::from([
+        root.join(bkpr_protocol::integration::INTEGRATION_BUNDLE_FILE),
+        root.join(".lease"),
+    ]);
     for file in &assets {
         ensure!(
             file.path.starts_with(root) && file.path != root,

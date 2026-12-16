@@ -596,9 +596,14 @@ fn project_registry(
                     title: pane.title,
                     harness: pane.harness.map(|harness| harness.kind),
                     program_state: pane.harness_status.map(|status| status.state),
-                    repository: pane.project.and_then(|project| project.repository).map(|repo| PaneRepository {
-                        common_dir: repo.common_dir, name: repo.name, branch: repo.branch,
-                    }),
+                    repository: pane
+                        .project
+                        .and_then(|project| project.repository)
+                        .map(|repo| PaneRepository {
+                            common_dir: repo.common_dir,
+                            name: repo.name,
+                            branch: repo.branch,
+                        }),
                 });
             }
             _ => bail!("running pane has incomplete registry ownership"),

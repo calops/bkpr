@@ -45,23 +45,40 @@ fn channel_peer_fixture() {
     );
     await_file(&home.join("native-ready"));
     fs::write(home.join("native-pid"), _native.0.id().to_string()).unwrap();
-    let response = wire(
-        &socket,
-        Operation::HarnessEvent {
-            launch_id: grant.launch_id.clone(),
-            token: grant.token.clone(),
-            event: CaptureEvent::Bind {
-                conversation_id: native,
-                source: ConversationSource::OmpExtension,
-                expected_revision: None,
+    if home.join("hold-native-bind").exists() {
+        await_file(&home.join("release-native-bind"));
+    }
+    let bind = |conversation_id| {
+        wire(
+            &socket,
+            Operation::HarnessEvent {
+                launch_id: grant.launch_id.clone(),
+                token: grant.token.clone(),
+                event: CaptureEvent::Bind {
+                    conversation_id,
+                    source: ConversationSource::OmpExtension,
+                    expected_revision: None,
+                },
             },
-        },
-    );
+        )
+    };
+    let mut response = bind(native);
     fs::write(
         home.join("channel-stage"),
         format!("bind: {}", response["error"]),
     )
     .unwrap();
+    if let Ok(expected) = fs::read_to_string(home.join("expect-bind-refused")) {
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("different conversation")
+        );
+        fs::write(home.join("bind-refused"), &grant.launch_id).unwrap();
+        response = bind(expected);
+    }
     assert_eq!(response["ok"], true, "{response}");
     fs::write(home.join("bound.tmp"), &grant.launch_id).unwrap();
     fs::rename(home.join("bound.tmp"), home.join("bound")).unwrap();
@@ -377,6 +394,8 @@ fn launch_spec_for(root: &Path, name: &str, native: &str, fixture: &str) -> Pane
     PaneSpawnSpec {
         argv: [
             root.join("omp").to_str().unwrap().to_owned(),
+            "run".into(),
+            "omp".into(),
             "--ignored".into(),
             "--exact".into(),
             fixture.to_owned(),

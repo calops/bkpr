@@ -129,6 +129,13 @@ impl Registry {
             match result {
                 Ok(result) => restored.push(result),
                 Err(error) => {
+                    if let Some(workspace) = pane.workspace_id.as_deref() {
+                        self.inner
+                            .state
+                            .lock()
+                            .unwrap()
+                            .discard_coordinator_in(workspace, &pane.id);
+                    }
                     failures.push(json!({"pane_id":pane.id,"error":format!("{error:#}")}))
                 }
             }

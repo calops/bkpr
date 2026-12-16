@@ -1,8 +1,7 @@
 //! Native configuration and immutable artifact descriptions for explicit installation.
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::HarnessKind;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+pub(super) use bkpr_protocol::integration::{Entry, Format, Manifest, Removal, StoredFile};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -43,20 +42,7 @@ impl Paths {
 
     /// Address one native profile independently of an MCP client's filtered environment.
     pub fn manifest(&self, kind: HarnessKind, native_files: &[&Path]) -> PathBuf {
-        let mut files = native_files.to_vec();
-        files.sort_unstable();
-        files.dedup();
-        let mut hash = Sha256::new();
-        for file in files {
-            let name = file.as_os_str().as_bytes();
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name);
-        }
-        self.data
-            .join(kind.as_str())
-            .join("profiles")
-            .join(format!("{:x}", hash.finalize()))
-            .join("manifest.json")
+        bkpr_protocol::integration::manifest_path(&self.data, kind, native_files)
     }
 }
 
@@ -133,99 +119,10 @@ impl Bundle {
         let root = paths
             .data
             .join(kind.as_str())
-            .join("versions")
+            .join(bkpr_protocol::integration::INTEGRATION_VERSIONS_DIR)
             .join(format!("{:x}", hash.finalize()));
         Ok(Self { root, files })
     }
-}
-
-/// Native configuration syntax, edited without replacing unrelated formatting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Format {
-    /// JSON or JSONC using the maintained concrete syntax tree.
-    Json,
-    /// TOML using the maintained formatting-preserving editor.
-    Toml,
-}
-
-/// One owned native value or array member, independent of neighboring user settings.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub(super) struct Entry {
-    /// Stable identity across program and bundle updates.
-    pub id: String,
-    /// Absolute native configuration path.
-    pub file: PathBuf,
-    /// Native syntax.
-    pub format: Format,
-    /// Object or table keys to the owned slot.
-    pub keys: Vec<String>,
-    /// Credential-free native configuration value.
-    pub value: Value,
-    /// Whether the slot identifies an array member rather than an entire value.
-    pub array: bool,
-    /// Conservative marker for detecting edited or unknown owned-looking array members.
-    pub marker: Option<String>,
-    /// Schema-1 recovery metadata for the retired Claude allow-list installer.
-    #[serde(default, rename = "default", skip_serializing_if = "is_false")]
-    pub legacy_default: bool,
-    /// Schema-1 records distinguish foreign or relinquished Claude rules.
-    #[serde(default, rename = "preserved", skip_serializing_if = "is_false")]
-    pub legacy_preserved: bool,
-}
-impl Entry {
-    /// Describe a single owned object or table slot.
-    pub fn value(id: &str, file: PathBuf, format: Format, keys: &[&str], value: Value) -> Self {
-        Self {
-            id: id.into(),
-            file,
-            format,
-            keys: keys.iter().map(|key| (*key).into()).collect(),
-            value,
-            array: false,
-            marker: None,
-            legacy_default: false,
-            legacy_preserved: false,
-        }
-    }
-    /// Describe one owned member without replacing the surrounding native array.
-    pub fn array(
-        id: &str,
-        file: PathBuf,
-        format: Format,
-        keys: &[&str],
-        value: Value,
-        marker: String,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            file,
-            format,
-            keys: keys.iter().map(|key| (*key).into()).collect(),
-            value,
-            array: true,
-            marker: Some(marker),
-            legacy_default: false,
-            legacy_preserved: false,
-        }
-    }
-}
-
-fn is_false(value: &bool) -> bool {
-    !value
-}
-
-/// Native integration subtree removed only by explicit uninstall after ownership checks.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub(super) struct Removal {
-    /// Absolute native configuration path.
-    pub file: PathBuf,
-    /// Native syntax.
-    pub format: Format,
-    /// Logical server or hook subtree.
-    pub keys: Vec<String>,
-    /// Related native metadata permitted alongside the exact owned leaves.
-    pub allowed: Vec<String>,
 }
 
 /// A whole installer-owned native discovery file, never a user's configuration document.

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -84,6 +85,8 @@ struct Record {
     recovery_titles: BTreeMap<String, String>,
     #[serde(default)]
     channel_participants: BTreeMap<String, recovery::SavedParticipant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coordinator_checkpoint: Option<agents::CoordinatorCheckpoint>,
     #[serde(skip)]
     gui_replacements: BTreeMap<String, graphical::GuiReplacement>,
 }
@@ -101,6 +104,8 @@ struct DurableRecord<'a> {
     recovery_titles: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     channel_participants: &'a BTreeMap<String, recovery::SavedParticipant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinator_checkpoint: &'a Option<agents::CoordinatorCheckpoint>,
 }
 #[derive(Serialize)]
 struct DurableRegistry<'a> {
@@ -160,6 +165,7 @@ struct State {
     closing_panes: BTreeSet<String>,
     closing_document_panes: BTreeSet<String>,
     resuming: BTreeMap<String, recovery::ResumeAttempt>,
+    pending_coordinators: BTreeMap<String, agents::CoordinatorResume>,
     bootstrap_started: bool,
     restore_batch: bool,
     pending_directories: BTreeMap<String, directories::Pending>,
@@ -167,6 +173,61 @@ struct State {
     closing: bool,
     durability_error: Option<String>,
 }
+impl State {
+    fn discard_coordinator_resume(&mut self, pane_id: &str) {
+        if self.pending_coordinators.is_empty() {
+            return;
+        }
+        let workspace = self
+            .record
+            .registry
+            .panes
+            .iter()
+            .find(|pane| pane.id == pane_id)
+            .and_then(|pane| pane.workspace_id.as_ref());
+        if let Some(workspace) = workspace
+            && self
+                .pending_coordinators
+                .get(workspace)
+                .is_some_and(|intent| intent.pane_id == pane_id)
+        {
+            self.pending_coordinators.remove(workspace);
+        }
+    }
+
+    fn discard_coordinator_in(&mut self, workspace: &str, pane_id: &str) {
+        if self
+            .pending_coordinators
+            .get(workspace)
+            .is_some_and(|intent| intent.pane_id == pane_id)
+        {
+            self.pending_coordinators.remove(workspace);
+        }
+    }
+}
+const MAX_INTEGRATION_OBSERVATIONS: usize = 256;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct IntegrationKey {
+    pub(super) pane_id: String,
+    pub(super) kind: &'static str,
+    pub(super) pid: u32,
+    pub(super) birth: String,
+}
+pub(super) struct IntegrationObservation {
+    pub(super) launch_selector: Option<String>,
+    pub(super) durable: Option<bool>,
+    pub(super) pending: bool,
+    pub(super) last_used: u64,
+}
+pub(super) struct IntegrationProbe {
+    pub(super) key: IntegrationKey,
+    pub(super) kind: HarnessKind,
+    pub(super) pid: i32,
+    pub(super) data_root: PathBuf,
+    pub(super) home: PathBuf,
+    pub(super) cwd: Option<PathBuf>,
+}
+
 struct Inner {
     root: PathBuf,
     session: SessionInfo,
@@ -191,6 +252,11 @@ struct Inner {
     session_end_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     status_wake: crossbeam_channel::Sender<()>,
     status_events: crossbeam_channel::Receiver<()>,
+    integration_observations: Mutex<BTreeMap<IntegrationKey, IntegrationObservation>>,
+    integration_tick: std::sync::atomic::AtomicU64,
+    integration_wake: Mutex<Option<crossbeam_channel::Sender<IntegrationProbe>>>,
+    integration_cancel: Arc<std::sync::atomic::AtomicBool>,
+    integration_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     project_wake: crossbeam_channel::Sender<()>,
     project_cancel: Arc<std::sync::atomic::AtomicBool>,
     project_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -524,6 +590,49 @@ impl Clone for Registry {
         }
     }
 }
+fn integration_present(probe: &IntegrationProbe) -> Option<bool> {
+    let environment = crate::harness_process::environment(probe.pid);
+    if probe.kind == HarnessKind::Omp {
+        let mut environment = environment?;
+        let arguments = crate::harness_process::arguments(probe.pid)?;
+        if let Some(profile) =
+            bkpr_protocol::integration::omp_profile_override(arguments.get(1..).unwrap_or_default())
+                .ok()?
+        {
+            environment.insert(OsString::from("OMP_PROFILE"), profile);
+        }
+        let home = environment
+            .get(OsStr::new("HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| probe.home.clone());
+        let cwd = probe.cwd.clone().unwrap_or_else(|| home.clone());
+        let loader = bkpr_protocol::integration::omp_agent_directory(&home, &cwd, &environment)
+            .ok()?
+            .join("extensions/bkpr.ts");
+        let data_root = bkpr_protocol::integration::integration_data_root_from_environment(
+            &probe.home,
+            &environment,
+        )?;
+        bkpr_protocol::integration::durable_integration_present(
+            &data_root,
+            probe.kind,
+            Some(&loader),
+        )
+    } else {
+        let data_root = match &environment {
+            Some(environment) => {
+                bkpr_protocol::integration::integration_data_root_from_environment(
+                    &probe.home,
+                    environment,
+                )?
+            }
+            None => probe.data_root.clone(),
+        };
+        bkpr_protocol::integration::durable_integration_present(&data_root, probe.kind, None)
+    }
+}
+
 impl Drop for Registry {
     fn drop(&mut self) {
         if self.lifecycle_owner
@@ -541,11 +650,52 @@ impl Drop for Registry {
             }
             self.stop_projects();
             self.stop_ci();
+            self.stop_integration_worker();
         }
     }
 }
 
 impl Registry {
+    pub(super) fn start_integration_worker(&self) -> Result<()> {
+        let (sender, receiver) = crossbeam_channel::bounded(64);
+        *self.inner.integration_wake.lock().unwrap() = Some(sender);
+        let weak = Arc::downgrade(&self.inner);
+        let cancel = Arc::clone(&self.inner.integration_cancel);
+        let worker = std::thread::Builder::new()
+            .name("bkpr-integration".into())
+            .spawn(move || {
+                while !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    let Ok(probe) = receiver.recv() else {
+                        break;
+                    };
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    let result = integration_present(&probe);
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let mut observations = inner.integration_observations.lock().unwrap();
+                    if let Some(entry) = observations.get_mut(&probe.key)
+                        && entry.pending
+                    {
+                        entry.pending = false;
+                        entry.durable = result;
+                    }
+                }
+            })?;
+        *self.inner.integration_worker.lock().unwrap() = Some(worker);
+        Ok(())
+    }
+    pub(super) fn stop_integration_worker(&self) {
+        self.inner
+            .integration_cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.inner.integration_wake.lock().unwrap().take();
+        // Advisory filesystem probes do not own registry state or the state-root lease;
+        // detach so blocked I/O can never stall session teardown.
+        drop(self.inner.integration_worker.lock().unwrap().take());
+    }
     pub(crate) fn lease_released(&self) -> Arc<LeaseReleased> {
         self.inner._lease.released.clone()
     }
@@ -612,6 +762,7 @@ impl Registry {
             automatic_titles: BTreeSet::new(),
             recovery_titles: BTreeMap::new(),
             channel_participants: BTreeMap::new(),
+            coordinator_checkpoint: None,
             gui_replacements: BTreeMap::new(),
             registry: RegistrySnapshot {
                 revision: 0,
@@ -621,6 +772,7 @@ impl Registry {
             },
         });
         validate_record(&record)?;
+        let coordinator_checkpoint = record.coordinator_checkpoint.take();
         let mut stopped = false;
         for pane in &mut record.registry.panes {
             stopped |= pane.foreground_cwd.is_some()
@@ -645,9 +797,13 @@ impl Registry {
         if stopped {
             record.registry.revision = next_revision(record.registry.revision)?;
         }
-        if stopped || fresh {
+        if stopped || fresh || coordinator_checkpoint.is_some() {
             persist(root, &record)?;
         }
+        let pending_coordinators = coordinator_checkpoint
+            .filter(|checkpoint| checkpoint.session_id == session.session_id)
+            .map(|checkpoint| checkpoint.assignments)
+            .unwrap_or_default();
         let (status_wake, status_events) = crossbeam_channel::bounded(1);
         let (project_wake, project_events) = crossbeam_channel::bounded(1);
         let (ci_wake, ci_events) = crossbeam_channel::bounded(1);
@@ -677,6 +833,7 @@ impl Registry {
                     closing_panes: BTreeSet::new(),
                     closing_document_panes: BTreeSet::new(),
                     resuming: BTreeMap::new(),
+                    pending_coordinators,
                     bootstrap_started: false,
                     restore_batch: false,
                     pending_directories: BTreeMap::new(),
@@ -701,6 +858,11 @@ impl Registry {
                 session_end_waker: Mutex::new(None),
                 status_wake,
                 status_events,
+                integration_observations: Mutex::new(BTreeMap::new()),
+                integration_tick: std::sync::atomic::AtomicU64::new(0),
+                integration_wake: Mutex::new(None),
+                integration_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                integration_worker: Mutex::new(None),
                 project_wake,
                 project_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 project_worker: Mutex::new(None),
@@ -754,6 +916,7 @@ impl Registry {
         registry.inner.roles.start(&registry)?;
         registry.start_projects(project_events)?;
         registry.start_ci(ci_events)?;
+        registry.start_integration_worker()?;
         Ok(registry)
     }
     /// Whether no persisted registry record existed when this handle was opened.
@@ -1493,7 +1656,7 @@ impl Registry {
                     let pane = state.live.get(&pane_id).cloned().context("pane execution unavailable; reopen it or explicitly close its window/workspace")?;
                     (pane, info.workspace_id.clone(), info.window_id.clone())
                 };
-                pane.request(PaneRequest::Shutdown)?;
+                pane.terminate_unattached()?;
                 self.record_completion(&pane_id)?;
                 let state = self.inner.state.lock().unwrap();
                 Ok(json!({
@@ -1567,7 +1730,7 @@ impl Registry {
                 return Ok(result);
             }
             Operation::Shutdown => {
-                self.shutdown()?;
+                self.shutdown_preserving_coordinators()?;
                 Ok(json!({"shutdown":true}))
             }
         }.map(Payload::Control)
@@ -2162,6 +2325,7 @@ impl Registry {
         self.inner.channels.reconcile_retired_work();
         let unbound_restore = {
             let mut state = self.inner.state.lock().unwrap();
+            state.discard_coordinator_resume(id);
             let unbound = state
                 .resuming
                 .remove(id)
@@ -2401,6 +2565,9 @@ impl Registry {
             if let Some(window_id) = window_id {
                 state.closing_windows.insert(window_id.to_owned());
             }
+            state
+                .pending_coordinators
+                .retain(|_, intent| !removed.contains(&intent.pane_id));
             state.closing_document_panes.extend(removed.iter().cloned());
             let graphical_sources = removed
                 .iter()
@@ -2554,6 +2721,14 @@ impl Registry {
     /// recorded directory, service, pane-shutdown, or completion-persistence
     /// error. An error does not mean teardown was rolled back.
     pub fn shutdown(&self) -> Result<()> {
+        self.shutdown_once(false)
+    }
+
+    pub(crate) fn shutdown_preserving_coordinators(&self) -> Result<()> {
+        self.shutdown_once(true)
+    }
+
+    fn shutdown_once(&self, preserve_coordinators: bool) -> Result<()> {
         let mut completed = self.inner.shutdown_result.lock().unwrap();
         if let Some(result) = &*completed {
             return result
@@ -2561,7 +2736,7 @@ impl Registry {
                 .copied()
                 .map_err(|error| anyhow::anyhow!("{error}"));
         }
-        let result = self.shutdown_inner();
+        let result = self.shutdown_inner(preserve_coordinators);
         *completed = Some(
             result
                 .as_ref()
@@ -2570,10 +2745,18 @@ impl Registry {
         );
         result
     }
-    fn shutdown_inner(&self) -> Result<()> {
+    fn shutdown_inner(&self, preserve_coordinators: bool) -> Result<()> {
         // Observe while the process tree still exists; never derive intent from teardown.
         self.checkpoint_processes();
         let directory_capture = self.flush_directories();
+        let coordinator_checkpoint = if preserve_coordinators
+            && directory_capture.is_ok()
+            && !self.session_end_requested()
+        {
+            self.checkpoint_coordinators()
+        } else {
+            Ok(None)
+        };
         let (panes, graphical_sources) = {
             let _transaction = self.inner.transaction.lock().unwrap();
             let mut state = self.inner.state.lock().unwrap();
@@ -2605,8 +2788,14 @@ impl Registry {
         let forwarding_shutdown = forwarding.map(|relay| relay.shutdown()).transpose();
         self.stop_projects();
         self.stop_ci();
+        self.stop_integration_worker();
+        let (checkpoint, checkpoint_error) = match coordinator_checkpoint {
+            Ok(checkpoint) => (checkpoint, None),
+            Err(error) => (None, Some(error)),
+        };
         let mut first_error = directory_capture
             .err()
+            .or(checkpoint_error)
             .or_else(|| forwarding_shutdown.err());
         for pane in panes {
             if let Err(error) = pane.request(PaneRequest::Shutdown)
@@ -2628,14 +2817,26 @@ impl Registry {
             }
         }
         // Spawns already accepted must finish/abort before ownership lease can be released.
-        let state = self.inner.state.lock().unwrap();
-        let _state = self
-            .inner
-            .changed
-            .wait_while(state, |s| s.spawning > 0)
-            .unwrap();
+        {
+            let state = self.inner.state.lock().unwrap();
+            let _state = self
+                .inner
+                .changed
+                .wait_while(state, |s| s.spawning > 0)
+                .unwrap();
+        }
         if let Some(error) = first_error {
             return Err(error);
+        }
+        if let Some(checkpoint) = checkpoint {
+            let _transaction = self.inner.transaction.lock().unwrap();
+            let mut next = {
+                let state = self.inner.state.lock().unwrap();
+                healthy(&state)?;
+                state.record.clone()
+            };
+            next.coordinator_checkpoint = Some(checkpoint);
+            commit_projected(&self.inner, next, |_| {}, |_| ())?;
         }
         Ok(())
     }
@@ -3556,6 +3757,7 @@ fn durable_record(record: &Record) -> DurableRecord<'_> {
         automatic_titles: &record.automatic_titles,
         recovery_titles: &record.recovery_titles,
         channel_participants: &record.channel_participants,
+        coordinator_checkpoint: &record.coordinator_checkpoint,
         registry: DurableRegistry {
             revision: record.registry.revision,
             workspaces: graphical::DurableWorkspaces(record),
@@ -3578,6 +3780,13 @@ impl Write for RecordSize {
     }
 }
 fn persist(root: &Path, record: &Record) -> Result<()> {
+    persist_with_directory_sync(root, record, |root| File::open(root)?.sync_all())
+}
+fn persist_with_directory_sync(
+    root: &Path,
+    record: &Record,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(temporary.as_file_mut(), &durable_record(record))?;
     temporary.as_file_mut().flush()?;
@@ -3587,7 +3796,12 @@ fn persist(root: &Path, record: &Record) -> Result<()> {
     );
     temporary.as_file().sync_all()?;
     temporary.persist(root.join("registry.json"))?;
-    File::open(root)?.sync_all()?;
+    let synced = sync_directory(root);
+    if record.coordinator_checkpoint.is_some() {
+        synced.context("Coordinator checkpoint durability unknown after replacing registry")?;
+    } else {
+        synced?;
+    }
     Ok(())
 }
 fn project_title(state: &State, id: &str, title: &mut String) {

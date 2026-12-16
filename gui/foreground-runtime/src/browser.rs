@@ -20,7 +20,7 @@ use bkpr_mobile_preview::{
     OutgoingPage, PaneFixture, PaneState, ProjectAccent, ProjectFixture, RemoteHost,
     SessionFixture, SessionSummary, UsageProjection, WorkspaceFixture,
 };
-use chat::{Chat, Composer, RetainedChat};
+use chat::{Chat, Composer, ResumeChat, RetainedChat};
 use reconnect::Connections;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
@@ -528,7 +528,7 @@ pub struct PaneBrowser {
     attachment: RefCell<chat::AttachmentFlow>,
     selected_pane: RefCell<Option<SharedString>>,
     terminal_foreground: Cell<bool>,
-    resume_chat: Cell<bool>,
+    resume_chat: Cell<Option<ResumeChat>>,
     resume_terminal: Cell<bool>,
     backgrounded: Cell<bool>,
     refreshing: RefCell<Option<Refresh>>,
@@ -554,7 +554,7 @@ impl PaneBrowser {
             attachment: RefCell::new(chat::AttachmentFlow::default()),
             selected_pane: RefCell::new(None),
             terminal_foreground: Cell::new(false),
-            resume_chat: Cell::new(false),
+            resume_chat: Cell::new(None),
             resume_terminal: Cell::new(false),
             backgrounded: Cell::new(false),
             refreshing: RefCell::new(None),
@@ -738,10 +738,12 @@ impl PaneBrowser {
         self.cancel_attachment_work(false);
         self.cancel_refresh();
         match self.page.get() {
-            Page::History if self.pause_reader_watch() => self.resume_chat.set(true),
+            Page::History if self.pause_reader_watch() => {
+                self.resume_chat.set(Some(ResumeChat::Watch));
+            }
             Page::LoadingChannels => {
                 self.pause_channel_catalog();
-                self.resume_chat.set(true);
+                self.resume_chat.set(Some(ResumeChat::Channels));
             }
             Page::FindingPanes => self.back(false),
             _ => (),
@@ -758,11 +760,11 @@ impl PaneBrowser {
         self.reconcile_prompts();
         self.resume_usage();
         self.push_platform_changed();
-        if self.resume_chat.replace(false)
+        if let Some(resume) = self.resume_chat.take()
             && self.view.get_can_connect()
             && self.page.get() == Page::History
         {
-            self.resume_reader();
+            self.resume_reader(resume);
         }
         if self.view.get_can_connect() && self.page.get() == Page::History {
             self.resume_pending_attachment_upload();

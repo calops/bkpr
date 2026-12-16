@@ -9,6 +9,9 @@ fn wire(socket: &Path, operation: Operation) -> Value {
     wire_request(socket, Request::new(operation))
 }
 fn wire_request(socket: &Path, request: Request) -> Value {
+    wire_request_with_codec(socket, request, &mut wire::Codec::new())
+}
+fn wire_request_with_codec(socket: &Path, request: Request, codec: &mut wire::Codec) -> Value {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -18,11 +21,8 @@ fn wire_request(socket: &Path, request: Request) -> Value {
         version: PROTOCOL_VERSION,
         ..request
     };
-    let mut frame = wire::encode_frame(
-        wire::Kind::Request,
-        wire::Codec::new().encode_request(&request).unwrap(),
-    )
-    .unwrap();
+    let mut frame =
+        wire::encode_frame(wire::Kind::Request, codec.encode_request(&request).unwrap()).unwrap();
     frame[4..8].copy_from_slice(&version.to_le_bytes());
     stream.write_all(&frame).unwrap();
     let bytes = wire::read_frame(&mut stream, wire::Kind::Response, wire::MAX_RESPONSE).unwrap();
@@ -1002,6 +1002,93 @@ fn takeover_retains_exact_new_client_and_repeated_activation_does_not_detach_lat
 }
 
 #[test]
+fn takeover_refuses_the_exact_attachment_before_publishing_its_detach_event() {
+    use bkpr_protocol::{RequestAuthorityLoss, RequestFailure, channels::ChannelRequest};
+
+    let server = Server::new("takeover-admission");
+    let mut victim = server.register();
+    assert_eq!(server.activate(&victim, false)["ok"], true);
+    let winner = server.register();
+    let lease = server.registry.inner.clients.lock().unwrap()[&victim.authority.client_id].clone();
+    let mut codec = wire::Codec::new().with_authority_failures();
+    let request = |authority| {
+        Request::new(Operation::Client {
+            authority,
+            request: Box::new(Operation::Channels {
+                request: ChannelRequest::List {
+                    workspace_id: "fixture".into(),
+                    after: None,
+                    limit: 1,
+                },
+            }),
+        })
+    };
+    let mut bad_token = victim.authority.clone();
+    bad_token.token = "wrong-token".into();
+    let rejected = wire_request_with_codec(&server.socket, request(bad_token), &mut codec);
+    assert_eq!(rejected["ok"], false);
+    assert!(rejected["failure"].is_null(), "{rejected}");
+
+    let (typed, legacy, event_pending, takeover) = thread::scope(|scope| {
+        let before_notification = lease.handshake.lock().unwrap();
+        let takeover = scope.spawn(|| server.activate(&winner, true));
+        eventually(|| !server.live(&victim));
+        let typed = wire_request_with_codec(
+            &server.socket,
+            request(victim.authority.clone()),
+            &mut codec,
+        );
+        let legacy = wire_request(&server.socket, request(victim.authority.clone()));
+        let event_pending = !takeover.is_finished();
+        drop(before_notification);
+        (typed, legacy, event_pending, takeover.join().unwrap())
+    });
+    assert!(event_pending);
+    assert_eq!(takeover["ok"], true);
+    assert_eq!(victim.event().reason, "takeover");
+    assert_eq!(typed["ok"], false);
+    assert_eq!(
+        typed["failure"],
+        json!(RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::AttachmentRetired
+        })
+    );
+    assert_eq!(legacy["ok"], false);
+    assert!(legacy["failure"].is_null(), "{legacy}");
+    assert_eq!(legacy["error"], typed["error"]);
+    assert!(server.live(&winner));
+}
+
+#[test]
+fn replacement_registration_refuses_stale_instance_only_with_typed_opt_in() {
+    use bkpr_protocol::{RequestAuthorityLoss, RequestFailure};
+
+    let server = Server::new("replacement-registration");
+    let session = server.session();
+    let request = || {
+        Request::new(Operation::ClientRegister {
+            session_id: session.session_id.clone(),
+            daemon_id: session.daemon_id.clone(),
+            session_instance_id: Uuid::new_v4().to_string(),
+        })
+    };
+    let mut codec = wire::Codec::new().with_authority_failures();
+    let typed = wire_request_with_codec(&server.socket, request(), &mut codec);
+    assert_eq!(typed["ok"], false);
+    assert_eq!(
+        typed["failure"],
+        json!(RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::SessionIdentityMismatch
+        })
+    );
+    let legacy = wire_request(&server.socket, request());
+    assert_eq!(legacy["ok"], false);
+    assert!(legacy["failure"].is_null(), "{legacy}");
+    assert_eq!(legacy["error"], typed["error"]);
+    assert!(server.registry.inner.clients.lock().unwrap().is_empty());
+}
+
+#[test]
 fn eof_and_explicit_detach_retire_only_attachment_and_release_admission() {
     let server = Server::new("eof");
     let first = server.register();
@@ -1721,19 +1808,24 @@ fn a_closed_pending_attachment_cannot_take_over_existing_clients() {
 }
 
 #[test]
-fn forwarding_tracks_selected_attachments_without_retiring_an_unrelated_signing_connection() {
+fn forwarding_ignores_attachments_without_an_agent_offer() {
     use std::{io::Read, os::unix::net::UnixListener};
     let server = Server::new("forwarding");
     server
         .registry
         .configure_agent_forwarding(&server.socket)
         .unwrap();
-    let agent_path = server._root.path().join("upstream");
-    let listener = UnixListener::bind(&agent_path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let accept = || {
+    let bind_agent = |name| {
+        let path = server._root.path().join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (path, listener)
+    };
+    let (first_path, first_listener) = bind_agent("upstream-first");
+    let (second_path, second_listener) = bind_agent("upstream-second");
+    let accept = |listener: &UnixListener| {
         let mut fd = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&listener),
+            fd: std::os::fd::AsRawFd::as_raw_fd(listener),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -1754,86 +1846,65 @@ fn forwarding_tracks_selected_attachments_without_retiring_an_unrelated_signing_
         );
         assert_eq!(result["ok"], true, "{result}");
     };
+    let detach = |client: &Client| {
+        assert_eq!(server.managed(client, Operation::ClientDetach)["ok"], true);
+    };
     let forwarding_path = server._root.path().join("daemon.sock.agent");
     let inode = fs::metadata(&forwarding_path).unwrap().ino();
+    let connect = || {
+        let stream = UnixStream::connect(&forwarding_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+    let round_trip = |consumer: &mut UnixStream, upstream: &mut UnixStream| {
+        let identities_request = [0, 0, 0, 1, 11];
+        consumer.write_all(&identities_request).unwrap();
+        let mut received = [0; 5];
+        upstream.read_exact(&mut received).unwrap();
+        assert_eq!(received, identities_request);
+        let empty_identities = [0, 0, 0, 5, 12, 0, 0, 0, 0];
+        upstream.write_all(&empty_identities).unwrap();
+        let mut response = [0; 9];
+        consumer.read_exact(&mut response).unwrap();
+        assert_eq!(response, empty_identities);
+    };
     let first = server.register();
-    activate(&first, Some(agent_path.clone()));
-    let mut old = UnixStream::connect(&forwarding_path).unwrap();
-    old.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let _old_upstream = accept();
+    activate(&first, Some(first_path));
+    let mut old = connect();
+    let mut old_upstream = accept(&first_listener);
+    round_trip(&mut old, &mut old_upstream);
     let second = server.register();
-    activate(&second, Some(agent_path.clone()));
+    activate(&second, Some(second_path));
     assert_eq!(old.read(&mut [0]).unwrap(), 0);
 
-    let mut consumer = UnixStream::connect(&forwarding_path).unwrap();
-    consumer
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut upstream = accept();
-    let first_id = first.authority.client_id.clone();
-    drop(first);
-    eventually(|| {
-        !server
-            .registry
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .contains_key(&first_id)
-    });
-    let identities_request = [0, 0, 0, 1, 11];
-    consumer.write_all(&identities_request).unwrap();
-    let mut received = [0; 5];
-    upstream.read_exact(&mut received).unwrap();
-    assert_eq!(received, identities_request);
-    let empty_identities = [0, 0, 0, 5, 12, 0, 0, 0, 0];
-    upstream.write_all(&empty_identities).unwrap();
-    let mut response = [0; 9];
-    consumer.read_exact(&mut response).unwrap();
-    assert_eq!(response, empty_identities);
+    let mut consumer = connect();
+    let mut upstream = accept(&second_listener);
+    round_trip(&mut consumer, &mut upstream);
+    let no_agent = server.register();
+    activate(&no_agent, None);
+    round_trip(&mut consumer, &mut upstream);
+    let mut fresh = connect();
+    let mut fresh_upstream = accept(&second_listener);
+    round_trip(&mut fresh, &mut fresh_upstream);
+    detach(&no_agent);
+    round_trip(&mut consumer, &mut upstream);
+    round_trip(&mut fresh, &mut fresh_upstream);
 
     let no_agent = server.register();
     activate(&no_agent, None);
+    detach(&second);
     assert_eq!(consumer.read(&mut [0]).unwrap(), 0);
-    let mut denied = UnixStream::connect(&forwarding_path).unwrap();
-    denied
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    assert_eq!(denied.read(&mut [0]).unwrap(), 0);
-    let no_agent_id = no_agent.authority.client_id.clone();
-    drop(no_agent);
-    eventually(|| {
-        !server
-            .registry
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .contains_key(&no_agent_id)
-    });
-    let mut resumed = UnixStream::connect(&forwarding_path).unwrap();
-    resumed
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let _resumed_upstream = accept();
-    let second_id = second.authority.client_id.clone();
-    drop(second);
-    eventually(|| {
-        !server
-            .registry
-            .inner
-            .clients
-            .lock()
-            .unwrap()
-            .contains_key(&second_id)
-    });
+    assert_eq!(fresh.read(&mut [0]).unwrap(), 0);
+    let mut resumed = connect();
+    let mut resumed_upstream = accept(&first_listener);
+    round_trip(&mut resumed, &mut resumed_upstream);
+
+    drop(first);
     assert_eq!(resumed.read(&mut [0]).unwrap(), 0);
     assert_eq!(fs::metadata(&forwarding_path).unwrap().ino(), inode);
-    let mut detached = UnixStream::connect(&forwarding_path).unwrap();
-    detached
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    assert_eq!(detached.read(&mut [0]).unwrap(), 0);
+    assert_eq!(connect().read(&mut [0]).unwrap(), 0);
 }
 
 #[test]

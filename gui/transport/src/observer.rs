@@ -181,7 +181,7 @@ pub(super) async fn watch_registered<T: Send>(
         async move |client, lifetime| {
             tokio::select! {
                 biased;
-                result = native_detached(lifetime) => result,
+                error = native_detached(lifetime) => Err(error),
                 result = work(client) => result,
             }
         },
@@ -241,14 +241,16 @@ async fn watch_stopped<T>(stop: &mut watch::Receiver<bool>, updates: &mpsc::Send
     }
 }
 
-async fn native_detached(lifetime: &mut NativeStream) -> Result<()> {
-    let event = read_client_event(lifetime).await?;
-    ensure!(
-        event.event == "client_detached",
-        "unexpected native watch lifetime event"
-    );
-    Err(anyhow::anyhow!("native watch detached: {}", event.reason)
-        .context(AuthorityChanged("native attachment was revoked")))
+/// Wait for positive native attachment revocation or a lifetime transport error.
+pub(super) async fn native_detached(lifetime: &mut NativeStream) -> anyhow::Error {
+    match read_client_event(lifetime).await {
+        Ok(event) if event.event == "client_detached" => {
+            anyhow::anyhow!("native watch detached: {}", event.reason)
+                .context(AuthorityChanged("native attachment was revoked"))
+        }
+        Ok(_) => anyhow::anyhow!("unexpected native watch lifetime event"),
+        Err(error) => error,
+    }
 }
 
 /// Decode one bounded native lifetime event, retaining its read future across selects.

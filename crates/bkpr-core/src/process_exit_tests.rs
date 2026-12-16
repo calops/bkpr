@@ -491,7 +491,12 @@ fn finished_fault_retries_retained_cleanup_and_preserves_diagnostic() {
     }
     *pane.0.shared.before_terminate.lock().unwrap() =
         Some(Arc::new(|| bail!("cleanup prerequisite unavailable")));
-    assert!(pane.0.request(Request::Shutdown).is_err());
+    let blocked = pane.0.terminate_unattached().unwrap_err();
+    assert!(
+        blocked
+            .to_string()
+            .contains("cleanup prerequisite unavailable")
+    );
     assert_eq!(
         birth(pid as i32),
         Some(born),
@@ -506,7 +511,7 @@ fn finished_fault_retries_retained_cleanup_and_preserves_diagnostic() {
         "fault"
     );
     *pane.0.shared.before_terminate.lock().unwrap() = None;
-    pane.0.request(Request::Shutdown).unwrap();
+    pane.0.terminate_unattached().unwrap();
     assert_ne!(birth(pid as i32), Some(born));
     let snapshot = pane
         .0

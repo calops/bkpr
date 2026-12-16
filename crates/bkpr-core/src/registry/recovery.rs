@@ -589,10 +589,10 @@ impl Registry {
         descriptor: HarnessRecovery,
         active: bool,
         title_lifetime: Option<Arc<ProcessLifetime>>,
-    ) -> Result<()> {
+    ) -> Result<Option<(String, channels::ChannelMentionBinding)>> {
         validate(&descriptor)?;
         let pane_id = &launch.grant.pane_id;
-        let (mut next, source, replaced, title_source, participant, generation) = {
+        let (mut next, source, replaced, title_source, participant, generation, coordinator) = {
             let mut state = self.inner.state.lock().unwrap();
             healthy(&state)?;
             // This authenticated binding supersedes earlier sampled role/CWD,
@@ -627,32 +627,51 @@ impl Registry {
                 .iter()
                 .find(|pane| &pane.id == pane_id)
                 .and_then(|pane| pane.workspace_id.as_deref());
-            let participant = workspace.map(|workspace| {
-                // Only the backend's fixed resume execution can carry the saved identity.
-                let saved = attempt
-                    .filter(|attempt| {
-                        current.root.pid == current.pane_root.pid
-                            && current.root.identity == current.pane_root.identity
-                            && same_conversation(&attempt.expected, &descriptor)
-                            && state.record.recoveries.get(&attempt.source)
-                                == Some(&attempt.expected)
-                    })
-                    .and_then(|attempt| state.record.channel_participants.get(&attempt.source))
-                    .filter(|saved| saved.workspace_id == workspace);
-                SavedParticipant {
-                    workspace_id: workspace.to_owned(),
-                    id: current
-                        .channel_participant
-                        .as_ref()
-                        .or(saved.map(|saved| &saved.id))
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            super::agents::unbound_channel_participant(
-                                &current.grant.launch_id,
-                                current.binding_generation.saturating_sub(1),
-                            )
-                        }),
-                }
+            // Only the backend's fixed resume execution can carry the saved identity.
+            let inherited = attempt
+                .filter(|attempt| {
+                    current.root.pid == current.pane_root.pid
+                        && current.root.identity == current.pane_root.identity
+                        && same_conversation(&attempt.expected, &descriptor)
+                        && state.record.recoveries.get(&attempt.source) == Some(&attempt.expected)
+                })
+                .and_then(|attempt| state.record.channel_participants.get(&attempt.source))
+                .filter(|saved| workspace == Some(saved.workspace_id.as_str()));
+            // The automatic restore alone reuses the saved pane ID. Ordinary
+            // reopen and explicit native resume spawn a new pane.
+            let coordinator = inherited
+                .filter(|_| {
+                    source.as_ref() == Some(pane_id) && current.channel_participant.is_none()
+                })
+                .filter(|saved| {
+                    state
+                        .pending_coordinators
+                        .get(&saved.workspace_id)
+                        .is_some_and(|intent| intent.matches(pane_id, &descriptor, &saved.id))
+                })
+                .map(|saved| {
+                    (
+                        saved.workspace_id.clone(),
+                        channels::ChannelMentionBinding {
+                            participant_id: saved.id.clone(),
+                            launch_id: current.grant.launch_id.clone(),
+                            binding_generation: generation,
+                        },
+                    )
+                });
+            let participant = workspace.map(|workspace| SavedParticipant {
+                workspace_id: workspace.to_owned(),
+                id: current
+                    .channel_participant
+                    .as_ref()
+                    .or(inherited.map(|saved| &saved.id))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        super::agents::unbound_channel_participant(
+                            &current.grant.launch_id,
+                            current.binding_generation.saturating_sub(1),
+                        )
+                    }),
             });
             if state.record.recoveries.get(pane_id) == Some(&descriptor)
                 && source.is_none()
@@ -660,7 +679,7 @@ impl Registry {
                 && state.record.channel_participants.get(pane_id) == participant.as_ref()
             {
                 publish_title_source(&state, pane_id, false, title_source);
-                return Ok(());
+                return Ok(None);
             }
             (
                 state.record.clone(),
@@ -669,13 +688,14 @@ impl Registry {
                 title_source,
                 participant,
                 generation,
+                coordinator,
             )
         };
         let inherited = source
             .as_ref()
             .and_then(|source| next.recovery_titles.remove(source));
-        if let Some(source) = source {
-            next.remove_recovery(&source);
+        if let Some(source) = &source {
+            next.remove_recovery(source);
         }
         if replaced {
             next.recovery_titles.remove(pane_id);
@@ -701,6 +721,12 @@ impl Registry {
         validate_record(&next)?;
         commit(&self.inner, next, |state| {
             state.resuming.remove(pane_id);
+            if coordinator.is_none()
+                && source.as_ref() == Some(pane_id)
+                && let Some(participant) = &participant
+            {
+                state.discard_coordinator_in(&participant.workspace_id, pane_id);
+            }
             let mut captures = self.inner.captures.lock().unwrap();
             if let Some(current) = captures.launches.get_mut(&launch.grant.launch_id)
                 && current.binding_generation == generation
@@ -710,7 +736,7 @@ impl Registry {
             drop(captures);
             publish_title_source(state, pane_id, replaced, title_source);
         })?;
-        Ok(())
+        Ok(coordinator)
     }
     pub(super) fn automatic_end(&self, launch: &crate::harness::Launch) -> Result<()> {
         let mut next = {
@@ -751,11 +777,14 @@ impl Registry {
         let _transaction = self.inner.transaction.lock().unwrap();
         let mut next = {
             let mut state = self.inner.state.lock().unwrap();
-            // Daemon shutdown must clean up native processes without consuming
-            // recoverable intent. Unpublished spawns never install this callback.
-            if state.closing || !state.live.contains_key(pane_id) {
-                return Ok(());
-            }
+            ensure!(
+                !state.closing && !self.session_end_requested(),
+                "session is closing; pane termination was not accepted"
+            );
+            ensure!(
+                state.live.contains_key(pane_id),
+                "pane execution is unavailable"
+            );
             healthy(&state)?;
             ensure!(
                 !state
@@ -771,6 +800,7 @@ impl Registry {
             }
             if next.recoveries == state.record.recoveries {
                 state.closing_panes.insert(pane_id.to_owned());
+                state.discard_coordinator_resume(pane_id);
                 state.resuming.remove(pane_id);
                 state.failed_restores.remove(pane_id);
                 return Ok(());
@@ -780,6 +810,7 @@ impl Registry {
         next.registry.revision = next_revision(next.registry.revision)?;
         commit(&self.inner, next, |state| {
             state.closing_panes.insert(pane_id.to_owned());
+            state.discard_coordinator_resume(pane_id);
             state.resuming.remove(pane_id);
             state.failed_restores.remove(pane_id);
         })?;

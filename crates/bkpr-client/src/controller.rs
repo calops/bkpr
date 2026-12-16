@@ -1026,6 +1026,7 @@ pub(crate) fn project_details(project: Option<&ProjectSnapshot>) -> Vec<String> 
     lines
 }
 
+#[cfg(test)]
 fn wrapped(value: &str, width: usize) -> impl Iterator<Item = String> + '_ {
     bkpr_tui_framework::window::wrap_cells(value, width.min(usize::from(u16::MAX)) as u16)
 }
@@ -2118,12 +2119,13 @@ pub(crate) fn theme_tree_chrome(
     }
     surface.apply_theme_with_colors(theme, Role::Base, &spans, foregrounds, &backgrounds);
 }
+#[cfg(test)]
 pub(crate) fn project_detail_lines(
     size: Size,
     form: &Form,
     registry: &RegistrySnapshot,
 ) -> Vec<String> {
-    let width = size.cols;
+    let width = bkpr_tui_framework::dialog::body_width(size.cols).max(1);
     let details = form
         .restore
         .as_ref()
@@ -2134,294 +2136,6 @@ pub(crate) fn project_detail_lines(
         .iter()
         .flat_map(|detail| wrapped(detail, width as usize))
         .collect()
-}
-
-pub(crate) fn clipboard_paths_visible(size: Size, paths: &[(std::path::PathBuf, String)]) -> bool {
-    size.cols >= bkpr_tui_framework::text_width("Attach these paths from this computer?") as u16
-        && paths
-            .iter()
-            .flat_map(|(_, path)| wrapped(path, usize::from(size.cols)))
-            .take(usize::from(size.rows.saturating_sub(4)) + 1)
-            .count()
-            <= usize::from(size.rows.saturating_sub(4))
-}
-
-pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &RegistrySnapshot) {
-    let x = 0;
-    let y = 0;
-    let width = size.cols;
-    let title = match &form.kind {
-        FormKind::CreateWorkspace => "Create workspace",
-        FormKind::CreateWindow => "Create terminal window",
-        FormKind::CreateDisplay { managed: true, .. } => "Launch graphical app",
-        FormKind::CreateDisplay { managed: false, .. } => "Attach external display",
-        FormKind::CloseDisplay { .. } => {
-            "Close display? Managed apps stop; external sources stay running."
-        }
-        FormKind::DisplayControl { .. } => "Grant exclusive control to an agent",
-        FormKind::RenameWorkspace => "Rename workspace",
-        FormKind::RenameWindow => "Rename window",
-        FormKind::RenamePane => "Rename pane",
-        FormKind::TerminatePane => "Close terminal and its owned processes?",
-        FormKind::ReopenPane { .. } => "Open a new shell here",
-        FormKind::CloseWorkspace => "Close workspace, all its windows and owned terminals?",
-        FormKind::CloseWindow => "Close window and all its owned terminals?",
-        FormKind::StopSession(_) => "Stop session, keep recovery?",
-        FormKind::ConfirmClipboardPaths(_) => "Attach these paths from this computer?",
-        FormKind::ProjectDetails => "Focused project",
-    };
-    if matches!(
-        form.kind,
-        FormKind::CreateWorkspace
-            | FormKind::CreateWindow
-            | FormKind::CreateDisplay { .. }
-            | FormKind::RenameWorkspace
-            | FormKind::RenameWindow
-            | FormKind::RenamePane
-    ) {
-        form.fields.paint(
-            surface,
-            size,
-            title,
-            form.kind.has_directory(),
-            form.error.as_deref(),
-            form.pending.is_some() || form.ambiguous,
-        );
-        return;
-    }
-    let mut lines = vec![line(x, y, width, title, false)];
-    if form.kind == FormKind::ProjectDetails {
-        let details = project_detail_lines(size, form, registry);
-        let available = size.rows.saturating_sub(y.saturating_add(4)) as usize;
-        let offset = form.selection.min(details.len().saturating_sub(1));
-        for (index, detail) in details.iter().skip(offset).take(available).enumerate() {
-            lines.push(line(
-                x,
-                y.saturating_add(2).saturating_add(index as u16),
-                width,
-                detail,
-                false,
-            ));
-        }
-    } else if let FormKind::ReopenPane { cwd, .. } = &form.kind {
-        lines.push(line(
-            x,
-            y.saturating_add(2),
-            width,
-            "A fresh shell replaces this layout leaf; the old record remains.",
-            false,
-        ));
-        lines.push(line(
-            x,
-            y.saturating_add(3),
-            width,
-            format!(
-                "{} Retained directory: {}",
-                if form.selection == 0 { "▸" } else { " " },
-                cwd.display()
-            ),
-            form.selection == 0,
-        ));
-        lines.push(line(
-            x,
-            y.saturating_add(4),
-            width,
-            format!(
-                "{} Default launch directory: {}",
-                if form.selection == 1 { "▸" } else { " " },
-                form.fields.primary.value
-            ),
-            form.selection == 1,
-        ));
-        lines.push(line(
-            x,
-            y.saturating_add(5),
-            width,
-            "No old program or conversation is resumed",
-            false,
-        ));
-    } else if let FormKind::DisplayControl {
-        control, agents, ..
-    } = &form.kind
-    {
-        let holder = match &control.holder {
-            Some(bkpr_protocol::display::DisplayController::Agent { agent }) => {
-                agent.launch_id.as_str()
-            }
-            Some(bkpr_protocol::display::DisplayController::Attachment { .. }) => "user attachment",
-            None => "none",
-        };
-        lines.push(line(
-            x,
-            1,
-            width,
-            format!("Current controller: {holder}"),
-            false,
-        ));
-        let rows = usize::from(size.rows.saturating_sub(4));
-        let start = form.selection.saturating_sub(rows.saturating_sub(1));
-        for (index, (label, _)) in agents.iter().enumerate().skip(start).take(rows) {
-            lines.push(line(
-                x,
-                2 + (index - start) as u16,
-                width,
-                label,
-                index == form.selection,
-            ));
-        }
-    } else if let FormKind::ConfirmClipboardPaths(paths) = &form.kind {
-        lines.push(line(
-            x,
-            1,
-            width,
-            format!("{} offered files", paths.len()),
-            false,
-        ));
-        for (index, path) in paths
-            .iter()
-            .flat_map(|(_, path)| wrapped(path, usize::from(width)))
-            .take(usize::from(size.rows.saturating_sub(4)))
-            .enumerate()
-        {
-            lines.push(line(x, 2 + index as u16, width, path, false));
-        }
-        if !clipboard_paths_visible(size, paths) {
-            lines.push(line(
-                x,
-                size.rows.saturating_sub(2),
-                width,
-                "Make the terminal larger to review all paths",
-                false,
-            ));
-        }
-    } else if let FormKind::StopSession(target) = &form.kind {
-        let descriptions = [
-            format!("Session: {}", target.session.name),
-            format!("Host: {}", target.host.as_deref().unwrap_or("local")),
-            String::new(),
-            "All programs in this session stop.".into(),
-            "Every client attached to this session disconnects.".into(),
-            "Saved layout, directories and supported harness recovery intent remain.".into(),
-            "The host daemon and other sessions keep running.".into(),
-        ];
-        let mut row = 2;
-        for description in &descriptions {
-            for text in wrapped(description, usize::from(width).max(1)) {
-                if row < size.rows.saturating_sub(3) {
-                    lines.push(line(x, row, width, text, false));
-                }
-                row += 1;
-            }
-        }
-    } else {
-        let target = match form.target.as_ref().map(|(target, _)| target) {
-            Some(SidebarTarget::Workspace(id)) => registry
-                .workspaces
-                .iter()
-                .find(|workspace| &workspace.id == id)
-                .map(|workspace| workspace.name.as_str()),
-            Some(SidebarTarget::Window { workspace, window }) => registry
-                .workspaces
-                .iter()
-                .find(|entry| &entry.id == workspace)
-                .and_then(|workspace| workspace.windows.iter().find(|entry| &entry.id == window))
-                .map(|window| window.name.as_str()),
-            Some(SidebarTarget::Pane { pane, .. }) => registry
-                .panes
-                .iter()
-                .find(|entry| &entry.id == pane)
-                .map(|pane| pane.title.as_str()),
-            None => form
-                .restore
-                .as_ref()
-                .and_then(|id| registry.panes.iter().find(|pane| &pane.id == id))
-                .map(|pane| pane.title.as_str()),
-        };
-        if let Some(target) = target {
-            lines.push(line(
-                0,
-                2.min(size.rows.saturating_sub(1)),
-                width,
-                target,
-                false,
-            ));
-        }
-    }
-    if let Some(status) = form.error.as_deref().or_else(|| {
-        form.pending
-            .as_ref()
-            .map(|_| "Waiting for backend receipt; accepted work continues independently")
-    }) {
-        lines.push(line(x, size.rows.saturating_sub(2), width, status, false));
-    }
-    surface.paint(size, lines, None);
-}
-
-pub(crate) fn theme_modal(surface: &mut UiSurface, theme: &Theme, form: &Form) {
-    if matches!(
-        form.kind,
-        FormKind::CreateWorkspace
-            | FormKind::CreateWindow
-            | FormKind::CreateDisplay { .. }
-            | FormKind::RenameWorkspace
-            | FormKind::RenameWindow
-            | FormKind::RenamePane
-    ) {
-        form.fields.apply_theme(
-            surface,
-            theme,
-            form.kind.has_directory(),
-            form.error.as_deref(),
-            form.pending.is_some() || form.ambiguous,
-        );
-        return;
-    }
-    let size = surface.frame.size;
-    let mut spans = vec![
-        RoleSpan {
-            rect: Rect {
-                x: 0,
-                y: 0,
-                width: size.cols,
-                height: 1,
-            },
-            role: Role::Title,
-        },
-        RoleSpan {
-            rect: Rect {
-                x: 0,
-                y: size.rows.saturating_sub(2),
-                width: size.cols,
-                height: 1,
-            },
-            role: if form.error.is_some() {
-                Role::Error
-            } else if form.ambiguous {
-                Role::Warning
-            } else {
-                Role::Muted
-            },
-        },
-    ];
-    if matches!(
-        form.kind,
-        FormKind::TerminatePane
-            | FormKind::CloseDisplay { .. }
-            | FormKind::CloseWorkspace
-            | FormKind::CloseWindow
-            | FormKind::StopSession(_)
-    ) {
-        spans.push(RoleSpan {
-            rect: Rect {
-                x: 0,
-                y: 0,
-                width: size.cols,
-                height: 1,
-            },
-            role: Role::Warning,
-        });
-    }
-    surface.apply_theme(theme, Role::Panel, &spans);
 }
 
 #[cfg(test)]
@@ -4156,7 +3870,18 @@ mod tests {
         for (index, detail) in details.iter().enumerate() {
             assert!(unicode_width::UnicodeWidthStr::width(detail.as_str()) <= width as usize);
             form.selection = index;
-            modal(&mut surface, size, &form, &registry);
+            let mut place = |_: &mut Frame,
+                             _: bkpr_tui_framework::Rect,
+                             _: bkpr_tui_framework::dialog::Face| false;
+            crate::modal_form::paint(
+                &mut surface,
+                &Theme::default(),
+                size,
+                &mut form,
+                &registry,
+                true,
+                &mut place,
+            );
             assert!(painted_text(&surface).contains(detail));
             assert!(!surface.frame.cursor.visible);
         }
@@ -4538,6 +4263,9 @@ mod tests {
                 birth: "100".into(),
                 cwd: "/current/project".into(),
                 managed: None,
+                launch_selector: None,
+                durable_integration: Some(false),
+                integration_resolved: true,
             }),
             harness_status: None,
             project: None,

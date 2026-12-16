@@ -8,7 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
-bkpr-protocol = { path = "../bkpr-protocol" }
+bkpr-protocol = { path = "../bkpr-protocol", features = ["unix-integration"] }
 bkpr-rfb = { path = "../bkpr-rfb" }
 bkpr-terminal-engine = { path = "../bkpr-terminal-engine" }
 portable-pty = "=0.9.0"

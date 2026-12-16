@@ -14,9 +14,8 @@ use std::{io::IsTerminal, path::PathBuf};
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
-    let program = args.first().context("missing executable name")?;
-    // Native harness wrappers must see their untouched argv before normal CLI parsing.
-    if let Some(code) = harness::dispatch(program, args[1..].to_vec())? {
+    // Harness launch and capture utilities preserve native argv bytes before normal CLI parsing.
+    if let Some(code) = harness::dispatch(args.get(1..).unwrap_or_default().to_vec())? {
         harness::terminate(code);
     }
     let matches = match cli::parse(args) {

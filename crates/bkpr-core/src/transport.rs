@@ -2,7 +2,7 @@
 //!
 //! One framing, admission and response-drain implementation serves both roles.
 
-use crate::registry::{Registry, RegistryBusy, SessionClosing};
+use crate::registry::{Registry, RegistryBusy, SessionClosing, sessions::NativeAuthorityFailure};
 mod administration;
 mod bulk_files;
 mod capacity;
@@ -138,6 +138,7 @@ impl Drop for PredecodeReader {
 pub(crate) struct Stop {
     pub(crate) flag: Arc<AtomicBool>,
     pub(crate) closing: Arc<AtomicBool>,
+    pub(crate) checkpoint: Arc<AtomicBool>,
     wake: Arc<UnixStream>,
     readers: Arc<PredecodeReaders>,
 }
@@ -149,6 +150,7 @@ impl Stop {
             Self {
                 flag: Arc::new(AtomicBool::new(false)),
                 closing: Arc::new(AtomicBool::new(false)),
+                checkpoint: Arc::new(AtomicBool::new(false)),
                 wake: Arc::new(write),
                 readers: Arc::new(PredecodeReaders::default()),
             },
@@ -159,6 +161,10 @@ impl Stop {
         self.closing.store(true, Ordering::Release);
         self.flag.store(true, Ordering::Release);
         let _ = (&*self.wake).write_all(b"\0");
+    }
+    pub(crate) fn request_checkpoint(&self) {
+        self.checkpoint.store(true, Ordering::Release);
+        self.request();
     }
     fn register_reader(&self, stream: &UnixStream) -> Result<PredecodeReader> {
         let mut state = self.readers.state.lock().unwrap();
@@ -204,8 +210,9 @@ impl Service {
             Self::Host(_) => None,
         }
     }
-    fn shutdown(&self) -> Result<()> {
+    fn shutdown(&self, checkpoint: bool) -> Result<()> {
         match self {
+            Self::Session(registry) if checkpoint => registry.shutdown_preserving_coordinators(),
             Self::Session(registry) => registry.shutdown(),
             Self::Host(host) => host.shutdown(),
         }
@@ -486,6 +493,10 @@ impl BoundSocket {
     ) -> Result<()> {
         let mut signals = SignalRegistrations::default();
         for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            signals.0.push(signal_hook::flag::register(
+                signal,
+                stop.checkpoint.clone(),
+            )?);
             signals
                 .0
                 .push(signal_hook::flag::register(signal, stop.flag.clone())?);
@@ -682,11 +693,14 @@ impl BoundSocket {
                     let mut status_stream = None;
                     let mut pending_response = None;
                     let mut dispatched = false;
+                    let mut supports_authority_failure = false;
                     let mut diagnostic = None;
                     let mut response_target = None;
                     let mut service = None;
                     let result = (|| -> Result<Option<Payload>> {
-                        let (request, supports_graphical, request_buffer) = incoming?;
+                        let (request, reply_support, request_buffer) = incoming?;
+                        let supports_graphical = reply_support.graphical_panes;
+                        supports_authority_failure = reply_support.authority_failure;
                         pending_response = Some(reader.admit(&responses)?);
                         service = endpoint.upgrade();
                         let service = service.as_ref().context("endpoint is shutting down")?;
@@ -783,7 +797,7 @@ impl BoundSocket {
                                 Payload::Control(response)
                             }
                             Operation::Client { authority, request: operation } => {
-                                registry.client_request(authority, *operation, &stream, supports_graphical)?
+                                registry.client_request(authority, *operation, &stream, reply_support)?
                             }
                             operation @ Operation::HarnessEvent {
                                 event: bkpr_protocol::CaptureEvent::StatusEnroll { .. }, ..
@@ -849,7 +863,7 @@ impl BoundSocket {
                         Ok(Some(payload)) => Ok(payload),
                         Err(error) => Err(error),
                     };
-                    let reply = response(result, dispatched);
+                    let reply = response_with_opt_ins(result, dispatched, supports_authority_failure);
                     // Encoding is short work; a stalled reader retains only its
                     // byte reservation, never an encoder or decoder worker slot.
                     let response_stage = response_work.enter();
@@ -949,7 +963,7 @@ impl BoundSocket {
         stop.cancel_readers();
         decode_work.cancel();
         startup.finish();
-        let cleanup = service.shutdown();
+        let cleanup = service.shutdown(serving.is_ok() && stop.checkpoint.load(Ordering::Acquire));
         let bootstrapped = bootstrap
             .map(|thread| {
                 thread
@@ -967,6 +981,14 @@ impl BoundSocket {
 }
 
 fn response(result: Result<Payload>, dispatched: bool) -> Response {
+    response_with_opt_ins(result, dispatched, false)
+}
+
+fn response_with_opt_ins(
+    result: Result<Payload>,
+    dispatched: bool,
+    supports_authority_failure: bool,
+) -> Response {
     match result {
         Ok(value) => Response {
             version: PROTOCOL_VERSION,
@@ -979,7 +1001,11 @@ fn response(result: Result<Payload>, dispatched: bool) -> Response {
             version: PROTOCOL_VERSION,
             ok: false,
             result: None,
-            failure: if let Some(busy) = error.downcast_ref::<RegistryBusy>() {
+            failure: if supports_authority_failure
+                && let Some(loss) = error.downcast_ref::<NativeAuthorityFailure>()
+            {
+                Some(RequestFailure::AuthorityChanged { reason: loss.0 })
+            } else if let Some(busy) = error.downcast_ref::<RegistryBusy>() {
                 Some(RequestFailure::Busy {
                     target_id: busy.target_id.clone(),
                 })

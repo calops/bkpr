@@ -15,6 +15,7 @@ enum MouseButton : ubyte { None, Left, Middle, Right, WheelUp, WheelDown, WheelL
 enum MouseAction : ubyte { Press, Release, Motion }
 enum SelectionAction : ubyte { Press, Drag, Release, Clear, Tick }
 enum RequestOutcome : ubyte { NotDispatched, Unknown }
+enum RequestAuthorityLoss : ubyte { Unspecified, AttachmentRetired, SessionIdentityMismatch }
 enum ForgeProvider : ubyte { Github }
 enum NativeStatusState : ubyte { Idle, Working, Done, Blocked, Error, Clear }
 enum NativeStatusKind : ubyte { None, Permission, Question, Auth }
@@ -1059,7 +1060,10 @@ table RequestFailureSessionClosing {
 table RequestFailureBusy {
   target_id:string (required);
 }
-union RequestFailure { RequestFailureSessionClosing, RequestFailureBusy }
+table RequestFailureAuthorityChanged {
+  reason:RequestAuthorityLoss;
+}
+union RequestFailure { RequestFailureSessionClosing, RequestFailureBusy, RequestFailureAuthorityChanged }
 table OptionalU32 {
   value:uint;
 }
@@ -1312,6 +1316,7 @@ table Request {
   version:uint;
   operation:Operation (required);
   supports_graphical_panes:bool;
+  supports_authority_failure:bool;
 }
 table OptionalPayload { value:Payload (required); }
 table OptionalFailure { value:RequestFailure (required); }

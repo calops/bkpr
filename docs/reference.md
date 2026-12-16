@@ -129,12 +129,14 @@ canonical-name symlink to that distribution's `opencode2` executable; it does no
 include OpenCode 1.
 
 Inside a Bkpr pane, use explicit managed launches such as `bkpr run claude`
-or `bkpr run pi` when testing the supported adapters. `nix develop` can place
-native executables ahead of Bkpr's private PATH wrappers, so a bare command is
-not proof of managed capture. `bkpr run opencode` uses OpenCode 2's private
-native standalone service with launch-local Bkpr MCP/capture configuration.
-Explicit external-service and utility modes remain native and unmanaged.
-See [Harness capture](#harness-capture) for the supported native behavior.
+or `bkpr run pi` when testing the supported adapters. Bare shell commands run
+the native executable without Bkpr capture or tools; when Bkpr recognizes one
+of the six managed-capable harness families this way it shows a one-time
+dismissible hint in that TUI session. `bkpr run opencode` uses OpenCode 2's
+private native standalone service with launch-local Bkpr MCP/capture
+configuration. Explicit external-service and utility modes remain native and
+unmanaged. See [Harness capture](#harness-capture) for the supported native
+behavior.
 
 ## Native CLI
 
@@ -245,7 +247,7 @@ mode `0600`; a live listener is never replaced, and one daemon exclusively owns
 each state root. Keep Unix socket paths short. Explicit `--home` selects a
 scrubbed fixture environment, not an OS/filesystem sandbox. `--bkprd PATH`
 selects the server executable; `bkprd --bkpr PATH` selects the matching utility
-and harness wrappers when testing independently staged binaries.
+configured for managed harness launches when testing independently staged binaries.
 
 The host control socket is `$XDG_RUNTIME_DIR/bkpr/d`; named session data sockets
 remain `$XDG_RUNTIME_DIR/bkpr/<name-hash>/s`. The host owns
@@ -500,14 +502,15 @@ Normal managed panes receive a daemon-owned `SSH_AUTH_SOCK`. Its pathname stays
 the same when clients attach or detach, including when no client remains, so
 already-running shells need no environment update.
 
-The latest live **activated** client supplies the upstream agent. Registration
-alone changes nothing. An unset or empty source explicitly disables forwarding,
-even if an older client has an agent; disconnecting the selected client falls
-back to the latest remaining active attachment. Read-only input, pane sizing
-and clipboard permissions do not select the agent.
+The latest live **activated** client that offers an SSH agent supplies the
+upstream. Registration alone changes nothing. Attaching or detaching a client
+without an offer leaves the current source in place unless it explicitly
+detaches that source with `--detach-others`. If the selected client disconnects,
+new connections use the latest remaining offer, if any. Read-only input, pane
+sizing and clipboard permissions do not select the agent.
 
-A changed attachment cancels old connections, including pending approvals;
-partially sent signing requests are never replayed against another agent.
+A change to the selected agent source cancels old connections, including pending
+approvals. Partially sent signing requests are never replayed against another agent.
 Detaching an unrelated client leaves current connections intact. The transport
 preserves opaque agent messages and connection-scoped extensions, with bounded
 buffering and admission. The five-second admission deadline is not a signing
@@ -520,18 +523,21 @@ enough for its `.agent` companion; both must fit the portable Unix socket limit.
 
 ### Harness capture
 
-Managed shells receive private PATH wrappers, without edits to shell profiles or
-the harnesses' persistent configuration. Use ordinary commands, or launch explicitly:
+Managed launches use `bkpr run HARNESS` without edits to shell profiles or the
+harnesses' persistent configuration. Managed shells prepend only a private
+matching `bkpr` utility to `PATH` and do not receive harness PATH wrappers; use
+explicit commands:
 
 ```sh
-claude
-codex
-omp
+bkpr run claude
+bkpr run codex
+bkpr run omp
 bkpr run codex -- resume
 bkpr run omp -- --help
 ```
 
-`bkpr run HARNESS [--] ARGS...` preserves native arguments and exit behavior.
+`bkpr run HARNESS [--] ARGS...` is the explicit managed launch path and preserves
+native arguments and exit behavior.
 Claude, Codex, Omp, OpenCode 2, Pi and Antigravity have managed conversation adapters:
 
 | Harness | Native binding mechanism |
@@ -601,8 +607,15 @@ Installation stores code references and ownership records, never launch IDs,
 tokens, sockets, or live bindings. Managed launches supply private
 credentials separately. Outside a valid managed launch, installed extensions
 and hooks stay inactive and the installed MCP exposes no tools. Durable
-installation does not adopt an unwrapped process: ordinary Bkpr wrappers or
-`bkpr run HARNESS` still establish launch authority.
+installation does not adopt an unwrapped process: only `bkpr run HARNESS`
+establishes launch authority. A recognized bare harness from a managed-capable
+family running without a managed launch gets one dismissible TUI hint per
+launch for that TUI session, pointing at `bkpr run` and at `bkpr install` when
+no matching valid ownership record is found for the observed family (and the
+Omp profile when observable); incomplete or unreadable ownership state does
+not recommend installation, and the hint never changes the harness or its
+configuration. An ownership record confirms only durable installation
+evidence, not that the active native profile loaded its settings successfully.
 
 Normal launches do not install or update profiles. Missing installations retain
 the private launch-local path where supported; stale, edited or conflicting
@@ -656,8 +669,8 @@ OSC 7501 status, titles and composer remain unchanged. Explicit `--server` and
 utility/headless modes keep native behavior without capture or injected MCP.
 Native configuration, instructions and plugins are preserved. Channel wakes use
 the native future-turn queue, not simulated typing or active-turn interruption.
-`bkpr run opencode2` and the in-pane `opencode2` wrapper select that executable,
-not a different `opencode` found on `PATH`.
+`bkpr run opencode2` selects that executable, not a different `opencode` found
+on `PATH`.
 
 Backend recovery opens the exact saved, existing native conversation through
 OpenCode's public routing API, with no fresh-session fallback or adoption of old
@@ -692,8 +705,13 @@ path; semantic summaries are pushed even for panes with no active view. Linux
 managed capture requires kernel peer-PIDFD support and fails closed when
 unavailable. macOS capture is not runtime-verified.
 
-Wrappers depend on their PATH entry surviving shell/direnv changes; they do not
-rewrite those environments to force interception. Explicit `bkpr run` remains
+Managed launches are explicit and do not rewrite shell or direnv environments.
+When foreground recognition observes a managed-capable harness running without
+a managed launch, the TUI shows one dismissible hint per launch for that TUI
+session, pointing at `bkpr run` and, when no matching valid ownership record is
+found, at `bkpr install`. Unknown, interrupted or unreadable ownership state
+stays unknown rather than claiming installation is missing. The hint never
+changes the harness or its configuration. `bkpr run` remains
 available through the matching executable. Native first-run trust, account and
 terms prompts remain the user's responsibility; Bkpr does not approve them.
 
@@ -1329,13 +1347,27 @@ Small or unsupported views retain a complete rounded text frame and a
 keyboard-reachable preview. `Ctrl-b g` also works while the finder or a form is open,
 without losing its query, cursor, selection or draft.
 
-Creation has name and directory fields; Tab changes fields and a blank directory
-keeps the exact inherited native path. Blank workspace/window names are chosen
-atomically by the backend together with their first terminal.
-Name fields support cursor movement, Home/End, Backspace/Delete, Ctrl-u and paste.
-Enter submits editable fields; Esc cancels. Confirmation dialogs offer clickable
-buttons. Tab or Left/Right moves between them; Enter activates the selected button,
-which defaults to the non-affirmative choice. `y`/`n` remain direct shortcuts.
+Creation has name and directory fields and opens with the working directory
+focused; Tab changes fields and a blank directory keeps the exact inherited
+native path. Blank workspace/window names are chosen atomically by the backend
+together with their first terminal. Name fields support cursor movement,
+Home/End, Backspace/Delete, Ctrl-u and paste. Enter submits editable fields;
+Esc cancels. Confirmation dialogs offer clickable buttons. Tab or Left/Right
+moves between them; Enter activates the selected button, which defaults to the
+non-affirmative choice. `y`/`n` remain direct shortcuts. Modal forms size to
+their content within terminal margins; editable fields use the shared recessed
+input face in graphical presentation and bracketed input in plain presentation,
+with titles, labels, status and action buttons.
+
+On local sessions, directory editing shows bounded, cancellable background
+completion for existing directories. Plain path fragments use fuzzy matching;
+glob components support `*`, `?`, `[...]`, `{...}` alternation and recursive
+`**`. Session-local recent working directories appear in the blank field until
+durable configuration storage (issue #9) exists. Up/Down/PageUp/PageDown choose
+a suggestion; Right at the end of the field or clicking a row accepts the
+selected suggestion, and Enter accepts an explicitly chosen suggestion before
+later submitting the field. Remote sessions resolve paths on the remote host
+and show completion as unavailable instead of offering client-local paths.
 Failed submissions retain their fields and diagnostics; an unknown outcome blocks blind
 resubmission. Modal targets stay bound to their original identities through
 background focus or registry changes.
@@ -1688,8 +1720,17 @@ closes its dialog. Read-only attachments don't receive role prompts.
 The current `#coordinator` thread is private to the user and the holder.
 Previous tenures are read-only archives visible to the user. A historical
 **Posted as Coordinator** badge records the author's role at posting time;
-it does not show whether the author is still Coordinator. Older backends
-without role support cannot apply these commands or stream member changes.
+it does not show whether the author is still Coordinator.
+
+After an orderly session Stop or daemon shutdown, Bkpr can grant Coordinator
+again when it automatically resumes the same approved native conversation in
+the same workspace. The new tenure gets a new private thread. Clearing or
+replacing the Coordinator cancels any pending restore. Pane exit, explicit
+deletion, and crashes without a completed shutdown checkpoint do not restore
+the assignment.
+
+Older backends without role support cannot apply these commands or stream
+member changes.
 
 In the composer, Ctrl-a/e move to the start/end of the line. Ctrl-w deletes the
 previous word, continuing onto the previous line when the caret is at the line
@@ -2312,8 +2353,8 @@ separate from both administration and the data plane.
 Client registration does not select an SSH agent. The attaching client captures
 its original `SSH_AUTH_SOCK` locally, resolving relative paths against its
 invocation directory and preserving non-UTF-8 Unix paths. Its one-shot authenticated
-activation publishes that source, or explicit absence when unset/empty, together
-with takeover. Repeated activation never republishes the source or repeats takeover.
+activation offers that source when set and nonempty. Activation can also request
+takeover. Repeated activation never republishes the source or repeats takeover.
 Source paths are ephemeral, redacted from request debug output and never session metadata.
 
 ```sh

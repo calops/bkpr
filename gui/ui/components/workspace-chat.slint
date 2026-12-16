@@ -326,6 +326,9 @@ export component WorkspaceChat inherits Rectangle {
     in property <bool> has-older;
     in property <bool> has-newer;
     in property <bool> busy;
+    in property <bool> channels-busy;
+    in property <bool> history-busy;
+    in property <bool> history-failed;
     in property <bool> live;
     in property <bool> cached;
     in property <bool> can-retry;
@@ -372,7 +375,7 @@ export component WorkspaceChat inherits Rectangle {
     private property <bool> channel-menu: root.channels.length > 3 || root.channels-action-label != "";
     private property <bool> at-bottom: thread.content-y <= thread.bottom + 1px;
     private property <bool> can-page: root.active && root.connected && !root.channels-open
-        && !root.busy && root.error-message == "";
+        && root.live && !root.history-busy && !root.history-failed;
     private property <bool> can-load-older: root.can-page && root.has-older;
     private property <bool> can-submit: root.active && !root.channels-open
         && (root.connected
@@ -501,8 +504,8 @@ export component WorkspaceChat inherits Rectangle {
             root.set-scroll-position(thread.content-y);
         }
     }
-    changed busy => {
-        if (!root.busy) {
+    changed history-busy => {
+        if (!root.history-busy) {
             root.apply-restored-anchor();
             root.loading-direction = 0;
             if (root.active && root.connected && !root.channels-open && !composer.editor-has-focus) { scroll-keys.focus(); }
@@ -608,8 +611,8 @@ export component WorkspaceChat inherits Rectangle {
         x: (root.width - self.width) / 2; y: rail.y + rail.height + 5px;
         width: min(root.width - 32px, status-items.preferred-width + 20px); height: 32px;
         property <ChatStatus> phase: !root.connected ? ChatStatus.normal
-            : root.busy ? ChatStatus.loading
             : root.error-message != "" ? ChatStatus.warning
+            : root.busy ? ChatStatus.loading
             : root.channel-id == "" ? ChatStatus.normal
             : !root.live ? ChatStatus.offline
             : !root.writable ? ChatStatus.read-only : ChatStatus.normal;
@@ -647,9 +650,9 @@ export component WorkspaceChat inherits Rectangle {
                 accessible-description: root.error-message;
                 accessible-live-region: polite;
             }
-            if !root.busy && root.error-message != "" && root.can-retry: ChannelTab {
+            if root.can-retry: ChannelTab {
                 width: 68px;
-                label: "Retry"; accessible-label: "Retry channel history";
+                label: "Retry";
                 enabled: root.active && !root.channels-open;
                 activated => {
                     scroll-keys.focus();
@@ -669,7 +672,7 @@ export component WorkspaceChat inherits Rectangle {
         icon: @image-url("../icons/arrow-left.svg"); icon-rotation: -90deg;
         label: "Jump to latest message";
         opacity: self.presence; visible: self.presence > 0;
-        enabled: self.offered && !root.busy && (!root.has-newer || (root.live && root.error-message == ""));
+        enabled: self.offered && !root.history-busy && (!root.has-newer || root.can-page);
         activated => { scroll-keys.focus(); root.jump-to-bottom(); }
     }
     if root.channels-open: TouchArea { clicked => { root.back(); } }
@@ -743,7 +746,7 @@ export component WorkspaceChat inherits Rectangle {
                 ChannelTab {
                     label-padding: 12px;
                     label: root.channels-action-label;
-                    enabled: root.channels-open && !root.busy;
+                    enabled: root.channels-open && !root.channels-busy;
                     activated => { root.channels-action(); }
                 }
             }

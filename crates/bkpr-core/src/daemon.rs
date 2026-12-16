@@ -23,7 +23,7 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Trusted host paths and the matching utility used by session-local wrappers.
+/// Trusted host paths and the matching utility configured for session-owned panes.
 pub struct HostConfig {
     /// Private host control socket; its parent contains derived session sockets.
     pub socket: PathBuf,
@@ -207,7 +207,7 @@ impl HostDaemon {
                 match result {
                     Err(error) if error.is::<registry::SessionClosing>() => Ok(()),
                     Err(error) => {
-                        host.request_shutdown();
+                        host.inner.stop.request();
                         Err(error)
                     }
                     Ok(_) => Ok(()),
@@ -219,9 +219,9 @@ impl HostDaemon {
             .map_err(|_| anyhow::anyhow!("initial session worker panicked"))?;
         opened.and(serving)
     }
-    /// Requests host-wide shutdown without waiting on a session or storage lock.
+    /// Requests orderly host-wide shutdown without waiting on a session or storage lock.
     pub fn request_shutdown(&self) {
-        self.inner.stop.request();
+        self.inner.stop.request_checkpoint();
     }
     pub(crate) fn stop_requested(&self) -> bool {
         self.inner.stop.flag.load(Ordering::Acquire)
@@ -494,8 +494,13 @@ impl HostDaemon {
     pub(crate) fn shutdown_sessions(&self) -> Result<()> {
         let mut sessions = self.inner.sessions.lock().unwrap();
         self.inner.stopping.store(true, Ordering::Release);
+        let checkpoint = self.inner.stop.checkpoint.load(Ordering::Acquire);
         for slot in sessions.values() {
-            slot.stop.request();
+            if checkpoint && matches!(*slot.phase.lock().unwrap(), Phase::Running(_)) {
+                slot.stop.request_checkpoint();
+            } else {
+                slot.stop.request();
+            }
         }
         sessions = self
             .inner

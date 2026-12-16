@@ -62,7 +62,7 @@ pub enum Operation {
     ClientActivate {
         /// Whether activation should revoke other attachments.
         detach_others: bool,
-        /// Launch-local source; explicit absence disables forwarding for this attachment.
+        /// Launch-local SSH agent offer. Omit it to leave other sources eligible.
         #[serde(with = "crate::path_wire::optional")]
         agent_socket: Option<PathBuf>,
     },
@@ -716,6 +716,21 @@ pub enum RequestFailure {
         /// Identity of the occupied target.
         target_id: String,
     },
+    /// The selected authority is no longer available. This says nothing about dispatch or delivery.
+    AuthorityChanged {
+        /// The authority that changed.
+        reason: RequestAuthorityLoss,
+    },
+}
+
+/// Positive evidence that a registered request cannot use its selected authority.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestAuthorityLoss {
+    /// The selected client attachment no longer exists or has been retired.
+    AttachmentRetired,
+    /// The exact session, daemon or runtime supplied at registration does not match.
+    SessionIdentityMismatch,
 }
 
 /// Whether a failed request is proven not to have reached dispatch.

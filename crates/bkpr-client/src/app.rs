@@ -1,6 +1,8 @@
 use crate::appearance::Region;
 use crate::graphical_view;
+use crate::harness_hint;
 use crate::metadata::ProjectSpan;
+use crate::modal_form;
 use crate::themes::ThemeId;
 use crate::transport::{Endpoint, RegisteredClient};
 use crate::tree::{Node as TreeNode, Owner as TreeOwner, Target as TreeTarget, Tree};
@@ -21,7 +23,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, RawFd},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -232,7 +234,14 @@ enum Background {
 struct ManagementIntent {
     epoch: u64,
     selection: Option<management::Selection>,
+    created_directory: Option<PathBuf>,
 }
+enum CompletionPlan {
+    Cancel,
+    Remote,
+    Local { query: String, base: PathBuf },
+}
+const RECENT_DIRECTORY_LIMIT: usize = 12;
 enum RetirementPolicy {
     Visible,
     Waiting(updates::Receipt),
@@ -443,6 +452,7 @@ struct AppRuntime {
     tree: Arc<Mutex<Tree>>,
     toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
+    harness_hints: Arc<Mutex<harness_hint::Seen>>,
 }
 struct HeldKey {
     pane: String,
@@ -592,6 +602,10 @@ struct App {
     composer_paste: Option<composer_paste::Capture>,
     jobs: jobs::Scope<Background>,
     management: HashMap<String, ManagementIntent>,
+    path_completion: Option<crate::path_completion::Worker>,
+    /// Session-local history of working directories used by successful
+    /// creations; durable configuration storage belongs to issue #9.
+    recent_directories: Vec<PathBuf>,
     selection_epoch: u64,
     modal_epoch: u64,
     external_warning_presented: bool,
@@ -630,6 +644,8 @@ struct App {
     overlays: OverlayStack<OverlayFocus>,
     toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
+    harness_hints: Arc<Mutex<harness_hint::Seen>>,
+    pending_hints: Vec<(toast::ToastId, harness_hint::LaunchKey)>,
     pub(super) session_diagnostic: Option<diagnostics::DiagnosticId>,
     diagnostic_view: Option<diagnostics::Viewer>,
     guide: GuideCache,
@@ -903,6 +919,7 @@ impl App {
     }
 
     fn begin_modal(&mut self) {
+        self.cancel_path_completion();
         self.retire_display_inspection();
         self.external_warning_presented = false;
         self.cancel_recovery();
@@ -940,6 +957,7 @@ impl App {
         {
             return;
         }
+        self.cancel_path_completion();
         self.chat.close_editor();
         self.cancel_recovery();
         let clipboard_paths = matches!(
@@ -1233,6 +1251,22 @@ impl App {
     }
 
     fn supports_action(&self, action: crate::keyguide::Action) -> bool {
+        self.supports_action_at(action, None)
+    }
+
+    fn modal_content_size_for(&self, screen: Option<Size>) -> Option<Size> {
+        match screen {
+            Some(screen) => Some(self.modal_geometry(screen).1.size(screen)),
+            None => self.overlays.layer("ui:modal").map(|layer| Size {
+                cols: layer.placement.content.width,
+                rows: layer.placement.content.height,
+                cell_width: 0,
+                cell_height: 0,
+            }),
+        }
+    }
+
+    fn supports_action_at(&self, action: crate::keyguide::Action, size: Option<Size>) -> bool {
         use crate::keyguide::Action;
         if action == Action::FocusUsage {
             return self.state.sidebar.active && self.guide.usage_available;
@@ -1319,7 +1353,26 @@ impl App {
                 return false;
             }
             if action == Action::Submit {
-                return !self.options.read_only;
+                if self.options.read_only {
+                    return false;
+                }
+                if matches!(
+                    form.kind,
+                    FormKind::DisplayControl { .. } | FormKind::ReopenPane { .. }
+                ) {
+                    return self.modal_content_size_for(size).is_some_and(|size| {
+                        modal_form::selection_reviewable(form, size, &self.registry)
+                    });
+                }
+                return true;
+            }
+            if matches!(action, Action::Navigate(_)) && form.kind.has_directory() {
+                if !form.fields.completion_navigation_available() {
+                    return false;
+                }
+                return self
+                    .modal_content_size_for(size)
+                    .is_some_and(|size| modal_form::completion_rect(form, size).is_some());
             }
         }
         if action == Action::Submit {
@@ -1582,8 +1635,9 @@ impl App {
             self.usage.focused = false;
         }
         let context = self.guide_context();
-        let availability =
-            crate::keyguide::Availability::new(context, |action| self.supports_action(action));
+        let availability = crate::keyguide::Availability::new(context, |action| {
+            self.supports_action_at(action, Some(size))
+        });
         let sidebar_columns = self.screen_geometry(size).0.width;
         let max_columns = if self.chrome_graphics_enabled && self.fancy_chrome_available {
             size.cols
@@ -1817,44 +1871,47 @@ impl App {
     }
 
     fn modal_geometry(&self, screen: Size) -> (Rect, Rect) {
-        let (width, height) = if self.finder.is_some() {
-            (
+        let max_outer_cols = screen.cols.saturating_sub(4).max(1);
+        let max_outer_rows = screen.rows.saturating_sub(2).max(1);
+        let rim = u16::from(max_outer_cols >= 3 && max_outer_rows >= 3);
+        let max_content = Size {
+            cols: max_outer_cols.saturating_sub(2 * rim),
+            rows: max_outer_rows.saturating_sub(2 * rim),
+            ..screen
+        };
+        let requested = if self.finder.is_some() {
+            Some((
                 screen.cols.saturating_mul(4) / 5,
                 (screen.rows.saturating_mul(3) / 4).min(36),
-            )
+            ))
         } else if self.theme_picker.is_some() {
-            (64, (crate::themes::THEMES.len() as u16).saturating_add(6))
+            Some((64, (crate::themes::THEMES.len() as u16).saturating_add(6)))
         } else if self.recovery.open() {
-            (100, screen.rows.saturating_sub(4).min(36))
+            Some((100, screen.rows.saturating_sub(4).min(36)))
+        } else if let Some(content) = self.chat.path_prompt_size(max_content) {
+            Some((
+                content.cols.saturating_add(2 * rim).min(max_outer_cols),
+                content.rows.saturating_add(2 * rim).min(max_outer_rows),
+            ))
         } else if let Some(height) = self.chat.editor_height(
-            56.min(screen.cols.saturating_sub(4).max(1))
-                .saturating_sub(2),
+            56.min(max_outer_cols).saturating_sub(2),
             self.options.read_only,
         ) {
-            (56, height.min(screen.rows.saturating_sub(4).max(1)))
+            Some((56, height.min(screen.rows.saturating_sub(4).max(1))))
+        } else if let Some(form) = &self.state.form {
+            let content = modal_form::preferred_size(form, &self.registry, max_content);
+            Some((
+                content.cols.saturating_add(2 * rim).min(max_outer_cols),
+                content.rows.saturating_add(2 * rim).min(max_outer_rows),
+            ))
         } else {
-            match self.state.form.as_ref().map(|form| &form.kind) {
-                Some(FormKind::CreateWorkspace | FormKind::CreateWindow) => (76, 12),
-                Some(FormKind::RenameWorkspace | FormKind::RenameWindow | FormKind::RenamePane) => {
-                    (76, 8)
-                }
-                Some(
-                    FormKind::TerminatePane | FormKind::CloseWorkspace | FormKind::CloseWindow,
-                ) => (88, 9),
-                Some(FormKind::ReopenPane { .. }) => (100, 12),
-                Some(FormKind::CreateDisplay { .. } | FormKind::CloseDisplay { .. }) => (88, 12),
-                Some(FormKind::DisplayControl { .. }) => (96, screen.rows.min(14)),
-                Some(FormKind::StopSession(_)) => (112, 20),
-                Some(FormKind::ConfirmClipboardPaths(_)) => {
-                    (screen.cols, screen.rows.saturating_sub(4))
-                }
-                _ => (112, screen.rows.saturating_sub(4)),
-            }
+            None
         };
+        let (width, height) = requested.unwrap_or((112, screen.rows.saturating_sub(4)));
         let placement = OverlayPlacement::centered(
             screen,
-            width.min(screen.cols.saturating_sub(4).max(1)),
-            height.min(screen.rows.saturating_sub(2).max(1)),
+            width.min(max_outer_cols),
+            height.min(max_outer_rows),
         );
         let content = if self.picker_sections(placement.outer.size(screen)).is_some() {
             placement.outer
@@ -1863,11 +1920,110 @@ impl App {
         };
         (placement.outer, content)
     }
+    fn cancel_path_completion(&mut self) {
+        if let Some(worker) = &mut self.path_completion {
+            worker.cancel();
+        }
+        if let Some(form) = &mut self.state.form
+            && form.kind.has_directory()
+        {
+            form.fields.cancel_completion();
+        }
+    }
+
+    fn schedule_path_completion(&mut self) -> Result<()> {
+        let remote = self.socket.is_remote();
+        let read_only = self.options.read_only;
+        let plan = match self.state.form.as_ref() {
+            Some(form)
+                if form.kind.has_directory()
+                    && form.pending.is_none()
+                    && !form.ambiguous
+                    && form.fields.directory_active()
+                    && !read_only =>
+            {
+                if remote {
+                    CompletionPlan::Remote
+                } else {
+                    CompletionPlan::Local {
+                        query: form.fields.directory.value.clone(),
+                        base: form.fields.inherited_directory().to_path_buf(),
+                    }
+                }
+            }
+            _ => CompletionPlan::Cancel,
+        };
+        match plan {
+            CompletionPlan::Cancel => {
+                self.cancel_path_completion();
+                Ok(())
+            }
+            CompletionPlan::Remote => {
+                if let Some(worker) = &mut self.path_completion {
+                    worker.cancel();
+                }
+                if let Some(form) = &mut self.state.form {
+                    form.fields.disable_completion_for_remote();
+                }
+                Ok(())
+            }
+            CompletionPlan::Local { query, base } => {
+                if self.path_completion.is_none() {
+                    self.path_completion = Some(crate::path_completion::Worker::new()?);
+                }
+                let recent = self.recent_directories.clone();
+                let worker = self.path_completion.as_mut().expect("completion worker");
+                let serial = worker.request(query.clone(), Some(base), recent);
+                if let Some(form) = &mut self.state.form {
+                    form.fields.begin_completion(serial, query);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_path_completion(&mut self) {
+        let Some(worker) = &mut self.path_completion else {
+            return;
+        };
+        let response = worker.poll();
+        let closed = worker.is_closed();
+        if closed {
+            self.path_completion = None;
+            if let Some(form) = &mut self.state.form {
+                form.fields.cancel_completion();
+            }
+        }
+        if let Some(response) = response
+            && let Some(form) = &mut self.state.form
+        {
+            let _ = form.fields.apply_completion(response);
+        }
+    }
+
+    pub(super) fn path_completion_fd(&self) -> Option<RawFd> {
+        self.path_completion
+            .as_ref()
+            .map(crate::path_completion::Worker::wake_fd)
+    }
+
+    fn record_recent_directory(&mut self, directory: PathBuf) {
+        if !directory.is_absolute() {
+            return;
+        }
+        self.recent_directories
+            .retain(|existing| existing != &directory);
+        self.recent_directories.insert(0, directory);
+        self.recent_directories.truncate(RECENT_DIRECTORY_LIMIT);
+    }
+
     fn open_form(&mut self, kind: FormKind, value: String) -> Result<()> {
         if !matches!(kind, FormKind::StopSession(_)) {
             self.socket.ensure_live()?;
         }
-        let directory = if kind.has_directory() {
+        self.cancel_path_completion();
+        let has_directory = kind.has_directory();
+        let directory = if has_directory {
             let defaults = self.defaults()?;
             Some(if matches!(kind, FormKind::CreateWindow) {
                 self.state
@@ -1933,7 +2089,11 @@ impl App {
         if let Some(directory) = directory {
             form.fields.inherit_directory(directory);
         }
+        if has_directory {
+            form.fields.focus_directory_for_creation();
+        }
         form.target = target;
+        self.schedule_path_completion()?;
         Ok(())
     }
 
@@ -2034,6 +2194,81 @@ impl App {
             self.activate_layout();
         }
         self.state.reconcile(&self.registry);
+        self.present_harness_hints(selected);
+    }
+
+    pub(super) fn present_harness_hints(&mut self, selected: bool) {
+        if !selected || self.backgrounded {
+            return;
+        }
+        let hints = self
+            .registry
+            .panes
+            .iter()
+            .filter_map(harness_hint::for_pane)
+            .collect::<Vec<_>>();
+        let live = hints
+            .iter()
+            .map(|hint| hint.key.clone())
+            .collect::<HashSet<_>>();
+        let now = Instant::now();
+        let mut seen = self.harness_hints.lock().unwrap();
+        seen.reconcile(&live);
+        let mut toasts = self.toasts.lock().unwrap();
+        self.pending_hints
+            .retain(|(id, _)| toasts.card_visibility(*id).is_some());
+        for hint in hints {
+            if seen.contains(&hint.key)
+                || self
+                    .pending_hints
+                    .iter()
+                    .any(|(_, pending)| pending == &hint.key)
+            {
+                continue;
+            }
+            if !toasts.has_capacity() {
+                break;
+            }
+            let message = hint.message();
+            let id = toasts.push(&message, now, harness_hint::HINT_LIFETIME);
+            self.pending_hints.push((id, hint.key));
+        }
+    }
+
+    /// Promote queued hints only after the framework positions their card for submission.
+    pub(super) fn settle_harness_hints(&mut self) {
+        if self.pending_hints.is_empty() {
+            return;
+        }
+        let states = {
+            let toasts = self.toasts.lock().unwrap();
+            self.pending_hints
+                .iter()
+                .map(|(id, key)| (*id, key.clone(), toasts.card_visibility(*id)))
+                .collect::<Vec<_>>()
+        };
+        let mut seen = self.harness_hints.lock().unwrap();
+        let mut remaining = Vec::new();
+        for (id, key, visibility) in states {
+            match visibility {
+                Some(true) => seen.mark_presented(key),
+                Some(false) => remaining.push((id, key)),
+                None => {}
+            }
+        }
+        self.pending_hints = remaining;
+    }
+
+    /// Withdraw hints that never reached a complete visible presentation before backgrounding.
+    pub(super) fn withdraw_pending_harness_hints(&mut self) {
+        self.settle_harness_hints();
+        if self.pending_hints.is_empty() {
+            return;
+        }
+        let mut toasts = self.toasts.lock().unwrap();
+        for (id, _) in self.pending_hints.drain(..) {
+            toasts.dismiss(id);
+        }
     }
 
     fn focus(&mut self, pane: String) {
@@ -2215,6 +2450,14 @@ impl App {
                 _ => bail!("unsupported interactive management operation"),
             },
         };
+        let created_directory = match &command {
+            management::Command::Create { spec, .. }
+            | management::Command::CreateWindow { spec, .. } => Some(spec.cwd.clone()),
+            management::Command::Single(Operation::GraphicalLaunch { spec, .. }) => {
+                Some(spec.cwd.clone())
+            }
+            _ => None,
+        };
         let key = format!("manage:{scope}");
         let socket = self.socket.to_owned();
         self.jobs.submit(key.clone(), move || {
@@ -2228,11 +2471,16 @@ impl App {
             ManagementIntent {
                 epoch: self.selection_epoch,
                 selection,
+                created_directory,
             },
         );
         if let Some(form) = &mut self.state.form {
             form.pending = Some(key.clone());
             form.error = None;
+            form.fields.cancel_completion();
+        }
+        if let Some(worker) = &mut self.path_completion {
+            worker.cancel();
         }
         Ok(())
     }
@@ -2292,6 +2540,12 @@ impl App {
         result: management::Completion,
         intent: Option<ManagementIntent>,
     ) {
+        if let Some(directory) = intent
+            .as_ref()
+            .and_then(|intent| intent.created_directory.clone())
+        {
+            self.record_recent_directory(directory);
+        }
         if result.registry.revision >= self.registry.revision {
             self.observe_resize(&result.registry);
             self.registry = result.registry;
@@ -2385,6 +2639,7 @@ impl App {
                 }
                 Ok(Background::Management(result)) => {
                     if form_pending {
+                        self.cancel_path_completion();
                         self.state.form = None;
                         if result.selection.is_some() && !self.backgrounded {
                             let owner = self
@@ -2443,6 +2698,15 @@ impl App {
                         } else {
                             summary.into()
                         });
+                    }
+                    if form_pending
+                        && self
+                            .state
+                            .form
+                            .as_ref()
+                            .is_some_and(|form| form.kind.has_directory())
+                    {
+                        self.schedule_path_completion()?;
                     }
                     if let Some(pane) = completion.key.strip_prefix("attach:") {
                         self.retire_pane_feedback(pane);
@@ -4308,21 +4572,18 @@ impl App {
         Ok(())
     }
 
-    fn form_choice_enabled(form: &Form, size: Size, read_only: bool) -> [bool; 2] {
-        let visible = match &form.kind {
-            FormKind::ConfirmClipboardPaths(paths) => clipboard_paths_visible(size, paths),
-            _ => true,
-        };
-        [form.can_dismiss(), form.can_affirm(read_only) && visible]
-    }
-
     fn choose_form(&mut self, choice: Choice, size: Size) {
         match choice {
             Choice::Cancel => self.cancel_modal(),
             Choice::Affirm => {
                 let local = self.modal_geometry(size).1.size(size);
                 if let Some(form) = &mut self.state.form
-                    && Self::form_choice_enabled(form, local, self.options.read_only)[1]
+                    && modal_form::choices_enabled(
+                        form,
+                        local,
+                        self.options.read_only,
+                        &self.registry,
+                    )[1]
                 {
                     form.choices.cancel_press();
                     form.confirmed = true;
@@ -4359,7 +4620,7 @@ impl App {
         match form.kind {
             FormKind::ConfirmClipboardPaths(paths) => {
                 if form.confirmed
-                    && crate::controller::clipboard_paths_visible(
+                    && modal_form::clipboard_paths_visible(
                         self.modal_geometry(size).1.size(size),
                         &paths,
                     )
@@ -5382,8 +5643,9 @@ impl App {
             self.state.suppressed.insert(event.key.clone());
             let form = self.state.form.as_ref().unwrap();
             let context = form.context();
-            let action =
-                keyguide::lookup_with(context, &event, |action| self.supports_action(action));
+            let action = keyguide::lookup_with(context, &event, |action| {
+                self.supports_action_at(action, Some(size))
+            });
             if action == Some(Action::Cancel) {
                 self.cancel_modal();
                 return Ok(false);
@@ -5403,34 +5665,66 @@ impl App {
             {
                 return Ok(false);
             }
+            let form_size = self.modal_geometry(size).1.size(size);
             if action == Some(Action::Submit) {
-                self.submit_form(size);
+                let accepted = self.state.form.as_mut().is_some_and(|form| {
+                    let visible = modal_form::completion_rect(form, form_size).is_some();
+                    if !visible {
+                        form.fields.clear_explicit_completion();
+                    }
+                    visible
+                        && form.kind.has_directory()
+                        && form.fields.accept_completion_for_submit()
+                });
+                if accepted {
+                    if let Some(form) = &mut self.state.form {
+                        form.error = None;
+                    }
+                    self.schedule_path_completion()?;
+                } else {
+                    self.submit_form(size);
+                }
                 return Ok(false);
             }
-            let form_size = self.modal_geometry(size).1.size(size);
-            let form = self.state.form.as_mut().unwrap();
-            if let Some(Action::Navigate(navigation)) = action {
-                let count = match form.kind {
-                    FormKind::ProjectDetails => {
-                        project_detail_lines(form_size, form, &self.registry).len()
+            let mut schedule = false;
+            {
+                let form = self.state.form.as_mut().unwrap();
+                if let Some(Action::Navigate(navigation)) = action {
+                    if form.kind.has_directory()
+                        && let Some(rect) = modal_form::completion_rect(form, form_size)
+                    {
+                        let list_size = Size {
+                            cols: rect.width,
+                            rows: rect.height,
+                            ..form_size
+                        };
+                        if form.fields.navigate_completion(navigation, list_size) {
+                            return Ok(false);
+                        }
                     }
-                    FormKind::ReopenPane { .. } => 2,
-                    FormKind::DisplayControl { ref agents, .. } => agents.len(),
-                    _ => 0,
-                };
-                let last = count.saturating_sub(1);
-                let page = form_size.rows.saturating_sub(4).max(1) as usize;
-                form.selection = match navigation {
-                    Navigation::Previous => form.selection.saturating_sub(1),
-                    Navigation::Next => form.selection.saturating_add(1).min(last),
-                    Navigation::First => 0,
-                    Navigation::Last => last,
-                    Navigation::PagePrevious => form.selection.saturating_sub(page),
-                    Navigation::PageNext => form.selection.saturating_add(page).min(last),
-                };
-            } else if matches!(context, Context::Create | Context::Edit) {
-                form.error = None;
-                form.fields.edit(&event, form.kind.has_directory());
+                    let count = modal_form::selection_count(form, form_size, &self.registry);
+                    let last = count.saturating_sub(1);
+                    let page = modal_form::page_rows(form, form_size, &self.registry);
+                    form.selection = match navigation {
+                        Navigation::Previous => form.selection.saturating_sub(1),
+                        Navigation::Next => form.selection.saturating_add(1).min(last),
+                        Navigation::First => 0,
+                        Navigation::Last => last,
+                        Navigation::PagePrevious => form.selection.saturating_sub(page),
+                        Navigation::PageNext => form.selection.saturating_add(page).min(last),
+                    };
+                } else if matches!(context, Context::Create | Context::Edit) {
+                    let visible = modal_form::completion_rect(form, form_size).is_some();
+                    if !visible {
+                        form.fields.clear_explicit_completion();
+                    }
+                    form.error = None;
+                    let outcome = form.fields.edit(&event, form.kind.has_directory(), visible);
+                    schedule = outcome.directory_changed || outcome.active_changed;
+                }
+            }
+            if schedule {
+                self.schedule_path_completion()?;
             }
             return Ok(false);
         }
@@ -5929,6 +6223,12 @@ impl App {
             // do not leave a session-local UI capture behind on its old App.
             self.sidebar_resize_hover = false;
             self.update_resize_hover(size, None);
+            if matches!(
+                toast_route,
+                toast::PointerRoute::Dismissed(_) | toast::PointerRoute::Activated(_)
+            ) {
+                self.present_harness_hints(true);
+            }
             return Ok(());
         }
         if !self.diagnostic_active()
@@ -6045,7 +6345,7 @@ impl App {
                     id: "ui:modal",
                     content: true
                 }
-            ) && scene_target == Some("ui:modal");
+            ) && matches!(scene_target, Some("ui:modal" | "ui:modal:completion"));
             let modal_point = in_modal.then_some(point);
             if self.clipboard_prompt_open() {
                 let consent = self.consent.as_mut().unwrap();
@@ -6078,21 +6378,79 @@ impl App {
                 && let Some(form) = self.state.form.as_mut()
                 && form.kind.choices().is_some()
             {
-                let local = self
+                let content = self
                     .overlays
                     .layer("ui:modal")
-                    .map(|layer| layer.placement.content.size(size))
-                    .unwrap_or(size);
-                let enabled = Self::form_choice_enabled(form, local, self.options.read_only);
+                    .map(|layer| layer.placement.content)
+                    .unwrap_or(Rect {
+                        x: 0,
+                        y: 0,
+                        width: size.cols,
+                        height: size.rows,
+                    });
+                let local = content.size(size);
+                let local_point = modal_point.and_then(|(x, y)| {
+                    content
+                        .contains(x, y)
+                        .then_some((x - content.x, y - content.y))
+                });
+                let enabled = modal_form::choices_enabled(
+                    form,
+                    local,
+                    self.options.read_only,
+                    &self.registry,
+                );
                 if let Some(choice) =
                     form.choices
-                        .pointer(modal_point, event_button, action, enabled)
+                        .pointer(local_point, event_button, action, enabled)
                 {
                     self.choose_form(choice, size);
                 }
                 if in_modal {
                     return Ok(());
                 }
+            }
+            let mut accepted_completion = false;
+            let mut handled_completion = false;
+            if !consent_open
+                && let Some((x, y)) = modal_point
+                && let Some(content) = self
+                    .overlays
+                    .layer("ui:modal")
+                    .map(|layer| layer.placement.content)
+                && let Some(form) = self.state.form.as_mut()
+                && form.kind.has_directory()
+            {
+                let local_size = content.size(size);
+                if let Some(list_rect) = modal_form::completion_rect(form, local_size) {
+                    let local_x = x.saturating_sub(content.x);
+                    let local_y = y.saturating_sub(content.y);
+                    if list_rect.contains(local_x, local_y) {
+                        handled_completion = true;
+                        let event = MouseEvent {
+                            x: f32::from(local_x.saturating_sub(list_rect.x)),
+                            y: f32::from(local_y.saturating_sub(list_rect.y)),
+                            button: event_button,
+                            action,
+                            modifiers: u16::from(selection::mouse_modifiers(mouse.modifiers)),
+                        };
+                        let list_size = Size {
+                            cols: list_rect.width,
+                            rows: list_rect.height,
+                            ..local_size
+                        };
+                        accepted_completion = form.fields.completion_mouse(&event, list_size);
+                        if accepted_completion {
+                            form.error = None;
+                        }
+                    }
+                }
+            }
+            if accepted_completion {
+                self.schedule_path_completion()?;
+            }
+            if handled_completion {
+                return Ok(());
             }
             if primary_release
                 && (consent_open
@@ -6931,6 +7289,7 @@ impl App {
             tree,
             toasts,
             diagnostics,
+            harness_hints,
         } = runtime;
         let chat = chat::Chat::new(&socket);
         Self {
@@ -6964,6 +7323,8 @@ impl App {
             retiring_candidates: Vec::new(),
             jobs,
             management: HashMap::new(),
+            path_completion: None,
+            recent_directories: Vec::new(),
             selection_epoch: 0,
             modal_epoch: 0,
             external_warning_presented: false,
@@ -7003,6 +7364,8 @@ impl App {
             overlays: OverlayStack::default(),
             toasts,
             diagnostics,
+            harness_hints,
+            pending_hints: Vec::new(),
             session_diagnostic: None,
             diagnostic_view: None,
             guide: GuideCache::default(),
@@ -7178,6 +7541,12 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             rows: 1,
             ..initial_size
         });
+        let mut completion_surface = UiSurface::new(Size {
+            cols: 1,
+            rows: 1,
+            ..initial_size
+        });
+        let mut completion_screen: Option<Rect>;
         let mut diagnostic_surface = UiSurface::new(Size {
             cols: 1,
             rows: 1,
@@ -7681,6 +8050,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             }
             popup_surface.frame.images.clear();
             popup_surface.frame.placements.clear();
+            completion_screen = None;
             if let Some((outer, inner)) = placement {
                 let local = outer.size(size);
                 let compact_finder = app
@@ -7865,19 +8235,63 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         &graphics,
                     );
                 } else if let Some(form) = &mut app.state.form {
-                    modal(&mut popup_surface, local, form, &app.registry);
-                    theme_modal(&mut popup_surface, form_palette, form);
-                    external_warning_visible = form.fields.warning_fits(local);
-                    if let Some(labels) = form.kind.choices() {
-                        let enabled = App::form_choice_enabled(form, local, app.options.read_only);
-                        form.choices.paint(
-                            &mut popup_surface.frame,
-                            inner,
-                            labels,
-                            form_palette.style(Role::Accent),
-                            enabled,
-                            choice_face,
+                    let complete =
+                        {
+                            let mut place_form = graphics.form_control_painter();
+                            let mut dialog_place =
+                            |frame: &mut Frame,
+                             rect: Rect,
+                             face: bkpr_tui_framework::dialog::Face| match face {
+                                bkpr_tui_framework::dialog::Face::Field { focused } => {
+                                    place_form(
+                                        frame,
+                                        rect,
+                                        bkpr_tui_framework::button::State::Idle,
+                                        crate::chrome_graphics::FormControlFace::Recessed {
+                                            focused,
+                                        },
+                                    )
+                                }
+                                bkpr_tui_framework::dialog::Face::Choice { state, choice } => {
+                                    place_form(
+                                        frame,
+                                        rect,
+                                        state,
+                                        crate::chrome_graphics::FormControlFace::from(choice),
+                                    )
+                                }
+                            };
+                            modal_form::paint(
+                                &mut popup_surface,
+                                form_palette,
+                                local,
+                                form,
+                                &app.registry,
+                                app.options.read_only,
+                                &mut dialog_place,
+                            )
+                        };
+                    external_warning_visible = form.fields.warning.is_some() && complete;
+                    if let Some(list_rect) = modal_form::completion_rect(form, local) {
+                        let list_size = Size {
+                            cols: list_rect.width,
+                            rows: list_rect.height,
+                            ..size
+                        };
+                        if completion_surface.frame.size != list_size {
+                            completion_surface = UiSurface::new(list_size);
+                        }
+                        form.fields.paint_completion(
+                            &mut completion_surface,
+                            list_size,
+                            form_palette,
                         );
+                        completion_screen = Some(Rect {
+                            x: inner.x + list_rect.x,
+                            y: inner.y + list_rect.y,
+                            width: list_rect.width,
+                            height: list_rect.height,
+                        });
                     }
                 }
             }
@@ -8133,8 +8547,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             app.theme_search(&mut search_surface, &theme, search_query);
             let sidebar_active = tree.active;
             drop(tree);
+            let expired = shared_toasts.lock().unwrap().expire(Instant::now());
+            if expired {
+                app.present_harness_hints(true);
+            }
             let mut toasts = shared_toasts.lock().unwrap();
-            toasts.expire(Instant::now());
             crate::appearance::update_theme(&mut toast_theme, ui_colors);
             toasts.paint(
                 size,
@@ -8207,6 +8624,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
             }
             drop(toasts);
+            app.settle_harness_hints();
             let faint_background = popup
                 && (consent_open || app.theme_picker.is_none())
                 && crate::appearance::MODAL_BACKGROUND_FAINT;
@@ -8965,6 +9383,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                 && !layer.policy.modal
                                 && layer.id != "ui:guide",
                         });
+                        if layer.id == "ui:modal"
+                            && let Some(rect) = completion_screen
+                        {
+                            surfaces.push(Surface {
+                                palette: None,
+                                id: "ui:modal:completion",
+                                content: SurfaceContent::All,
+                                rect,
+                                frame: &completion_surface.frame,
+                                selection: &[],
+                                search: &[],
+                                focused: false,
+                                faint: false,
+                            });
+                        }
                     }
                     if layer.id == "ui:modal"
                         && !consent_open
@@ -9471,6 +9904,7 @@ fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
 }
 
 fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
+    app.cancel_path_completion();
     app.chat.cancel_file_action();
     app.cancel_recovery();
     app.cancel_composer_paste(None);
@@ -9933,6 +10367,8 @@ pub(super) mod tests {
                 retiring_candidates: Vec::new(),
                 jobs: jobs::Scope::new(8).unwrap(),
                 management: HashMap::new(),
+                path_completion: None,
+                recent_directories: Vec::new(),
                 selection_epoch: 0,
                 modal_epoch: 0,
                 external_warning_presented: false,
@@ -9972,6 +10408,8 @@ pub(super) mod tests {
                 overlays: OverlayStack::default(),
                 toasts: Arc::new(Mutex::new(toast::ToastStack::default())),
                 diagnostics: Arc::new(Mutex::new(diagnostics::Store::default())),
+                harness_hints: Arc::new(Mutex::new(harness_hint::Seen::default())),
+                pending_hints: Vec::new(),
                 session_diagnostic: None,
                 diagnostic_view: None,
                 guide: GuideCache::default(),
@@ -11316,6 +11754,7 @@ pub(super) mod tests {
             let intent = ManagementIntent {
                 epoch: app.selection_epoch,
                 selection: None,
+                created_directory: None,
             };
             if epoch_changed {
                 app.focus("neighbor".into());
@@ -11940,6 +12379,7 @@ pub(super) mod tests {
             window::PopupRim::Outline,
             |_, _, _| false,
         );
+        app.settle_harness_hints();
     }
 
     #[test]
@@ -13022,6 +13462,7 @@ pub(super) mod tests {
             ManagementIntent {
                 epoch: 1,
                 selection: None,
+                created_directory: None,
             },
         );
         app.management.insert(
@@ -13029,6 +13470,7 @@ pub(super) mod tests {
             ManagementIntent {
                 epoch: 2,
                 selection: None,
+                created_directory: None,
             },
         );
         let (release, waiting) = mpsc::sync_channel(1);
@@ -15086,6 +15528,675 @@ pub(super) mod tests {
             ));
         }
     }
+    #[test]
+    fn unmanaged_launch_hint_renders_once_per_launch_and_stays_dismissed() {
+        let (mut app, _) = fixture();
+        let size = size();
+        let pane = |birth: &str, pid: u32, durable_integration: bool| PaneInfo {
+            id: "pane-hint".into(),
+            workspace_id: None,
+            window_id: None,
+            title: "shell".into(),
+            status: PaneStatus::Running,
+            exit_code: None,
+            cwd: "/work".into(),
+            foreground_cwd: Some("/work".into()),
+            harness: Some(HarnessInfo {
+                kind: HarnessKind::Claude,
+                pid,
+                birth: birth.into(),
+                cwd: "/work".into(),
+                managed: None,
+                launch_selector: None,
+                durable_integration: Some(durable_integration),
+                integration_resolved: true,
+            }),
+            harness_status: None,
+            harness_status_changed_at_ms: None,
+            project: None,
+            home: "/work".into(),
+            isolated_environment: false,
+        };
+        let publish = |app: &mut App, pane: PaneInfo, selected: bool| {
+            app.registry.panes = vec![pane];
+            app.registry.revision += 1;
+            let registry = app.registry.clone();
+            app.apply_registry_update(
+                RegistryUpdate {
+                    registry,
+                    gui_selection: None,
+                },
+                selected,
+            );
+        };
+
+        publish(&mut app, pane("birth-a", 41, false), false);
+        paint_test_toasts(&mut app, size);
+        assert!(app.toasts.lock().unwrap().is_empty());
+
+        let expected = harness_hint::for_pane(&pane("birth-a", 41, false))
+            .unwrap()
+            .message();
+        let compact = |text: &str| {
+            text.chars()
+                .filter(|c| c.is_ascii() && !c.is_whitespace() && !matches!(c, '[' | ']'))
+                .collect::<String>()
+        };
+
+        publish(&mut app, pane("birth-a", 41, false), true);
+        paint_test_toasts(&mut app, size);
+        let (id, deadline, text, dismiss) = {
+            let toasts = app.toasts.lock().unwrap();
+            let card = toasts.cards().next().expect("launch hint");
+            let text = card
+                .surface
+                .frame
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| cell.text.as_str())
+                .collect::<String>();
+            (card.id, toasts.next_deadline().unwrap(), text, card.dismiss)
+        };
+        // The separately painted dismiss button occupies its own columns and its glyph
+        // interleaves with successive text rows when the card frame is flattened.
+        let rendered = compact(&text).replace('x', "");
+        assert_eq!(rendered, compact(&expected).replace('x', ""));
+        assert!(dismiss.width > 0, "hint must be dismissible");
+
+        // Metadata/status updates for the same launch never repeat the hint or renew its deadline.
+        publish(&mut app, pane("birth-a", 41, false), true);
+        {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            assert_eq!(toasts.next_deadline(), Some(deadline));
+        }
+
+        app.toasts.lock().unwrap().dismiss(id);
+        publish(&mut app, pane("birth-a", 41, false), true);
+        assert!(app.toasts.lock().unwrap().is_empty());
+
+        // A new execution in the same pane gets one fresh hint; installed integrations omit install guidance.
+        let expected_installed = harness_hint::for_pane(&pane("birth-b", 41, true))
+            .unwrap()
+            .message();
+        publish(&mut app, pane("birth-b", 41, true), true);
+        paint_test_toasts(&mut app, size);
+        let text = {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            toasts
+                .cards()
+                .next()
+                .unwrap()
+                .surface
+                .frame
+                .rows
+                .iter()
+                .flat_map(|row| &row.cells)
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+        assert_eq!(
+            compact(&text).replace('x', ""),
+            compact(&expected_installed).replace('x', "")
+        );
+        assert!(!expected_installed.contains("bkpr install"));
+    }
+
+    #[test]
+    fn launch_hints_wait_for_capacity_without_evicting_unseen_launches() {
+        let (mut app, _) = fixture();
+        let pointer = PointerFixture::new(&mut app);
+        let kinds = [
+            HarnessKind::Claude,
+            HarnessKind::Codex,
+            HarnessKind::Omp,
+            HarnessKind::Pi,
+        ];
+        app.registry.panes = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("pane-hint-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 100 + index as u32,
+                    birth: format!("birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(true),
+                    integration_resolved: true,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, pointer.size);
+        let (dismiss, deadline) = {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 3);
+            let first = toasts.cards().next().unwrap();
+            (first.dismiss, toasts.next_deadline().unwrap())
+        };
+        // Repeated status/registry observations neither evict pending launches nor renew deadlines.
+        app.present_harness_hints(true);
+        {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 3);
+            assert_eq!(toasts.next_deadline(), Some(deadline));
+        }
+        pointer.send(&mut app, 0, dismiss.x, dismiss.y, false);
+        pointer.send(&mut app, 0, dismiss.x, dismiss.y, true);
+        paint_test_toasts(&mut app, pointer.size);
+        let texts = |app: &App| {
+            app.toasts
+                .lock()
+                .unwrap()
+                .cards()
+                .map(|card| {
+                    card.surface
+                        .frame
+                        .rows
+                        .iter()
+                        .flat_map(|row| &row.cells)
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let after = texts(&app);
+        assert_eq!(after.len(), 3);
+        assert!(after.iter().any(|text| text.contains("Pi")), "{after:?}");
+        assert!(
+            !after.iter().any(|text| text.contains("Claude")),
+            "{after:?}"
+        );
+        // The dismissed live launch stays suppressed instead of re-entering the queue.
+        app.present_harness_hints(true);
+        assert_eq!(texts(&app).len(), 3);
+        assert!(!texts(&app).iter().any(|text| text.contains("Claude")));
+    }
+
+    #[test]
+    fn hidden_hint_cards_are_not_marked_presented_until_visible() {
+        let (mut app, _) = fixture();
+        let small = Size {
+            cols: 80,
+            rows: 12,
+            ..size()
+        };
+        app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("small-pane-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 200 + index as u32,
+                    birth: format!("small-birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(false),
+                    integration_resolved: true,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        let deadline = {
+            let toasts = app.toasts.lock().unwrap();
+            assert!(!toasts.is_empty());
+            toasts.next_deadline().unwrap()
+        };
+        assert!(
+            !app.pending_hints.is_empty(),
+            "small viewport must retain incomplete guidance pending"
+        );
+        {
+            let mut toasts = app.toasts.lock().unwrap();
+            assert!(toasts.expire(deadline));
+        }
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert!(app.pending_hints.is_empty());
+        let texts = app
+            .toasts
+            .lock()
+            .unwrap()
+            .cards()
+            .map(|card| {
+                card.surface
+                    .frame
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("Omp"), "{texts:?}");
+        // Re-presenting after visibility does not duplicate the now-visible launch.
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert_eq!(app.toasts.lock().unwrap().cards().count(), 1);
+    }
+
+    #[test]
+    fn backgrounding_withdraws_unpresented_hint_cards() {
+        let (mut app, _) = fixture();
+        let small = Size {
+            cols: 80,
+            rows: 12,
+            ..size()
+        };
+        app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("withdraw-pane-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 300 + index as u32,
+                    birth: format!("withdraw-birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(false),
+                    integration_resolved: true,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert!(!app.pending_hints.is_empty());
+        let before = app.toasts.lock().unwrap().cards().count();
+        app.withdraw_pending_harness_hints();
+        assert!(app.pending_hints.is_empty());
+        assert!(app.toasts.lock().unwrap().cards().count() < before);
+    }
+
+    #[test]
+    fn create_dialog_focuses_directory_and_completes_asynchronously_with_local_paths() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let sibling = root.path().join("projects");
+        fs::create_dir_all(&sibling).unwrap();
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.record_recent_directory(project.clone());
+        app.open_form(FormKind::CreateWorkspace, "workspace".into())
+            .unwrap();
+        let form = app.state.form.as_ref().unwrap();
+        assert!(form.fields.directory_active());
+        assert_eq!(
+            form.fields.completion_status(),
+            Some("Completing local directories…")
+        );
+        let local = app.modal_geometry(size()).1.size(size());
+        assert_eq!(modal_form::completion_rect(form, local), None);
+        assert!(app.path_completion.is_some());
+        let wait_ready = |app: &mut App, status_prefix: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                app.poll_path_completion();
+                if app.state.form.as_ref().is_some_and(|form| {
+                    form.fields
+                        .completion_status()
+                        .is_some_and(|status| status.starts_with(status_prefix))
+                }) {
+                    return;
+                }
+                let fd = app.path_completion_fd().unwrap();
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+                assert!(ready >= 0);
+                assert!(Instant::now() < deadline, "completion did not become ready");
+            }
+        };
+        wait_ready(&mut app, "Recent directories");
+        let local = app.modal_geometry(size()).1.size(size());
+        let form = app.state.form.as_ref().unwrap();
+        let rect = modal_form::completion_rect(form, local).expect("history list");
+        assert!(rect.height >= 1);
+        let list_size = Size {
+            cols: rect.width,
+            rows: rect.height,
+            ..size()
+        };
+        let mut surface = UiSurface::new(list_size);
+        app.state.form.as_mut().unwrap().fields.paint_completion(
+            &mut surface,
+            list_size,
+            &Theme::default(),
+        );
+        let text: String = surface.frame.rows[0]
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        let shown = text.trim_end();
+        let candidate = format!("{}/", project.display());
+        assert!(!shown.is_empty(), "{text:?}");
+        if let Some(suffix) = shown.strip_prefix('…') {
+            assert!(
+                candidate.ends_with(suffix),
+                "painted suffix {shown:?} must match the end of {candidate:?}"
+            );
+        } else {
+            assert!(
+                candidate.starts_with(shown),
+                "painted prefix {shown:?} must match the start of {candidate:?}"
+            );
+        }
+
+        let typed = project.clone();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new(
+                typed.to_string_lossy().into_owned(),
+                crate::TEXT_INPUT_LIMIT,
+            );
+        }
+        app.schedule_path_completion().unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.completion_status(),
+            Some("Completing local directories…")
+        );
+        wait_ready(&mut app, "Matching directories");
+        app.key(key("ArrowRight"), &mut Vec::new(), size(), &[])
+            .unwrap();
+        let form = app.state.form.as_ref().unwrap();
+        assert_eq!(form.fields.directory.value, format!("{}/", typed.display()));
+        assert_eq!(form.fields.primary.value, "workspace");
+    }
+
+    fn wait_for_completion_status(app: &mut App, prefix: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            app.poll_path_completion();
+            if app.state.form.as_ref().is_some_and(|form| {
+                form.fields
+                    .completion_status()
+                    .is_some_and(|status| status.starts_with(prefix))
+            }) {
+                return;
+            }
+            let fd = app.path_completion_fd().unwrap();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+            assert!(ready >= 0);
+            assert!(
+                Instant::now() < deadline,
+                "completion did not become {prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_response_preserves_submission_errors() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alpha")).unwrap();
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new(
+                root.path().join("al").to_string_lossy().into_owned(),
+                crate::TEXT_INPUT_LIMIT,
+            );
+        }
+        app.schedule_path_completion().unwrap();
+        app.state.form.as_mut().unwrap().error = Some("Couldn't complete this action.".into());
+        wait_for_completion_status(&mut app, "Matching directories");
+        assert_eq!(
+            app.state.form.as_ref().unwrap().error.as_deref(),
+            Some("Couldn't complete this action.")
+        );
+    }
+
+    #[test]
+    fn completion_hidden_by_error_requires_a_visible_slot_before_right_accepts() {
+        use crate::path_completion::{Candidate, Response};
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new("/tmp/al".into(), crate::TEXT_INPUT_LIMIT);
+            form.fields.directory.cursor = form.fields.directory.value.len();
+            form.fields.begin_completion(9, "/tmp/al".into());
+            assert!(form.fields.apply_completion(Response {
+                serial: 9,
+                query: "/tmp/al".into(),
+                candidates: vec![Candidate {
+                    text: "/tmp/alpha/".into(),
+                }],
+                truncated: false,
+            }));
+            form.error = Some("Couldn't complete this action.".into());
+        }
+        let mut boundary = None;
+        for rows in 5..30 {
+            let screen = Size {
+                cols: 80,
+                rows,
+                ..size()
+            };
+            app.state.form.as_mut().unwrap().error = Some("Couldn't complete this action.".into());
+            let local_with = app.modal_geometry(screen).1.size(screen);
+            let hidden = {
+                let form = app.state.form.as_ref().unwrap();
+                modal_form::completion_rect(form, local_with).is_none()
+            };
+            if !hidden {
+                continue;
+            }
+            app.state.form.as_mut().unwrap().error = None;
+            let local_without = app.modal_geometry(screen).1.size(screen);
+            let clean_visible = {
+                let form = app.state.form.as_ref().unwrap();
+                modal_form::completion_rect(form, local_without).is_some()
+            };
+            app.state.form.as_mut().unwrap().error = Some("Couldn't complete this action.".into());
+            if clean_visible {
+                boundary = Some(screen);
+                break;
+            }
+        }
+        let screen = boundary.expect("a height where the error hides the suggestion row");
+        app.key(key("ArrowRight"), &mut Vec::new(), screen, &[])
+            .unwrap();
+        let form = app.state.form.as_ref().unwrap();
+        assert_eq!(form.fields.directory.value, "/tmp/al");
+        assert!(form.error.is_none());
+
+        app.key(key("ArrowRight"), &mut Vec::new(), screen, &[])
+            .unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            "/tmp/alpha/"
+        );
+    }
+
+    #[test]
+    fn shrink_hiding_completion_prevents_enter_from_accepting_it() {
+        use crate::path_completion::{Candidate, Response};
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new("/tmp/al".into(), crate::TEXT_INPUT_LIMIT);
+            form.fields.directory.cursor = form.fields.directory.value.len();
+            form.fields.begin_completion(9, "/tmp/al".into());
+            assert!(form.fields.apply_completion(Response {
+                serial: 9,
+                query: "/tmp/al".into(),
+                candidates: vec![Candidate {
+                    text: "/tmp/alpha/".into(),
+                }],
+                truncated: false,
+            }));
+        }
+        let visible = size();
+        let local = app.modal_geometry(visible).1.size(visible);
+        assert!(modal_form::completion_rect(app.state.form.as_ref().unwrap(), local).is_some());
+        app.key(key("ArrowDown"), &mut Vec::new(), visible, &[])
+            .unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            "/tmp/al"
+        );
+
+        let hidden = (5..30)
+            .map(|rows| Size {
+                cols: 80,
+                rows,
+                ..size()
+            })
+            .find(|screen| {
+                let local = app.modal_geometry(*screen).1.size(*screen);
+                modal_form::completion_rect(app.state.form.as_ref().unwrap(), local).is_none()
+            })
+            .expect("a height where the completion list is hidden");
+        app.key(key("Enter"), &mut Vec::new(), hidden, &[]).unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            "/tmp/al"
+        );
+    }
+
+    #[test]
+    fn app_page_navigation_uses_the_painted_list_height() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..20 {
+            std::fs::create_dir_all(root.path().join(format!("d{index:02}"))).unwrap();
+        }
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new(
+                format!("{}/", root.path().display()),
+                crate::TEXT_INPUT_LIMIT,
+            );
+        }
+        app.schedule_path_completion().unwrap();
+        wait_for_completion_status(&mut app, "Matching directories");
+        let local = app.modal_geometry(size()).1.size(size());
+        let list_height = modal_form::completion_rect(app.state.form.as_ref().unwrap(), local)
+            .expect("matching list")
+            .height as usize;
+        assert!(list_height > 1 && list_height < 20);
+        app.key(key("PageDown"), &mut Vec::new(), size(), &[])
+            .unwrap();
+        app.key(key("ArrowRight"), &mut Vec::new(), size(), &[])
+            .unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            format!("{}/d{list_height:02}/", root.path().display())
+        );
+    }
+
+    #[test]
+    fn successful_creation_records_bounded_session_recent_directories() {
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        let first = PathBuf::from("/tmp/recent-one");
+        let snapshot = app.registry.clone();
+        for index in 0..=RECENT_DIRECTORY_LIMIT {
+            let directory = if index == 0 {
+                first.clone()
+            } else {
+                PathBuf::from(format!("/tmp/recent-{index}"))
+            };
+            app.accept_management(
+                management::Completion {
+                    registry: snapshot.clone(),
+                    selection: None,
+                },
+                Some(ManagementIntent {
+                    epoch: app.selection_epoch,
+                    selection: None,
+                    created_directory: Some(directory),
+                }),
+            );
+        }
+        assert_eq!(app.recent_directories.len(), RECENT_DIRECTORY_LIMIT);
+        assert!(!app.recent_directories.contains(&first));
+        app.accept_management(
+            management::Completion {
+                registry: snapshot,
+                selection: None,
+            },
+            Some(ManagementIntent {
+                epoch: app.selection_epoch,
+                selection: None,
+                created_directory: Some(PathBuf::from("/tmp/recent-3")),
+            }),
+        );
+        assert_eq!(app.recent_directories.len(), RECENT_DIRECTORY_LIMIT);
+        assert_eq!(app.recent_directories[0], PathBuf::from("/tmp/recent-3"));
+    }
+
     include!("diagnostic_tests.rs");
     include!("attach_shutdown_tests.rs");
     include!("search_tests.rs");
