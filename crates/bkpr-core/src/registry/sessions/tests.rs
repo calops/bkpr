@@ -1726,12 +1726,17 @@ fn forwarding_ignores_attachments_without_an_agent_offer() {
         .registry
         .configure_agent_forwarding(&server.socket)
         .unwrap();
-    let agent_path = server._root.path().join("upstream");
-    let listener = UnixListener::bind(&agent_path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let accept = || {
+    let bind_agent = |name| {
+        let path = server._root.path().join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (path, listener)
+    };
+    let (first_path, first_listener) = bind_agent("upstream-first");
+    let (second_path, second_listener) = bind_agent("upstream-second");
+    let accept = |listener: &UnixListener| {
         let mut fd = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&listener),
+            fd: std::os::fd::AsRawFd::as_raw_fd(listener),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -1777,22 +1782,22 @@ fn forwarding_ignores_attachments_without_an_agent_offer() {
         assert_eq!(response, empty_identities);
     };
     let first = server.register();
-    activate(&first, Some(agent_path.clone()));
+    activate(&first, Some(first_path));
     let mut old = connect();
-    let mut old_upstream = accept();
+    let mut old_upstream = accept(&first_listener);
     round_trip(&mut old, &mut old_upstream);
     let second = server.register();
-    activate(&second, Some(agent_path));
+    activate(&second, Some(second_path));
     assert_eq!(old.read(&mut [0]).unwrap(), 0);
 
     let mut consumer = connect();
-    let mut upstream = accept();
+    let mut upstream = accept(&second_listener);
     round_trip(&mut consumer, &mut upstream);
     let no_agent = server.register();
     activate(&no_agent, None);
     round_trip(&mut consumer, &mut upstream);
     let mut fresh = connect();
-    let mut fresh_upstream = accept();
+    let mut fresh_upstream = accept(&second_listener);
     round_trip(&mut fresh, &mut fresh_upstream);
     detach(&no_agent);
     round_trip(&mut consumer, &mut upstream);
@@ -1804,7 +1809,7 @@ fn forwarding_ignores_attachments_without_an_agent_offer() {
     assert_eq!(consumer.read(&mut [0]).unwrap(), 0);
     assert_eq!(fresh.read(&mut [0]).unwrap(), 0);
     let mut resumed = connect();
-    let mut resumed_upstream = accept();
+    let mut resumed_upstream = accept(&first_listener);
     round_trip(&mut resumed, &mut resumed_upstream);
 
     drop(first);

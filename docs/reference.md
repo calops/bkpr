@@ -507,8 +507,8 @@ detaches that source with `--detach-others`. If the selected client disconnects,
 new connections use the latest remaining offer, if any. Read-only input, pane
 sizing and clipboard permissions do not select the agent.
 
-A changed attachment cancels old connections, including pending approvals;
-partially sent signing requests are never replayed against another agent.
+A change to the selected agent source cancels old connections, including pending
+approvals. Partially sent signing requests are never replayed against another agent.
 Detaching an unrelated client leaves current connections intact. The transport
 preserves opaque agent messages and connection-scoped extensions, with bounded
 buffering and admission. The five-second admission deadline is not a signing
