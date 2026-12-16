@@ -397,3 +397,47 @@ fn remote_window_creation_keeps_remote_paths_and_backend_shell_on_the_selected_e
     assert_eq!(completion.len(), 1);
     assert!(completion[0].result.is_err());
 }
+#[test]
+fn remote_creation_disables_local_completion_and_never_starts_a_local_scan() {
+    let (_client, endpoint, _control, _lifetime) = remote_test_client();
+    let (mut app, _input) = fixture();
+    unavailable_fixture(&mut app);
+    app.socket = endpoint;
+    app.open_form(FormKind::CreateWorkspace, String::new())
+        .unwrap();
+    let form = app.state.form.as_ref().unwrap();
+    assert!(form.fields.directory_active());
+    assert_eq!(form.fields.directory(), PathBuf::from("/fixture"));
+    let status = form.fields.completion_status().unwrap();
+    assert!(status.contains("remote"), "{status}");
+    let local = app.modal_geometry(size()).1.size(size());
+    assert!(
+        form.fields
+            .completion_rect(local, true, None, false)
+            .is_none()
+    );
+    assert!(
+        app.path_completion.is_none(),
+        "remote owner must not start a client-local completion scan"
+    );
+    let mut surface = UiSurface::new(local);
+    form.fields.paint(
+        &mut surface,
+        local,
+        "Create workspace",
+        true,
+        None,
+        false,
+    );
+    let painted: String = surface
+        .frame
+        .rows
+        .iter()
+        .flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str()))
+        .collect();
+    assert!(
+        painted.contains("Path completion unavailable on remote sessions"),
+        "{painted}"
+    );
+    app.cancel_modal();
+}

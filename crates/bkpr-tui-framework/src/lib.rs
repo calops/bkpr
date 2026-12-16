@@ -43,7 +43,7 @@ pub use surface::{BackgroundSpan, ForegroundSpan, RoleSpan, UiSurface};
 mod theme;
 pub use theme::{Role, Theme, ThemeStyles};
 mod text_input;
-pub use search_list::{SearchList, SearchListIntent};
+pub use search_list::{ListMove, SearchList, SearchListIntent};
 pub use text_input::{EditAction, TextInput};
 
 /// Measure sanitized UI text in terminal cells without allocating.

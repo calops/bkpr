@@ -22,7 +22,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, RawFd},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -233,7 +233,14 @@ enum Background {
 struct ManagementIntent {
     epoch: u64,
     selection: Option<management::Selection>,
+    created_directory: Option<PathBuf>,
 }
+enum CompletionPlan {
+    Cancel,
+    Remote,
+    Local { query: String, base: PathBuf },
+}
+const RECENT_DIRECTORY_LIMIT: usize = 12;
 enum RetirementPolicy {
     Visible,
     Waiting(updates::Receipt),
@@ -594,6 +601,10 @@ struct App {
     composer_paste: Option<composer_paste::Capture>,
     jobs: jobs::Scope<Background>,
     management: HashMap<String, ManagementIntent>,
+    path_completion: Option<crate::path_completion::Worker>,
+    /// Session-local history of working directories used by successful
+    /// creations; durable configuration storage belongs to issue #9.
+    recent_directories: Vec<PathBuf>,
     selection_epoch: u64,
     modal_epoch: u64,
     external_warning_presented: bool,
@@ -907,6 +918,7 @@ impl App {
     }
 
     fn begin_modal(&mut self) {
+        self.cancel_path_completion();
         self.retire_display_inspection();
         self.external_warning_presented = false;
         self.cancel_recovery();
@@ -944,6 +956,7 @@ impl App {
         {
             return;
         }
+        self.cancel_path_completion();
         self.chat.close_editor();
         self.cancel_recovery();
         let clipboard_paths = matches!(
@@ -1324,6 +1337,9 @@ impl App {
             }
             if action == Action::Submit {
                 return !self.options.read_only;
+            }
+            if matches!(action, Action::Navigate(_)) && form.kind.has_directory() {
+                return form.fields.completion_navigation_available();
             }
         }
         if action == Action::Submit {
@@ -1838,7 +1854,7 @@ impl App {
             (56, height.min(screen.rows.saturating_sub(4).max(1)))
         } else {
             match self.state.form.as_ref().map(|form| &form.kind) {
-                Some(FormKind::CreateWorkspace | FormKind::CreateWindow) => (76, 12),
+                Some(FormKind::CreateWorkspace | FormKind::CreateWindow) => (76, 16),
                 Some(FormKind::RenameWorkspace | FormKind::RenameWindow | FormKind::RenamePane) => {
                     (76, 8)
                 }
@@ -1846,7 +1862,10 @@ impl App {
                     FormKind::TerminatePane | FormKind::CloseWorkspace | FormKind::CloseWindow,
                 ) => (88, 9),
                 Some(FormKind::ReopenPane { .. }) => (100, 12),
-                Some(FormKind::CreateDisplay { .. } | FormKind::CloseDisplay { .. }) => (88, 12),
+                Some(FormKind::CreateDisplay { managed: true, .. }) => (88, 16),
+                Some(
+                    FormKind::CreateDisplay { managed: false, .. } | FormKind::CloseDisplay { .. },
+                ) => (88, 12),
                 Some(FormKind::DisplayControl { .. }) => (96, screen.rows.min(14)),
                 Some(FormKind::StopSession(_)) => (112, 20),
                 Some(FormKind::ConfirmClipboardPaths(_)) => {
@@ -1867,11 +1886,110 @@ impl App {
         };
         (placement.outer, content)
     }
+    fn cancel_path_completion(&mut self) {
+        if let Some(worker) = &mut self.path_completion {
+            worker.cancel();
+        }
+        if let Some(form) = &mut self.state.form
+            && form.kind.has_directory()
+        {
+            form.fields.cancel_completion();
+        }
+    }
+
+    fn schedule_path_completion(&mut self) -> Result<()> {
+        let remote = self.socket.is_remote();
+        let read_only = self.options.read_only;
+        let plan = match self.state.form.as_ref() {
+            Some(form)
+                if form.kind.has_directory()
+                    && form.pending.is_none()
+                    && !form.ambiguous
+                    && form.fields.directory_active()
+                    && !read_only =>
+            {
+                if remote {
+                    CompletionPlan::Remote
+                } else {
+                    CompletionPlan::Local {
+                        query: form.fields.directory.value.clone(),
+                        base: form.fields.inherited_directory().to_path_buf(),
+                    }
+                }
+            }
+            _ => CompletionPlan::Cancel,
+        };
+        match plan {
+            CompletionPlan::Cancel => {
+                self.cancel_path_completion();
+                Ok(())
+            }
+            CompletionPlan::Remote => {
+                if let Some(worker) = &mut self.path_completion {
+                    worker.cancel();
+                }
+                if let Some(form) = &mut self.state.form {
+                    form.fields.disable_completion_for_remote();
+                }
+                Ok(())
+            }
+            CompletionPlan::Local { query, base } => {
+                if self.path_completion.is_none() {
+                    self.path_completion = Some(crate::path_completion::Worker::new()?);
+                }
+                let recent = self.recent_directories.clone();
+                let worker = self.path_completion.as_mut().expect("completion worker");
+                let serial = worker.request(query.clone(), Some(base), recent);
+                if let Some(form) = &mut self.state.form {
+                    form.fields.begin_completion(serial, query);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_path_completion(&mut self) {
+        let Some(worker) = &mut self.path_completion else {
+            return;
+        };
+        let response = worker.poll();
+        let closed = worker.is_closed();
+        if closed {
+            self.path_completion = None;
+            if let Some(form) = &mut self.state.form {
+                form.fields.cancel_completion();
+            }
+        }
+        if let Some(response) = response
+            && let Some(form) = &mut self.state.form
+        {
+            let _ = form.fields.apply_completion(response);
+        }
+    }
+
+    pub(super) fn path_completion_fd(&self) -> Option<RawFd> {
+        self.path_completion
+            .as_ref()
+            .map(crate::path_completion::Worker::wake_fd)
+    }
+
+    fn record_recent_directory(&mut self, directory: PathBuf) {
+        if !directory.is_absolute() {
+            return;
+        }
+        self.recent_directories
+            .retain(|existing| existing != &directory);
+        self.recent_directories.insert(0, directory);
+        self.recent_directories.truncate(RECENT_DIRECTORY_LIMIT);
+    }
+
     fn open_form(&mut self, kind: FormKind, value: String) -> Result<()> {
         if !matches!(kind, FormKind::StopSession(_)) {
             self.socket.ensure_live()?;
         }
-        let directory = if kind.has_directory() {
+        self.cancel_path_completion();
+        let has_directory = kind.has_directory();
+        let directory = if has_directory {
             let defaults = self.defaults()?;
             Some(if matches!(kind, FormKind::CreateWindow) {
                 self.state
@@ -1937,7 +2055,11 @@ impl App {
         if let Some(directory) = directory {
             form.fields.inherit_directory(directory);
         }
+        if has_directory {
+            form.fields.focus_directory_for_creation();
+        }
         form.target = target;
+        self.schedule_path_completion()?;
         Ok(())
     }
 
@@ -2294,6 +2416,14 @@ impl App {
                 _ => bail!("unsupported interactive management operation"),
             },
         };
+        let created_directory = match &command {
+            management::Command::Create { spec, .. }
+            | management::Command::CreateWindow { spec, .. } => Some(spec.cwd.clone()),
+            management::Command::Single(Operation::GraphicalLaunch { spec, .. }) => {
+                Some(spec.cwd.clone())
+            }
+            _ => None,
+        };
         let key = format!("manage:{scope}");
         let socket = self.socket.to_owned();
         self.jobs.submit(key.clone(), move || {
@@ -2307,11 +2437,16 @@ impl App {
             ManagementIntent {
                 epoch: self.selection_epoch,
                 selection,
+                created_directory,
             },
         );
         if let Some(form) = &mut self.state.form {
             form.pending = Some(key.clone());
             form.error = None;
+            form.fields.cancel_completion();
+        }
+        if let Some(worker) = &mut self.path_completion {
+            worker.cancel();
         }
         Ok(())
     }
@@ -2371,6 +2506,12 @@ impl App {
         result: management::Completion,
         intent: Option<ManagementIntent>,
     ) {
+        if let Some(directory) = intent
+            .as_ref()
+            .and_then(|intent| intent.created_directory.clone())
+        {
+            self.record_recent_directory(directory);
+        }
         if result.registry.revision >= self.registry.revision {
             self.observe_resize(&result.registry);
             self.registry = result.registry;
@@ -2464,6 +2605,7 @@ impl App {
                 }
                 Ok(Background::Management(result)) => {
                     if form_pending {
+                        self.cancel_path_completion();
                         self.state.form = None;
                         if result.selection.is_some() && !self.backgrounded {
                             let owner = self
@@ -2522,6 +2664,15 @@ impl App {
                         } else {
                             summary.into()
                         });
+                    }
+                    if form_pending
+                        && self
+                            .state
+                            .form
+                            .as_ref()
+                            .is_some_and(|form| form.kind.has_directory())
+                    {
+                        self.schedule_path_completion()?;
                     }
                     if let Some(pane) = completion.key.strip_prefix("attach:") {
                         self.retire_pane_feedback(pane);
@@ -5482,34 +5633,86 @@ impl App {
             {
                 return Ok(false);
             }
+            let form_size = self.modal_geometry(size).1.size(size);
             if action == Some(Action::Submit) {
-                self.submit_form(size);
+                let accepted = self.state.form.as_mut().is_some_and(|form| {
+                    let visible = form.fields.completion_rect(
+                        form_size,
+                        form.kind.has_directory(),
+                        form.error.as_deref(),
+                        form.pending.is_some() || form.ambiguous,
+                    );
+                    visible.is_some()
+                        && form.kind.has_directory()
+                        && form.fields.accept_completion_for_submit()
+                });
+                if accepted {
+                    if let Some(form) = &mut self.state.form {
+                        form.error = None;
+                    }
+                    self.schedule_path_completion()?;
+                } else {
+                    self.submit_form(size);
+                }
                 return Ok(false);
             }
-            let form_size = self.modal_geometry(size).1.size(size);
-            let form = self.state.form.as_mut().unwrap();
-            if let Some(Action::Navigate(navigation)) = action {
-                let count = match form.kind {
-                    FormKind::ProjectDetails => {
-                        project_detail_lines(form_size, form, &self.registry).len()
+            let mut schedule = false;
+            {
+                let form = self.state.form.as_mut().unwrap();
+                if let Some(Action::Navigate(navigation)) = action {
+                    if form.kind.has_directory() {
+                        let list = form.fields.completion_rect(
+                            form_size,
+                            true,
+                            form.error.as_deref(),
+                            form.pending.is_some() || form.ambiguous,
+                        );
+                        if let Some(rect) = list {
+                            let list_size = Size {
+                                cols: rect.width,
+                                rows: rect.height,
+                                ..form_size
+                            };
+                            if form.fields.navigate_completion(navigation, list_size) {
+                                return Ok(false);
+                            }
+                        }
                     }
-                    FormKind::ReopenPane { .. } => 2,
-                    FormKind::DisplayControl { ref agents, .. } => agents.len(),
-                    _ => 0,
-                };
-                let last = count.saturating_sub(1);
-                let page = form_size.rows.saturating_sub(4).max(1) as usize;
-                form.selection = match navigation {
-                    Navigation::Previous => form.selection.saturating_sub(1),
-                    Navigation::Next => form.selection.saturating_add(1).min(last),
-                    Navigation::First => 0,
-                    Navigation::Last => last,
-                    Navigation::PagePrevious => form.selection.saturating_sub(page),
-                    Navigation::PageNext => form.selection.saturating_add(page).min(last),
-                };
-            } else if matches!(context, Context::Create | Context::Edit) {
-                form.error = None;
-                form.fields.edit(&event, form.kind.has_directory());
+                    let count = match form.kind {
+                        FormKind::ProjectDetails => {
+                            project_detail_lines(form_size, form, &self.registry).len()
+                        }
+                        FormKind::ReopenPane { .. } => 2,
+                        FormKind::DisplayControl { ref agents, .. } => agents.len(),
+                        _ => 0,
+                    };
+                    let last = count.saturating_sub(1);
+                    let page = form_size.rows.saturating_sub(4).max(1) as usize;
+                    form.selection = match navigation {
+                        Navigation::Previous => form.selection.saturating_sub(1),
+                        Navigation::Next => form.selection.saturating_add(1).min(last),
+                        Navigation::First => 0,
+                        Navigation::Last => last,
+                        Navigation::PagePrevious => form.selection.saturating_sub(page),
+                        Navigation::PageNext => form.selection.saturating_add(page).min(last),
+                    };
+                } else if matches!(context, Context::Create | Context::Edit) {
+                    form.error = None;
+                    let visible = form
+                        .fields
+                        .completion_rect(
+                            form_size,
+                            form.kind.has_directory(),
+                            form.error.as_deref(),
+                            form.pending.is_some() || form.ambiguous,
+                        )
+                        .is_some();
+                    let outcome = form.fields.edit(&event, form.kind.has_directory(), visible);
+                    schedule = outcome.directory_changed || outcome.active_changed;
+                }
+            }
+            if schedule {
+                self.schedule_path_completion()?;
             }
             return Ok(false);
         }
@@ -6130,7 +6333,7 @@ impl App {
                     id: "ui:modal",
                     content: true
                 }
-            ) && scene_target == Some("ui:modal");
+            ) && matches!(scene_target, Some("ui:modal" | "ui:modal:completion"));
             let modal_point = in_modal.then_some(point);
             if self.clipboard_prompt_open() {
                 let consent = self.consent.as_mut().unwrap();
@@ -6178,6 +6381,53 @@ impl App {
                 if in_modal {
                     return Ok(());
                 }
+            }
+            let mut accepted_completion = false;
+            let mut handled_completion = false;
+            if !consent_open
+                && let Some((x, y)) = modal_point
+                && let Some(content) = self
+                    .overlays
+                    .layer("ui:modal")
+                    .map(|layer| layer.placement.content)
+                && let Some(form) = self.state.form.as_mut()
+                && form.kind.has_directory()
+            {
+                let local_size = content.size(size);
+                if let Some(list_rect) = form.fields.completion_rect(
+                    local_size,
+                    form.kind.has_directory(),
+                    form.error.as_deref(),
+                    form.pending.is_some() || form.ambiguous,
+                ) {
+                    let local_x = x.saturating_sub(content.x);
+                    let local_y = y.saturating_sub(content.y);
+                    if list_rect.contains(local_x, local_y) {
+                        handled_completion = true;
+                        let event = MouseEvent {
+                            x: f32::from(local_x.saturating_sub(list_rect.x)),
+                            y: f32::from(local_y.saturating_sub(list_rect.y)),
+                            button: event_button,
+                            action,
+                            modifiers: u16::from(selection::mouse_modifiers(mouse.modifiers)),
+                        };
+                        let list_size = Size {
+                            cols: list_rect.width,
+                            rows: list_rect.height,
+                            ..local_size
+                        };
+                        accepted_completion = form.fields.completion_mouse(&event, list_size);
+                        if accepted_completion {
+                            form.error = None;
+                        }
+                    }
+                }
+            }
+            if accepted_completion {
+                self.schedule_path_completion()?;
+            }
+            if handled_completion {
+                return Ok(());
             }
             if primary_release
                 && (consent_open
@@ -7050,6 +7300,8 @@ impl App {
             retiring_candidates: Vec::new(),
             jobs,
             management: HashMap::new(),
+            path_completion: None,
+            recent_directories: Vec::new(),
             selection_epoch: 0,
             modal_epoch: 0,
             external_warning_presented: false,
@@ -7266,6 +7518,12 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             rows: 1,
             ..initial_size
         });
+        let mut completion_surface = UiSurface::new(Size {
+            cols: 1,
+            rows: 1,
+            ..initial_size
+        });
+        let mut completion_screen: Option<Rect>;
         let mut diagnostic_surface = UiSurface::new(Size {
             cols: 1,
             rows: 1,
@@ -7769,6 +8027,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             }
             popup_surface.frame.images.clear();
             popup_surface.frame.placements.clear();
+            completion_screen = None;
             if let Some((outer, inner)) = placement {
                 let local = outer.size(size);
                 let compact_finder = app
@@ -7953,6 +8212,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         &graphics,
                     );
                 } else if let Some(form) = &mut app.state.form {
+                    let creation = form.kind.has_directory();
                     modal(&mut popup_surface, local, form, &app.registry);
                     theme_modal(&mut popup_surface, form_palette, form);
                     external_warning_visible = form.fields.warning_fits(local);
@@ -7966,6 +8226,32 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             enabled,
                             choice_face,
                         );
+                    }
+                    if let Some(list_rect) = form.fields.completion_rect(
+                        local,
+                        creation,
+                        form.error.as_deref(),
+                        form.pending.is_some() || form.ambiguous,
+                    ) {
+                        let list_size = Size {
+                            cols: list_rect.width,
+                            rows: list_rect.height,
+                            ..size
+                        };
+                        if completion_surface.frame.size != list_size {
+                            completion_surface = UiSurface::new(list_size);
+                        }
+                        form.fields.paint_completion(
+                            &mut completion_surface,
+                            list_size,
+                            form_palette,
+                        );
+                        completion_screen = Some(Rect {
+                            x: inner.x + list_rect.x,
+                            y: inner.y + list_rect.y,
+                            width: list_rect.width,
+                            height: list_rect.height,
+                        });
                     }
                 }
             }
@@ -9057,6 +9343,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                 && !layer.policy.modal
                                 && layer.id != "ui:guide",
                         });
+                        if layer.id == "ui:modal"
+                            && let Some(rect) = completion_screen
+                        {
+                            surfaces.push(Surface {
+                                palette: None,
+                                id: "ui:modal:completion",
+                                content: SurfaceContent::All,
+                                rect,
+                                frame: &completion_surface.frame,
+                                selection: &[],
+                                search: &[],
+                                focused: false,
+                                faint: false,
+                            });
+                        }
                     }
                     if layer.id == "ui:modal"
                         && !consent_open
@@ -9563,6 +9864,7 @@ fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
 }
 
 fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
+    app.cancel_path_completion();
     app.chat.cancel_file_action();
     app.cancel_recovery();
     app.cancel_composer_paste(None);
@@ -10025,6 +10327,8 @@ pub(super) mod tests {
                 retiring_candidates: Vec::new(),
                 jobs: jobs::Scope::new(8).unwrap(),
                 management: HashMap::new(),
+                path_completion: None,
+                recent_directories: Vec::new(),
                 selection_epoch: 0,
                 modal_epoch: 0,
                 external_warning_presented: false,
@@ -11410,6 +11714,7 @@ pub(super) mod tests {
             let intent = ManagementIntent {
                 epoch: app.selection_epoch,
                 selection: None,
+                created_directory: None,
             };
             if epoch_changed {
                 app.focus("neighbor".into());
@@ -13117,6 +13422,7 @@ pub(super) mod tests {
             ManagementIntent {
                 epoch: 1,
                 selection: None,
+                created_directory: None,
             },
         );
         app.management.insert(
@@ -13124,6 +13430,7 @@ pub(super) mod tests {
             ManagementIntent {
                 epoch: 2,
                 selection: None,
+                created_directory: None,
             },
         );
         let (release, waiting) = mpsc::sync_channel(1);
@@ -15508,6 +15815,222 @@ pub(super) mod tests {
         app.withdraw_pending_harness_hints();
         assert!(app.pending_hints.is_empty());
         assert!(app.toasts.lock().unwrap().cards().count() < before);
+    }
+
+    #[test]
+    fn create_dialog_focuses_directory_and_completes_asynchronously_with_local_paths() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let sibling = root.path().join("projects");
+        fs::create_dir_all(&sibling).unwrap();
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.record_recent_directory(project.clone());
+        app.open_form(FormKind::CreateWorkspace, "workspace".into())
+            .unwrap();
+        let form = app.state.form.as_ref().unwrap();
+        assert!(form.fields.directory_active());
+        assert_eq!(
+            form.fields.completion_status(),
+            Some("Completing local directories…")
+        );
+        let local = app.modal_geometry(size()).1.size(size());
+        assert_eq!(form.fields.completion_rect(local, true, None, false), None);
+        assert!(app.path_completion.is_some());
+        let wait_ready = |app: &mut App, status_prefix: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                app.poll_path_completion();
+                if app.state.form.as_ref().is_some_and(|form| {
+                    form.fields
+                        .completion_status()
+                        .is_some_and(|status| status.starts_with(status_prefix))
+                }) {
+                    return;
+                }
+                let fd = app.path_completion_fd().unwrap();
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+                assert!(ready >= 0);
+                assert!(Instant::now() < deadline, "completion did not become ready");
+            }
+        };
+        wait_ready(&mut app, "Recent directories");
+        let form = app.state.form.as_ref().unwrap();
+        let rect = form
+            .fields
+            .completion_rect(local, true, None, false)
+            .expect("history list");
+        assert_eq!(rect.y, 7);
+        let list_size = Size {
+            cols: rect.width,
+            rows: rect.height,
+            ..size()
+        };
+        let mut surface = UiSurface::new(list_size);
+        app.state.form.as_mut().unwrap().fields.paint_completion(
+            &mut surface,
+            list_size,
+            &Theme::default(),
+        );
+        let text: String = surface.frame.rows[0]
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        let shown = text.trim_end();
+        let candidate = format!("{}/", project.display());
+        assert!(!shown.is_empty(), "{text:?}");
+        assert!(
+            candidate.starts_with(shown),
+            "painted prefix {shown:?} must be a prefix of {candidate:?}"
+        );
+
+        let typed = project.clone();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new(
+                typed.to_string_lossy().into_owned(),
+                crate::TEXT_INPUT_LIMIT,
+            );
+        }
+        app.schedule_path_completion().unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.completion_status(),
+            Some("Completing local directories…")
+        );
+        wait_ready(&mut app, "Matching directories");
+        app.key(key("ArrowRight"), &mut Vec::new(), size(), &[])
+            .unwrap();
+        let form = app.state.form.as_ref().unwrap();
+        assert_eq!(form.fields.directory.value, format!("{}/", typed.display()));
+        assert_eq!(form.fields.primary.value, "workspace");
+    }
+
+    fn wait_for_completion_status(app: &mut App, prefix: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            app.poll_path_completion();
+            if app.state.form.as_ref().is_some_and(|form| {
+                form.fields
+                    .completion_status()
+                    .is_some_and(|status| status.starts_with(prefix))
+            }) {
+                return;
+            }
+            let fd = app.path_completion_fd().unwrap();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
+            assert!(ready >= 0);
+            assert!(
+                Instant::now() < deadline,
+                "completion did not become {prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn completion_response_preserves_submission_errors() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("alpha")).unwrap();
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new(
+                root.path().join("al").to_string_lossy().into_owned(),
+                crate::TEXT_INPUT_LIMIT,
+            );
+        }
+        app.schedule_path_completion().unwrap();
+        app.state.form.as_mut().unwrap().error = Some("Couldn't complete this action.".into());
+        wait_for_completion_status(&mut app, "Matching directories");
+        assert_eq!(
+            app.state.form.as_ref().unwrap().error.as_deref(),
+            Some("Couldn't complete this action.")
+        );
+    }
+
+    #[test]
+    fn app_page_navigation_uses_the_painted_list_height() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..20 {
+            std::fs::create_dir_all(root.path().join(format!("d{index:02}"))).unwrap();
+        }
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new(
+                format!("{}/", root.path().display()),
+                crate::TEXT_INPUT_LIMIT,
+            );
+        }
+        app.schedule_path_completion().unwrap();
+        wait_for_completion_status(&mut app, "Matching directories");
+        app.key(key("PageDown"), &mut Vec::new(), size(), &[])
+            .unwrap();
+        app.key(key("ArrowRight"), &mut Vec::new(), size(), &[])
+            .unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            format!("{}/d07/", root.path().display())
+        );
+    }
+
+    #[test]
+    fn successful_creation_records_bounded_session_recent_directories() {
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        let first = PathBuf::from("/tmp/recent-one");
+        let snapshot = app.registry.clone();
+        for index in 0..=RECENT_DIRECTORY_LIMIT {
+            let directory = if index == 0 {
+                first.clone()
+            } else {
+                PathBuf::from(format!("/tmp/recent-{index}"))
+            };
+            app.accept_management(
+                management::Completion {
+                    registry: snapshot.clone(),
+                    selection: None,
+                },
+                Some(ManagementIntent {
+                    epoch: app.selection_epoch,
+                    selection: None,
+                    created_directory: Some(directory),
+                }),
+            );
+        }
+        assert_eq!(app.recent_directories.len(), RECENT_DIRECTORY_LIMIT);
+        assert!(!app.recent_directories.contains(&first));
+        app.accept_management(
+            management::Completion {
+                registry: snapshot,
+                selection: None,
+            },
+            Some(ManagementIntent {
+                epoch: app.selection_epoch,
+                selection: None,
+                created_directory: Some(PathBuf::from("/tmp/recent-3")),
+            }),
+        );
+        assert_eq!(app.recent_directories.len(), RECENT_DIRECTORY_LIMIT);
+        assert_eq!(app.recent_directories[0], PathBuf::from("/tmp/recent-3"));
     }
 
     include!("diagnostic_tests.rs");

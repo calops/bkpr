@@ -22,6 +22,7 @@ mod keyguide;
 mod metadata;
 mod notification_updates;
 mod observation;
+mod path_completion;
 mod popover;
 mod project_colors;
 const TEXT_INPUT_LIMIT: usize = 4096;

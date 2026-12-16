@@ -1616,6 +1616,7 @@ impl Coordinator {
                     }
                     app.reap_retiring()?;
                     app.reap_responses();
+                    app.poll_path_completion();
                     let pointer = app.flush_pointer_releases();
                     app.scope_input_result(pointer)?;
                     let selection = app.flush_selection_release();
@@ -1821,6 +1822,10 @@ impl Coordinator {
                     .as_ref()
                     .filter(|_| index != self.selected)
                     .map(|app| app.input.wake.as_raw_fd()),
+                session
+                    .app
+                    .as_ref()
+                    .and_then(|app| app.path_completion_fd()),
             ]
             .into_iter()
             .flatten()

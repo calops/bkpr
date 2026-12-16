@@ -320,6 +320,10 @@ impl Action {
             {
                 "scroll down"
             }
+            Self::Navigate(Navigation::Previous) if context == Context::Create => {
+                "previous suggestion"
+            }
+            Self::Navigate(Navigation::Next) if context == Context::Create => "next suggestion",
             Self::Navigate(Navigation::Previous) => "select previous",
             Self::Navigate(Navigation::Next) => "select next",
             Self::Navigate(Navigation::First) if context == Context::ChatMembers => "scroll to top",
@@ -1442,6 +1446,34 @@ static BINDINGS: &[Binding] = &[
     ),
     physical(CREATE, "Tab", 0, "Tab", A::CycleField, 10, false),
     physical(CREATE, "Tab", SHIFT, "Tab", A::CycleField, 10, false),
+    physical(
+        CREATE,
+        "ArrowUp",
+        0,
+        "↑",
+        A::Navigate(N::Previous),
+        11,
+        true,
+    ),
+    physical(CREATE, "ArrowDown", 0, "↓", A::Navigate(N::Next), 12, true),
+    physical(
+        CREATE,
+        "PageUp",
+        0,
+        "PgUp",
+        A::Navigate(N::PagePrevious),
+        13,
+        true,
+    ),
+    physical(
+        CREATE,
+        "PageDown",
+        0,
+        "PgDn",
+        A::Navigate(N::PageNext),
+        14,
+        true,
+    ),
     physical(FINDER | RECOVERY, "Tab", 0, "Tab", A::CycleView, 12, false),
     physical(
         FINDER | THEME | RECOVERY,
@@ -1882,6 +1914,12 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
         ],
         description: "resize by 5 cells",
         priority: Some(20),
+    },
+    PresentationGroup {
+        contexts: CREATE,
+        actions: &[A::Navigate(N::Previous), A::Navigate(N::Next)],
+        description: "select path suggestion",
+        priority: Some(11),
     },
     PresentationGroup {
         contexts: RECOVERY,
