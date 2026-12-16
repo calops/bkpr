@@ -1,3 +1,9 @@
+## [0.17.0](https://github.com/calops/bkpr/compare/v0.16.0...v0.17.0) (2026-12-16)
+
+### Features
+
+* **mobile:** improve chat and terminal composer ([#266](https://github.com/calops/bkpr/issues/266)) ([63e2e1a](https://github.com/calops/bkpr/commit/63e2e1ad1b1a305e2d9b95fb7c62d5211b67044f))
+
 ## [0.16.0](https://github.com/calops/bkpr/compare/v0.15.0...v0.16.0) (2026-12-15)
 
 ### Features
