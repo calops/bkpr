@@ -486,7 +486,52 @@ impl AttachmentFileSpec {
     }
 }
 
+/// Presentation category for a numbered reference, independent of preview permissions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachmentKind {
+    /// An attachment declared as an image.
+    Image,
+    /// An attachment not declared as an image.
+    File,
+}
+
+/// Numbered label for a descriptor at its committed position in a post.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AttachmentReference {
+    /// Presentation category, not an access or content validation result.
+    pub kind: AttachmentKind,
+    ordinal: usize,
+}
+
+impl fmt::Display for AttachmentReference {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            AttachmentKind::Image => "Image",
+            AttachmentKind::File => "File",
+        };
+        write!(formatter, "{kind} {}", self.ordinal)
+    }
+}
+
 impl AttachmentDescriptor {
+    /// Derive a display reference using this descriptor's zero-based slot in the post.
+    pub fn reference(&self, slot: usize) -> AttachmentReference {
+        let image = self.media_type == AttachmentMediaType::Png
+            || self.file.as_ref().is_some_and(|file| {
+                file.mime_type
+                    .split_once('/')
+                    .is_some_and(|(family, _)| family.eq_ignore_ascii_case("image"))
+            });
+        AttachmentReference {
+            kind: if image {
+                AttachmentKind::Image
+            } else {
+                AttachmentKind::File
+            },
+            ordinal: slot + 1,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         valid_id(self.id.as_ref())?;
         valid_alt_text(self.alt_text.as_deref())?;

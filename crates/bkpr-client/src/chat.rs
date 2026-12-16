@@ -2092,7 +2092,7 @@ impl Chat {
             (
                 B::WheelUp | B::WheelDown,
                 _,
-                Some(Hit::History(_) | Hit::File(_) | Hit::FileAction(..)),
+                Some(Hit::History(_) | Hit::File(_) | Hit::FileAction(..) | Hit::FileReference(_)),
             ) => self.scroll(if button == B::WheelUp { -3 } else { 3 }),
             (B::Left, A::Press, Some(Hit::File(key))) => self.focus_card(key),
             (B::Left, A::Press, Some(Hit::Channel(index))) => {
@@ -2134,7 +2134,7 @@ impl Chat {
         }
         let entry = match hit {
             Hit::History(Some(index)) => active.history.entries.get(index),
-            Hit::File(key) | Hit::FileAction(key, _) => active
+            Hit::File(key) | Hit::FileAction(key, _) | Hit::FileReference(key) => active
                 .history
                 .entries
                 .iter()

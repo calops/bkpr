@@ -219,7 +219,7 @@ fn channel_tools() -> [Value; 10] {
         }),
         json!({
             "name":"channel_read",
-            "description":"Read an exact channel message with named attachment descriptors in attachments, its canonical reply_target and a UTF-8 body page. No attachment bytes are read. Continue using next_offset as offset; access is checked for every page. Records a delivered post as read without advancing the channel read position or accepting responsibility for it.",
+            "description":"Read an exact channel message with named attachment descriptors in attachments, its canonical reply_target and a UTF-8 body page. When text_body_start is present, text starts with generated numbered attachment references; the original page starts at that UTF-8 byte index. body_bytes and next_offset count only original body bytes. No attachment bytes are read. Continue using next_offset as offset; access is checked for every page. Records a delivered post as read without advancing the channel read position or accepting responsibility for it.",
             "inputSchema":{"type":"object","properties":{
                 "channel_id":channel,"message_id":id,"offset":{"type":"integer","minimum":0,"default":0},
                 "max_bytes":{"type":"integer","minimum":4,"maximum":4096,"default":2048}

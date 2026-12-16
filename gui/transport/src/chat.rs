@@ -8,10 +8,10 @@ use bkpr_protocol::{
     Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
     channels::{
         AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
-        ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost, ChannelRequest, ChannelResponse,
-        ChannelSubscriptionStatus, ChannelSummary, MAX_ATTACHMENTS, MAX_PAGE_LIMIT,
-        MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS, MessageId, ParticipantKind,
-        PostIntent,
+        AttachmentReference, ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost,
+        ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, ChannelSummary,
+        MAX_ATTACHMENTS, MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS,
+        MessageId, ParticipantKind, PostIntent,
     },
 };
 use sha2::{Digest, Sha256};
@@ -105,6 +105,8 @@ pub struct MessagePresentation {
 pub struct MessageAttachment {
     /// Channel-scoped ID, not a local file path.
     pub id: AttachmentId,
+    /// Numbered reference at this attachment's committed slot.
+    pub reference: AttachmentReference,
     /// Original UTF-8 display name, or a label for a legacy image.
     pub name: String,
     /// Optional description from the sender.
@@ -592,8 +594,10 @@ fn post_outcome(
             },
             attachments: attachments
                 .iter()
-                .map(|attachment| MessageAttachment {
+                .enumerate()
+                .map(|(slot, attachment)| MessageAttachment {
                     id: attachment.id.clone(),
+                    reference: attachment.reference(slot),
                     name: attachment
                         .file
                         .as_ref()
@@ -1273,10 +1277,13 @@ fn project_history(
                 attachments: entry
                     .attachments
                     .into_iter()
-                    .map(|attachment| {
+                    .enumerate()
+                    .map(|(slot, attachment)| {
                         let previewable = attachment.may_have_thumbnail();
+                        let reference = attachment.reference(slot);
                         MessageAttachment {
                             id: attachment.id,
+                            reference,
                             byte_len: attachment.byte_len,
                             description: attachment.alt_text,
                             previewable,

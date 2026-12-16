@@ -3,10 +3,10 @@ mod composer;
 use super::{Catalog, Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage,
-    ChannelUpdate, DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
-    download_attachment, list_workspace_channels, new_post_key, read_attachment_preview,
-    read_channel_history, upload_channel_file, watch_channel,
+    AttachmentDescriptor, AttachmentId, AttachmentKind, AttachmentPreview, ChannelEntry,
+    ChannelPage, ChannelUpdate, DownloadedAttachment, HistoryBound, MessageEntry, PostIntent,
+    SessionRefused, download_attachment, list_workspace_channels, new_post_key,
+    read_attachment_preview, read_channel_history, upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
     ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow, chat_markdown,
@@ -305,6 +305,8 @@ impl Rows {
                         .into_iter()
                         .map(|attachment| ChatAttachment {
                             id: attachment.id.as_ref().into(),
+                            reference: attachment.reference.to_string().into(),
+                            image: attachment.reference.kind == AttachmentKind::Image,
                             name: attachment.name.into(),
                             description: attachment.description.unwrap_or_default().into(),
                             size: attachment_size(attachment.byte_len).into(),

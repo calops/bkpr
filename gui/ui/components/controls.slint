@@ -270,7 +270,7 @@ export component ButtonFace inherits Rectangle {
     in property <image> icon;
     in property <bool> full-color;
     in property <bool> primary;
-    private property <color> ink: root.primary ? (Theme.dark ? Theme.accent : Theme.info) : Theme.secondary;
+    in property <color> ink: root.primary ? (Theme.dark ? Theme.accent : Theme.info) : Theme.secondary;
     preferred-width: contents.preferred-width + 20px;
     height: 38px;
     border-radius: self.height / 2;
@@ -290,6 +290,7 @@ export component PillButton inherits ActionSurface {
     in property <image> icon;
     in property <bool> full-color;
     in property <bool> primary;
+    in property <color> ink: root.primary ? (Theme.dark ? Theme.accent : Theme.info) : Theme.secondary;
     private property <bool> icon-only: root.caption == "" && root.icon.width > 0;
     preferred-width: root.icon-only ? self.height : face.preferred-width;
     height: root.icon-only ? 36px : 44px;
@@ -298,6 +299,7 @@ export component PillButton inherits ActionSurface {
         width: root.icon-only ? 28px : parent.width;
         height: root.icon-only ? self.width : 38px;
         caption: root.caption; icon: root.icon; full-color: root.full-color; primary: root.primary;
+        ink: root.ink;
     }
 }
 

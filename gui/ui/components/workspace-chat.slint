@@ -11,7 +11,9 @@ export enum ChatIntent { note, report, question }
 export struct ChatBlock {
     text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int, table-rows: [ChatTableRow],
 }
-export struct ChatAttachment { id: string, name: string, description: string, size: string, previewable: bool }
+export struct ChatAttachment {
+    id: string, reference: string, image: bool, name: string, description: string, size: string, previewable: bool,
+}
 export struct ChatRow {
     id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
     timestamp: string,
@@ -169,6 +171,35 @@ component Post inherits VerticalLayout {
         if root.reply: MessageTag { label: "Reply"; }
         if root.source: MessageTag { label: "Linked context"; tint: Theme.accent; }
         if root.coordinator: MessageTag { label: "Coordinator"; tint: Theme.info; }
+    }
+    if root.attachments.length > 0: Flickable {
+        min-width: 0px;
+        height: references.preferred-height;
+        content-height: self.height;
+        content-width: max(self.width, references.width);
+        interactive: self.content-width > self.width;
+        references := HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            width: self.preferred-width;
+            height: self.preferred-height;
+            spacing: 5px;
+            for attachment in root.attachments: PillButton {
+                caption: attachment.reference;
+                label: attachment.previewable ? "Preview " + attachment.reference : "Save " + attachment.reference;
+                icon: attachment.image ? @image-url("../icons/attachment-image.svg") : @image-url("../icons/attachment-file.svg");
+                primary: true;
+                ink: attachment.image ? Theme.info : Theme.green;
+                enabled: root.attachments-available && !root.transfer-active && (attachment.previewable || root.export-supported);
+                activated => {
+                    if attachment.previewable {
+                        root.preview-attachment(attachment.id);
+                    } else {
+                        root.save-attachment(attachment.id);
+                    }
+                }
+            }
+        }
     }
     if root.body.length > 0: VerticalLayout {
         for block in root.body: MarkdownBlock { block: block; }

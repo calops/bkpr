@@ -220,7 +220,9 @@ struct MessagePage<'a> {
     attachments: Vec<AttachmentDescriptor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_delegation: Option<&'a RoleGrantId>,
-    text: &'a str,
+    text: std::borrow::Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_body_start: Option<usize>,
     body_bytes: usize,
     next_offset: Option<usize>,
     reply_target: ReplyTarget<'a>,
@@ -2445,11 +2447,27 @@ impl Store {
         let message = json(row, 0)?;
         let grant = workspace.and_then(|workspace| self.active_role_grant(workspace));
         let current_delegation = role_threads::delegation(grant, &message);
+        let attachments = self.message_attachments(channel_id, &message)?;
+        let (page_text, text_body_start) = if offset == 0 && !attachments.is_empty() {
+            use std::fmt::Write as _;
+            let mut page = String::with_capacity(end + 16 + attachments.len() * 10);
+            page.push_str("Attachments:");
+            for (slot, attachment) in attachments.iter().enumerate() {
+                write!(page, " [{}]", attachment.reference(slot)).unwrap();
+            }
+            page.push_str("\n\n");
+            let body_start = page.len();
+            page.push_str(&text[..end]);
+            (page.into(), Some(body_start))
+        } else {
+            (text[offset..end].into(), None)
+        };
         project(MessagePage {
-            attachments: self.message_attachments(channel_id, &message)?,
+            attachments,
             message,
             current_delegation,
-            text: &text[offset..end],
+            text: page_text,
+            text_body_start,
             body_bytes: text.len(),
             next_offset: (end < text.len()).then_some(end),
             reply_target: ReplyTarget {

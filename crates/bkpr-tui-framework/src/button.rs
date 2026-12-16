@@ -40,7 +40,11 @@ pub struct Button<'a>(Content<'a>);
 enum Content<'a> {
     Caption(&'a str),
     WideIcon(&'a str),
-    IconCaption { icon: &'a str, caption: &'a str },
+    IconCaption {
+        icon: &'a str,
+        caption: &'a str,
+        graphical_only: bool,
+    },
 }
 
 const ICON_CAPTION_INSET: u16 = 2;
@@ -60,7 +64,21 @@ impl<'a> Button<'a> {
     /// The caption starts immediately after the two-cell icon slot.
     /// Narrow controls keep as much of the caption as fits without the icon.
     pub fn icon_caption(icon: &'a str, caption: &'a str) -> Self {
-        Self(Content::IconCaption { icon, caption })
+        Self(Content::IconCaption {
+            icon,
+            caption,
+            graphical_only: false,
+        })
+    }
+
+    /// Show the icon on a graphical face and use only the caption in the text fallback.
+    /// Both reserve the same preferred cells.
+    pub fn graphical_icon_caption(icon: &'a str, caption: &'a str) -> Self {
+        Self(Content::IconCaption {
+            icon,
+            caption,
+            graphical_only: true,
+        })
     }
 
     fn label_width(&self) -> usize {
@@ -73,7 +91,7 @@ impl<'a> Button<'a> {
         }
     }
 
-    fn fitted(&self, budget: u16) -> (Option<&str>, &str, u16) {
+    fn fitted(&self, budget: u16, graphical: bool) -> (Option<&str>, &str, u16) {
         match self.0 {
             Content::WideIcon(icon) => {
                 let width = text_width(icon).max(2);
@@ -83,8 +101,13 @@ impl<'a> Button<'a> {
                     (None, "", 0)
                 }
             }
-            Content::IconCaption { icon, caption }
-                if budget >= ICON_CAPTION_INSET && !caption.is_empty() =>
+            Content::IconCaption {
+                icon,
+                caption,
+                graphical_only,
+            } if (graphical || !graphical_only)
+                && budget >= ICON_CAPTION_INSET
+                && !caption.is_empty() =>
             {
                 let (label, used) = caption_prefix(caption, budget);
                 if label.len() == caption.len() && used <= budget - ICON_CAPTION_INSET {
@@ -151,11 +174,23 @@ impl<'a> Button<'a> {
         clear(frame, rect);
         let framed = rect.width >= 3;
         let budget = rect.width - if framed { 2 } else { 0 };
-        let (icon, label, used) = self.fitted(budget);
+        let (icon, label, used) = self.fitted(budget, graphical);
         let start = rect.x + (rect.width - used) / 2;
         if framed && !graphical {
-            text(frame, rect.x, rect.y, "[", false);
-            text(frame, rect.x + rect.width - 1, rect.y, "]", false);
+            let (left, right) = if matches!(
+                self.0,
+                Content::IconCaption {
+                    graphical_only: true,
+                    ..
+                }
+            ) && used > 0
+            {
+                (start - 1, start + used)
+            } else {
+                (rect.x, rect.x + rect.width - 1)
+            };
+            text(frame, left, rect.y, "[", false);
+            text(frame, right, rect.y, "]", false);
         }
         let caption_start = if let Some(icon) = icon {
             text(frame, start, rect.y, icon, false);
@@ -189,6 +224,29 @@ impl<'a> Button<'a> {
         {
             cell.style.clone_from(&style);
         }
+    }
+}
+
+/// Place one-cell buttons, preserving order and wrapping between buttons.
+pub fn pack(out: &mut Vec<Rect>, width: u16, widths: impl IntoIterator<Item = u16>) {
+    out.clear();
+    if width == 0 {
+        return;
+    }
+    let (mut x, mut y) = (0u16, 0u16);
+    for button_width in widths {
+        let button_width = button_width.min(width);
+        if button_width > width.saturating_sub(x) {
+            x = 0;
+            y += 1;
+        }
+        out.push(Rect {
+            x,
+            y,
+            width: button_width,
+            height: 1,
+        });
+        x = x.saturating_add(button_width).saturating_add(1);
     }
 }
 

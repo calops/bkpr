@@ -6,7 +6,7 @@ use bkpr_protocol::{
 };
 use bkpr_tui_framework::{
     Rect, Role, Theme, UiSurface,
-    button::{Button, State as ButtonState},
+    button::{self, Button, State as ButtonState},
     clear,
     dropdown::{Dropdown, Layout as DropdownLayout},
     graphics_frame, markdown, safe_text, text, text_width, tile, window,
@@ -40,6 +40,24 @@ pub(in crate::app) struct Entry {
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
     inline_files: Vec<Option<usize>>,
+    inline_previews: [bool; MAX_ATTACHMENTS],
+    references: Vec<Reference>,
+    reference_grid: Vec<Rect>,
+}
+
+struct Reference {
+    label: String,
+    kind: AttachmentKind,
+}
+
+impl Reference {
+    fn button(&self) -> Button<'_> {
+        let icon = match self.kind {
+            AttachmentKind::Image => "\u{f021f}",
+            AttachmentKind::File => "\u{f0214}",
+        };
+        Button::graphical_icon_caption(icon, &self.label)
+    }
 }
 
 impl Entry {
@@ -50,15 +68,29 @@ impl Entry {
             .iter()
             .map(|file| cards::file_label(copy, file))
             .collect();
+        let references = message
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(slot, attachment)| {
+                let reference = attachment.reference(slot);
+                Reference {
+                    label: reference.to_string(),
+                    kind: reference.kind,
+                }
+            })
+            .collect();
+        let mut inline_previews = [false; MAX_ATTACHMENTS];
         let inline_files: Vec<_> = document
             .images()
             .iter()
             .map(|image| {
                 let id = image.destination.strip_prefix("attachment:")?;
-                message
+                let slot = message
                     .attachments
                     .iter()
-                    .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())
+                    .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())?;
+                (!std::mem::replace(&mut inline_previews[slot], true)).then_some(slot)
             })
             .collect();
         Self {
@@ -67,8 +99,11 @@ impl Entry {
             width: 0,
             graphics: false,
             inline_files,
+            inline_previews,
             files,
             file_grid: Vec::new(),
+            references,
+            reference_grid: Vec::new(),
             layout: markdown::Layout::default(),
         }
     }
@@ -93,6 +128,13 @@ impl Entry {
             width,
             self.files.iter().map(tile::Content::widths),
         );
+        button::pack(
+            &mut self.reference_grid,
+            width,
+            self.references
+                .iter()
+                .map(|reference| reference.button().width()),
+        );
     }
 
     fn meta_rows(&self) -> usize {
@@ -107,9 +149,16 @@ impl Entry {
         self.layout.len().max(usize::from(self.files.is_empty()))
     }
 
+    fn reference_rows(&self) -> usize {
+        self.reference_grid
+            .last()
+            .map_or(0, |item| usize::from(item.y + item.height))
+    }
+
     fn len(&self, compact: bool) -> usize {
         usize::from(compact)
             + self.meta_rows()
+            + self.reference_rows()
             + self.text_rows()
             + self
                 .file_grid
@@ -189,6 +238,7 @@ pub(super) enum Hit {
     History(Option<usize>),
     File(CardKey),
     FileAction(CardKey, usize),
+    FileReference(CardKey),
     Composer,
     Attach,
     Send,
@@ -250,7 +300,11 @@ fn button_hit(hit: Hit) -> bool {
     hit.button().is_some()
         || matches!(
             hit,
-            Hit::Invite | Hit::Assign | Hit::PickerBody | Hit::PickerOption(_)
+            Hit::Invite
+                | Hit::Assign
+                | Hit::PickerBody
+                | Hit::PickerOption(_)
+                | Hit::FileReference(_)
         )
 }
 
@@ -1216,6 +1270,9 @@ impl Chat {
             if let Hit::FileAction(key, action) = hit {
                 return self.activate_file(key, action);
             }
+            if let Hit::FileReference(key) = hit {
+                return self.open_file_reference(key);
+            }
             if let Hit::PickerOption(index) = hit {
                 return self.choose_picker(index, read_only);
             }
@@ -1270,6 +1327,40 @@ impl Chat {
         effects.images.clear();
         effects.placements.clear();
         for &(rect, hit) in &paint.hits {
+            if let Hit::FileReference(target) = hit
+                && let Some(entries) = self.active.as_ref().map(|active| &active.history.entries)
+                && let Ok(index) = entries.binary_search_by_key(&target.sequence, Entry::sequence)
+            {
+                let reference = &entries[index].references[target.slot];
+                let state = ButtonState::at(
+                    rect,
+                    paint.button_pointer,
+                    paint.button_press == Some((rect, hit)),
+                );
+                let (face, role) = match reference.kind {
+                    AttachmentKind::Image => (FormControlFace::Action, Role::Accent),
+                    AttachmentKind::File => (FormControlFace::Neutral, Role::Info),
+                };
+                let graphical = place(effects, rect, state, face);
+                let button = reference.button();
+                match reference.kind {
+                    AttachmentKind::Image => button.paint(
+                        &mut paint.surface.frame,
+                        rect,
+                        theme.style(role),
+                        state,
+                        graphical,
+                    ),
+                    AttachmentKind::File => button.paint_with_ink(
+                        &mut paint.surface.frame,
+                        rect,
+                        theme.style(role),
+                        state,
+                        graphical,
+                    ),
+                }
+                continue;
+            }
             let Some((index, label)) = hit.button() else {
                 continue;
             };
@@ -3129,6 +3220,15 @@ fn paint_history(
         if upper >= lower {
             continue;
         }
+        paint.target(
+            Rect {
+                x: area.x,
+                y: area.y + (upper - start) as u16,
+                width: area.width,
+                height: (lower - upper) as u16,
+            },
+            Hit::History(Some(index)),
+        );
         let meta = &entry.message.message;
         let display_name = safe_text(&meta.author.display_name);
         let duplicate = duplicates.get(meta.author.display_name.as_str()) == Some(&None);
@@ -3285,6 +3385,20 @@ fn paint_history(
             }
             line += 1;
         }
+        for (slot, bounds) in entry.reference_grid.iter().enumerate() {
+            if let Some(y) = relative(line + usize::from(bounds.y)) {
+                let rect = row(x + bounds.x, y, bounds.width);
+                entry.references[slot].button().paint(
+                    &mut paint.surface.frame,
+                    rect,
+                    theme.style(Role::Info),
+                    ButtonState::Idle,
+                    false,
+                );
+                paint.target(rect, Hit::FileReference(CardKey { sequence, slot }));
+            }
+        }
+        line += entry.reference_rows();
         let first = upper.saturating_sub(line);
         let last = lower.saturating_sub(line).min(entry.layout.len());
         for offset in first..last {
@@ -3329,15 +3443,6 @@ fn paint_history(
                 });
             }
         }
-        paint.target(
-            Rect {
-                x: area.x,
-                y: area.y + (upper - start) as u16,
-                width: area.width,
-                height: (lower - upper) as u16,
-            },
-            Hit::History(Some(index)),
-        );
         for block in entry.layout.illustrations() {
             let image_line = line + block.rows.start;
             if image_line >= end || line + block.rows.end <= start {
@@ -3387,7 +3492,7 @@ fn paint_history(
                     x + bounds.x,
                     i32::from(area.y) + item_line as i32 - start as i32,
                     theme,
-                    graphics,
+                    graphics && !entry.inline_previews[slot],
                 );
             }
         }
@@ -3955,23 +4060,35 @@ mod tests {
         let first = file_hit(&wide, 1, 0);
         let second = file_hit(&wide, 1, 1);
         let third = file_hit(&wide, 1, 2);
-        assert_eq!((first.x, first.y), (x, y));
+        let last_reference = wide
+            .hits
+            .iter()
+            .filter_map(|(rect, hit)| match hit {
+                Hit::FileReference(CardKey { sequence: 1, .. }) => Some(rect.y),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        assert_eq!((first.x, first.y), (x, last_reference + 1));
         assert_eq!(second.y, first.y);
         assert!(second.x > first.x + first.width);
-        assert_eq!((third.x, third.y), (x, y + first.height));
+        assert_eq!((third.x, third.y), (x, first.y + first.height));
         assert!(file_hit(&wide, 2, 0).y > third.y + third.height);
         assert_eq!(wide.rendered, [1, 2]);
         assert!(wide.has_hit(Hit::FileAction(target, 0)));
 
         history.width = 46;
         history.height = 6;
+        let gutter = history_columns(history.width).1;
+        entries[0].wrap(history.width - gutter, false);
+        let clipped_start = entries[0].reference_rows() + 1;
         anchor = Some(Anchor {
             sequence: 1,
-            line: 1,
+            line: clipped_start,
         });
         let mut narrow = paint(&mut entries, history, anchor, wide.cards.focus);
-        let x = history.x + history_columns(history.width).1;
-        assert_eq!(narrow.start, 1);
+        let x = history.x + gutter;
+        assert_eq!(narrow.start, clipped_start);
         let first = file_hit(&narrow, 1, 0);
         let second = file_hit(&narrow, 1, 1);
         let third = file_hit(&narrow, 1, 2);
@@ -5777,7 +5894,7 @@ mod tests {
     fn inline_images_keep_attachment_authority_actions_and_following_prose() {
         let mut message = attachment_post(1, &["diagram.png", "report.pdf"]).message;
         message.attachments[0].file.as_mut().unwrap().mime_type = "image/png".into();
-        message.text = "Before\n\n![diagram 界](attachment:file-1-0)\n\nAfter".into();
+        message.text = "Before\n\n![diagram 界](attachment:file-1-0)\n\n![same image](attachment:file-1-0)\n\nAfter with [Image 1]".into();
         for graphics in [false, true] {
             for width in [24, 64] {
                 let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message.clone())]);
@@ -5840,6 +5957,27 @@ mod tests {
                     .iter()
                     .position(|line| line.contains("After"))
                     .unwrap();
+                let references: Vec<_> = paint
+                    .hits
+                    .iter()
+                    .filter_map(|&(rect, hit)| match hit {
+                        Hit::FileReference(key) => Some((rect, key.slot)),
+                        _ => None,
+                    })
+                    .collect();
+                for ((rect, slot), label) in references.iter().zip(["[Image 1]", "[File 2]"]) {
+                    assert!(usize::from(rect.y) < before);
+                    assert!(lines[usize::from(rect.y)].contains(label));
+                    assert_eq!(
+                        paint.hit(rect.x, rect.y),
+                        Some(Hit::FileReference(CardKey {
+                            sequence: 1,
+                            slot: *slot,
+                        }))
+                    );
+                }
+                assert_eq!(references.len(), 2);
+                assert!(paint.button_at((area.x, after as u16)).is_none());
                 assert!(after > before + markdown::Illustration::new(width, graphics).height());
                 let button = paint
                     .hits
@@ -5868,6 +6006,45 @@ mod tests {
         assert!(entry.layout.illustrations().is_empty());
         assert_eq!(entry.inline_files, [None]);
         assert!(entry.file_grid.is_empty());
+    }
+
+    #[test]
+    fn attachment_reference_opens_only_the_matching_post_slot() {
+        let mut chat = thread_with_posts(VecDeque::from([
+            attachment_post(1, &["first.pdf", "second.pdf"]),
+            attachment_post(2, &["unrelated.pdf", "other.pdf"]),
+        ]));
+        let mut renderer = AttachmentPaint::new(size());
+        renderer.paint(&mut chat);
+        let reference = |chat: &Chat, sequence| {
+            let (rect, _) = chat
+                .paint
+                .hits
+                .iter()
+                .find(|(_, hit)| *hit == Hit::FileReference(CardKey { sequence, slot: 1 }))
+                .unwrap();
+            (rect.x, rect.y)
+        };
+        let wanted = reference(&chat, 1);
+        let other = reference(&chat, 2);
+        chat.update_button_pointer(Some(wanted));
+        assert!(chat.press_button());
+        chat.update_button_pointer(Some(other));
+        assert!(matches!(
+            chat.release_button(false),
+            super::super::Effect::None
+        ));
+
+        chat.update_button_pointer(Some(wanted));
+        assert!(chat.press_button());
+        let super::super::Effect::Submit(
+            super::super::JobKind::File { .. },
+            super::super::Job::File(_, attachment, _, _),
+        ) = chat.release_button(false)
+        else {
+            panic!("reference didn't dispatch the posted file action");
+        };
+        assert_eq!(attachment.id.as_ref(), "file-1-1");
     }
 
     #[test]

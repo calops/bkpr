@@ -36,7 +36,7 @@ sys.dont_write_bytecode = True
 from PIL import Image
 from wcwidth import wcswidth
 
-from capture import Host, Session, native_process, objects, spawn_spec
+from capture import Host, Session, channel_body, native_process, objects, spawn_spec
 from provider import ScriptedProvider, native_harness, prepare_pi_profile, sanitize
 from runtime import (
     Changes, OwnedProcesses, digest, enter_namespace, native, private_environment,
@@ -247,10 +247,11 @@ def exchange(session: Session, providers: dict[str, ScriptedProvider], dirs: dic
         require(target["channel_id"] == channel_id and post["message"]["attachments"] == ids,
                 f"{sender} post did not commit the exact staged attachments")
         page = call(receiver, "channel_read", {"channel_id": channel_id, "message_id": target["reply_to"]})
+        exact_body = channel_body(page)
         require(page["reply_target"] == target and page["message"]["id"] == target["reply_to"]
                 and page["message"]["author"] == post["message"]["author"]
                 and page["message"]["author"]["kind"] == "agent"
-                and page["message"]["attachments"] == ids and page["text"] == POSTS[sender]
+                and page["message"]["attachments"] == ids and exact_body == POSTS[sender]
                 and page["next_offset"] is None and page["attachments"] == uploaded,
                 f"{receiver} did not receive the exact post and named attachment metadata")
         peer_session_id = results[receiver]["identity"]["session_id"]

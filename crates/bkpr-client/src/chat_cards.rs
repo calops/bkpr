@@ -381,12 +381,20 @@ impl Chat {
             })
     }
     pub(super) fn activate_file(&mut self, key: CardKey, action: usize) -> super::super::Effect {
-        let Some(active) = &self.active else {
-            return super::super::Effect::None;
-        };
         if !self.paint.has_hit(Hit::FileAction(key, action)) {
             return super::super::Effect::None;
         }
+        self.dispatch_file(key, action)
+    }
+
+    pub(super) fn open_file_reference(&mut self, key: CardKey) -> super::super::Effect {
+        self.dispatch_file(key, 1)
+    }
+
+    fn dispatch_file(&mut self, key: CardKey, action: usize) -> super::super::Effect {
+        let Some(active) = &self.active else {
+            return super::super::Effect::None;
+        };
         let Some(entry) = active
             .history
             .entries
