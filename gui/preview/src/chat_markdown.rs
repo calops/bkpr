@@ -35,6 +35,7 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
     let mut events = Parser::new_ext(body, options).into_offset_iter();
     let mut table_cells_left = TABLE_CELL_BUDGET;
+    let mut next_image_slot = 0i32;
     let mut end = 0;
     while let Some((event, outer)) = events.next() {
         let gap = blank_lines(&body[end..outer.start.max(end)]);
@@ -59,20 +60,25 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
                 let mut depth = 1;
                 let mut images: Vec<ParsedImage> = Vec::new();
                 let mut active_image: Option<(usize, ParsedImage)> = None;
+                let mut paragraph_depth = matches!(&tag, Tag::Paragraph).then_some(1);
                 for (event, range) in events.by_ref() {
                     match &event {
                         Event::Start(child) => {
-                            if matches!(&tag, Tag::Paragraph) && depth == 1 {
-                                if let Tag::Image { dest_url, .. } = child {
-                                    active_image = Some((
-                                        depth,
-                                        ParsedImage {
-                                            span: range.clone(),
-                                            alt: String::new(),
-                                            destination: dest_url.to_string(),
-                                        },
-                                    ));
-                                }
+                            if active_image.is_none()
+                                && paragraph_depth == Some(depth)
+                                && let Tag::Image { dest_url, .. } = child
+                            {
+                                active_image = Some((
+                                    depth,
+                                    ParsedImage {
+                                        span: range.clone(),
+                                        alt: String::new(),
+                                        destination: dest_url.to_string(),
+                                    },
+                                ));
+                            }
+                            if matches!(child, Tag::Paragraph) && paragraph_depth.is_none() {
+                                paragraph_depth = Some(depth + 1);
                             }
                             depth += 1;
                         }
@@ -96,6 +102,11 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
                                 if let Some((_, image)) = active_image.take() {
                                     images.push(image);
                                 }
+                            }
+                            if matches!(child_end, TagEnd::Paragraph)
+                                && paragraph_depth == Some(depth + 1)
+                            {
+                                paragraph_depth = None;
                             }
                         }
                         Event::Text(text) | Event::Code(text) => {
@@ -122,16 +133,18 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
                 }
                 if matches!(&tag, Tag::Paragraph) {
                     if let Some(blocks) = split_paragraph(body, &outer, &images, attachments) {
-                        let mut first = true;
-                        for block in blocks {
-                            result.push(ChatBlock {
-                                blank_lines: if first { gap } else { 0 },
-                                ..block
-                            });
-                            first = false;
-                        }
+                        push_split_blocks(&mut result, blocks, gap, &mut next_image_slot);
                         continue;
                     }
+                } else if let Some(blocks) = split_nested(
+                    body,
+                    &outer,
+                    &images,
+                    attachments,
+                    matches!(tag, Tag::BlockQuote(_)),
+                ) {
+                    push_split_blocks(&mut result, blocks, gap, &mut next_image_slot);
+                    continue;
                 }
                 let raw = &body[outer];
                 match tag {
@@ -172,6 +185,26 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
         });
     }
     result
+}
+
+fn push_split_blocks(
+    result: &mut Vec<ChatBlock>,
+    blocks: Vec<ChatBlock>,
+    gap: i32,
+    next_image_slot: &mut i32,
+) {
+    let mut first = true;
+    for mut block in blocks {
+        if block.kind == ChatBlockKind::Image {
+            block.image_slot = *next_image_slot;
+            *next_image_slot += 1;
+        }
+        result.push(ChatBlock {
+            blank_lines: if first { gap } else { 0 },
+            ..block
+        });
+        first = false;
+    }
 }
 
 fn table<'a>(
@@ -218,12 +251,11 @@ fn table<'a>(
     None
 }
 
-fn split_paragraph(
-    body: &str,
+fn resolved_images<'a>(
     outer: &Range<usize>,
-    images: &[ParsedImage],
-    attachments: &[ChatAttachment],
-) -> Option<Vec<ChatBlock>> {
+    images: &'a [ParsedImage],
+    attachments: &'a [ChatAttachment],
+) -> Vec<(&'a ParsedImage, &'a ChatAttachment)> {
     let mut resolved = Vec::new();
     for image in images {
         let Some(id) = image.destination.strip_prefix("attachment:") else {
@@ -243,10 +275,38 @@ fn split_paragraph(
         }
         resolved.push((image, attachment));
     }
+    resolved.sort_by_key(|(image, _)| image.span.start);
+    resolved
+}
+
+fn image_block(image: &ParsedImage, attachment: &ChatAttachment) -> ChatBlock {
+    let alt = image.alt.trim();
+    let label = if !alt.is_empty() {
+        alt.to_owned()
+    } else if !attachment.description.is_empty() {
+        attachment.description.to_string()
+    } else {
+        attachment.name.to_string()
+    };
+    ChatBlock {
+        kind: ChatBlockKind::Image,
+        attachment: attachment.id.clone(),
+        label: label.as_str().into(),
+        text: StyledText::from_plain_text(label.as_str()),
+        ..Default::default()
+    }
+}
+
+fn split_paragraph(
+    body: &str,
+    outer: &Range<usize>,
+    images: &[ParsedImage],
+    attachments: &[ChatAttachment],
+) -> Option<Vec<ChatBlock>> {
+    let resolved = resolved_images(outer, images, attachments);
     if resolved.is_empty() {
         return None;
     }
-    resolved.sort_by_key(|(image, _)| image.span.start);
     let mut blocks = Vec::new();
     let mut cursor = outer.start;
     for (image, attachment) in resolved {
@@ -260,21 +320,7 @@ fn split_paragraph(
                 ..Default::default()
             });
         }
-        let alt = image.alt.trim();
-        let label = if !alt.is_empty() {
-            alt.to_owned()
-        } else if !attachment.description.is_empty() {
-            attachment.description.to_string()
-        } else {
-            attachment.name.to_string()
-        };
-        blocks.push(ChatBlock {
-            kind: ChatBlockKind::Image,
-            attachment: attachment.id.clone(),
-            label: label.as_str().into(),
-            text: StyledText::from_plain_text(label.as_str()),
-            ..Default::default()
-        });
+        blocks.push(image_block(image, attachment));
         cursor = image.span.end;
     }
     let after = body[cursor..outer.end].trim_matches(['\r', '\n']);
@@ -284,6 +330,52 @@ fn split_paragraph(
             text: styled(after),
             ..Default::default()
         });
+    }
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+fn split_nested(
+    body: &str,
+    outer: &Range<usize>,
+    images: &[ParsedImage],
+    attachments: &[ChatAttachment],
+    quoted: bool,
+) -> Option<Vec<ChatBlock>> {
+    let resolved = resolved_images(outer, images, attachments);
+    if resolved.is_empty() {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut cursor = outer.start;
+    let text_block = |piece: &str| -> Option<ChatBlock> {
+        if quoted {
+            let cleaned = quote_body(piece);
+            let cleaned = cleaned.trim();
+            (!cleaned.is_empty()).then(|| ChatBlock {
+                kind: ChatBlockKind::Quote,
+                text: styled(cleaned),
+                ..Default::default()
+            })
+        } else {
+            let cleaned = piece.trim_matches(['\r', '\n']).trim();
+            (!cleaned.is_empty()).then(|| ChatBlock {
+                text: styled(cleaned),
+                ..Default::default()
+            })
+        }
+    };
+    for (image, attachment) in resolved {
+        if image.span.start < cursor {
+            continue;
+        }
+        if let Some(block) = text_block(&body[cursor..image.span.start]) {
+            blocks.push(block);
+        }
+        blocks.push(image_block(image, attachment));
+        cursor = image.span.end;
+    }
+    if let Some(block) = text_block(&body[cursor..outer.end]) {
+        blocks.push(block);
     }
     (!blocks.is_empty()).then_some(blocks)
 }
@@ -418,6 +510,28 @@ mod tests {
             "no unresolved or nested reference may become an image block"
         );
         assert_eq!(rendered.last().unwrap().kind, ChatBlockKind::Prose);
+    }
+
+    #[test]
+    fn nested_list_and_quote_images_resolve_with_distinct_slots() {
+        let attachments = [attachment("img-1", "Fallback", true)];
+        let body = "- before ![List alt](attachment:img-1) after\n\n> quote ![Quote alt](attachment:img-1)\n\n![Again](attachment:img-1)";
+        let rendered = blocks(body, &attachments);
+        let images: Vec<_> = rendered
+            .iter()
+            .filter(|block| block.kind == ChatBlockKind::Image)
+            .collect();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].label, "List alt");
+        assert_eq!(images[1].label, "Quote alt");
+        assert_eq!(images[2].label, "Again");
+        assert_eq!(
+            images
+                .iter()
+                .map(|block| block.image_slot)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]

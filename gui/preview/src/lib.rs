@@ -1114,14 +1114,7 @@ fn offline_window(comparison: bool, reference: bool) -> Result<AppWindow, slint:
     let app = AppWindow::new()?;
     app.global::<ChatFormatting>()
         .on_markdown(|body| chat_markdown(&body));
-    app.global::<ChatImages>()
-        .on_lookup(|_, _, _| ChatImageState {
-            image: Default::default(),
-            available: false,
-            busy: false,
-            failed: false,
-            status: "".into(),
-        });
+    app.global::<ChatImages>().on_resolve(|_, _, _| -1);
     let replay = std::rc::Rc::new(std::cell::RefCell::new(recording::Replay::new()));
     let last = replay.borrow().last_index();
     app.set_replay_last(last);

@@ -1131,6 +1131,7 @@ impl PaneBrowser {
             saving: true,
             ..Default::default()
         };
+        self.retire_attachment_preview_pin();
         self.view.set_chat_preview(pending.clone());
         let transfer = NEXT_TRANSFER.fetch_add(1, Ordering::Relaxed);
         observer.started(transfer, &name);
@@ -1223,7 +1224,7 @@ impl PaneBrowser {
     }
 
     pub(super) fn retain_reader(&self) {
-        self.pause_chat_images();
+        self.retain_chat_images();
         let anchor = self.reader_anchor();
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.retain_chat(anchor);
@@ -1232,13 +1233,13 @@ impl PaneBrowser {
 
     pub(super) fn pause_reader_watch(&self) -> bool {
         self.clear_attachment_preview();
+        self.view.set_chat_live(false);
         self.pause_chat_images();
         let mut borrowed = self.remotes.borrow_mut();
         let Some(catalog) = borrowed.selected_mut() else {
             return false;
         };
         self.view.set_chat_busy(false);
-        self.view.set_chat_live(false);
         self.view.set_chat_cached(catalog.chat.history.loaded);
         self.publish_composer(catalog);
         std::mem::take(&mut catalog.chat.watching)
@@ -1324,6 +1325,7 @@ impl PaneBrowser {
         self.view.set_chat_older(false);
         self.view.set_chat_newer(false);
         self.reset_chat_viewer_props();
+        self.clear_chat_image_projection();
     }
 
     fn open_workspace_chat(self: &Rc<Self>) {
@@ -1563,6 +1565,7 @@ impl PaneBrowser {
     }
 
     fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
+        self.publish_chat_image_projection();
         {
             let borrowed = self.remotes.borrow();
             let Some(catalog) = borrowed.selected() else {
@@ -1690,6 +1693,7 @@ impl PaneBrowser {
             return;
         };
         let chat = &mut catalog.chat;
+        images::fence_chat_images(&chat.images);
         let history = &mut chat.history;
         let (page, snapshot) = match update {
             ChannelUpdate::Snapshot(page) => (page, true),
@@ -1772,6 +1776,8 @@ impl PaneBrowser {
             self.view.set_chat_busy(false);
             self.publish_composer(catalog);
         }
+        drop(borrowed);
+        self.publish_chat_image_visit();
     }
 
     fn publish_history_controls(&self, history: &History) {
@@ -1825,6 +1831,7 @@ impl PaneBrowser {
                         let Some(chat) = borrowed.selected_mut().map(|c| &mut c.chat) else {
                             return;
                         };
+                        images::fence_chat_images(&chat.images);
                         let (publish, inserted) = match bound {
                             HistoryBound::Before(_) => {
                                 let inserted =
@@ -1847,6 +1854,8 @@ impl PaneBrowser {
                         if publish {
                             owner.publish_history(&chat.history, inserted);
                         }
+                        drop(borrowed);
+                        owner.publish_chat_image_visit();
                     }
                     Err(error) => {
                         owner.chat_failed(error, "History unavailable", Retry::History(direction));

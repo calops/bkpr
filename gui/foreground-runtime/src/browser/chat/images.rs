@@ -1,28 +1,31 @@
 //! Authorized chat image loading, bounded cache and viewer/preview projection.
 //!
 //! Transport authorization stays in the shared foreground transport: thumbnails
-//! use [`read_attachment_preview`] and full images use [`download_attachment`].
-//! Decode, validation and pixel conversion run on dedicated workers; Slint images
-//! are only constructed on the event thread.
+//! use [`read_attachment_preview`] and full images use the bounded original
+//! transfer helper. Decode, validation and pixel conversion run on dedicated
+//! workers; Slint images are only constructed on the event thread.
 
 use super::super::{Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
-    AttachmentId, ChannelEntry, PaneCatalog, download_attachment, read_attachment_preview,
+    AttachmentId, ChannelEntry, PaneCatalog, download_attachment_with_progress,
+    read_attachment_preview,
 };
 use bkpr_mobile_preview::{ChatImageState, ChatImages, ChatPreview};
 use bkpr_protocol::{PixelFormat, image_source::decode_png_rgba};
-use slint::{ComponentHandle as _, Image, Model as _, Rgba8Pixel, SharedPixelBuffer};
+use slint::{
+    ComponentHandle as _, Image, Model as _, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
+};
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io::{Read, Seek, SeekFrom},
     pin::Pin,
     rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -34,13 +37,13 @@ const MAX_DIMENSION: u32 = 4096;
 const MAX_DECODED_BYTES: usize = 48 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 64;
-const MAX_PENDING_JOBS: usize = 24;
+const MAX_PENDING_JOBS: usize = 4;
 const THUMBNAIL_DEADLINE: Duration = Duration::from_secs(30);
 const FULL_DEADLINE: Duration = Duration::from_secs(120);
 const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
 
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
-static NEXT_REVISION: AtomicI32 = AtomicI32::new(1);
+static NEXT_PROJECTION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
 /// Channel- and post-scoped image identity. Keys never cross an immutable post.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -61,6 +64,10 @@ impl Key {
 
     fn full(post: &str, attachment: &str) -> Self {
         Self::new(post, attachment, true)
+    }
+
+    fn lane(&self) -> usize {
+        usize::from(self.full)
     }
 }
 
@@ -236,10 +243,17 @@ struct Job {
     cancel: Cancellation,
     op: ImageOp,
     result: oneshot::Sender<ImageOutcome>,
+    explicit: bool,
+}
+
+struct Running {
+    cancel: Cancellation,
+    explicit: bool,
 }
 
 struct QueueState {
     jobs: VecDeque<Job>,
+    running: Option<Running>,
     closed: bool,
 }
 
@@ -253,6 +267,9 @@ impl LaneShared {
     fn close(&self) {
         let mut state = self.state.lock().expect("chat image queue");
         state.closed = true;
+        if let Some(running) = state.running.take() {
+            running.cancel.cancel();
+        }
         state.jobs.clear();
         self.ready.notify_all();
     }
@@ -268,6 +285,7 @@ impl Lane {
         let shared = Arc::new(LaneShared {
             state: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
+                running: None,
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -284,13 +302,44 @@ impl Lane {
     }
 
     fn push(&self, job: Job) -> Result<(), Job> {
-        let mut state = self.shared.state.lock().expect("chat image queue");
-        if state.closed || state.jobs.len() >= self.shared.capacity {
-            return Err(job);
-        }
-        state.jobs.push_back(job);
-        self.shared.ready.notify_one();
-        Ok(())
+        let mut dropped = Vec::new();
+        let result = {
+            let mut state = self.shared.state.lock().expect("chat image queue");
+            state.jobs.retain(|queued| !queued.cancel.is_cancelled());
+            if state.closed {
+                Err(job)
+            } else if job.explicit {
+                if let Some(running) = &state.running
+                    && !running.explicit
+                {
+                    running.cancel.cancel();
+                }
+                while state.jobs.len() >= self.shared.capacity {
+                    let Some(index) = state.jobs.iter().rposition(|queued| !queued.explicit) else {
+                        break;
+                    };
+                    if let Some(removed) = state.jobs.remove(index) {
+                        removed.cancel.cancel();
+                        dropped.push(removed);
+                    }
+                }
+                if state.jobs.len() >= self.shared.capacity {
+                    Err(job)
+                } else {
+                    state.jobs.push_front(job);
+                    self.shared.ready.notify_one();
+                    Ok(())
+                }
+            } else if state.jobs.len() >= self.shared.capacity {
+                Err(job)
+            } else {
+                state.jobs.push_back(job);
+                self.shared.ready.notify_one();
+                Ok(())
+            }
+        };
+        drop(dropped);
+        result
     }
 }
 
@@ -313,6 +362,10 @@ fn lane_loop(shared: Arc<LaneShared>) {
             let mut state = shared.state.lock().expect("chat image queue");
             loop {
                 if let Some(job) = state.jobs.pop_front() {
+                    state.running = Some(Running {
+                        cancel: job.cancel.clone(),
+                        explicit: job.explicit,
+                    });
                     break Some(job);
                 }
                 if state.closed {
@@ -322,8 +375,11 @@ fn lane_loop(shared: Arc<LaneShared>) {
             }
         };
         let Some(job) = job else { break };
-        let Job { cancel, op, result } = job;
+        let Job {
+            cancel, op, result, ..
+        } = job;
         if cancel.is_cancelled() {
+            shared.state.lock().expect("chat image queue").running = None;
             continue;
         }
         let future = op();
@@ -335,6 +391,7 @@ fn lane_loop(shared: Arc<LaneShared>) {
             }
         });
         let _ = result.send(outcome);
+        shared.state.lock().expect("chat image queue").running = None;
     }
 }
 
@@ -343,6 +400,7 @@ struct StartRequest {
     key: Key,
     attempt: u64,
     cancel: Cancellation,
+    explicit: bool,
 }
 
 enum State {
@@ -355,11 +413,17 @@ enum State {
 
 struct Slot {
     state: State,
-    visible: bool,
+    visible: HashSet<i32>,
     last_used: u64,
 }
 
-#[derive(Default)]
+struct InFlight {
+    key: Key,
+    attempt: u64,
+    #[allow(dead_code)]
+    explicit: bool,
+}
+
 struct Store {
     slots: HashMap<Key, Slot>,
     preview: Option<Key>,
@@ -367,6 +431,25 @@ struct Store {
     tick: u64,
     total_bytes: usize,
     ready_count: usize,
+    visit: i32,
+    dirty: Vec<Key>,
+    in_flight: [Option<InFlight>; 2],
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+            preview: None,
+            viewer: None,
+            tick: 0,
+            total_bytes: 0,
+            ready_count: 0,
+            visit: 0,
+            dirty: Vec::new(),
+            in_flight: [None, None],
+        }
+    }
 }
 
 impl Drop for Store {
@@ -402,42 +485,293 @@ impl Store {
         }
     }
 
-    fn pinned(&self, key: &Key) -> bool {
-        self.preview.as_ref() == Some(key)
-            || self.viewer.as_ref() == Some(key)
-            || self.slots.get(key).is_some_and(|slot| slot.visible)
+    fn roles_explicit(&self, key: &Key) -> bool {
+        self.preview.as_ref() == Some(key) || self.viewer.as_ref() == Some(key)
     }
 
     fn wanted(&self, key: &Key) -> bool {
-        self.preview.as_ref() == Some(key)
-            || self.viewer.as_ref() == Some(key)
-            || self.slots.get(key).is_some_and(|slot| slot.visible)
+        self.roles_explicit(key)
+            || self
+                .slots
+                .get(key)
+                .is_some_and(|slot| !slot.visible.is_empty())
     }
 
-    fn begin_load(&mut self, key: &Key) -> Option<StartRequest> {
-        let slot = self.slots.get_mut(key)?;
-        let can_start = matches!(&slot.state, State::Idle)
-            || matches!(
-                &slot.state,
-                State::Failed {
-                    permanent: false,
-                    ..
+    fn pinned(&self, key: &Key) -> bool {
+        self.wanted(key)
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn mark(&mut self, key: &Key) {
+        if !self.dirty.iter().any(|dirty| dirty == key) {
+            self.dirty.push(key.clone());
+        }
+    }
+
+    fn take_updates(&mut self) -> Vec<(Key, ChatImageState)> {
+        std::mem::take(&mut self.dirty)
+            .into_iter()
+            .map(|key| {
+                let state = self.state(&key);
+                (key, state)
+            })
+            .collect()
+    }
+
+    fn remove_slot(&mut self, key: &Key) -> bool {
+        let Some(slot) = self.slots.remove(key) else {
+            return false;
+        };
+        match slot.state {
+            State::Ready { bytes, .. } => {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes);
+                self.ready_count = self.ready_count.saturating_sub(1);
+            }
+            State::Loading { cancel, attempt } => {
+                cancel.cancel();
+                let lane = key.lane();
+                if self.in_flight[lane]
+                    .as_ref()
+                    .is_some_and(|running| running.key == *key && running.attempt == attempt)
+                {
+                    self.in_flight[lane] = None;
                 }
-            );
+            }
+            State::Idle | State::Empty | State::Failed { .. } => {}
+        }
+        self.mark(key);
+        true
+    }
+
+    fn cancel_loading_to_idle(&mut self, key: &Key) -> bool {
+        let changed = if let Some(slot) = self.slots.get_mut(key) {
+            if matches!(&slot.state, State::Loading { .. }) {
+                let State::Loading { cancel, .. } = std::mem::replace(&mut slot.state, State::Idle)
+                else {
+                    unreachable!();
+                };
+                cancel.cancel();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let lane = key.lane();
+            if self.in_flight[lane]
+                .as_ref()
+                .is_some_and(|running| running.key == *key)
+            {
+                self.in_flight[lane] = None;
+            }
+            self.mark(key);
+        }
+        changed
+    }
+
+    fn evict_slot(&mut self, keep: &Key, stage: u8) -> bool {
+        let mut victim: Option<(u64, Key)> = None;
+        for (key, slot) in &self.slots {
+            if key == keep {
+                continue;
+            }
+            let ready = matches!(&slot.state, State::Ready { .. });
+            let loading = matches!(&slot.state, State::Loading { .. });
+            let pinned = self.pinned(key);
+            let matches_stage = match stage {
+                0 => !ready && !loading && !pinned,
+                1 => ready && !pinned,
+                2 => !ready && !loading,
+                3 => ready,
+                _ => false,
+            };
+            if !matches_stage {
+                continue;
+            }
+            let candidate = (slot.last_used, key.clone());
+            if victim.as_ref().is_none_or(|current| {
+                candidate.0 < current.0
+                    || (candidate.0 == current.0 && candidate.1.post < current.1.post)
+                    || (candidate.0 == current.0
+                        && candidate.1.post == current.1.post
+                        && candidate.1.attachment < current.1.attachment)
+            }) {
+                victim = Some(candidate);
+            }
+        }
+        let Some((_, victim)) = victim else {
+            return false;
+        };
+        self.remove_slot(&victim)
+    }
+
+    fn ensure_slot_capacity(&mut self, keep: &Key) -> bool {
+        while self.slots.len() >= MAX_CACHE_ENTRIES {
+            let mut evicted = false;
+            for stage in 0..=3 {
+                if self.evict_slot(keep, stage) {
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn enforce_slot_bound(&mut self, keep: &Key) {
+        while self.slots.len() > MAX_CACHE_ENTRIES {
+            let mut evicted = false;
+            for stage in 0..=3 {
+                if self.evict_slot(keep, stage) {
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                break;
+            }
+        }
+    }
+
+    fn evict_ready(&mut self, keep: &Key) {
+        while self.total_bytes > MAX_CACHE_BYTES || self.ready_count > MAX_CACHE_ENTRIES {
+            if !self.evict_slot(keep, 1) {
+                break;
+            }
+        }
+    }
+
+    fn ensure_slot(&mut self, key: &Key) -> bool {
+        if self.slots.contains_key(key) {
+            return true;
+        }
+        if !self.ensure_slot_capacity(key) {
+            return false;
+        }
+        let tick = self.next_tick();
+        self.slots.insert(
+            key.clone(),
+            Slot {
+                state: State::Idle,
+                visible: HashSet::new(),
+                last_used: tick,
+            },
+        );
+        self.mark(key);
+        true
+    }
+
+    fn begin_request(&mut self, key: &Key) -> Option<StartRequest> {
+        let lane = key.lane();
+        if self.in_flight[lane].is_some() {
+            return None;
+        }
+        let can_start = self.slots.get(key).is_some_and(|slot| {
+            matches!(&slot.state, State::Idle)
+                || matches!(
+                    &slot.state,
+                    State::Failed {
+                        permanent: false,
+                        ..
+                    }
+                )
+        });
         if !can_start {
             return None;
         }
         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let cancel = Cancellation::new();
+        let explicit = self.roles_explicit(key);
+        let tick = self.next_tick();
+        let slot = self.slots.get_mut(key)?;
         slot.state = State::Loading {
             attempt,
             cancel: cancel.clone(),
         };
+        slot.last_used = tick;
+        self.in_flight[lane] = Some(InFlight {
+            key: key.clone(),
+            attempt,
+            explicit,
+        });
+        self.mark(key);
         Some(StartRequest {
             key: key.clone(),
             attempt,
             cancel,
+            explicit,
         })
+    }
+
+    fn pump(&mut self) -> Vec<StartRequest> {
+        let mut requests = Vec::new();
+        for full in [true, false] {
+            let lane = usize::from(full);
+            if self.in_flight[lane].is_some() {
+                continue;
+            }
+            let mut chosen: Option<(u8, u64, Key)> = None;
+            for (key, slot) in &self.slots {
+                if key.full != full {
+                    continue;
+                }
+                let startable = matches!(&slot.state, State::Idle)
+                    || matches!(
+                        &slot.state,
+                        State::Failed {
+                            permanent: false,
+                            ..
+                        }
+                    );
+                if !startable || !self.wanted(key) {
+                    continue;
+                }
+                let priority = if self.roles_explicit(key) { 0 } else { 1 };
+                let candidate = (priority, slot.last_used, key.clone());
+                let better = match &chosen {
+                    None => true,
+                    Some(current) => {
+                        candidate.0 < current.0
+                            || (candidate.0 == current.0 && candidate.1 < current.1)
+                            || (candidate.0 == current.0
+                                && candidate.1 == current.1
+                                && (candidate.2.post < current.2.post
+                                    || (candidate.2.post == current.2.post
+                                        && candidate.2.attachment < current.2.attachment)))
+                    }
+                };
+                if better {
+                    chosen = Some(candidate);
+                }
+            }
+            if let Some((_, _, key)) = chosen
+                && let Some(request) = self.begin_request(&key)
+            {
+                requests.push(request);
+            }
+        }
+        requests
+    }
+
+    fn cancel_current_lane_background(&mut self, lane: usize) {
+        let Some(inflight) = self.in_flight[lane].take() else {
+            return;
+        };
+        if self.roles_explicit(&inflight.key) {
+            self.in_flight[lane] = Some(inflight);
+            return;
+        }
+        self.cancel_loading_to_idle(&inflight.key);
+        self.in_flight[lane] = None;
     }
 
     fn cancel_if_unwanted(&mut self, key: &Key) -> bool {
@@ -448,137 +782,141 @@ impl Store {
             .slots
             .get(key)
             .is_some_and(|slot| matches!(&slot.state, State::Loading { .. } | State::Idle));
-        if !remove {
-            return false;
-        }
-        if let Some(slot) = self.slots.remove(key) {
-            if let State::Loading { cancel, .. } = slot.state {
-                cancel.cancel();
-            }
-            true
-        } else {
-            false
-        }
+        remove && self.remove_slot(key)
     }
 
-    fn set_visible(&mut self, key: &Key, visible: bool) -> (bool, Vec<StartRequest>) {
+    fn set_visible(
+        &mut self,
+        key: &Key,
+        occurrence: i32,
+        visible: bool,
+        visit: i32,
+    ) -> Vec<StartRequest> {
+        if visit != self.visit {
+            return Vec::new();
+        }
         if visible {
-            if !self.slots.contains_key(key) {
-                self.slots.insert(
-                    key.clone(),
-                    Slot {
-                        state: State::Idle,
-                        visible: true,
-                        last_used: 0,
-                    },
-                );
-            } else if let Some(slot) = self.slots.get_mut(key) {
-                slot.visible = true;
+            if !self.slots.contains_key(key) && !self.ensure_slot(key) {
+                return Vec::new();
             }
-            let request = self.begin_load(key);
-            let changed = request.is_some();
-            (changed, request.into_iter().collect())
-        } else {
-            let pinned = self.preview.as_ref() == Some(key) || self.viewer.as_ref() == Some(key);
-            let mut remove = false;
             if let Some(slot) = self.slots.get_mut(key) {
-                slot.visible = false;
-                remove = matches!(&slot.state, State::Loading { .. } | State::Idle) && !pinned;
+                slot.visible.insert(occurrence);
             }
+        } else {
+            let explicit = self.roles_explicit(key);
+            let remove = if let Some(slot) = self.slots.get_mut(key) {
+                slot.visible.remove(&occurrence);
+                slot.visible.is_empty()
+                    && !explicit
+                    && matches!(&slot.state, State::Loading { .. } | State::Idle)
+            } else {
+                false
+            };
             if remove {
-                if let Some(slot) = self.slots.remove(key) {
-                    if let State::Loading { cancel, .. } = slot.state {
-                        cancel.cancel();
-                    }
-                    return (true, Vec::new());
-                }
+                self.remove_slot(key);
             }
-            (false, Vec::new())
         }
+        self.pump()
     }
 
-    fn set_preview(&mut self, key: Option<Key>) -> (bool, Vec<StartRequest>) {
-        let mut changed = false;
-        let mut requests = Vec::new();
+    fn set_preview(&mut self, key: Option<Key>) -> Vec<StartRequest> {
+        self.change_preview(key, true)
+    }
+
+    fn clear_preview_pin(&mut self) {
+        let _ = self.change_preview(None, false);
+    }
+
+    fn change_preview(&mut self, key: Option<Key>, pump: bool) -> Vec<StartRequest> {
         let old = self.preview.take();
-        if old != key {
-            if let Some(old_key) = old {
-                changed |= self.cancel_if_unwanted(&old_key);
-            }
-            self.preview = key.clone();
-            if let Some(key) = key {
-                self.slots.entry(key.clone()).or_insert_with(|| Slot {
-                    state: State::Idle,
-                    visible: false,
-                    last_used: 0,
-                });
-                if let Some(request) = self.begin_load(&key) {
-                    changed = true;
-                    requests.push(request);
-                }
-            }
-        } else {
+        if old == key {
             self.preview = old;
+            return Vec::new();
         }
-        (changed, requests)
+        self.preview = key.clone();
+        if let Some(old_key) = old {
+            self.cancel_if_unwanted(&old_key);
+        }
+        if let Some(key) = &key {
+            if !self.ensure_slot(key) {
+                self.preview = None;
+                return if pump { self.pump() } else { Vec::new() };
+            }
+            self.cancel_current_lane_background(key.lane());
+        }
+        if pump { self.pump() } else { Vec::new() }
     }
 
-    fn set_viewer(&mut self, key: Option<Key>) -> (bool, Vec<StartRequest>) {
-        let mut changed = false;
-        let mut requests = Vec::new();
+    fn set_viewer(&mut self, key: Option<Key>) -> Vec<StartRequest> {
         let old = self.viewer.take();
-        if old != key {
-            if let Some(old_key) = old {
-                changed |= self.cancel_if_unwanted(&old_key);
-            }
-            self.viewer = key.clone();
-            if let Some(key) = key {
-                self.slots.entry(key.clone()).or_insert_with(|| Slot {
-                    state: State::Idle,
-                    visible: false,
-                    last_used: 0,
-                });
-                if let Some(request) = self.begin_load(&key) {
-                    changed = true;
-                    requests.push(request);
-                }
-            }
-        } else {
+        if old == key {
             self.viewer = old;
+            return Vec::new();
         }
-        (changed, requests)
+        self.viewer = key.clone();
+        if let Some(old_key) = old {
+            self.cancel_if_unwanted(&old_key);
+        }
+        if let Some(key) = &key {
+            if !self.ensure_slot(key) {
+                self.viewer = None;
+                return self.pump();
+            }
+            self.cancel_current_lane_background(key.lane());
+        }
+        self.pump()
     }
 
-    fn pause_loading(&mut self) -> bool {
+    fn fence_views(&mut self) -> bool {
+        self.visit = self.visit.wrapping_add(1);
+        let keys: Vec<Key> = self.slots.keys().cloned().collect();
         let mut changed = false;
-        for slot in self.slots.values_mut() {
-            if matches!(&slot.state, State::Loading { .. }) {
-                let state = std::mem::replace(&mut slot.state, State::Idle);
-                if let State::Loading { cancel, .. } = state {
-                    cancel.cancel();
-                }
-                changed = true;
+        for key in keys {
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.visible.clear();
+            }
+            if !self.roles_explicit(&key) {
+                changed |= self.cancel_loading_to_idle(&key);
             }
         }
         changed
     }
 
-    fn start_wanted(&mut self) -> (bool, Vec<StartRequest>) {
-        let keys: Vec<_> = self
-            .slots
-            .keys()
-            .filter(|key| self.wanted(key))
-            .cloned()
-            .collect();
+    fn pause_loading(&mut self) -> bool {
+        self.visit = self.visit.wrapping_add(1);
+        let keys: Vec<Key> = self.slots.keys().cloned().collect();
         let mut changed = false;
-        let mut requests = Vec::new();
         for key in keys {
-            if let Some(request) = self.begin_load(&key) {
-                changed = true;
-                requests.push(request);
+            if let Some(slot) = self.slots.get_mut(&key) {
+                slot.visible.clear();
             }
+            changed |= self.cancel_loading_to_idle(&key);
         }
-        (changed, requests)
+        for lane in &mut self.in_flight {
+            *lane = None;
+        }
+        changed
+    }
+
+    fn retain(&mut self) -> bool {
+        let changed = self.preview.is_some() || self.viewer.is_some();
+        self.preview = None;
+        self.viewer = None;
+        changed | self.pause_loading()
+    }
+
+    fn start_wanted(&mut self) -> Vec<StartRequest> {
+        self.pump()
+    }
+
+    fn abort_request(&mut self, request: &StartRequest) -> Vec<StartRequest> {
+        let matches = self.slots.get(&request.key).is_some_and(|slot| {
+            matches!(&slot.state, State::Loading { attempt, .. } if *attempt == request.attempt)
+        });
+        if matches {
+            self.remove_slot(&request.key);
+        }
+        self.pump()
     }
 
     fn clear(&mut self) -> bool {
@@ -596,87 +934,88 @@ impl Store {
         self.viewer = None;
         self.total_bytes = 0;
         self.ready_count = 0;
+        self.in_flight = [None, None];
+        self.dirty.clear();
+        self.visit = self.visit.wrapping_add(1);
         changed
-    }
-
-    fn evict(&mut self, keep: &Key) {
-        loop {
-            if self.total_bytes <= MAX_CACHE_BYTES && self.ready_count <= MAX_CACHE_ENTRIES {
-                break;
-            }
-            let mut victim: Option<(u64, Key)> = None;
-            for (key, slot) in self.slots.iter() {
-                if key == keep || !matches!(&slot.state, State::Ready { .. }) || self.pinned(key) {
-                    continue;
-                }
-                let candidate = (slot.last_used, key.clone());
-                if victim.as_ref().is_none_or(|(tick, _)| candidate.0 < *tick) {
-                    victim = Some(candidate);
-                }
-            }
-            let Some((_, victim)) = victim else { break };
-            if let Some(slot) = self.slots.remove(&victim) {
-                if let State::Ready { bytes, .. } = slot.state {
-                    self.total_bytes = self.total_bytes.saturating_sub(bytes);
-                    self.ready_count = self.ready_count.saturating_sub(1);
-                }
-            }
-        }
     }
 
     fn finish(
         &mut self,
         key: &Key,
         attempt: u64,
-        outcome: Result<Option<(Image, usize)>, LoadError>,
-    ) -> (bool, Option<ChatImageState>) {
-        let current = self.slots.get(key).is_some_and(|slot| {
+        outcome: ImageOutcome,
+    ) -> (bool, Vec<StartRequest>) {
+        let lane = key.lane();
+        if self.in_flight[lane]
+            .as_ref()
+            .is_some_and(|running| running.key == *key && running.attempt == attempt)
+        {
+            self.in_flight[lane] = None;
+        }
+        let matches = self.slots.get(key).is_some_and(|slot| {
             matches!(&slot.state, State::Loading { attempt: running, .. } if *running == attempt)
         });
-        if !current {
-            return (false, None);
-        }
-        match outcome {
-            Ok(Some((image, bytes))) => {
-                self.tick = self.tick.wrapping_add(1);
-                self.total_bytes = self.total_bytes.saturating_add(bytes);
-                self.ready_count += 1;
-                if let Some(slot) = self.slots.get_mut(key) {
-                    slot.last_used = self.tick;
-                    slot.state = State::Ready { image, bytes };
-                }
-                self.evict(key);
-                if self.total_bytes > MAX_CACHE_BYTES || self.ready_count > MAX_CACHE_ENTRIES {
+        if matches {
+            match outcome {
+                Ok(Some((image, bytes))) => {
+                    let tick = self.next_tick();
+                    self.total_bytes = self.total_bytes.saturating_add(bytes);
+                    self.ready_count += 1;
                     if let Some(slot) = self.slots.get_mut(key) {
-                        if let State::Ready { bytes, .. } =
-                            std::mem::replace(&mut slot.state, State::Idle)
-                        {
+                        slot.last_used = tick;
+                        slot.state = State::Ready { image, bytes };
+                    }
+                    self.mark(key);
+                    self.evict_ready(key);
+                    if self.total_bytes > MAX_CACHE_BYTES || self.ready_count > MAX_CACHE_ENTRIES {
+                        let rejected = if let Some(slot) = self.slots.get_mut(key) {
+                            if let State::Ready { bytes, .. } = std::mem::replace(
+                                &mut slot.state,
+                                State::Failed {
+                                    status:
+                                        "Image memory is full; close another image and try again."
+                                            .into(),
+                                    permanent: false,
+                                },
+                            ) {
+                                Some(bytes)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(bytes) = rejected {
                             self.total_bytes = self.total_bytes.saturating_sub(bytes);
                             self.ready_count = self.ready_count.saturating_sub(1);
                         }
-                        slot.state = State::Failed {
-                            status: "Image memory is full; close another image and try again."
-                                .into(),
-                            permanent: false,
-                        };
+                        self.mark(key);
                     }
                 }
-            }
-            Ok(None) => {
-                if let Some(slot) = self.slots.get_mut(key) {
-                    slot.state = State::Empty;
+                Ok(None) => {
+                    let tick = self.next_tick();
+                    if let Some(slot) = self.slots.get_mut(key) {
+                        slot.last_used = tick;
+                        slot.state = State::Empty;
+                    }
+                    self.mark(key);
                 }
-            }
-            Err(error) => {
-                if let Some(slot) = self.slots.get_mut(key) {
-                    slot.state = State::Failed {
-                        status: error.status,
-                        permanent: error.permanent,
-                    };
+                Err(error) => {
+                    let tick = self.next_tick();
+                    if let Some(slot) = self.slots.get_mut(key) {
+                        slot.last_used = tick;
+                        slot.state = State::Failed {
+                            status: error.status,
+                            permanent: error.permanent,
+                        };
+                    }
+                    self.mark(key);
                 }
             }
         }
-        (true, Some(self.state(key)))
+        self.enforce_slot_bound(key);
+        (matches, self.pump())
     }
 }
 
@@ -686,7 +1025,7 @@ fn full_operation(target: ImageTarget) -> ImageOp {
             let file = tempfile::tempfile().map_err(|error| {
                 LoadError::transient(format!("Could not prepare image file: {error}"))
             })?;
-            let downloaded = download_attachment(
+            let downloaded = download_attachment_with_progress(
                 &target.endpoint.config,
                 &target.endpoint.pin,
                 &target.endpoint.identity,
@@ -695,6 +1034,8 @@ fn full_operation(target: ImageTarget) -> ImageOp {
                 AttachmentId(target.attachment.clone()),
                 file,
                 FULL_DEADLINE,
+                MAX_SOURCE_BYTES,
+                |_, _| {},
             )
             .await
             .map_err(|error| LoadError::transient(format!("Could not load image: {error:#}")))?;
@@ -751,6 +1092,8 @@ fn thumbnail_operation(target: ImageTarget) -> ImageOp {
 /// Per-channel image cache and workers. Dropped with the active or retained chat visit.
 pub(super) struct Images {
     store: RefCell<Store>,
+    model: Rc<VecModel<ChatImageState>>,
+    rows: RefCell<HashMap<Key, usize>>,
     thumb: RefCell<Option<Lane>>,
     full: RefCell<Option<Lane>>,
 }
@@ -759,6 +1102,8 @@ impl Default for Images {
     fn default() -> Self {
         Self {
             store: RefCell::new(Store::default()),
+            model: Rc::new(VecModel::from(Vec::new())),
+            rows: RefCell::new(HashMap::new()),
             thumb: RefCell::new(None),
             full: RefCell::new(None),
         }
@@ -766,41 +1111,122 @@ impl Default for Images {
 }
 
 impl Images {
-    pub(super) fn state(&self, post: &str, attachment: &str, full: bool) -> ChatImageState {
-        self.store.borrow().state(&Key::new(post, attachment, full))
+    pub(super) fn resolve(&self, post: &str, attachment: &str, full: bool) -> i32 {
+        let key = Key::new(post, attachment, full);
+        if let Some(&index) = self.rows.borrow().get(&key) {
+            return i32::try_from(index).unwrap_or(-1);
+        }
+        let state = self.store.borrow().state(&key);
+        let index = self.model.row_count();
+        self.model.push(state);
+        self.rows.borrow_mut().insert(key, index);
+        i32::try_from(index).unwrap_or(-1)
     }
 
-    pub(super) fn set_visible(&self, key: Key, visible: bool) -> (bool, Vec<StartRequest>) {
-        self.store.borrow_mut().set_visible(&key, visible)
+    pub(super) fn model(&self) -> ModelRc<ChatImageState> {
+        ModelRc::new(self.model.clone())
     }
 
-    pub(super) fn set_preview(&self, key: Option<Key>) -> (bool, Vec<StartRequest>) {
-        self.store.borrow_mut().set_preview(key)
+    pub(super) fn visit(&self) -> i32 {
+        self.store.borrow().visit
     }
 
-    pub(super) fn set_viewer(&self, key: Option<Key>) -> (bool, Vec<StartRequest>) {
-        self.store.borrow_mut().set_viewer(key)
+    fn flush(&self) {
+        let updates = self.store.borrow_mut().take_updates();
+        if updates.is_empty() {
+            return;
+        }
+        let rows = self.rows.borrow();
+        for (key, state) in updates {
+            if let Some(&index) = rows.get(&key) {
+                self.model.set_row_data(index, state);
+            }
+        }
+    }
+
+    pub(super) fn state(&self, key: &Key) -> ChatImageState {
+        self.store.borrow().state(key)
+    }
+
+    pub(super) fn set_visible(
+        &self,
+        key: Key,
+        occurrence: i32,
+        visible: bool,
+        visit: i32,
+    ) -> Vec<StartRequest> {
+        let requests = self
+            .store
+            .borrow_mut()
+            .set_visible(&key, occurrence, visible, visit);
+        self.flush();
+        requests
+    }
+
+    pub(super) fn set_preview(&self, key: Option<Key>) -> Vec<StartRequest> {
+        let requests = self.store.borrow_mut().set_preview(key);
+        self.flush();
+        requests
+    }
+
+    pub(super) fn clear_preview_pin(&self) {
+        self.store.borrow_mut().clear_preview_pin();
+        self.flush();
+    }
+
+    pub(super) fn set_viewer(&self, key: Option<Key>) -> Vec<StartRequest> {
+        let requests = self.store.borrow_mut().set_viewer(key);
+        self.flush();
+        requests
+    }
+
+    pub(super) fn fence_views(&self) -> Vec<StartRequest> {
+        self.store.borrow_mut().fence_views();
+        self.flush();
+        Vec::new()
     }
 
     pub(super) fn pause_loading(&self) -> bool {
-        self.store.borrow_mut().pause_loading()
+        let changed = self.store.borrow_mut().pause_loading();
+        self.flush();
+        changed
     }
 
-    pub(super) fn start_wanted(&self) -> (bool, Vec<StartRequest>) {
-        self.store.borrow_mut().start_wanted()
+    pub(super) fn retain(&self) -> bool {
+        let changed = self.store.borrow_mut().retain();
+        self.flush();
+        changed
+    }
+
+    pub(super) fn start_wanted(&self) -> Vec<StartRequest> {
+        let requests = self.store.borrow_mut().start_wanted();
+        self.flush();
+        requests
+    }
+
+    pub(super) fn abort_request(&self, request: &StartRequest) -> Vec<StartRequest> {
+        let requests = self.store.borrow_mut().abort_request(request);
+        self.flush();
+        requests
     }
 
     pub(super) fn clear(&self) -> bool {
-        self.store.borrow_mut().clear()
+        let changed = self.store.borrow_mut().clear();
+        self.rows.borrow_mut().clear();
+        self.model.set_vec(Vec::<ChatImageState>::new());
+        changed
     }
 
     pub(super) fn finish(
         &self,
         key: &Key,
         attempt: u64,
-        outcome: Result<Option<(Image, usize)>, LoadError>,
-    ) -> (bool, Option<ChatImageState>) {
-        self.store.borrow_mut().finish(key, attempt, outcome)
+        outcome: ImageOutcome,
+    ) -> (Option<ChatImageState>, Vec<StartRequest>) {
+        let (applied, requests) = self.store.borrow_mut().finish(key, attempt, outcome);
+        self.flush();
+        let state = applied.then(|| self.state(key));
+        (state, requests)
     }
 
     fn submit(
@@ -813,6 +1239,7 @@ impl Images {
             cancel: request.cancel,
             op,
             result,
+            explicit: request.explicit,
         };
         let lane_cell = if request.key.full {
             &self.full
@@ -835,32 +1262,38 @@ impl Images {
     }
 }
 
+pub(super) fn fence_chat_images(images: &Images) {
+    let _ = images.fence_views();
+}
+
 impl PaneBrowser {
     pub(super) fn bind_chat_images(owner: &Rc<Self>) {
         let weak = Rc::downgrade(owner);
         owner
             .view
             .global::<ChatImages>()
-            .on_lookup(move |post, attachment, full| {
-                weak.upgrade().map_or_else(empty_image_state, |owner| {
-                    owner.chat_image_state(post.as_str(), attachment.as_str(), full)
+            .on_resolve(move |post, attachment, full| {
+                weak.upgrade().map_or(-1, |owner| {
+                    owner.chat_image_resolve(post.as_str(), attachment.as_str(), full)
                 })
             });
 
         let weak = Rc::downgrade(owner);
-        owner
-            .view
-            .on_chat_image_visible(move |channel, post, attachment, full, visible| {
+        owner.view.on_chat_image_visible(
+            move |channel, post, attachment, full, occurrence, visit, visible| {
                 if let Some(owner) = weak.upgrade() {
                     owner.chat_image_visible(
                         channel.as_str(),
                         post.as_str(),
                         attachment.as_str(),
                         full,
+                        occurrence,
+                        visit,
                         visible,
                     );
                 }
-            });
+            },
+        );
 
         let weak = Rc::downgrade(owner);
         owner
@@ -884,17 +1317,57 @@ impl PaneBrowser {
                 owner.finish_chat_image_close();
             }
         });
+
+        owner.clear_chat_image_projection();
     }
 
-    fn chat_image_state(&self, post: &str, attachment: &str, full: bool) -> ChatImageState {
-        let Ok(remotes) = self.remotes.try_borrow() else {
-            return empty_image_state();
+    pub(super) fn clear_chat_image_projection(&self) {
+        let global = self.view.global::<ChatImages>();
+        global.set_states(ModelRc::new(VecModel::from(Vec::<ChatImageState>::new())));
+        global.set_visit(0);
+        global.set_projection(NEXT_PROJECTION.fetch_add(1, Ordering::Relaxed));
+    }
+
+    pub(crate) fn publish_chat_image_projection(&self) {
+        let projection = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            remotes
+                .selected()
+                .map(|catalog| (catalog.chat.images.model(), catalog.chat.images.visit()))
         };
-        remotes
-            .selected()
-            .map_or_else(empty_image_state, |catalog| {
-                catalog.chat.images.state(post, attachment, full)
-            })
+        let global = self.view.global::<ChatImages>();
+        if let Some((states, visit)) = projection {
+            global.set_states(states);
+            global.set_visit(visit);
+            global.set_projection(NEXT_PROJECTION.fetch_add(1, Ordering::Relaxed));
+        } else {
+            self.clear_chat_image_projection();
+        }
+    }
+
+    pub(super) fn publish_chat_image_visit(&self) {
+        let visit = {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            remotes
+                .selected()
+                .map(|catalog| catalog.chat.images.visit())
+        };
+        if let Some(visit) = visit {
+            self.view.global::<ChatImages>().set_visit(visit);
+        }
+    }
+
+    fn chat_image_resolve(&self, post: &str, attachment: &str, full: bool) -> i32 {
+        let Ok(remotes) = self.remotes.try_borrow() else {
+            return -1;
+        };
+        remotes.selected().map_or(-1, |catalog| {
+            catalog.chat.images.resolve(post, attachment, full)
+        })
     }
 
     fn channel_is_current(&self, channel: &str) -> bool {
@@ -907,11 +1380,6 @@ impl PaneBrowser {
             .is_some_and(|selected| selected.id.as_ref() == channel)
     }
 
-    pub(crate) fn publish_chat_images(&self) {
-        let revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
-        self.view.global::<ChatImages>().set_revision(revision);
-    }
-
     pub(crate) fn reset_chat_viewer_props(&self) {
         self.view.invoke_set_viewer_open(false);
         self.view
@@ -919,40 +1387,56 @@ impl PaneBrowser {
     }
 
     pub(super) fn clear_chat_images(&self) {
-        let changed = {
+        let cleared = {
             let Ok(remotes) = self.remotes.try_borrow() else {
+                self.clear_chat_image_projection();
                 return;
             };
             let Some(catalog) = remotes.selected() else {
+                self.clear_chat_image_projection();
                 return;
             };
             catalog.chat.images.clear()
         };
-        if changed {
-            self.publish_chat_images();
-        }
+        let _ = cleared;
+        self.publish_chat_image_projection();
     }
 
     pub(super) fn pause_chat_images(&self) {
-        let changed = {
+        {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
             let Some(catalog) = remotes.selected() else {
                 return;
             };
-            catalog.chat.images.pause_loading()
-        };
-        if changed {
-            self.publish_chat_images();
+            catalog.chat.images.pause_loading();
         }
+        self.publish_chat_image_visit();
+    }
+
+    pub(super) fn retain_chat_images(&self) {
+        self.view.set_chat_live(false);
+        {
+            let Ok(remotes) = self.remotes.try_borrow() else {
+                return;
+            };
+            let Some(catalog) = remotes.selected() else {
+                return;
+            };
+            catalog.chat.images.retain();
+        }
+        self.view.set_chat_preview(ChatPreview::default());
+        self.reset_chat_viewer_props();
+        self.runtime.borrow_mut().cancel_chat_attachment();
+        self.publish_chat_image_visit();
     }
 
     pub(super) fn resume_chat_images(self: &Rc<Self>) {
         if !self.view.get_can_connect() || self.page.get() != Page::History {
             return;
         }
-        let (changed, requests) = {
+        let requests = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
@@ -961,9 +1445,6 @@ impl PaneBrowser {
             };
             catalog.chat.images.start_wanted()
         };
-        if changed {
-            self.publish_chat_images();
-        }
         self.launch_image_requests(requests);
     }
 
@@ -1005,42 +1486,25 @@ impl PaneBrowser {
     }
 
     fn launch_image_requests(self: &Rc<Self>, requests: Vec<StartRequest>) {
-        for request in requests {
+        let mut pending: VecDeque<StartRequest> = requests.into();
+        while let Some(request) = pending.pop_front() {
             let Some(target) = self.image_target(&request.key.post, &request.key.attachment, true)
             else {
-                self.abort_chat_image_request(request);
+                pending.extend(self.abort_chat_image_request(request));
                 continue;
             };
             self.start_chat_image_job(request, target);
         }
     }
 
-    fn abort_chat_image_request(&self, request: StartRequest) {
-        let changed = {
-            let Ok(remotes) = self.remotes.try_borrow() else {
-                return;
-            };
-            let Some(catalog) = remotes.selected() else {
-                return;
-            };
-            let mut store = catalog.chat.images.store.borrow_mut();
-            let matches = store.slots.get(&request.key).is_some_and(|slot| {
-                matches!(&slot.state, State::Loading { attempt, .. } if *attempt == request.attempt)
-            });
-            if matches {
-                if let Some(slot) = store.slots.remove(&request.key) {
-                    if let State::Loading { cancel, .. } = slot.state {
-                        cancel.cancel();
-                    }
-                }
-                true
-            } else {
-                false
-            }
+    fn abort_chat_image_request(&self, request: StartRequest) -> Vec<StartRequest> {
+        let Ok(remotes) = self.remotes.try_borrow() else {
+            return Vec::new();
         };
-        if changed {
-            self.publish_chat_images();
-        }
+        let Some(catalog) = remotes.selected() else {
+            return Vec::new();
+        };
+        catalog.chat.images.abort_request(&request)
     }
 
     fn start_chat_image_job(self: &Rc<Self>, request: StartRequest, target: ImageTarget) {
@@ -1074,10 +1538,12 @@ impl PaneBrowser {
             self.complete_chat_image(
                 request.key,
                 request.attempt,
-                Err(LoadError::transient("Image event loop is unavailable.")),
+                Err(LoadError::permanent("Image event loop is unavailable.")),
             );
             return;
         }
+        let key = request.key.clone();
+        let attempt = request.attempt;
         let submitted = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
@@ -1087,7 +1553,15 @@ impl PaneBrowser {
             };
             catalog.chat.images.submit(request, op, sender)
         };
-        let _ = submitted;
+        if !submitted {
+            self.complete_chat_image(
+                key,
+                attempt,
+                Err(LoadError::permanent(
+                    "Image loader is busy; close another image and try again.",
+                )),
+            );
+        }
     }
 
     fn complete_chat_image(self: &Rc<Self>, key: Key, attempt: u64, result: ImageOutcome) {
@@ -1099,7 +1573,7 @@ impl PaneBrowser {
                 Ok(Some((image, bytes)))
             }
         });
-        let finished = {
+        let (state, requests) = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
@@ -1108,37 +1582,33 @@ impl PaneBrowser {
             };
             catalog.chat.images.finish(&key, attempt, outcome)
         };
-        let (changed, state) = finished;
-        if changed {
-            self.publish_chat_images();
-        }
-        let Some(state) = state else { return };
-        if !key.full {
-            return;
-        }
-        let current = self.view.get_chat_preview();
-        if current.saving
-            || current.post.as_str() != key.post.as_str()
-            || current.attachment.as_str() != key.attachment.as_str()
+        if let Some(state) = state
+            && key.full
         {
-            return;
+            let current = self.view.get_chat_preview();
+            if !current.saving
+                && current.post.as_str() == key.post.as_str()
+                && current.attachment.as_str() == key.attachment.as_str()
+            {
+                let mut next = ChatPreview {
+                    post: key.post.as_str().into(),
+                    attachment: key.attachment.as_str().into(),
+                    busy: false,
+                    saving: false,
+                    status: "".into(),
+                    raster: Image::default(),
+                };
+                if state.available {
+                    next.raster = state.image;
+                } else if state.failed {
+                    next.status = state.status;
+                } else {
+                    next.status = "No image preview is available.".into();
+                }
+                self.view.set_chat_preview(next);
+            }
         }
-        let mut next = ChatPreview {
-            post: key.post.as_str().into(),
-            attachment: key.attachment.as_str().into(),
-            busy: false,
-            saving: false,
-            status: "".into(),
-            raster: Image::default(),
-        };
-        if state.available {
-            next.raster = state.image;
-        } else if state.failed {
-            next.status = state.status;
-        } else {
-            next.status = "No image preview is available.".into();
-        }
-        self.view.set_chat_preview(next);
+        self.launch_image_requests(requests);
     }
 
     fn chat_image_visible(
@@ -1147,6 +1617,8 @@ impl PaneBrowser {
         post: &str,
         attachment: &str,
         full: bool,
+        occurrence: i32,
+        visit: i32,
         visible: bool,
     ) {
         if !self.channel_is_current(channel) {
@@ -1159,24 +1631,22 @@ impl PaneBrowser {
         {
             return;
         }
-        if visible {
-            let Some(_target) = self.image_target(post, attachment, true) else {
-                return;
-            };
+        if visible && self.image_target(post, attachment, true).is_none() {
+            return;
         }
         let key = Key::new(post, attachment, full);
-        let (changed, requests) = {
+        let requests = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
             let Some(catalog) = remotes.selected() else {
                 return;
             };
-            catalog.chat.images.set_visible(key, visible)
+            catalog
+                .chat
+                .images
+                .set_visible(key, occurrence, visible, visit)
         };
-        if changed {
-            self.publish_chat_images();
-        }
         self.launch_image_requests(requests);
     }
 
@@ -1187,13 +1657,23 @@ impl PaneBrowser {
         }
         if !current.saving && current.post == post && current.attachment == attachment {
             self.clear_attachment_preview();
+            let requests = {
+                let Ok(remotes) = self.remotes.try_borrow() else {
+                    return;
+                };
+                let Some(catalog) = remotes.selected() else {
+                    return;
+                };
+                catalog.chat.images.start_wanted()
+            };
+            self.launch_image_requests(requests);
             return;
         }
         let Some(target) = self.image_target(post, attachment, true) else {
             return;
         };
         let key = Key::full(&target.post, &target.attachment);
-        let (changed, requests, state) = {
+        let (state, requests) = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
@@ -1201,13 +1681,10 @@ impl PaneBrowser {
                 return;
             };
             let images = &catalog.chat.images;
-            let (changed, requests) = images.set_preview(Some(key.clone()));
-            let state = images.state(&key.post, &key.attachment, true);
-            (changed, requests, state)
+            let requests = images.set_preview(Some(key.clone()));
+            let state = images.state(&key);
+            (state, requests)
         };
-        if changed {
-            self.publish_chat_images();
-        }
         let mut next = ChatPreview {
             post: post.into(),
             attachment: attachment.into(),
@@ -1230,18 +1707,25 @@ impl PaneBrowser {
     pub(super) fn clear_attachment_preview(&self) {
         self.view.set_chat_preview(ChatPreview::default());
         self.runtime.borrow_mut().cancel_chat_attachment();
-        let changed = {
+        let Ok(remotes) = self.remotes.try_borrow() else {
+            return;
+        };
+        if let Some(catalog) = remotes.selected() {
+            catalog.chat.images.clear_preview_pin();
+        }
+    }
+
+    pub(super) fn retire_attachment_preview_pin(self: &Rc<Self>) {
+        let requests = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
             let Some(catalog) = remotes.selected() else {
                 return;
             };
-            catalog.chat.images.set_preview(None).0
+            catalog.chat.images.set_preview(None)
         };
-        if changed {
-            self.publish_chat_images();
-        }
+        self.launch_image_requests(requests);
     }
 
     fn open_chat_image(self: &Rc<Self>, channel: &str, post: &str, attachment: &str) {
@@ -1262,7 +1746,7 @@ impl PaneBrowser {
             target.title().into(),
             target.fallback().into(),
         );
-        let (_, requests) = {
+        let requests = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
@@ -1272,7 +1756,6 @@ impl PaneBrowser {
             catalog.chat.images.set_viewer(Some(key))
         };
         self.view.invoke_set_viewer_open(true);
-        self.publish_chat_images();
         self.launch_image_requests(requests);
     }
 
@@ -1282,28 +1765,27 @@ impl PaneBrowser {
         self.view.invoke_set_viewer_open(false);
     }
 
-    fn finish_chat_image_close(&self) {
+    fn finish_chat_image_close(self: &Rc<Self>) {
         self.view.invoke_set_viewer_open(false);
         self.view
             .invoke_set_viewer_content("".into(), "".into(), "".into(), "".into());
-        let changed = {
+        let requests = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
             };
             let Some(catalog) = remotes.selected() else {
                 return;
             };
-            catalog.chat.images.set_viewer(None).0
+            catalog.chat.images.set_viewer(None)
         };
-        if changed {
-            self.publish_chat_images();
-        }
+        self.launch_image_requests(requests);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::Model as _;
 
     fn image(width: u32, height: u32) -> Image {
         let rgba = vec![0u8; width as usize * height as usize * 4];
@@ -1334,46 +1816,46 @@ mod tests {
     #[test]
     fn cache_evicts_unpinned_and_keeps_pinned_within_budget() {
         let mut store = Store::default();
+        let visit = store.visit;
         let first = Key::full("post-1", "one");
-        let (changed, requests) = store.set_visible(&first, true);
-        assert!(changed);
+        let requests = store.set_visible(&first, 0, true, visit);
         let request = requests.into_iter().next().unwrap();
-        let (_, state) = store.finish(
+        let (_, requests) = store.finish(
             &first,
             request.attempt,
             Ok(Some((image(1, 1), MAX_CACHE_BYTES - 16))),
         );
-        assert!(state.unwrap().available);
+        assert!(requests.is_empty());
+        assert!(store.state(&first).available);
         // Unpin the large image; a smaller visible image evicts it instead of
         // exceeding the retained byte budget.
-        assert!(!store.set_visible(&first, false).0);
+        assert!(store.set_visible(&first, 0, false, visit).is_empty());
         let second = Key::new("post-2", "two", false);
-        let (_, requests) = store.set_visible(&second, true);
+        let requests = store.set_visible(&second, 0, true, visit);
         let request = requests.into_iter().next().unwrap();
-        let (changed, state) = store.finish(&second, request.attempt, Ok(Some((image(1, 1), 32))));
-        assert!(changed);
-        assert!(state.unwrap().available);
-        assert!(store.state(&first).available == false);
+        store.finish(&second, request.attempt, Ok(Some((image(1, 1), 32))));
+        assert!(store.state(&second).available);
+        assert!(!store.state(&first).available);
         assert!(store.total_bytes <= MAX_CACHE_BYTES);
         assert!(store.ready_count <= MAX_CACHE_ENTRIES);
 
         // A pinned visible image cannot be evicted to make room for another one.
         let mut store = Store::default();
+        let visit = store.visit;
         let pinned = Key::full("post-3", "three");
-        let (_, requests) = store.set_visible(&pinned, true);
+        let requests = store.set_visible(&pinned, 0, true, visit);
         let request = requests.into_iter().next().unwrap();
-        let (_, state) = store.finish(
+        store.finish(
             &pinned,
             request.attempt,
             Ok(Some((image(1, 1), MAX_CACHE_BYTES - 8))),
         );
-        assert!(state.unwrap().available);
+        assert!(store.state(&pinned).available);
         let other = Key::new("post-4", "four", false);
-        let (_, requests) = store.set_visible(&other, true);
+        let requests = store.set_visible(&other, 0, true, visit);
         let request = requests.into_iter().next().unwrap();
-        let (_, state) = store.finish(&other, request.attempt, Ok(Some((image(1, 1), 64))));
-        let state = state.unwrap();
-        assert!(state.failed);
+        store.finish(&other, request.attempt, Ok(Some((image(1, 1), 64))));
+        assert!(store.state(&other).failed);
         assert!(store.state(&pinned).available);
         assert!(store.total_bytes <= MAX_CACHE_BYTES);
     }
@@ -1382,21 +1864,113 @@ mod tests {
     fn finish_is_fenced_by_attempt_and_clear_cancels_loading() {
         let mut store = Store::default();
         let key = Key::full("post", "attachment");
-        let (changed, requests) = store.set_viewer(Some(key.clone()));
-        assert!(changed);
+        let requests = store.set_viewer(Some(key.clone()));
         let request = requests.into_iter().next().unwrap();
-        let (changed, _) = store.finish(&key, request.attempt + 1, Ok(Some((image(1, 1), 4))));
-        assert!(!changed);
-        let (changed, state) = store.finish(&key, request.attempt, Ok(Some((image(1, 1), 4))));
-        assert!(changed);
-        assert!(state.unwrap().available);
+        store.finish(&key, request.attempt + 1, Ok(Some((image(1, 1), 4))));
+        assert!(!store.state(&key).available);
+        store.finish(&key, request.attempt, Ok(Some((image(1, 1), 4))));
+        assert!(store.state(&key).available);
 
         let other = Key::full("post", "other");
-        let (_, requests) = store.set_viewer(Some(other.clone()));
+        let requests = store.set_viewer(Some(other.clone()));
         let request = requests.into_iter().next().unwrap();
         assert!(store.clear());
         assert!(request.cancel.is_cancelled());
-        let (changed, _) = store.finish(&other, request.attempt, Ok(Some((image(1, 1), 4))));
-        assert!(!changed);
+        store.finish(&other, request.attempt, Ok(Some((image(1, 1), 4))));
+        assert!(!store.state(&other).available);
+    }
+
+    #[test]
+    fn visibility_counts_occurrences_and_ignores_stale_visits() {
+        let mut store = Store::default();
+        let visit = store.visit;
+        let key = Key::full("post", "shared");
+        let first = store.set_visible(&key, 1, true, visit);
+        assert_eq!(first.len(), 1);
+        let running = first.into_iter().next().unwrap();
+        let second = store.set_visible(&key, 2, true, visit);
+        assert!(second.is_empty());
+        // Hiding one occurrence leaves the other demand alive.
+        assert!(store.set_visible(&key, 1, false, visit).is_empty());
+        assert!(!running.cancel.is_cancelled());
+        assert!(matches!(
+            store.slots.get(&key).map(|slot| &slot.state),
+            Some(State::Loading { .. })
+        ));
+        // Hiding the last occurrence cancels and drops the in-flight load.
+        assert!(store.set_visible(&key, 2, false, visit).is_empty());
+        assert!(running.cancel.is_cancelled());
+        assert!(!store.slots.contains_key(&key));
+
+        // A fence clears old visibility and fences callbacks from retired visits.
+        let fresh = Key::full("post", "fresh");
+        let visit = store.visit;
+        let requests = store.set_visible(&fresh, 1, true, visit);
+        let old = requests.into_iter().next().unwrap();
+        assert!(store.fence_views());
+        assert!(old.cancel.is_cancelled());
+        let new_visit = store.visit;
+        assert_ne!(new_visit, visit);
+        assert!(store.set_visible(&fresh, 1, false, visit).is_empty());
+        let requests = store.set_visible(&fresh, 1, true, new_visit);
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].explicit);
+    }
+
+    #[test]
+    fn lane_admission_is_one_per_lane_and_explicit_preempts_background() {
+        let mut store = Store::default();
+        let visit = store.visit;
+        let first = Key::full("post", "one");
+        let second = Key::full("post", "two");
+        let requests = store.set_visible(&first, 0, true, visit);
+        let one = requests.into_iter().next().unwrap();
+        assert!(store.set_visible(&second, 0, true, visit).is_empty());
+        assert_eq!(store.in_flight[1].as_ref().unwrap().key, first);
+        // Finishing the first applies and admits the next wanted background read.
+        let (_, requests) = store.finish(&first, one.attempt, Ok(Some((image(1, 1), 4))));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].key, second);
+
+        // An explicit viewer request preempts a running background read.
+        let explicit = Key::full("post", "viewer");
+        let requests = store.set_viewer(Some(explicit.clone()));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].key, explicit);
+        assert!(requests[0].explicit);
+        assert!(matches!(
+            store.slots.get(&second).map(|slot| &slot.state),
+            Some(State::Idle)
+        ));
+    }
+
+    #[test]
+    fn negative_and_empty_slots_are_bounded() {
+        let mut store = Store::default();
+        for index in 0..(MAX_CACHE_ENTRIES + 16) {
+            let key = Key::new("post", &format!("empty-{index}"), false);
+            let visit = store.visit;
+            let requests = store.set_visible(&key, 0, true, visit);
+            let request = requests.into_iter().next().unwrap();
+            store.finish(&key, request.attempt, Ok(None));
+            store.set_visible(&key, 0, false, visit);
+        }
+        assert!(store.slots.len() <= MAX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn model_updates_only_the_changed_resource_row() {
+        let images = Images::default();
+        let first = images.resolve("post", "one", true);
+        let second = images.resolve("post", "two", true);
+        assert_ne!(first, second);
+        assert_eq!(first, images.resolve("post", "one", true));
+        let key = Key::full("post", "one");
+        let visit = images.visit();
+        let requests = images.set_visible(key, 0, true, visit);
+        assert_eq!(requests.len(), 1);
+        let states = images.model();
+        assert!(states.row_data(first as usize).unwrap().busy);
+        assert!(!states.row_data(second as usize).unwrap().busy);
     }
 }

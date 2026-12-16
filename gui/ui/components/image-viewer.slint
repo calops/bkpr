@@ -13,17 +13,17 @@ export component ImageViewer inherits Rectangle {
     callback dismiss();
 
     out property <float> normal-openness: root.open ? 1 : 0;
-    animate normal-openness { duration: Theme.navigation; easing: Theme.curve; }
+    animate normal-openness { duration: root.open ? Theme.navigation : 0ms; easing: Theme.curve; }
     out property <float> openness: root.back-openness >= 0 ? root.back-openness : root.normal-openness;
     visible: root.open || root.openness > 0;
     opacity: clamp(root.openness, 0, 1);
     background: black;
     clip: true;
 
-    private property <ChatImageState> state: {
-        ChatImages.revision;
-        ChatImages.lookup(root.post-id, root.attachment-id, true);
-    };
+    private property <int> resource: ChatImages.projection >= 0 && root.post-id != "" && root.attachment-id != ""
+        ? ChatImages.resolve(root.post-id, root.attachment-id, true) : -1;
+    private property <ChatImageState> state: root.resource >= 0 && root.resource < ChatImages.states.length
+        ? ChatImages.states[root.resource] : {};
     private property <length> top-height: 56px;
     private property <length> viewport-height: max(0px, root.height - root.top-height);
     private property <float> zoom: 1.0;
@@ -31,6 +31,10 @@ export component ImageViewer inherits Rectangle {
     private property <length> pan-y: 0px;
     private property <bool> pinching;
     private property <bool> dragging;
+    private property <bool> tap-down;
+    private property <bool> tap-pending;
+    private property <bool> gesture-moved;
+    private property <bool> gesture-pinched;
     private property <float> pinch-start-zoom: 1.0;
     private property <length> pinch-start-pan-x: 0px;
     private property <length> pinch-start-pan-y: 0px;
@@ -61,6 +65,10 @@ export component ImageViewer inherits Rectangle {
         root.pan-y = 0px;
         root.pinching = false;
         root.dragging = false;
+        root.tap-down = false;
+        root.tap-pending = false;
+        root.gesture-moved = false;
+        root.gesture-pinched = false;
     }
     function clamp-pan() {
         root.pan-x = clamp(root.pan-x, -root.max-pan-x, root.max-pan-x);
@@ -83,130 +91,171 @@ export component ImageViewer inherits Rectangle {
 
     public function focus-viewer() { viewer-keys.focus(); }
 
-    // Keep the viewer opaque to touches in every state so no release reaches the chat beneath it.
-    TouchArea {
-        enabled: root.visible;
-    }
-
-    Rectangle {
-        x: 0px; y: 0px; width: parent.width; height: root.top-height;
-        background: black;
-        close := ActionSurface {
-            x: 8px; y: 6px; width: 44px; height: 44px;
-            label: "Close image";
-            enabled: root.open;
-            border-radius: self.height / 2;
-            background: close.interaction-color(#ffffff.with-alpha(0.10), #ffffff.with-alpha(0.20), #ffffff.with-alpha(0.28));
-            Text {
-                width: parent.width; height: parent.height;
-                text: "×"; color: #ffffff; font-size: 26px;
-                horizontal-alignment: center; vertical-alignment: center;
-                accessible-role: none;
-            }
-            activated => { root.dismiss(); }
-        }
-        Text {
-            x: 60px; y: 0px; width: max(0px, parent.width - 72px); height: parent.height;
-            text: root.title != "" ? root.title : root.fallback-label;
-            color: #ffffff.with-alpha(0.88); font-size: 14px; font-weight: 600;
-            vertical-alignment: center; overflow: elide;
-        }
-    }
-
-    viewport := Rectangle {
-        x: 0px; y: root.top-height; width: root.width; height: root.viewport-height;
-        background: black; clip: true;
-
-        if root.state.available && root.state.image.width > 0: Image {
-            x: (root.width - root.image-width) / 2
-                + clamp(root.pan-x, -root.max-pan-x, root.max-pan-x);
-            y: (root.viewport-height - root.image-height) / 2
-                + clamp(root.pan-y, -root.max-pan-y, root.max-pan-y);
-            width: root.image-width; height: root.image-height;
-            source: root.state.image;
-            image-fit: fill;
-            accessible-label: root.title != "" ? root.title : root.fallback-label;
-        }
-
-        if !root.state.available: VerticalLayout {
-            x: 24px; width: max(0px, parent.width - 48px);
-            y: max(0px, (parent.height - self.preferred-height) / 2);
-            height: self.preferred-height;
-            alignment: center; spacing: 12px;
-            if root.state.busy: Spinner {
-                width: 24px; height: 24px; indeterminate: true; accessible-role: none;
-            }
-            Text {
-                text: root.state.busy ? "Loading image…"
-                    : root.state.failed && root.state.status != ""
-                        ? root.state.status
-                        : (root.fallback-label != "" ? root.fallback-label : root.title);
-                color: #ffffff.with-alpha(0.86); font-size: 14px;
-                horizontal-alignment: center; wrap: word-wrap;
-                accessible-live-region: polite;
-            }
-        }
-
-        area := TouchArea {
-            enabled: root.open && root.state.available && !root.pinching;
-            mouse-cursor: pointer;
-            pointer-event(event) => {
-                if (event.kind == PointerEventKind.down) {
-                    root.dragging = false;
-                    root.drag-start-pan-x = root.pan-x;
-                    root.drag-start-pan-y = root.pan-y;
-                } else if (event.kind == PointerEventKind.move && self.pressed && root.zoom > 1.0) {
-                    let dx = self.mouse-x - self.pressed-x;
-                    let dy = self.mouse-y - self.pressed-y;
-                    if (!root.dragging && (dx > 4px || dx < -4px || dy > 4px || dy < -4px)) {
-                        root.dragging = true;
-                    }
-                    if (root.dragging) {
-                        root.pan-x = clamp(root.drag-start-pan-x + dx, -root.max-pan-x, root.max-pan-x);
-                        root.pan-y = clamp(root.drag-start-pan-y + dy, -root.max-pan-y, root.max-pan-y);
-                    }
-                } else if (event.kind == PointerEventKind.up) {
-                    root.dragging = false;
-                    root.clamp-pan();
-                } else if (event.kind == PointerEventKind.cancel) {
-                    root.dragging = false;
-                    root.clamp-pan();
-                }
-            }
-            double-clicked => { root.toggle-zoom(); }
-        }
-
-        pinch := ScaleRotateGestureHandler {
-            enabled: root.open && root.state.available;
-            started => {
-                root.pinching = true;
-                root.pinch-start-zoom = root.zoom;
-                root.pinch-start-pan-x = root.pan-x;
-                root.pinch-start-pan-y = root.pan-y;
-                root.pinch-start-center-x = self.center.x - root.width / 2;
-                root.pinch-start-center-y = self.center.y - root.viewport-height / 2;
-            }
-            updated => {
-                let next = clamp(root.pinch-start-zoom * self.scale, 1.0, 4.0);
-                let center-x = self.center.x - root.width / 2;
-                let center-y = self.center.y - root.viewport-height / 2;
-                root.zoom = next;
-                root.pan-x = clamp(
-                    center-x - (root.pinch-start-center-x - root.pinch-start-pan-x)
-                        * (next / root.pinch-start-zoom),
-                    -root.max-pan-x, root.max-pan-x);
-                root.pan-y = clamp(
-                    center-y - (root.pinch-start-center-y - root.pinch-start-pan-y)
-                        * (next / root.pinch-start-zoom),
-                    -root.max-pan-y, root.max-pan-y);
-            }
-            ended => { root.pinching = false; root.clamp-pan(); }
-            cancelled => { root.pinching = false; root.clamp-pan(); }
-        }
+    tap-timeout := Timer {
+        interval: 300ms;
+        running: root.tap-pending;
+        triggered => { root.tap-pending = false; }
     }
 
     viewer-keys := FocusScope {
-        x: 0px; y: 0px; width: 0px; height: 0px;
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
         focus-on-click: false;
+        key-pressed(event) => {
+            if (!root.visible) { return reject; }
+            if (event.text == Key.Tab || event.text == Key.Backtab) {
+                if (close.enabled) { close.focus-action(); }
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                if (root.open && !event.repeat) { root.dismiss(); }
+                return accept;
+            }
+            return accept;
+        }
+
+        // Keep the viewer opaque to touches in every state so no release reaches the chat beneath it.
+        TouchArea {
+            enabled: root.visible;
+        }
+
+        Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: root.top-height;
+            background: black;
+            close := ActionSurface {
+                x: 8px; y: 6px; width: 44px; height: 44px;
+                label: "Close image";
+                enabled: root.open;
+                border-radius: self.height / 2;
+                background: close.interaction-color(#ffffff.with-alpha(0.10), #ffffff.with-alpha(0.20), #ffffff.with-alpha(0.28));
+                Text {
+                    width: parent.width; height: parent.height;
+                    text: "×"; color: #ffffff; font-size: 26px;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    accessible-role: none;
+                }
+                activated => { root.dismiss(); }
+            }
+            Text {
+                x: 60px; y: 0px; width: max(0px, parent.width - 72px); height: parent.height;
+                text: root.title != "" ? root.title : root.fallback-label;
+                color: #ffffff.with-alpha(0.88); font-size: 14px; font-weight: 600;
+                vertical-alignment: center; overflow: elide;
+            }
+        }
+
+        viewport := Rectangle {
+            x: 0px; y: root.top-height; width: root.width; height: root.viewport-height;
+            background: black; clip: true;
+
+            if root.state.available && root.state.image.width > 0: Image {
+                x: (root.width - root.image-width) / 2
+                    + clamp(root.pan-x, -root.max-pan-x, root.max-pan-x);
+                y: (root.viewport-height - root.image-height) / 2
+                    + clamp(root.pan-y, -root.max-pan-y, root.max-pan-y);
+                width: root.image-width; height: root.image-height;
+                source: root.state.image;
+                image-fit: fill;
+                accessible-label: root.title != "" ? root.title : root.fallback-label;
+            }
+
+            if !root.state.available: VerticalLayout {
+                x: 24px; width: max(0px, parent.width - 48px);
+                y: max(0px, (parent.height - self.preferred-height) / 2);
+                height: self.preferred-height;
+                alignment: center; spacing: 12px;
+                if root.state.busy: Spinner {
+                    width: 24px; height: 24px; indeterminate: true; accessible-role: none;
+                }
+                Text {
+                    text: root.state.busy ? "Loading image…"
+                        : root.state.failed && root.state.status != ""
+                            ? (root.fallback-label != "" && root.fallback-label != root.state.status
+                                ? root.fallback-label + "\n" + root.state.status
+                                : root.state.status)
+                            : (root.fallback-label != "" ? root.fallback-label : root.title);
+                    color: #ffffff.with-alpha(0.86); font-size: 14px;
+                    horizontal-alignment: center; wrap: word-wrap;
+                    accessible-live-region: polite;
+                }
+            }
+
+            area := TouchArea {
+                enabled: root.open && root.state.available && !root.pinching;
+                mouse-cursor: pointer;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) {
+                        root.dragging = false;
+                        root.gesture-moved = false;
+                        root.gesture-pinched = false;
+                        root.tap-down = true;
+                        root.drag-start-pan-x = root.pan-x;
+                        root.drag-start-pan-y = root.pan-y;
+                    } else if (event.kind == PointerEventKind.move && self.pressed) {
+                        let dx = self.mouse-x - self.pressed-x;
+                        let dy = self.mouse-y - self.pressed-y;
+                        if (dx > 4px || dx < -4px || dy > 4px || dy < -4px) {
+                            root.gesture-moved = true;
+                            if (root.zoom > 1.0) { root.dragging = true; }
+                        }
+                        if (root.dragging) {
+                            root.pan-x = clamp(root.drag-start-pan-x + dx, -root.max-pan-x, root.max-pan-x);
+                            root.pan-y = clamp(root.drag-start-pan-y + dy, -root.max-pan-y, root.max-pan-y);
+                        }
+                    } else if (event.kind == PointerEventKind.up) {
+                        root.dragging = false;
+                        root.clamp-pan();
+                        let tap = root.tap-down && !root.gesture-moved
+                            && !root.pinching && !root.gesture-pinched;
+                        root.tap-down = false;
+                        if (tap) {
+                            if (root.tap-pending) {
+                                root.tap-pending = false;
+                                root.toggle-zoom();
+                            } else {
+                                root.tap-pending = true;
+                            }
+                        } else {
+                            root.tap-pending = false;
+                        }
+                    } else if (event.kind == PointerEventKind.cancel) {
+                        root.dragging = false;
+                        root.tap-down = false;
+                        root.tap-pending = false;
+                        root.clamp-pan();
+                    }
+                }
+            }
+
+            pinch := ScaleRotateGestureHandler {
+                enabled: root.open && root.state.available;
+                started => {
+                    root.pinching = true;
+                    root.gesture-pinched = true;
+                    root.tap-down = false;
+                    root.tap-pending = false;
+                    root.pinch-start-zoom = root.zoom;
+                    root.pinch-start-pan-x = root.pan-x;
+                    root.pinch-start-pan-y = root.pan-y;
+                    root.pinch-start-center-x = self.center.x - root.width / 2;
+                    root.pinch-start-center-y = self.center.y - root.viewport-height / 2;
+                }
+                updated => {
+                    let next = clamp(root.pinch-start-zoom * self.scale, 1.0, 4.0);
+                    let center-x = self.center.x - root.width / 2;
+                    let center-y = self.center.y - root.viewport-height / 2;
+                    root.zoom = next;
+                    root.pan-x = clamp(
+                        center-x - (root.pinch-start-center-x - root.pinch-start-pan-x)
+                            * (next / root.pinch-start-zoom),
+                        -root.max-pan-x, root.max-pan-x);
+                    root.pan-y = clamp(
+                        center-y - (root.pinch-start-center-y - root.pinch-start-pan-y)
+                            * (next / root.pinch-start-zoom),
+                        -root.max-pan-y, root.max-pan-y);
+                }
+                ended => { root.pinching = false; root.clamp-pan(); }
+                cancelled => { root.pinching = false; root.clamp-pan(); }
+            }
+        }
     }
 }

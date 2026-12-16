@@ -99,9 +99,10 @@ enum BackMotion { idle, held, cancelling, committing }
 export enum OutgoingPage { workspaces, pane, chat }
 
 component PhoneWindow inherits Window {
-    background: root.back-page == BackPage.chat || root.back-page == BackPage.channels ? Theme.card-face
+    background: root.viewer-blocking ? black
+        : root.back-page == BackPage.chat || root.back-page == BackPage.channels ? Theme.card-face
         : Theme.backdrop;
-    animate background { duration: Theme.navigation; easing: Theme.curve; }
+    animate background { duration: root.viewer-blocking ? 0ms : Theme.navigation; easing: Theme.curve; }
     in property <bool> native-back-enabled;
     in property <BackPage> back-page;
     in property <BackPage> back-parent;
@@ -1027,7 +1028,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <ChatPreview> chat-preview;
     callback preview-attachment(string, string, string);
     callback open-chat-image(string, string, string);
-    callback chat-image-visible(string, string, string, bool, bool);
+    callback chat-image-visible(string, string, string, bool, int, int, bool);
     callback close-chat-image();
     callback chat-image-settled();
     in property <bool> attachment-export-supported;
@@ -1362,6 +1363,7 @@ export component ForegroundPane inherits PhoneWindow {
             width: parent.width; height: parent.height;
             active: root.reading-chat && root.can-connect;
             input-enabled: !root.viewer-blocking;
+            images-enabled: !root.viewer-blocking;
             back-openness: root.back-openness(BackPage.channels);
             navigation-duration: root.back-duration(BackPage.channels);
             connected: true; writable: root.chat-writable;
@@ -1387,8 +1389,8 @@ export component ForegroundPane inherits PhoneWindow {
             save-attachment(post, id) => { root.save-attachment(root.chat-channel-id, post, id); }
             preview-attachment(post, id) => { root.preview-attachment(root.chat-channel-id, post, id); }
             open-image(post, id) => { root.open-chat-image(root.chat-channel-id, post, id); }
-            image-visible(post, id, full, visible) => {
-                root.chat-image-visible(root.chat-channel-id, post, id, full, visible);
+            image-visible(post, id, full, occurrence, visit, visible) => {
+                root.chat-image-visible(root.chat-channel-id, post, id, full, occurrence, visit, visible);
             }
             back => { root.request-back(); }
             select-channel(index) => { root.choose-chat-channel(self.channels[index].id); }

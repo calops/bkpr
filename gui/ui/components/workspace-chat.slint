@@ -10,7 +10,7 @@ export enum ChatBlockKind { prose, heading, code, quote, rule, table, image }
 export enum ChatIntent { note, report, question }
 export struct ChatBlock {
     text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int, table-rows: [ChatTableRow],
-    attachment: string, label: string,
+    attachment: string, label: string, image-slot: int,
 }
 export struct ChatAttachment { id: string, name: string, description: string, size: string, previewable: bool, byte-len: int }
 export struct ChatRow {
@@ -26,42 +26,57 @@ export struct ChatImageState {
     image: image, available: bool, busy: bool, failed: bool, status: string,
 }
 export global ChatImages {
-    in-out property <int> revision: 0;
-    pure callback lookup(string, string, bool) -> ChatImageState;
+    in-out property <int> projection: 1;
+    in-out property <int> visit: 0;
+    in property <[ChatImageState]> states: [];
+    pure callback resolve(string, string, bool) -> int;
 }
 
-// Shared lazy image slot: reports viewport visibility and exposes the bounded cache state.
-component ChatImageSlot inherits Rectangle {
+// Shared lazy image slot: reports per-occurrence viewport visibility and exposes
+// the targeted cache state row for this resource.
+component ChatImageSlot inherits ActionSurface {
     in property <string> post-id;
     in property <string> attachment-id;
+    in property <int> occurrence: 0;
     in property <bool> full: true;
     in property <bool> watching: true;
     in property <bool> inline-size: false;
     in property <length> card-height: 56px;
     in property <length> viewport-top;
     in property <length> viewport-height;
-    height: root.inline-size
-        ? (root.image-state.available
-            ? min(260px, root.width * root.image-state.image.height
-                / max(1, root.image-state.image.width))
-            : 0px)
-        : root.card-height;
-    out property <ChatImageState> image-state: {
-        ChatImages.revision;
-        ChatImages.lookup(root.post-id, root.attachment-id, root.full);
-    };
+    height: root.inline-size ? min(260px, root.width * 0.75) : root.card-height;
+    enabled: root.watching;
+    background: transparent;
+    private property <int> resource: ChatImages.projection >= 0 && root.post-id != "" && root.attachment-id != ""
+        ? ChatImages.resolve(root.post-id, root.attachment-id, root.full) : -1;
+    out property <ChatImageState> image-state: root.resource >= 0 && root.resource < ChatImages.states.length
+        ? ChatImages.states[root.resource] : {};
+    private property <int> observed-visit: ChatImages.visit;
+    private property <int> reported-visit: -1;
+    private property <bool> reported-visible: false;
+    private property <bool> has-reported: false;
     private property <bool> on-screen: root.watching && root.width > 0px
         && root.absolute-position.y + max(1px, root.height) > root.viewport-top
         && root.absolute-position.y < root.viewport-top + max(1px, root.viewport-height);
-    callback visibility(bool);
-    callback activated();
-    init => { if (root.watching) { root.visibility(root.on-screen); } }
-    changed on-screen => { root.visibility(root.on-screen); }
-    @children
-    hit := TouchArea {
-        enabled: root.watching;
-        clicked => { root.activated(); }
+    callback visibility(int, int, bool);
+    function report() {
+        let visible = root.watching && root.on-screen;
+        let visit = ChatImages.visit;
+        if (!root.has-reported || root.reported-visit != visit || root.reported-visible != visible) {
+            root.has-reported = true;
+            root.reported-visit = visit;
+            root.reported-visible = visible;
+            root.visibility(root.occurrence, visit, visible);
+        }
     }
+    init => { root.report(); }
+    changed on-screen => { root.report(); }
+    changed observed-visit => { root.report(); }
+    changed post-id => { root.has-reported = false; root.report(); }
+    changed attachment-id => { root.has-reported = false; root.report(); }
+    changed full => { root.has-reported = false; root.report(); }
+    changed occurrence => { root.has-reported = false; root.report(); }
+    changed resource => { root.has-reported = false; root.report(); }
 }
 
 enum ChatStatus { normal, loading, warning, offline, read-only }
@@ -91,7 +106,7 @@ component MarkdownBlock inherits VerticalLayout {
     in property <length> viewport-top;
     in property <length> viewport-height;
     callback open-image();
-    callback image-visible(bool);
+    callback image-visible(int, int, bool);
     padding-top: root.block.blank-lines * 9px;
     property <bool> code: root.block.kind == ChatBlockKind.code;
     property <bool> quote: root.block.kind == ChatBlockKind.quote;
@@ -107,25 +122,36 @@ component MarkdownBlock inherits VerticalLayout {
             width: parent.width;
             inline-size: true;
             post-id: root.post-id; attachment-id: root.block.attachment; full: true;
+            occurrence: root.block.image-slot;
+            label: "Open image: " + root.block.label;
             watching: root.images-available;
             viewport-top: root.viewport-top; viewport-height: root.viewport-height;
-            visibility(visible) => { root.image-visible(visible); }
+            visibility(occurrence, visit, visible) => { root.image-visible(occurrence, visit, visible); }
             activated => { root.open-image(); }
             if slot.image-state.available: Image {
                 width: parent.width; height: parent.height;
                 source: slot.image-state.image;
                 image-fit: contain;
-                accessible-label: root.block.label;
+                accessible-role: none;
             }
-        }
-        if !slot.image-state.available: Text {
-            text: slot.image-state.busy ? "Loading image…"
-                : slot.image-state.failed
-                    ? (slot.image-state.status != "" ? slot.image-state.status : root.block.label)
-                    : root.block.label;
-            color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-            accessible-label: root.block.label;
-            accessible-live-region: polite;
+            if !slot.image-state.available: VerticalLayout {
+                x: 10px; width: max(0px, parent.width - 20px);
+                y: max(0px, (parent.height - self.preferred-height) / 2);
+                height: self.preferred-height;
+                alignment: center; spacing: 2px;
+                if root.block.label != "": Text {
+                    text: root.block.label; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                    horizontal-alignment: center; accessible-role: none;
+                }
+                if slot.image-state.busy: Text {
+                    text: "Loading image…"; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                    horizontal-alignment: center; accessible-role: none;
+                }
+                if !slot.image-state.busy && slot.image-state.failed && slot.image-state.status != "": Text {
+                    text: slot.image-state.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                    horizontal-alignment: center; accessible-live-region: polite;
+                }
+            }
         }
     }
     if root.block.kind != ChatBlockKind.rule && root.block.kind != ChatBlockKind.table
@@ -155,6 +181,7 @@ component AttachmentCard inherits Rectangle {
     in property <ChatAttachment> attachment;
     in property <ChatPreview> preview;
     in property <string> post-id;
+    in property <int> occurrence: 0;
     in property <bool> available;
     in property <bool> images-available;
     in property <length> viewport-top;
@@ -164,7 +191,7 @@ component AttachmentCard inherits Rectangle {
     callback save();
     callback toggle();
     callback open-image();
-    callback image-visible(bool);
+    callback image-visible(int, int, bool);
     border-width: 1px; border-color: Theme.rule; border-radius: Theme.tile-radius;
     background: Theme.pill-tint;
     min-height: card-content.preferred-height;
@@ -175,16 +202,20 @@ component AttachmentCard inherits Rectangle {
             if root.attachment.previewable: thumb := ChatImageSlot {
                 width: 56px; card-height: 56px;
                 post-id: root.post-id; attachment-id: root.attachment.id; full: false;
+                occurrence: root.occurrence;
+                label: "Open image: " + (root.attachment.description != "" ? root.attachment.description : root.attachment.name);
                 watching: root.images-available;
                 viewport-top: root.viewport-top; viewport-height: root.viewport-height;
                 background: Theme.inset; border-radius: Theme.tile-radius;
-                border-width: 1px; border-color: Theme.rule; clip: true;
-                visibility(visible) => { root.image-visible(visible); }
+                border-width: 1px;
+                border-color: self.action-has-focus ? Theme.accent : Theme.rule;
+                clip: true;
+                visibility(occurrence, visit, visible) => { root.image-visible(occurrence, visit, visible); }
                 activated => { root.open-image(); }
                 if thumb.image-state.available: Image {
                     width: parent.width; height: parent.height;
                     source: thumb.image-state.image; image-fit: contain;
-                    accessible-label: root.attachment.description != "" ? root.attachment.description : root.attachment.name;
+                    accessible-role: none;
                 }
                 if !thumb.image-state.available && thumb.image-state.busy: Spinner {
                     x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
@@ -237,10 +268,14 @@ component AttachmentCard inherits Rectangle {
                         width: parent.width; height: parent.height;
                         source: root.preview.raster;
                         image-fit: contain;
-                        accessible-label: root.attachment.description != "" ? root.attachment.description : root.attachment.name;
+                        accessible-role: none;
                     }
-                    if root.available: TouchArea {
-                        clicked => { root.open-image(); }
+                    preview-action := ActionSurface {
+                        width: parent.width; height: parent.height;
+                        label: "Open image: " + (root.attachment.description != "" ? root.attachment.description : root.attachment.name);
+                        enabled: root.available;
+                        background: transparent;
+                        activated => { root.open-image(); }
                     }
                 }
                 if root.preview.status != "": Text {
@@ -272,7 +307,7 @@ component Post inherits VerticalLayout {
     callback save-attachment(string);
     callback preview-attachment(string);
     callback open-image(string);
-    callback image-visible(string, bool, bool);
+    callback image-visible(string, bool, int, int, bool);
     spacing: 5px;
     HorizontalLayout {
         spacing: 8px;
@@ -300,19 +335,23 @@ component Post inherits VerticalLayout {
             images-available: root.images-available;
             viewport-top: root.viewport-top; viewport-height: root.viewport-height;
             open-image => { root.open-image(block.attachment); }
-            image-visible(visible) => { root.image-visible(block.attachment, true, visible); }
+            image-visible(occurrence, visit, visible) => {
+                root.image-visible(block.attachment, true, occurrence, visit, visible);
+            }
         }
     }
-    for attachment in root.attachments: AttachmentCard {
+    for attachment[index] in root.attachments: AttachmentCard {
         attachment: attachment; preview: root.preview.attachment == attachment.id ? root.preview : {};
-        post-id: root.post-id; available: root.attachments-available;
+        post-id: root.post-id; occurrence: 100000 + index; available: root.attachments-available;
         images-available: root.images-available;
         viewport-top: root.viewport-top; viewport-height: root.viewport-height;
         export-supported: root.export-supported; transfer-active: root.transfer-active;
         save => { root.save-attachment(attachment.id); }
         toggle => { root.preview-attachment(attachment.id); }
         open-image => { root.open-image(attachment.id); }
-        image-visible(visible) => { root.image-visible(attachment.id, false, visible); }
+        image-visible(occurrence, visit, visible) => {
+            root.image-visible(attachment.id, false, occurrence, visit, visible);
+        }
     }
 }
 
@@ -327,7 +366,7 @@ component HistoryPosts inherits VerticalLayout {
     callback save-attachment(string, string);
     callback preview-attachment(string, string);
     callback open-image(string, string);
-    callback image-visible(string, string, bool, bool);
+    callback image-visible(string, string, bool, int, int, bool);
     spacing: 19px;
     for row in root.rows: Post {
         post-id: row.id;
@@ -342,7 +381,9 @@ component HistoryPosts inherits VerticalLayout {
         save-attachment(id) => { root.save-attachment(row.id, id); }
         preview-attachment(id) => { root.preview-attachment(row.id, id); }
         open-image(id) => { root.open-image(row.id, id); }
-        image-visible(id, full, visible) => { root.image-visible(row.id, id, full, visible); }
+        image-visible(id, full, occurrence, visit, visible) => {
+            root.image-visible(row.id, id, full, occurrence, visit, visible);
+        }
     }
 }
 
@@ -414,6 +455,7 @@ export component WorkspaceChat inherits Rectangle {
     in property <string> draft;
     in property <bool> active;
     in property <bool> input-enabled: true;
+    in property <bool> images-enabled: true;
     in property <float> back-openness: -1;
     in property <duration> navigation-duration: Theme.navigation;
     in property <bool> connected;
@@ -457,7 +499,7 @@ export component WorkspaceChat inherits Rectangle {
     callback preview-attachment(string, string);
     callback save-attachment(string, string);
     callback open-image(string, string);
-    callback image-visible(string, string, bool, bool);
+    callback image-visible(string, string, bool, int, int, bool);
     public function focus-back() { back-button.focus-action(); }
     public function focus-content() { scroll-keys.focus(); }
     public function prepare-to-leave() {
@@ -679,13 +721,15 @@ export component WorkspaceChat inherits Rectangle {
                     visible: root.inserted.length > 0;
                     rows: root.inserted;
                     preview: root.preview; attachments-available: root.active && root.live;
-                    images-available: root.active && root.live;
+                    images-available: root.active && root.live && root.images-enabled;
                     viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                     export-supported: root.export-supported;
                     save-attachment(post, id) => { root.save-attachment(post, id); }
                     preview-attachment(post, id) => { root.preview-attachment(post, id); }
                     open-image(post, id) => { root.open-image(post, id); }
-                    image-visible(post, id, full, visible) => { root.image-visible(post, id, full, visible); }
+                    image-visible(post, id, full, occurrence, visit, visible) => {
+                        root.image-visible(post, id, full, occurrence, visit, visible);
+                    }
                 }
                 rows := VerticalLayout {
                     y: root.insertion-height; width: parent.width; height: self.preferred-height;
@@ -693,13 +737,15 @@ export component WorkspaceChat inherits Rectangle {
                     spacing: 19px;
                     for page in root.history: HistoryPosts {
                         rows: page.rows; preview: root.preview; attachments-available: root.active && root.live;
-                        images-available: root.active && root.live;
+                        images-available: root.active && root.live && root.images-enabled;
                         viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                         export-supported: root.export-supported;
                         save-attachment(post, id) => { root.save-attachment(post, id); }
                         preview-attachment(post, id) => { root.preview-attachment(post, id); }
                         open-image(post, id) => { root.open-image(post, id); }
-                        image-visible(post, id, full, visible) => { root.image-visible(post, id, full, visible); }
+                        image-visible(post, id, full, occurrence, visit, visible) => {
+                            root.image-visible(post, id, full, occurrence, visit, visible);
+                        }
                     }
                     for item in root.samples: Post {
                         author: item.author; body: ChatFormatting.markdown(item.body); own: item.own;
