@@ -260,6 +260,10 @@ fn managed_peer_fixture() {
     fs::write(home.join("restored"), b"ready").unwrap();
     await_file(&home.join("end"));
     assert_eq!(wire(&socket, event(CaptureEvent::End))["ok"], true);
+    if home.join("end-handshake").exists() {
+        fs::write(home.join("end-accepted"), b"accepted").unwrap();
+        await_file(&home.join("continue-end"));
+    }
     assert_eq!(
         wire(
             &socket,
@@ -625,7 +629,14 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
         fixture.snapshot(&pane_id).program_status.is_empty(),
         "old OSC must not resurrect after foreground return"
     );
+    fs::write(fixture.home.join("end-handshake"), b"enabled").unwrap();
     fs::write(fixture.home.join("end"), b"go").unwrap();
+    await_file(&fixture.home.join("end-accepted"));
+    assert!(
+        registry.snapshot().unwrap().panes[0].harness.is_none(),
+        "authenticated End must immediately clear the managed harness without another observation"
+    );
+    fs::write(fixture.home.join("continue-end"), b"go").unwrap();
     await_file(&fixture.home.join("ended"));
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -1119,7 +1130,7 @@ fn managed_shells_receive_only_matching_bkpr_utility_without_harness_wrappers() 
                     argv: vec![
                         "/bin/sh".into(),
                         "-c".into(),
-                        r#"printf '%s' "$PATH" > managed-shell-path; command -v bkpr > managed-shell-bkpr; env > managed-shell-env; exec sleep 60"#.into(),
+                        r#"printf '%s' "$PATH" > managed-shell-path; command -v bkpr > managed-shell-bkpr; env > managed-shell-env.tmp; mv managed-shell-env.tmp managed-shell-env; exec sleep 60"#.into(),
                     ],
                     cwd: fixture.home.clone(),
                     home: fixture.home.clone(),
@@ -1174,12 +1185,15 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
         .inner
         .observer_started
         .store(true, Ordering::Release);
-    let binary = fixture.home.join("recognized-claude");
-    fs::create_dir_all(&binary).unwrap();
-    let binary = binary.join("claude");
+    let binary_dir = fixture.home.join("recognized-claude");
+    fs::create_dir_all(&binary_dir).unwrap();
+    fs::set_permissions(&binary_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = binary_dir.join("claude");
     fs::copy("/bin/sh", &binary).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-    let spawn = |reference: &str, ready: &str| {
+    let alias = binary_dir.join("claude-code");
+    std::os::unix::fs::symlink(&binary, &alias).unwrap();
+    let spawn = |executable: &Path, reference: &str, ready: &str| {
         registry
             .request(Request::new(Operation::PaneSpawn {
                 workspace_id: None,
@@ -1189,7 +1203,7 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
                     reference: reference.into(),
                     spec: PaneSpawnSpec {
                         argv: vec![
-                            binary.to_str().unwrap().into(),
+                            executable.to_str().unwrap().into(),
                             "-c".into(),
                             format!("printf ready > \"$HOME/{ready}\"; IFS= read -r hold"),
                         ],
@@ -1214,31 +1228,55 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
             .unwrap()
             .to_owned()
     };
-    let first = spawn("first", "first-ready");
-    await_file(&fixture.home.join("first-ready"));
-    registry.observe_processes();
-    let observed = |pane_id: &str| {
-        registry
-            .snapshot()
-            .unwrap()
-            .panes
-            .into_iter()
-            .find(|pane| pane.id == pane_id)
-            .unwrap()
-            .harness
-            .unwrap()
+    let observe = |pane_id: &str, expected: Option<bool>| -> HarnessInfo {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            registry.observe_processes();
+            if let Some(harness) = registry
+                .snapshot()
+                .unwrap()
+                .panes
+                .into_iter()
+                .find(|pane| pane.id == pane_id)
+                .and_then(|pane| pane.harness)
+                && harness.durable_integration == expected
+            {
+                return harness;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "integration observation did not complete for {pane_id}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
     };
-    let first_harness = observed(&first);
+    let first = spawn(&binary, "first", "first-ready");
+    await_file(&fixture.home.join("first-ready"));
+    let first_harness = observe(&first, Some(false));
     assert_eq!(first_harness.kind, HarnessKind::Claude);
     assert!(first_harness.managed.is_none());
     assert_eq!(first_harness.launch_selector.as_deref(), Some("claude"));
     assert_eq!(first_harness.durable_integration, Some(false));
 
+    let alias_pane = spawn(&alias, "alias", "alias-ready");
+    await_file(&fixture.home.join("alias-ready"));
+    let alias_harness = observe(&alias_pane, Some(false));
+    assert_eq!(alias_harness.kind, HarnessKind::Claude);
+    assert_eq!(
+        alias_harness.launch_selector.as_deref(),
+        Some("claude-code")
+    );
+
     let data = crate::harness::integration_data_root(&fixture.home, true);
     let manifest_path = bkpr_protocol::integration::manifest_path(&data, HarnessKind::Claude, &[]);
     let profile = manifest_path.parent().unwrap();
     fs::create_dir_all(profile).unwrap();
-    fs::set_permissions(profile, fs::Permissions::from_mode(0o700)).unwrap();
+    for directory in profile
+        .ancestors()
+        .take_while(|directory| directory.starts_with(&fixture.home))
+    {
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let root = data.join("claude/versions/fixture");
     fs::create_dir_all(&root).unwrap();
     let manifest = serde_json::json!({
@@ -1255,15 +1293,26 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
 
-    let second = spawn("second", "second-ready");
+    let second = spawn(&binary, "second", "second-ready");
     await_file(&fixture.home.join("second-ready"));
-    registry.observe_processes();
-    let first_again = observed(&first);
-    assert_eq!(first_again.durable_integration, Some(false));
-    let second_harness = observed(&second);
+    let second_harness = observe(&second, Some(true));
     assert_eq!(second_harness.kind, HarnessKind::Claude);
     assert_eq!(second_harness.launch_selector.as_deref(), Some("claude"));
     assert_eq!(second_harness.durable_integration, Some(true));
+    registry.observe_processes();
+    let snapshot = registry.snapshot().unwrap();
+    for (pane_id, selector) in [(&first, "claude"), (&alias_pane, "claude-code")] {
+        let harness = snapshot
+            .panes
+            .iter()
+            .find(|pane| &pane.id == pane_id)
+            .unwrap()
+            .harness
+            .as_ref()
+            .unwrap();
+        assert_eq!(harness.durable_integration, Some(false));
+        assert_eq!(harness.launch_selector.as_deref(), Some(selector));
+    }
 }
 
 #[cfg(target_os = "linux")]

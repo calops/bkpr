@@ -24,75 +24,10 @@ fn mcp_keys() -> [String; 2] {
     ["mcpServers".into(), "bkpr".into()]
 }
 
-fn profile(value: Option<&std::ffi::OsString>) -> Result<Option<&str>> {
-    let Some(value) = value else { return Ok(None) };
-    let value = value.to_str().context("Omp profile must be UTF-8")?.trim();
-    if value.is_empty() || value == "default" {
-        return Ok(None);
-    }
-    let base = value.split('.').next().unwrap_or_default();
-    let reserved = matches!(base, "con" | "prn" | "aux" | "nul")
-        || (base.len() == 4
-            && (base.starts_with("com") || base.starts_with("lpt"))
-            && base.as_bytes()[3].is_ascii_digit());
-    ensure!(
-        value.len() <= 64
-            && value.as_bytes()[0].is_ascii_alphanumeric()
-            && value.bytes().all(|byte| byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || b"._-".contains(&byte))
-            && !value.ends_with('.')
-            && !reserved,
-        "invalid native Omp profile"
-    );
-    Ok(Some(value))
-}
-
 fn agent_directory(paths: &Paths) -> Result<PathBuf> {
     // Omp 18.19: pi-utils/dirs.ts selects OMP_PROFILE before PI_PROFILE;
     // getAgentDir() is the unflattened native config root, not an XDG data path.
-    let selected = profile(
-        paths
-            .environment
-            .get(std::ffi::OsStr::new("OMP_PROFILE"))
-            .or_else(|| paths.environment.get(std::ffi::OsStr::new("PI_PROFILE"))),
-    )?;
-    let config = paths
-        .environment
-        .get(std::ffi::OsStr::new("PI_CONFIG_DIR"))
-        .filter(|value| !value.is_empty())
-        .map(|value| value.to_str().context("Omp config directory must be UTF-8"))
-        .transpose()?
-        .unwrap_or(".omp");
-    // Native path.join(home, config) retains home even for a leading slash.
-    let root = paths.home.join(config.trim_start_matches('/'));
-    if let Some(selected) = selected {
-        return Ok(root.join("profiles").join(selected).join("agent"));
-    }
-    let fallback = root.join("agent");
-    let legacy_profile = profile(paths.environment.get(std::ffi::OsStr::new("PI_PROFILE")))
-        .ok()
-        .flatten();
-    let inherited = legacy_profile.map(|name| root.join("profiles").join(name).join("agent"));
-    if paths
-        .environment
-        .get(std::ffi::OsStr::new("PI_CODING_AGENT_DIR"))
-        .is_some_and(|value| {
-            inherited
-                .as_ref()
-                .is_some_and(|path| path.as_os_str() == value)
-        })
-    {
-        return Ok(fallback);
-    }
-    if paths
-        .environment
-        .get(std::ffi::OsStr::new("PI_CODING_AGENT_DIR"))
-        .is_none_or(|value| value.is_empty())
-    {
-        return Ok(fallback);
-    }
-    paths.env_path("PI_CODING_AGENT_DIR", fallback)
+    bkpr_protocol::integration::omp_agent_directory(&paths.home, &paths.cwd, &paths.environment)
 }
 
 #[derive(Default)]

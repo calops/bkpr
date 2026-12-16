@@ -5,10 +5,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+    path::{Component, Path, PathBuf},
+};
+#[cfg(feature = "unix-integration")]
+use std::{
     fs::{self, OpenOptions},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
 };
 
 /// Schema version written into owned native integration records.
@@ -27,6 +32,7 @@ pub const INTEGRATION_PENDING_FILE: &str = "pending.json";
 pub const INTEGRATION_BUNDLE_FILE: &str = ".bundle.json";
 /// Maximum private record file size accepted by installer/observation readers.
 pub const INTEGRATION_MAX_FILE: u64 = 16 * 1024 * 1024;
+#[cfg(feature = "unix-integration")]
 const MAX_PROFILES_SCANNED: usize = 64;
 
 /// Omp's native user MCP file names recognized by legacy scope validation.
@@ -231,15 +237,17 @@ pub fn validate_omp_legacy_record(
         return Ok(());
     }
     let file = mcp.context("missing legacy Omp scope")?;
+    let manifest_file = serde_json::to_value(path.with_file_name(INTEGRATION_MANIFEST_FILE))?;
+    let program = serde_json::to_value(&manifest.program)?;
     let args = json!([
         "capture",
         "installed-mcp",
         "--harness",
         "omp",
         "--installation",
-        path.with_file_name(INTEGRATION_MANIFEST_FILE)
+        manifest_file
     ]);
-    let values = [json!("stdio"), json!(manifest.program), args];
+    let values = [json!("stdio"), program, args];
     ensure!(
         manifest.entries.len() == OMP_MCP_FIELDS.len()
             && OMP_MCP_FIELDS
@@ -263,107 +271,96 @@ pub fn validate_omp_legacy_record(
     Ok(())
 }
 
-/// Refuse traversal, symlink ancestors and unsafe directory ownership along an integration path.
-pub fn safe_path(path: &Path) -> Result<()> {
-    ensure!(
-        path.is_absolute()
-            && !path
-                .components()
-                .any(|part| matches!(part, Component::ParentDir)),
-        "integration path must be absolute without parent traversal"
-    );
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(metadata) => {
-                ensure!(
-                    !metadata.file_type().is_symlink(),
-                    "refusing symlink integration path {}",
-                    ancestor.display()
-                );
-                if ancestor != path {
-                    ensure!(
-                        metadata.is_dir(),
-                        "integration ancestor is not a directory: {}",
-                        ancestor.display()
-                    );
-                }
-                if metadata.is_dir() {
-                    let uid = metadata.uid();
-                    let mode = metadata.permissions().mode();
-                    ensure!(
-                        (uid == 0 || uid == unsafe { libc::geteuid() })
-                            && (mode & 0o022 == 0 || uid == 0 && mode & 0o1000 != 0),
-                        "unsafe integration directory {}",
-                        ancestor.display()
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("inspect integration path {}", ancestor.display()));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
-    safe_path(path)?;
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read integration file {}", path.display()));
-        }
-    };
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.nlink() == 1
-            && metadata.permissions().mode() & 0o022 == 0
-            && metadata.len() <= INTEGRATION_MAX_FILE,
-        "unsafe or oversized integration file {}",
-        path.display()
-    );
-    let mut bytes = Vec::new();
-    file.take(INTEGRATION_MAX_FILE + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= INTEGRATION_MAX_FILE,
-        "integration file exceeds 16 MiB: {}",
-        path.display()
-    );
-    Ok(Some(bytes))
-}
-
-/// Read one private owned JSON ownership record without following symlinks.
-pub fn read_owned_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    if let Err(error) = fs::symlink_metadata(path) {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        return Err(error.into());
-    }
-    let Some(bytes) = read_private(path)? else {
+fn omp_profile(value: Option<&OsString>) -> Result<Option<&str>> {
+    let Some(value) = value else {
         return Ok(None);
     };
-    let parent = path.parent().context("invalid installation record path")?;
-    let directory = fs::metadata(parent)?;
+    let value = value.to_str().context("Omp profile must be UTF-8")?.trim();
+    if value.is_empty() || value == "default" {
+        return Ok(None);
+    }
+    let base = value.split('.').next().unwrap_or_default();
+    let reserved = matches!(base, "con" | "prn" | "aux" | "nul")
+        || (base.len() == 4
+            && (base.starts_with("com") || base.starts_with("lpt"))
+            && base.as_bytes()[3].is_ascii_digit());
     ensure!(
-        directory.uid() == unsafe { libc::geteuid() }
-            && directory.permissions().mode() & 0o077 == 0
-            && fs::metadata(path)?.permissions().mode() & 0o077 == 0,
-        "installation ownership must be private and owned"
+        value.len() <= 64
+            && value.as_bytes()[0].is_ascii_alphanumeric()
+            && value.bytes().all(|byte| byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || b"._-".contains(&byte))
+            && !value.ends_with('.')
+            && !reserved,
+        "invalid native Omp profile"
     );
-    Ok(Some(serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow::anyhow!("invalid installation ownership record {}", path.display())
-    })?))
+    Ok(Some(value))
+}
+
+fn omp_environment_path(
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+    name: &str,
+    fallback: PathBuf,
+) -> Result<PathBuf> {
+    let value = environment
+        .get(OsStr::new(name))
+        .map(PathBuf::from)
+        .unwrap_or(fallback);
+    ensure!(!value.as_os_str().is_empty(), "{name} must not be empty");
+    Ok(if value.is_absolute() {
+        value
+    } else {
+        cwd.join(value)
+    })
+}
+
+/// Resolve Omp's native agent directory from home, invocation cwd and environment.
+pub fn omp_agent_directory(
+    home: &Path,
+    cwd: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Result<PathBuf> {
+    // Omp 18.19: pi-utils/dirs.ts selects OMP_PROFILE before PI_PROFILE;
+    // getAgentDir() is the unflattened native config root, not an XDG data path.
+    let selected = omp_profile(
+        environment
+            .get(OsStr::new("OMP_PROFILE"))
+            .or_else(|| environment.get(OsStr::new("PI_PROFILE"))),
+    )?;
+    let config = environment
+        .get(OsStr::new("PI_CONFIG_DIR"))
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_str().context("Omp config directory must be UTF-8"))
+        .transpose()?
+        .unwrap_or(".omp");
+    // Native path.join(home, config) retains home even for a leading slash.
+    let root = home.join(config.trim_start_matches('/'));
+    if let Some(selected) = selected {
+        return Ok(root.join("profiles").join(selected).join("agent"));
+    }
+    let fallback = root.join("agent");
+    let legacy_profile = omp_profile(environment.get(OsStr::new("PI_PROFILE")))
+        .ok()
+        .flatten();
+    let inherited = legacy_profile.map(|name| root.join("profiles").join(name).join("agent"));
+    if environment
+        .get(OsStr::new("PI_CODING_AGENT_DIR"))
+        .is_some_and(|value| {
+            inherited
+                .as_ref()
+                .is_some_and(|path| path.as_os_str() == value)
+        })
+    {
+        return Ok(fallback);
+    }
+    if environment
+        .get(OsStr::new("PI_CODING_AGENT_DIR"))
+        .is_none_or(|value| value.is_empty())
+    {
+        return Ok(fallback);
+    }
+    omp_environment_path(cwd, environment, "PI_CODING_AGENT_DIR", fallback)
 }
 
 /// Validate schema, harness kind, profile scope and asset containment of an ownership record.
@@ -382,11 +379,12 @@ pub fn validate_manifest_scope(path: &Path, kind: HarnessKind, manifest: &Manife
         .map(|entry| entry.file.as_path())
         .chain(manifest.files.iter().map(|file| file.path.as_path()))
         .collect();
-    if kind == HarnessKind::Omp {
-        let legacy_mcp = omp_scope_mcp(manifest)?;
-        files.extend(legacy_mcp);
-        validate_omp_legacy_record(manifest, path, legacy_mcp)?;
-    } else {
+    let legacy_mcp = (kind == HarnessKind::Omp)
+        .then(|| omp_scope_mcp(manifest))
+        .transpose()?
+        .flatten();
+    files.extend(legacy_mcp);
+    if kind != HarnessKind::Omp {
         ensure!(
             manifest.omp_legacy_mcp.is_none(),
             "unexpected legacy Omp scope"
@@ -412,63 +410,202 @@ pub fn validate_manifest_scope(path: &Path, kind: HarnessKind, manifest: &Manife
             "installation asset escaped its immutable root"
         );
     }
+    if kind == HarnessKind::Omp {
+        validate_omp_legacy_record(manifest, path, legacy_mcp)?;
+    }
     Ok(())
 }
 
-/// Read and validate one owned manifest record, returning `None` when absent.
-pub fn read_manifest_record(path: &Path, kind: HarnessKind) -> Result<Option<Manifest>> {
-    let manifest: Option<Manifest> = read_owned_record(path)?;
-    if let Some(manifest) = &manifest {
-        validate_manifest_scope(path, kind, manifest)?;
-    }
-    Ok(manifest)
-}
+/// Native filesystem recognition helpers, unavailable to portable protocol consumers.
+#[cfg(feature = "unix-integration")]
+mod native {
+    use super::*;
 
-/// Best-effort durable integration presence for a pane data root: `Some(true)` valid owned
-/// record present, `Some(false)` confirmed absent, `None` unreadable/incomplete/unsupported.
-pub fn durable_integration_present(data_root: &Path, kind: HarnessKind) -> Option<bool> {
-    if !kind.is_managed() {
-        return None;
+    /// Refuse traversal, symlink ancestors and unsafe directory ownership along an integration path.
+    pub fn safe_path(path: &Path) -> Result<()> {
+        ensure!(
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir)),
+            "integration path must be absolute without parent traversal"
+        );
+        for ancestor in path.ancestors() {
+            match fs::symlink_metadata(ancestor) {
+                Ok(metadata) => {
+                    ensure!(
+                        !metadata.file_type().is_symlink(),
+                        "refusing symlink integration path {}",
+                        ancestor.display()
+                    );
+                    if ancestor != path {
+                        ensure!(
+                            metadata.is_dir(),
+                            "integration ancestor is not a directory: {}",
+                            ancestor.display()
+                        );
+                    }
+                    if metadata.is_dir() {
+                        let uid = metadata.uid();
+                        let mode = metadata.permissions().mode();
+                        ensure!(
+                            (uid == 0 || uid == unsafe { libc::geteuid() })
+                                && (mode & 0o022 == 0 || uid == 0 && mode & 0o1000 != 0),
+                            "unsafe integration directory {}",
+                            ancestor.display()
+                        );
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("inspect integration path {}", ancestor.display())
+                    });
+                }
+            }
+        }
+        Ok(())
     }
-    let profiles = data_root.join(kind.as_str()).join(INTEGRATION_PROFILES_DIR);
-    let metadata = match fs::symlink_metadata(&profiles) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
-        Err(_) => return None,
-    };
-    if !metadata.is_dir() || safe_path(&profiles).is_err() {
-        return None;
+
+    /// Read one bounded, non-writable integration file without following a symlink.
+    pub fn read_integration_file(path: &Path) -> Result<Option<Vec<u8>>> {
+        safe_path(path)?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read integration file {}", path.display()));
+            }
+        };
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.nlink() == 1
+                && metadata.permissions().mode() & 0o022 == 0
+                && metadata.len() <= INTEGRATION_MAX_FILE,
+            "unsafe or oversized integration file {}",
+            path.display()
+        );
+        let mut bytes = Vec::new();
+        file.take(INTEGRATION_MAX_FILE + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= INTEGRATION_MAX_FILE,
+            "integration file exceeds 16 MiB: {}",
+            path.display()
+        );
+        Ok(Some(bytes))
     }
-    let entries = fs::read_dir(&profiles).ok()?;
-    let mut complete = true;
-    for (index, entry) in entries.enumerate() {
-        if index >= MAX_PROFILES_SCANNED {
+
+    /// Read one private owned JSON ownership record without following symlinks.
+    pub fn read_owned_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+        if let Err(error) = fs::symlink_metadata(path) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+        let Some(bytes) = read_integration_file(path)? else {
+            return Ok(None);
+        };
+        let parent = path.parent().context("invalid installation record path")?;
+        let directory = fs::metadata(parent)?;
+        ensure!(
+            directory.uid() == unsafe { libc::geteuid() }
+                && directory.permissions().mode() & 0o077 == 0
+                && fs::metadata(path)?.permissions().mode() & 0o077 == 0,
+            "installation ownership must be private and owned"
+        );
+        Ok(Some(serde_json::from_slice(&bytes).map_err(|_| {
+            anyhow::anyhow!("invalid installation ownership record {}", path.display())
+        })?))
+    }
+
+    /// Read and validate one owned manifest record, returning `None` when absent.
+    pub fn read_manifest_record(path: &Path, kind: HarnessKind) -> Result<Option<Manifest>> {
+        let manifest: Option<Manifest> = read_owned_record(path)?;
+        if let Some(manifest) = &manifest {
+            validate_manifest_scope(path, kind, manifest)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Best-effort durable integration presence for a pane data root: `Some(true)` a valid owned
+    /// record matches the observed family/profile, `Some(false)` confirmed absent, `None`
+    /// unreadable/incomplete/unsupported. Omp requires the observed applicable loader path.
+    pub fn durable_integration_present(
+        data_root: &Path,
+        kind: HarnessKind,
+        expected_loader: Option<&Path>,
+    ) -> Option<bool> {
+        if !kind.is_managed() || (kind == HarnessKind::Omp && expected_loader.is_none()) {
             return None;
         }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => {
+        let profiles = data_root.join(kind.as_str()).join(INTEGRATION_PROFILES_DIR);
+        let metadata = match fs::symlink_metadata(&profiles) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+        };
+        if !metadata.is_dir() || safe_path(&profiles).is_err() {
+            return None;
+        }
+        let entries = fs::read_dir(&profiles).ok()?;
+        let mut complete = true;
+        for (index, entry) in entries.enumerate() {
+            if index >= MAX_PROFILES_SCANNED {
+                return None;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => {
+                    complete = false;
+                    continue;
+                }
+            };
+            if !file_type.is_dir() || file_type.is_symlink() {
                 complete = false;
                 continue;
             }
-        };
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(_) => {
-                complete = false;
-                continue;
+            let profile = entry.path();
+            match fs::symlink_metadata(profile.join(INTEGRATION_PENDING_FILE)) {
+                Ok(_) => return None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
             }
-        };
-        if !file_type.is_dir() || file_type.is_symlink() {
-            complete = false;
-            continue;
+            let manifest_path = profile.join(INTEGRATION_MANIFEST_FILE);
+            match read_manifest_record(&manifest_path, kind) {
+                Ok(Some(manifest)) => {
+                    if kind == HarnessKind::Omp
+                        && manifest.files.first().map(|file| file.path.as_path()) != expected_loader
+                    {
+                        continue;
+                    }
+                    return Some(true);
+                }
+                Ok(None) => {}
+                Err(_) => complete = false,
+            }
         }
-        let manifest = entry.path().join(INTEGRATION_MANIFEST_FILE);
-        match read_manifest_record(&manifest, kind) {
-            Ok(Some(_)) => return Some(true),
-            Ok(None) => {}
-            Err(_) => complete = false,
-        }
+        complete.then_some(false)
     }
-    complete.then_some(false)
 }
+
+#[cfg(feature = "unix-integration")]
+pub use native::{
+    durable_integration_present, read_integration_file, read_manifest_record, read_owned_record,
+    safe_path,
+};

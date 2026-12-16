@@ -130,12 +130,13 @@ include OpenCode 1.
 
 Inside a Bkpr pane, use explicit managed launches such as `bkpr run claude`
 or `bkpr run pi` when testing the supported adapters. Bare shell commands run
-the native executable without Bkpr capture or tools; Bkpr shows a one-time
-dismissible hint when it recognizes such a harness. `bkpr run opencode` uses
-OpenCode 2's private native standalone service with launch-local Bkpr
-MCP/capture configuration. Explicit external-service and utility modes remain
-native and unmanaged. See [Harness capture](#harness-capture) for the supported
-native behavior.
+the native executable without Bkpr capture or tools; when Bkpr recognizes one
+of the six managed-capable harness families this way it shows a one-time
+dismissible hint in that TUI session. `bkpr run opencode` uses OpenCode 2's
+private native standalone service with launch-local Bkpr MCP/capture
+configuration. Explicit external-service and utility modes remain native and
+unmanaged. See [Harness capture](#harness-capture) for the supported native
+behavior.
 
 ## Native CLI
 
@@ -607,10 +608,14 @@ tokens, sockets, or live bindings. Managed launches supply private
 credentials separately. Outside a valid managed launch, installed extensions
 and hooks stay inactive and the installed MCP exposes no tools. Durable
 installation does not adopt an unwrapped process: only `bkpr run HARNESS`
-establishes launch authority. A recognized bare harness running without a
-managed launch gets one dismissible TUI hint per launch, pointing at `bkpr run`
-and at `bkpr install` when a durable integration is absent; the hint never
-changes the harness or its configuration.
+establishes launch authority. A recognized bare harness from a managed-capable
+family running without a managed launch gets one dismissible TUI hint per
+launch for that TUI session, pointing at `bkpr run` and at `bkpr install` when
+no matching valid ownership record is found for the observed family (and the
+Omp profile when observable); incomplete or unreadable ownership state does
+not recommend installation, and the hint never changes the harness or its
+configuration. An ownership record confirms only durable installation
+evidence, not that the active native profile loaded its settings successfully.
 
 Normal launches do not install or update profiles. Missing installations retain
 the private launch-local path where supported; stale, edited or conflicting
@@ -701,10 +706,12 @@ managed capture requires kernel peer-PIDFD support and fails closed when
 unavailable. macOS capture is not runtime-verified.
 
 Managed launches are explicit and do not rewrite shell or direnv environments.
-When foreground recognition observes a recognized harness running without a
-managed launch, the TUI shows one dismissible hint per launch pointing at
-`bkpr run` and, when no owned durable integration is present, at `bkpr install`.
-The hint never changes the harness or its configuration. `bkpr run` remains
+When foreground recognition observes a managed-capable harness running without
+a managed launch, the TUI shows one dismissible hint per launch for that TUI
+session, pointing at `bkpr run` and, when no matching valid ownership record is
+found, at `bkpr install`. Unknown, interrupted or unreadable ownership state
+stays unknown rather than claiming installation is missing. The hint never
+changes the harness or its configuration. `bkpr run` remains
 available through the matching executable. Native first-run trust, account and
 terms prompts remain the user's responsibility; Bkpr does not approve them.
 

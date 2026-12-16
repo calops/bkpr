@@ -289,6 +289,15 @@ impl ToastStack {
             .filter(|card| card.outer.width != 0 && card.outer.height != 0)
     }
 
+    /// Whether a retained card is currently positioned for submission.
+    /// Returns `None` once the card was dismissed, expired or evicted.
+    pub fn card_visibility(&self, id: ToastId) -> Option<bool> {
+        self.cards
+            .iter()
+            .find(|card| card.id == id)
+            .map(|card| card.outer.width != 0 && card.outer.height != 0)
+    }
+
     /// Current control styles in dismiss, then action order. Suitable as a
     /// retained presentation key; missing controls use the idle state.
     pub fn button_states(&self, card: &ToastCard) -> [State; 2] {

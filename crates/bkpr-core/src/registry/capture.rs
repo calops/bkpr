@@ -622,48 +622,76 @@ impl Registry {
             })
             .collect()
     }
-    /// Reuse the published observation for an unchanged unmanaged launch; otherwise scan once.
+    /// Resolve a launch's selector and cached integration observation, queueing a probe on miss.
     fn observe_launch(
         &self,
         pane_id: &str,
         kind: HarnessKind,
         pid: u32,
         birth: &str,
-    ) -> (Option<String>, Option<bool>) {
-        let (previous, data_root) = {
+        cwd: Option<&Path>,
+        probe_integration: bool,
+    ) -> Option<(Option<String>, Option<bool>)> {
+        let key = IntegrationKey {
+            pane_id: pane_id.to_owned(),
+            kind: kind.as_str(),
+            pid,
+            birth: birth.to_owned(),
+        };
+        {
+            let observations = self.inner.integration_observations.lock().unwrap();
+            if let Some(observation) = observations.get(&key)
+                && !observation.pending
+            {
+                return Some((observation.launch_selector.clone(), observation.durable));
+            }
+        }
+        if !probe_integration {
+            return None;
+        }
+        let (home, isolated_environment) = {
             let state = self.inner.state.lock().unwrap();
-            let Some(info) = state
+            let info = state
                 .record
                 .registry
                 .panes
                 .iter()
-                .find(|info| info.id == pane_id)
-            else {
-                return (None, None);
-            };
-            let previous = info
-                .harness
-                .as_ref()
-                .filter(|harness| {
-                    harness.managed.is_none()
-                        && harness.kind == kind
-                        && harness.pid == pid
-                        && harness.birth == birth
-                })
-                .cloned();
-            let data_root = harness::integration_data_root(&info.home, info.isolated_environment);
-            (previous, data_root)
+                .find(|info| info.id == pane_id)?;
+            (info.home.clone(), info.isolated_environment)
         };
-        if let Some(previous) = previous {
-            return (previous.launch_selector, previous.durable_integration);
-        }
+        let data_root = harness::integration_data_root(&home, isolated_environment);
         let selector = proc::launch_selector(pid as i32, kind);
-        let durable = if kind.is_managed() {
-            bkpr_protocol::integration::durable_integration_present(&data_root, kind)
-        } else {
-            None
+        let sender = self.inner.integration_wake.lock().unwrap().clone()?;
+        let mut observations = self.inner.integration_observations.lock().unwrap();
+        if let Some(observation) = observations.get(&key)
+            && !observation.pending
+        {
+            return Some((observation.launch_selector.clone(), observation.durable));
+        }
+        while observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS {
+            observations.pop_first();
+        }
+        observations.insert(
+            key.clone(),
+            IntegrationObservation {
+                launch_selector: selector.clone(),
+                durable: None,
+                pending: true,
+            },
+        );
+        let probe = IntegrationProbe {
+            key: key.clone(),
+            kind,
+            pid: pid as i32,
+            data_root,
+            home,
+            cwd: cwd.map(Path::to_path_buf),
         };
-        (selector, durable)
+        if sender.try_send(probe).is_err() {
+            observations.remove(&key);
+            return None;
+        }
+        None
     }
     fn publish_facts(
         &self,
@@ -966,25 +994,37 @@ impl Registry {
         }
     }
     pub(super) fn observe_processes(&self) {
-        self.observe_processes_with(|panes| {
-            #[cfg(target_os = "linux")]
-            return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = panes;
-                None
-            }
-        });
+        self.observe_processes_with_options(
+            |panes| {
+                #[cfg(target_os = "linux")]
+                return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = panes;
+                    None
+                }
+            },
+            true,
+        );
     }
 
     /// Observe recovery directories from a full process snapshot before termination.
     pub(super) fn checkpoint_processes(&self) {
-        self.observe_processes_with(|_| None);
+        self.observe_processes_with_options(|_| None, false);
     }
 
+    #[cfg(test)]
     fn observe_processes_with(
         &self,
         scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
+    ) {
+        self.observe_processes_with_options(scoped_snapshot, true);
+    }
+
+    fn observe_processes_with_options(
+        &self,
+        scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
+        probe_integration: bool,
     ) {
         let panes = self.running_panes();
         if panes.is_empty() {
@@ -1060,10 +1100,23 @@ impl Registry {
             self.inner.channels.reconcile_retired_work();
             self.role_launches_changed();
         }
-        if !self.publish_process_sample(&panes, &valid_launches, table, version, scoped.is_some())
-            && let Ok(full) = proc::fresh_snapshot()
+        if !self.publish_process_sample(
+            &panes,
+            &valid_launches,
+            table,
+            version,
+            scoped.is_some(),
+            probe_integration,
+        ) && let Ok(full) = proc::fresh_snapshot()
         {
-            self.publish_process_sample(&panes, &valid_launches, &full, version, false);
+            self.publish_process_sample(
+                &panes,
+                &valid_launches,
+                &full,
+                version,
+                false,
+                probe_integration,
+            );
         }
     }
 
@@ -1074,6 +1127,7 @@ impl Registry {
         table: &HashMap<i32, Process>,
         version: u64,
         scoped: bool,
+        probe_integration: bool,
     ) -> bool {
         let mut foreground: HashMap<u64, Vec<&Process>> = HashMap::new();
         for p in table
@@ -1172,7 +1226,14 @@ impl Registry {
             let info = selected.and_then(|(_, p, kind)| {
                 let cwd = cwd.clone()?;
                 let (launch_selector, durable_integration) = if unmanaged {
-                    self.observe_launch(id, kind, p.pid as u32, &p.identity)
+                    self.observe_launch(
+                        id,
+                        kind,
+                        p.pid as u32,
+                        &p.identity,
+                        Some(&cwd),
+                        probe_integration,
+                    )?
                 } else {
                     (None, None)
                 };

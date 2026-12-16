@@ -177,7 +177,10 @@ bkpr run pi
 conversation to Bkpr's messaging and recovery tools. Native arguments still
 work, for example `bkpr run codex -- resume`. Managed shells prepend only a
 private matching `bkpr` utility to `PATH`; they do not receive harness PATH
-wrappers or edit shell profiles.
+wrappers or edit shell profiles. When a bare command from a managed-capable
+harness family runs outside a managed launch, the TUI shows one dismissible
+hint per launch for that TUI session, pointing at `bkpr run` and at
+`bkpr install` when no matching durable integration record is found.
 
 Managed harnesses are Claude Code, Codex, Omp, OpenCode 2, Pi and Antigravity.
 The optional `nix develop .#harnesses` shell supplies pinned native CLIs.

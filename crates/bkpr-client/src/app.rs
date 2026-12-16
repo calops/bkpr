@@ -633,6 +633,7 @@ struct App {
     toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
     harness_hints: Arc<Mutex<harness_hint::Seen>>,
+    pending_hints: Vec<(toast::ToastId, harness_hint::LaunchKey)>,
     pub(super) session_diagnostic: Option<diagnostics::DiagnosticId>,
     diagnostic_view: Option<diagnostics::Viewer>,
     guide: GuideCache,
@@ -2057,21 +2058,49 @@ impl App {
         let now = Instant::now();
         let mut seen = self.harness_hints.lock().unwrap();
         seen.reconcile(&live);
-        if hints.is_empty() {
-            return;
-        }
         let mut toasts = self.toasts.lock().unwrap();
+        self.pending_hints
+            .retain(|(id, _)| toasts.card_visibility(*id).is_some());
         for hint in hints {
-            if seen.contains(&hint.key) {
+            if seen.contains(&hint.key)
+                || self
+                    .pending_hints
+                    .iter()
+                    .any(|(_, pending)| pending == &hint.key)
+            {
                 continue;
             }
             if !toasts.has_capacity() {
                 break;
             }
             let message = hint.message();
-            seen.mark_presented(hint.key);
-            toasts.push(&message, now, harness_hint::HINT_LIFETIME);
+            let id = toasts.push(&message, now, harness_hint::HINT_LIFETIME);
+            self.pending_hints.push((id, hint.key));
         }
+    }
+
+    /// Promote queued hints only after the framework positions their card for submission.
+    pub(super) fn settle_harness_hints(&mut self) {
+        if self.pending_hints.is_empty() {
+            return;
+        }
+        let states = {
+            let toasts = self.toasts.lock().unwrap();
+            self.pending_hints
+                .iter()
+                .map(|(id, key)| (*id, key.clone(), toasts.card_visibility(*id)))
+                .collect::<Vec<_>>()
+        };
+        let mut seen = self.harness_hints.lock().unwrap();
+        let mut remaining = Vec::new();
+        for (id, key, visibility) in states {
+            match visibility {
+                Some(true) => seen.mark_presented(key),
+                Some(false) => remaining.push((id, key)),
+                None => {}
+            }
+        }
+        self.pending_hints = remaining;
     }
 
     fn focus(&mut self, pane: String) {
@@ -7049,6 +7078,7 @@ impl App {
             toasts,
             diagnostics,
             harness_hints,
+            pending_hints: Vec::new(),
             session_diagnostic: None,
             diagnostic_view: None,
             guide: GuideCache::default(),
@@ -8256,6 +8286,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
             }
             drop(toasts);
+            app.settle_harness_hints();
             let faint_background = popup
                 && (consent_open || app.theme_picker.is_none())
                 && crate::appearance::MODAL_BACKGROUND_FAINT;
@@ -10022,6 +10053,7 @@ pub(super) mod tests {
                 toasts: Arc::new(Mutex::new(toast::ToastStack::default())),
                 diagnostics: Arc::new(Mutex::new(diagnostics::Store::default())),
                 harness_hints: Arc::new(Mutex::new(harness_hint::Seen::default())),
+                pending_hints: Vec::new(),
                 session_diagnostic: None,
                 diagnostic_view: None,
                 guide: GuideCache::default(),
@@ -11990,6 +12022,7 @@ pub(super) mod tests {
             window::PopupRim::Outline,
             |_, _, _| false,
         );
+        app.settle_harness_hints();
     }
 
     #[test]
@@ -15205,8 +15238,8 @@ pub(super) mod tests {
                 .collect::<String>();
             (card.id, toasts.next_deadline().unwrap(), text, card.dismiss)
         };
-        // The dismiss button occupies one cell inside the wrapped text width; x is also
-        // removed from the comparison because the button glyph can interleave a word.
+        // The separately painted dismiss button occupies its own columns and its glyph
+        // interleaves with successive text rows when the card frame is flattened.
         let rendered = compact(&text).replace('x', "");
         assert_eq!(rendered, compact(&expected).replace('x', ""));
         assert!(dismiss.width > 0, "hint must be dismissible");
@@ -15335,6 +15368,85 @@ pub(super) mod tests {
         app.present_harness_hints(true);
         assert_eq!(texts(&app).len(), 3);
         assert!(!texts(&app).iter().any(|text| text.contains("Claude")));
+    }
+
+    #[test]
+    fn hidden_hint_cards_are_not_marked_presented_until_visible() {
+        let (mut app, _) = fixture();
+        let small = Size {
+            cols: 80,
+            rows: 12,
+            ..size()
+        };
+        app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("small-pane-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 200 + index as u32,
+                    birth: format!("small-birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(false),
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        let (deadline, visible) = {
+            let toasts = app.toasts.lock().unwrap();
+            assert!(!toasts.is_empty());
+            assert!(
+                toasts.cards().count() < 3,
+                "small viewport must hide a card"
+            );
+            (toasts.next_deadline().unwrap(), toasts.cards().count())
+        };
+        assert_eq!(app.pending_hints.len(), 3 - visible);
+        {
+            let mut toasts = app.toasts.lock().unwrap();
+            assert!(toasts.expire(deadline));
+        }
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert!(app.pending_hints.is_empty());
+        let texts = app
+            .toasts
+            .lock()
+            .unwrap()
+            .cards()
+            .map(|card| {
+                card.surface
+                    .frame
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("Omp"), "{texts:?}");
+        // Re-presenting after visibility does not duplicate the now-visible launch.
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert_eq!(app.toasts.lock().unwrap().cards().count(), 1);
     }
 
     include!("diagnostic_tests.rs");

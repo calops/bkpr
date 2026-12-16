@@ -1103,19 +1103,29 @@ mod tests {
     #[test]
     fn durable_integration_presence_requires_valid_private_owned_manifest_records() {
         use bkpr_protocol::integration::{
-            INTEGRATION_MANIFEST_FILE, durable_integration_present, manifest_path,
+            INTEGRATION_MANIFEST_FILE, INTEGRATION_PENDING_FILE, durable_integration_present,
+            manifest_path, omp_agent_directory,
         };
         use std::os::unix::fs::{PermissionsExt, symlink};
         let temp = tempfile::tempdir().unwrap();
+        let private = |path: &Path| {
+            std::fs::create_dir_all(path).unwrap();
+            for directory in path
+                .ancestors()
+                .take_while(|dir| dir.starts_with(temp.path()))
+            {
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+        };
         let data = temp.path().join("integrations");
         let kind = HarnessKind::Claude;
         let manifest_path = manifest_path(&data, kind, &[]);
         let profile = manifest_path.parent().unwrap();
-        std::fs::create_dir_all(profile).unwrap();
-        std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        private(profile);
         let root = data.join("claude/versions/root");
-        std::fs::create_dir_all(&root).unwrap();
-        assert_eq!(durable_integration_present(&data, kind), Some(false));
+        private(&root);
+        assert_eq!(durable_integration_present(&data, kind, None), Some(false));
         let valid = serde_json::json!({
             "schema": 1,
             "kind": "claude",
@@ -1129,24 +1139,85 @@ mod tests {
         });
         std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
         std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(durable_integration_present(&data, kind), Some(true));
+        assert_eq!(durable_integration_present(&data, kind, None), Some(true));
+        let pending = manifest_path.with_file_name(INTEGRATION_PENDING_FILE);
+        std::fs::write(&pending, b"{}").unwrap();
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+        std::fs::remove_file(&pending).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), Some(true));
         assert_eq!(
-            durable_integration_present(&data, HarnessKind::Codex),
+            durable_integration_present(&data, HarnessKind::Codex, None),
             Some(false)
         );
         assert_eq!(
-            durable_integration_present(&data, HarnessKind::Cursor),
+            durable_integration_present(&data, HarnessKind::Cursor, None),
             None
         );
         std::fs::write(&manifest_path, b"{}").unwrap();
-        assert_eq!(durable_integration_present(&data, kind), None);
+        assert_eq!(durable_integration_present(&data, kind, None), None);
         std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
         std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(durable_integration_present(&data, kind), None);
+        assert_eq!(durable_integration_present(&data, kind, None), None);
         std::fs::remove_file(&manifest_path).unwrap();
-        assert_eq!(durable_integration_present(&data, kind), Some(false));
+        assert_eq!(durable_integration_present(&data, kind, None), Some(false));
+        std::fs::write(&pending, b"{}").unwrap();
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+        std::fs::remove_file(&pending).unwrap();
         let manifest = manifest_path.with_file_name(INTEGRATION_MANIFEST_FILE);
         symlink("/missing-manifest", &manifest).unwrap();
-        assert_eq!(durable_integration_present(&data, kind), None);
+        assert_eq!(durable_integration_present(&data, kind, None), None);
+
+        let omp_data = temp.path().join("omp-integrations");
+        let omp_home = temp.path().join("omp-home");
+        private(&omp_home);
+        let environment = std::collections::BTreeMap::new();
+        let default_loader = omp_agent_directory(&omp_home, &omp_home, &environment)
+            .unwrap()
+            .join("extensions/bkpr.ts");
+        let omp_manifest = bkpr_protocol::integration::manifest_path(
+            &omp_data,
+            HarnessKind::Omp,
+            &[&default_loader],
+        );
+        private(omp_manifest.parent().unwrap());
+        let omp_root = omp_data.join("omp/versions/root");
+        private(&omp_root);
+        let omp_valid = serde_json::json!({
+            "schema": 1,
+            "kind": "omp",
+            "program": "/bin/bkpr",
+            "version": "test",
+            "root": omp_root,
+            "assets": [],
+            "entries": [],
+            "files": [{
+                "id": "extension",
+                "path": default_loader,
+                "digest": "00",
+                "executable": false,
+            }],
+            "removals": [],
+        });
+        std::fs::write(&omp_manifest, serde_json::to_vec(&omp_valid).unwrap()).unwrap();
+        std::fs::set_permissions(&omp_manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            durable_integration_present(&omp_data, HarnessKind::Omp, Some(&default_loader)),
+            Some(true)
+        );
+        let mut environment = std::collections::BTreeMap::new();
+        environment.insert("OMP_PROFILE".into(), "review".into());
+        let review_loader = omp_agent_directory(&omp_home, &omp_home, &environment)
+            .unwrap()
+            .join("extensions/bkpr.ts");
+        assert_eq!(
+            durable_integration_present(&omp_data, HarnessKind::Omp, Some(&review_loader)),
+            Some(false)
+        );
+        assert_eq!(
+            durable_integration_present(&omp_data, HarnessKind::Omp, None),
+            None
+        );
     }
 }

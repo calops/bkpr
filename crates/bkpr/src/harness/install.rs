@@ -23,13 +23,11 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use types::{Definition, Entry, Format, Manifest, Paths, StoredFile};
-
-const MAX_FILE: u64 = 16 * 1024 * 1024;
 
 /// Native command-line overrides applied before profile and policy discovery.
 #[derive(Default)]
@@ -267,36 +265,7 @@ fn safe_path(path: &Path) -> Result<()> {
     bkpr_protocol::integration::safe_path(path)
 }
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    safe_path(path)?;
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read integration file {}", path.display()));
-        }
-    };
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.nlink() == 1
-            && metadata.permissions().mode() & 0o022 == 0
-            && metadata.len() <= MAX_FILE,
-        "unsafe or oversized integration file {}",
-        path.display()
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_FILE,
-        "integration file exceeds 16 MiB: {}",
-        path.display()
-    );
-    Ok(Some(bytes))
+    bkpr_protocol::integration::read_integration_file(path)
 }
 fn directory(path: &Path, private: bool) -> Result<()> {
     safe_path(path)?;
@@ -1028,7 +997,7 @@ fn commit(plan: &Plan, manifest_path: &Path, removing: bool) -> Result<()> {
     let previous_journal = read(&pending)?;
     let journal = serde_json::to_vec(&plan.journal)?;
     ensure!(
-        journal.len() as u64 <= MAX_FILE,
+        journal.len() as u64 <= bkpr_protocol::integration::INTEGRATION_MAX_FILE,
         "integration ownership journal exceeds 16 MiB"
     );
     let metadata = Change {

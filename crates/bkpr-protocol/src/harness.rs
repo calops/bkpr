@@ -228,11 +228,14 @@ pub struct HarnessInfo {
     pub cwd: PathBuf,
     /// Associated managed launch, absent for recognized unmanaged executions.
     pub managed: Option<ManagedHarness>,
-    /// Recognized explicit `bkpr run` selector for this process, when known.
+    /// Recognized explicit `bkpr run` selector for this process, preserving a supported
+    /// invoked alias when known.
     #[serde(default)]
     pub launch_selector: Option<String>,
-    /// Owned durable native integration presence: `Some(true)` present, `Some(false)` confirmed
-    /// absent, `None` unknown, unreadable, managed-launch, or unsupported for this family.
+    /// Durable native integration ownership evidence: `Some(true)` a valid owned record matches
+    /// the observed family (and Omp profile when observable), `Some(false)` confirmed absent for
+    /// that scope, `None` unknown, pending, unreadable, incomplete, managed-launch or unsupported.
+    /// Family-wide records do not prove the active native profile loaded its settings.
     #[serde(default)]
     pub durable_integration: Option<bool>,
 }

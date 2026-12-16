@@ -81,8 +81,20 @@ impl Seen {
         self.active.contains(key) || self.retired.contains(key)
     }
 
-    /// Move no-longer-live launches to bounded retired memory without forgetting active ones.
+    /// Move no-longer-live launches to bounded retired memory and restore returning live keys.
     pub(crate) fn reconcile(&mut self, live: &HashSet<LaunchKey>) {
+        let mut returning = Vec::new();
+        self.retired.retain(|key| {
+            if live.contains(key) {
+                returning.push(key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for key in returning {
+            self.active.insert(key);
+        }
         let mut retired = Vec::new();
         self.active.retain(|key| {
             if live.contains(key) {
@@ -196,6 +208,13 @@ mod tests {
         assert!(!seen.contains(&key));
         seen.mark_presented(key.clone());
         assert!(seen.contains(&key));
+        let absent = HashSet::new();
+        seen.reconcile(&absent);
+        assert!(seen.retired.contains(&key));
+        live.insert(key.clone());
+        seen.reconcile(&live);
+        assert!(seen.active.contains(&key));
+        assert!(!seen.retired.contains(&key));
 
         for index in 0..MAX_RETIRED_LAUNCHES + 10 {
             let retired = LaunchKey {
