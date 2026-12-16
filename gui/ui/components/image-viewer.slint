@@ -83,9 +83,9 @@ export component ImageViewer inherits Rectangle {
 
     public function focus-viewer() { viewer-keys.focus(); }
 
-    // Keep the fading overlay opaque to touches so no release reaches the chat beneath it.
+    // Keep the viewer opaque to touches in every state so no release reaches the chat beneath it.
     TouchArea {
-        enabled: root.visible && !root.open;
+        enabled: root.visible;
     }
 
     Rectangle {
@@ -148,7 +148,7 @@ export component ImageViewer inherits Rectangle {
         }
 
         area := TouchArea {
-            enabled: root.open && !root.pinching;
+            enabled: root.open && root.state.available && !root.pinching;
             mouse-cursor: pointer;
             pointer-event(event) => {
                 if (event.kind == PointerEventKind.down) {
@@ -206,7 +206,7 @@ export component ImageViewer inherits Rectangle {
     }
 
     viewer-keys := FocusScope {
-        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        x: 0px; y: 0px; width: 0px; height: 0px;
         focus-on-click: false;
     }
 }

@@ -56,7 +56,7 @@ component ChatImageSlot inherits Rectangle {
     callback visibility(bool);
     callback activated();
     init => { if (root.watching) { root.visibility(root.on-screen); } }
-    changed on-screen => { if (root.watching) { root.visibility(root.on-screen); } }
+    changed on-screen => { root.visibility(root.on-screen); }
     @children
     hit := TouchArea {
         enabled: root.watching;
