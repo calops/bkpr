@@ -82,7 +82,10 @@ when available.
 **Save file** verifies the original over SSH and saves it without leaving chat.
 With notifications enabled, Android shows download progress and keeps a
 dismissible notification when the file is ready. Tap it to open the saved
-file. The default on Android 10 and newer is **Downloads**. Use **Settings →
+file. If Android needs notification permission, Bkpr asks after the first
+save completes. Denying permission doesn't block saving.
+
+The default on Android 10 and newer is **Downloads**. Use **Settings →
 Download folder** to choose a different folder once. On Android 8–9, choose a
 folder before saving; Bkpr does not request broad storage access.
 

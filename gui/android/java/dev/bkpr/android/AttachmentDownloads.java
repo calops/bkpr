@@ -254,11 +254,13 @@ final class AttachmentDownloads {
             pendingCompletion = null;
         }
         if (pending == null) return;
-        enqueueNotification(() -> {
+        if (!enqueueNotification(() -> {
             if (!deliverCompletion(pending)) {
                 activity.notice("Saved to " + pending.label + ".");
             }
-        });
+        })) {
+            activity.notice("Saved to " + pending.label + ".");
+        }
     }
 
     private boolean enqueueNotification(Runnable task) {
@@ -433,10 +435,10 @@ final class AttachmentDownloads {
         synchronized (this) {
             transfers.remove(transfer.id);
         }
-        enqueueNotification(() -> cancelProgress(transfer));
         PendingCompletion pending =
                 new PendingCompletion(transfer, destination, mime, label, title(transfer));
         if (needsPermissionRequest()) {
+            enqueueNotification(() -> cancelProgress(transfer));
             synchronized (this) {
                 pendingCompletion = pending;
             }
@@ -457,9 +459,8 @@ final class AttachmentDownloads {
 
     private static int cumulativePercent(long total, long received, long published) {
         if (total <= 0) return 0;
-        long done = Math.min(total, Math.max(0, received)) + Math.min(total, Math.max(0, published));
-        long maximum = total > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : total * 2;
-        return (int) Math.min(100L, done * 100L / maximum);
+        long done = Math.min(total, received) + Math.min(total, published);
+        return (int) (50 * done / total);
     }
 
     private void postProgressLocked(Transfer transfer, boolean force) {
@@ -627,8 +628,8 @@ final class AttachmentDownloads {
         for (Transfer transfer : retire) {
             enqueueNotification(() -> cancelProgress(transfer));
         }
-        // Let already accepted copies publish and callback; the notification
-        // daemon stays available for their late completion without rejection.
+        // Retire the notification worker only after the accepted copies have published.
+        worker.execute(notifications::shutdown);
         worker.shutdown();
     }
 }

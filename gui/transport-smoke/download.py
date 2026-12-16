@@ -41,7 +41,8 @@ import time
 import zlib
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+here = Path(__file__).resolve().parent
+sys.path[:0] = [str(here), str(here.parents[1] / "scripts/showcase")]
 
 from android import ACTIVITY, PACKAGE, SERIAL, AndroidLab
 from push import (
@@ -106,9 +107,10 @@ def notification_records(lab: AndroidLab) -> list[str]:
 
 
 def record_kind(record: str) -> str | None:
-    if "bkpr_download_progress" in record:
+    header = record.splitlines()[0]
+    if "tag=bkpr-attachment-progress:" in header:
         return "progress"
-    if "bkpr_downloads" in record:
+    if "tag=bkpr-attachment-complete:" in header:
         return "complete"
     return None
 
@@ -183,12 +185,16 @@ def saved_rows(lab: AndroidLab, name: str) -> list[dict]:
     raw = lab.shell("query saved downloads", "content", "query",
                     "--uri", "content://media/external/downloads",
                     "--projection", "_id:_display_name:_size:relative_path")
+    path = Path(name)
+    duplicate = r"(?: \(\d+\))"
+    display_name = re.compile(
+        rf"{re.escape(name)}{duplicate}?|{re.escape(path.stem)}{duplicate}{re.escape(path.suffix)}")
     rows = []
     for line in raw.splitlines():
         if not line.startswith("Row:"):
             continue
         row = dict(re.findall(r"([_a-z]+)=([^,]+)", line))
-        if "_id" in row and row.get("_display_name", "").startswith(name):
+        if "_id" in row and display_name.fullmatch(row.get("_display_name", "")):
             rows.append(row)
     return rows
 
@@ -207,31 +213,49 @@ def saved_file_digest(lab: AndroidLab, name: str) -> str | None:
 
 def open_shade_tap(lab: AndroidLab, name: str, label: str) -> None:
     lab.shell("open Android notification shade", "cmd", "statusbar", "expand-notifications")
-    receipt_png = lab.save(label + "-shade", lab.screenshot()[0])
 
     def displayed():
-        nodes = [node.attrib for node in native_xml(lab).iter("node")]
-        if any(name in node.get("text", "") or "Saved to" in node.get("text", "") for node in nodes):
-            for node in nodes:
-                if name in node.get("text", "") or "Saved to" in node.get("text", ""):
-                    return node
+        tree = native_xml(lab)
+        for node in tree.iter("node"):
+            attrs = node.attrib
+            if (attrs.get("package") == "com.android.systemui"
+                    and attrs.get("resource-id") == "android:id/title"
+                    and attrs.get("text") == name):
+                return attrs
+        for node in tree.iter("node"):
+            descendants = [child.attrib for child in node.iter("node")]
+            if not any(name in child.get("text", "") for child in descendants):
+                continue
+            expand = [child for child in descendants
+                      if child.get("resource-id", "").endswith(":id/expand_button")
+                      and child.get("clickable") == "true"]
+            if len(expand) == 1:
+                tap_native_element(lab, expand[0], "expand grouped completion notifications")
+                break
         return None
 
     node = wait_for(displayed, f"completion notification for {name} in shade", 30)
+    lab.save(label + "-shade", lab.screenshot()[0])
     tap_native_element(lab, node, f"tap {label} completion notification")
-    return receipt_png
 
 
-def wait_viewer(lab: AndroidLab, timeout: float = 25) -> dict:
+def wait_viewer(lab: AndroidLab, expected: set[str], timeout: float = 25) -> dict:
     def viewer():
         focused = lab.focused_activity()
-        if focused and not focused.startswith(PACKAGE + "/"):
-            dump = lab.shell("inspect opened viewer", "dumpsys", "activity", "activities")
-            uris = re.findall(r"content://media/external/downloads/\d+", dump)
-            return {"focused": focused, "uris": sorted(set(uris)), "activity_dump": dump[-12000:]}
+        if not focused or focused.startswith(PACKAGE + "/"):
+            return None
+        package = focused.split("/", 1)[0]
+        packages = lab.shell("identify the viewer UID", "pm", "list", "packages", "-U", package)
+        uid = re.search(rf"^package:{re.escape(package)} uid:(\d+)$", packages, re.MULTILINE)
+        if not uid:
+            return None
+        opens = lab.shell("inspect MediaStore viewer reads", "logcat", "-d", "-s", "MediaProvider:I")
+        for name in sorted(expected):
+            if f"/Download/{name}. Uid: {uid.group(1)}" in opens:
+                return {"focused": focused, "display_name": name}
         return None
 
-    return wait_for(viewer, "system viewer for exact saved attachment", timeout)
+    return wait_for(viewer, "system viewer reading the exact saved attachment", timeout)
 
 
 def progress_observed(lab: AndroidLab, deadline: float, expected_complete: int) -> dict:
@@ -373,9 +397,11 @@ def run_child(args, root: Path, receipt: dict) -> None:
             require(progress["complete"] >= 2, "Second transfer did not keep two completions")
             observed = [sample for sample in progress["samples"] if sample["progress"]]
             require(observed, "No Android progress notification was observed during the transfer")
-            require(any(info["progress"] and info["progress"][1] == 100
-                        for sample in observed for info in sample["progress"]),
-                    "Progress notification did not use a 100-maximum progress bar")
+            percentages = [info["progress"][0] for sample in observed for info in sample["progress"]
+                           if info["progress"] and info["progress"][1] == 100]
+            require(any(0 < value < 100 for value in percentages)
+                    and percentages == sorted(percentages),
+                    f"Expected advancing Android progress, got {percentages}")
             rows = saved_rows(lab, filename)
             receipt["media_rows_second"] = rows
             require(len(rows) >= 2, "Second save did not allocate a distinct MediaStore row")
@@ -388,26 +414,18 @@ def run_child(args, root: Path, receipt: dict) -> None:
             expected = "image/png"
             if args.mime == expected:
                 open_shade_tap(lab, names_now[0], "android-download-first")
-                viewer = wait_viewer(lab)
-                receipt["viewer_first"] = {"focused": viewer["focused"], "uris": viewer["uris"]}
-                require(viewer["uris"], "First notification tap did not open the exact saved file")
+                expected_names = set(names_now)
+                viewer = wait_viewer(lab, expected_names)
+                receipt["viewer_first"] = viewer
                 remaining = [record for record in notification_records(lab)
                              if record_kind(record) == "complete"]
                 require(len(remaining) == 1,
                         f"Tapping one of two completions dismissed {2 - len(remaining)} notifications")
-                lab.launch()
-                foreground_control(lab, SEED_MARKER, timeout=30, text_only=True)
                 open_shade_tap(lab, names_now[0], "android-download-second")
-                viewer_second = wait_viewer(lab)
-                receipt["viewer_second"] = {"focused": viewer_second["focused"],
-                                            "uris": viewer_second["uris"]}
-                require(viewer_second["uris"], "Second notification tap did not open its exact file")
-                require(viewer_second["uris"] != viewer["uris"],
-                        "Two distinct saved notifications opened the same content URI")
+                receipt["viewer_second"] = wait_viewer(lab, expected_names - {viewer["display_name"]})
                 require(not any(record_kind(record) == "complete"
                                 for record in notification_records(lab)),
                         "Remaining completion notification was not dismissed after its tap")
-                lab.launch()
             else:
                 open_shade_tap(lab, names_now[0], "android-download-unhandled")
                 time.sleep(2)
@@ -468,8 +486,7 @@ def main() -> None:
         args.apk = args.apk.resolve(strict=True)
         require(args.pair.is_dir() and args.apk.is_file(), "expected frozen pair directory and APK")
         args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
-        tmp_parent = "/dev/shm" if os.access("/dev/shm", os.W_OK) else "/tmp"
-        with tempfile.TemporaryDirectory(prefix="bkd.", dir=tmp_parent) as root:
+        with tempfile.TemporaryDirectory(prefix="bd-", dir="/tmp") as root:
             argv = [
                 native("unshare"), "--map-current-user", "--keep-caps", "--mount",
                 "--propagation", "private", "--pid", "--fork", "--kill-child=TERM",
