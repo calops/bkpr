@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn resolves_same_post_attachment_images_inline_and_preserves_text() {
         let rendered = blocks(
-            "Before ![diagram](attachment:img-1) after\n\n![no alt](attachment:img-2)",
+            "Before ![diagram](attachment:img-1) after\n\n![](attachment:img-2)",
             &[
                 attachment("img-1", "Diagram description", true),
                 attachment("img-2", "Fallback description", true),
