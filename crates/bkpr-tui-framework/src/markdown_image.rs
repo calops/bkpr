@@ -1,64 +1,76 @@
 //! Inline image slots share the scene's aspect fitting without attachment-card policy.
 use crate::image_viewer::{Alignment, fit_placement};
+use crate::pixel_view::aspect_fit;
 use bkpr_protocol::{Frame, Image};
 use std::{ops::Range, sync::Arc};
 
-/// One resolved image's display rows within a Markdown layout.
+/// Pixel availability of one authorized inline image reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IllustrationImage {
+    /// Authorized reference whose pixels are not ready; reserve the full-width fallback slot.
+    Pending,
+    /// Loaded original pixels and dimensions.
+    Sized {
+        /// Original image width in pixels.
+        width: u32,
+        /// Original image height in pixels.
+        height: u32,
+    },
+}
+
+/// One resolved image's placement within a Markdown layout.
 #[derive(Debug)]
 pub struct IllustrationBlock {
     /// Index in the document's image references.
     pub image: usize,
     /// Complete image extent, including rows outside the viewport.
     pub rows: Range<usize>,
+    /// Horizontal slot within the message's content width.
+    pub columns: Range<u16>,
+    illustration: Illustration,
 }
 
-/// Width-specific inline image geometry, independent of decorative presentation.
-#[derive(Clone, Copy)]
-pub struct Illustration {
-    columns: u16,
-    image_rows: u16,
-    images_supported: bool,
-}
-
-impl Illustration {
-    /// Reserve a bounded preview, or one alt-text row without image support.
-    pub fn new(columns: u16, images_supported: bool) -> Self {
+impl IllustrationBlock {
+    pub(super) fn new(
+        illustration: Illustration,
+        image: usize,
+        columns: Range<u16>,
+        rows: Range<usize>,
+    ) -> Self {
         Self {
+            image,
+            rows,
             columns,
-            image_rows: if images_supported {
-                columns.div_ceil(4).clamp(1, 12)
-            } else {
-                1
-            },
-            images_supported,
+            illustration,
         }
     }
 
-    /// Rows occupied by the inline image, excluding separate attachment cards.
-    pub fn height(self) -> usize {
-        usize::from(self.image_rows)
+    fn column_width(&self) -> u16 {
+        self.columns.end.saturating_sub(self.columns.start)
     }
 
-    /// Paint an alt-text fallback without spilling outside the history viewport.
+    /// Paint an alt-text fallback inside this image's columns without spilling outside the viewport.
     pub fn placeholder(
-        self,
+        &self,
         frame: &mut Frame,
         theme: &crate::Theme,
         origin: (u16, i32),
         clip: crate::Rect,
         label: &str,
     ) {
+        let x = origin.0.saturating_add(self.columns.start);
         let Ok(y) = u16::try_from(origin.1) else {
             return;
         };
-        if !clip.contains(origin.0, y) {
+        if !clip.contains(x, y) {
             return;
         }
-        let label = crate::window::fit(label, self.columns.min(clip.x + clip.width - origin.0));
+        let available = clip.x.saturating_add(clip.width).saturating_sub(x);
+        let label = crate::window::fit(label, self.column_width().min(available));
         super::paint_run(
             frame,
             theme,
-            origin.0,
+            x,
             y,
             super::Run {
                 text: &label,
@@ -72,15 +84,18 @@ impl Illustration {
 
     /// Mount immutable preview pixels at the original, possibly scrolled origin.
     /// The compositor clips without changing scale or retaining another raster.
-    pub fn mount(self, frame: &mut Frame, image: &Arc<Image>, origin: (i32, i32)) -> bool {
-        if !self.images_supported {
+    pub fn mount(&self, frame: &mut Frame, image: &Arc<Image>, origin: (i32, i32)) -> bool {
+        if !self.illustration.images_supported {
             return false;
         }
+        let Some(left) = origin.0.checked_add(i32::from(self.columns.start)) else {
+            return false;
+        };
         let Some(placement) = fit_placement(
             image,
             frame.size,
-            origin,
-            (self.columns, self.image_rows),
+            (left, origin.1),
+            (self.column_width(), self.illustration.image_rows),
             Alignment::Center,
             0,
         ) else {
@@ -94,10 +109,83 @@ impl Illustration {
     }
 }
 
+/// Width-specific inline image geometry, independent of decorative presentation.
+#[derive(Clone, Copy, Debug)]
+pub struct Illustration {
+    columns: u16,
+    image_rows: u16,
+    cell_width: u32,
+    cell_height: u32,
+    images_supported: bool,
+}
+
+impl Illustration {
+    /// Reserve a bounded image row, or one alt-text row without image support.
+    /// Cell dimensions determine the narrow slot width inside the image row.
+    pub fn new(columns: u16, cell_width: u32, cell_height: u32, images_supported: bool) -> Self {
+        Self {
+            columns,
+            image_rows: if images_supported {
+                columns.div_ceil(4).clamp(1, 12)
+            } else {
+                1
+            },
+            cell_width,
+            cell_height,
+            images_supported,
+        }
+    }
+
+    /// Rows occupied by one inline image row, excluding separate attachment cards.
+    pub fn height(self) -> usize {
+        usize::from(self.image_rows)
+    }
+
+    /// Columns needed to preserve the image's fitted size within the full inline box.
+    pub(crate) fn slot_columns(self, image: IllustrationImage) -> u16 {
+        let IllustrationImage::Sized { width, height } = image else {
+            return self.columns;
+        };
+        if !self.images_supported
+            || width == 0
+            || height == 0
+            || self.cell_width == 0
+            || self.cell_height == 0
+            || self.columns == 0
+        {
+            return self.columns;
+        }
+        let Some(available_width) = u32::from(self.columns).checked_mul(self.cell_width) else {
+            return self.columns;
+        };
+        let Some(available_height) = u32::from(self.image_rows).checked_mul(self.cell_height)
+        else {
+            return self.columns;
+        };
+        let Some((fit_width, _)) = aspect_fit((width, height), (available_width, available_height))
+        else {
+            return self.columns;
+        };
+        let columns = fit_width.div_ceil(self.cell_width);
+        u16::try_from(columns)
+            .unwrap_or(self.columns)
+            .clamp(1, self.columns)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bkpr_protocol::{PixelFormat, Size};
+
+    fn block(
+        illustration: Illustration,
+        image: usize,
+        columns: Range<u16>,
+        rows: Range<usize>,
+    ) -> IllustrationBlock {
+        IllustrationBlock::new(illustration, image, columns, rows)
+    }
 
     #[test]
     fn inline_images_scroll_without_rescaling_or_copying_resources() {
@@ -116,21 +204,27 @@ mod tests {
             pixels: vec![0; 80 * 40 * 4],
             source: None,
         });
-        let illustration = Illustration::new(size.cols, true);
+        let illustration = Illustration::new(size.cols, size.cell_width, size.cell_height, true);
+        let rows = illustration.height();
+        let illustration_block = block(illustration, 0, 0..size.cols, 0..rows);
         let mut frame = crate::graphics_frame(size);
-        assert!(illustration.mount(&mut frame, &image, (0, 0)));
-        assert!(illustration.mount(&mut frame, &image, (0, -2)));
+        assert!(illustration_block.mount(&mut frame, &image, (0, 0)));
+        assert!(illustration_block.mount(&mut frame, &image, (0, -2)));
         assert_eq!(frame.images.len(), 1);
         assert!(Arc::ptr_eq(&frame.images[0], &image));
         let first = &frame.placements[0];
         let second = &frame.placements[1];
         assert_eq!((first.width, first.height), (second.width, second.height));
         assert_eq!(first.row - second.row, 2);
-        assert!(!Illustration::new(size.cols, false).mount(&mut frame, &image, (0, 0)));
+        let unsupported = Illustration::new(size.cols, size.cell_width, size.cell_height, false);
+        let unsupported_block = block(unsupported, 0, 0..size.cols, 0..unsupported.height());
+        assert!(!unsupported_block.mount(&mut frame, &image, (0, 0)));
     }
 
     #[test]
     fn unsupported_images_keep_alt_text_clipped_to_the_history() {
+        let illustration = Illustration::new(6, 9, 20, false);
+        let illustration_block = block(illustration, 0, 0..6, 0..illustration.height());
         let size = Size {
             cols: 20,
             rows: 5,
@@ -144,7 +238,7 @@ mod tests {
             width: 6,
             height: 3,
         };
-        Illustration::new(6, false).placeholder(
+        illustration_block.placeholder(
             &mut frame,
             &crate::Theme::default(),
             (3, 1),

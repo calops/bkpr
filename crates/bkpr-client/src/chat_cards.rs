@@ -277,7 +277,7 @@ impl Cards {
 pub(super) fn paint_content(
     paint: &mut Paint,
     images: &mut chat_images::Cache,
-    wanted: &mut Vec<AttachmentId>,
+    wanted: &mut Vec<chat_images::ImageWant>,
     channel: &ChannelId,
     file: &AttachmentDescriptor,
     label: &tile::Content<'_>,
@@ -300,11 +300,9 @@ pub(super) fn paint_content(
         && file.may_have_thumbnail()
         && let Some(preview) = layout.preview(area)
     {
-        if !wanted.contains(&file.id) {
-            wanted.push(file.id.clone());
-        }
+        chat_images::want(wanted, &file.id, chat_images::ImageRequest::Thumbnail);
         images
-            .visible(channel, &file.id)
+            .thumbnail_visible(channel, &file.id)
             .is_some_and(|image| preview.mount(&mut paint.images, image))
     } else {
         false
@@ -653,7 +651,9 @@ mod tests {
                 true,
             );
         }
-        assert_eq!(wanted, [AttachmentId("diagram.png".into())]);
+        assert_eq!(wanted.len(), 1);
+        assert_eq!(wanted[0].attachment, AttachmentId("diagram.png".into()));
+        assert_eq!(wanted[0].request, chat_images::ImageRequest::Thumbnail);
         let area = fixture.paint.history;
         let png = fixture.paint.cards.visible[0].tile.layout;
         let jpeg = fixture.paint.cards.visible[1].tile.layout;

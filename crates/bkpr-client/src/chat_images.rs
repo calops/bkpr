@@ -1,12 +1,13 @@
-//! Worker-side attachment loading and retained history-preview resources.
+//! Worker-side attachment loading and retained workspace-chat image resources.
 
+use crate::channel_files::TransferClient;
 use crate::transport::Endpoint;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
     Image, ImageSource, ImageSourceEncoding, Operation, Payload, PixelFormat,
     channels::{
-        AttachmentId, ChannelId, ChannelRequest, ChannelResponse, MAX_THUMBNAIL_BYTES,
-        MAX_THUMBNAIL_DIMENSION,
+        AttachmentDescriptor, AttachmentId, AttachmentMediaType, ChannelId, ChannelRequest,
+        ChannelResponse, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION,
     },
     image_source::decode_png_rgba,
 };
@@ -20,9 +21,78 @@ use std::{
 };
 
 const MAX_ENTRIES: usize = 64;
+const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
+const MAX_INLINE_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INLINE_DIMENSION: u32 = 4096;
+const MAX_INLINE_DECODED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_THUMBNAIL_DECODED_BYTES: usize =
+    MAX_THUMBNAIL_DIMENSION as usize * MAX_THUMBNAIL_DIMENSION as usize * 4;
 
 // A stable scene surface can outlive any chat cache or channel selection.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Which preview role owns a chat image request and cache entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImageClass {
+    /// Ordinary attachment-card thumbnail.
+    Thumbnail,
+    /// Original inline PNG illustration.
+    Inline,
+}
+
+/// One bounded worker request for a chat image resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImageRequest {
+    /// Bounded attachment-card thumbnail, never the original.
+    Thumbnail,
+    /// Original legacy PNG bytes fetched with `GetAttachment`.
+    InlineLegacy,
+    /// Original bulk PNG bytes fetched through bounded transfer authority.
+    InlineFile {
+        /// Descriptor-declared length used to refuse oversized sources before dispatch.
+        byte_len: u32,
+    },
+}
+
+impl ImageRequest {
+    /// Select the original inline source path for an authorized post attachment.
+    pub(super) fn inline(file: &AttachmentDescriptor) -> Self {
+        match file.media_type {
+            AttachmentMediaType::Png => Self::InlineLegacy,
+            AttachmentMediaType::File => Self::InlineFile {
+                byte_len: file.byte_len,
+            },
+        }
+    }
+
+    /// Cache and retention role for this request.
+    pub(super) fn class(self) -> ImageClass {
+        match self {
+            Self::Thumbnail => ImageClass::Thumbnail,
+            Self::InlineLegacy | Self::InlineFile { .. } => ImageClass::Inline,
+        }
+    }
+}
+
+/// One visible image slot to request, deduplicated by attachment and role.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ImageWant {
+    /// Exact immutable resource identity.
+    pub(super) attachment: AttachmentId,
+    /// Bounded worker request for the resource.
+    pub(super) request: ImageRequest,
+}
+
+/// Record a visible resource request once per painted frame.
+pub(super) fn want(wanted: &mut Vec<ImageWant>, attachment: &AttachmentId, request: ImageRequest) {
+    let request = ImageWant {
+        attachment: attachment.clone(),
+        request,
+    };
+    if !wanted.contains(&request) {
+        wanted.push(request);
+    }
+}
 
 /// Immutable canonical raster and its prepared Kitty payload, produced off the UI thread.
 pub(super) struct Loaded {
@@ -30,8 +100,23 @@ pub(super) struct Loaded {
     transport: PreparedTransport,
 }
 
-/// Request only a bounded preview through the owning endpoint and decode it on a worker.
+/// Fetch one authorized preview resource on a worker thread and decode it off the UI path.
 pub(super) fn load(
+    endpoint: &Endpoint,
+    channel: ChannelId,
+    attachment: AttachmentId,
+    request: ImageRequest,
+) -> Result<Option<Loaded>> {
+    match request {
+        ImageRequest::Thumbnail => load_thumbnail(endpoint, channel, attachment),
+        ImageRequest::InlineLegacy => load_inline_legacy(endpoint, channel, attachment),
+        ImageRequest::InlineFile { byte_len } => {
+            load_inline_file(endpoint, channel, attachment, byte_len)
+        }
+    }
+}
+
+fn load_thumbnail(
     endpoint: &Endpoint,
     channel_id: ChannelId,
     attachment_id: AttachmentId,
@@ -47,38 +132,139 @@ pub(super) fn load(
         bytes,
     }) = response
     else {
-        anyhow::bail!("unexpected channel thumbnail reply");
+        bail!("unexpected channel thumbnail reply");
     };
     ensure!(returned == attachment_id, "unexpected thumbnail identity");
-    Ok(bytes.and_then(|bytes| decode(&bytes).ok()))
+    Ok(bytes.and_then(|bytes| {
+        let source: Arc<[u8]> = Arc::from(bytes.as_ref());
+        decode_png(
+            source,
+            MAX_THUMBNAIL_BYTES,
+            MAX_THUMBNAIL_DIMENSION,
+            MAX_THUMBNAIL_DECODED_BYTES,
+        )
+        .ok()
+    }))
 }
 
-fn decode(bytes: &[u8]) -> Result<Loaded> {
+fn load_inline_legacy(
+    endpoint: &Endpoint,
+    channel_id: ChannelId,
+    attachment_id: AttachmentId,
+) -> Result<Option<Loaded>> {
+    let response = endpoint.checked_payload(Operation::Channels {
+        request: ChannelRequest::GetAttachment {
+            channel_id,
+            attachment_id: attachment_id.clone(),
+        },
+    })?;
+    let Payload::Channels(ChannelResponse::Attachment { attachment, bytes }) = response else {
+        bail!("unexpected channel attachment reply");
+    };
     ensure!(
-        (1..=MAX_THUMBNAIL_BYTES).contains(&bytes.len()),
-        "thumbnail byte limit"
+        attachment.id == attachment_id,
+        "unexpected attachment identity"
     );
-    let dimensions = bytes
+    ensure!(
+        attachment.media_type == AttachmentMediaType::Png,
+        "attachment is not a legacy PNG"
+    );
+    if bytes.len() > MAX_INLINE_SOURCE_BYTES {
+        return Ok(None);
+    }
+    let source: Arc<[u8]> = Arc::from(bytes.as_ref());
+    Ok(decode_png(
+        source,
+        MAX_INLINE_SOURCE_BYTES,
+        MAX_INLINE_DIMENSION,
+        MAX_INLINE_DECODED_BYTES,
+    )
+    .ok())
+}
+
+fn load_inline_file(
+    endpoint: &Endpoint,
+    channel: ChannelId,
+    attachment_id: AttachmentId,
+    byte_len: u32,
+) -> Result<Option<Loaded>> {
+    if byte_len as usize > MAX_INLINE_SOURCE_BYTES {
+        return Ok(None);
+    }
+    let cancel = endpoint.file_cancellation();
+    let Some((attachment, bytes)) = TransferClient::User(endpoint).read_file_bytes(
+        &channel,
+        &attachment_id,
+        MAX_INLINE_SOURCE_BYTES,
+        cancel,
+    )?
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        attachment.id == attachment_id,
+        "unexpected attachment identity"
+    );
+    let file = attachment
+        .file
+        .as_ref()
+        .context("inline image omitted file metadata")?;
+    ensure!(
+        attachment.media_type == AttachmentMediaType::File
+            && file.mime_type.eq_ignore_ascii_case("image/png")
+            && !file.download_only,
+        "attachment is not an inline PNG"
+    );
+    ensure!(
+        bytes.len() == attachment.byte_len as usize,
+        "attachment length mismatch"
+    );
+    let source: Arc<[u8]> = Arc::from(bytes);
+    Ok(decode_png(
+        source,
+        MAX_INLINE_SOURCE_BYTES,
+        MAX_INLINE_DIMENSION,
+        MAX_INLINE_DECODED_BYTES,
+    )
+    .ok())
+}
+
+fn decode_png(
+    source: Arc<[u8]>,
+    max_source: usize,
+    max_dimension: u32,
+    max_decoded: usize,
+) -> Result<Loaded> {
+    ensure!((1..=max_source).contains(&source.len()), "image byte limit");
+    let dimensions = source
+        .as_ref()
         .strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
         .and_then(|header| header.get(..8))
         .context("missing PNG dimensions")?;
     let width = u32::from_be_bytes(dimensions[..4].try_into()?);
     let height = u32::from_be_bytes(dimensions[4..].try_into()?);
     ensure!(
-        (1..=MAX_THUMBNAIL_DIMENSION).contains(&width)
-            && (1..=MAX_THUMBNAIL_DIMENSION).contains(&height),
-        "thumbnail dimensions exceed limits"
+        (1..=max_dimension).contains(&width) && (1..=max_dimension).contains(&height),
+        "image dimensions exceed limits"
     );
     let format = PixelFormat::Rgba;
-    let len = width as usize * height as usize * format.bytes_per_pixel();
-    let pixels = decode_png_rgba(bytes, width, height, format, len)?;
+    let len = usize::try_from(width)
+        .ok()
+        .and_then(|width| {
+            usize::try_from(height)
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+                .and_then(|pixels| pixels.checked_mul(format.bytes_per_pixel()))
+        })
+        .context("image dimensions overflow")?;
+    ensure!(len <= max_decoded, "image decoded bytes exceed limits");
+    let pixels = decode_png_rgba(source.as_ref(), width, height, format, len)?;
     let generation = NEXT_GENERATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .ok()
         .context("chat image generations exhausted")?;
-    let png = Arc::from(bytes);
     let image = Arc::new(Image {
         id: 1,
         generation,
@@ -88,17 +274,25 @@ fn decode(bytes: &[u8]) -> Result<Loaded> {
         pixels,
         source: Some(Arc::new(ImageSource {
             encoding: ImageSourceEncoding::Png,
-            bytes: Arc::clone(&png),
+            bytes: Arc::clone(&source),
         })),
     });
-    let transport = PreparedTransport::from_verified_png(&image, png);
+    let transport = PreparedTransport::from_verified_png(&image, source);
     Ok(Loaded { image, transport })
+}
+
+fn image_bytes(image: &Image) -> usize {
+    image
+        .pixels
+        .len()
+        .saturating_add(image.source.as_ref().map_or(0, |source| source.bytes.len()))
 }
 
 struct Slot {
     last_visible: u64,
     visit: u64,
     state: State,
+    bytes: usize,
 }
 
 impl Slot {
@@ -118,12 +312,28 @@ enum State {
 }
 
 /// Bounded previews for one endpoint's live authority. Each entry admits at
-/// most one worker and retains at most one protocol-bounded raster and PNG.
-#[derive(Default)]
+/// most one worker, thumbnails stay small, inline originals stay within the
+/// source and decoded limits, and retained imagery is bounded by count and bytes.
 pub(super) struct Cache {
-    channels: HashMap<ChannelId, HashMap<AttachmentId, Slot>>,
+    thumbnails: HashMap<ChannelId, HashMap<AttachmentId, Slot>>,
+    inline: HashMap<ChannelId, HashMap<AttachmentId, Slot>>,
     frame: u64,
     count: usize,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            thumbnails: HashMap::new(),
+            inline: HashMap::new(),
+            frame: 0,
+            count: 0,
+            bytes: 0,
+            max_bytes: MAX_RETAINED_BYTES,
+        }
+    }
 }
 
 impl Cache {
@@ -133,32 +343,38 @@ impl Cache {
         self.frame = self.frame.wrapping_add(1);
     }
 
-    /// Reserve one worker job for an uncached attachment or a new visible visit
+    /// Reserve one worker job for an uncached resource or a new visible visit
     /// after a transient failure. Repaints during the same visit do not retry.
-    pub(super) fn begin(&mut self, channel: &ChannelId, attachment: &AttachmentId) -> bool {
+    pub(super) fn begin(
+        &mut self,
+        channel: &ChannelId,
+        attachment: &AttachmentId,
+        class: ImageClass,
+    ) -> bool {
         let frame = self.frame;
-        if let Some(slot) = self.slot(channel, attachment) {
+        if let Some(slot) = self.slot_mut(class, channel, attachment) {
             slot.observe(frame);
-            if matches!(slot.state, State::Retry { visit } if visit != slot.visit) {
+            if let State::Retry { visit } = &slot.state
+                && *visit != slot.visit
+            {
                 slot.state = State::Pending { visit: slot.visit };
                 return true;
             }
             return false;
         }
-        if self.count >= MAX_ENTRIES && !self.evict() {
+        if self.count >= MAX_ENTRIES && !self.evict(None, false) {
             return false;
         }
         let slot = Slot {
             last_visible: frame,
             visit: frame,
             state: State::Pending { visit: frame },
+            bytes: 0,
         };
-        if let Some(entries) = self.channels.get_mut(channel) {
-            entries.insert(attachment.clone(), slot);
-        } else {
-            self.channels
-                .insert(channel.clone(), HashMap::from([(attachment.clone(), slot)]));
-        }
+        self.entries_mut(class)
+            .entry(channel.clone())
+            .or_default()
+            .insert(attachment.clone(), slot);
         self.count += 1;
         true
     }
@@ -169,73 +385,198 @@ impl Cache {
         &mut self,
         channel: &ChannelId,
         attachment: &AttachmentId,
+        class: ImageClass,
         result: Result<Option<Loaded>>,
     ) -> Option<PreparedTransport> {
-        let slot = self.slot(channel, attachment)?;
-        let State::Pending { visit } = slot.state else {
-            return None;
+        let pending_visit = match &self.slot_mut(class, channel, attachment)?.state {
+            State::Pending { visit } => *visit,
+            _ => return None,
         };
         match result {
-            Ok(Some(Loaded { image, transport })) => {
-                slot.state = State::Ready(image);
+            Ok(Some(loaded)) => {
+                let Loaded { image, transport } = loaded;
+                let bytes = image_bytes(&image);
+                while self.bytes.saturating_add(bytes) > self.max_bytes {
+                    if !self.evict(Some((class, channel, attachment)), true) {
+                        break;
+                    }
+                }
+                let over_budget =
+                    bytes > self.max_bytes || self.bytes.saturating_add(bytes) > self.max_bytes;
+                let slot = self.slot_mut(class, channel, attachment)?;
+                if !matches!(&slot.state, State::Pending { visit } if *visit == pending_visit) {
+                    return None;
+                }
+                if over_budget {
+                    slot.state = State::Retry {
+                        visit: pending_visit,
+                    };
+                    return None;
+                }
+                slot.state = State::Ready(Arc::clone(&image));
+                slot.bytes = bytes;
+                self.bytes += bytes;
                 Some(transport)
             }
             Ok(None) => {
-                slot.state = State::Fallback;
+                let slot = self.slot_mut(class, channel, attachment)?;
+                if matches!(&slot.state, State::Pending { visit } if *visit == pending_visit) {
+                    slot.state = State::Fallback;
+                }
                 None
             }
             Err(_) => {
-                slot.state = State::Retry { visit };
+                let slot = self.slot_mut(class, channel, attachment)?;
+                if matches!(&slot.state, State::Pending { visit } if *visit == pending_visit) {
+                    slot.state = State::Retry {
+                        visit: pending_visit,
+                    };
+                }
                 None
             }
         }
     }
 
-    /// Observe a visible preview slot and borrow its immutable raster if ready.
-    pub(super) fn visible(
+    /// Observe a visible card-preview slot and borrow its immutable raster if ready.
+    pub(super) fn thumbnail_visible(
         &mut self,
         channel: &ChannelId,
         attachment: &AttachmentId,
     ) -> Option<&Arc<Image>> {
-        let visible_frame = self.frame;
-        let slot = self.slot(channel, attachment)?;
-        slot.observe(visible_frame);
+        let frame = self.frame;
+        let slot = self.slot_mut(ImageClass::Thumbnail, channel, attachment)?;
+        slot.observe(frame);
         match &slot.state {
             State::Ready(image) => Some(image),
             _ => None,
         }
     }
 
-    fn slot(&mut self, channel: &ChannelId, attachment: &AttachmentId) -> Option<&mut Slot> {
-        self.channels.get_mut(channel)?.get_mut(attachment)
+    /// Observe a visible inline slot and borrow its original immutable raster if ready.
+    pub(super) fn inline_visible(
+        &mut self,
+        channel: &ChannelId,
+        attachment: &AttachmentId,
+    ) -> Option<&Arc<Image>> {
+        let frame = self.frame;
+        let slot = self.slot_mut(ImageClass::Inline, channel, attachment)?;
+        slot.observe(frame);
+        match &slot.state {
+            State::Ready(image) => Some(image),
+            _ => None,
+        }
     }
 
-    fn evict(&mut self) -> bool {
-        let evictable = |slot: &Slot| {
-            slot.last_visible != self.frame && !matches!(slot.state, State::Pending { .. })
+    /// Read previously loaded inline dimensions without marking the resource visible.
+    pub(super) fn inline_dimensions(
+        &self,
+        channel: &ChannelId,
+        attachment: &AttachmentId,
+    ) -> Option<(u32, u32)> {
+        let slot = self.inline.get(channel)?.get(attachment)?;
+        match &slot.state {
+            State::Ready(image) => Some((image.width, image.height)),
+            _ => None,
+        }
+    }
+
+    fn entries_mut(
+        &mut self,
+        class: ImageClass,
+    ) -> &mut HashMap<ChannelId, HashMap<AttachmentId, Slot>> {
+        match class {
+            ImageClass::Thumbnail => &mut self.thumbnails,
+            ImageClass::Inline => &mut self.inline,
+        }
+    }
+
+    fn slot_mut(
+        &mut self,
+        class: ImageClass,
+        channel: &ChannelId,
+        attachment: &AttachmentId,
+    ) -> Option<&mut Slot> {
+        self.entries_mut(class)
+            .get_mut(channel)?
+            .get_mut(attachment)
+    }
+
+    fn evict(
+        &mut self,
+        keep: Option<(ImageClass, &ChannelId, &AttachmentId)>,
+        require_bytes: bool,
+    ) -> bool {
+        let frame = self.frame;
+        let inactive = |slot: &Slot| {
+            slot.last_visible != frame
+                && !matches!(slot.state, State::Pending { .. })
+                && (!require_bytes || slot.bytes != 0)
         };
-        let Some(oldest) = self
-            .channels
-            .values()
-            .flat_map(HashMap::values)
-            .filter(|slot| evictable(slot))
-            .map(|slot| slot.last_visible)
-            .min()
-        else {
+        let mut candidate: Option<(ImageClass, u64, ChannelId, AttachmentId)> = None;
+        for (class, map) in [
+            (ImageClass::Thumbnail, &self.thumbnails),
+            (ImageClass::Inline, &self.inline),
+        ] {
+            for (channel, entries) in map {
+                for (attachment, slot) in entries {
+                    if keep.is_some_and(|(kept_class, kept_channel, kept_attachment)| {
+                        kept_class == class
+                            && kept_channel == channel
+                            && kept_attachment == attachment
+                    }) {
+                        continue;
+                    }
+                    let oldest = candidate
+                        .as_ref()
+                        .is_none_or(|(_, oldest, _, _)| slot.last_visible < *oldest);
+                    if inactive(slot) && oldest {
+                        candidate = Some((
+                            class,
+                            slot.last_visible,
+                            channel.clone(),
+                            attachment.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        let Some((class, _, channel, attachment)) = candidate else {
             return false;
         };
-        if !self.channels.values_mut().any(|entries| {
-            entries
-                .extract_if(|_, slot| slot.last_visible == oldest && evictable(slot))
-                .next()
-                .is_some()
-        }) {
+        let slot = self
+            .entries_mut(class)
+            .get_mut(&channel)
+            .and_then(|entries| entries.remove(&attachment));
+        let Some(slot) = slot else {
             return false;
+        };
+        let entries = self.entries_mut(class);
+        if entries.get(&channel).is_some_and(HashMap::is_empty) {
+            entries.remove(&channel);
         }
         self.count -= 1;
-        self.channels.retain(|_, entries| !entries.is_empty());
+        self.bytes = self.bytes.saturating_sub(slot.bytes);
         true
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_loaded(width: u32, height: u32) -> Loaded {
+    let format = PixelFormat::Rgba;
+    let len = width as usize * height as usize * format.bytes_per_pixel();
+    let pixels = vec![0u8; len];
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let image = Arc::new(Image {
+        id: 1,
+        generation,
+        width,
+        height,
+        format,
+        pixels,
+        source: None,
+    });
+    let transport = PreparedTransport::compress(&image).expect("test image compressible");
+    Loaded { image, transport }
 }
 
 #[cfg(test)]
@@ -248,31 +589,195 @@ mod tests {
         let channel = ChannelId("one".into());
         let other = ChannelId("two".into());
         let attachment = AttachmentId("attachment".into());
-        assert!(cache.begin(&channel, &attachment));
-        assert!(!cache.begin(&channel, &attachment));
-        assert!(cache.finish(&channel, &attachment, Ok(None)).is_none());
+        let class = ImageClass::Thumbnail;
+        assert!(cache.begin(&channel, &attachment, class));
+        assert!(!cache.begin(&channel, &attachment, class));
+        assert!(
+            cache
+                .finish(&channel, &attachment, class, Ok(None))
+                .is_none()
+        );
         cache.start_frame(); // hidden
         cache.start_frame(); // visible again
-        assert!(!cache.begin(&channel, &attachment));
-        assert!(cache.begin(&other, &attachment));
+        assert!(!cache.begin(&channel, &attachment, class));
+        assert!(cache.begin(&other, &attachment, class));
     }
 
     #[test]
     fn cache_backs_off_at_capacity_and_evicts_only_inactive_completed_entries() {
         let mut cache = Cache::default();
         let channel = ChannelId("channel".into());
+        let class = ImageClass::Thumbnail;
         let keys: Vec<_> = (0..MAX_ENTRIES)
             .map(|index| AttachmentId(index.to_string()))
             .collect();
         for key in &keys {
-            assert!(cache.begin(&channel, key));
+            assert!(cache.begin(&channel, key, class));
         }
         let next = AttachmentId("next".into());
         cache.start_frame();
-        assert!(!cache.begin(&channel, &next));
+        assert!(!cache.begin(&channel, &next, class));
         let first = &keys[0];
-        assert!(cache.finish(&channel, first, Ok(None)).is_none());
-        assert!(cache.begin(&channel, &next));
-        assert!(!cache.begin(&channel, &keys[1]));
+        assert!(cache.finish(&channel, first, class, Ok(None)).is_none());
+        assert!(cache.begin(&channel, &next, class));
+        assert!(!cache.begin(&channel, &keys[1], class));
+    }
+
+    #[test]
+    fn inline_and_thumbnail_entries_keep_independent_resources_and_visibility() {
+        let mut cache = Cache::default();
+        let channel = ChannelId("channel".into());
+        let attachment = AttachmentId("attachment".into());
+        assert!(cache.begin(&channel, &attachment, ImageClass::Inline));
+        assert!(cache.begin(&channel, &attachment, ImageClass::Thumbnail));
+        let transport = cache.finish(
+            &channel,
+            &attachment,
+            ImageClass::Inline,
+            Ok(Some(test_loaded(100, 100))),
+        );
+        assert!(transport.is_some());
+        assert!(cache.inline_visible(&channel, &attachment).is_some());
+        assert!(cache.thumbnail_visible(&channel, &attachment).is_none());
+        assert_eq!(
+            cache.inline_dimensions(&channel, &attachment),
+            Some((100, 100))
+        );
+        assert!(
+            cache
+                .finish(&channel, &attachment, ImageClass::Thumbnail, Ok(None))
+                .is_none()
+        );
+        assert!(cache.inline_visible(&channel, &attachment).is_some());
+        assert!(cache.thumbnail_visible(&channel, &attachment).is_none());
+    }
+
+    #[test]
+    fn oversized_inline_retention_falls_back_and_retries_after_the_budget_frees() {
+        let mut cache = Cache::default();
+        cache.max_bytes = 100;
+        let channel = ChannelId("channel".into());
+        let attachment = AttachmentId("attachment".into());
+        cache.start_frame();
+        assert!(cache.begin(&channel, &attachment, ImageClass::Inline));
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &attachment,
+                    ImageClass::Inline,
+                    Ok(Some(test_loaded(100, 100))),
+                )
+                .is_none()
+        );
+        assert!(cache.inline_visible(&channel, &attachment).is_none());
+        cache.start_frame();
+        cache.start_frame();
+        cache.max_bytes = MAX_RETAINED_BYTES;
+        assert!(cache.begin(&channel, &attachment, ImageClass::Inline));
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &attachment,
+                    ImageClass::Inline,
+                    Ok(Some(test_loaded(100, 100))),
+                )
+                .is_some()
+        );
+        assert!(cache.inline_visible(&channel, &attachment).is_some());
+    }
+
+    fn png_fixture(width: u32, height: u32) -> Vec<u8> {
+        use std::io::Write as _;
+        fn crc32(parts: &[&[u8]]) -> u32 {
+            let mut crc = 0xffff_ffffu32;
+            for part in parts {
+                for &byte in part {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        let mask = 0u32.wrapping_sub(crc & 1);
+                        crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                    }
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            out.extend(kind);
+            out.extend(data);
+            out.extend(crc32(&[kind.as_slice(), data]).to_be_bytes());
+        }
+        let mut raw = Vec::new();
+        for row in 0..height {
+            raw.push(0);
+            for _ in 0..width {
+                raw.extend([(row & 0xff) as u8, 80, 160, 255]);
+            }
+        }
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&raw).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend(width.to_be_bytes());
+        header.extend(height.to_be_bytes());
+        header.extend([8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &header);
+        chunk(&mut png, b"IDAT", &compressed);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn inline_decode_preserves_original_dimensions_and_source_bytes() {
+        let bytes = png_fixture(300, 100);
+        let loaded = decode_png(
+            Arc::from(bytes.clone()),
+            MAX_INLINE_SOURCE_BYTES,
+            MAX_INLINE_DIMENSION,
+            MAX_INLINE_DECODED_BYTES,
+        )
+        .unwrap();
+        assert_eq!((loaded.image.width, loaded.image.height), (300, 100));
+        assert_eq!(loaded.image.pixels.len(), 300 * 100 * 4);
+        let source = loaded.image.source.as_ref().unwrap();
+        assert_eq!(source.encoding, ImageSourceEncoding::Png);
+        assert_eq!(source.bytes.as_ref(), bytes.as_slice());
+        let thumbnail = decode_png(
+            Arc::from(bytes),
+            MAX_THUMBNAIL_BYTES,
+            MAX_THUMBNAIL_DIMENSION,
+            MAX_THUMBNAIL_DECODED_BYTES,
+        );
+        assert!(thumbnail.is_err());
+    }
+
+    #[test]
+    fn inline_decode_rejects_source_and_dimension_bounds() {
+        let bytes = png_fixture(10, 10);
+        assert!(
+            decode_png(
+                Arc::from(bytes.clone()),
+                8,
+                MAX_INLINE_DIMENSION,
+                MAX_INLINE_DECODED_BYTES,
+            )
+            .is_err()
+        );
+        let mut oversized = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        oversized.extend(4097u32.to_be_bytes());
+        oversized.extend(1u32.to_be_bytes());
+        oversized.extend([8, 6, 0, 0, 0]);
+        assert!(
+            decode_png(
+                Arc::from(oversized),
+                MAX_INLINE_SOURCE_BYTES,
+                MAX_INLINE_DIMENSION,
+                MAX_INLINE_DECODED_BYTES,
+            )
+            .is_err()
+        );
     }
 }

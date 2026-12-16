@@ -36,6 +36,8 @@ pub(in crate::app) struct Entry {
     document: markdown::Document,
     width: u16,
     graphics: bool,
+    cells: (u32, u32),
+    geometry: Vec<Option<markdown::IllustrationImage>>,
     layout: markdown::Layout,
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
@@ -66,6 +68,8 @@ impl Entry {
             document,
             width: 0,
             graphics: false,
+            cells: (0, 0),
+            geometry: Vec::new(),
             inline_files,
             files,
             file_grid: Vec::new(),
@@ -77,17 +81,56 @@ impl Entry {
         self.message.message.sequence
     }
 
-    fn wrap(&mut self, width: u16, graphics: bool) {
-        if self.width == width && self.graphics == graphics {
+    fn wrap(
+        &mut self,
+        width: u16,
+        graphics: bool,
+        cells: (u32, u32),
+        mut dimensions: impl FnMut(&AttachmentId) -> Option<(u32, u32)>,
+    ) {
+        let geometry: Vec<Option<markdown::IllustrationImage>> =
+            self.inline_files
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| {
+                    let slot = (*slot)?;
+                    let file = &self.message.attachments[slot];
+                    let previous =
+                        self.geometry.get(index).copied().flatten().filter(|image| {
+                            matches!(image, markdown::IllustrationImage::Sized { .. })
+                        });
+                    let observed = if graphics {
+                        dimensions(&file.id).map(|(width, height)| {
+                            markdown::IllustrationImage::Sized { width, height }
+                        })
+                    } else {
+                        None
+                    };
+                    Some(
+                        observed
+                            .or(previous)
+                            .unwrap_or(markdown::IllustrationImage::Pending),
+                    )
+                })
+                .collect();
+        if self.width == width
+            && self.graphics == graphics
+            && self.cells == cells
+            && self.geometry == geometry
+        {
             return;
         }
         self.width = width;
         self.graphics = graphics;
-        let height = markdown::Illustration::new(width, graphics).height();
-        self.document
-            .layout_illustrations(width.into(), &mut self.layout, |index| {
-                self.inline_files[index].map(|_| height)
-            });
+        self.cells = cells;
+        self.document.layout_illustrations(
+            width.into(),
+            cells,
+            graphics,
+            &mut self.layout,
+            |index| geometry.get(index).copied().flatten(),
+        );
+        self.geometry = geometry;
         tile::pack(
             &mut self.file_grid,
             width,
@@ -3058,7 +3101,7 @@ fn paint_history(
     paint: &mut Paint,
     entries: &mut VecDeque<Entry>,
     images: &mut chat_images::Cache,
-    wanted: &mut Vec<AttachmentId>,
+    wanted: &mut Vec<chat_images::ImageWant>,
     channel: &ChannelId,
     anchor: Option<Anchor>,
     theme: &Theme,
@@ -3074,11 +3117,14 @@ fn paint_history(
     let (nick, gutter) = history_columns(area.width);
     let compact = gutter == 0;
     let width = area.width - gutter;
+    let cells = (paint.images.size.cell_width, paint.images.size.cell_height);
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
-        entry.wrap(width, graphics);
+        entry.wrap(width, graphics, cells, |id| {
+            images.inline_dimensions(channel, id)
+        });
         let len = entry.len(compact) + usize::from(index + 1 < entry_count);
         paint.ranges.push(Range {
             sequence: entry.sequence(),
@@ -3345,18 +3391,19 @@ fn paint_history(
             }
             let slot = entry.inline_files[block.image].expect("resolved inline attachment");
             let file = &entry.message.attachments[slot];
-            let illustration = markdown::Illustration::new(width, graphics);
             let origin = image_line as i32 - start as i32;
             let mounted = if graphics {
-                wanted.push(file.id.clone());
-                images.visible(channel, &file.id).is_some_and(|image| {
-                    illustration.mount(&mut paint.images, image, (i32::from(x - area.x), origin))
-                })
+                chat_images::want(wanted, &file.id, chat_images::ImageRequest::inline(file));
+                images
+                    .inline_visible(channel, &file.id)
+                    .is_some_and(|image| {
+                        block.mount(&mut paint.images, image, (i32::from(x - area.x), origin))
+                    })
             } else {
                 false
             };
             if !mounted {
-                illustration.placeholder(
+                block.placeholder(
                     &mut paint.surface.frame,
                     theme,
                     (x, i32::from(area.y) + origin),
@@ -5820,7 +5867,10 @@ mod tests {
                 assert_eq!(
                     wanted,
                     if graphics {
-                        vec![AttachmentId("file-1-0".into())]
+                        vec![chat_images::ImageWant {
+                            attachment: AttachmentId("file-1-0".into()),
+                            request: chat_images::ImageRequest::InlineFile { byte_len: 113 },
+                        }]
                     } else {
                         vec![]
                     }
@@ -5840,7 +5890,17 @@ mod tests {
                     .iter()
                     .position(|line| line.contains("After"))
                     .unwrap();
-                assert!(after > before + markdown::Illustration::new(width, graphics).height());
+                assert!(
+                    after
+                        > before
+                            + markdown::Illustration::new(
+                                width,
+                                screen.cell_width,
+                                screen.cell_height,
+                                graphics,
+                            )
+                            .height()
+                );
                 let button = paint
                     .hits
                     .iter()
@@ -5864,10 +5924,121 @@ mod tests {
         let mut unowned = attachment_post(2, &[]).message;
         unowned.text = "![not in this post](attachment:file-1-0)".into();
         let mut entry = Entry::new(CopyAction::Save, unowned);
-        entry.wrap(40, true);
+        entry.wrap(40, true, (8, 16), |_| None);
         assert!(entry.layout.illustrations().is_empty());
         assert_eq!(entry.inline_files, [None]);
         assert!(entry.file_grid.is_empty());
+    }
+
+    #[test]
+    fn inline_originals_flow_in_cached_rows_and_only_visible_slots_request_jobs() {
+        let channel = ChannelId("fixture-channel".into());
+        let mut message = attachment_post(1, &["a.png", "b.png"]).message;
+        for file in &mut message.attachments {
+            file.file.as_mut().unwrap().mime_type = "image/png".into();
+        }
+        message.text = "![a](attachment:file-1-0)\n\n![b](attachment:file-1-1)".into();
+        let mut cache = chat_images::Cache::default();
+        cache.start_frame();
+        for id in ["file-1-0", "file-1-1"] {
+            let id = AttachmentId(id.into());
+            assert!(cache.begin(&channel, &id, chat_images::ImageClass::Inline));
+            assert!(
+                cache
+                    .finish(
+                        &channel,
+                        &id,
+                        chat_images::ImageClass::Inline,
+                        Ok(Some(chat_images::test_loaded(100, 200))),
+                    )
+                    .is_some()
+            );
+        }
+        cache.start_frame();
+        let screen = Size {
+            cols: 30,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let area = Rect {
+            x: 0,
+            y: 1,
+            width: 30,
+            height: 20,
+        };
+        let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        let mut paint = Paint {
+            history: area,
+            surface: UiSurface::new(screen),
+            images: graphics_frame(area.size(screen)),
+            ..Paint::default()
+        };
+        let mut wanted = Vec::new();
+        paint_history(
+            &mut paint,
+            &mut entries,
+            &mut cache,
+            &mut wanted,
+            &channel,
+            None,
+            &Theme::default(),
+            true,
+        );
+        let entry = &entries[0];
+        let blocks = entry.layout.illustrations();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].rows, 0..8);
+        assert_eq!(blocks[1].rows, 0..8);
+        assert_eq!(blocks[0].columns, 0..8);
+        assert_eq!(blocks[1].columns, 9..17);
+        let inline: Vec<_> = wanted
+            .iter()
+            .filter(|want| want.request.class() == chat_images::ImageClass::Inline)
+            .collect();
+        assert_eq!(inline.len(), 2);
+        assert_eq!(inline[0].attachment, AttachmentId("file-1-0".into()));
+        assert_eq!(inline[1].attachment, AttachmentId("file-1-1".into()));
+        assert_eq!(paint.images.placements.len(), 2);
+        assert_eq!(paint.images.placements[0].col, 0);
+        assert_eq!(paint.images.placements[1].col, 9);
+        assert_eq!(paint.images.placements[0].width, 80);
+        assert_eq!(paint.images.placements[0].height, 160);
+
+        let mut scroll_message = attachment_post(1, &["a.png", "b.png"]).message;
+        for file in &mut scroll_message.attachments {
+            file.file.as_mut().unwrap().mime_type = "image/png".into();
+        }
+        scroll_message.text = "![a](attachment:file-1-0)\n\n![b](attachment:file-1-1)\n\n".into();
+        for index in 0..30 {
+            scroll_message.text.push_str(&format!("tail {index}\n\n"));
+        }
+        let mut entries = VecDeque::from([Entry::new(CopyAction::Save, scroll_message)]);
+        let short_area = Rect { height: 10, ..area };
+        let mut paint = Paint {
+            history: short_area,
+            surface: UiSurface::new(screen),
+            images: graphics_frame(short_area.size(screen)),
+            ..Paint::default()
+        };
+        let mut wanted = Vec::new();
+        cache.start_frame();
+        paint_history(
+            &mut paint,
+            &mut entries,
+            &mut cache,
+            &mut wanted,
+            &channel,
+            None,
+            &Theme::default(),
+            true,
+        );
+        assert!(
+            !wanted
+                .iter()
+                .any(|want| want.request.class() == chat_images::ImageClass::Inline)
+        );
+        assert!(paint.images.placements.is_empty());
     }
 
     #[test]

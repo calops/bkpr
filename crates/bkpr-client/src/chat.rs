@@ -345,6 +345,7 @@ pub(super) enum JobKind {
     Image {
         channel: ChannelId,
         attachment: AttachmentId,
+        request: chat_images::ImageRequest,
     },
 }
 
@@ -352,7 +353,7 @@ pub(super) enum Job {
     Upload(UploadJob),
     Request(ChannelRequest),
     Role(RoleRequest),
-    Image(ChannelId, AttachmentId),
+    Image(ChannelId, AttachmentId, chat_images::ImageRequest),
     File(
         ChannelId,
         AttachmentDescriptor,
@@ -388,8 +389,9 @@ impl Job {
                 let receipt = attachment_desktop::run(endpoint, &channel, &file, action, &cancel)?;
                 return Ok(Completion::File(file.id, receipt));
             }
-            Self::Image(channel, attachment) => {
-                return chat_images::load(endpoint, channel, attachment).map(Completion::Image);
+            Self::Image(channel, attachment, request) => {
+                return chat_images::load(endpoint, channel, attachment, request)
+                    .map(Completion::Image);
             }
             Self::SelectDraftFile(path) => {
                 return super::composer_files::DraftFile::select(&path).map(Completion::DraftFile);
@@ -496,7 +498,7 @@ pub(super) struct Chat {
     file_guard: Option<DropGuard>,
     existing_destination: Option<(u64, AttachmentId, std::path::PathBuf)>,
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
-    images_wanted: Vec<AttachmentId>,
+    images_wanted: Vec<chat_images::ImageWant>,
     mark: Option<(ChannelId, u64)>,
 }
 
@@ -2223,14 +2225,18 @@ impl Chat {
         {
             return None;
         }
-        for id in &self.images_wanted {
-            if self.images.begin(channel, id) {
+        for want in &self.images_wanted {
+            if self
+                .images
+                .begin(channel, &want.attachment, want.request.class())
+            {
                 return Some((
                     JobKind::Image {
                         channel: channel.clone(),
-                        attachment: id.clone(),
+                        attachment: want.attachment.clone(),
+                        request: want.request,
                     },
-                    Job::Image(channel.clone(), id.clone()),
+                    Job::Image(channel.clone(), want.attachment.clone(), want.request),
                 ));
             }
         }
@@ -2423,12 +2429,16 @@ impl Chat {
             JobKind::Image {
                 channel,
                 attachment,
+                request,
             } => {
                 let image = result.and_then(|result| match result {
                     Completion::Image(image) => Ok(image),
                     _ => bail!("invalid channel image response"),
                 });
-                if let Some(transport) = self.images.finish(&channel, &attachment, image) {
+                if let Some(transport) =
+                    self.images
+                        .finish(&channel, &attachment, request.class(), image)
+                {
                     self.transports.push(transport);
                 }
                 return None;
@@ -3504,11 +3514,12 @@ pub(super) mod tests {
             );
         };
         let request = |chat: &mut Chat| {
-            let (kind, Job::Image(owner, image)) = chat.next_job(true).unwrap() else {
+            let (kind, Job::Image(owner, image, request)) = chat.next_job(true).unwrap() else {
                 panic!("expected a preview job");
             };
             assert_eq!(owner, channel);
             assert_eq!(image, attachment);
+            assert_eq!(request, chat_images::ImageRequest::Thumbnail);
             chat.track(kind)
         };
         let reenter = |chat: &mut Chat| {

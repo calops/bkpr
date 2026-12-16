@@ -9,7 +9,7 @@ mod table;
 
 #[path = "markdown_image.rs"]
 mod illustration;
-pub use illustration::{Illustration, IllustrationBlock};
+pub use illustration::{Illustration, IllustrationBlock, IllustrationImage};
 
 #[path = "markdown_code.rs"]
 mod code;
@@ -319,16 +319,21 @@ impl Document {
     /// Replace the layout with compact row ranges for this document and width.
     /// At zero columns the layout is empty.
     pub fn layout(&self, columns: usize, layout: &mut Layout) {
-        self.layout_illustrations(columns, layout, |_| None);
+        self.layout_illustrations(columns, (0, 0), false, layout, |_| None);
     }
 
-    /// Lay out authorized illustrations at caller-supplied component heights.
-    /// Returning `None` retains the image's alt-text fallback. Heights are rows.
+    /// Lay out authorized inline illustrations for this viewport and cell size.
+    /// `cells` is `(cell_width, cell_height)` in pixels. Returning `None` retains
+    /// the source alt-text fallback, `Pending` reserves the full-width fallback
+    /// slot, and `Sized` preserves each image's fitted size while consecutive
+    /// images flow into shared rows while their columns fit.
     pub fn layout_illustrations(
         &self,
         columns: usize,
+        cells: (u32, u32),
+        images_supported: bool,
         layout: &mut Layout,
-        mut height: impl FnMut(usize) -> Option<usize>,
+        mut image: impl FnMut(usize) -> Option<IllustrationImage>,
     ) {
         layout.columns = columns;
         layout.rows.clear();
@@ -338,24 +343,88 @@ impl Document {
             return;
         }
         layout.rows.reserve(self.lines.len());
+        let viewport = u16::try_from(columns).unwrap_or(u16::MAX);
+        let illustration = Illustration::new(viewport, cells.0, cells.1, images_supported);
         let mut table_index = 0;
         let mut line = 0;
         let mut image_index = 0;
         while line < self.lines.len() {
-            if let Some(image) = self.images.get(image_index)
-                && image.lines.start == line
+            if let Some(link) = self.images.get(image_index)
+                && link.lines.start == line
             {
-                if let Some(height) = height(image_index).filter(|height| *height != 0) {
-                    let start = layout.rows.len();
-                    layout
-                        .rows
-                        .extend((0..height).map(|_| LayoutRow::Illustration));
-                    layout.illustrations.push(IllustrationBlock {
-                        image: image_index,
-                        rows: start..start + height,
-                    });
-                    line = image.lines.end;
-                    image_index += 1;
+                if let Some(first) = image(image_index) {
+                    let mut group = vec![(image_index, first)];
+                    let mut end_line = link.lines.end;
+                    if images_supported {
+                        let mut next_index = image_index + 1;
+                        while let Some(next) = self.images.get(next_index) {
+                            if next.lines.start < end_line
+                                || !(end_line..next.lines.start).all(|gap| self.blank_gap(gap))
+                            {
+                                break;
+                            }
+                            let Some(source) = image(next_index) else {
+                                break;
+                            };
+                            group.push((next_index, source));
+                            end_line = next.lines.end;
+                            next_index += 1;
+                        }
+                    }
+                    let mut rows: Vec<Vec<(usize, u16)>> = Vec::new();
+                    let mut current: Vec<(usize, u16)> = Vec::new();
+                    let mut cursor = 0u16;
+                    for &(index, source) in &group {
+                        let width = illustration.slot_columns(source).max(1).min(viewport);
+                        if current.is_empty() {
+                            current.push((index, width));
+                            cursor = width;
+                        } else {
+                            let needed = cursor.saturating_add(1).saturating_add(width);
+                            if needed <= viewport {
+                                current.push((index, width));
+                                cursor = needed;
+                            } else {
+                                rows.push(std::mem::take(&mut current));
+                                current.push((index, width));
+                                cursor = width;
+                            }
+                        }
+                    }
+                    if !current.is_empty() {
+                        rows.push(current);
+                    }
+                    let height = illustration.height();
+                    for row in rows {
+                        let start = layout.rows.len();
+                        layout
+                            .rows
+                            .extend((0..height).map(|_| LayoutRow::Illustration));
+                        let end = layout.rows.len();
+                        let single = row.len() == 1;
+                        let mut x = 0u16;
+                        for (slot, (index, width)) in row.into_iter().enumerate() {
+                            let columns = if single {
+                                0..viewport
+                            } else {
+                                if slot != 0 {
+                                    x = x.saturating_add(1);
+                                }
+                                let start = x;
+                                let end_x = start.saturating_add(width).min(viewport);
+                                x = end_x;
+                                start..end_x
+                            };
+                            layout.illustrations.push(IllustrationBlock::new(
+                                illustration,
+                                index,
+                                columns,
+                                start..end,
+                            ));
+                        }
+                    }
+                    image_index += group.len();
+                    line = end_line;
                     continue;
                 }
                 image_index += 1;
@@ -430,6 +499,16 @@ impl Document {
                 code_header: false,
             }),
         }
+    }
+
+    fn blank_gap(&self, index: usize) -> bool {
+        self.lines.get(index).is_some_and(|line| {
+            line.text.is_empty()
+                && !line.verbatim
+                && !line.prefix.quote
+                && line.prefix.item.is_none()
+                && line.prefix.indent == 0
+        })
     }
 
     fn reflow_line(&self, line_index: usize, columns: usize, mut emit: impl FnMut(RowRange)) {
@@ -1450,9 +1529,18 @@ mod tests {
         );
         assert_eq!(document.images().len(), 2);
         let mut layout = Layout::default();
-        document.layout_illustrations(24, &mut layout, |image| (image == 0).then_some(7));
+        document.layout_illustrations(24, (10, 20), true, &mut layout, |image| {
+            (image == 0).then_some(IllustrationImage::Sized {
+                width: 700,
+                height: 166,
+            })
+        });
         let block = &layout.illustrations()[0];
-        assert_eq!(block.rows.len(), 7);
+        assert_eq!(
+            block.rows.len(),
+            Illustration::new(24, 10, 20, true).height()
+        );
+        assert_eq!(block.columns, 0..24);
         assert_eq!(block.image, 0);
         assert!(
             document
@@ -1477,6 +1565,114 @@ mod tests {
         assert!(lines.iter().any(|line| line == "[image: missing]"));
         assert!(lines.iter().any(|line| line == "[image: remote]"));
         assert_eq!(document.images()[0].alt_text, "[image: diagram 界]");
+    }
+
+    #[test]
+    fn consecutive_narrow_illustrations_share_rows_and_wrap() {
+        let document =
+            Document::parse("![a](attachment:a)\n\n![b](attachment:b)\n\n![c](attachment:c)");
+        let mut layout = Layout::default();
+        document.layout_illustrations(60, (10, 20), true, &mut layout, |_| {
+            Some(IllustrationImage::Sized {
+                width: 100,
+                height: 100,
+            })
+        });
+        let blocks = layout.illustrations();
+        assert_eq!(blocks.len(), 3);
+        let height = Illustration::new(60, 10, 20, true).height();
+        assert_eq!(height, 12);
+        assert_eq!(blocks[0].rows, 0..12);
+        assert_eq!(blocks[1].rows, 0..12);
+        assert_eq!(blocks[2].rows, 12..24);
+        assert_eq!(blocks[0].columns, 0..24);
+        assert_eq!(blocks[1].columns, 25..49);
+        assert_eq!(blocks[2].columns, 0..60);
+        assert_eq!(layout.len(), 24);
+    }
+
+    #[test]
+    fn wide_illustrations_keep_full_rows_while_narrow_neighbors_flow() {
+        for width in [700, 100] {
+            let document = Document::parse("![a](attachment:a)\n\n![b](attachment:b)");
+            let mut layout = Layout::default();
+            document.layout_illustrations(60, (10, 20), true, &mut layout, |_| {
+                Some(IllustrationImage::Sized { width, height: 166 })
+            });
+            let blocks = layout.illustrations();
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0].rows, 0..12);
+            if width == 700 {
+                assert_eq!(blocks[0].columns, 0..60);
+                assert_eq!(blocks[1].rows, 12..24);
+                assert_eq!(blocks[1].columns, 0..60);
+            } else {
+                // 100x166 is height-limited, so both fit side by side.
+                assert_eq!(blocks[1].rows, 0..12);
+                assert_eq!(blocks[0].columns, 0..15);
+                assert_eq!(blocks[1].columns, 16..31);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_prose_breaks_illustration_flow() {
+        let document = Document::parse("![a](attachment:a)\n\nBetween\n\n![b](attachment:b)");
+        let mut layout = Layout::default();
+        document.layout_illustrations(60, (10, 20), true, &mut layout, |_| {
+            Some(IllustrationImage::Sized {
+                width: 100,
+                height: 100,
+            })
+        });
+        let blocks = layout.illustrations();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].rows, 0..12);
+        assert_eq!(blocks[0].columns, 0..60);
+        assert!(blocks[1].rows.start > blocks[0].rows.end);
+        assert_eq!(blocks[1].columns, 0..60);
+        let between = (blocks[0].rows.end..blocks[1].rows.start).any(|index| {
+            document
+                .row(&layout, index)
+                .unwrap()
+                .runs()
+                .any(|run| run.text.contains("Between"))
+        });
+        assert!(between);
+    }
+
+    #[test]
+    fn pending_and_unsupported_illustrations_retain_full_width_fallback_rows() {
+        let document = Document::parse("![a](attachment:a)\n\n![b](attachment:b)");
+        let mut pending = Layout::default();
+        document.layout_illustrations(60, (10, 20), true, &mut pending, |image| {
+            Some(if image == 0 {
+                IllustrationImage::Pending
+            } else {
+                IllustrationImage::Sized {
+                    width: 100,
+                    height: 100,
+                }
+            })
+        });
+        let blocks = pending.illustrations();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].rows, 0..12);
+        assert_eq!(blocks[0].columns, 0..60);
+        assert_eq!(blocks[1].rows, 12..24);
+        assert_eq!(blocks[1].columns, 0..60);
+
+        let mut plain = Layout::default();
+        document.layout_illustrations(60, (10, 20), false, &mut plain, |_| {
+            Some(IllustrationImage::Pending)
+        });
+        let blocks = plain.illustrations();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].rows.len(), 1);
+        assert_eq!(blocks[1].rows.len(), 1);
+        assert_eq!(blocks[0].columns, 0..60);
+        assert_eq!(blocks[1].columns, 0..60);
+        assert!(blocks[1].rows.start > blocks[0].rows.end);
     }
 
     #[test]
