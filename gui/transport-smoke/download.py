@@ -120,6 +120,20 @@ def record_flags(record: str) -> int | None:
     return int(match.group(1), 16) if match else None
 
 
+PROGRESS_PHASES = {"Downloading…", "Saving…"}
+
+
+def record_identity(record: str) -> str | None:
+    header = record.splitlines()[0]
+    match = re.search(r"\btag=(bkpr-attachment-progress:\S+)", header)
+    return match.group(1) if match else None
+
+
+def record_phase(record: str) -> str | None:
+    match = re.search(r"\bandroid\.text=(?:String\s*\()?([^\n)]*)", record)
+    return match.group(1).strip() if match else None
+
+
 def record_progress(record: str) -> tuple[int, int] | None:
     def number(names: tuple[str, ...]) -> int | None:
         for name in names:
@@ -267,6 +281,7 @@ def progress_observed(lab: AndroidLab, deadline: float, expected_complete: int) 
         snapshot = {"progress": [], "complete": len(complete)}
         for record in progress:
             info = {"flags": record_flags(record), "progress": record_progress(record),
+                    "identity": record_identity(record), "phase": record_phase(record),
                     "raw": record[:2000]}
             snapshot["progress"].append(info)
         if snapshot["progress"] and (not seen or seen[-1]["progress"] != snapshot["progress"]):
@@ -397,7 +412,15 @@ def run_child(args, root: Path, receipt: dict) -> None:
             require(progress["complete"] >= 2, "Second transfer did not keep two completions")
             observed = [sample for sample in progress["samples"] if sample["progress"]]
             require(observed, "No Android progress notification was observed during the transfer")
-            percentages = [info["progress"][0] for sample in observed for info in sample["progress"]
+            progress_infos = [info for sample in observed for info in sample["progress"]]
+            identities = {info["identity"] for info in progress_infos}
+            require(len(identities) == 1 and None not in identities,
+                    f"Expected one stable progress notification identity, got "
+                    f"{sorted(map(str, identities))}")
+            phases = {info["phase"] for info in progress_infos}
+            require(phases and phases <= PROGRESS_PHASES,
+                    f"Unexpected progress phase labels: {sorted(map(str, phases))}")
+            percentages = [info["progress"][0] for info in progress_infos
                            if info["progress"] and info["progress"][1] == 100]
             require(any(0 < value < 100 for value in percentages)
                     and percentages == sorted(percentages),
@@ -413,7 +436,7 @@ def run_child(args, root: Path, receipt: dict) -> None:
 
             expected = "image/png"
             if args.mime == expected:
-                open_shade_tap(lab, names_now[0], "android-download-first")
+                open_shade_tap(lab, filename, "android-download-first")
                 expected_names = set(names_now)
                 viewer = wait_viewer(lab, expected_names)
                 receipt["viewer_first"] = viewer
@@ -421,13 +444,13 @@ def run_child(args, root: Path, receipt: dict) -> None:
                              if record_kind(record) == "complete"]
                 require(len(remaining) == 1,
                         f"Tapping one of two completions dismissed {2 - len(remaining)} notifications")
-                open_shade_tap(lab, names_now[0], "android-download-second")
+                open_shade_tap(lab, filename, "android-download-second")
                 receipt["viewer_second"] = wait_viewer(lab, expected_names - {viewer["display_name"]})
                 require(not any(record_kind(record) == "complete"
                                 for record in notification_records(lab)),
                         "Remaining completion notification was not dismissed after its tap")
             else:
-                open_shade_tap(lab, names_now[0], "android-download-unhandled")
+                open_shade_tap(lab, filename, "android-download-unhandled")
                 time.sleep(2)
                 focused = lab.focused_activity()
                 receipt["unhandled_tap"] = {
