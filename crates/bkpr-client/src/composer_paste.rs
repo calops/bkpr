@@ -1094,6 +1094,63 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_image_paste_keeps_typing_visible_and_inserts_before_it() {
+        let (mut app, _, _) = composer();
+        let size = bkpr_protocol::Size {
+            cols: 120,
+            ..size()
+        };
+        let surface = |app: &mut App| {
+            let outer = app.chat_content(app.screen_geometry(size).1);
+            app.chat.paint(
+                outer,
+                size,
+                &Theme::default(),
+                false,
+                false,
+                true,
+                [ColorSource::Default; 3],
+            );
+            app.chat
+                .surface()
+                .frame
+                .rows
+                .iter()
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let type_key = |app: &mut App, ch: &str| {
+            let mut typed = key(&format!("Key{ch}"));
+            typed.text = ch.into();
+            app.key(typed, &mut io::sink(), size, &[]).unwrap();
+        };
+        app.chat.paste("Before ", false);
+        start_offer(&mut app);
+        type_key(&mut app, "A");
+        assert!(surface(&mut app).contains("Before A"));
+        let png = "aW1hZ2UvcG5n";
+        assert!(!finish_offer(&mut app, png).is_empty());
+        type_key(&mut app, "B");
+        assert!(surface(&mut app).contains("Before AB"));
+        finish_read(&mut app, png, "AAECAw==");
+        type_key(&mut app, "C");
+        assert!(surface(&mut app).contains("Before ABC"));
+        let jobs = std::mem::replace(&mut app.jobs, jobs::Scope::new(1).unwrap());
+        for receipt in jobs.finish().unwrap() {
+            app.complete_composer_paste(receipt);
+        }
+        let visible = surface(&mut app);
+        assert!(visible.contains("Before [Image 1]ABC"), "{visible}");
+        assert!(visible.contains("clipboard.png"), "{visible}");
+    }
+
+    #[test]
     fn mouse_card_focus_fences_a_completed_clipboard_file() {
         let (mut app, channel, _) = composer();
         let area = paint_posted_file(&mut app);
