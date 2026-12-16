@@ -1127,10 +1127,12 @@ impl Chat {
         self.editor.is_some() || self.path_prompt.is_some()
     }
 
+    pub(super) fn path_prompt_size(&self, max: bkpr_protocol::Size) -> Option<bkpr_protocol::Size> {
+        let (_, prompt) = self.path_prompt.as_ref()?;
+        Some(prompt.preferred_size(max))
+    }
+
     pub(super) fn editor_height(&self, width: u16, read_only: bool) -> Option<u16> {
-        if let Some((_, prompt)) = &self.path_prompt {
-            return Some(prompt.preferred_height(width));
-        }
         Some(
             self.editor
                 .as_ref()?
@@ -1164,9 +1166,10 @@ impl Chat {
         graphics: &crate::chrome_graphics::ChromeGraphics,
     ) -> Option<bkpr_tui_framework::Rect> {
         if let Some((target, prompt)) = &mut self.path_prompt {
+            let size = surfaces.effects.size;
             prompt.paint(
                 surfaces.surface,
-                surfaces.effects,
+                size,
                 theme,
                 graphics,
                 target.editable(read_only),

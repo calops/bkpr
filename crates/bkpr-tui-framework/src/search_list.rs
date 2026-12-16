@@ -135,6 +135,7 @@ pub struct SearchList<T> {
     match_cells: Vec<(u16, u16)>,
     mouse_activation: MouseActivation,
     select_on_hover: bool,
+    fit_end: bool,
     layout: ListLayout,
 }
 
@@ -170,6 +171,7 @@ impl<T: Clone + Eq> SearchList<T> {
                 MouseActivation::Accept
             },
             select_on_hover: query_visible,
+            fit_end: false,
             layout: ListLayout::default(),
         };
         if query_visible {
@@ -253,6 +255,12 @@ impl<T: Clone + Eq> SearchList<T> {
     /// Set pointer acceptance independently of keyboard Enter submission.
     pub fn set_mouse_activation(&mut self, activation: MouseActivation) {
         self.mouse_activation = activation;
+    }
+
+    /// Preserve trailing whole graphemes with a leading ellipsis for truncated
+    /// suggestion labels. Useful when sibling paths share a long prefix.
+    pub fn set_fit_end(&mut self, enabled: bool) {
+        self.fit_end = enabled;
     }
 
     /// Choose whether motion changes selection; disable for explicit-action lists.
@@ -608,7 +616,12 @@ impl<T: Clone + Eq> SearchList<T> {
                 .presentation
                 .as_ref()
                 .map_or(item.label.as_str(), |(text, _)| text.as_str());
-            let mut label = window::fit(display, rect.width);
+            let fitted = if self.fit_end && display_width(display) > usize::from(rect.width) {
+                window::fit_end(display, rect.width)
+            } else {
+                window::fit(display, rect.width)
+            };
+            let mut label = fitted;
             let used = display_width(&label);
             label.extend(std::iter::repeat_n(' ', usize::from(rect.width) - used));
             lines.push((
@@ -617,7 +630,12 @@ impl<T: Clone + Eq> SearchList<T> {
                 self.scroll + visible == self.selected,
             ));
             let mut x = usize::from(rect.x);
-            for (index, grapheme) in display.graphemes(true).enumerate() {
+            let suffix_fitted = self.fit_end && display_width(display) > usize::from(rect.width);
+            for (index, grapheme) in display
+                .graphemes(true)
+                .enumerate()
+                .filter(|_| !suffix_fitted)
+            {
                 let width = unicode_width::UnicodeWidthStr::width(grapheme);
                 if x + width > usize::from(rect.x + rect.width) {
                     break;
@@ -1205,6 +1223,32 @@ mod tests {
             list.handle_key(&key("Enter", 0, ""), dimensions),
             SearchListIntent::Accept
         );
+    }
+
+    #[test]
+    fn suggestions_can_keep_distinguishing_path_suffixes() {
+        let mut list = SearchList::suggestions([
+            (0u8, "/tmp/very/long/shared/alpha/".to_owned()),
+            (1, "/tmp/very/long/shared/beta/".to_owned()),
+        ]);
+        list.set_fit_end(true);
+        let dimensions = size(16, 2);
+        let mut surface = UiSurface::new(dimensions);
+        list.paint(&mut surface, dimensions);
+        let row = |y: usize| {
+            surface.frame.rows[y]
+                .cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+        let first = row(0);
+        let second = row(1);
+        assert!(first.trim_end().starts_with('…'), "{first:?}");
+        assert!(first.contains("alpha/"), "{first:?}");
+        assert!(second.contains("beta/"), "{second:?}");
+        assert_ne!(first.trim_end(), second.trim_end());
+        assert_eq!(list.selected(), Some(&0));
     }
 
     #[test]

@@ -342,7 +342,10 @@ fn rank_name(name: &str, fragment: &str, atom: &Atom, matcher: &mut Matcher) -> 
 }
 
 fn admissible_path(text: &str) -> bool {
-    !text.is_empty() && text.len() <= crate::TEXT_INPUT_LIMIT && !text.chars().any(char::is_control)
+    !text.is_empty()
+        && text.len() <= crate::TEXT_INPUT_LIMIT
+        && !text.chars().any(char::is_control)
+        && bkpr_tui_framework::window::clean(text) == text
 }
 
 fn push_unique(results: &mut Vec<Candidate>, text: String, truncated: &mut bool) -> bool {
@@ -993,6 +996,7 @@ mod tests {
     fn candidates_never_contain_control_characters_or_uninsertable_paths() {
         let root = fixture();
         fs::create_dir(root.path().join("bad\nname")).unwrap();
+        fs::create_dir(root.path().join("direction\u{200e}mark")).unwrap();
         let (candidates, _) =
             complete(&format!("{}/", root.path().display()), None, &[], &cancel());
         assert!(!candidates.is_empty());
@@ -1000,6 +1004,11 @@ mod tests {
             candidates
                 .iter()
                 .all(|candidate| !candidate.text.chars().any(char::is_control))
+        );
+        assert!(
+            candidates.iter().all(
+                |candidate| bkpr_tui_framework::window::clean(&candidate.text) == candidate.text
+            )
         );
     }
 

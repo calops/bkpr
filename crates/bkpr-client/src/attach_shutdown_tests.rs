@@ -411,23 +411,23 @@ fn remote_creation_disables_local_completion_and_never_starts_a_local_scan() {
     let status = form.fields.completion_status().unwrap();
     assert!(status.contains("remote"), "{status}");
     let local = app.modal_geometry(size()).1.size(size());
-    assert!(
-        form.fields
-            .completion_rect(local, true, None, false)
-            .is_none()
-    );
+    assert!(crate::modal_form::completion_rect(form, local).is_none());
     assert!(
         app.path_completion.is_none(),
         "remote owner must not start a client-local completion scan"
     );
+    let dialog = form.fields.dialog("Create workspace", true, None, false);
+    let layout = dialog.layout(local);
     let mut surface = UiSurface::new(local);
-    form.fields.paint(
+    let mut place = |_: &mut Frame,
+                     _: bkpr_tui_framework::Rect,
+                     _: bkpr_tui_framework::dialog::Face| false;
+    dialog.paint(
         &mut surface,
-        local,
-        "Create workspace",
-        true,
+        &Theme::default(),
+        &layout,
         None,
-        false,
+        &mut place,
     );
     let painted: String = surface
         .frame

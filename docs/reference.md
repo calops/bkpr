@@ -1338,7 +1338,10 @@ together with their first terminal. Name fields support cursor movement,
 Home/End, Backspace/Delete, Ctrl-u and paste. Enter submits editable fields;
 Esc cancels. Confirmation dialogs offer clickable buttons. Tab or Left/Right
 moves between them; Enter activates the selected button, which defaults to the
-non-affirmative choice. `y`/`n` remain direct shortcuts.
+non-affirmative choice. `y`/`n` remain direct shortcuts. Modal forms size to
+their content within terminal margins; editable fields use the shared recessed
+input face in graphical presentation and bracketed input in plain presentation,
+with titles, labels, status and action buttons.
 
 On local sessions, directory editing shows bounded, cancellable background
 completion for existing directories. Plain path fragments use fuzzy matching;

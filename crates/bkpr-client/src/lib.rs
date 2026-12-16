@@ -20,6 +20,7 @@ mod graphical_view;
 mod harness_hint;
 mod keyguide;
 mod metadata;
+mod modal_form;
 mod notification_updates;
 mod observation;
 mod path_completion;

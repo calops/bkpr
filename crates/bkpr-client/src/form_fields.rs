@@ -2,12 +2,18 @@
 //! ui.rs::Input (9ad93bd). Backend submission and popup lifetime stay with App.
 use crate::keyguide::{self, Action, Context};
 use crate::path_completion::{Candidate, Response};
-use bkpr_protocol::{Cursor, KeyEvent, MouseEvent, Size};
+use bkpr_protocol::{KeyEvent, MouseEvent, Size};
+use bkpr_tui_framework::dialog::Dialog;
 use bkpr_tui_framework::search_list::ListMove;
 use bkpr_tui_framework::{
-    EditAction, Rect, Role, RoleSpan, SearchList, SearchListIntent, TextInput, Theme, UiSurface,
+    EditAction, Role, SearchList, SearchListIntent, TextInput, Theme, UiSurface,
 };
 use std::path::{Path, PathBuf};
+
+const MAX_COMPLETION_ROWS: usize = 6;
+fn inherited_hint(directory: &Path) -> String {
+    format!("Blank directory keeps: {}", directory.display())
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EditOutcome {
@@ -31,17 +37,23 @@ struct CompletionView {
     query: String,
     explicit: bool,
     truncated: bool,
+    len: usize,
+    label_width: u16,
 }
 
 impl CompletionView {
     fn new() -> Self {
+        let mut list = SearchList::suggestions(std::iter::empty::<(Candidate, String)>());
+        list.set_fit_end(true);
         Self {
-            list: SearchList::suggestions(std::iter::empty::<(Candidate, String)>()),
+            list,
             phase: CompletionPhase::Idle,
             pending_serial: 0,
             query: String::new(),
             explicit: false,
             truncated: false,
+            len: 0,
+            label_width: 0,
         }
     }
 
@@ -53,6 +65,8 @@ impl CompletionView {
         self.query.clear();
         self.explicit = false;
         self.truncated = false;
+        self.len = 0;
+        self.label_width = 0;
     }
 
     fn begin(&mut self, serial: u64, query: String) {
@@ -69,7 +83,13 @@ impl CompletionView {
         {
             return false;
         }
+        let mut len = 0_usize;
+        let mut label_width = 0_u16;
         let items = response.candidates.into_iter().map(|candidate| {
+            len += 1;
+            label_width = label_width.max(
+                u16::try_from(bkpr_tui_framework::text_width(&candidate.text)).unwrap_or(u16::MAX),
+            );
             let label = candidate.text.clone();
             (candidate, label)
         });
@@ -77,6 +97,8 @@ impl CompletionView {
         self.phase = CompletionPhase::Ready;
         self.truncated = response.truncated;
         self.explicit = false;
+        self.len = len;
+        self.label_width = label_width;
         true
     }
 
@@ -100,15 +122,11 @@ impl CompletionView {
             CompletionPhase::Ready if self.query.is_empty() && self.truncated => {
                 Some("Recent directories (search incomplete)")
             }
-            CompletionPhase::Ready if self.query.is_empty() => {
-                Some("Recent directories · ↑↓ choose · Enter/→ accept")
-            }
+            CompletionPhase::Ready if self.query.is_empty() => Some("Recent directories"),
             CompletionPhase::Ready if self.truncated => {
-                Some("Matching directories (search incomplete) · ↑↓ choose · Enter/→ accept")
+                Some("Matching directories (search incomplete)")
             }
-            CompletionPhase::Ready => {
-                Some("Matching directories on this host · ↑↓ choose · Enter/→ accept")
-            }
+            CompletionPhase::Ready => Some("Matching directories on this host"),
         }
     }
 }
@@ -121,6 +139,7 @@ pub struct FormFields {
     pub(crate) warning: Option<&'static [&'static str]>,
     active_directory: bool,
     inherited_directory: PathBuf,
+    inherited_hint: String,
     completion: CompletionView,
 }
 impl Clone for FormFields {
@@ -134,6 +153,7 @@ impl Clone for FormFields {
             warning: self.warning,
             active_directory: self.active_directory,
             inherited_directory: self.inherited_directory.clone(),
+            inherited_hint: self.inherited_hint.clone(),
             completion: CompletionView::new(),
         }
     }
@@ -146,11 +166,13 @@ impl FormFields {
             primary_label: None,
             warning: None,
             active_directory: false,
+            inherited_hint: inherited_hint(&inherited_directory),
             inherited_directory,
             completion: CompletionView::new(),
         }
     }
     pub fn inherit_directory(&mut self, directory: PathBuf) {
+        self.inherited_hint = inherited_hint(&directory);
         self.inherited_directory = directory;
     }
     pub(crate) fn focus_directory_for_creation(&mut self) {
@@ -181,36 +203,16 @@ impl FormFields {
         }
         self.completion.status()
     }
-    pub(crate) fn completion_rect(
-        &self,
-        size: Size,
-        creation: bool,
-        error: Option<&str>,
-        pending: bool,
-    ) -> Option<Rect> {
-        if !creation
-            || !self.active_directory
+    fn completion_suggestions(&self) -> Option<(u16, u16)> {
+        if !self.active_directory
             || self.completion.phase != CompletionPhase::Ready
             || self.completion.list.selected().is_none()
+            || self.completion.len == 0
         {
             return None;
         }
-        let message = error.or(self.primary.error()).or(self.directory.error());
-        let status_rows = u16::from(message.is_some() || pending);
-        if size.rows < 6 + status_rows {
-            return None;
-        }
-        let top = 7;
-        let bottom = size.rows.saturating_sub(status_rows);
-        if size.cols == 0 || bottom <= top {
-            return None;
-        }
-        Some(Rect {
-            x: 0,
-            y: top,
-            width: size.cols,
-            height: bottom - top,
-        })
+        let rows = self.completion.len.min(MAX_COMPLETION_ROWS) as u16;
+        Some((rows, self.completion.label_width))
     }
     pub(crate) fn paint_completion(&mut self, surface: &mut UiSurface, size: Size, theme: &Theme) {
         self.completion.list.paint(surface, size);
@@ -243,6 +245,9 @@ impl FormFields {
     }
     pub(crate) fn accept_completion_for_submit(&mut self) -> bool {
         self.accept_selected_completion(true)
+    }
+    pub(crate) fn clear_explicit_completion(&mut self) {
+        self.completion.explicit = false;
     }
     pub(crate) fn completion_mouse(&mut self, event: &MouseEvent, size: Size) -> bool {
         if !self.active_directory || self.completion.phase != CompletionPhase::Ready {
@@ -351,189 +356,87 @@ impl FormFields {
             &mut self.primary
         }
     }
-    pub(crate) fn warning_fits(&self, size: Size) -> bool {
-        self.warning.is_some_and(|lines| {
-            lines.len() <= usize::from(size.rows.saturating_sub(4))
-                && lines
-                    .iter()
-                    .all(|line| bkpr_tui_framework::text_width(line) <= usize::from(size.cols))
-        })
+    /// Build the shared dialog composition for these fields.
+    ///
+    /// `title`, `creation` and status are provided by the owning form; field
+    /// rows reuse the framework input face, dialog margins and content-fit sizing.
+    pub(crate) fn dialog<'a>(
+        &'a self,
+        title: &'a str,
+        creation: bool,
+        error: Option<&'a str>,
+        pending: bool,
+    ) -> Dialog<'a> {
+        self.dialog_with_warning(title, creation, error, pending, true)
     }
 
-    pub fn paint(
-        &self,
-        surface: &mut UiSurface,
-        size: Size,
-        title: &str,
+    pub(crate) fn warning_resize_dialog<'a>(
+        &'a self,
+        title: &'a str,
         creation: bool,
-        error: Option<&str>,
+        error: Option<&'a str>,
         pending: bool,
-    ) {
-        let width = size.cols;
-        let message = error.or(self.primary.error()).or(self.directory.error());
-        let status = message.or(pending.then_some("Submitting; waiting for backend receipt"));
-        let status_rows = u16::from(status.is_some());
-        let mut lines = Vec::new();
-        let mut row = |y: u16, text: String, selected: bool| {
-            if y < size.rows {
-                lines.push((
-                    Rect {
-                        x: 0,
-                        y,
-                        width,
-                        height: 1,
-                    },
-                    text,
-                    selected,
-                ));
-            }
-        };
-        let tiny = size.rows < 3 + status_rows;
-        if !tiny {
-            row(0, title.into(), false);
-        }
-        let compact = creation && size.rows < 6 + status_rows;
-        let showing_directory = creation && compact && self.active_directory;
-        let field_y = if tiny {
-            0
-        } else if creation && !compact && self.active_directory {
-            4
-        } else {
-            2
-        };
-        let visible_width = width.saturating_sub(2) as usize;
-        let (first, first_column) = if showing_directory {
-            self.directory.visible(visible_width)
-        } else {
-            self.primary.visible(visible_width)
-        };
-        if !tiny {
-            row(
-                1,
-                if showing_directory {
-                    "Working directory".into()
-                } else if let Some(label) = self.primary_label {
-                    label.into()
-                } else if creation {
-                    "Name (blank chooses automatically)".into()
-                } else {
-                    "Name".into()
-                },
-                false,
-            );
-        }
-        row(
-            if tiny { 0 } else { 2 },
-            format!("  {first}"),
-            !pending && (!self.active_directory || showing_directory),
-        );
-        let mut column = first_column;
-        if creation && !compact {
-            let (directory, directory_column) = self.directory.visible(visible_width);
-            row(3, "Working directory".into(), false);
-            row(
-                4,
-                format!("  {directory}"),
-                !pending && self.active_directory,
-            );
-            row(
-                5,
-                format!(
-                    "Blank directory keeps: {}",
-                    self.inherited_directory.display()
-                ),
-                false,
-            );
-            if self.active_directory {
-                column = directory_column;
-            }
+    ) -> Dialog<'a> {
+        self.dialog_with_warning(title, creation, error, pending, false)
+            .notice(
+                "Resize to read the warning before attaching.",
+                Role::Warning,
+            )
+    }
+
+    fn dialog_with_warning<'a>(
+        &'a self,
+        title: &'a str,
+        creation: bool,
+        error: Option<&'a str>,
+        pending: bool,
+        include_warning: bool,
+    ) -> Dialog<'a> {
+        let enabled = !pending;
+        let mut dialog = Dialog::new(title).gap();
+        if creation {
+            dialog = dialog
+                .field(
+                    self.primary_label
+                        .unwrap_or("Name (blank chooses automatically)"),
+                    &self.primary,
+                    !self.active_directory && enabled,
+                    enabled,
+                )
+                .gap()
+                .field(
+                    "Working directory",
+                    &self.directory,
+                    self.active_directory && enabled,
+                    enabled,
+                )
+                .text(self.inherited_hint.as_str(), Role::Muted);
             if let Some(status) = self.completion_status() {
-                row(6, status.into(), false);
+                dialog = dialog.text(status, Role::Muted);
+            }
+            if let Some((rows, width)) = self.completion_suggestions() {
+                dialog = dialog.suggestions(rows, width);
+            }
+        } else {
+            dialog = dialog.field(
+                self.primary_label.unwrap_or("Name"),
+                &self.primary,
+                enabled,
+                enabled,
+            );
+        }
+        if include_warning && let Some(warning) = self.warning {
+            dialog = dialog.gap();
+            for line in warning {
+                dialog = dialog.text(*line, Role::Warning);
             }
         }
-        if let Some(warning) = self.warning {
-            if self.warning_fits(size) {
-                for (offset, line) in warning.iter().enumerate() {
-                    row(3 + offset as u16, (*line).into(), false);
-                }
-            } else if size.rows >= 5 {
-                row(
-                    3,
-                    "Resize to read the warning before attaching.".into(),
-                    false,
-                );
-            }
-        }
-        if size.rows > 1
-            && let Some(status) = status
-        {
-            row(size.rows - 1, status.into(), false);
-        }
-        surface.paint(
-            size,
-            lines,
-            (!pending && width > 0 && size.rows > 0).then_some(Cursor {
-                x: (column as u16)
-                    .saturating_add(2)
-                    .min(width.saturating_sub(1)),
-                y: field_y,
-                visible: true,
-                blinking: true,
-                shape: bkpr_protocol::CursorShape::Bar,
-                color: None,
-            }),
-        );
-    }
-
-    pub(crate) fn apply_theme(
-        &self,
-        surface: &mut UiSurface,
-        theme: &Theme,
-        creation: bool,
-        error: Option<&str>,
-        pending: bool,
-    ) {
-        let size = surface.frame.size;
         let message = error.or(self.primary.error()).or(self.directory.error());
-        let status_rows = u16::from(message.is_some() || pending);
-        let tiny = size.rows < 3 + status_rows;
-        let compact = creation && size.rows < 6 + status_rows;
-        let mut spans = Vec::with_capacity(7);
-        let mut row = |y: u16, role| {
-            if y < size.rows {
-                spans.push(RoleSpan {
-                    rect: Rect {
-                        x: 0,
-                        y,
-                        width: size.cols,
-                        height: 1,
-                    },
-                    role,
-                });
-            }
-        };
-        if !tiny {
-            row(0, Role::Title);
-            row(1, Role::Muted);
-        }
-        row(
-            if tiny { 0 } else { 2 },
-            if pending { Role::Muted } else { Role::Panel },
-        );
-        if creation && !compact {
-            row(3, Role::Muted);
-            row(4, if pending { Role::Muted } else { Role::Panel });
-            row(5, Role::Muted);
-            row(6, Role::Muted);
-        }
-        if self.warning.is_some() {
-            for y in 3..size.rows.saturating_sub(1) {
-                row(y, Role::Warning);
-            }
-        }
-        if size.rows > 1 && status_rows != 0 {
-            row(
-                size.rows - 1,
+        if let Some(status) =
+            message.or(pending.then_some("Submitting; waiting for backend receipt"))
+        {
+            dialog = dialog.status(
+                status,
                 if message.is_some() {
                     Role::Error
                 } else {
@@ -541,7 +444,7 @@ impl FormFields {
                 },
             );
         }
-        surface.apply_theme(theme, Role::Panel, &spans);
+        dialog
     }
 }
 
@@ -549,6 +452,7 @@ impl FormFields {
 mod tests {
     use super::*;
     use bkpr_protocol::KeyAction;
+    use bkpr_tui_framework::Rect;
     #[test]
     fn field_switching_keeps_values_and_paste_bound_to_the_active_field() {
         let mut fields = FormFields::new("workspace".into(), "/inherited".into());
@@ -579,29 +483,117 @@ mod tests {
         );
         assert_eq!(fields.directory(), PathBuf::from("/inherited"));
     }
+    fn paint_dialog(
+        fields: &FormFields,
+        size: Size,
+        creation: bool,
+        error: Option<&str>,
+        pending: bool,
+    ) -> (UiSurface, Rect, Option<Rect>) {
+        let dialog = fields.dialog("Create workspace", creation, error, pending);
+        let layout = dialog.layout(size);
+        let mut surface = UiSurface::new(size);
+        let mut place = |_: &mut bkpr_protocol::Frame,
+                         _: bkpr_tui_framework::Rect,
+                         _: bkpr_tui_framework::dialog::Face| false;
+        dialog.paint(&mut surface, &Theme::default(), &layout, None, &mut place);
+        (surface, layout.body(), layout.suggestions())
+    }
+
+    fn suggestions_rect(
+        fields: &FormFields,
+        size: Size,
+        creation: bool,
+        error: Option<&str>,
+    ) -> Option<Rect> {
+        fields
+            .dialog("Create workspace", creation, error, false)
+            .layout(size)
+            .suggestions()
+    }
+
     #[test]
-    fn six_rows_show_both_fields_unless_real_status_needs_the_last_row() {
+    fn narrow_create_dialog_keeps_focused_directory_input_visible() {
         let mut fields = FormFields::new("workspace".into(), "/inherited".into());
-        fields.active_directory = true;
-        let size = Size {
-            cols: 60,
-            rows: 6,
+        fields.focus_directory_for_creation();
+        let screen = Size {
+            cols: 80,
+            rows: 12,
             cell_width: 9,
             cell_height: 18,
         };
-        let mut surface = UiSurface::new(size);
-        fields.paint(&mut surface, size, "Create workspace", true, None, false);
-        assert_eq!(surface.frame.cursor.y, 4);
-        fields.paint(
-            &mut surface,
-            size,
-            "Create workspace",
+        let max_content = Size {
+            cols: 74,
+            rows: 8,
+            ..screen
+        };
+        for error in [None, Some("Directory unavailable")] {
+            let dialog = fields.dialog("Create workspace", true, error, false);
+            let content = dialog.preferred_size(max_content);
+            let layout = dialog.layout(content);
+            assert!(layout.compact(), "{error:?} {layout:?}");
+            let (surface, body, _) = paint_dialog(&fields, content, true, error, false);
+            assert!(surface.frame.cursor.visible, "{error:?}");
+            assert!(
+                surface.frame.cursor.y >= body.y && surface.frame.cursor.y < body.y + body.height,
+                "{error:?}: cursor outside visible body"
+            );
+            let text = surface
+                .frame
+                .rows
+                .iter()
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("Working directory"), "{error:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn dialog_keeps_both_fields_focus_and_status_in_content_fit_layout() {
+        let mut fields = FormFields::new("workspace".into(), "/inherited".into());
+        fields.active_directory = true;
+        let max = Size {
+            cols: 60,
+            rows: 14,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let preferred = fields
+            .dialog("Create workspace", true, None, false)
+            .preferred_size(max);
+        let (surface, body, _) = paint_dialog(&fields, preferred, true, None, false);
+        assert!(surface.frame.cursor.visible);
+        assert!(surface.frame.cursor.y > body.y);
+        assert!(surface.frame.cursor.y < preferred.rows);
+        let with_error = fields
+            .dialog(
+                "Create workspace",
+                true,
+                Some("Directory unavailable"),
+                false,
+            )
+            .preferred_size(max);
+        let (surface, _, _) = paint_dialog(
+            &fields,
+            with_error,
             true,
             Some("Directory unavailable"),
             false,
         );
-        assert_eq!(surface.frame.cursor.y, 2);
         assert!(surface.frame.cursor.visible);
+        let painted: String = surface
+            .frame
+            .rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.text.as_str()))
+            .collect();
+        assert!(painted.contains("Directory unavailable"));
     }
     #[cfg(unix)]
     #[test]
@@ -615,16 +607,7 @@ mod tests {
             cell_width: 9,
             cell_height: 18,
         };
-        let mut surface = UiSurface::new(size);
-        fields.paint(
-            &mut surface,
-            size,
-            "Create terminal window",
-            true,
-            None,
-            false,
-        );
-        fields.apply_theme(&mut surface, &Theme::default(), true, None, false);
+        let (surface, _, _) = paint_dialog(&fields, size, true, None, false);
         assert!(surface.frame.cursor.visible);
         assert!(fields.directory.value.is_empty());
         assert_eq!(fields.directory(), directory);
@@ -685,10 +668,7 @@ mod tests {
             cell_height: 18,
         };
         let mut fields = ready_fields("", &["/tmp/recent-a", "/tmp/recent-b"]);
-        assert_eq!(
-            fields.completion_status(),
-            Some("Recent directories · ↑↓ choose · Enter/→ accept")
-        );
+        assert_eq!(fields.completion_status(), Some("Recent directories"));
         assert!(!fields.accept_completion_for_submit());
         assert_eq!(fields.directory(), PathBuf::from("/inherited"));
         assert!(fields.navigate_completion(keyguide::Navigation::Next, size));
@@ -736,7 +716,7 @@ mod tests {
 
         fields.disable_completion_for_remote();
         assert!(fields.completion_status().unwrap().contains("remote"));
-        assert!(fields.completion_rect(size, true, None, false).is_none());
+        assert_eq!(suggestions_rect(&fields, size, true, None), None);
         assert!(!fields.accept_completion_for_submit());
         assert!(!fields.completion_mouse(&event, size));
     }
@@ -750,28 +730,23 @@ mod tests {
             cell_height: 18,
         };
         let mut fields = ready_fields("/tmp/a", &["/tmp/alpha/", "/tmp/alphabet/"]);
+        let rect = suggestions_rect(&fields, size, true, None).expect("suggestion slot");
         assert_eq!(
-            fields.completion_rect(size, true, None, false),
-            Some(Rect {
-                x: 0,
-                y: 7,
-                width: 60,
-                height: 7,
-            })
+            rect,
+            Rect {
+                x: 1,
+                y: 10,
+                width: 60 - 2,
+                height: 2,
+            }
         );
-        assert_eq!(
-            fields.completion_rect(size, true, Some("error"), false),
-            Some(Rect {
-                x: 0,
-                y: 7,
-                width: 60,
-                height: 6,
-            })
-        );
-        assert_eq!(fields.completion_rect(size, false, None, false), None);
+        let with_error = suggestions_rect(&fields, size, true, Some("error"))
+            .expect("error status leaves room in this height");
+        assert_eq!(with_error.height, 2);
+        assert_eq!(suggestions_rect(&fields, size, false, None), None);
         let list_size = Size {
-            cols: 60,
-            rows: 2,
+            cols: rect.width,
+            rows: rect.height,
             ..size
         };
         let mut surface = UiSurface::new(list_size);
@@ -780,10 +755,9 @@ mod tests {
         let painted: String = surface.frame.rows[0]
             .cells
             .iter()
-            .take(11)
             .map(|cell| cell.text.as_str())
             .collect();
-        assert_eq!(painted, "/tmp/alpha/");
+        assert!(painted.trim_end().starts_with("/tmp/alpha/"));
         assert_eq!(
             fields
                 .completion
@@ -802,7 +776,7 @@ mod tests {
             }],
             truncated: false,
         }));
-        assert!(fields.completion_rect(size, true, None, false).is_none());
+        assert_eq!(suggestions_rect(&fields, size, true, None), None);
         assert_eq!(
             fields.completion_status(),
             Some("Completing local directories…")
@@ -810,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_rect_handles_short_forms_without_subtracting_below_the_list_origin() {
+    fn suggestion_slot_only_appears_when_the_content_fit_layout_has_room() {
         let fields = ready_fields("/tmp/a", &["/tmp/alpha/"]);
         for rows in [0, 1, 6, 7] {
             let size = Size {
@@ -820,7 +794,7 @@ mod tests {
                 cell_height: 18,
             };
             assert_eq!(
-                fields.completion_rect(size, true, None, false),
+                suggestions_rect(&fields, size, true, None),
                 None,
                 "rows {rows}"
             );
@@ -832,17 +806,24 @@ mod tests {
             cell_height: 18,
         };
         assert_eq!(
-            fields.completion_rect(size, true, None, false),
+            suggestions_rect(&fields, size, true, None),
             Some(Rect {
-                x: 0,
+                x: 1,
                 y: 7,
-                width: 60,
+                width: 58,
                 height: 1,
             })
         );
+        assert_eq!(suggestions_rect(&fields, size, true, Some("error")), None);
+        let with_error = Size { rows: 9, ..size };
         assert_eq!(
-            fields.completion_rect(size, true, Some("error"), false),
-            None
+            suggestions_rect(&fields, with_error, true, Some("error")),
+            Some(Rect {
+                x: 1,
+                y: 7,
+                width: 58,
+                height: 1,
+            })
         );
     }
 

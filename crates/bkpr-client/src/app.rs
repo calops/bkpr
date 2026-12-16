@@ -2,6 +2,7 @@ use crate::appearance::Region;
 use crate::graphical_view;
 use crate::harness_hint;
 use crate::metadata::ProjectSpan;
+use crate::modal_form;
 use crate::themes::ThemeId;
 use crate::transport::{Endpoint, RegisteredClient};
 use crate::tree::{Node as TreeNode, Owner as TreeOwner, Target as TreeTarget, Tree};
@@ -1250,6 +1251,22 @@ impl App {
     }
 
     fn supports_action(&self, action: crate::keyguide::Action) -> bool {
+        self.supports_action_at(action, None)
+    }
+
+    fn modal_content_size_for(&self, screen: Option<Size>) -> Option<Size> {
+        match screen {
+            Some(screen) => Some(self.modal_geometry(screen).1.size(screen)),
+            None => self.overlays.layer("ui:modal").map(|layer| Size {
+                cols: layer.placement.content.width,
+                rows: layer.placement.content.height,
+                cell_width: 0,
+                cell_height: 0,
+            }),
+        }
+    }
+
+    fn supports_action_at(&self, action: crate::keyguide::Action, size: Option<Size>) -> bool {
         use crate::keyguide::Action;
         if action == Action::FocusUsage {
             return self.state.sidebar.active && self.guide.usage_available;
@@ -1336,10 +1353,26 @@ impl App {
                 return false;
             }
             if action == Action::Submit {
-                return !self.options.read_only;
+                if self.options.read_only {
+                    return false;
+                }
+                if matches!(
+                    form.kind,
+                    FormKind::DisplayControl { .. } | FormKind::ReopenPane { .. }
+                ) {
+                    return self.modal_content_size_for(size).is_some_and(|size| {
+                        modal_form::selection_reviewable(form, size, &self.registry)
+                    });
+                }
+                return true;
             }
             if matches!(action, Action::Navigate(_)) && form.kind.has_directory() {
-                return form.fields.completion_navigation_available();
+                if !form.fields.completion_navigation_available() {
+                    return false;
+                }
+                return self
+                    .modal_content_size_for(size)
+                    .is_some_and(|size| modal_form::completion_rect(form, size).is_some());
             }
         }
         if action == Action::Submit {
@@ -1602,8 +1635,9 @@ impl App {
             self.usage.focused = false;
         }
         let context = self.guide_context();
-        let availability =
-            crate::keyguide::Availability::new(context, |action| self.supports_action(action));
+        let availability = crate::keyguide::Availability::new(context, |action| {
+            self.supports_action_at(action, Some(size))
+        });
         let sidebar_columns = self.screen_geometry(size).0.width;
         let max_columns = if self.chrome_graphics_enabled && self.fancy_chrome_available {
             size.cols
@@ -1837,47 +1871,47 @@ impl App {
     }
 
     fn modal_geometry(&self, screen: Size) -> (Rect, Rect) {
-        let (width, height) = if self.finder.is_some() {
-            (
+        let max_outer_cols = screen.cols.saturating_sub(4).max(1);
+        let max_outer_rows = screen.rows.saturating_sub(2).max(1);
+        let rim = u16::from(max_outer_cols >= 3 && max_outer_rows >= 3);
+        let max_content = Size {
+            cols: max_outer_cols.saturating_sub(2 * rim),
+            rows: max_outer_rows.saturating_sub(2 * rim),
+            ..screen
+        };
+        let requested = if self.finder.is_some() {
+            Some((
                 screen.cols.saturating_mul(4) / 5,
                 (screen.rows.saturating_mul(3) / 4).min(36),
-            )
+            ))
         } else if self.theme_picker.is_some() {
-            (64, (crate::themes::THEMES.len() as u16).saturating_add(6))
+            Some((64, (crate::themes::THEMES.len() as u16).saturating_add(6)))
         } else if self.recovery.open() {
-            (100, screen.rows.saturating_sub(4).min(36))
+            Some((100, screen.rows.saturating_sub(4).min(36)))
+        } else if let Some(content) = self.chat.path_prompt_size(max_content) {
+            Some((
+                content.cols.saturating_add(2 * rim).min(max_outer_cols),
+                content.rows.saturating_add(2 * rim).min(max_outer_rows),
+            ))
         } else if let Some(height) = self.chat.editor_height(
-            56.min(screen.cols.saturating_sub(4).max(1))
-                .saturating_sub(2),
+            56.min(max_outer_cols).saturating_sub(2),
             self.options.read_only,
         ) {
-            (56, height.min(screen.rows.saturating_sub(4).max(1)))
+            Some((56, height.min(screen.rows.saturating_sub(4).max(1))))
+        } else if let Some(form) = &self.state.form {
+            let content = modal_form::preferred_size(form, &self.registry, max_content);
+            Some((
+                content.cols.saturating_add(2 * rim).min(max_outer_cols),
+                content.rows.saturating_add(2 * rim).min(max_outer_rows),
+            ))
         } else {
-            match self.state.form.as_ref().map(|form| &form.kind) {
-                Some(FormKind::CreateWorkspace | FormKind::CreateWindow) => (76, 16),
-                Some(FormKind::RenameWorkspace | FormKind::RenameWindow | FormKind::RenamePane) => {
-                    (76, 8)
-                }
-                Some(
-                    FormKind::TerminatePane | FormKind::CloseWorkspace | FormKind::CloseWindow,
-                ) => (88, 9),
-                Some(FormKind::ReopenPane { .. }) => (100, 12),
-                Some(FormKind::CreateDisplay { managed: true, .. }) => (88, 16),
-                Some(
-                    FormKind::CreateDisplay { managed: false, .. } | FormKind::CloseDisplay { .. },
-                ) => (88, 12),
-                Some(FormKind::DisplayControl { .. }) => (96, screen.rows.min(14)),
-                Some(FormKind::StopSession(_)) => (112, 20),
-                Some(FormKind::ConfirmClipboardPaths(_)) => {
-                    (screen.cols, screen.rows.saturating_sub(4))
-                }
-                _ => (112, screen.rows.saturating_sub(4)),
-            }
+            None
         };
+        let (width, height) = requested.unwrap_or((112, screen.rows.saturating_sub(4)));
         let placement = OverlayPlacement::centered(
             screen,
-            width.min(screen.cols.saturating_sub(4).max(1)),
-            height.min(screen.rows.saturating_sub(2).max(1)),
+            width.min(max_outer_cols),
+            height.min(max_outer_rows),
         );
         let content = if self.picker_sections(placement.outer.size(screen)).is_some() {
             placement.outer
@@ -4538,21 +4572,18 @@ impl App {
         Ok(())
     }
 
-    fn form_choice_enabled(form: &Form, size: Size, read_only: bool) -> [bool; 2] {
-        let visible = match &form.kind {
-            FormKind::ConfirmClipboardPaths(paths) => clipboard_paths_visible(size, paths),
-            _ => true,
-        };
-        [form.can_dismiss(), form.can_affirm(read_only) && visible]
-    }
-
     fn choose_form(&mut self, choice: Choice, size: Size) {
         match choice {
             Choice::Cancel => self.cancel_modal(),
             Choice::Affirm => {
                 let local = self.modal_geometry(size).1.size(size);
                 if let Some(form) = &mut self.state.form
-                    && Self::form_choice_enabled(form, local, self.options.read_only)[1]
+                    && modal_form::choices_enabled(
+                        form,
+                        local,
+                        self.options.read_only,
+                        &self.registry,
+                    )[1]
                 {
                     form.choices.cancel_press();
                     form.confirmed = true;
@@ -4589,7 +4620,7 @@ impl App {
         match form.kind {
             FormKind::ConfirmClipboardPaths(paths) => {
                 if form.confirmed
-                    && crate::controller::clipboard_paths_visible(
+                    && modal_form::clipboard_paths_visible(
                         self.modal_geometry(size).1.size(size),
                         &paths,
                     )
@@ -5612,8 +5643,9 @@ impl App {
             self.state.suppressed.insert(event.key.clone());
             let form = self.state.form.as_ref().unwrap();
             let context = form.context();
-            let action =
-                keyguide::lookup_with(context, &event, |action| self.supports_action(action));
+            let action = keyguide::lookup_with(context, &event, |action| {
+                self.supports_action_at(action, Some(size))
+            });
             if action == Some(Action::Cancel) {
                 self.cancel_modal();
                 return Ok(false);
@@ -5636,13 +5668,11 @@ impl App {
             let form_size = self.modal_geometry(size).1.size(size);
             if action == Some(Action::Submit) {
                 let accepted = self.state.form.as_mut().is_some_and(|form| {
-                    let visible = form.fields.completion_rect(
-                        form_size,
-                        form.kind.has_directory(),
-                        form.error.as_deref(),
-                        form.pending.is_some() || form.ambiguous,
-                    );
-                    visible.is_some()
+                    let visible = modal_form::completion_rect(form, form_size).is_some();
+                    if !visible {
+                        form.fields.clear_explicit_completion();
+                    }
+                    visible
                         && form.kind.has_directory()
                         && form.fields.accept_completion_for_submit()
                 });
@@ -5660,34 +5690,21 @@ impl App {
             {
                 let form = self.state.form.as_mut().unwrap();
                 if let Some(Action::Navigate(navigation)) = action {
-                    if form.kind.has_directory() {
-                        let list = form.fields.completion_rect(
-                            form_size,
-                            true,
-                            form.error.as_deref(),
-                            form.pending.is_some() || form.ambiguous,
-                        );
-                        if let Some(rect) = list {
-                            let list_size = Size {
-                                cols: rect.width,
-                                rows: rect.height,
-                                ..form_size
-                            };
-                            if form.fields.navigate_completion(navigation, list_size) {
-                                return Ok(false);
-                            }
+                    if form.kind.has_directory()
+                        && let Some(rect) = modal_form::completion_rect(form, form_size)
+                    {
+                        let list_size = Size {
+                            cols: rect.width,
+                            rows: rect.height,
+                            ..form_size
+                        };
+                        if form.fields.navigate_completion(navigation, list_size) {
+                            return Ok(false);
                         }
                     }
-                    let count = match form.kind {
-                        FormKind::ProjectDetails => {
-                            project_detail_lines(form_size, form, &self.registry).len()
-                        }
-                        FormKind::ReopenPane { .. } => 2,
-                        FormKind::DisplayControl { ref agents, .. } => agents.len(),
-                        _ => 0,
-                    };
+                    let count = modal_form::selection_count(form, form_size, &self.registry);
                     let last = count.saturating_sub(1);
-                    let page = form_size.rows.saturating_sub(4).max(1) as usize;
+                    let page = modal_form::page_rows(form, form_size, &self.registry);
                     form.selection = match navigation {
                         Navigation::Previous => form.selection.saturating_sub(1),
                         Navigation::Next => form.selection.saturating_add(1).min(last),
@@ -5697,16 +5714,11 @@ impl App {
                         Navigation::PageNext => form.selection.saturating_add(page).min(last),
                     };
                 } else if matches!(context, Context::Create | Context::Edit) {
+                    let visible = modal_form::completion_rect(form, form_size).is_some();
+                    if !visible {
+                        form.fields.clear_explicit_completion();
+                    }
                     form.error = None;
-                    let visible = form
-                        .fields
-                        .completion_rect(
-                            form_size,
-                            form.kind.has_directory(),
-                            form.error.as_deref(),
-                            form.pending.is_some() || form.ambiguous,
-                        )
-                        .is_some();
                     let outcome = form.fields.edit(&event, form.kind.has_directory(), visible);
                     schedule = outcome.directory_changed || outcome.active_changed;
                 }
@@ -6366,15 +6378,31 @@ impl App {
                 && let Some(form) = self.state.form.as_mut()
                 && form.kind.choices().is_some()
             {
-                let local = self
+                let content = self
                     .overlays
                     .layer("ui:modal")
-                    .map(|layer| layer.placement.content.size(size))
-                    .unwrap_or(size);
-                let enabled = Self::form_choice_enabled(form, local, self.options.read_only);
+                    .map(|layer| layer.placement.content)
+                    .unwrap_or(Rect {
+                        x: 0,
+                        y: 0,
+                        width: size.cols,
+                        height: size.rows,
+                    });
+                let local = content.size(size);
+                let local_point = modal_point.and_then(|(x, y)| {
+                    content
+                        .contains(x, y)
+                        .then_some((x - content.x, y - content.y))
+                });
+                let enabled = modal_form::choices_enabled(
+                    form,
+                    local,
+                    self.options.read_only,
+                    &self.registry,
+                );
                 if let Some(choice) =
                     form.choices
-                        .pointer(modal_point, event_button, action, enabled)
+                        .pointer(local_point, event_button, action, enabled)
                 {
                     self.choose_form(choice, size);
                 }
@@ -6394,12 +6422,7 @@ impl App {
                 && form.kind.has_directory()
             {
                 let local_size = content.size(size);
-                if let Some(list_rect) = form.fields.completion_rect(
-                    local_size,
-                    form.kind.has_directory(),
-                    form.error.as_deref(),
-                    form.pending.is_some() || form.ambiguous,
-                ) {
+                if let Some(list_rect) = modal_form::completion_rect(form, local_size) {
                     let local_x = x.saturating_sub(content.x);
                     let local_y = y.saturating_sub(content.y);
                     if list_rect.contains(local_x, local_y) {
@@ -8212,27 +8235,44 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         &graphics,
                     );
                 } else if let Some(form) = &mut app.state.form {
-                    let creation = form.kind.has_directory();
-                    modal(&mut popup_surface, local, form, &app.registry);
-                    theme_modal(&mut popup_surface, form_palette, form);
-                    external_warning_visible = form.fields.warning_fits(local);
-                    if let Some(labels) = form.kind.choices() {
-                        let enabled = App::form_choice_enabled(form, local, app.options.read_only);
-                        form.choices.paint(
-                            &mut popup_surface.frame,
-                            inner,
-                            labels,
-                            form_palette.style(Role::Accent),
-                            enabled,
-                            choice_face,
-                        );
-                    }
-                    if let Some(list_rect) = form.fields.completion_rect(
-                        local,
-                        creation,
-                        form.error.as_deref(),
-                        form.pending.is_some() || form.ambiguous,
-                    ) {
+                    let complete =
+                        {
+                            let mut place_form = graphics.form_control_painter();
+                            let mut dialog_place =
+                            |frame: &mut Frame,
+                             rect: Rect,
+                             face: bkpr_tui_framework::dialog::Face| match face {
+                                bkpr_tui_framework::dialog::Face::Field { focused } => {
+                                    place_form(
+                                        frame,
+                                        rect,
+                                        bkpr_tui_framework::button::State::Idle,
+                                        crate::chrome_graphics::FormControlFace::Recessed {
+                                            focused,
+                                        },
+                                    )
+                                }
+                                bkpr_tui_framework::dialog::Face::Choice { state, choice } => {
+                                    place_form(
+                                        frame,
+                                        rect,
+                                        state,
+                                        crate::chrome_graphics::FormControlFace::from(choice),
+                                    )
+                                }
+                            };
+                            modal_form::paint(
+                                &mut popup_surface,
+                                form_palette,
+                                local,
+                                form,
+                                &app.registry,
+                                app.options.read_only,
+                                &mut dialog_place,
+                            )
+                        };
+                    external_warning_visible = form.fields.warning.is_some() && complete;
+                    if let Some(list_rect) = modal_form::completion_rect(form, local) {
                         let list_size = Size {
                             cols: list_rect.width,
                             rows: list_rect.height,
@@ -15837,7 +15877,7 @@ pub(super) mod tests {
             Some("Completing local directories…")
         );
         let local = app.modal_geometry(size()).1.size(size());
-        assert_eq!(form.fields.completion_rect(local, true, None, false), None);
+        assert_eq!(modal_form::completion_rect(form, local), None);
         assert!(app.path_completion.is_some());
         let wait_ready = |app: &mut App, status_prefix: &str| {
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -15862,12 +15902,10 @@ pub(super) mod tests {
             }
         };
         wait_ready(&mut app, "Recent directories");
+        let local = app.modal_geometry(size()).1.size(size());
         let form = app.state.form.as_ref().unwrap();
-        let rect = form
-            .fields
-            .completion_rect(local, true, None, false)
-            .expect("history list");
-        assert_eq!(rect.y, 7);
+        let rect = modal_form::completion_rect(form, local).expect("history list");
+        assert!(rect.height >= 1);
         let list_size = Size {
             cols: rect.width,
             rows: rect.height,
@@ -15887,10 +15925,17 @@ pub(super) mod tests {
         let shown = text.trim_end();
         let candidate = format!("{}/", project.display());
         assert!(!shown.is_empty(), "{text:?}");
-        assert!(
-            candidate.starts_with(shown),
-            "painted prefix {shown:?} must be a prefix of {candidate:?}"
-        );
+        if let Some(suffix) = shown.strip_prefix('…') {
+            assert!(
+                candidate.ends_with(suffix),
+                "painted suffix {shown:?} must match the end of {candidate:?}"
+            );
+        } else {
+            assert!(
+                candidate.starts_with(shown),
+                "painted prefix {shown:?} must match the start of {candidate:?}"
+            );
+        }
 
         let typed = project.clone();
         {
@@ -15964,6 +16009,120 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn completion_hidden_by_error_requires_a_visible_slot_before_right_accepts() {
+        use crate::path_completion::{Candidate, Response};
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new("/tmp/al".into(), crate::TEXT_INPUT_LIMIT);
+            form.fields.directory.cursor = form.fields.directory.value.len();
+            form.fields.begin_completion(9, "/tmp/al".into());
+            assert!(form.fields.apply_completion(Response {
+                serial: 9,
+                query: "/tmp/al".into(),
+                candidates: vec![Candidate {
+                    text: "/tmp/alpha/".into(),
+                }],
+                truncated: false,
+            }));
+            form.error = Some("Couldn't complete this action.".into());
+        }
+        let mut boundary = None;
+        for rows in 5..30 {
+            let screen = Size {
+                cols: 80,
+                rows,
+                ..size()
+            };
+            app.state.form.as_mut().unwrap().error = Some("Couldn't complete this action.".into());
+            let local_with = app.modal_geometry(screen).1.size(screen);
+            let hidden = {
+                let form = app.state.form.as_ref().unwrap();
+                modal_form::completion_rect(form, local_with).is_none()
+            };
+            if !hidden {
+                continue;
+            }
+            app.state.form.as_mut().unwrap().error = None;
+            let local_without = app.modal_geometry(screen).1.size(screen);
+            let clean_visible = {
+                let form = app.state.form.as_ref().unwrap();
+                modal_form::completion_rect(form, local_without).is_some()
+            };
+            app.state.form.as_mut().unwrap().error = Some("Couldn't complete this action.".into());
+            if clean_visible {
+                boundary = Some(screen);
+                break;
+            }
+        }
+        let screen = boundary.expect("a height where the error hides the suggestion row");
+        app.key(key("ArrowRight"), &mut Vec::new(), screen, &[])
+            .unwrap();
+        let form = app.state.form.as_ref().unwrap();
+        assert_eq!(form.fields.directory.value, "/tmp/al");
+        assert!(form.error.is_none());
+
+        app.key(key("ArrowRight"), &mut Vec::new(), screen, &[])
+            .unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            "/tmp/alpha/"
+        );
+    }
+
+    #[test]
+    fn shrink_hiding_completion_prevents_enter_from_accepting_it() {
+        use crate::path_completion::{Candidate, Response};
+        let (mut app, _received) = fixture();
+        unavailable_fixture(&mut app);
+        app.open_form(FormKind::CreateWorkspace, String::new())
+            .unwrap();
+        {
+            let form = app.state.form.as_mut().unwrap();
+            form.fields.directory = TextInput::new("/tmp/al".into(), crate::TEXT_INPUT_LIMIT);
+            form.fields.directory.cursor = form.fields.directory.value.len();
+            form.fields.begin_completion(9, "/tmp/al".into());
+            assert!(form.fields.apply_completion(Response {
+                serial: 9,
+                query: "/tmp/al".into(),
+                candidates: vec![Candidate {
+                    text: "/tmp/alpha/".into(),
+                }],
+                truncated: false,
+            }));
+        }
+        let visible = size();
+        let local = app.modal_geometry(visible).1.size(visible);
+        assert!(modal_form::completion_rect(app.state.form.as_ref().unwrap(), local).is_some());
+        app.key(key("ArrowDown"), &mut Vec::new(), visible, &[])
+            .unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            "/tmp/al"
+        );
+
+        let hidden = (5..30)
+            .map(|rows| Size {
+                cols: 80,
+                rows,
+                ..size()
+            })
+            .find(|screen| {
+                let local = app.modal_geometry(*screen).1.size(*screen);
+                modal_form::completion_rect(app.state.form.as_ref().unwrap(), local).is_none()
+            })
+            .expect("a height where the completion list is hidden");
+        app.key(key("Enter"), &mut Vec::new(), hidden, &[]).unwrap();
+        assert_eq!(
+            app.state.form.as_ref().unwrap().fields.directory.value,
+            "/tmp/al"
+        );
+    }
+
+    #[test]
     fn app_page_navigation_uses_the_painted_list_height() {
         let root = tempfile::tempdir().unwrap();
         for index in 0..20 {
@@ -15982,13 +16141,18 @@ pub(super) mod tests {
         }
         app.schedule_path_completion().unwrap();
         wait_for_completion_status(&mut app, "Matching directories");
+        let local = app.modal_geometry(size()).1.size(size());
+        let list_height = modal_form::completion_rect(app.state.form.as_ref().unwrap(), local)
+            .expect("matching list")
+            .height as usize;
+        assert!(list_height > 1 && list_height < 20);
         app.key(key("PageDown"), &mut Vec::new(), size(), &[])
             .unwrap();
         app.key(key("ArrowRight"), &mut Vec::new(), size(), &[])
             .unwrap();
         assert_eq!(
             app.state.form.as_ref().unwrap().fields.directory.value,
-            format!("{}/d07/", root.path().display())
+            format!("{}/d{list_height:02}/", root.path().display())
         );
     }
 
