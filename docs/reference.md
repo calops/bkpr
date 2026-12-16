@@ -500,14 +500,15 @@ Normal managed panes receive a daemon-owned `SSH_AUTH_SOCK`. Its pathname stays
 the same when clients attach or detach, including when no client remains, so
 already-running shells need no environment update.
 
-The latest live **activated** client supplies the upstream agent. Registration
-alone changes nothing. An unset or empty source explicitly disables forwarding,
-even if an older client has an agent; disconnecting the selected client falls
-back to the latest remaining active attachment. Read-only input, pane sizing
-and clipboard permissions do not select the agent.
+The latest live **activated** client that offers an SSH agent supplies the
+upstream. Registration alone changes nothing. Attaching or detaching a client
+without an offer leaves the current source in place unless it explicitly
+detaches that source with `--detach-others`. If the selected client disconnects,
+new connections use the latest remaining offer, if any. Read-only input, pane
+sizing and clipboard permissions do not select the agent.
 
-A changed attachment cancels old connections, including pending approvals;
-partially sent signing requests are never replayed against another agent.
+A change to the selected agent source cancels old connections, including pending
+approvals. Partially sent signing requests are never replayed against another agent.
 Detaching an unrelated client leaves current connections intact. The transport
 preserves opaque agent messages and connection-scoped extensions, with bounded
 buffering and admission. The five-second admission deadline is not a signing
@@ -2299,8 +2300,8 @@ separate from both administration and the data plane.
 Client registration does not select an SSH agent. The attaching client captures
 its original `SSH_AUTH_SOCK` locally, resolving relative paths against its
 invocation directory and preserving non-UTF-8 Unix paths. Its one-shot authenticated
-activation publishes that source, or explicit absence when unset/empty, together
-with takeover. Repeated activation never republishes the source or repeats takeover.
+activation offers that source when set and nonempty. Activation can also request
+takeover. Repeated activation never republishes the source or repeats takeover.
 Source paths are ephemeral, redacted from request debug output and never session metadata.
 
 ```sh

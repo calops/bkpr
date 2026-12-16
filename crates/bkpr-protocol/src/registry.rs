@@ -62,7 +62,7 @@ pub enum Operation {
     ClientActivate {
         /// Whether activation should revoke other attachments.
         detach_others: bool,
-        /// Launch-local source; explicit absence disables forwarding for this attachment.
+        /// Launch-local SSH agent offer. Omit it to leave other sources eligible.
         #[serde(with = "crate::path_wire::optional")]
         agent_socket: Option<PathBuf>,
     },
