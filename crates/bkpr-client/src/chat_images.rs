@@ -84,12 +84,14 @@ pub(super) struct ImageWant {
 
 /// Record a visible resource request once per painted frame.
 pub(super) fn want(wanted: &mut Vec<ImageWant>, attachment: &AttachmentId, request: ImageRequest) {
-    let request = ImageWant {
-        attachment: attachment.clone(),
-        request,
-    };
-    if !wanted.contains(&request) {
-        wanted.push(request);
+    if !wanted
+        .iter()
+        .any(|want| &want.attachment == attachment && want.request == request)
+    {
+        wanted.push(ImageWant {
+            attachment: attachment.clone(),
+            request,
+        });
     }
 }
 
@@ -399,7 +401,7 @@ impl Cache {
                     };
                     return None;
                 }
-                slot.state = State::Ready(Arc::clone(&image));
+                slot.state = State::Ready(image);
                 slot.bytes = bytes;
                 self.bytes += bytes;
                 if class == ImageClass::Inline {
@@ -645,8 +647,10 @@ mod tests {
 
     #[test]
     fn oversized_inline_retention_falls_back_and_retries_after_the_budget_frees() {
-        let mut cache = Cache::default();
-        cache.max_bytes = 100;
+        let mut cache = Cache {
+            max_bytes: 100,
+            ..Cache::default()
+        };
         let channel = ChannelId("channel".into());
         let attachment = AttachmentId("attachment".into());
         cache.start_frame();

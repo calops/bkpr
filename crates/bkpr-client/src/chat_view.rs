@@ -5880,10 +5880,19 @@ mod tests {
                 assert_eq!(
                     wanted,
                     if graphics {
-                        vec![chat_images::ImageWant {
-                            attachment: AttachmentId("file-1-0".into()),
-                            request: chat_images::ImageRequest::InlineFile { byte_len: 113 },
-                        }]
+                        let attachment = &entry.message.attachments[0];
+                        vec![
+                            chat_images::ImageWant {
+                                attachment: attachment.id.clone(),
+                                request: chat_images::ImageRequest::InlineFile {
+                                    byte_len: attachment.byte_len,
+                                },
+                            },
+                            chat_images::ImageWant {
+                                attachment: attachment.id.clone(),
+                                request: chat_images::ImageRequest::Thumbnail,
+                            },
+                        ]
                     } else {
                         vec![]
                     }

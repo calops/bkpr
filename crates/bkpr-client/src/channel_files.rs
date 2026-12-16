@@ -7,7 +7,6 @@ use crate::transport::{self, Endpoint};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{Operation, Payload, bulk, channels::*};
 use std::{
-    fs::File,
     io::{self, Read, Seek, Write},
     net::Shutdown,
     os::unix::net::UnixStream,

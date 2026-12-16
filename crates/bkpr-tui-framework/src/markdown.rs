@@ -361,8 +361,7 @@ impl Document {
                     let mut cursor = 0u16;
                     let mut item_index = image_index;
                     let mut item = first;
-                    let mut end_line = link.lines.end;
-                    loop {
+                    let end_line = loop {
                         let width = illustration.slot_columns(item).max(1).min(viewport);
                         let place = if row_active {
                             cursor
@@ -380,7 +379,6 @@ impl Document {
                                 }
                                 row_active = false;
                                 row_blocks = 0;
-                                cursor = 0;
                                 (0, width)
                             }
                         };
@@ -401,26 +399,26 @@ impl Document {
                         ));
                         row_blocks += 1;
                         cursor = right;
-                        end_line = self.images[item_index].lines.end;
+                        let end_line = self.images[item_index].lines.end;
                         if !images_supported {
-                            break;
+                            break end_line;
                         }
                         let next_index = item_index + 1;
                         let Some(next) = self.images.get(next_index) else {
-                            break;
+                            break end_line;
                         };
                         if next.lines.start < end_line
                             || self.table_between(end_line, next.lines.start)
                             || !(end_line..next.lines.start).all(|gap| self.blank_gap(gap))
                         {
-                            break;
+                            break end_line;
                         }
                         let Some(next_source) = image(next_index) else {
-                            break;
+                            break end_line;
                         };
                         item_index = next_index;
                         item = next_source;
-                    }
+                    };
                     if row_blocks == 1 {
                         layout.illustrations[row_first_block].columns = 0..viewport;
                     }
