@@ -71,7 +71,7 @@ jobs:
             --fixture-broker-tools allow \
             --output target/showcase/site/showcase.png
       - name: Upload the image and public provenance
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: readme-showcase-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
@@ -81,7 +81,7 @@ jobs:
             target/showcase/**/manifest.json
             target/showcase/**/raw.png
       - name: Upload the current screenshot for Pages
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: target/showcase/site
           retention-days: 1
@@ -97,4 +97,4 @@ jobs:
     steps:
       - name: Deploy the current screenshot
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

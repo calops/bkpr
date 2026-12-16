@@ -110,7 +110,7 @@ jobs:
           bash .github/scripts/macos-package.sh \
             "$(nix path-info .#bkpr.binaries)" "$(nix path-info .#bkpr.terminfo)" \
             "$openssl_source" "$RUNNER_TEMP/bkpr-macos-arm64-unsigned.pkg"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.system == 'aarch64-darwin' && (needs.prepare.outputs.release == 'true' || inputs.macos_installer_smoke)
         with:
           name: bkpr-macos-arm64
@@ -140,7 +140,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bkpr-macos-arm64
           path: ${{ runner.temp }}
@@ -189,10 +189,10 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bkpr-macos-arm64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: bkpr-mobile-phone-test-arm64-v8a
       - name: Prepare release notes

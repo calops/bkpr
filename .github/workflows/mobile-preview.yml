@@ -37,7 +37,7 @@ jobs:
           extra_nix_config: |
             max-jobs = 1
             cores = 8
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: target/gui-android/unifiedpush
           key: android-maven-${{ hashFiles('gui/android/unifiedpush-maven.lock') }}
@@ -102,21 +102,21 @@ jobs:
             --v4-signing-enabled false --out "$phone" "$apk"
           "$tools/apksigner" verify --print-certs "$phone"
           "$tools/zipalign" -c -P 16 4 "$phone"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: inputs.phone-test
         with:
           name: bkpr-mobile-phone-test-${{ env.ABI }}
           path: target/gui-android/bkpr-mobile-phone-test-${{ env.ABI }}.apk
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !inputs.phone-test }}
         with:
           name: offline-preview-${{ env.ABI }}-debug
           path: target/gui-android/bkpr-mobile-preview-${{ env.ABI }}-debug.apk
           if-no-files-found: error
           retention-days: 3
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !inputs.phone-test }}
         with:
           name: foreground-lab-${{ env.ABI }}-debug
