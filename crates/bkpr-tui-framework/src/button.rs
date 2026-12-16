@@ -61,8 +61,8 @@ impl<'a> Button<'a> {
     }
 
     /// Create a button with a sanitized icon (at most two cells) and text caption.
-    /// The caption starts immediately after the two-cell icon slot.
-    /// Narrow controls keep as much of the caption as fits without the icon.
+    /// Reserve two cells for the icon in the preferred width. If both cannot fit,
+    /// prioritize as much of the caption as fits without the icon.
     pub fn icon_caption(icon: &'a str, caption: &'a str) -> Self {
         Self(Content::IconCaption {
             icon,
@@ -227,7 +227,7 @@ impl<'a> Button<'a> {
     }
 }
 
-/// Place one-cell buttons, preserving order and wrapping between buttons.
+/// Pack single-row buttons with a one-cell gap, wrapping in input order.
 pub fn pack(out: &mut Vec<Rect>, width: u16, widths: impl IntoIterator<Item = u16>) {
     out.clear();
     if width == 0 {

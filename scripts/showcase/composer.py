@@ -26,7 +26,7 @@ from PIL import Image, ImageChops
 
 sys.dont_write_bytecode = True
 from attachments import BLUE, GOLD, artifacts, drop_namespace_capabilities, require
-from capture import Host, Session, channel_body, native_process, spawn_spec, start_ssh
+from capture import Host, Session, native_process, spawn_spec, start_ssh
 from provider import ScriptedProvider, native_harness, prepare_pi_profile
 from runtime import (Changes, OwnedProcesses, digest, enter_namespace, native, private_environment,
                      start_display, supervise_namespace, wait_path, write_json)
@@ -289,7 +289,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
         require(len(rows) == count, 'Unexpected post count')
         post = max(rows, key=lambda row: row['sequence'])
         page = call('channel_read', channel_id=channel, message_id=post['id'])
-        require(channel_body(page) == '' and page['message']['author']['kind'] == 'user', 'Expected file-only user post')
+        require(page['text'] == '' and page['message']['author']['kind'] == 'user', 'Expected file-only user post')
         require(len(page['attachments']) == len(expected), 'Unexpected file count')
         for (name, artifact), desc in zip(expected, page['attachments'], strict=True):
             file = desc['file']
@@ -462,7 +462,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     require(len(after_peer) == 4 and {row['id'] for row in after_peer} == expected_ids,
             'History did not gain exactly the authenticated peer post')
     peer_page = call('channel_read', channel_id=channel, message_id=peer['id'])
-    require(peer_page['message'] == peer and channel_body(peer_page) == marker, 'Peer did not post the exact marker')
+    require(peer_page['message'] == peer and peer_page['text'] == marker, 'Peer did not post the exact marker')
     require(artifact_inventory(artifact_root) == literal_inventory, 'Literal draft changed stored artifacts')
     results['live_literal_draft'] = {'path': literal, 'peer_marker': marker, 'peer_message_id': peer['id']}
     results['device'] = {'offer_packets': ui.input.read_bytes().count(b'5522;type=read'),

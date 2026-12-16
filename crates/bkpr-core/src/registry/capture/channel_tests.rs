@@ -1995,6 +1995,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         unreachable!()
     };
     desk_post.mentions.push(b_mention.clone());
+    desk_post.attachments.push(attachment.id.clone());
     desk_post.mention_spans = text
         .match_indices("@東京")
         .map(|(start, label)| ChannelMentionSpan {
@@ -2038,6 +2039,21 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
     );
     assert_eq!(desk_lookup["post"]["message"], addressed["message"]);
     assert_eq!(desk_lookup["post"]["text"], text);
+    assert_eq!(
+        desk_lookup["post"]["attachment_labels"],
+        json!(["[Image 1]"])
+    );
+    for span in desk_lookup["post"]["message"]["mention_spans"]
+        .as_array()
+        .unwrap()
+    {
+        let start = span["start"].as_u64().unwrap() as usize;
+        let end = span["end"].as_u64().unwrap() as usize;
+        assert_eq!(
+            &desk_lookup["post"]["text"].as_str().unwrap()[start..end],
+            "@東京"
+        );
+    }
     assert!(desk_lookup["messages"][0].get("mention_spans").is_none());
     assert_eq!(
         settle_wake(&registry, &b, &b_receiver, &targeted)["recorded"],
@@ -2197,13 +2213,8 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         .unwrap();
     assert_eq!(source_page["message"], source_message);
     assert_eq!(source_page["attachments"][0]["id"], json!(attachment.id));
-    let source_text = source_page["text"].as_str().unwrap();
-    let source_body_start = source_page["text_body_start"].as_u64().unwrap() as usize;
-    assert_eq!(
-        &source_text[..source_body_start],
-        "Attachments: [Image 1]\n\n"
-    );
-    assert_eq!(&source_text[source_body_start..], "東");
+    assert_eq!(source_page["attachment_labels"], json!(["[Image 1]"]));
+    assert_eq!(source_page["text"], "東");
     assert_eq!(source_page["body_bytes"], source_body.len());
     assert_eq!(source_page["next_offset"], 3);
     assert_eq!(
@@ -2224,15 +2235,12 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         },
     );
     assert_eq!(next_page["text"], "京");
-    assert!(next_page.get("text_body_start").is_none());
+    assert!(next_page.get("attachment_labels").is_none());
     assert_eq!(next_page["next_offset"], 6);
     let default = agent(&registry, &a, lookup_source(a_pointer, None));
     assert_eq!(default["post"]["text"], "newest callout");
     assert_eq!(default["post"]["source"]["next_offset"], 2046);
-    assert_eq!(
-        &default["post"]["source"]["text"].as_str().unwrap()[source_body_start..],
-        &source_body[..2046],
-    );
+    assert_eq!(default["post"]["source"]["text"], &source_body[..2046]);
     assert!(
         agent(&registry, &b, lookup_source(b_pointer, None))
             .get("post")
@@ -3142,9 +3150,8 @@ fn authenticated_channel_attachments_require_live_member() {
         max_bytes: Some(4),
     };
     let page = agent_result(&registry, &member, read()).unwrap();
-    let hint = "Attachments: [Image 1]\n\n";
-    assert_eq!(page["text"], hint);
-    assert_eq!(page["text_body_start"], hint.len());
+    assert_eq!(page["text"], "");
+    assert_eq!(page["attachment_labels"], json!(["[Image 1]"]));
     assert_eq!(page["body_bytes"], 0);
     assert!(page["next_offset"].is_null());
     assert!(agent_result(&registry, &nonmember, read()).is_err());

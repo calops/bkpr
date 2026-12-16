@@ -15,7 +15,7 @@ use bkpr_protocol::{
     display::{DisplayAction, DisplayTarget},
     roles::WorkspaceRole,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap as _};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -219,7 +219,7 @@ fn channel_tools() -> [Value; 10] {
         }),
         json!({
             "name":"channel_read",
-            "description":"Read an exact channel message with named attachment descriptors in attachments, its canonical reply_target and a UTF-8 body page. When text_body_start is present, text starts with generated numbered attachment references; the original page starts at that UTF-8 byte index. body_bytes and next_offset count only original body bytes. No attachment bytes are read. Continue using next_offset as offset; access is checked for every page. Records a delivered post as read without advancing the channel read position or accepting responsibility for it.",
+            "description":"Read an exact channel message and its canonical reply_target. text is the original UTF-8 body page. On the first page, attachment_labels gives numbered references in the same order as the named metadata in attachments. No attachment contents are read. Continue with next_offset, an original-body byte offset; each page rechecks access. Records a delivered post as read without advancing the channel read position or accepting responsibility.",
             "inputSchema":{"type":"object","properties":{
                 "channel_id":channel,"message_id":id,"offset":{"type":"integer","minimum":0,"default":0},
                 "max_bytes":{"type":"integer","minimum":4,"maximum":4096,"default":2048}
@@ -234,7 +234,7 @@ fn channel_tools() -> [Value; 10] {
         }),
         json!({
             "name":"channel_wake",
-            "description":"Resolve your native wake and check every unhandled ID in messages. max_body_bytes or include_source requests a first page of the newest addressed or sole batch post. Use channel_read at offset 0 for other unhandled IDs. Only the selected post may carry author_mention_id for its still-eligible author, for same-channel mentions only. With include_source, post.source contains one readable linked post page, or is absent if unavailable. The byte bound applies to each page (default 2048 when including a source). Each reply_target identifies its own post; continue its body via channel_read if next_offset is set. Returning the selected post records its delivery as read, not processed; metadata-only lookup does neither.",
+            "description":"Resolve your native wake and check every unhandled ID in messages. max_body_bytes or include_source requests a first page of the newest addressed or sole batch post. Use channel_read at offset 0 for other unhandled IDs. Only the selected post may carry author_mention_id for its still-eligible author, for same-channel mentions only. With include_source, post.source contains one readable linked post page, or is absent if unavailable. Each first page has exact UTF-8 text and separate attachment_labels in descriptor order when it has attachments. The byte bound applies to each original body (default 2048 when including a source). Use each page's reply_target and next_offset with channel_read. Returning the selected post records its delivery as read, not processed; metadata-only lookup does neither.",
             "inputSchema":{"type":"object","properties":{
                 "batch_id":id,"max_body_bytes":{"type":"integer","minimum":4,"maximum":4096},
                 "include_source":{"type":"boolean","default":false,"description":"Include one authorized, bounded source page for the selected post; no recursive expansion."}
@@ -1047,10 +1047,39 @@ pub(super) fn tool_result(
         // Channel replies already have bounded native pages. Never turn live
         // membership or wake access into a generic launch-owned cached result.
         Ok(value) if is_channel_reply(&value) => {
-            let text = value.to_string();
+            let text = if value["kind"] == "message_page" || value["post"].is_object() {
+                serde_json::to_string(&ChannelPageText(&value))
+                    .expect("serializable channel page JSON")
+            } else {
+                value.to_string()
+            };
             output::envelope(value, text, false)
         }
         result => pages.present(result, origin, authenticate),
+    }
+}
+
+struct ChannelPageText<'a>(&'a Value);
+
+impl Serialize for ChannelPageText<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let Some(fields) = self.0.as_object() else {
+            return self.0.serialize(serializer);
+        };
+        // Tool text may be clipped by the harness. Show both pages before bulky descriptors.
+        const LEAD: [&str; 4] = ["attachment_labels", "text", "post", "source"];
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for key in LEAD {
+            if let Some(value) = fields.get(key) {
+                map.serialize_entry(key, &ChannelPageText(value))?;
+            }
+        }
+        for (key, value) in fields {
+            if !LEAD.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
     }
 }
 
@@ -1843,6 +1872,32 @@ mod tests {
         });
         assert_eq!(result["structuredContent"], page);
         assert_eq!(result["isError"], false);
+    }
+
+    #[test]
+    fn channel_result_text_keeps_both_pages_ahead_of_large_descriptors() {
+        let reply = json!({
+            "batch_id": "wake",
+            "channel_id": "channel",
+            "pending_count": 1,
+            "post": {
+                "text": "東京",
+                "attachment_labels": ["[Image 1]"],
+                "attachments": [{"file": {"host_path": "p".repeat(4090)}}],
+                "source": {
+                    "text": "original",
+                    "attachment_labels": ["[File 1]"],
+                    "attachments": [{"file": {"host_path": "q".repeat(4090)}}],
+                },
+            },
+        });
+        let result = tool_result(&output::Pages::default(), Ok(reply.clone()), None, || {
+            panic!("channel page must not be cached")
+        });
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), reply);
+        assert!(text.find("[Image 1]").unwrap() < 120);
+        assert!(text.find("[File 1]").unwrap() < 120);
     }
 
     #[test]

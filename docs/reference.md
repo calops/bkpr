@@ -967,12 +967,12 @@ retry the upload. A missing receipt after a rebind does not mean the upload fail
 `channel_read` lists descriptors in its top-level `attachments` field;
 `message.attachments` holds IDs only. An expanded wake exposes descriptors
 in `post.attachments`. Neither reply includes file contents.
-On the first body page of a post with attachments, `text` starts with
-numbered references such as `[Image 1]` and `[File 2]`, in attachment order.
-Use the UTF-8 byte index `text_body_start` to take only the original body
-page when that field is present. `body_bytes`, `next_offset`, and the page
-byte limit still count only the original body. This applies to expanded
-wake posts and their optional source pages as well.
+The first body page of a post with attachments includes `attachment_labels`
+such as `["[Image 1]", "[File 2]"]`, in the same order as its descriptors.
+The labels are separate from `text`, which contains only the original UTF-8
+body page. Use original-body byte offsets for `next_offset` and mention
+spans. Expanded wake `post` and readable `post.source` pages use the same
+shape and each has its own continuation.
 The descriptor's `file` includes `display_name`, `mime_type`, `session_id`
 and `sha256` when available. A `host_path` is usable only on a local connection
 to the owning session: compare `file.session_id` with your authenticated

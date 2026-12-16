@@ -428,13 +428,6 @@ def managed_bindings(snapshot: dict, roles=("claude", "pi", "codex")) -> dict:
     return bindings if set(bindings) == set(roles) else {}
 
 
-def channel_body(page: dict) -> str:
-    text = page["text"]
-    if start := page.get("text_body_start"):
-        return text.encode()[start:].decode()
-    return text
-
-
 def broker_conversation(provider: ScriptedProvider, on_tool=None) -> dict:
     def tool(role, name, arguments=None, occurrence=1):
         if on_tool and role == "claude" and name not in FIXTURE_BROKER_TOOLS:
@@ -452,7 +445,7 @@ def broker_conversation(provider: ScriptedProvider, on_tool=None) -> dict:
             raise RuntimeError(f"{role} wake did not identify the exact committed message")
         exact = {"channel_id": channel_id, "message_id": message_id}
         page = tool(role, "channel_read", exact)
-        if page["message"]["id"] != message_id or channel_body(page) != expected_text or page["next_offset"] is not None:
+        if page["message"]["id"] != message_id or page["text"] != expected_text or page["next_offset"] is not None:
             raise RuntimeError(f"{role} did not read the exact complete message")
         acknowledged = tool(role, "channel_ack", exact)
         if acknowledged["acknowledged"] is not True:

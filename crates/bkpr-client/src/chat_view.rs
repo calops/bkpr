@@ -21,7 +21,7 @@ use unicode_width::UnicodeWidthStr as _;
 
 #[path = "chat_cards.rs"]
 mod cards;
-use cards::{CardKey, Cards};
+use cards::{CardKey, Cards, REFERENCE_ACTION};
 
 const MAX_NICK: u16 = 24;
 const LIST_MIN_WIDTH: u16 = 55;
@@ -48,6 +48,13 @@ pub(in crate::app) struct Entry {
 struct Reference {
     label: String,
     kind: AttachmentKind,
+}
+
+struct ReferencePaint {
+    rect: Rect,
+    key: CardKey,
+    entry: usize,
+    presentation: Option<(ButtonState, bool)>,
 }
 
 impl Reference {
@@ -388,6 +395,7 @@ pub(super) struct Paint {
     pub(super) surface: UiSurface,
     pub(super) rendered: Vec<u64>,
     cards: Cards,
+    references: Vec<ReferencePaint>,
     hits: Vec<(Rect, Hit)>,
     button_pointer: Option<(u16, u16)>,
     button_press: Option<(Rect, Hit)>,
@@ -659,6 +667,7 @@ impl Default for Paint {
             surface: UiSurface::new(initial),
             rendered: Vec::new(),
             cards: Cards::default(),
+            references: Vec::new(),
             hits: Vec::new(),
             button_pointer: None,
             button_press: None,
@@ -710,6 +719,7 @@ impl Paint {
     pub(super) fn invalidate_hits(&mut self) {
         self.hits.clear();
         self.cards.clear();
+        self.references.clear();
         self.controls_key = None;
         self.button_press = None;
         self.button_pointer = None;
@@ -825,6 +835,9 @@ impl Paint {
     fn invalidate_control_faces(&mut self) {
         self.controls_key = None;
         self.painted_buttons.fill(None);
+        for reference in &mut self.references {
+            reference.presentation = None;
+        }
         self.picker_face = None;
     }
 
@@ -833,6 +846,7 @@ impl Paint {
         self.rows.clear();
         self.key = Some(key);
         self.cards.clear_visible();
+        self.references.clear();
         self.outer = key.outer;
         self.history = Rect::default();
         self.completion_capacity = 0;
@@ -1326,41 +1340,53 @@ impl Chat {
         effects.size = paint.surface.frame.size;
         effects.images.clear();
         effects.placements.clear();
-        for &(rect, hit) in &paint.hits {
-            if let Hit::FileReference(target) = hit
-                && let Some(entries) = self.active.as_ref().map(|active| &active.history.entries)
-                && let Ok(index) = entries.binary_search_by_key(&target.sequence, Entry::sequence)
-            {
-                let reference = &entries[index].references[target.slot];
-                let state = ButtonState::at(
+        if let Some(active) = &self.active {
+            for target in &mut paint.references {
+                let ReferencePaint {
+                    rect,
+                    key,
+                    entry,
+                    presentation,
+                } = target;
+                let rect = *rect;
+                let reference = &active.history.entries[*entry].references[key.slot];
+                let mut state = ButtonState::at(
                     rect,
                     paint.button_pointer,
-                    paint.button_press == Some((rect, hit)),
+                    paint.button_press == Some((rect, Hit::FileReference(*key))),
                 );
+                if state == ButtonState::Idle && paint.cards.focus == Some((*key, REFERENCE_ACTION))
+                {
+                    state = ButtonState::Hover;
+                }
                 let (face, role) = match reference.kind {
                     AttachmentKind::Image => (FormControlFace::Action, Role::Accent),
                     AttachmentKind::File => (FormControlFace::Neutral, Role::Info),
                 };
                 let graphical = place(effects, rect, state, face);
-                let button = reference.button();
-                match reference.kind {
-                    AttachmentKind::Image => button.paint(
-                        &mut paint.surface.frame,
-                        rect,
-                        theme.style(role),
-                        state,
-                        graphical,
-                    ),
-                    AttachmentKind::File => button.paint_with_ink(
-                        &mut paint.surface.frame,
-                        rect,
-                        theme.style(role),
-                        state,
-                        graphical,
-                    ),
+                if *presentation != Some((state, graphical)) {
+                    let button = reference.button();
+                    match reference.kind {
+                        AttachmentKind::Image => button.paint(
+                            &mut paint.surface.frame,
+                            rect,
+                            theme.style(role),
+                            state,
+                            graphical,
+                        ),
+                        AttachmentKind::File => button.paint_with_ink(
+                            &mut paint.surface.frame,
+                            rect,
+                            theme.style(role),
+                            state,
+                            graphical,
+                        ),
+                    }
+                    *presentation = Some((state, graphical));
                 }
-                continue;
             }
+        }
+        for &(rect, hit) in &paint.hits {
             let Some((index, label)) = hit.button() else {
                 continue;
             };
@@ -3388,14 +3414,15 @@ fn paint_history(
         for (slot, bounds) in entry.reference_grid.iter().enumerate() {
             if let Some(y) = relative(line + usize::from(bounds.y)) {
                 let rect = row(x + bounds.x, y, bounds.width);
-                entry.references[slot].button().paint(
-                    &mut paint.surface.frame,
+                let key = CardKey { sequence, slot };
+                paint.references.push(ReferencePaint {
                     rect,
-                    theme.style(Role::Info),
-                    ButtonState::Idle,
-                    false,
-                );
-                paint.target(rect, Hit::FileReference(CardKey { sequence, slot }));
+                    key,
+                    entry: index,
+                    presentation: None,
+                });
+                paint.cards.add_reference(key);
+                paint.target(rect, Hit::FileReference(key));
             }
         }
         line += entry.reference_rows();
@@ -5921,16 +5948,24 @@ mod tests {
                 };
                 paint.cards.focus = Some((target, 0));
                 let mut wanted = Vec::new();
+                let mut images = chat_images::Cache::default();
+                let channel = ChannelId("fixture-channel".into());
+                let image = message.attachments[0].id.clone();
+                assert!(images.begin(&channel, &image));
+                images
+                    .finish(&channel, &image, Ok(Some(chat_images::ready_png())))
+                    .unwrap();
                 paint_history(
                     &mut paint,
                     &mut entries,
-                    &mut chat_images::Cache::default(),
+                    &mut images,
                     &mut wanted,
-                    &ChannelId("fixture-channel".into()),
+                    &channel,
                     None,
                     &Theme::default(),
                     graphics,
                 );
+                assert_eq!(paint.images.placements.len(), usize::from(graphics));
                 let entry = &entries[0];
                 assert_eq!(entry.file_grid.len(), 2);
                 assert_eq!(entry.layout.illustrations().len(), 1);
@@ -5965,9 +6000,8 @@ mod tests {
                         _ => None,
                     })
                     .collect();
-                for ((rect, slot), label) in references.iter().zip(["[Image 1]", "[File 2]"]) {
+                for (rect, slot) in &references {
                     assert!(usize::from(rect.y) < before);
-                    assert!(lines[usize::from(rect.y)].contains(label));
                     assert_eq!(
                         paint.hit(rect.x, rect.y),
                         Some(Hit::FileReference(CardKey {
@@ -6043,6 +6077,32 @@ mod tests {
         ) = chat.release_button(false)
         else {
             panic!("reference didn't dispatch the posted file action");
+        };
+        assert_eq!(attachment.id.as_ref(), "file-1-1");
+    }
+
+    #[test]
+    fn keyboard_activates_a_reference_when_its_card_is_offscreen() {
+        let mut message = attachment_post(1, &["first.pdf", "second.pdf"]).message;
+        message.text = "Long body before the card.\n\n".repeat(90);
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        chat.active.as_mut().unwrap().history.anchor = Some(Anchor {
+            sequence: 1,
+            line: 0,
+        });
+        let mut renderer = AttachmentPaint::new(size());
+        renderer.paint(&mut chat);
+        assert!(chat.paint.cards.visible.is_empty());
+        chat.focus_file(true);
+        assert_eq!(chat.focused_file_action(), Some("Open"));
+        chat.focus_file(true);
+        renderer.paint(&mut chat);
+        let super::super::Effect::Submit(
+            super::super::JobKind::File { .. },
+            super::super::Job::File(_, attachment, _, _),
+        ) = chat.activate_focused_file()
+        else {
+            panic!("reference didn't dispatch the focused posted file action");
         };
         assert_eq!(attachment.id.as_ref(), "file-1-1");
     }

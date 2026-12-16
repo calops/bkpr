@@ -171,10 +171,13 @@ pub(super) struct PaintedCard {
     tile: tile::Card,
 }
 
+pub(super) const REFERENCE_ACTION: usize = 2;
+
 #[derive(Default)]
 pub(super) struct Cards {
     pub(super) visible: Vec<PaintedCard>,
     scaled: Vec<bkpr_tui_framework::ScaledGlyph>,
+    targets: Vec<(CardKey, usize)>,
     pub(super) focus: Option<(CardKey, usize)>,
 }
 
@@ -187,15 +190,18 @@ impl Cards {
     pub(super) fn clear_visible(&mut self) {
         self.scaled.clear();
         self.visible.clear();
+        self.targets.clear();
+    }
+
+    pub(super) fn add_reference(&mut self, key: CardKey) {
+        self.targets.push((key, REFERENCE_ACTION));
     }
 
     pub(super) fn discard_hidden_focus(&mut self) -> bool {
-        if self.focus.is_some_and(|(key, i)| {
-            !self
-                .visible
-                .iter()
-                .any(|card| card.key == key && card.tile.layout.action(i).is_some())
-        }) {
+        if self
+            .focus
+            .is_some_and(|target| !self.targets.contains(&target))
+        {
             self.set_focus(None);
             true
         } else {
@@ -216,29 +222,17 @@ impl Cards {
     }
 
     fn next(&self, forward: bool) -> Option<(CardKey, usize)> {
-        let start = self
+        let last = self.targets.len().checked_sub(1)?;
+        let current = self
             .focus
-            .and_then(|(key, _)| self.visible.iter().position(|c| c.key == key));
-        let count = self.visible.len();
-        for step in 0..=count {
-            if count == 0 {
-                break;
-            }
-            let index = if forward {
-                (start.unwrap_or(0) + step) % count
-            } else {
-                (start.unwrap_or(count - 1) + count - step) % count
-            };
-            let card = &self.visible[index];
-            let current = self
-                .focus
-                .filter(|_| step == 0 && start.is_some())
-                .map(|(_, i)| i);
-            if let Some(i) = card.tile.layout.navigate(current, forward) {
-                return Some((card.key, i));
-            }
-        }
-        None
+            .and_then(|target| self.targets.iter().position(|&entry| entry == target));
+        let next = match (forward, current) {
+            (true, Some(index)) if index < last => index + 1,
+            (false, Some(index)) if index > 0 => index - 1,
+            (true, _) => 0,
+            (false, _) => last,
+        };
+        Some(self.targets[next])
     }
 
     fn interaction(
@@ -309,9 +303,10 @@ pub(super) fn paint_content(
     } else {
         false
     };
-    if interaction.revealed(layout) {
-        for index in 0..2 {
-            if let Some(rect) = layout.action(index) {
+    for index in 0..REFERENCE_ACTION {
+        if let Some(rect) = layout.action(index) {
+            paint.cards.targets.push((key, index));
+            if interaction.revealed(layout) {
                 paint.target(rect, Hit::FileAction(key, index));
             }
         }
@@ -346,6 +341,12 @@ impl Chat {
 
     pub(in crate::app::chat) fn focused_file_action(&self) -> Option<&'static str> {
         let (key, index) = self.paint.cards.focus?;
+        if index == REFERENCE_ACTION {
+            return self
+                .paint
+                .has_hit(Hit::FileReference(key))
+                .then_some(OPEN.name);
+        }
         let card = self.paint.cards.visible.iter().find(|c| c.key == key)?;
         card.tile.layout.action(index)?;
         Some(if index == 0 {
@@ -377,7 +378,11 @@ impl Chat {
             .cards
             .focus
             .map_or(super::super::Effect::None, |(key, i)| {
-                self.activate_file(key, i)
+                if i == REFERENCE_ACTION {
+                    self.open_file_reference(key)
+                } else {
+                    self.activate_file(key, i)
+                }
             })
     }
     pub(super) fn activate_file(&mut self, key: CardKey, action: usize) -> super::super::Effect {
@@ -388,6 +393,9 @@ impl Chat {
     }
 
     pub(super) fn open_file_reference(&mut self, key: CardKey) -> super::super::Effect {
+        if !self.paint.has_hit(Hit::FileReference(key)) {
+            return super::super::Effect::None;
+        }
         self.dispatch_file(key, 1)
     }
 
