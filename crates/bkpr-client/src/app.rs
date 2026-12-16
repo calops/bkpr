@@ -1471,6 +1471,8 @@ impl App {
                     | Action::ActivateSelected
                     | Action::OpenThemes
                     | Action::ToggleChrome
+                    | Action::ToggleZoom
+                    | Action::ExitZoom
                     | Action::Cancel
                     | Action::Submit
                     | Action::Edit(_)
@@ -1542,6 +1544,7 @@ impl App {
             Action::ToggleZoom => {
                 !self.chat.visible() && self.state.can_toggle_zoom(&self.registry)
             }
+            Action::ExitZoom => self.state.zoomed(),
             Action::CopySelection => {
                 self.options.clipboard_policy != "deny"
                     && (!self.chat.visible()
@@ -1653,9 +1656,10 @@ impl App {
                 .active
                 .then_some(self.sidebar_target.is_some()),
             history: self.focused_history(),
+            zoomed: self.state.zoomed(),
         }
         .context();
-        if context == Context::Application && self.chat.visible() {
+        if matches!(context, Context::Application | Context::Zoomed) && self.chat.visible() {
             if self.chat.picker_open() {
                 Context::ChatDropdown
             } else if let attachment @ Context::ChatAttachment { .. } = self.chat.context() {
@@ -6100,6 +6104,13 @@ impl App {
         if self.history_key(&event, rects)? {
             return Ok(false);
         }
+        if crate::keyguide::lookup(self.guide_context(), &event)
+            == Some(crate::keyguide::Action::ExitZoom)
+        {
+            self.state.suppressed.insert(event.key.clone());
+            self.toggle_zoom()?;
+            return Ok(false);
+        }
         if self
             .state
             .focused
@@ -7900,7 +7911,10 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     .is_some_and(|consent| consent.state.paste);
             let local = app.sidebar_menu.is_some()
                 || app.chat.visible()
-                || app.guide_context() != crate::keyguide::Context::Application;
+                || !matches!(
+                    app.guide_context(),
+                    crate::keyguide::Context::Application | crate::keyguide::Context::Zoomed
+                );
             terminal.set_enhanced_paste(
                 &mut out,
                 transfer
@@ -16470,6 +16484,148 @@ pub(super) mod tests {
             clipboard,
             input: true,
         }
+    }
+
+    #[test]
+    fn escape_exits_zoom_only_when_zoomed_and_preserves_escape_elsewhere() {
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        assert!(!app.state.zoomed());
+        app.key(key("Escape"), &mut Vec::new(), pointer.size, &pointer.rects)
+            .unwrap();
+        assert!(matches!(
+            capture.try_recv().unwrap(),
+            Operation::Pane {
+                pane_id,
+                request: PaneRequest::Key { event, .. },
+                ..
+            } if pane_id == "focused-pane"
+                && event.key == "Escape"
+                && event.action == KeyAction::Press
+        ));
+
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        let original = app.views["focused-pane"].spec.size;
+        let peer = app.views["beta"].spec.size;
+        app.toggle_zoom().unwrap();
+        assert!(app.state.zoomed());
+        assert!(app.supports_action(crate::keyguide::Action::ExitZoom));
+        assert_eq!(app.guide_context(), crate::keyguide::Context::Zoomed);
+        let zoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        let escape = key("Escape");
+        app.key(
+            escape.clone(),
+            &mut Vec::new(),
+            pointer.size,
+            &pointer.rects,
+        )
+        .unwrap();
+        assert!(!app.state.zoomed());
+        assert!(!app.supports_action(crate::keyguide::Action::ExitZoom));
+        assert_eq!(app.guide_context(), crate::keyguide::Context::Application);
+        assert_eq!(app.rects(pointer.size), layout);
+        assert!(
+            capture.try_recv().is_err(),
+            "Esc exit zoom must not reach the pane"
+        );
+        let mut release = escape;
+        release.action = KeyAction::Release;
+        app.key(release, &mut Vec::new(), pointer.size, &pointer.rects)
+            .unwrap();
+        assert!(
+            capture.try_recv().is_err(),
+            "suppressed Esc release must not reach the pane"
+        );
+        let unzoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &unzoomed, true)
+            .unwrap();
+        assert_eq!(
+            captured_pane_updates(&capture),
+            vec![
+                pane_update("focused-pane", original, "update", true, true, true),
+                pane_update("beta", peer, "activate", true, true, true),
+            ]
+        );
+
+        let (mut app, _) = fixture();
+        let pointer = resize_fixture(&mut app);
+        app.toggle_zoom().unwrap();
+        app.begin_theme_picker();
+        assert_eq!(app.guide_context(), crate::keyguide::Context::Theme);
+        app.key(key("Escape"), &mut Vec::new(), pointer.size, &pointer.rects)
+            .unwrap();
+        assert!(app.theme_picker.is_none());
+        assert!(
+            app.state.zoomed(),
+            "Esc in a modal must not exit zoom underneath"
+        );
+    }
+
+    #[test]
+    fn pane_zoom_hints_appear_in_normal_and_zoomed_modes() {
+        use crate::keyguide::Context;
+        let (mut app, _) = fixture();
+        let pointer = resize_fixture(&mut app);
+        app.state.sidebar.active = false;
+        app.refresh_guide(pointer.size);
+        assert_eq!(app.guide_context(), Context::Application);
+        let normal_rows = app.guide.content.expanded.len();
+        let normal = app.guide.content.expanded.join("\n");
+        assert!(
+            normal.contains("Ctrl-b z") && normal.contains("toggle pane zoom"),
+            "{normal}"
+        );
+        assert!(!normal.contains("exit zoom"), "{normal}");
+        let normal_geometry = app.guide_geometry(pointer.size).unwrap();
+
+        app.toggle_zoom().unwrap();
+        app.refresh_guide(pointer.size);
+        assert_eq!(app.guide_context(), Context::Zoomed);
+        let zoomed_rows = app.guide.content.expanded.len();
+        let zoomed = app.guide.content.expanded.join("\n");
+        assert!(
+            zoomed.contains("Esc") && zoomed.contains("exit zoom"),
+            "{zoomed}"
+        );
+        assert!(
+            zoomed.contains("Ctrl-b z") && zoomed.contains("toggle pane zoom"),
+            "{zoomed}"
+        );
+        assert!(
+            zoomed_rows > normal_rows,
+            "zoomed hints should add the Esc row: normal={normal_rows} zoomed={zoomed_rows}"
+        );
+        let zoomed_geometry = app.guide_geometry(pointer.size).unwrap();
+        assert!(
+            zoomed_geometry.height > normal_geometry.height,
+            "guide height should grow with the Esc hint"
+        );
+        let sidebar = app.screen_geometry(pointer.size).0;
+        assert!(
+            crate::controller::sidebar_content_rows(sidebar, app.guide_rows(pointer.size)) > 0,
+            "hint rows must leave usable sidebar content capacity"
+        );
+
+        app.toggle_zoom().unwrap();
+        app.refresh_guide(pointer.size);
+        assert_eq!(app.guide_context(), Context::Application);
+        assert_eq!(app.guide.content.expanded.len(), normal_rows);
+        assert!(
+            !app.guide
+                .content
+                .expanded
+                .iter()
+                .any(|row| row.contains("exit zoom"))
+        );
     }
 
     #[test]

@@ -12,6 +12,8 @@ use unicode_width::UnicodeWidthStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Context {
     Application,
+    /// Focused-pane zoom owns the normal pane bindings plus Esc to leave zoom.
+    Zoomed,
     CommandPrefix,
     Sidebar {
         selected: bool,
@@ -94,6 +96,7 @@ pub struct ContextState {
     pub searching: bool,
     pub sidebar: Option<bool>,
     pub history: bool,
+    pub zoomed: bool,
 }
 
 impl ContextState {
@@ -125,6 +128,8 @@ impl ContextState {
             Context::Sidebar { selected }
         } else if self.history {
             Context::History
+        } else if self.zoomed {
+            Context::Zoomed
         } else {
             Context::Application
         }
@@ -267,6 +272,8 @@ pub enum Action {
     RemovePaneFromLayout,
     /// Toggle the client-local full-window presentation of the focused pane.
     ToggleZoom,
+    /// Leave the focused pane's client-local full-window presentation.
+    ExitZoom,
     PreviousWorkspace,
     NextWorkspace,
     NextPane,
@@ -417,6 +424,7 @@ impl Action {
             Self::SplitVertical => "split above / below",
             Self::RemovePaneFromLayout => "remove from layout",
             Self::ToggleZoom => "toggle pane zoom",
+            Self::ExitZoom => "exit zoom",
             Self::PreviousWorkspace => "previous workspace",
             Self::NextWorkspace => "next workspace",
             Self::NextPane => "next pane",
@@ -522,6 +530,7 @@ const CHAT_INVITE: u32 = 1 << 26;
 const CHAT_ATTACHMENT: u32 = 1 << 28;
 const LOCAL_PATH: u32 = 1 << 27;
 const USAGE: u32 = 1 << 29;
+const ZOOMED: u32 = 1 << 30;
 // Shared presentation rows apply wherever their actions are bound.
 const ALL_CONTEXTS: u32 = u32::MAX;
 const CHAT_COMPOSER: u32 = CHAT | CHAT_MENTION;
@@ -557,6 +566,7 @@ impl Context {
     fn mask(self) -> u32 {
         match self {
             Self::Application => APPLICATION,
+            Self::Zoomed => APPLICATION | ZOOMED,
             Self::CommandPrefix => PREFIX,
             Self::Sidebar { .. } => SIDEBAR,
             Self::Sessions => SESSIONS,
@@ -770,6 +780,7 @@ static BINDINGS: &[Binding] = &[
         1,
         false,
     ),
+    physical(ZOOMED, "Escape", 0, "Esc", A::ExitZoom, 0, false),
     physical(
         APPLICATION | SIDEBAR | SESSIONS | HISTORY | CHAT_VIEW | CHAT_CONTROLS | CHAT_MEMBERS,
         "Space",
@@ -1694,10 +1705,13 @@ static BINDINGS: &[Binding] = &[
     ),
 ];
 
+const SHORTCUT_WORDS: usize = SHORTCUT_HINTS.len().div_ceil(64);
+
 /// An exact stack-only snapshot of effective bindings for one local context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Availability {
     bits: [u64; BINDINGS.len().div_ceil(64)],
+    shortcuts: [u64; SHORTCUT_WORDS],
 }
 
 impl Availability {
@@ -1705,10 +1719,16 @@ impl Availability {
     pub fn new(context: Context, supported: impl Fn(Action) -> bool) -> Self {
         let mut result = Self {
             bits: [0; BINDINGS.len().div_ceil(64)],
+            shortcuts: [0; SHORTCUT_WORDS],
         };
         for (index, binding) in BINDINGS.iter().enumerate() {
             if binding.available(context) && supported(binding.action) {
                 result.bits[index / 64] |= 1 << (index % 64);
+            }
+        }
+        for (index, shortcut) in SHORTCUT_HINTS.iter().enumerate() {
+            if shortcut.contexts & context.mask() != 0 && supported(shortcut.action) {
+                result.shortcuts[index / 64] |= 1 << (index % 64);
             }
         }
         result
@@ -1718,6 +1738,8 @@ impl Availability {
     pub fn contains(&self, action: Action) -> bool {
         BINDINGS.iter().enumerate().any(|(index, binding)| {
             binding.action == action && self.bits[index / 64] & (1 << (index % 64)) != 0
+        }) || SHORTCUT_HINTS.iter().enumerate().any(|(index, shortcut)| {
+            shortcut.action == action && self.shortcuts[index / 64] & (1 << (index % 64)) != 0
         })
     }
 }
@@ -1980,6 +2002,66 @@ static PRESENTATION_GROUPS: &[PresentationGroup] = &[
     },
 ];
 
+/// Prefix shortcuts whose effective chord spans two keys. They are reachable
+/// in pane contexts through `Ctrl-b` but are not direct key events there.
+struct ShortcutHint {
+    contexts: u32,
+    action: Action,
+    chord: Chord<'static>,
+    priority: u8,
+}
+
+static SHORTCUT_HINTS: &[ShortcutHint] = &[ShortcutHint {
+    contexts: APPLICATION,
+    action: A::ToggleZoom,
+    chord: Chord {
+        key: "Ctrl-b z",
+        modifiers: &[],
+    },
+    priority: 2,
+}];
+
+fn record_hint(
+    hints: &mut Vec<Hint>,
+    action: Action,
+    chord: Chord<'static>,
+    description: &'static str,
+    priority: u8,
+    group: Option<usize>,
+) {
+    let hint = if let Some(hint) = hints.iter_mut().find(|hint| {
+        if let Some(group) = group {
+            hint.group == Some(group)
+        } else {
+            hint.group.is_none() && hint.members.iter().any(|member| member.action == action)
+        }
+    }) {
+        hint
+    } else {
+        hints.push(Hint {
+            members: Vec::new(),
+            description,
+            priority,
+            group,
+        });
+        hints.last_mut().unwrap()
+    };
+    if let Some(member) = hint
+        .members
+        .iter_mut()
+        .find(|member| member.action == action)
+    {
+        if !member.aliases.contains(&chord) {
+            member.aliases.push(chord);
+        }
+    } else {
+        hint.members.push(HintMember {
+            action,
+            aliases: vec![chord],
+        });
+    }
+}
+
 #[cfg(test)]
 pub fn hints(context: Context) -> Vec<Hint> {
     hints_with(context, supported_by_default)
@@ -1987,72 +2069,56 @@ pub fn hints(context: Context) -> Vec<Hint> {
 
 pub fn hints_with(context: Context, supported: impl Fn(Action) -> bool) -> Vec<Hint> {
     let mut hints: Vec<Hint> = Vec::new();
-    for binding in bindings_with(context, supported).filter(|binding| binding.discoverable) {
+    for binding in bindings_with(context, &supported).filter(|binding| binding.discoverable) {
         let group = PRESENTATION_GROUPS.iter().position(|group| {
             group.contexts & context.mask() != 0 && group.actions.contains(&binding.action)
         });
-        let existing = hints.iter_mut().find(|hint| {
-            if let Some(group) = group {
-                hint.group == Some(group)
-            } else {
-                hint.group.is_none()
-                    && hint
-                        .members
+        let (description, priority) = group.map_or(
+            (binding.action.description(context), binding.priority),
+            |index| {
+                let group = &PRESENTATION_GROUPS[index];
+                let description = if context == Context::RecoveryDetails
+                    && group.actions == [A::Navigate(N::Previous), A::Navigate(N::Next)]
+                {
+                    "scroll details"
+                } else {
+                    group.description
+                };
+                let priority = group.priority.unwrap_or_else(|| {
+                    BINDINGS
                         .iter()
-                        .any(|member| member.action == binding.action)
-            }
-        });
-        let hint = if let Some(hint) = existing {
-            hint
-        } else {
-            let (description, priority) = group.map_or(
-                (binding.action.description(context), binding.priority),
-                |index| {
-                    let group = &PRESENTATION_GROUPS[index];
-                    let description = if context == Context::RecoveryDetails
-                        && group.actions == [A::Navigate(N::Previous), A::Navigate(N::Next)]
-                    {
-                        "scroll details"
-                    } else {
-                        group.description
-                    };
-                    let priority = group.priority.unwrap_or_else(|| {
-                        BINDINGS
-                            .iter()
-                            .filter(|candidate| {
-                                candidate.available(context)
-                                    && group.actions.contains(&candidate.action)
-                            })
-                            .map(|candidate| candidate.priority)
-                            .min()
-                            .unwrap_or(binding.priority)
-                    });
-                    (description, priority)
-                },
-            );
-            hints.push(Hint {
-                members: Vec::new(),
-                description,
-                priority,
-                group,
-            });
-            hints.last_mut().unwrap()
-        };
-        let chord = binding.chord;
-        if let Some(member) = hint
-            .members
-            .iter_mut()
-            .find(|member| member.action == binding.action)
-        {
-            if !member.aliases.contains(&chord) {
-                member.aliases.push(chord);
-            }
-        } else {
-            hint.members.push(HintMember {
-                action: binding.action,
-                aliases: vec![chord],
-            });
-        }
+                        .filter(|candidate| {
+                            candidate.available(context)
+                                && group.actions.contains(&candidate.action)
+                        })
+                        .map(|candidate| candidate.priority)
+                        .min()
+                        .unwrap_or(binding.priority)
+                });
+                (description, priority)
+            },
+        );
+        record_hint(
+            &mut hints,
+            binding.action,
+            binding.chord,
+            description,
+            priority,
+            group,
+        );
+    }
+    for shortcut in SHORTCUT_HINTS
+        .iter()
+        .filter(|shortcut| shortcut.contexts & context.mask() != 0 && supported(shortcut.action))
+    {
+        record_hint(
+            &mut hints,
+            shortcut.action,
+            shortcut.chord,
+            shortcut.action.description(context),
+            shortcut.priority,
+            None,
+        );
     }
     for hint in &mut hints {
         if let Some(index) = hint.group {
@@ -3136,6 +3202,7 @@ mod tests {
             history: true,
             searching: true,
             resizing: true,
+            zoomed: true,
         };
         assert_eq!(state.context(), Context::Finder);
         assert_eq!(
@@ -3151,6 +3218,126 @@ mod tests {
         assert_eq!(
             lookup(state.context(), &event("KeyN", "n", 0, KeyAction::Press)),
             Some(A::SplitHorizontal)
+        );
+        let sidebar = ContextState {
+            prefix: false,
+            searching: false,
+            ..state
+        };
+        assert_eq!(sidebar.context(), Context::Sidebar { selected: true });
+        let history = ContextState {
+            sidebar: None,
+            ..sidebar
+        };
+        assert_eq!(history.context(), Context::History);
+        let zoomed = ContextState {
+            history: false,
+            ..history
+        };
+        assert_eq!(zoomed.context(), Context::Zoomed);
+        assert_eq!(
+            ContextState {
+                zoomed: false,
+                ..zoomed
+            }
+            .context(),
+            Context::Application
+        );
+    }
+
+    #[test]
+    fn zoom_hints_and_escape_binding_follow_context() {
+        let normal = hints(Context::Application);
+        let toggle = normal
+            .iter()
+            .find(|hint| {
+                hint.members
+                    .iter()
+                    .any(|member| member.action == A::ToggleZoom)
+            })
+            .expect("normal hints expose the zoom trigger");
+        assert_eq!(toggle.description, "toggle pane zoom");
+        assert_eq!(toggle.priority, 2);
+        assert_eq!(toggle.members[0].aliases, [plain("Ctrl-b z")]);
+        assert!(!normal.iter().any(|hint| {
+            hint.members
+                .iter()
+                .any(|member| member.action == A::ExitZoom)
+        }));
+        let normal_guide = render_hints(&normal, 38, 120, 8, None);
+        assert!(
+            normal_guide
+                .expanded
+                .iter()
+                .any(|row| row.contains("Ctrl-b z") && row.contains("toggle pane zoom")),
+            "{:?}",
+            normal_guide.expanded
+        );
+        assert!(
+            !normal_guide
+                .expanded
+                .iter()
+                .any(|row| row.contains("exit zoom"))
+        );
+
+        let zoomed = hints(Context::Zoomed);
+        assert!(
+            zoomed
+                .windows(2)
+                .all(|pair| pair[0].priority <= pair[1].priority)
+        );
+        let exit = zoomed
+            .iter()
+            .find(|hint| {
+                hint.members
+                    .iter()
+                    .any(|member| member.action == A::ExitZoom)
+            })
+            .expect("zoomed hints expose Esc dismissal");
+        assert_eq!(exit.description, "exit zoom");
+        assert_eq!(exit.priority, 0);
+        assert_eq!(exit.members[0].aliases, [plain("Esc")]);
+        let toggle = zoomed
+            .iter()
+            .find(|hint| {
+                hint.members
+                    .iter()
+                    .any(|member| member.action == A::ToggleZoom)
+            })
+            .expect("zoomed hints retain the zoom trigger");
+        assert_eq!(toggle.members[0].aliases, [plain("Ctrl-b z")]);
+        let zoomed_guide = render_hints(&zoomed, 38, 120, 8, None);
+        assert!(
+            zoomed_guide.expanded[0].trim_start().starts_with("Esc")
+                && zoomed_guide.expanded[0].contains("exit zoom"),
+            "{:?}",
+            zoomed_guide.expanded
+        );
+        assert!(
+            zoomed_guide
+                .expanded
+                .iter()
+                .any(|row| { row.contains("Ctrl-b z") && row.contains("toggle pane zoom") })
+        );
+
+        let escape = event("Escape", "", 0, KeyAction::Press);
+        assert_eq!(lookup(Context::Application, &escape), None);
+        assert_eq!(lookup(Context::Zoomed, &escape), Some(A::ExitZoom));
+        assert_eq!(lookup(Context::CommandPrefix, &escape), Some(A::Cancel));
+        assert_eq!(
+            lookup(Context::Sidebar { selected: true }, &escape),
+            Some(A::LeaveSidebar)
+        );
+        assert_eq!(
+            lookup(Context::Zoomed, &event("KeyB", "b", CTRL, KeyAction::Press)),
+            Some(A::CommandPrefix)
+        );
+        assert_eq!(
+            lookup(
+                Context::Zoomed,
+                &event("Space", " ", CTRL, KeyAction::Press)
+            ),
+            Some(A::ToggleSidebar)
         );
     }
 

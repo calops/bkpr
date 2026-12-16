@@ -28,7 +28,7 @@ Panes: Ctrl-b, then
   w / W / o       Choose workspace / window / pane (including hidden panes)
   e               Resize: arrows 1 cell, Shift-arrows 5; Enter/Esc finish
   x               Remove from layout; keep the process running
-  z               Toggle pane zoom (full window)
+  z               Toggle pane zoom (full window; Esc exits zoom)
   R               Reopen unavailable pane as a shell
 
 History and presentation: Ctrl-b, then
@@ -42,6 +42,7 @@ In history: arrows scroll; PgUp/PgDn page; Esc/Enter/End return live.
 In search: type a query; Enter/Shift-Enter next/previous match; Esc closes.
 Drag to select and copy; hold Shift to override application mouse tracking.
 Forms: Enter applies, Esc cancels. Clipboard requests: y allows, n denies.
+Zoom: Ctrl-b z toggles the focused pane full-window; Esc exits zoom when active.
 "#;
 
 // Materialize inherited globals before adjusting visibility. Parsing still accepts
