@@ -191,7 +191,7 @@ fn paths() -> Result<Paths> {
     ensure!(base.is_absolute(), "XDG_DATA_HOME must be absolute");
     Ok(Paths {
         home,
-        data: base.join("bkpr/integrations"),
+        data: base.join(bkpr_protocol::INTEGRATION_DATA_SUBDIR),
         program: env::current_exe()?,
         cwd: env::current_dir()?,
         environment: env::vars_os().collect(),

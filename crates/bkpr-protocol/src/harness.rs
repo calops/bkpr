@@ -191,6 +191,13 @@ pub struct ManagedHarness {
     #[serde(default)]
     pub first_prompt_submitted_at_ms: Option<u64>,
 }
+/// Integration ownership records under the user data directory, relative to XDG_DATA_HOME.
+pub const INTEGRATION_DATA_SUBDIR: &str = "bkpr/integrations";
+/// Owned per-harness profile records inside the integration data root.
+pub const INTEGRATION_PROFILES_DIR: &str = "profiles";
+/// Owned integration manifest file name.
+pub const INTEGRATION_MANIFEST_FILE: &str = "manifest.json";
+
 /// Observed foreground harness process and any associated managed-launch facts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HarnessInfo {
@@ -205,6 +212,9 @@ pub struct HarnessInfo {
     pub cwd: PathBuf,
     /// Associated managed launch, absent for recognized unmanaged executions.
     pub managed: Option<ManagedHarness>,
+    /// Whether an owned durable native integration is present on the owning host.
+    #[serde(default)]
+    pub durable_integration: bool,
 }
 /// Process identity qualified by birth to distinguish reused PIDs.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

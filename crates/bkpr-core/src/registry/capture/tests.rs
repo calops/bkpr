@@ -305,12 +305,20 @@ impl Fixture {
         fs::copy("/bin/sh", home.join("nested/claude")).unwrap();
         fs::copy("/bin/sh", home.join("runtime/node")).unwrap();
         fs::create_dir(home.join("native-cwd")).unwrap();
+        fs::create_dir(home.join("launchers")).unwrap();
         Self {
             registry,
             _root: root,
             socket,
             home,
         }
+    }
+    fn launcher(&self, name: &str) -> PathBuf {
+        let path = self.home.join("launchers").join(name);
+        if !path.exists() {
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &path).unwrap();
+        }
+        path
     }
     fn snapshot(&self, pane_id: &str) -> PaneSnapshot {
         serde_json::from_value(
@@ -345,15 +353,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
         .inner
         .observer_started
         .store(true, Ordering::Release);
-    let wrapper = registry
-        .inner
-        .spawn_environment
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .wrappers
-        .join("claude");
+    let wrapper = fixture.launcher("claude");
     let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
     let (resume, resume_rx) = std::sync::mpsc::sync_channel(1);
     *registry.inner.persist_barrier.lock().unwrap() = Some(Arc::new(SpawnBarrier {
@@ -477,7 +477,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
         Some(
             panes
                 .iter()
-                .map(|(_, _, root)| (root.pid, root.clone()))
+                .map(|(_, _, root, _)| (root.pid, root.clone()))
                 .collect(),
         )
     });
@@ -695,6 +695,7 @@ fn restored_foreground_facts_are_stripped_and_metadata_writes_do_not_persist_the
             pid: 123,
             birth: "stale".into(),
             cwd: fixture.home.clone(),
+            durable_integration: false,
             managed: Some(ManagedHarness {
                 launch_id: "not-live".into(),
                 conversation: Some(NativeConversation {
@@ -924,15 +925,7 @@ fn direct_root_capture_begin_waits_for_real_spawn_publication_without_launcher_r
         .inner
         .observer_started
         .store(true, Ordering::Release);
-    let wrapper = registry
-        .inner
-        .spawn_environment
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .wrappers
-        .join("claude");
+    let wrapper = fixture.launcher("claude");
     let bound = crate::transport::bind(&fixture.socket).unwrap();
     let server_registry = registry.clone();
     let mut server = ServerGuard {
@@ -1020,15 +1013,7 @@ fn stale_observation_cannot_replace_newer_authenticated_native_binding() {
         socket: fixture.socket.clone(),
         worker: Some(thread::spawn(move || bound.serve(server_registry))),
     };
-    let wrapper = registry
-        .inner
-        .spawn_environment
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .wrappers
-        .join("claude");
+    let wrapper = fixture.launcher("claude");
     let result = registry.request(Request::new(Operation::PaneSpawn { workspace_id: None, window_id: None, expected_revision: None, panes: vec![PaneSpawnEntry { reference: "pane".into(), spec: PaneSpawnSpec {
         argv: vec![
             "/bin/sh".into(), "-c".into(),
@@ -1097,6 +1082,60 @@ fn stale_observation_cannot_replace_newer_authenticated_native_binding() {
         Some(&expected),
         "an older queued foreground sample must not demote the newer authenticated binding"
     );
+}
+
+#[test]
+fn managed_shells_receive_no_harness_wrappers_but_keep_session_socket() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    assert!(!fixture._root.path().join("harness-bin").exists());
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    registry
+        .request(Request::new(Operation::PaneSpawn {
+            workspace_id: None,
+            window_id: None,
+            expected_revision: None,
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: PaneSpawnSpec {
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        r#"printf '%s' "$PATH" > managed-shell-path; env > managed-shell-env; exec sleep 60"#.into(),
+                    ],
+                    cwd: fixture.home.clone(),
+                    home: fixture.home.clone(),
+                    title: None,
+                    isolated_environment: true,
+                    size: Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            }],
+            layout: None,
+        }))
+        .unwrap();
+    await_file(&fixture.home.join("managed-shell-env"));
+    assert_eq!(
+        fs::read_to_string(fixture.home.join("managed-shell-path")).unwrap(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+    );
+    let environment = fs::read_to_string(fixture.home.join("managed-shell-env")).unwrap();
+    let socket = environment
+        .lines()
+        .find_map(|line| line.strip_prefix("BKPR_SOCKET="))
+        .expect("managed pane keeps its private session socket");
+    assert_eq!(Path::new(socket), fixture.socket);
+    assert!(!environment.contains("BKPR_HARNESS_WRAPPER_DIR"));
 }
 
 #[cfg(target_os = "linux")]

@@ -204,6 +204,8 @@ impl State {
         }
     }
 }
+type DurableIntegrationKey = (PathBuf, &'static str, u32, String);
+
 struct Inner {
     root: PathBuf,
     session: SessionInfo,
@@ -213,6 +215,8 @@ struct Inner {
     // Serialize durable writers, never pane I/O. Lock order: transaction, then state.
     transaction: Mutex<()>,
     captures: Mutex<crate::harness::Captures>,
+    // Cache owned installation presence per observed launch, never scanned per sample.
+    durable_integrations: Mutex<BTreeMap<DurableIntegrationKey, bool>>,
     notifications: std::sync::OnceLock<crate::notifications::NotificationService>,
     standalone_attention: std::sync::OnceLock<notification_capture::ChannelAttentionWorker>,
     channels: crate::channels::ChannelEngine,
@@ -730,6 +734,7 @@ impl Registry {
                 }),
                 transaction: Mutex::new(()),
                 captures: Mutex::new(crate::harness::Captures::default()),
+                durable_integrations: Mutex::new(BTreeMap::new()),
                 notifications: std::sync::OnceLock::new(),
                 standalone_attention: std::sync::OnceLock::new(),
                 channels,

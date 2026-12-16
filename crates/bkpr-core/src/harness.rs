@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use bkpr_protocol::*;
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -11,8 +12,66 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(crate) struct SpawnEnvironment {
     pub socket: PathBuf,
-    pub wrappers: PathBuf,
     pub executable: PathBuf,
+}
+/// Integration data root for a pane's environment, relative to `XDG_DATA_HOME` or HOME.
+fn integration_data_root_with(
+    home: &Path,
+    isolated_environment: bool,
+    xdg_data_home: Option<&OsStr>,
+) -> PathBuf {
+    let base = if isolated_environment {
+        home.join("data")
+    } else {
+        xdg_data_home
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"))
+    };
+    base.join(INTEGRATION_DATA_SUBDIR)
+}
+/// Resolve the durable integration ownership root for one pane environment.
+pub(crate) fn integration_data_root(home: &Path, isolated_environment: bool) -> PathBuf {
+    integration_data_root_with(
+        home,
+        isolated_environment,
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+    )
+}
+/// Whether the owning host/account has any private owned integration record for this harness.
+pub(crate) fn durable_integration_present(data_root: &Path, kind: HarnessKind) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !kind.is_managed() {
+        return false;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let profiles = data_root.join(kind.as_str()).join(INTEGRATION_PROFILES_DIR);
+    let Ok(meta) = std::fs::symlink_metadata(&profiles) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.uid() != uid {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(&profiles) else {
+        return false;
+    };
+    entries.take(64).flatten().any(|entry| {
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_dir() {
+            return false;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path().join(INTEGRATION_MANIFEST_FILE))
+        else {
+            return false;
+        };
+        meta.is_file()
+            && meta.uid() == uid
+            && meta.nlink() == 1
+            && meta.permissions().mode() & 0o077 == 0
+    })
 }
 #[derive(Clone)]
 pub(crate) struct Launch {
@@ -565,8 +624,8 @@ pub(crate) fn validate_callback(peer: &Peer, launch: &Launch) -> Result<Vec<Proc
     Ok(chain)
 }
 
-pub(crate) fn provision(root: &Path, socket: &Path, executable: &Path) -> Result<SpawnEnvironment> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+pub(crate) fn provision(socket: &Path, executable: &Path) -> Result<SpawnEnvironment> {
+    use std::os::unix::fs::PermissionsExt;
     ensure!(
         socket.is_absolute() && executable.is_absolute(),
         "capture paths must be absolute"
@@ -578,56 +637,8 @@ pub(crate) fn provision(root: &Path, socket: &Path, executable: &Path) -> Result
             && meta.permissions().mode() & 0o022 == 0,
         "bkpr must be an executable not writable by other users"
     );
-    let wrappers = root.join("harness-bin");
-    if !wrappers.exists() {
-        std::fs::create_dir(&wrappers)?;
-        std::fs::set_permissions(&wrappers, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let meta = std::fs::symlink_metadata(&wrappers)?;
-    ensure!(
-        meta.is_dir()
-            && meta.uid() == unsafe { libc::geteuid() }
-            && meta.permissions().mode() & 0o077 == 0,
-        "wrapper directory must be private and user-owned"
-    );
-    for name in [
-        "bkpr",
-        "claude",
-        "claude-code",
-        "codex",
-        "omp",
-        "agy",
-        "antigravity",
-        "opencode",
-        "opencode2",
-        "cursor-agent",
-        "copilot",
-        "copilot-cli",
-        "github-copilot",
-        "aider",
-        "cline",
-        "goose",
-    ] {
-        let path = wrappers.join(name);
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) => {
-                ensure!(
-                    m.file_type().is_symlink() && m.uid() == unsafe { libc::geteuid() },
-                    "refusing foreign wrapper entry"
-                );
-                if std::fs::read_link(&path)? == executable {
-                    continue;
-                }
-                std::fs::remove_file(&path)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        symlink(executable, path)?;
-    }
     Ok(SpawnEnvironment {
         socket: socket.to_owned(),
-        wrappers,
         executable: executable.to_owned(),
     })
 }
@@ -1060,5 +1071,53 @@ mod tests {
         assert_eq!(contexts.clock, 1);
         assert_eq!(contexts.entries.len(), 1);
         assert!(contexts.contains("clock-rollover"));
+    }
+    #[test]
+    fn integration_data_root_follows_pane_environment() {
+        let home = Path::new("/home/fixture");
+        assert_eq!(
+            integration_data_root_with(home, true, Some(OsStr::new("/ignored"))),
+            PathBuf::from("/home/fixture/data/bkpr/integrations")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, Some(OsStr::new("/data"))).join("claude"),
+            PathBuf::from("/data/bkpr/integrations/claude")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, Some(OsStr::new("relative"))),
+            PathBuf::from("/home/fixture/.local/share/bkpr/integrations")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, Some(OsStr::new(""))),
+            PathBuf::from("/home/fixture/.local/share/bkpr/integrations")
+        );
+        assert_eq!(
+            integration_data_root_with(home, false, None),
+            PathBuf::from("/home/fixture/.local/share/bkpr/integrations")
+        );
+    }
+    #[test]
+    fn durable_integration_presence_requires_private_owned_manifest_records() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("integrations");
+        let profile = data
+            .join("claude")
+            .join(INTEGRATION_PROFILES_DIR)
+            .join("hash");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!durable_integration_present(&data, HarnessKind::Claude));
+        let manifest = profile.join(INTEGRATION_MANIFEST_FILE);
+        std::fs::write(&manifest, b"{}").unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(durable_integration_present(&data, HarnessKind::Claude));
+        assert!(!durable_integration_present(&data, HarnessKind::Codex));
+        assert!(!durable_integration_present(&data, HarnessKind::Cursor));
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!durable_integration_present(&data, HarnessKind::Claude));
+        std::fs::remove_file(&manifest).unwrap();
+        symlink("/missing-manifest", &manifest).unwrap();
+        assert!(!durable_integration_present(&data, HarnessKind::Claude));
     }
 }

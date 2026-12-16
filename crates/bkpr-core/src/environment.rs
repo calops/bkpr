@@ -142,7 +142,6 @@ mod tests {
             "BKPR_PANE_ID",
             "BKPR_WORKSPACE_ID",
             "BKPR_SESSION_ID",
-            "BKPR_HARNESS_WRAPPER_DIR",
             "ZELLIJ",
             "ZELLIJ_PANE_ID",
             "TMUX",

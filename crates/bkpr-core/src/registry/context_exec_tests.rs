@@ -516,7 +516,6 @@ fn inherited_context_is_stripped_without_clobbering_user_settings_or_standalone_
             "BKPR_WINDOW_ID",
             "BKPR_RELAY_TOKEN",
             "BKPR_SOCKET",
-            "BKPR_HARNESS_WRAPPER_DIR",
             "ZELLIJ_PANE_ID",
             "TMUX",
         ] {
@@ -563,7 +562,6 @@ fn inherited_context_is_stripped_without_clobbering_user_settings_or_standalone_
             "BKPR_WINDOW_ID",
             "BKPR_RELAY_TOKEN",
             "BKPR_SOCKET",
-            "BKPR_HARNESS_WRAPPER_DIR",
             "ZELLIJ_PANE_ID",
             "TMUX",
         ] {

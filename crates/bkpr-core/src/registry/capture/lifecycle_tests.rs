@@ -87,6 +87,7 @@ fn seed_launch_command(
                 birth: root.identity.clone(),
                 cwd: fixture.home.clone(),
                 managed: Some(managed),
+                durable_integration: false,
             }),
             None,
         )

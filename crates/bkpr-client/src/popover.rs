@@ -1382,6 +1382,7 @@ mod tests {
             birth: "birth".into(),
             cwd: "/fixture".into(),
             managed: None,
+            durable_integration: false,
         });
         let target = SidebarTarget::Pane {
             workspace: "work".into(),

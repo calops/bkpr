@@ -24,7 +24,7 @@ impl Registry {
         Ok(launch)
     }
 
-    /// Configure public shell context and private symlink wrappers before any pane starts.
+    /// Configure the private session socket and matching utility before any pane starts.
     pub fn configure_harnesses(&self, socket: &Path, executable: &Path) -> Result<()> {
         {
             let state = self.inner.state.lock().unwrap();
@@ -33,7 +33,7 @@ impl Registry {
                 "configure harnesses before first pane"
             );
         }
-        let environment = harness::provision(&self.inner.root, socket, executable)?;
+        let environment = harness::provision(socket, executable)?;
         let _transaction = self.inner.transaction.lock().unwrap();
         let state = self.inner.state.lock().unwrap();
         ensure!(
@@ -360,7 +360,7 @@ impl Registry {
         ensure!(is_connected(), "capture caller disconnected");
         let select = |caller: &Process| -> Result<Option<(String, Pane, Process)>> {
             let mut selected = None;
-            for (id, pane, root) in self.running_panes() {
+            for (id, pane, root, _) in self.running_panes() {
                 if !proc::foreground(caller, &root) {
                     continue;
                 }
@@ -475,6 +475,20 @@ impl Registry {
             return Err(error);
         }
         drop(transaction);
+        let durable_integration = {
+            let state = self.inner.state.lock().unwrap();
+            let root = state
+                .record
+                .registry
+                .panes
+                .iter()
+                .find(|info| info.id == id)
+                .map(|info| harness::integration_data_root(&info.home, info.isolated_environment));
+            drop(state);
+            root.is_some_and(|root| {
+                self.integration_present(&root, kind, caller.pid as u32, &caller.identity)
+            })
+        };
         if let Err(error) = self.publish_facts(
             &id,
             &pane,
@@ -485,6 +499,7 @@ impl Registry {
                 birth: caller.identity,
                 cwd,
                 managed: Some(managed),
+                durable_integration,
             }),
             None,
         ) {
@@ -599,28 +614,61 @@ impl Registry {
         }
         Ok(())
     }
-    fn running_panes(&self) -> Vec<(String, Pane, Process)> {
+    fn running_panes(&self) -> Vec<(String, Pane, Process, PathBuf)> {
         let panes = {
             let state = self.inner.state.lock().unwrap();
             if state.closing {
                 return Vec::new();
             }
+            let roots: HashMap<_, _> = state
+                .record
+                .registry
+                .panes
+                .iter()
+                .map(|pane| {
+                    (
+                        pane.id.clone(),
+                        harness::integration_data_root(&pane.home, pane.isolated_environment),
+                    )
+                })
+                .collect();
             state
                 .live
                 .iter()
-                .map(|(id, pane)| (id.clone(), pane.clone()))
+                .filter_map(|(id, pane)| Some((id.clone(), pane.clone(), roots.get(id)?.clone())))
                 .collect::<Vec<_>>()
         };
         panes
             .into_iter()
-            .filter_map(|(id, pane)| {
+            .filter_map(|(id, pane, data_root)| {
                 if pane.shared.finished.load(Ordering::Acquire) {
                     return None;
                 }
                 let root = pane.shared.root.lock().unwrap().clone()?;
-                Some((id, pane, root))
+                Some((id, pane, root, data_root))
             })
             .collect()
+    }
+    fn integration_present(
+        &self,
+        data_root: &Path,
+        kind: HarnessKind,
+        pid: u32,
+        birth: &str,
+    ) -> bool {
+        let key = (data_root.to_owned(), kind.as_str(), pid, birth.to_owned());
+        if let Some(present) = self.inner.durable_integrations.lock().unwrap().get(&key) {
+            return *present;
+        }
+        let present = harness::durable_integration_present(data_root, kind);
+        let mut cache = self.inner.durable_integrations.lock().unwrap();
+        if cache.len() >= 128
+            && let Some(oldest) = cache.keys().next().cloned()
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(key, present);
+        present
     }
     fn publish_facts(
         &self,
@@ -925,7 +973,7 @@ impl Registry {
     pub(super) fn observe_processes(&self) {
         self.observe_processes_with(|panes| {
             #[cfg(target_os = "linux")]
-            return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
+            return proc::pane_snapshot(panes.iter().map(|(_, _, root, _)| root)).ok();
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = panes;
@@ -941,7 +989,9 @@ impl Registry {
 
     fn observe_processes_with(
         &self,
-        scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
+        scoped_snapshot: impl FnOnce(
+            &[(String, Pane, Process, PathBuf)],
+        ) -> Option<HashMap<i32, Process>>,
     ) {
         let panes = self.running_panes();
         if panes.is_empty() {
@@ -955,7 +1005,7 @@ impl Registry {
             )
         };
         let clear_facts = |version| {
-            for (id, pane, _) in &panes {
+            for (id, pane, _, _) in &panes {
                 let _ = self.publish_facts(id, pane, None, None, Some(version));
             }
         };
@@ -1026,7 +1076,7 @@ impl Registry {
 
     fn publish_process_sample(
         &self,
-        panes: &[(String, Pane, Process)],
+        panes: &[(String, Pane, Process, PathBuf)],
         valid_launches: &[Launch],
         table: &HashMap<i32, Process>,
         version: u64,
@@ -1040,7 +1090,7 @@ impl Registry {
             foreground.entry(p.tty).or_default().push(p);
         }
         let mut kinds = HashMap::new();
-        for (id, pane, root) in panes {
+        for (id, pane, root, data_root) in panes {
             let publish = |cwd, harness| {
                 self.publish_process_facts(id, pane, cwd, harness, Some(version), scoped)
                     .unwrap_or(true)
@@ -1132,6 +1182,8 @@ impl Registry {
                     birth: p.identity.clone(),
                     cwd,
                     managed: managed.map(|l| l.managed),
+                    durable_integration: kind.is_managed()
+                        && self.integration_present(data_root, kind, p.pid as u32, &p.identity),
                 })
             });
             if !publish(cwd, info) {

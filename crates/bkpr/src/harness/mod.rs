@@ -176,14 +176,7 @@ const MANAGED_NAMES: &[&str] = &[
 ];
 
 /// Utilities run before the TUI's UTF-8 parser, preserving native argv bytes.
-pub(crate) fn dispatch(program: &OsStr, arguments: Vec<OsString>) -> Result<Option<i32>> {
-    let invoked = Path::new(program).file_name().and_then(OsStr::to_str);
-    if let Some(name) = invoked
-        && name != "cursor"
-        && let Some(kind) = HarnessKind::from_command(name)
-    {
-        return launch(kind, name, arguments).map(Some);
-    }
+pub(crate) fn dispatch(arguments: Vec<OsString>) -> Result<Option<i32>> {
     let mut arguments = arguments.into_iter();
     match arguments.next().as_deref() {
         Some(command) if command == "run" => {
@@ -423,6 +416,7 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
+// Stale wrapper entries from earlier Bkpr versions may remain on PATH; never execute them via `bkpr run`.
 fn managed_script(path: &Path, length: u64) -> bool {
     let Ok(mut file) = fs::File::open(path) else {
         return false;
@@ -459,14 +453,8 @@ pub(super) fn resolve(name: &str) -> Result<PathBuf> {
     if name.is_empty() || name.as_bytes().contains(&b'/') || name == "." || name == ".." {
         bail!("harness executable name must be a single PATH component");
     }
+    // Never resolve the running bkpr executable itself as a native harness.
     let mut excluded = Vec::new();
-    if let Some(directory) = env::var_os("BKPR_HARNESS_WRAPPER_DIR") {
-        for name in MANAGED_NAMES {
-            if let Ok(metadata) = fs::metadata(Path::new(&directory).join(name)) {
-                excluded.push(metadata);
-            }
-        }
-    }
     if let Ok(program) = env::current_exe().and_then(fs::metadata) {
         excluded.push(program);
     }
@@ -503,7 +491,7 @@ fn resolve_on_path(
             return Ok(candidate);
         }
     }
-    bail!("{name} is not installed on PATH outside Bkpr-managed wrappers")
+    bail!("{name} is not installed on PATH")
 }
 
 fn private_environment(name: &OsStr) -> bool {
@@ -894,10 +882,8 @@ mod tests {
         let invocation =
             env::var("BKPR_TEST_NATIVE_DISPATCH").expect("dispatch fixture invocation");
         let invocation: Vec<String> = serde_json::from_str(&invocation).unwrap();
-        let mut invocation = invocation.into_iter();
-        let program = invocation.next().unwrap();
-        let arguments = invocation.map(OsString::from).collect();
-        let code = dispatch(OsStr::new(&program), arguments)
+        let arguments = invocation.into_iter().map(OsString::from).collect();
+        let code = dispatch(arguments)
             .unwrap()
             .expect("fixture utility dispatch");
         terminate(code);
@@ -947,7 +933,6 @@ mod tests {
             let output = fixture_command(
                 &callback,
                 &[
-                    "bkpr",
                     "capture",
                     "usage-context",
                     "--harness",
@@ -1004,11 +989,11 @@ mod tests {
         executable(&root.path().join("cursor"), "#!/bin/sh\nexit 81\n");
         executable(&root.path().join("cursor-agent"), "#!/bin/sh\nexit 82\n");
         for selector in ["cursor", "cursor-agent"] {
-            let output = execute_fixture(root.path(), &["bkpr", "run", selector, "--version"]);
+            let output = execute_fixture(root.path(), &["run", selector, "--version"]);
             assert_eq!(output.status.code(), Some(82), "{output:?}");
         }
         fs::remove_file(root.path().join("cursor-agent")).unwrap();
-        let output = execute_fixture(root.path(), &["bkpr", "run", "cursor", "--version"]);
+        let output = execute_fixture(root.path(), &["run", "cursor", "--version"]);
         assert!(!output.status.success());
         assert_ne!(output.status.code(), Some(81));
         assert!(String::from_utf8_lossy(&output.stderr).contains("cursor-agent is not installed"));
@@ -1037,17 +1022,8 @@ mod tests {
             ("copilot-cli", 45),
             ("opencode2", 47),
         ] {
-            for invocation in [
-                vec![name, "--version"],
-                vec!["bkpr", "run", name, "--version"],
-            ] {
-                let output = execute_fixture(root.path(), &invocation);
-                assert_eq!(
-                    output.status.code(),
-                    Some(code),
-                    "{invocation:?}: {output:?}"
-                );
-            }
+            let output = execute_fixture(root.path(), &["run", name, "--version"]);
+            assert_eq!(output.status.code(), Some(code), "{name}: {output:?}");
         }
     }
 

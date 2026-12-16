@@ -4538,6 +4538,7 @@ mod tests {
                 birth: "100".into(),
                 cwd: "/current/project".into(),
                 managed: None,
+                durable_integration: false,
             }),
             harness_status: None,
             project: None,

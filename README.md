@@ -68,8 +68,8 @@ nix develop --command just sandbox chat -- daemon info
 nix develop --command just sandbox chat
 ```
 
-Arguments after `--` go to `bkpr`. `run HARNESS` starts the wrapper inside the
-first pane of a fresh sandbox. To run another harness in an existing sandbox,
+Arguments after `--` go to `bkpr`. `run HARNESS` starts the harness as a managed
+launch inside the first pane of a fresh sandbox. To run another harness in an existing sandbox,
 attach and run `bkpr run HARNESS` in one of its panes. The sandbox keeps its
 matching binaries while its daemon is running. `just sandbox-stop chat` stops
 that daemon and deletes the sandbox's saved state.
@@ -160,7 +160,10 @@ reconnect behavior and headless commands.
 ## Keep agents in their native UIs
 
 Install and authenticate your preferred harness, then launch it inside a Bkpr
-pane. Explicit launches avoid relying on PATH wrappers:
+pane with `bkpr run`. Bare shell commands run natively without Bkpr capture;
+when Bkpr recognizes such a harness it shows a once-per-launch dismissible hint
+pointing at `bkpr run` (and at `bkpr install` when a durable integration is
+missing):
 
 ```sh
 bkpr run claude
@@ -170,8 +173,10 @@ bkpr run opencode
 bkpr run pi
 ```
 
-`bkpr run` connects the harness's own conversation to Bkpr's messaging and
-recovery tools. Native arguments still work, for example `bkpr run codex -- resume`.
+`bkpr run` is the explicit managed launch path. It connects the harness's own
+conversation to Bkpr's messaging and recovery tools. Native arguments still
+work, for example `bkpr run codex -- resume`. Managed shells do not receive
+harness PATH wrappers or edit shell profiles.
 
 Managed harnesses are Claude Code, Codex, Omp, OpenCode 2, Pi and Antigravity.
 The optional `nix develop .#harnesses` shell supplies pinned native CLIs.

@@ -54,9 +54,9 @@ impl Paths {
         }
         self.data
             .join(kind.as_str())
-            .join("profiles")
+            .join(bkpr_protocol::INTEGRATION_PROFILES_DIR)
             .join(format!("{:x}", hash.finalize()))
-            .join("manifest.json")
+            .join(bkpr_protocol::INTEGRATION_MANIFEST_FILE)
     }
 }
 

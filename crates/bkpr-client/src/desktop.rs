@@ -335,6 +335,7 @@ mod tests {
                 pid: 42,
                 birth: "birth".into(),
                 cwd: "/".into(),
+                durable_integration: false,
                 managed: Some(ManagedHarness {
                     launch_id: "launch".into(),
                     conversation: Some(NativeConversation {

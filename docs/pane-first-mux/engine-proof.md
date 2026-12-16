@@ -251,7 +251,7 @@ The new release is staged separately in `shell-exit-release/`: client SHA-256 `6
 
 ## Native harness capture
 
-The native implementation now separates foreground process/CWD recognition, authenticated managed launch identity, native conversation binding and OSC 7501 semantic status. Core owns authority, lifecycle and status selection; the client displays typed facts. User pane names remain unchanged. Ordinary private-PATH wrappers and `bkpr run` share the same adapters; explicit Antigravity installation is the only persistent harness-configuration mutation.
+The native implementation now separates foreground process/CWD recognition, authenticated managed launch identity, native conversation binding and OSC 7501 semantic status. Core owns authority, lifecycle and status selection; the client displays typed facts. User pane names remain unchanged. `bkpr run` is the explicit managed launch path using these adapters; explicit Antigravity installation is the only persistent harness-configuration mutation.
 
 Capture authentication uses the socket peer's OS identity and birth, selected Bkpr executable and verified pane ancestry. Linux requires `SO_PEERPIDFD`; unsupported kernels fail managed capture closed rather than trusting an environment PID. Native conversation sources must match the launch kind; replacement generations and retirement prevent delayed callbacks from reviving exited launches. Background jobs retain private live authority but do not masquerade as foreground harnesses.
 
@@ -301,7 +301,7 @@ An initial one-millisecond XTest key burst produced wrong case/quotes. The direc
 
 Early Omp version/noninteractive probes selected the user's profile wrapper before inspection. It attempted 1Password credential lookups and returned only failure diagnostics; no credential values were returned or retained. All subsequent runs use inspected package entrypoints/direct native executables. Isolated HOME/network namespaces do not sandbox absolute credential paths or local sockets. This incident and exact scope are retained in the native manifest.
 
-The initial Bash fixture also sourced host-global `/etc/bashrc` and `/etc/profile`, whose generated environment overwrites PATH and discovers an SSH-agent socket. Source-supported `NOSYSBASHRC=1` now excludes that host fixture configuration, without reinjecting PATH or modifying user profiles. Ordinary product interception still depends on the private PATH entry surviving shell/direnv changes; the explicit launch path remains available and wrapper-free integration stays in TODO.
+The initial Bash fixture also sourced host-global `/etc/bashrc` and `/etc/profile`, whose generated environment overwrites PATH and discovers an SSH-agent socket. Source-supported `NOSYSBASHRC=1` now excludes that host fixture configuration, without reinjecting PATH or modifying user profiles. Automatic PATH wrappers were later removed in favor of the explicit managed launch path and a once-per-launch hint from off-path recognition.
 
 Owned runtime roots/processes were cleaned with exact-birth checks; all final native, physical and performance records report no survivors. Controller sources are retained in `controllers.zip`, with CRC verification. This capture work does not supply broker delivery, Git/CI, recovery selection, remote endpoints or closure of historical graphics adoption gates.
 
@@ -3530,9 +3530,9 @@ acceptance must retain genuine native consent and broker receipts.
 `bkpr install` now supports Claude, Codex, Omp, Pi, OpenCode 2 and Antigravity.
 One ownership/transaction layer provides inspect, dry-run, install, update and
 uninstall. Native definitions describe their settings and discovery files.
-Installed code has no launch authority; authenticated wrappers still create
-private grants, and missing context leaves hooks/extensions inactive and MCP
-without tools. Native preferences, approvals and unrelated settings survive
+Installed code has no launch authority; authenticated managed launches still
+create private grants, and missing context leaves hooks/extensions inactive and
+MCP without tools. Native preferences, approvals and unrelated settings survive
 updates. The install wizard remains roadmap work.
 
 Dependency choices: `jsonc-parser` 0.34 CST and `toml_edit` 0.25 preserve native
