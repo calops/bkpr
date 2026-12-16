@@ -1,4 +1,4 @@
-pub use crate::prepared_png::PreparedTransport;
+pub use crate::prepared_png::{PreparedTransport, decode_png_rgba};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bkpr_protocol::*;

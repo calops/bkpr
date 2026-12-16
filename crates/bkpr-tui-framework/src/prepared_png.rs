@@ -114,6 +114,90 @@ impl PreparedTransport {
     }
 }
 
+/// Decode one complete static PNG to canonical eight-bit RGBA pixels on a worker.
+///
+/// Enforces source, axis and decoded-byte limits before allocation, then applies
+/// strict chunk checksum, ancillary-chunk, animation and zlib-trailer validation
+/// matching prepared original-payload transports.
+pub fn decode_png_rgba(
+    encoded: &[u8],
+    max_source: usize,
+    max_dimension: u32,
+    max_decoded: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if !(1..=max_source).contains(&encoded.len()) {
+        return None;
+    }
+    let header = encoded
+        .strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")?
+        .get(..8)?;
+    let width = u32::from_be_bytes(header[..4].try_into().ok()?);
+    let height = u32::from_be_bytes(header[4..].try_into().ok()?);
+    if !(1..=max_dimension).contains(&width) || !(1..=max_dimension).contains(&height) {
+        return None;
+    }
+    let decoded_len = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if decoded_len > max_decoded {
+        return None;
+    }
+    let mut options = png::DecodeOptions::default();
+    options.set_ignore_checksums(false);
+    options.set_skip_ancillary_crc_failures(false);
+    options.set_ignore_text_chunk(true);
+    options.set_ignore_iccp_chunk(true);
+    let mut decoder = png::Decoder::new_with_options(Cursor::new(encoded), options.clone());
+    decoder.set_limits(png::Limits {
+        bytes: decoded_len.checked_add(1024 * 1024)?,
+    });
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    if info.width != width
+        || info.height != height
+        || info.is_animated()
+        || info.frame_control.is_some()
+    {
+        return None;
+    }
+    let filtered_limit = info
+        .raw_row_length()
+        .checked_add(usize::from(info.interlaced) * 14)?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    let buffer_len = reader.output_buffer_size()?;
+    if buffer_len > max_decoded {
+        return None;
+    }
+    let (color, depth) = reader.output_color_type();
+    if depth != png::BitDepth::Eight {
+        return None;
+    }
+    let mut pixels = vec![0; buffer_len];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    reader.finish().ok()?;
+    if reader.info().is_animated() || reader.info().frame_control.is_some() {
+        return None;
+    }
+    pixels.truncate(frame.buffer_size());
+    let pixels = match color {
+        png::ColorType::Rgba => pixels,
+        png::ColorType::GrayscaleAlpha => pixels
+            .chunks_exact(2)
+            .flat_map(|ga| [ga[0], ga[0], ga[0], ga[1]])
+            .collect(),
+        _ => return None,
+    };
+    if pixels.len() != decoded_len {
+        return None;
+    }
+    bkpr_protocol::image_source::verify_png_stream(encoded, options, filtered_limit, || true)?;
+    Some((width, height, pixels))
+}
+
 /// Kitty `f=` code for raw pixels in this format; gray formats have none.
 pub(crate) fn kitty_raw_format(format: PixelFormat) -> Option<u8> {
     match format {

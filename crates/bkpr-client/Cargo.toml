@@ -40,3 +40,4 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [dev-dependencies]
 flate2.workspace = true
+png.workspace = true

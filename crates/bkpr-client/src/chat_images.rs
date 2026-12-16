@@ -9,9 +9,8 @@ use bkpr_protocol::{
         AttachmentDescriptor, AttachmentId, AttachmentMediaType, ChannelId, ChannelRequest,
         ChannelResponse, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION,
     },
-    image_source::decode_png_rgba,
 };
-use bkpr_tui_framework::PreparedTransport;
+use bkpr_tui_framework::{PreparedTransport, decode_png_rgba};
 use std::{
     collections::HashMap,
     sync::{
@@ -235,30 +234,10 @@ fn decode_png(
     max_dimension: u32,
     max_decoded: usize,
 ) -> Result<Loaded> {
-    ensure!((1..=max_source).contains(&source.len()), "image byte limit");
-    let dimensions = source
-        .as_ref()
-        .strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
-        .and_then(|header| header.get(..8))
-        .context("missing PNG dimensions")?;
-    let width = u32::from_be_bytes(dimensions[..4].try_into()?);
-    let height = u32::from_be_bytes(dimensions[4..].try_into()?);
-    ensure!(
-        (1..=max_dimension).contains(&width) && (1..=max_dimension).contains(&height),
-        "image dimensions exceed limits"
-    );
+    let (width, height, pixels) =
+        decode_png_rgba(source.as_ref(), max_source, max_dimension, max_decoded)
+            .context("invalid PNG image")?;
     let format = PixelFormat::Rgba;
-    let len = usize::try_from(width)
-        .ok()
-        .and_then(|width| {
-            usize::try_from(height)
-                .ok()
-                .and_then(|height| width.checked_mul(height))
-                .and_then(|pixels| pixels.checked_mul(format.bytes_per_pixel()))
-        })
-        .context("image dimensions overflow")?;
-    ensure!(len <= max_decoded, "image decoded bytes exceed limits");
-    let pixels = decode_png_rgba(source.as_ref(), width, height, format, len)?;
     let generation = NEXT_GENERATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
@@ -321,6 +300,7 @@ pub(super) struct Cache {
     count: usize,
     bytes: usize,
     max_bytes: usize,
+    inline_revision: u64,
 }
 
 impl Default for Cache {
@@ -332,6 +312,7 @@ impl Default for Cache {
             count: 0,
             bytes: 0,
             max_bytes: MAX_RETAINED_BYTES,
+            inline_revision: 0,
         }
     }
 }
@@ -341,6 +322,11 @@ impl Cache {
     /// until the next rebuild, so simultaneous visible attachments cannot evict each other.
     pub(super) fn start_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// Generation of mutable inline dimensions; entries refresh geometry only when it changes.
+    pub(super) fn inline_revision(&self) -> u64 {
+        self.inline_revision
     }
 
     /// Reserve one worker job for an uncached resource or a new visible visit
@@ -416,6 +402,9 @@ impl Cache {
                 slot.state = State::Ready(Arc::clone(&image));
                 slot.bytes = bytes;
                 self.bytes += bytes;
+                if class == ImageClass::Inline {
+                    self.inline_revision = self.inline_revision.wrapping_add(1);
+                }
                 Some(transport)
             }
             Ok(None) => {
@@ -630,6 +619,7 @@ mod tests {
         let attachment = AttachmentId("attachment".into());
         assert!(cache.begin(&channel, &attachment, ImageClass::Inline));
         assert!(cache.begin(&channel, &attachment, ImageClass::Thumbnail));
+        let revision = cache.inline_revision();
         let transport = cache.finish(
             &channel,
             &attachment,
@@ -637,6 +627,7 @@ mod tests {
             Ok(Some(test_loaded(100, 100))),
         );
         assert!(transport.is_some());
+        assert_eq!(cache.inline_revision(), revision.wrapping_add(1));
         assert!(cache.inline_visible(&channel, &attachment).is_some());
         assert!(cache.thumbnail_visible(&channel, &attachment).is_none());
         assert_eq!(
@@ -689,45 +680,21 @@ mod tests {
     }
 
     fn png_fixture(width: u32, height: u32) -> Vec<u8> {
-        use std::io::Write as _;
-        fn crc32(parts: &[&[u8]]) -> u32 {
-            let mut crc = 0xffff_ffffu32;
-            for part in parts {
-                for &byte in part {
-                    crc ^= u32::from(byte);
-                    for _ in 0..8 {
-                        let mask = 0u32.wrapping_sub(crc & 1);
-                        crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-                    }
-                }
-            }
-            !crc
-        }
-        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-            out.extend((data.len() as u32).to_be_bytes());
-            out.extend(kind);
-            out.extend(data);
-            out.extend(crc32(&[kind.as_slice(), data]).to_be_bytes());
-        }
         let mut raw = Vec::new();
         for row in 0..height {
-            raw.push(0);
             for _ in 0..width {
                 raw.extend([(row & 0xff) as u8, 80, 160, 255]);
             }
         }
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(&raw).unwrap();
-        let compressed = encoder.finish().unwrap();
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(width.to_be_bytes());
-        header.extend(height.to_be_bytes());
-        header.extend([8, 6, 0, 0, 0]);
-        chunk(&mut png, b"IHDR", &header);
-        chunk(&mut png, b"IDAT", &compressed);
-        chunk(&mut png, b"IEND", &[]);
-        png
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&raw).unwrap();
+        }
+        encoded
     }
 
     #[test]
@@ -752,6 +719,47 @@ mod tests {
             MAX_THUMBNAIL_DECODED_BYTES,
         );
         assert!(thumbnail.is_err());
+    }
+
+    #[test]
+    fn inline_decode_rejects_corrupt_png_crc() {
+        let mut bytes = png_fixture(10, 10);
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        assert!(
+            decode_png(
+                Arc::from(bytes),
+                MAX_INLINE_SOURCE_BYTES,
+                MAX_INLINE_DIMENSION,
+                MAX_INLINE_DECODED_BYTES,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn inline_decode_accepts_rgb_png_as_rgba() {
+        let mut raw = Vec::new();
+        for _ in 0..100 {
+            raw.extend([17u8, 34, 51]);
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 10, 10);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&raw).unwrap();
+        }
+        let loaded = decode_png(
+            Arc::from(bytes),
+            MAX_INLINE_SOURCE_BYTES,
+            MAX_INLINE_DIMENSION,
+            MAX_INLINE_DECODED_BYTES,
+        )
+        .unwrap();
+        assert_eq!(loaded.image.pixels.len(), 10 * 10 * 4);
+        assert_eq!(&loaded.image.pixels[..4], &[17, 34, 51, 255]);
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub(in crate::app) struct Entry {
     graphics: bool,
     cells: (u32, u32),
     geometry: Vec<Option<markdown::IllustrationImage>>,
+    inline_observed: Option<(bool, u64)>,
     layout: markdown::Layout,
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
@@ -63,13 +64,18 @@ impl Entry {
                     .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())
             })
             .collect();
+        let geometry = inline_files
+            .iter()
+            .map(|slot| slot.map(|_| markdown::IllustrationImage::Pending))
+            .collect();
         Self {
             message,
             document,
             width: 0,
             graphics: false,
             cells: (0, 0),
-            geometry: Vec::new(),
+            geometry,
+            inline_observed: None,
             inline_files,
             files,
             file_grid: Vec::new(),
@@ -86,19 +92,21 @@ impl Entry {
         width: u16,
         graphics: bool,
         cells: (u32, u32),
+        revision: u64,
         mut dimensions: impl FnMut(&AttachmentId) -> Option<(u32, u32)>,
     ) {
-        let geometry: Vec<Option<markdown::IllustrationImage>> =
-            self.inline_files
-                .iter()
-                .enumerate()
-                .map(|(index, slot)| {
-                    let slot = (*slot)?;
+        let size_changed = self.width != width || self.graphics != graphics || self.cells != cells;
+        let revision_changed = self.inline_observed != Some((graphics, revision));
+        if !size_changed && !revision_changed {
+            return;
+        }
+        let mut geometry_changed = false;
+        if revision_changed {
+            for index in 0..self.inline_files.len() {
+                let next = if let Some(slot) = self.inline_files[index] {
                     let file = &self.message.attachments[slot];
-                    let previous =
-                        self.geometry.get(index).copied().flatten().filter(|image| {
-                            matches!(image, markdown::IllustrationImage::Sized { .. })
-                        });
+                    let previous = self.geometry[index]
+                        .filter(|image| matches!(image, markdown::IllustrationImage::Sized { .. }));
                     let observed = if graphics {
                         dimensions(&file.id).map(|(width, height)| {
                             markdown::IllustrationImage::Sized { width, height }
@@ -111,18 +119,23 @@ impl Entry {
                             .or(previous)
                             .unwrap_or(markdown::IllustrationImage::Pending),
                     )
-                })
-                .collect();
-        if self.width == width
-            && self.graphics == graphics
-            && self.cells == cells
-            && self.geometry == geometry
-        {
+                } else {
+                    None
+                };
+                if self.geometry[index] != next {
+                    self.geometry[index] = next;
+                    geometry_changed = true;
+                }
+            }
+            self.inline_observed = Some((graphics, revision));
+        }
+        if !size_changed && !geometry_changed {
             return;
         }
         self.width = width;
         self.graphics = graphics;
         self.cells = cells;
+        let geometry = &self.geometry;
         self.document.layout_illustrations(
             width.into(),
             cells,
@@ -130,7 +143,6 @@ impl Entry {
             &mut self.layout,
             |index| geometry.get(index).copied().flatten(),
         );
-        self.geometry = geometry;
         tile::pack(
             &mut self.file_grid,
             width,
@@ -3118,11 +3130,12 @@ fn paint_history(
     let compact = gutter == 0;
     let width = area.width - gutter;
     let cells = (paint.images.size.cell_width, paint.images.size.cell_height);
+    let revision = images.inline_revision();
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
-        entry.wrap(width, graphics, cells, |id| {
+        entry.wrap(width, graphics, cells, revision, |id| {
             images.inline_dimensions(channel, id)
         });
         let len = entry.len(compact) + usize::from(index + 1 < entry_count);
@@ -5924,10 +5937,39 @@ mod tests {
         let mut unowned = attachment_post(2, &[]).message;
         unowned.text = "![not in this post](attachment:file-1-0)".into();
         let mut entry = Entry::new(CopyAction::Save, unowned);
-        entry.wrap(40, true, (8, 16), |_| None);
+        entry.wrap(40, true, (8, 16), 0, |_| None);
         assert!(entry.layout.illustrations().is_empty());
         assert_eq!(entry.inline_files, [None]);
         assert!(entry.file_grid.is_empty());
+    }
+
+    #[test]
+    fn static_repaint_reuses_entry_geometry_without_dimension_lookup() {
+        let mut message = attachment_post(1, &["diagram.png"]).message;
+        message.attachments[0].file.as_mut().unwrap().mime_type = "image/png".into();
+        message.text = "![diagram](attachment:file-1-0)".into();
+        let mut entry = Entry::new(CopyAction::Save, message);
+        let mut lookups = 0usize;
+        entry.wrap(40, true, (8, 16), 3, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 1);
+        entry.wrap(40, true, (8, 16), 3, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 1);
+        entry.wrap(32, true, (8, 16), 3, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 1);
+        entry.wrap(32, true, (8, 16), 4, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 2);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{Operation, Payload, bulk, channels::*};
 use std::{
     fs::File,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
@@ -377,13 +377,8 @@ impl TransferClient<'_> {
                 bytes
                     .try_reserve_exact(count)
                     .map_err(|_| anyhow::anyhow!("reserve attachment bytes"))?;
-                let digest = bulk::receive(stream, &mut bytes, length)?;
+                let digest = receive_file(stream, &mut bytes, length)?;
                 ensure!(digest == expected, "attachment digest mismatch");
-                let mut extra = [0u8; 1];
-                ensure!(
-                    stream.read(&mut extra)? == 0,
-                    "bytes after bulk download FIN"
-                );
                 Ok(Some((attachment, bytes)))
             });
         }
@@ -521,7 +516,7 @@ impl TransferClient<'_> {
     }
 }
 
-fn receive_file(stream: &mut UnixStream, out: &mut File, length: u64) -> Result<[u8; 32]> {
+fn receive_file<W: Write>(stream: &mut UnixStream, out: &mut W, length: u64) -> Result<[u8; 32]> {
     let digest = bulk::receive(stream, out, length)?;
     let mut extra = [0];
     ensure!(
