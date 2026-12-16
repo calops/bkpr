@@ -4,7 +4,7 @@ use super::{Catalog, Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
     AttachmentDescriptor, AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage,
-    ChannelUpdate, DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
+    ChannelUpdate, DownloadedAttachment, HistoryBound, MessageEntry, PostIntent,
     download_attachment, list_workspace_channels, new_post_key, read_attachment_preview,
     read_channel_history, upload_channel_file, watch_channel,
 };
@@ -81,6 +81,7 @@ fn discard_temp(path: &Path) {
 enum Retry {
     #[default]
     Channels,
+    MoreChannels,
     Watch,
     History(i32),
 }
@@ -1218,6 +1219,7 @@ impl PaneBrowser {
             .map_or(Retry::Channels, |catalog| catalog.chat.retry);
         match retry {
             Retry::Channels => self.load_channels(true),
+            Retry::MoreChannels => self.load_channels(false),
             Retry::Watch => self.watch_history(),
             Retry::History(direction) if self.view.get_chat_live() => {
                 self.load_history(direction);
@@ -1424,10 +1426,15 @@ impl PaneBrowser {
                     self.open_channel(id.as_ref());
                 }
             }
-            Err(error) => {
-                self.view.set_chat_busy(false);
-                self.chat_failed(error, "Channels unavailable", Retry::Channels);
-            }
+            Err(error) => self.chat_failed(
+                error,
+                "Channels unavailable",
+                if initial {
+                    Retry::Channels
+                } else {
+                    Retry::MoreChannels
+                },
+            ),
         }
     }
 
@@ -1622,18 +1629,25 @@ impl PaneBrowser {
                 slint::format!("Connection authority changed: {error:#}"),
                 "",
             );
-        } else if error.is::<SessionRefused>() {
-            if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
-                catalog.chat.retry = retry;
-                if matches!(retry, Retry::Watch) {
-                    catalog.chat.watching = false;
-                }
-            }
-            self.view.set_chat_busy(false);
-            self.set_chat_error(slint::format!("{context}: {error:#}"), true);
-        } else {
-            self.selected_host_failed(slint::format!("{context}: {error:#}"), "", false);
+            return;
         }
+
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+            catalog.chat.retry = retry;
+            if matches!(retry, Retry::Watch) {
+                catalog.chat.watching = false;
+                self.set_history_live(catalog, false);
+            }
+        }
+        self.view.set_chat_busy(false);
+        self.set_chat_error(slint::format!("{context}: {error:#}"), true);
+    }
+
+    fn set_history_live(&self, catalog: &Catalog, live: bool) {
+        self.view.set_chat_live(live);
+        self.view
+            .set_chat_cached(!live && catalog.chat.history.loaded);
+        self.publish_composer(catalog);
     }
 
     fn apply_channel_update(&self, update: ChannelUpdate) {
@@ -1646,6 +1660,14 @@ impl PaneBrowser {
         let (page, snapshot) = match update {
             ChannelUpdate::Snapshot(page) => (page, true),
             ChannelUpdate::Appended(page) => (page, false),
+            ChannelUpdate::Retrying => {
+                self.set_history_live(catalog, false);
+                return;
+            }
+            ChannelUpdate::Current => {
+                self.set_history_live(catalog, true);
+                return;
+            }
             ChannelUpdate::Closed => {
                 self.clear_attachment_preview();
                 chat.watching = false;
@@ -1717,10 +1739,10 @@ impl PaneBrowser {
         }
         self.publish_history_controls(history);
         if opening {
-            self.view.set_chat_cached(false);
-            self.view.set_chat_live(true);
             self.view.set_chat_busy(false);
-            self.publish_composer(catalog);
+        }
+        if !self.view.get_chat_live() {
+            self.set_history_live(catalog, true);
         }
     }
 
@@ -1873,7 +1895,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_watch_clears_busy_state_and_retries_the_same_channel() {
+    fn refused_watch_keeps_the_transcript_cached_and_retries_the_same_channel() {
         let owner = crate::browser::reconnect::tests::browser();
         let (host, _, _) = crate::browser::reconnect::tests::workspace_visit(&owner);
         owner.publish_remotes();
@@ -1901,18 +1923,38 @@ mod tests {
         owner.page.set(Page::History);
         owner.view.set_chat_channel_id(channel.id.as_ref().into());
         owner.view.set_chat_busy(true);
-        owner.view.set_chat_live(false);
+        owner.apply_channel_update(ChannelUpdate::Snapshot(
+            bkpr_foreground_transport::HistoryPage {
+                messages: messages(1..=3),
+                next_before: None,
+                next_after: None,
+                cursor: bkpr_protocol::channels::ChannelCursor {
+                    channel_id: channel.id,
+                    sequence: 7,
+                },
+            },
+        ));
+        let revision = owner.view.get_chat_history_revision();
+
+        owner.apply_channel_update(ChannelUpdate::Retrying);
+        assert!(owner.view.get_chat_cached());
+        assert!(!owner.view.get_chat_live());
+        assert!(!owner.view.get_chat_can_send());
+        owner.apply_channel_update(ChannelUpdate::Current);
+        assert!(owner.view.get_chat_live());
+        assert!(!owner.view.get_chat_cached());
+
         owner.chat_failed(
-            SessionRefused {
-                message: "session startup failed".into(),
-                helper_family: None,
-            }
-            .into(),
+            anyhow::anyhow!("native request failed: \"channel store busy\""),
             "Live updates stopped",
             Retry::Watch,
         );
 
         assert!(!owner.view.get_chat_busy());
+        assert!(owner.view.get_chat_cached());
+        assert!(!owner.view.get_chat_live());
+        assert!(!owner.view.get_chat_can_send());
+        assert_eq!(owner.view.get_chat_history_revision(), revision);
         assert!(owner.view.get_chat_can_retry());
         assert_eq!(owner.view.get_chat_channel_id().as_str(), "desk");
         assert!(
@@ -1920,13 +1962,14 @@ mod tests {
                 .view
                 .get_chat_error()
                 .as_str()
-                .contains("remote helper rejected session")
+                .contains("channel store busy")
         );
         assert_eq!(owner.view.get_connected_hosts().row_count(), 1);
         let remotes = owner.remotes.borrow();
         let catalog = remotes.get(host.as_str()).expect("remote retained");
         assert!(!catalog.chat.watching);
         assert_eq!(catalog.chat.retry, Retry::Watch);
+        assert_eq!(bodies(&catalog.chat.history), expected(["1", "2", "3"]));
         assert_eq!(
             catalog
                 .chat

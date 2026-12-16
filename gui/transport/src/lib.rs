@@ -1574,22 +1574,43 @@ async fn read_native_response(
     wire::decode_response_owned(payload)
 }
 
+#[derive(Debug)]
+struct NativeRejection {
+    failure: Option<bkpr_protocol::RequestFailure>,
+    diagnostic: Option<String>,
+}
+
+impl fmt::Display for NativeRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "native request failed: {:?}",
+            self.diagnostic.as_deref().unwrap_or("no diagnostic")
+        )
+    }
+}
+
+impl std::error::Error for NativeRejection {}
+
 fn native_payload(response: Response) -> Result<Payload> {
     if !response.ok {
-        let error = anyhow::anyhow!(
-            "native request failed: {:?}",
-            response.error.as_deref().unwrap_or("no diagnostic")
+        ensure!(
+            response.result.is_none(),
+            "contradictory native failure receipt"
         );
-        return Err(
-            if matches!(
-                response.failure,
-                Some(bkpr_protocol::RequestFailure::Busy { .. })
-            ) {
-                error
-            } else {
-                error.context(AuthorityChanged("native request was rejected"))
-            },
+        let session_closing = matches!(
+            response.failure,
+            Some(bkpr_protocol::RequestFailure::SessionClosing { .. })
         );
+        let error = anyhow::Error::new(NativeRejection {
+            failure: response.failure,
+            diagnostic: response.error,
+        });
+        return Err(if session_closing {
+            error.context(AuthorityChanged("native session is closing"))
+        } else {
+            error
+        });
     }
     ensure!(
         response.error.is_none() && response.failure.is_none(),

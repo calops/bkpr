@@ -197,7 +197,7 @@ async fn busy_preserves_baseline_idle_and_replacement_semantics() {
         false,
     )
     .await;
-    assert!(error.is::<AuthorityChanged>());
+    assert!(!error.is::<AuthorityChanged>());
     assert_eq!(received, [initial, changed, replacement]);
     assert!(times[1].duration_since(times[0]) >= BUSY_BACKOFF);
     assert!(times[3].duration_since(times[2]) >= BUSY_BACKOFF);
@@ -227,7 +227,7 @@ async fn invalid_projection_cannot_replace_the_last_valid_snapshot() {
 #[tokio::test(start_paused = true)]
 async fn an_untyped_busy_diagnostic_is_not_retried() {
     let (error, received, times) = run(vec![(None, failure(false))], false).await;
-    assert!(error.is::<AuthorityChanged>());
+    assert!(!error.is::<AuthorityChanged>());
     assert!(received.is_empty());
     assert_eq!(times.len(), 1);
 }
