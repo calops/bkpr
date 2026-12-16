@@ -44,7 +44,7 @@ fn dispatch(
             if let Service::Host(host) = service {
                 host.request_shutdown();
             }
-            service.shutdown()?;
+            service.shutdown(true)?;
             Ok(AdminResponse::Stopped {})
         }
     }

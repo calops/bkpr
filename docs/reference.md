@@ -1666,8 +1666,17 @@ closes its dialog. Read-only attachments don't receive role prompts.
 The current `#coordinator` thread is private to the user and the holder.
 Previous tenures are read-only archives visible to the user. A historical
 **Posted as Coordinator** badge records the author's role at posting time;
-it does not show whether the author is still Coordinator. Older backends
-without role support cannot apply these commands or stream member changes.
+it does not show whether the author is still Coordinator.
+
+After an orderly session Stop or daemon shutdown, Bkpr can grant Coordinator
+again when it automatically resumes the same approved native conversation in
+the same workspace. The new tenure gets a new private thread. Clearing or
+replacing the Coordinator cancels any pending restore. Pane exit, explicit
+deletion, and crashes without a completed shutdown checkpoint do not restore
+the assignment.
+
+Older backends without role support cannot apply these commands or stream
+member changes.
 
 In the composer, Ctrl-a/e move to the start/end of the line. Ctrl-w deletes the
 previous word, continuing onto the previous line when the caret is at the line
