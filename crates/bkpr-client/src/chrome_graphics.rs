@@ -465,6 +465,19 @@ impl ChromeGraphics {
                 .place(&self.0, frame, index, base, style, exclusions)
     }
 
+    /// Paint a pane with the shared raised popup material in its existing
+    /// rectangle. Callers exclude native content and captions so only the
+    /// raised frame is decorated; terminal cells and hit geometry are unchanged.
+    pub(crate) fn decorate_raised_pane(
+        &self,
+        frame: &mut Frame,
+        rect: Rect,
+        base: u32,
+        exclusions: &[Rect],
+    ) -> bool {
+        self.decorate_window_in_clipped(frame, rect, true, base, exclusions)
+    }
+
     /// Paint the tiled sections in the native graphics frame, beneath any overlays.
     /// Returns the bitmask of section borders replaced by native materials.
     pub(crate) fn decorate_chat_panes(
@@ -717,6 +730,111 @@ impl ChromeGraphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raised_pane_reuses_shared_material_without_moving_cells_or_content() {
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        let size = Size {
+            cols: 48,
+            rows: 14,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let rect = Rect {
+            x: 5,
+            y: 2,
+            width: 32,
+            height: 9,
+        };
+        let body = Rect {
+            x: 7,
+            y: 3,
+            width: 28,
+            height: 7,
+        };
+        let badge = Rect {
+            x: 6,
+            y: 2,
+            width: 6,
+            height: 1,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        chrome.prepare_panes(size, std::iter::once(rect));
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(chrome.drain().unwrap());
+
+        let mut raised = bkpr_tui_framework::blank(size);
+        bkpr_tui_framework::text(&mut raised, 9, 5, "native terminal content", false);
+        let original = raised.clone();
+        assert!(chrome.decorate_raised_pane(&mut raised, rect, 64, &[body, badge]));
+        assert_eq!(raised.rows, original.rows);
+        assert_eq!(raised.cursor, original.cursor);
+        assert_eq!(raised.images.len(), 1);
+
+        let pixel_bounds = |rect: Rect| {
+            [
+                i64::from(rect.x) * 10,
+                i64::from(rect.y) * 20,
+                i64::from(rect.x + rect.width) * 10,
+                i64::from(rect.y + rect.height) * 20,
+            ]
+        };
+        let bounds = |placement: &bkpr_protocol::Placement| {
+            let left = i64::from(placement.col) * 10 + i64::from(placement.offset_x);
+            let top = i64::from(placement.row) * 20 + i64::from(placement.offset_y);
+            [
+                left,
+                top,
+                left + i64::from(placement.width),
+                top + i64::from(placement.height),
+            ]
+        };
+        let excluded = [pixel_bounds(body), pixel_bounds(badge)];
+        for placement in &raised.placements {
+            let [left, top, right, bottom] = bounds(placement);
+            for [el, et, er, eb] in excluded {
+                assert!(
+                    right <= el || left >= er || bottom <= et || top >= eb,
+                    "raised material covers excluded content or caption: {placement:?}"
+                );
+            }
+        }
+        let pane = pixel_bounds(rect);
+        assert!(
+            raised.placements.iter().any(|placement| {
+                let [left, top, right, bottom] = bounds(placement);
+                left < pane[0] || top < pane[1] || right > pane[2] || bottom > pane[3]
+            }),
+            "raised material should keep its shared popup outer halo"
+        );
+
+        let mut recessed = bkpr_tui_framework::blank(size);
+        assert!(chrome.decorate_pane(&mut recessed, rect, 0, 64, false, &[body, badge]));
+        assert!(!std::sync::Arc::ptr_eq(
+            &raised.images[0],
+            &recessed.images[0]
+        ));
+
+        chrome.set_enabled(false);
+        chrome.prepare(&host, size, &[]);
+        let mut plain = bkpr_tui_framework::blank(size);
+        let plain_original = plain.clone();
+        assert!(!chrome.decorate_raised_pane(&mut plain, rect, 64, &[body, badge]));
+        assert_eq!(plain, plain_original);
+    }
 
     #[test]
     fn usage_popup_renders_the_prepared_shared_guide_chrome() {

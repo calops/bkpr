@@ -8021,23 +8021,37 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let pane_placement_base = 0x10000;
             next_pane_graphics.clear();
             let sidebar_width = app.screen_geometry(size).0.width;
-            for (index, rect) in frames.enumerate() {
-                let exclusions: &[Rect] = if Some(rect) == zoomed_rect {
-                    zoom_cue
-                        .as_ref()
-                        .map(|(band, _)| std::slice::from_ref(band))
-                        .unwrap_or(&[])
+            let mut zoom_exclusion_rects = [Rect::default(); 2];
+            let zoom_exclusions: &[Rect] =
+                if let Some(body) = zoomed_rect.map(|rect| app.pane_content(rect)) {
+                    zoom_exclusion_rects[0] = body;
+                    let count = if let Some((band, _)) = zoom_cue.as_ref() {
+                        zoom_exclusion_rects[1] = *band;
+                        2
+                    } else {
+                        1
+                    };
+                    &zoom_exclusion_rects[..count]
                 } else {
                     &[]
                 };
-                if graphics.decorate_pane(
-                    &mut chrome_surface.frame,
-                    rect,
-                    index,
-                    pane_placement_base + index as u32 * 64,
-                    rect.x == sidebar_width,
-                    exclusions,
-                ) {
+            for (index, rect) in frames.enumerate() {
+                let raised = Some(rect) == zoomed_rect;
+                let exclusions: &[Rect] = if raised { zoom_exclusions } else { &[] };
+                let base = pane_placement_base + index as u32 * 64;
+                let decorated = if raised {
+                    graphics.decorate_raised_pane(&mut chrome_surface.frame, rect, base, exclusions)
+                } else {
+                    graphics.decorate_pane(
+                        &mut chrome_surface.frame,
+                        rect,
+                        index,
+                        base,
+                        rect.x == sidebar_width,
+                        exclusions,
+                    )
+                };
+                if decorated {
                     next_pane_graphics.push(rect);
                 }
             }
