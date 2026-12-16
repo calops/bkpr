@@ -413,7 +413,7 @@ impl Registry {
         authority: ClientAuthority,
         operation: Operation,
         stream: &UnixStream,
-        supports_graphical: bool,
+        reply_support: bkpr_protocol::wire::ReplySupport,
     ) -> Result<Payload> {
         let client = self.client_lease(&authority, &operation, stream)?;
         match operation {
@@ -451,7 +451,8 @@ impl Registry {
                 let reply = self.request_channels(request, &|| {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))
                 })?;
-                if subscribe
+                if reply_support.authority_failure
+                    && subscribe
                     && client.detached()
                     && matches!(
                         &reply,
@@ -478,7 +479,11 @@ impl Registry {
             }
             operation @ (Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }) => {
                 Self::admit_user_client(&client)?;
-                self.request_for_client(Request::new(operation), Some(client), supports_graphical)
+                self.request_for_client(
+                    Request::new(operation),
+                    Some(client),
+                    reply_support.graphical_panes,
+                )
             }
             Operation::Client { .. }
             | Operation::ClientRegister { .. }
@@ -493,9 +498,11 @@ impl Registry {
             | Operation::Agent { .. } => {
                 bail!("operation is not available through a managed client")
             }
-            operation => {
-                self.request_for_client(Request::new(operation), Some(client), supports_graphical)
-            }
+            operation => self.request_for_client(
+                Request::new(operation),
+                Some(client),
+                reply_support.graphical_panes,
+            ),
         }
     }
     fn activate_client(

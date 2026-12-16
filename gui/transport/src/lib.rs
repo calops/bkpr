@@ -1502,18 +1502,27 @@ impl<'a> NativeClient<'a> {
         limit: usize,
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<Response> {
-        let mut stream = open_stream(self.opens).await?.compat();
-        self.request_on(&mut stream, operation, limit, before_write)
-            .await
+        let mut stream = self.start_request(operation, before_write).await?;
+        read_native_response(&mut stream, limit).await
     }
 
-    async fn request_on(
+    async fn start_request(
         &mut self,
-        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
         operation: &Operation,
-        limit: usize,
         before_write: impl FnOnce() -> Result<()>,
-    ) -> Result<Response> {
+    ) -> Result<NativeStream> {
+        let mut stream = open_stream(self.opens).await?.compat();
+        self.write_request_on(&mut stream, operation, before_write)
+            .await?;
+        Ok(stream)
+    }
+
+    async fn write_request_on(
+        &mut self,
+        stream: &mut (impl AsyncWrite + Unpin),
+        operation: &Operation,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         use bkpr_protocol::channels::ChannelRequest;
 
         self.codec.set_authority_failure_support(matches!(
@@ -1524,12 +1533,11 @@ impl<'a> NativeClient<'a> {
                     | ChannelRequest::Subscribe { .. }
             }
         ));
-        native_response(
+        write_native_request(
             stream,
             self.codec
                 .encode_client_request(self.authority, operation)?,
             &mut self.framed,
-            limit,
             before_write,
         )
         .await
@@ -1563,14 +1571,23 @@ async fn native_response(
     limit: usize,
     before_write: impl FnOnce() -> Result<()>,
 ) -> Result<Response> {
+    write_native_request(stream, payload, framed, before_write).await?;
+    read_native_response(stream, limit).await
+}
+
+async fn write_native_request(
+    stream: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+    framed: &mut Vec<u8>,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     framed.clear();
     framed.try_reserve_exact(wire::HEADER_LEN + payload.len())?;
     wire::write_frame(framed, Kind::Request, payload)?;
     before_write()?;
     stream.write_all(framed).await?;
-    stream.flush().await?;
     // Do not half-close a native request: the helper interprets request EOF as cancellation.
-    read_native_response(stream, limit).await
+    stream.flush().await.map_err(Into::into)
 }
 
 async fn read_native_response(
@@ -2017,7 +2034,13 @@ mod tests {
         ] {
             let (mut client_io, mut peer) = tokio::io::duplex(MAX_ACK);
             let (response, support) = tokio::join!(
-                client.request_on(&mut client_io, &operation, MAX_ACK, || Ok(())),
+                async {
+                    client
+                        .write_request_on(&mut client_io, &operation, || Ok(()))
+                        .await
+                        .unwrap();
+                    read_native_response(&mut client_io, MAX_ACK).await
+                },
                 async {
                     let mut header = [0; wire::HEADER_LEN];
                     peer.read_exact(&mut header).await.unwrap();

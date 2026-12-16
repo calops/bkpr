@@ -786,7 +786,7 @@ impl BoundSocket {
                                 Payload::Control(response)
                             }
                             Operation::Client { authority, request: operation } => {
-                                registry.client_request(authority, *operation, &stream, supports_graphical)?
+                                registry.client_request(authority, *operation, &stream, reply_support)?
                             }
                             operation @ Operation::HarnessEvent {
                                 event: bkpr_protocol::CaptureEvent::StatusEnroll { .. }, ..

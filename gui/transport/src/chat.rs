@@ -1,7 +1,7 @@
 use super::{
     AuthorityChanged, Config, HostPin, MAX_ACK, MAX_METADATA, NativeClient, NativeRejection,
     PreparedNative, SessionFence, UserIdentity, control_payload, exchange, native_payload,
-    observer::{native_detached, watch_read_result, watch_registered_with_events},
+    observer::{native_detached, watch_registered_with_events},
     prepare, read_native_response, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,12 +15,14 @@ use bkpr_protocol::{
         PostIntent,
     },
 };
+use futures::FutureExt as _;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     future::Future,
     io::{Read, Seek as _},
     path::Path,
+    pin::{Pin, pin},
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
@@ -180,11 +182,8 @@ pub async fn watch_channel(
         stop,
         &updates,
         async |client, lifetime| {
-            watch_read_result(
-                native_detached(lifetime),
-                observe_channel(client, &selected.id, &updates),
-            )
-            .await
+            let end = pin!(native_detached(lifetime));
+            observe_channel(client, &selected.id, &updates, end).await
         },
     )
     .await
@@ -844,7 +843,7 @@ pub async fn download_attachment(
     deadline: Duration,
 ) -> Result<DownloadedAttachment> {
     use std::io::{Read, Seek};
-    use tokio_util::{compat::FuturesAsyncReadCompatExt as _, io::SyncIoBridge};
+    use tokio_util::io::SyncIoBridge;
 
     let request = ChannelRequest::ReadFile {
         channel_id: channel.id.clone(),
@@ -855,15 +854,10 @@ pub async fn download_attachment(
     let (_, download) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
-            let mut stream = super::open_stream(client.opens).await?.compat();
-            let response = client
-                .request_on(
-                    &mut stream,
-                    &Operation::Channels { request },
-                    MAX_ACK,
-                    || Ok(()),
-                )
+            let mut stream = client
+                .start_request(&Operation::Channels { request }, || Ok(()))
                 .await?;
+            let response = read_native_response(&mut stream, MAX_ACK).await?;
             let ChannelResponse::AttachmentResolved { attachment } =
                 channel_payload(native_payload(response)?)?
             else {
@@ -928,7 +922,7 @@ async fn read_channels(
     let (_, response) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
-            read_channel_operation(client, operation, deadline, async || Ok(())).await
+            read_channel_operation(client, operation, deadline, None).await
         }),
     )
     .await
@@ -960,12 +954,20 @@ fn channel_payload(payload: Payload) -> Result<ChannelResponse> {
     }
 }
 
+type WatchEnd<'a> = Pin<&'a mut (dyn Future<Output = anyhow::Error> + Send)>;
+
 async fn observe_channel(
     client: &mut NativeClient<'_>,
     channel_id: &ChannelId,
     updates: &mpsc::Sender<ChannelUpdate>,
+    end: WatchEnd<'_>,
 ) -> Result<()> {
-    let mut delivery = WatchDelivery::new(updates);
+    let mut delivery = WatchDelivery {
+        updates,
+        end,
+        permit: None,
+        retrying: false,
+    };
     let page = watch_history(
         client,
         &mut delivery,
@@ -976,10 +978,12 @@ async fn observe_channel(
     .await?;
     let mut through = last_post(&page);
     let mut cursor = page.cursor.clone();
-    let mut awaiting_status = false;
+    let mut awaiting_status = delivery.retrying;
     let mut history_has_more = false;
     delivery.send(ChannelUpdate::Snapshot(page)).await?;
-    delivery.mark_current().await?;
+    if !awaiting_status {
+        delivery.mark_current().await?;
+    }
 
     loop {
         let previous = cursor.sequence;
@@ -1061,25 +1065,26 @@ async fn observe_channel(
 
 struct WatchDelivery<'a> {
     updates: &'a mpsc::Sender<ChannelUpdate>,
+    end: WatchEnd<'a>,
     permit: Option<mpsc::Permit<'a, ChannelUpdate>>,
     retrying: bool,
 }
 
-impl<'a> WatchDelivery<'a> {
-    fn new(updates: &'a mpsc::Sender<ChannelUpdate>) -> Self {
-        Self {
-            updates,
-            permit: None,
-            retrying: false,
+impl WatchDelivery<'_> {
+    async fn while_attached<F: Future>(&mut self, work: F) -> Result<F::Output> {
+        tokio::select! {
+            biased;
+            error = self.end.as_mut() => Err(error),
+            result = work => Ok(result),
         }
     }
 
     async fn reserve(&mut self) -> Result<()> {
         if self.permit.is_none() {
+            let updates = self.updates;
             self.permit = Some(
-                self.updates
-                    .reserve()
-                    .await
+                self.while_attached(updates.reserve())
+                    .await?
                     .context("channel observer closed")?,
             );
         }
@@ -1091,20 +1096,38 @@ impl<'a> WatchDelivery<'a> {
         client: &mut NativeClient<'_>,
         operation: &Operation,
     ) -> Result<ChannelResponse> {
-        self.reserve().await?;
-        read_channel_operation(client, operation, CHANNEL_WATCH_IO_TIMEOUT, async || {
-            if !self.retrying {
-                self.send(ChannelUpdate::Retrying).await?;
-                self.retrying = true;
-                self.reserve().await?;
-            }
-            Ok(())
-        })
+        read_channel_operation(client, operation, CHANNEL_WATCH_IO_TIMEOUT, Some(self)).await
+    }
+
+    async fn request(
+        &mut self,
+        client: &mut NativeClient<'_>,
+        operation: &Operation,
+    ) -> Result<Payload> {
+        let mut stream = self
+            .while_attached(client.start_request(operation, || Ok(())))
+            .await??;
+        watch_receipt(
+            self.end.as_mut(),
+            read_native_response(&mut stream, MAX_METADATA),
+        )
         .await
     }
 
+    async fn wait_to_retry(&mut self, delay: Duration) -> Result<()> {
+        if !self.retrying {
+            self.send(ChannelUpdate::Retrying).await?;
+            self.retrying = true;
+        }
+        self.while_attached(tokio::time::sleep(delay)).await
+    }
+
     async fn send(&mut self, update: ChannelUpdate) -> Result<()> {
-        self.reserve().await?;
+        if self.permit.is_some() {
+            self.while_attached(std::future::ready(())).await?;
+        } else {
+            self.reserve().await?;
+        }
         self.permit.take().expect("reserved update").send(update);
         Ok(())
     }
@@ -1116,24 +1139,56 @@ impl<'a> WatchDelivery<'a> {
     }
 }
 
+async fn watch_receipt(
+    end: impl Future<Output = anyhow::Error>,
+    receipt: impl Future<Output = Result<Response>>,
+) -> Result<Payload> {
+    let mut receipt = pin!(receipt);
+    tokio::select! {
+        biased;
+        error = end => {
+            // Only a flushed request's receipt may supply authority evidence here.
+            if !error.is::<AuthorityChanged>()
+                && let Some(Ok(response)) = receipt.as_mut().now_or_never()
+                && let Err(refusal) = native_payload(response)
+                && refusal.is::<AuthorityChanged>()
+            {
+                return Err(refusal);
+            }
+            Err(error)
+        }
+        response = &mut receipt => native_payload(response?),
+    }
+}
+
 async fn read_channel_operation(
     client: &mut NativeClient<'_>,
     operation: &Operation,
     request_timeout: Duration,
-    mut on_busy: impl AsyncFnMut() -> Result<()>,
+    mut delivery: Option<&mut WatchDelivery<'_>>,
 ) -> Result<ChannelResponse> {
     let mut delays = CHANNEL_BUSY_DELAYS.into_iter();
     loop {
-        let result = timeout(request_timeout, client.request(operation, MAX_METADATA))
-            .await
-            .context("foreground SSH channel request deadline expired")?;
+        if let Some(watch) = delivery.as_deref_mut() {
+            watch.reserve().await?;
+        }
+        let result = timeout(request_timeout, async {
+            match delivery.as_deref_mut() {
+                Some(watch) => watch.request(client, operation).await,
+                None => client.request(operation, MAX_METADATA).await,
+            }
+        })
+        .await
+        .context("foreground SSH channel request deadline expired")?;
         match result {
             Err(error) if NativeRejection::is_busy(&error) => {
                 let Some(delay) = delays.next() else {
                     return Err(error);
                 };
-                on_busy().await?;
-                tokio::time::sleep(delay).await;
+                match delivery.as_deref_mut() {
+                    Some(watch) => watch.wait_to_retry(delay).await?,
+                    None => tokio::time::sleep(delay).await,
+                }
             }
             result => return channel_payload(result?),
         }
@@ -1625,7 +1680,10 @@ mod tests {
         channel_script(steps, async |client| {
             let (updates, mut inbox) = mpsc::channel(1);
             let channel_id = ChannelId(WATCH_CHANNEL.into());
-            let observe = async move { observe_channel(client, &channel_id, &updates).await };
+            let observe = async move {
+                let end = pin!(std::future::pending());
+                observe_channel(client, &channel_id, &updates, end).await
+            };
             let receive = async {
                 let mut received = Vec::new();
                 while let Some(update) = inbox.recv().await {
@@ -1664,7 +1722,7 @@ mod tests {
                     client,
                     &subscribe_after(17, MAX_WAIT_MS),
                     CHANNEL_WATCH_IO_TIMEOUT,
-                    async || Ok(()),
+                    None,
                 )
                 .await
                 .unwrap_err()
@@ -1685,9 +1743,9 @@ mod tests {
                 history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
                 history_reply(10, &[5], None),
             ),
-            (subscribe_after(10, MAX_WAIT_MS), busy()),
+            (subscribe_after(10, 0), busy()),
             (
-                subscribe_after(10, MAX_WAIT_MS),
+                subscribe_after(10, 0),
                 read_success(changes(WATCH_CHANNEL, 12, &[], false, Active)),
             ),
             (
@@ -1696,18 +1754,82 @@ mod tests {
             ),
         ])
         .await;
-        let [
-            Retrying,
-            Snapshot(page),
-            Current,
-            Retrying,
-            Current,
-            WatchClosed,
-        ] = received.as_slice()
-        else {
+        let [Retrying, Snapshot(page), Current, WatchClosed] = received.as_slice() else {
             panic!("unexpected watch updates: {received:?}");
         };
         assert_eq!(last_post(page), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_busy_retains_snapshot_without_announcing_a_closed_channel_current() {
+        use ChannelSubscriptionStatus::Closed;
+        let received = watch_script([
+            (history_read(HistoryBound::Latest, MAX_PAGE_LIMIT), busy()),
+            (
+                history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                history_reply(10, &[5], None),
+            ),
+            (
+                subscribe_after(10, 0),
+                read_success(changes(WATCH_CHANNEL, 10, &[], false, Closed)),
+            ),
+        ])
+        .await;
+        assert!(matches!(
+            received.as_slice(),
+            [
+                ChannelUpdate::Retrying,
+                ChannelUpdate::Snapshot(_),
+                ChannelUpdate::Closed
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn lifetime_eof_discards_a_buffered_closed_receipt_but_preserves_typed_retirement() {
+        use bkpr_protocol::{RequestAuthorityLoss, wire};
+        let closed = read_success(changes(
+            WATCH_CHANNEL,
+            4,
+            &[],
+            false,
+            ChannelSubscriptionStatus::Closed,
+        ));
+        let retired = || {
+            read_rejection(Some(RequestFailure::AuthorityChanged {
+                reason: RequestAuthorityLoss::AttachmentRetired,
+            }))
+        };
+        for (response, positive_detach, expected) in [
+            (closed, false, "native watch lifetime closed"),
+            (retired(), false, "native attachment was revoked"),
+            (retired(), true, "native takeover event"),
+        ] {
+            let (mut peer, mut receipt) = tokio::io::duplex(MAX_ACK);
+            let mut codec = wire::Codec::new();
+            let frame = wire::encode_frame(
+                wire::Kind::Response,
+                codec.encode_response(&response).unwrap(),
+            )
+            .unwrap();
+            peer.write_all(&frame).await.unwrap();
+            let end = if positive_detach {
+                AuthorityChanged("native takeover event").into()
+            } else {
+                anyhow::anyhow!("native watch lifetime closed")
+            };
+            let error = watch_receipt(
+                std::future::ready(end),
+                read_native_response(&mut receipt, MAX_ACK),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                error.is::<AuthorityChanged>(),
+                expected != "native watch lifetime closed"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

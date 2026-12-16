@@ -566,9 +566,8 @@ export component WorkspaceChat inherits Rectangle {
         x: (root.width - self.width) / 2; y: rail.y + rail.height + 5px;
         width: min(root.width - 32px, status-items.preferred-width + 20px); height: 32px;
         property <ChatStatus> phase: !root.connected ? ChatStatus.normal
-            : root.can-retry ? ChatStatus.warning
-            : root.busy ? ChatStatus.loading
             : root.error-message != "" ? ChatStatus.warning
+            : root.busy ? ChatStatus.loading
             : root.channel-id == "" ? ChatStatus.normal
             : !root.live ? ChatStatus.offline
             : !root.writable ? ChatStatus.read-only : ChatStatus.normal;
