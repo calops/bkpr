@@ -57,7 +57,7 @@ const FIRST_FILE_VERSION: i64 = 19;
 const STORE_NAME: &str = "channels.sqlite3";
 const MAX_PENDING: usize = 4096;
 const READ_POST: &str = "SELECT summary,body,
-    (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id)
+    CASE WHEN ?3 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
     FROM posts WHERE channel_id=?1 AND id=?2";
 pub(super) const CURRENT_UNREAD_ATTENTION_COUNT_SQL: &str = "(SELECT count(*) FROM posts a WHERE a.channel_id=c.id AND a.attention=1 AND a.sequence>COALESCE(p.through,0))";
 static LIST_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -1823,6 +1823,23 @@ impl Store {
         } else {
             None
         };
+        if !post.attachment_spans.is_empty() {
+            let mut lookup = tx.prepare(
+                "SELECT descriptor FROM channel_attachment_descriptors WHERE channel_id=?1 AND id=?2",
+            )?;
+            for span in &post.attachment_spans {
+                let descriptor: AttachmentDescriptor = lookup
+                    .query_row(params![id.as_ref(), span.attachment_id.as_ref()], |row| {
+                        json(row, 0)
+                    })?;
+                let caption = &post.text[span.start as usize..span.end as usize];
+                ensure!(
+                    caption.starts_with("[Image ")
+                        == (descriptor.kind() == bkpr_protocol::channels::AttachmentKind::Image),
+                    "inline attachment caption does not match the stored file kind"
+                );
+            }
+        }
         let message = MessageSummary {
             id: MessageId(new_id()),
             sequence,
@@ -2328,12 +2345,12 @@ impl Store {
     ) -> Result<ChannelResponse> {
         let sql = if after.is_some() {
             "SELECT summary,body,
-                (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id AND ?5)
+                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
              FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence LIMIT ?4"
         } else {
             "SELECT summary,body,
-                (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id AND ?5)
+                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
              FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence DESC LIMIT ?4"
         };
@@ -2392,7 +2409,11 @@ impl Store {
         supports_attachment_spans: bool,
     ) -> Result<ChannelResponse> {
         let mut statement = self.connection.prepare(READ_POST)?;
-        let mut rows = statement.query(params![id.as_ref(), message_id.as_ref()])?;
+        let mut rows = statement.query(params![
+            id.as_ref(),
+            message_id.as_ref(),
+            supports_attachment_spans
+        ])?;
         let message = self.message(
             id,
             rows.next()?.context("channel message unavailable")?,
@@ -2469,7 +2490,7 @@ impl Store {
         project: impl FnOnce(MessagePage<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         let mut statement = self.connection.prepare(READ_POST)?;
-        let mut rows = statement.query(params![channel_id.as_ref(), message_id.as_ref()])?;
+        let mut rows = statement.query(params![channel_id.as_ref(), message_id.as_ref(), true])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };

@@ -9,12 +9,49 @@ const TABLE_CELL_BUDGET: usize = 2048;
 /// Project a UTF-8 chat body once for the shared timeline. The original body is
 /// not modified, and untrusted markup cannot fetch assets or open links.
 pub fn chat_markdown(body: &str) -> ModelRc<ChatBlock> {
-    ModelRc::new(VecModel::from(blocks(body)))
+    chat_markdown_with_attachments(body, [])
 }
 
-fn blocks(body: &str) -> Vec<ChatBlock> {
+/// Render exact committed caption ranges as bold, underlined native StyledText links.
+/// Link targets must be opaque action keys made of ASCII letters, digits, `.`, `_`, `:`,
+/// or `-`; the caller must authorize each target in the displayed post before acting.
+/// Invalid ranges stay inert. Syntax that would hide a caption is shown literally.
+pub fn chat_markdown_with_attachments<'a>(
+    body: &str,
+    captions: impl IntoIterator<Item = (Range<usize>, &'a str)>,
+) -> ModelRc<ChatBlock> {
+    let mut captions: Vec<_> = captions
+        .into_iter()
+        .filter(|(range, key)| {
+            range.start < range.end
+                && body
+                    .get(range.clone())
+                    .is_some_and(|text| !text.contains(['\r', '\n']))
+                && !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        })
+        .collect();
+    captions.sort_unstable_by_key(|(range, _)| range.start);
+    let mut end = 0;
+    captions.retain(|(range, _)| {
+        if range.start < end {
+            return false;
+        }
+        end = range.end;
+        true
+    });
+    ModelRc::new(VecModel::from(blocks(body, &captions)))
+}
+
+type Caption<'a> = (Range<usize>, &'a str);
+
+const INLINE_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
+
+fn blocks(body: &str, captions: &[Caption<'_>]) -> Vec<ChatBlock> {
     let mut result = Vec::new();
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
+    let options = INLINE_OPTIONS | Options::ENABLE_TABLES;
     let mut events = Parser::new_ext(body, options).into_offset_iter();
     let mut table_cells_left = TABLE_CELL_BUDGET;
     let mut end = 0;
@@ -22,21 +59,27 @@ fn blocks(body: &str) -> Vec<ChatBlock> {
         let gap = blank_lines(&body[end..outer.start.max(end)]);
         end = outer.end.max(end);
         let block = match event {
-            Event::Start(Tag::Table(alignments)) => {
-                table(body, &mut events, &alignments, &mut table_cells_left).map_or_else(
-                    || ChatBlock {
-                        text: StyledText::from_plain_text(&body[outer]),
-                        ..ChatBlock::default()
-                    },
-                    |rows| ChatBlock {
-                        kind: ChatBlockKind::Table,
-                        table_rows: ModelRc::new(VecModel::from(rows)),
-                        ..ChatBlock::default()
-                    },
-                )
-            }
+            Event::Start(Tag::Table(alignments)) => table(
+                body,
+                &mut events,
+                &alignments,
+                &mut table_cells_left,
+                captions,
+            )
+            .map_or_else(
+                || ChatBlock {
+                    text: literal_fragment(body, outer, captions),
+                    ..ChatBlock::default()
+                },
+                |rows| ChatBlock {
+                    kind: ChatBlockKind::Table,
+                    table_rows: ModelRc::new(VecModel::from(rows)),
+                    ..ChatBlock::default()
+                },
+            ),
             Event::Start(tag) => {
                 let mut code = String::new();
+                let mut code_captions = Vec::new();
                 let mut inner: Option<Range<usize>> = None;
                 let mut depth = 1;
                 for (event, range) in events.by_ref() {
@@ -49,6 +92,18 @@ fn blocks(body: &str) -> Vec<ChatBlock> {
                             }
                         }
                         Event::Text(text) if matches!(tag, Tag::CodeBlock(_)) => {
+                            for (span, key) in captions {
+                                if range.start <= span.start && span.end <= range.end {
+                                    let start = span.start - range.start;
+                                    let end = start + span.len();
+                                    if text.get(start..end) == body.get(span.clone()) {
+                                        code_captions.push((
+                                            code.len() + start..code.len() + end,
+                                            Some(*key),
+                                        ));
+                                    }
+                                }
+                            }
                             code.push_str(&text);
                         }
                         _ => {}
@@ -60,26 +115,35 @@ fn blocks(body: &str) -> Vec<ChatBlock> {
                         inner = Some(range);
                     }
                 }
-                let raw = &body[outer];
                 match tag {
                     Tag::Heading { level, .. } => ChatBlock {
                         kind: ChatBlockKind::Heading,
                         level: level as i32,
-                        text: styled(inner.map_or("", |range| &body[range])),
+                        text: inner.map_or_else(StyledText::default, |range| {
+                            styled_fragment(body, range, captions, InlineSyntax::Plain)
+                        }),
                         ..ChatBlock::default()
                     },
-                    Tag::CodeBlock(_) => ChatBlock {
-                        kind: ChatBlockKind::Code,
-                        text: StyledText::from_plain_text(code.strip_suffix('\n').unwrap_or(&code)),
-                        ..ChatBlock::default()
-                    },
+                    Tag::CodeBlock(_) => {
+                        let code = code.strip_suffix('\n').unwrap_or(&code);
+                        let text = if code_captions.len() < captions_in(&outer, captions).count() {
+                            literal_fragment(body, outer, captions)
+                        } else {
+                            literal_edited(code, &code_captions, captions)
+                        };
+                        ChatBlock {
+                            kind: ChatBlockKind::Code,
+                            text,
+                            ..ChatBlock::default()
+                        }
+                    }
                     Tag::BlockQuote(_) => ChatBlock {
                         kind: ChatBlockKind::Quote,
-                        text: styled(&quote_body(raw)),
+                        text: styled_fragment(body, outer, captions, InlineSyntax::Quote),
                         ..ChatBlock::default()
                     },
                     _ => ChatBlock {
-                        text: styled(raw.trim_end_matches(['\r', '\n'])),
+                        text: styled_fragment(body, outer, captions, InlineSyntax::Plain),
                         ..ChatBlock::default()
                     },
                 }
@@ -89,7 +153,7 @@ fn blocks(body: &str) -> Vec<ChatBlock> {
                 ..ChatBlock::default()
             },
             _ => ChatBlock {
-                text: StyledText::from_plain_text(&body[outer]),
+                text: literal_fragment(body, outer, captions),
                 ..ChatBlock::default()
             },
         };
@@ -106,6 +170,7 @@ fn table<'a>(
     events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>,
     alignments: &[Alignment],
     cells_left: &mut usize,
+    captions: &[Caption<'_>],
 ) -> Option<Vec<ChatTableRow>> {
     let mut rows = Vec::new();
     let mut cells = Vec::new();
@@ -124,14 +189,7 @@ fn table<'a>(
                     Some(Alignment::Right) => ChatTableAlignment::Right,
                     _ => ChatTableAlignment::Left,
                 };
-                let source = body[range].trim();
-                // In GFM, a pipe escaped to keep it inside a cell loses the backslash
-                // even in a code span. Standalone CommonMark only unescapes it outside code.
-                let text = if source.contains("\\|") {
-                    styled(&source.replace("\\|", "|"))
-                } else {
-                    styled(source)
-                };
+                let text = styled_fragment(body, range, captions, InlineSyntax::TableCell);
                 cells.push(ChatTableCell { text, alignment });
             }
             Event::End(TagEnd::TableHead | TagEnd::TableRow) if !cut_off => {
@@ -149,20 +207,236 @@ fn styled(source: &str) -> StyledText {
     StyledText::from_markdown(source).unwrap_or_else(|_| StyledText::from_plain_text(source))
 }
 
-fn quote_body(source: &str) -> Cow<'_, str> {
-    fn unquote(line: &str) -> &str {
-        line.trim_start_matches(' ')
-            .strip_prefix('>')
-            .map_or(line, |line| line.strip_prefix(' ').unwrap_or(line))
+#[derive(Clone, Copy)]
+enum InlineSyntax {
+    Plain,
+    Quote,
+    TableCell,
+}
+
+impl InlineSyntax {
+    fn normalize(self, source: &str) -> Cow<'_, str> {
+        match self {
+            Self::Plain => source.trim_end_matches(['\r', '\n']).into(),
+            Self::Quote if !source.contains('\n') => unquote(source).into(),
+            Self::Quote => {
+                let mut result = String::with_capacity(source.len());
+                for line in source.split_inclusive('\n') {
+                    result.push_str(unquote(line));
+                }
+                result.into()
+            }
+            // In GFM, the pipe escape is removed even inside a code span.
+            Self::TableCell if source.contains("\\|") => source.replace("\\|", "|").into(),
+            Self::TableCell => source.into(),
+        }
     }
-    if !source.contains('\n') {
-        return unquote(source).into();
+
+    fn inline_offset(self, prefix: &str) -> usize {
+        match self {
+            Self::Plain => prefix.len(),
+            Self::Quote => prefix
+                .split_inclusive('\n')
+                .map(|line| unquote(line).len())
+                .sum(),
+            Self::TableCell => prefix.len() - prefix.matches("\\|").count(),
+        }
     }
-    let mut result = String::with_capacity(source.len());
-    for line in source.split_inclusive('\n') {
-        result.push_str(unquote(line));
+}
+
+fn unquote(line: &str) -> &str {
+    line.trim_start_matches(' ')
+        .strip_prefix('>')
+        .map_or(line, |line| line.strip_prefix(' ').unwrap_or(line))
+}
+
+fn captions_in<'a>(
+    outer: &Range<usize>,
+    captions: &'a [Caption<'a>],
+) -> impl Iterator<Item = &'a Caption<'a>> + Clone {
+    captions
+        .iter()
+        .filter(move |(range, _)| outer.start <= range.start && range.end <= outer.end)
+}
+
+fn literal_fragment(body: &str, range: Range<usize>, captions: &[Caption<'_>]) -> StyledText {
+    let source = &body[range.clone()];
+    let edits: Vec<_> = captions_in(&range, captions)
+        .map(|(span, key)| (span.start - range.start..span.end - range.start, Some(*key)))
+        .collect();
+    literal_edited(source, &edits, captions)
+}
+
+fn literal_edited(
+    source: &str,
+    edits: &[(Range<usize>, Option<&str>)],
+    captions: &[Caption<'_>],
+) -> StyledText {
+    if !edits.is_empty()
+        && let Some(text) = styled_edited(source, edits, captions, true)
+    {
+        return text;
     }
-    result.into()
+    StyledText::from_plain_text(source)
+}
+
+fn styled_fragment(
+    body: &str,
+    range: Range<usize>,
+    captions: &[Caption<'_>],
+    syntax: InlineSyntax,
+) -> StyledText {
+    let fragment = &body[range.clone()];
+    let (source, start) = match syntax {
+        InlineSyntax::TableCell => {
+            let left_trimmed = fragment.trim_start();
+            (
+                left_trimmed.trim_end(),
+                range.start + fragment.len() - left_trimmed.len(),
+            )
+        }
+        _ => (fragment, range.start),
+    };
+    let inner = start..start + source.len();
+    let normalized = syntax.normalize(source);
+    if captions.is_empty() {
+        return styled(&normalized);
+    }
+
+    let exact = captions_in(&inner, captions);
+    let committed: Vec<_> = exact
+        .clone()
+        .filter_map(|(range, key)| {
+            let at = syntax.inline_offset(&body[start..range.start]);
+            let span = at..at + range.len();
+            (normalized.get(span.clone()) == body.get(range.clone())).then_some((span, *key))
+        })
+        .collect();
+    if committed.len() != exact.count() {
+        return literal_fragment(body, inner, captions);
+    }
+    if committed.is_empty() && !normalized.contains(['[', '<']) {
+        return styled(&normalized);
+    }
+    let mut candidates: Vec<_> = committed
+        .iter()
+        .map(|(span, key)| (span.clone(), *key, span.start))
+        .collect();
+    let mut edits = Vec::new();
+    for (event, range) in Parser::new_ext(&normalized, INLINE_OPTIONS).into_offset_iter() {
+        let protected = match event {
+            Event::Text(_) => {
+                for (caption, _, covered) in &mut candidates {
+                    if range.start <= *covered && *covered < range.end {
+                        *covered = range.end.min(caption.end);
+                    }
+                }
+                false
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if has_target(captions, &dest_url) {
+                    edits.push((range.clone(), None));
+                }
+                true
+            }
+            Event::Start(Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock) => true,
+            _ => false,
+        };
+        if protected {
+            candidates.retain(|(span, _, _)| span.end <= range.start || range.end <= span.start);
+        }
+    }
+    candidates.retain(|(range, _, covered)| range.end == *covered);
+    if committed.len() != candidates.len() {
+        let edits = committed
+            .into_iter()
+            .map(|(span, key)| (span, Some(key)))
+            .collect::<Vec<_>>();
+        return literal_edited(&normalized, &edits, captions);
+    }
+    edits.extend(
+        candidates
+            .into_iter()
+            .map(|(range, key, _)| (range, Some(key))),
+    );
+    if edits.is_empty() {
+        return styled(&normalized);
+    }
+    edits.sort_unstable_by_key(|(range, _)| range.start);
+    styled_edited(&normalized, &edits, captions, false).unwrap_or_else(|| {
+        edits.retain(|(_, key)| key.is_some());
+        literal_edited(&normalized, &edits, captions)
+    })
+}
+
+fn has_target(captions: &[Caption<'_>], target: &str) -> bool {
+    captions.iter().any(|(_, key)| *key == target)
+}
+
+fn styled_edited(
+    source: &str,
+    edits: &[(Range<usize>, Option<&str>)],
+    captions: &[Caption<'_>],
+    literal: bool,
+) -> Option<StyledText> {
+    let mut markdown = String::with_capacity(source.len());
+    let push_source = |output: &mut String, text| {
+        if literal {
+            push_literal(output, text);
+        } else {
+            output.push_str(text);
+        }
+    };
+    let mut generated = Vec::new();
+    let mut end = 0;
+    for (range, key) in edits {
+        push_source(&mut markdown, source.get(end..range.start)?);
+        if let Some(key) = key {
+            markdown.push_str("<u>");
+            let start = markdown.len();
+            markdown.push_str("[**");
+            push_literal(&mut markdown, source.get(range.clone())?);
+            markdown.push_str("**](<");
+            markdown.push_str(key);
+            markdown.push_str(">)");
+            generated.push((start..markdown.len(), *key));
+            markdown.push_str("</u>");
+        } else {
+            push_literal(&mut markdown, source.get(range.clone())?);
+        }
+        end = range.end;
+    }
+    push_source(&mut markdown, &source[end..]);
+
+    // Slint uses the same CommonMark options. Prove that every recognized action
+    // link comes from a replacement rather than from authored text or a reference.
+    let mut count = 0;
+    for (event, range) in Parser::new_ext(&markdown, INLINE_OPTIONS).into_offset_iter() {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event
+            && has_target(captions, &dest_url)
+        {
+            if !generated
+                .iter()
+                .any(|(span, key)| span == &range && *key == dest_url.as_ref())
+            {
+                return None;
+            }
+            count += 1;
+        }
+    }
+    if count != generated.len() {
+        return None;
+    }
+    StyledText::from_markdown(&markdown).ok()
+}
+
+fn push_literal(markdown: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch.is_ascii_punctuation() {
+            markdown.push('\\');
+        }
+        markdown.push(ch);
+    }
 }
 
 fn blank_lines(gap: &str) -> i32 {
@@ -176,9 +450,137 @@ mod tests {
     use slint::Model as _;
 
     #[test]
+    fn styles_only_the_exact_committed_utf8_span() {
+        let body = "**Café** [File 1] then [File 1], *done*.";
+        let start = body.rfind("[File 1]").unwrap();
+        let rendered =
+            chat_markdown_with_attachments(body, [(start..start + 8, "bkpr-inline:m:0")]);
+        let actual = rendered.row_data(0).unwrap().text;
+        let expected = StyledText::from_markdown(
+            r"**Café** [File 1] then <u>[**\[File 1\]**](<bkpr-inline:m:0>)</u>, *done*.",
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert_ne!(actual, styled(body));
+    }
+
+    #[test]
+    fn authored_urls_cannot_impersonate_committed_targets_elsewhere_in_the_post() {
+        let body = "**See** [fake][action] and [web](https://example.test).\n\n[action]: <bkpr-inline:m:0>\n\nThen [File 1].";
+        // Definitions that are outside a projected block already stay unresolved.
+        let inline = "**See** [fake](<bkpr-inline:m&#58;0>) and [web](https://example.test).";
+        for body in [body.to_owned(), format!("{inline}\n\nThen [File 1].")] {
+            let start = body.rfind("[File 1]").unwrap();
+            let rendered =
+                chat_markdown_with_attachments(&body, [(start..start + 8, "bkpr-inline:m:0")]);
+            let expected = if body.starts_with(inline) {
+                r"**See** \[fake\]\(\<bkpr\-inline\:m\&\#58\;0\>\) and [web](https://example.test)."
+            } else {
+                "**See** [fake][action] and [web](https://example.test)."
+            };
+            assert_eq!(rendered.row_data(0).unwrap().text, styled(expected));
+            assert_eq!(
+                rendered.row_data(1).unwrap().text,
+                StyledText::from_markdown(r"Then <u>[**\[File 1\]**](<bkpr-inline:m:0>)</u>.")
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn forged_and_authentic_links_in_one_paragraph_do_not_share_a_target() {
+        let body = "<bkpr-inline:m:0> *before* [File 1]";
+        let start = body.find("[File 1]").unwrap();
+        let actual = chat_markdown_with_attachments(body, [(start..start + 8, "bkpr-inline:m:0")]);
+        assert_eq!(
+            actual.row_data(0).unwrap().text,
+            StyledText::from_markdown(
+                r"\<bkpr\-inline\:m\:0\> *before* <u>[**\[File 1\]**](<bkpr-inline:m:0>)</u>",
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn unsupported_markup_falls_back_to_literal_text_around_committed_caption() {
+        let body = "<mark>Text</mark> [Image 1]";
+        let start = body.find("[Image 1]").unwrap();
+        let actual = chat_markdown_with_attachments(body, [(start..start + 9, "bkpr-inline:m:0")]);
+        assert_eq!(
+            actual.row_data(0).unwrap().text,
+            StyledText::from_markdown(
+                r"\<mark\>Text\<\/mark\> <u>[**\[Image 1\]**](<bkpr-inline:m:0>)</u>"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn hidden_literal_caption_does_not_turn_authored_link_into_an_action() {
+        let body = "[authored](https://example.test \"[File 1]\")\n\n```txt\ncafé [File 2]\n```";
+        let captions = ["[File 1]", "[File 2]"]
+            .into_iter()
+            .zip(["one", "two"])
+            .map(|(caption, key)| {
+                let at = body.find(caption).unwrap();
+                (at..at + caption.len(), key)
+            });
+        let rendered = chat_markdown_with_attachments(body, captions);
+        assert_eq!(
+            rendered.row_data(0).unwrap().text,
+            StyledText::from_markdown(
+                r#"\[authored\]\(https\:\/\/example\.test \"<u>[**\[File 1\]**](<one>)</u>\"\)"#
+            )
+            .unwrap()
+        );
+        let code = rendered.row_data(1).unwrap();
+        assert_eq!(code.kind, ChatBlockKind::Code);
+        assert_eq!(
+            code.text,
+            StyledText::from_markdown(r"café <u>[**\[File 2\]**](<two>)</u>").unwrap()
+        );
+    }
+
+    #[test]
+    fn keeps_offsets_through_quote_table_and_inline_code() {
+        let body = "# Header [File 1]\n\n> Quote\n> next [File 2]\n\n| Code | Attachment |\n| --- | --- |\n| `a\\|b` | [File 3] |\n\n`literal [File 4]`";
+        let captions = ["[File 1]", "[File 2]", "[File 3]", "[File 4]"]
+            .into_iter()
+            .zip(["one", "two", "three", "four"])
+            .map(|(caption, key)| {
+                let start = body.find(caption).unwrap();
+                (start..start + caption.len(), key)
+            });
+        let rendered = chat_markdown_with_attachments(body, captions);
+        assert_eq!(
+            rendered.row_data(0).unwrap().text,
+            StyledText::from_markdown(r"Header <u>[**\[File 1\]**](<one>)</u>").unwrap()
+        );
+        assert_eq!(
+            rendered.row_data(1).unwrap().text,
+            StyledText::from_markdown("Quote\nnext <u>[**\\[File 2\\]**](<two>)</u>\n").unwrap()
+        );
+        let row = rendered
+            .row_data(2)
+            .unwrap()
+            .table_rows
+            .row_data(1)
+            .unwrap();
+        assert_eq!(row.cells.row_data(0).unwrap().text, styled("`a|b`"));
+        assert_eq!(
+            row.cells.row_data(1).unwrap().text,
+            StyledText::from_markdown(r"<u>[**\[File 3\]**](<three>)</u>").unwrap()
+        );
+        assert_eq!(
+            rendered.row_data(3).unwrap().text,
+            StyledText::from_markdown(r"\`literal <u>[**\[File 4\]**](<four>)</u>\`").unwrap()
+        );
+    }
+
+    #[test]
     fn table_cells_preserve_inline_style_alignment_and_padding() {
         let body = "Before\n\n| Name | Result | Count |\n| :--- | :---: | ---: |\n| **A** | `x\\|y` | 32 |\n| B |\n\nAfter";
-        let rendered = blocks(body);
+        let rendered = blocks(body, &[]);
         assert_eq!(rendered.len(), 3);
         assert_eq!(rendered[1].kind, ChatBlockKind::Table);
         assert_eq!(rendered[1].blank_lines, 1);
@@ -203,7 +605,7 @@ mod tests {
     fn an_over_budget_table_keeps_its_source_and_does_not_consume_the_next_paragraph() {
         let row = "| value |\n";
         let table = format!("| name |\n| --- |\n{}", row.repeat(TABLE_CELL_BUDGET));
-        let rendered = blocks(&format!("{table}\nAfter"));
+        let rendered = blocks(&format!("{table}\nAfter"), &[]);
         assert_eq!(rendered[0].kind, ChatBlockKind::Prose);
         assert_eq!(rendered[0].text, StyledText::from_plain_text(&table));
         assert_eq!(rendered[1].text, styled("After"));
@@ -212,7 +614,7 @@ mod tests {
     #[test]
     fn projects_headings_and_preserves_blank_lines_and_code() {
         let body = "# **Outcome**\n\nFirst paragraph.\n\n\nSecond paragraph.\n\n```sh\n  echo '**not bold**'\n\n  true\n```\n";
-        let blocks = blocks(body);
+        let blocks = blocks(body, &[]);
         assert_eq!(blocks[0].kind, ChatBlockKind::Heading);
         assert_eq!(blocks[0].text, styled("**Outcome**"));
         assert_eq!(blocks[1].blank_lines, 1);

@@ -48,6 +48,7 @@ pub(super) struct DraftAttachment {
 
 pub(super) struct Draft {
     pub(super) id: uuid::Uuid,
+    pub(super) revision: u64,
     pub(super) files: Vec<DraftAttachment>,
     pub(super) staging: Option<usize>,
     pub input: TextInput,
@@ -62,6 +63,7 @@ impl Default for Draft {
     fn default() -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
+            revision: 0,
             files: Vec::new(),
             staging: None,
             input: TextInput::multiline(MAX_POST_BYTES),
@@ -125,19 +127,26 @@ impl Draft {
     }
 
     pub(super) fn paste(&mut self, text: &str) {
-        if text.len() <= 2 * MAX_POST_BYTES && text.contains('\r') {
-            // Xterm sends CR for selection line breaks, even in bracketed paste.
-            let mut parts = text.split('\r');
-            let mut normalized = String::with_capacity(text.len());
-            normalized.push_str(parts.next().unwrap_or_default());
-            for part in parts {
-                normalized.push('\n');
-                normalized.push_str(part.strip_prefix('\n').unwrap_or(part));
-            }
-            self.insert(&normalized, false);
-        } else {
-            self.insert(text, false);
+        self.insert(&paste_text(text), false);
+    }
+
+    pub(super) fn paste_at_anchor(&mut self, text: &str) -> bool {
+        let Some(at) = self.staging else {
+            return false;
+        };
+        self.insert_anchored(at, &paste_text(text)).is_some()
+    }
+
+    fn insert_anchored(&mut self, at: usize, text: &str) -> Option<Range<usize>> {
+        let cursor = self.input.cursor;
+        let inserted = self.input.replace_range(at..at, text)?;
+        if cursor != at {
+            self.input.cursor = cursor + if cursor > at { inserted.len() } else { 0 };
         }
+        self.splice(at..at, inserted.len());
+        self.completion = None;
+        self.error = None;
+        Some(inserted)
     }
 
     pub(super) fn insert(&mut self, value: &str, typed: bool) -> bool {
@@ -217,6 +226,7 @@ impl Draft {
     }
 
     fn splice(&mut self, removed: Range<usize>, inserted: usize) {
+        self.revision = self.revision.wrapping_add(1);
         let delta = inserted as isize - removed.len() as isize;
         let remap = |bytes: &mut Range<usize>| {
             if bytes.end <= removed.start {
@@ -244,7 +254,8 @@ impl Draft {
             }
         }
         if let Some(anchor) = &mut self.staging {
-            *anchor = if *anchor >= removed.end {
+            // Typing exactly at the pending paste/drop point belongs after it.
+            *anchor = if removed.end <= *anchor && removed.start < *anchor {
                 anchor.saturating_add_signed(delta)
             } else {
                 (*anchor).min(removed.start)
@@ -296,36 +307,50 @@ impl Draft {
         if staged.is_empty() {
             return Ok(());
         }
-        let cursor = self.input.cursor;
-        let Some(inserted) = self.input.replace_range(at..at, &text) else {
-            return Err("Not enough space in the message to insert the attachment");
-        };
-        self.splice(at..at, inserted.len());
-        self.input.cursor = cursor + if cursor >= at { inserted.len() } else { 0 };
+        let caret_at_anchor = self.input.cursor == at;
+        let inserted = self
+            .insert_anchored(at, &text)
+            .ok_or("Not enough space in the message to insert the attachment")?;
+        if caret_at_anchor {
+            self.input.cursor = inserted.end;
+        }
         self.files.extend(staged);
-        self.completion = None;
-        self.error = None;
         Ok(())
     }
 
-    fn units(&self) -> impl Iterator<Item = (usize, &str)> {
+    fn units(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &str)> {
         let text = &self.input.value;
-        let mut offset = 0;
+        let mut offsets = [0; MAX_ATTACHMENTS];
+        let mut count = 0;
+        for (slot, file) in self.files.iter().enumerate() {
+            if range.start <= file.bytes.start && file.bytes.end <= range.end {
+                offsets[count] = slot;
+                count += 1;
+            }
+        }
+        offsets[..count].sort_unstable_by_key(|&slot| self.files[slot].bytes.start);
+        let mut index = 0;
+        let mut byte = range.start;
+        let mut gap_start = byte;
+        let mut gap = "".grapheme_indices(true);
         std::iter::from_fn(move || {
-            let next = self
-                .files
-                .iter()
-                .filter(|file| file.bytes.start >= offset)
-                .min_by_key(|file| file.bytes.start);
-            let unit = if let Some(file) = next.filter(|file| file.bytes.start == offset) {
-                &text[file.bytes.clone()]
-            } else {
-                let end = next.map_or(text.len(), |file| file.bytes.start);
-                text[offset..end].graphemes(true).next()?
-            };
-            let start = offset;
-            offset += unit.len();
-            Some((start, unit))
+            loop {
+                if let Some((offset, glyph)) = gap.next() {
+                    return Some((gap_start + offset, glyph));
+                }
+                if byte == range.end {
+                    return None;
+                }
+                let atom = (index < count).then(|| &self.files[offsets[index]].bytes);
+                if let Some(atom) = atom.filter(|atom| atom.start == byte) {
+                    index += 1;
+                    byte = atom.end;
+                    return Some((atom.start, &text[atom.clone()]));
+                }
+                gap_start = byte;
+                byte = atom.map_or(range.end, |atom| atom.start);
+                gap = text[gap_start..byte].grapheme_indices(true);
+            }
         })
     }
 
@@ -601,7 +626,7 @@ impl Draft {
         }
         let mut lines = 1usize;
         let mut width = 0usize;
-        for (_, value) in self.units() {
+        for (_, value) in self.units(0..self.input.value.len()) {
             if value == "\n" {
                 lines += 1;
                 if lines > maximum {
@@ -628,7 +653,7 @@ impl Draft {
         let mut lines = Vec::new();
         let mut start = 0;
         let mut width = 0;
-        for (index, value) in self.units() {
+        for (index, value) in self.units(0..self.input.value.len()) {
             if value == "\n" {
                 lines.push(start..index);
                 start = index + 1;
@@ -650,6 +675,14 @@ impl Draft {
         (lines, line)
     }
 
+    pub(super) fn minimum_wrap(&self) -> u16 {
+        self.files
+            .iter()
+            .map(|file| file.bytes.len() as u16)
+            .max()
+            .unwrap_or_else(|| if self.has_wide_grapheme() { 2 } else { 1 })
+    }
+
     /// Whether any non-newline grapheme occupies more than one terminal cell.
     pub(super) fn has_wide_grapheme(&self) -> bool {
         self.input
@@ -663,7 +696,7 @@ impl Draft {
         let mut lines = 1usize;
         let mut caret_line = 0usize;
         let mut width = 0usize;
-        for (index, value) in self.units() {
+        for (index, value) in self.units(0..self.input.value.len()) {
             if value == "\n" {
                 lines += 1;
                 if index < caret {
@@ -702,30 +735,24 @@ impl Draft {
         let target = &lines[index];
         let mut cells = text_width(&self.input.value[lines[current].start..self.input.cursor]);
         let mut cursor = target.start;
-        for grapheme in self.input.value[target.clone()].graphemes(true) {
-            let width = text_width(grapheme);
+        let mut last = cursor;
+        for (at, unit) in self.units(target.clone()) {
+            let width = text_width(unit);
             if cells < width {
                 break;
             }
             cells -= width;
-            cursor += grapheme.len();
+            last = at;
+            cursor = at + unit.len();
         }
-        if cursor >= target.end
+        if cursor == target.end
             && lines
                 .get(index + 1)
                 .is_some_and(|next| next.start == target.end)
         {
-            cursor = target.start
-                + self.input.value[target.clone()]
-                    .grapheme_indices(true)
-                    .next_back()
-                    .map_or(0, |(offset, _)| offset);
+            cursor = last;
         }
-        self.input.cursor = self
-            .files
-            .iter()
-            .find(|file| file.bytes.start < cursor && cursor < file.bytes.end)
-            .map_or(cursor, |file| file.bytes.start);
+        self.input.cursor = cursor;
         self.completion = None;
     }
 
@@ -773,6 +800,21 @@ impl Draft {
             (start < end).then_some(start..end)
         })
     }
+}
+
+fn paste_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() > 2 * MAX_POST_BYTES || !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // Xterm sends CR for selection line breaks, even in bracketed paste.
+    let mut parts = text.split('\r');
+    let mut normalized = String::with_capacity(text.len());
+    normalized.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        normalized.push('\n');
+        normalized.push_str(part.strip_prefix('\n').unwrap_or(part));
+    }
+    std::borrow::Cow::Owned(normalized)
 }
 
 // Outer None means ordinary chat; inner None is a reserved command with invalid syntax.

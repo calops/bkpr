@@ -740,7 +740,7 @@ export component AppWindow inherits PhoneWindow {
                 attachment-label: root.draft-attachments[root.thread-index];
                 back => { root.request-back(); }
                 select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
-                edit-draft(text) => {
+                edit-draft(text, old-anchor, old-caret, new-anchor, new-caret) => {
                     root.edit-draft(root.selected-workspace, root.channel, text);
                     return text;
                 }
@@ -997,10 +997,9 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> chat-can-send;
     in property <bool> chat-attachments-supported;
     in property <bool> chat-can-attach;
-    in property <string> chat-attachment-label;
-    in property <bool> chat-attachment-ready;
+    out property <int> chat-caret-byte-offset: connected-chat.caret-byte-offset;
+    out property <int> chat-anchor-byte-offset: connected-chat.anchor-byte-offset;
     callback attach-chat();
-    callback clear-chat-attachment();
     callback attachment-picked(string, string, string, string, int);
     in property <bool> native-focus-commits-preedit;
     in property <bool> chat-can-discard;
@@ -1014,9 +1013,9 @@ export component ForegroundPane inherits PhoneWindow {
     callback save-attachment(string, string, string);
     callback read-page(int);
     callback retry-chat();
-    callback edit-chat-draft(string, string) -> string;
-    callback restore-chat-draft(string);
-    restore-chat-draft(text) => { connected-chat.replace-draft(text); }
+    callback edit-chat-draft(string, string, int, int, int, int) -> string;
+    callback restore-chat-draft(string, int, int);
+    restore-chat-draft(text, anchor, caret) => { connected-chat.replace-draft(text, anchor, caret); }
     callback submit-chat-post(string);
     callback discard-chat-draft(string);
     callback restore-chat-anchor(length, bool);
@@ -1305,7 +1304,7 @@ export component ForegroundPane inherits PhoneWindow {
                     can-submit: self.editor-enabled && (!self.composing || root.native-focus-commits-preedit);
                     relinquish-focus => { root.focus-navigation(); }
                     submit => {
-                        if (root.software-composer && root.terminal-submit(self.text)) { self.text = ""; }
+                        if (root.software-composer && root.terminal-submit(self.text)) { self.replace-text("", 0, 0); }
                     }
                 }
             }
@@ -1326,10 +1325,7 @@ export component ForegroundPane inherits PhoneWindow {
             can-send: root.chat-can-send;
             attachments-supported: root.chat-attachments-supported;
             can-attach: root.chat-can-attach;
-            attachment-label: root.chat-attachment-label;
-            attachment-ready: root.chat-attachment-ready;
             attach => { root.attach-chat(); }
-            clear-attachment => { root.clear-chat-attachment(); }
             can-discard: root.chat-can-discard; post-status: root.chat-post-status;
             session-name: root.chat-session; workspace-name: root.chat-workspace;
             channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;
@@ -1344,7 +1340,9 @@ export component ForegroundPane inherits PhoneWindow {
             preview-attachment(post, id) => { root.preview-attachment(root.chat-channel-id, post, id); }
             back => { root.request-back(); }
             select-channel(index) => { root.choose-chat-channel(self.channels[index].id); }
-            edit-draft(text) => { return root.edit-chat-draft(root.chat-channel-id, text); }
+            edit-draft(text, old-anchor, old-caret, new-anchor, new-caret) => {
+                return root.edit-chat-draft(root.chat-channel-id, text, old-anchor, old-caret, new-anchor, new-caret);
+            }
             post(text) => { root.submit-chat-post(root.chat-channel-id); }
             discard-draft => { root.discard-chat-draft(root.chat-channel-id); }
             channels-action => { root.page-chat-channels(); }

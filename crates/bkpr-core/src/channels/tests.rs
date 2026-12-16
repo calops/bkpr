@@ -433,9 +433,43 @@ fn messages(channel: &ChannelId, before: Option<u64>, limit: u16) -> ChannelRequ
 }
 
 #[test]
-fn positioned_attachment_is_committed_and_projected_only_to_opted_in_readers() {
+fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
     let f = Fixture::new();
     let channel = f.wide(quiet());
+    let old_text = "retained plain 東京";
+    let old_request = send(
+        &channel,
+        ChannelPost {
+            text: old_text.into(),
+            ..post("before-spans")
+        },
+    );
+    let old_receipt = f.as_actor(&f.a, old_request.clone()).unwrap();
+    let old = posted(old_receipt.clone());
+    f.engine
+        .with_store(|store| {
+            store
+                .connection
+                .execute_batch("DROP TABLE post_attachment_spans; PRAGMA user_version=21;")?;
+            Ok(())
+        })
+        .unwrap();
+    let f = f.reopen();
+    assert_eq!(f.as_actor(&f.a, old_request).unwrap(), old_receipt);
+    let ChannelResponse::Message { message } = f
+        .request(ChannelRequest::Read {
+            channel_id: channel.clone(),
+            message_id: old.id,
+            supports_file_attachments: true,
+            supports_attachment_spans: false,
+        })
+        .unwrap()
+    else {
+        panic!("legacy exact read")
+    };
+    assert_eq!(message.text, old_text);
+    assert!(message.attachment_spans.is_empty());
+
     let attachment = uploaded(f.as_actor(&f.a, upload(&channel, png())).unwrap());
     let mut body = post("positioned");
     body.text = "東京 [Image 1] explicitly, [Image 1] plain".into();
@@ -446,11 +480,64 @@ fn positioned_attachment_is_committed_and_projected_only_to_opted_in_readers() {
         end: start + "[Image 1]".len() as u32,
         attachment_id: attachment.id,
     });
+    let mut wrong_kind = body.clone();
+    wrong_kind.text = body.text.replacen("[Image 1]", "[File 1]", 1);
+    wrong_kind.attachment_spans[0].end -= 1;
+    let error = f.as_actor(&f.a, send(&channel, wrong_kind)).unwrap_err();
+    assert!(error.to_string().contains("stored file kind"));
     let receipt = f.as_actor(&f.a, send(&channel, body.clone())).unwrap();
+    let message_id = posted(receipt.clone()).id;
+    let f = f.reopen();
     assert_eq!(
         f.as_actor(&f.a, send(&channel, body.clone())).unwrap(),
         receipt
     );
+
+    let mut offset = 0;
+    let mut reassembled = String::new();
+    let mut found = false;
+    loop {
+        let page = f
+            .engine
+            .with_store(|store| {
+                store.compact_message(
+                    ChannelRequest::Read {
+                        channel_id: channel.clone(),
+                        message_id: message_id.clone(),
+                        supports_file_attachments: true,
+                        supports_attachment_spans: false,
+                    },
+                    &|workspace| f.authority(&f.a, workspace),
+                    offset,
+                    4,
+                    Some(WORKSPACE),
+                )
+            })
+            .unwrap();
+        let text = page["text"].as_str().unwrap();
+        if (offset..offset + text.len()).contains(&(start as usize)) {
+            let spans: Vec<ChannelAttachmentSpan> =
+                serde_json::from_value(page["attachment_spans"].clone()).unwrap();
+            assert_eq!(spans, body.attachment_spans);
+            assert!(
+                offset + text.len() < spans[0].end as usize,
+                "test must cross a page boundary"
+            );
+            found = true;
+        } else {
+            assert!(page.get("attachment_spans").is_none());
+        }
+        assert_eq!(page.get("attachment_labels").is_some(), offset == 0);
+        reassembled.push_str(text);
+        if let Some(next) = page["next_offset"].as_u64() {
+            assert_eq!(next as usize, reassembled.len());
+            offset = next as usize;
+        } else {
+            break;
+        }
+    }
+    assert!(found);
+    assert_eq!(reassembled.as_bytes(), body.text.as_bytes());
     let mut altered = body.clone();
     let last = altered.text.rfind("[Image 1]").unwrap() as u32;
     altered.attachment_spans[0].start = last;
@@ -4762,6 +4849,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             )?;
             store.connection.execute_batch(
                 "DROP INDEX attention_posts;
+                 DROP TABLE post_attachment_spans;
                  PRAGMA user_version=20;",
             )?;
             Ok(())
@@ -4783,7 +4871,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             Ok((version, index))
         })
         .unwrap();
-    assert_eq!((version, index), (21, true));
+    assert_eq!((version, index), (22, true));
     assert_eq!(f.reply_ack_receipt_count(), 1);
     let workspaces = || Ok([WORKSPACE.into()].into_iter().collect());
     let ChannelResponse::CatalogSnapshot { channels, .. } = f

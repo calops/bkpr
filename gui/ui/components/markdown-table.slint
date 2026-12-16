@@ -7,6 +7,7 @@ export struct ChatTableRow { cells: [ChatTableCell] }
 component MarkdownTableCell inherits Rectangle {
     in property <ChatTableCell> cell;
     in property <bool> heading;
+    callback follow-link(string);
     min-width: label.preferred-width + 20px;
     min-height: label.preferred-height + 14px;
     background: root.heading ? Theme.ink.mix(Theme.card-face, Theme.dark ? 0.12 : 0.06) : Theme.card-face;
@@ -15,6 +16,7 @@ component MarkdownTableCell inherits Rectangle {
         width: max(0px, root.width - 20px); height: max(0px, root.height - 14px);
         default-color: Theme.ink; default-font-size: 14px;
         link-color: Theme.accent;
+        link-clicked(key) => { root.follow-link(key); }
         horizontal-alignment: root.cell.alignment == ChatTableAlignment.right ? right
             : root.cell.alignment == ChatTableAlignment.center ? center : left;
         vertical-alignment: center;
@@ -25,6 +27,7 @@ component MarkdownTableCell inherits Rectangle {
 export component MarkdownTable inherits Rectangle {
     in property <[ChatTableRow]> rows;
     in property <length> gutter;
+    callback follow-link(string);
     min-width: 0px;
     min-height: self.preferred-height;
     preferred-height: viewport.height + (viewport.overflow > 0px ? 7px : 0px);
@@ -47,7 +50,10 @@ export component MarkdownTable inherits Rectangle {
             grid := GridLayout {
                 padding: 1px; spacing: 1px;
                 for row[index] in root.rows: Row {
-                    for cell in row.cells: MarkdownTableCell { cell: cell; heading: index == 0; }
+                    for cell in row.cells: MarkdownTableCell {
+                        cell: cell; heading: index == 0;
+                        follow-link(key) => { root.follow-link(key); }
+                    }
                 }
             }
         }

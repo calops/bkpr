@@ -413,6 +413,10 @@ fn channel_post_request(mut request: Value) -> Result<AgentRequest> {
     fields.remove("method");
     let channel_id = fields.remove("channel_id");
     let recipient = fields.remove("recipient");
+    anyhow::ensure!(
+        !fields.contains_key("attachment_spans"),
+        "channel_post does not accept positioned attachment spans"
+    );
     let spans: Option<Vec<ToolMentionSpan>> = fields
         .remove("mention_spans")
         .map(serde_json::from_value)

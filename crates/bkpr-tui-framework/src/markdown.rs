@@ -263,7 +263,7 @@ impl Document {
 
     /// Parse Markdown with atomic ASCII captions at exact, sorted source byte ranges.
     /// Keep a caption literal even where its brackets would otherwise parse as Markdown.
-    /// Captions in non-display syntax keep their ordinary attachment cards.
+    /// Captions in suppressed syntax appear at the omission without exposing that syntax.
     pub fn parse_highlighted_with_atoms(source: &str, ranges: &[Range<usize>]) -> Self {
         if ranges.is_empty() {
             return Self::parse_highlighted(source);
@@ -282,24 +282,27 @@ impl Document {
             previous = range.end;
         }
         let mut document = Self::parse_highlighted(&masked);
-        if !document.restore_atoms(source, ranges) {
-            // Masking may change hidden destinations, not just displayed text.
-            // Keep the original Markdown and attach only provably visible captions.
-            document = Self::parse_highlighted(source);
+        let hidden = document.restore_atoms(source, ranges);
+        if !hidden.is_empty() {
+            // Keep URLs and other syntax whose display doesn't include the caption intact.
+            for range in &hidden {
+                masked.replace_range(range.clone(), &source[range.clone()]);
+            }
+            document = Self::parse_with_omissions(&masked, source, &hidden, true);
             document.restore_atoms(source, ranges);
         }
         document
     }
 
-    fn restore_atoms(&mut self, source: &str, ranges: &[Range<usize>]) -> bool {
-        let mut complete = true;
+    fn restore_atoms(&mut self, source: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+        let mut hidden = Vec::new();
         for range in ranges {
             let Some(text_start) = self.spans.iter().find_map(|span| {
                 let from = span.source?;
                 (from <= range.start && range.end <= from + span.text.len())
                     .then(|| span.text.start + range.start - from)
             }) else {
-                complete = false;
+                hidden.push(range.clone());
                 continue;
             };
             let text = text_start..text_start + range.len();
@@ -311,15 +314,25 @@ impl Document {
             });
         }
         self.atoms.sort_unstable_by_key(|atom| atom.text.start);
-        complete
+        hidden
     }
 
     fn parse_with_syntax(source: &str, highlight: bool) -> Self {
+        Self::parse_with_omissions(source, source, &[], highlight)
+    }
+
+    fn parse_with_omissions(
+        source: &str,
+        original: &str,
+        mut hidden: &[Range<usize>],
+        highlight: bool,
+    ) -> Self {
         let mut builder = Builder {
             highlight,
             ..Builder::default()
         };
         for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
+            builder.omitted_captions(original, &mut hidden, range.start);
             match event {
                 Event::Start(tag) => builder.start(tag, range),
                 Event::End(tag) => builder.end(tag, source),
@@ -352,6 +365,7 @@ impl Document {
                 _ => (),
             }
         }
+        builder.omitted_captions(original, &mut hidden, original.len());
         builder.finish_line(false);
         builder.doc
     }
@@ -627,8 +641,12 @@ impl Document {
             let start = offset;
             let end = run.source.as_ref().map_or(run.text.len(), |source| {
                 let at = source.start + offset;
-                let next = self.atoms.partition_point(|atom| atom.source.end <= at);
-                self.atoms.get(next).map_or(run.text.len(), |atom| {
+                let next = self
+                    .atoms
+                    .iter()
+                    .filter(|atom| at < atom.source.end && atom.source.start < source.end)
+                    .min_by_key(|atom| atom.source.start);
+                next.map_or(run.text.len(), |atom| {
                     let boundary = if atom.source.start <= at {
                         atom.source.end
                     } else {
@@ -840,6 +858,18 @@ enum Marker {
 }
 
 impl<'a> Builder<'a> {
+    fn omitted_captions(&mut self, original: &str, hidden: &mut &[Range<usize>], before: usize) {
+        while let Some(range) = hidden.first().filter(|range| range.end <= before) {
+            // A suppressed caption can be inside an image or table. Put it outside
+            // that block's layout so replacing an image or clipping a cell can't hide it.
+            if self.image_start.is_some() || self.table.is_some() {
+                break;
+            }
+            self.safe(&original[range.clone()], Some(range.start), false);
+            *hidden = &hidden[1..];
+        }
+    }
+
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         match tag {
             Tag::Strong => self.bold += 1,
@@ -1408,6 +1438,36 @@ mod tests {
                 "",
                 "Tail",
             ],
+        );
+    }
+
+    #[test]
+    fn positioned_captions_survive_hidden_markup_without_exposing_it() {
+        let source = "Before <!-- hidden [File 1] secret --> [external](https://example.test \"title [File 2]\") after [File 3].";
+        let ranges = ["[File 1]", "[File 2]", "[File 3]"].map(|caption| {
+            let from = source.find(caption).unwrap();
+            from..from + caption.len()
+        });
+        let document = Document::parse_highlighted_with_atoms(source, &ranges);
+        let rows = document.wrap(80);
+        let visible = rows.iter().map(text).collect::<Vec<_>>().join("\n");
+        assert!(
+            !visible.contains("secret") && !visible.contains("title") && !visible.contains("<!--")
+        );
+        let runs = rows
+            .iter()
+            .flat_map(|row| row.runs.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            runs.iter()
+                .filter_map(|run| run.source.as_ref().filter(|source| ranges.contains(source)))
+                .collect::<Vec<_>>(),
+            ranges.iter().collect::<Vec<_>>(),
+        );
+        assert!(
+            runs.iter()                .any(|run| run.text == "external"
+                    && run.hyperlink == Some("https://example.test/")),
+            "{runs:?}"
         );
     }
 

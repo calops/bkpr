@@ -241,29 +241,6 @@ impl<'a> Button<'a> {
     }
 }
 
-/// Pack single-row buttons with a one-cell gap, wrapping in input order.
-pub fn pack(out: &mut Vec<Rect>, width: u16, widths: impl IntoIterator<Item = u16>) {
-    out.clear();
-    if width == 0 {
-        return;
-    }
-    let (mut x, mut y) = (0u16, 0u16);
-    for button_width in widths {
-        let button_width = button_width.min(width);
-        if button_width > width.saturating_sub(x) {
-            x = 0;
-            y += 1;
-        }
-        out.push(Rect {
-            x,
-            y,
-            width: button_width,
-            height: 1,
-        });
-        x = x.saturating_add(button_width).saturating_add(1);
-    }
-}
-
 impl State {
     fn face(self, ink: [u8; 3]) -> [u8; 3] {
         match self {

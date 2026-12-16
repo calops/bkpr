@@ -8,8 +8,8 @@ use bkpr_protocol::{
     Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
     channels::{
         AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
-        AttachmentReference, ChannelChangeKind, ChannelCursor, ChannelId, ChannelPost,
-        ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, ChannelSummary,
+        AttachmentReference, ChannelChangeKind, ChannelCursor, ChannelId, ChannelMessage,
+        ChannelPost, ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, ChannelSummary,
         MAX_ATTACHMENTS, MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS,
         MessageId, ParticipantKind, PostIntent,
     },
@@ -28,9 +28,10 @@ use tokio::{
     time::timeout,
 };
 
-pub use bkpr_protocol::channels::MAX_POST_BYTES;
+pub use bkpr_protocol::channels::{ChannelAttachmentSpan, MAX_POST_BYTES};
 
 const CHANNEL_PAGE_LIMIT: u16 = 32;
+const SPAN_SUPPORT_PAGE_LIMIT: u16 = 1;
 const CHANNEL_WATCH_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One channel in a selected workspace; only its opaque ID selects history.
@@ -81,6 +82,8 @@ pub struct MessageEntry {
     pub presentation: MessagePresentation,
     /// Attachment metadata safe to display, with no host-local paths.
     pub attachments: Vec<MessageAttachment>,
+    /// Exact committed byte ranges in `text`; these do not grant attachment access.
+    pub attachment_spans: Vec<ChannelAttachmentSpan>,
 }
 
 /// Independent message attributes: a report or question may also be a reply.
@@ -198,8 +201,9 @@ pub fn new_post_key() -> Result<String> {
 
 /// Submit one user post, with optional resolved attachments, to the selected live workspace channel.
 ///
-/// The caller retains the key bound to the original text, attachments and selection. The
-/// deadline and `cancelled` both cover connection through detach; a validated
+/// The caller retains the key bound to the original text, attachments, spans and selection.
+/// A peer that confirms legacy support receives the original text and attachments without
+/// spans. The deadline and `cancelled` both cover connection through detach; a validated
 /// receipt still counts if cleanup fails or is cancelled. Cancellation closes
 /// the socket and reports ambiguity only if dispatch could have begun. Dropping
 /// the entire future forfeits its outcome. No post is automatically replayed.
@@ -212,6 +216,7 @@ pub async fn post_channel(
     selected: &ChannelEntry,
     text: String,
     attachments: Vec<AttachmentDescriptor>,
+    attachment_spans: Vec<ChannelAttachmentSpan>,
     idempotency_key: String,
     deadline: Duration,
     cancelled: impl Future<Output = ()>,
@@ -229,10 +234,10 @@ pub async fn post_channel(
             .iter()
             .map(|attachment| attachment.id.clone())
             .collect::<Vec<_>>();
-        let request = ChannelRequest::PostUser {
+        let mut request = ChannelRequest::PostUser {
             channel_id: selected.id.clone(),
             post: ChannelPost {
-                attachment_spans: Vec::new(),
+                attachment_spans,
                 idempotency_key,
                 text,
                 intent: Default::default(),
@@ -256,6 +261,20 @@ pub async fn post_channel(
                     ));
                     return Ok(());
                 }
+                let ChannelRequest::PostUser { post, .. } = &mut request else {
+                    unreachable!();
+                };
+                if !post.attachment_spans.is_empty() {
+                    let operation = history_operation(
+                        &selected.id,
+                        HistoryBound::Latest,
+                        SPAN_SUPPORT_PAGE_LIMIT,
+                    );
+                    let response = post_preflight(client, &operation).await?;
+                    if !post_span_support(response, &selected.id)? {
+                        post.attachment_spans.clear();
+                    }
+                }
                 let operation = Operation::Channels { request };
                 let response = client
                     .request_response(&operation, MAX_ACK, || {
@@ -274,6 +293,7 @@ pub async fn post_channel(
                     &selected.id,
                     post.text,
                     &attachments,
+                    post.attachment_spans,
                 ));
                 Ok(())
             }),
@@ -543,6 +563,7 @@ fn post_outcome(
     channel_id: &ChannelId,
     text: String,
     attachments: &[AttachmentDescriptor],
+    attachment_spans: Vec<ChannelAttachmentSpan>,
 ) -> PostOutcome {
     if !response.ok && response.result.is_none() {
         let diagnostic = response
@@ -587,6 +608,7 @@ fn post_outcome(
         return PostOutcome::Accepted(MessageEntry {
             author: message.author.display_name,
             text,
+            attachment_spans,
             sequence: message.sequence,
             presentation: MessagePresentation {
                 id: Some(message.id),
@@ -648,10 +670,14 @@ async fn verify_post_scope(client: &mut NativeClient<'_>, selected: &ChannelEntr
 }
 
 async fn post_preflight(client: &mut NativeClient<'_>, operation: &Operation) -> Result<Payload> {
-    // A generic read failure is not proof of authority loss.
     let response = client
         .request_response(operation, MAX_METADATA, || Ok(()))
         .await?;
+    post_preflight_payload(response)
+}
+
+fn post_preflight_payload(response: Response) -> Result<Payload> {
+    // A generic read failure is not proof of authority loss.
     if !response.ok && response.result.is_none() {
         ensure!(
             !matches!(
@@ -667,6 +693,16 @@ async fn post_preflight(client: &mut NativeClient<'_>, operation: &Operation) ->
     }
     ensure!(response.ok, "contradictory native preflight response");
     native_payload(response)
+}
+
+fn post_span_support(payload: Payload, channel: &ChannelId) -> Result<bool> {
+    let history = check_history(
+        channel_payload(payload)?,
+        channel,
+        HistoryBound::Latest,
+        SPAN_SUPPORT_PAGE_LIMIT,
+    )?;
+    Ok(history.supports_attachment_spans)
 }
 
 /// List one page in the exact workspace and live session over pinned SSH.
@@ -724,7 +760,7 @@ pub async fn read_channel_history(
 ) -> Result<HistoryPage> {
     let operation = history_operation(&selected.id, bound, MAX_PAGE_LIMIT);
     let response = read_channels(config, pin, identity, session, &operation, deadline).await?;
-    project_history(response, &selected.id, bound)
+    project_history(response, &selected.id, bound, MAX_PAGE_LIMIT)
 }
 
 fn history_operation(channel_id: &ChannelId, bound: HistoryBound, limit: u16) -> Operation {
@@ -735,7 +771,7 @@ fn history_operation(channel_id: &ChannelId, bound: HistoryBound, limit: u16) ->
     };
     Operation::Channels {
         request: ChannelRequest::History {
-            supports_attachment_spans: false,
+            supports_attachment_spans: true,
             channel_id: channel_id.clone(),
             before,
             after,
@@ -1080,16 +1116,7 @@ async fn watch_history(
     limit: u16,
 ) -> Result<HistoryPage> {
     let response = watch_request(client, history_operation(channel_id, bound, limit)).await?;
-    let page = project_history(response, channel_id, bound)?;
-    ensure!(
-        page.messages.len() <= usize::from(limit),
-        "native history exceeded the requested page size"
-    );
-    ensure!(
-        !matches!(bound, HistoryBound::Latest) || page.next_after.is_none(),
-        "native latest history did not reach the newest retained post"
-    );
-    Ok(page)
+    project_history(response, channel_id, bound, limit)
 }
 
 fn last_post(page: &HistoryPage) -> u64 {
@@ -1222,17 +1249,26 @@ fn project_channels(
     })
 }
 
-fn project_history(
+struct CheckedHistory {
+    messages: Vec<ChannelMessage>,
+    next_before: Option<u64>,
+    next_after: Option<u64>,
+    cursor: ChannelCursor,
+    supports_attachment_spans: bool,
+}
+
+fn check_history(
     response: ChannelResponse,
     channel: &ChannelId,
     bound: HistoryBound,
-) -> Result<HistoryPage> {
+    limit: u16,
+) -> Result<CheckedHistory> {
     let ChannelResponse::History {
         messages,
         next_before,
         next_after,
         cursor,
-        ..
+        supports_attachment_spans,
     } = response
     else {
         bail!("native channel history returned an unexpected response");
@@ -1241,7 +1277,14 @@ fn project_history(
         &cursor.channel_id == channel,
         "native history cursor belongs to a different channel"
     );
-    // The native codec bounds both the number of rows and their aggregate content bytes.
+    ensure!(
+        messages.len() <= usize::from(limit),
+        "native history exceeded the requested page size"
+    );
+    ensure!(
+        !matches!(bound, HistoryBound::Latest) || next_after.is_none(),
+        "native latest history did not reach the newest retained post"
+    );
     let mut previous = match bound {
         HistoryBound::After(sequence) => sequence,
         _ => 0,
@@ -1262,12 +1305,35 @@ fn project_history(
             && next_after.is_none_or(|sequence| Some(sequence) == last),
         "native history continuation did not match the page boundary"
     );
+    Ok(CheckedHistory {
+        messages,
+        next_before,
+        next_after,
+        cursor,
+        supports_attachment_spans,
+    })
+}
+
+fn project_history(
+    response: ChannelResponse,
+    channel: &ChannelId,
+    bound: HistoryBound,
+    limit: u16,
+) -> Result<HistoryPage> {
+    let CheckedHistory {
+        messages,
+        next_before,
+        next_after,
+        cursor,
+        ..
+    } = check_history(response, channel, bound, limit)?;
     Ok(HistoryPage {
         messages: messages
             .into_iter()
             .map(|entry| MessageEntry {
                 author: entry.message.author.display_name,
                 text: entry.text,
+                attachment_spans: entry.attachment_spans,
                 sequence: entry.message.sequence,
                 presentation: MessagePresentation {
                     id: Some(entry.message.id),
@@ -1308,8 +1374,8 @@ fn project_history(
 mod tests {
     use super::*;
     use bkpr_protocol::channels::{
-        ChannelChange, ChannelMessage, ChannelSummary, MembershipMode, MessageId, MessageSummary,
-        Participant, ParticipantId, ParticipantKind,
+        ChannelChange, ChannelSummary, MembershipMode, MessageId, MessageSummary, Participant,
+        ParticipantId, ParticipantKind,
     };
 
     fn listed(rows: &[(&str, &str)], next_after: Option<&str>) -> ChannelResponse {
@@ -1433,7 +1499,13 @@ mod tests {
             }),
         ] {
             assert!(matches!(
-                post_outcome(response(failure), &channel, "exact text".into(), &[]),
+                post_outcome(
+                    response(failure),
+                    &channel,
+                    "exact text".into(),
+                    &[],
+                    vec![]
+                ),
                 PostOutcome::Unknown(_)
             ));
         }
@@ -1444,7 +1516,8 @@ mod tests {
                 })),
                 &channel,
                 "exact text".into(),
-                &[]
+                &[],
+                vec![],
             ),
             PostOutcome::AuthorityChanged(_)
         ));
@@ -1475,6 +1548,7 @@ mod tests {
             sequence: 4,
             presentation: MessagePresentation::default(),
             attachments: Vec::new(),
+            attachment_spans: Vec::new(),
         };
         assert!(matches!(
             PostProgress::Resolved(PostOutcome::Accepted(accepted))
@@ -1493,6 +1567,7 @@ mod tests {
                 sequence: 4,
                 presentation: MessagePresentation::default(),
                 attachments: Vec::new(),
+                attachment_spans: Vec::new(),
             }));
             stop.send(()).unwrap();
             std::future::pending().await
@@ -1533,6 +1608,7 @@ mod tests {
                 &desk,
                 "plain body".into(),
                 &[],
+                vec![],
             )
         };
         message.mentions.push(coordinator.id.clone());
@@ -1630,24 +1706,42 @@ mod tests {
             error: None,
             failure: None,
         };
+        let body = "[File 1] repeated [File 1]";
+        let span = ChannelAttachmentSpan {
+            start: 18,
+            end: 26,
+            attachment_id: attachment.id.clone(),
+        };
         let PostOutcome::Accepted(accepted) = post_outcome(
             response.clone(),
             &channel,
-            "body".into(),
+            body.into(),
             std::slice::from_ref(&attachment),
+            vec![span.clone()],
         ) else {
             panic!("matching attachment receipt was not accepted");
         };
         assert_eq!(accepted.attachments.len(), 1);
         assert_eq!(accepted.attachments[0].id, attachment.id);
         assert_eq!(accepted.attachments[0].name, "notes.txt");
+        assert_eq!(accepted.attachment_spans, [span]);
         assert!(matches!(
-            post_outcome(response.clone(), &channel, "body".into(), &[]),
+            post_outcome(
+                response.clone(),
+                &channel,
+                body.into(),
+                std::slice::from_ref(&attachment),
+                vec![],
+            ),
+            PostOutcome::Accepted(post) if post.text == body && post.attachment_spans.is_empty()
+        ));
+        assert!(matches!(
+            post_outcome(response.clone(), &channel, body.into(), &[], vec![]),
             PostOutcome::Unknown(_)
         ));
         let other = descriptor("other.txt");
         assert!(matches!(
-            post_outcome(response, &channel, "body".into(), &[other]),
+            post_outcome(response, &channel, body.into(), &[other], vec![]),
             PostOutcome::Unknown(_)
         ));
     }
@@ -1680,6 +1774,7 @@ mod tests {
             &channel,
             exact_text.into(),
             &[],
+            vec![],
         );
         let PostOutcome::Accepted(accepted) = outcome else {
             panic!("matching commit receipt was not accepted: {outcome:?}");
@@ -1689,14 +1784,20 @@ mod tests {
         assert_eq!(accepted.text, exact_text);
         for channel_id in [None, Some(ChannelId("other".into()))] {
             assert!(matches!(
-                post_outcome(response(channel_id), &channel, exact_text.into(), &[]),
+                post_outcome(
+                    response(channel_id),
+                    &channel,
+                    exact_text.into(),
+                    &[],
+                    vec![]
+                ),
                 PostOutcome::Unknown(_)
             ));
         }
         let mut contradictory = response(Some(channel.clone()));
         contradictory.ok = false;
         assert!(matches!(
-            post_outcome(contradictory, &channel, exact_text.into(), &[]),
+            post_outcome(contradictory, &channel, exact_text.into(), &[], vec![]),
             PostOutcome::Unknown(_)
         ));
     }
@@ -1746,6 +1847,108 @@ mod tests {
     }
 
     #[test]
+    fn history_projects_only_committed_attachment_spans() {
+        let channel = ChannelId("selected".into());
+        let mut response = history(channel.as_ref(), &[7], None, None);
+        let ChannelResponse::History { messages, .. } = &mut response else {
+            unreachable!();
+        };
+        let post = &mut messages[0];
+        let attachment = descriptor("notes.txt");
+        let body = "é [File 1] [File 1]";
+        let span = ChannelAttachmentSpan {
+            start: 12,
+            end: 20,
+            attachment_id: attachment.id.clone(),
+        };
+        post.text = body.into();
+        post.message.attachments.push(attachment.id.clone());
+        post.attachments.push(attachment);
+        let legacy = response.clone();
+        let ChannelResponse::History {
+            messages,
+            supports_attachment_spans,
+            ..
+        } = &mut response
+        else {
+            unreachable!();
+        };
+        *supports_attachment_spans = true;
+        messages[0].attachment_spans.push(span.clone());
+
+        let projected = |response| {
+            project_history(response, &channel, HistoryBound::Latest, 1)
+                .unwrap()
+                .messages
+                .pop()
+                .unwrap()
+        };
+        let post = projected(response);
+        assert_eq!(post.text, body);
+        assert_eq!(post.attachment_spans, [span]);
+        let literal = projected(legacy);
+        assert_eq!(literal.text, post.text);
+        assert_eq!(literal.attachments, post.attachments);
+        assert!(literal.attachment_spans.is_empty());
+    }
+
+    #[test]
+    fn span_support_requires_valid_history_in_the_selected_channel() {
+        let channel = ChannelId("selected".into());
+        let legacy = history(channel.as_ref(), &[7], None, None);
+        let mut modern = legacy.clone();
+        let ChannelResponse::History {
+            supports_attachment_spans,
+            ..
+        } = &mut modern
+        else {
+            unreachable!();
+        };
+        *supports_attachment_spans = true;
+        let support = |reply| post_span_support(Payload::Channels(reply), &channel);
+        assert!(support(modern).unwrap());
+        assert!(!support(legacy).unwrap());
+        for reply in [
+            history("foreign", &[], None, None),
+            history(channel.as_ref(), &[7, 8], None, None),
+            history(channel.as_ref(), &[7], None, Some(7)),
+            listed(&[], None),
+        ] {
+            assert!(support(reply).is_err());
+        }
+    }
+
+    #[test]
+    fn refused_span_probe_does_not_make_post_delivery_ambiguous() {
+        let channel = ChannelId("selected".into());
+        let make_response = |failure| Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("could not read channel history".into()),
+            failure: Some(failure),
+        };
+        let outcome = |response| {
+            let result = post_preflight_payload(response)
+                .and_then(|payload| post_span_support(payload, &channel))
+                .map(|_| ());
+            PostProgress::BeforeDispatch.finish(result)
+        };
+        assert!(matches!(
+            outcome(make_response(RequestFailure::Busy {
+                target_id: "selected".into(),
+            })),
+            PostOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            outcome(make_response(RequestFailure::SessionClosing {
+                outcome: RequestOutcome::NotDispatched,
+            })),
+            PostOutcome::AuthorityChanged(_)
+        ));
+    }
+
+    #[test]
     fn history_refuses_other_channels_and_nonprogressing_pages() {
         let channel = ChannelId("selected".into());
         for bound in [HistoryBound::Before(6), HistoryBound::After(3)] {
@@ -1753,6 +1956,7 @@ mod tests {
                 history("selected", &[4, 5], Some(4), Some(5)),
                 &channel,
                 bound,
+                MAX_PAGE_LIMIT,
             )
             .unwrap();
             assert_eq!((page.next_before, page.next_after), (Some(4), Some(5)));
@@ -1784,7 +1988,7 @@ mod tests {
                 HistoryBound::After(3),
             ),
         ] {
-            assert!(project_history(response, &channel, bound).is_err());
+            assert!(project_history(response, &channel, bound, MAX_PAGE_LIMIT).is_err());
         }
     }
 
@@ -1870,6 +2074,7 @@ mod tests {
                 history("selected", sequences, None, next_after),
                 &channel,
                 HistoryBound::After(3),
+                MAX_PAGE_LIMIT,
             )
             .unwrap();
             assert_eq!(covers_posts(&page, 3, remaining), can_append);

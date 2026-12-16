@@ -210,11 +210,10 @@ impl Capture {
     fn awaits_text(&self) -> bool {
         matches!(
             &self.phase,
-            Phase::Listing(_)
-                | Phase::Reading(Read {
-                    format: Format::Text,
-                    ..
-                })
+            Phase::Reading(Read {
+                format: Format::Text,
+                ..
+            })
         )
     }
 
@@ -343,21 +342,11 @@ impl App {
             self.cancel_composer_paste(Some("Clipboard format unsupported; use Attach files"));
             return;
         };
-        if format != Format::Text {
-            if !self.chat.draft_has_file_slot(&capture.target) {
-                self.cancel_composer_paste(Some(
-                    "This draft is full; remove an attachment before pasting files",
-                ));
-                return;
-            }
-            if !self
-                .chat
-                .apply_composer_edits(&capture.target, std::mem::take(&mut capture.suffix))
-            {
-                self.cancel_composer_paste(Some("Draft is no longer writable"));
-                return;
-            }
-            capture.suffix_bytes = 0;
+        if format != Format::Text && !self.chat.draft_has_file_slot(&capture.target) {
+            self.cancel_composer_paste(Some(
+                "This draft is full; remove an attachment before pasting files",
+            ));
+            return;
         }
         mimes.clear();
         mimes.push(mime.clone());
@@ -979,7 +968,8 @@ mod tests {
         start_offer(&mut app);
         let mut typed = key("KeyX");
         typed.text = "X".into();
-        assert!(app.composer_paste_key(&typed));
+        assert!(!app.composer_paste_key(&typed));
+        let _ = app.chat.key(&typed, false);
         assert!(!finish_offer(&mut app, TEXT).is_empty());
         assert!(app.composer_paste_key(&key("ArrowLeft")));
         assert!(app.defer_composer_text("+".into()).is_none());
@@ -1171,7 +1161,10 @@ mod tests {
             Err("Clipboard text is not valid UTF-8; copy it again as UTF-8 text"),
         );
         start_offer(&mut app);
-        assert!(app.defer_composer_text("; after cancel".into()).is_none());
+        let text = app
+            .defer_composer_text("; after cancel".into())
+            .expect("unclassified offers don't hold typing");
+        app.chat.paste(&text, false);
         assert!(app.composer_paste_key(&key("Escape")));
         assert_eq!(
             posted_text(&mut app, &channel),
@@ -1183,6 +1176,7 @@ mod tests {
     fn a_full_paste_suffix_releases_all_edits_instead_of_dropping_the_new_key() {
         let (mut app, channel, _) = composer();
         start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
         let mut typed = key("KeyA");
         typed.text = "a".into();
         for _ in 0..MAX_SUFFIX_EDITS {

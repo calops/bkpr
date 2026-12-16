@@ -150,12 +150,17 @@ impl TextInput {
             self.cursor = self.normalized_cursor();
         }
         let at = self.cursor;
+        let left = atoms
+            .clone()
+            .filter(|atom| atom.end <= at)
+            .max_by_key(|atom| atom.end);
+        let right = atoms
+            .clone()
+            .filter(|atom| atom.start >= at)
+            .min_by_key(|atom| atom.start);
         let previous = || {
-            let atom = atoms
-                .clone()
-                .filter(|atom| atom.end <= at)
-                .max_by_key(|atom| atom.end);
-            if let Some(atom) = atom.as_ref().filter(|atom| atom.end == at) {
+            let atom = left.as_ref();
+            if let Some(atom) = atom.filter(|atom| atom.end == at) {
                 return atom.start;
             }
             let start = atom.map_or(0, |atom| atom.end);
@@ -165,11 +170,8 @@ impl TextInput {
                 .map_or(start, |(i, _)| start + i)
         };
         let next = || {
-            let atom = atoms
-                .clone()
-                .filter(|atom| atom.start >= at)
-                .min_by_key(|atom| atom.start);
-            if let Some(atom) = atom.as_ref().filter(|atom| atom.start == at) {
+            let atom = right.as_ref();
+            if let Some(atom) = atom.filter(|atom| atom.start == at) {
                 return atom.end;
             }
             let end = atom.map_or(self.value.len(), |atom| atom.start);
@@ -184,13 +186,15 @@ impl TextInput {
             EditAction::End => self.cursor = self.line_end(),
             EditAction::Left => self.cursor = previous(),
             EditAction::Right => self.cursor = next(),
-            EditAction::WordLeft => self.cursor = self.word_start(0),
+            EditAction::WordLeft => self.cursor = self.word_start(0, left.as_ref()),
             EditAction::WordRight => {
+                let end = right.as_ref().map_or(self.value.len(), |atom| atom.start);
                 self.cursor = word_edge(
-                    self.value[at..]
+                    self.value[at..end]
                         .grapheme_indices(true)
                         .map(|(i, g)| (at + i, g)),
-                    self.value.len(),
+                    end,
+                    right.as_ref().map_or(end, |atom| atom.end),
                 );
             }
             EditAction::Backspace => removed = Some(previous()..at),
@@ -205,7 +209,7 @@ impl TextInput {
                 } else {
                     line
                 };
-                removed = Some(self.word_start(first)..at);
+                removed = Some(self.word_start(first, left.as_ref())..at);
             }
             EditAction::DeleteToLineStart => removed = Some(self.line_start()..at),
             EditAction::DeleteToLineEnd => removed = Some(at..self.line_end()),
@@ -257,13 +261,16 @@ impl TextInput {
             .map_or(self.value.len(), |i| self.cursor + i)
     }
 
-    fn word_start(&self, first: usize) -> usize {
+    fn word_start(&self, first: usize, atom: Option<&Range<usize>>) -> usize {
+        let atom = atom.filter(|atom| atom.start >= first);
+        let start = atom.map_or(first, |atom| atom.end);
         word_edge(
-            self.value[first..self.cursor]
+            self.value[start..self.cursor]
                 .grapheme_indices(true)
                 .rev()
-                .map(|(i, g)| (first + i + g.len(), g)),
-            first,
+                .map(|(i, g)| (start + i + g.len(), g)),
+            start,
+            atom.map_or(start, |atom| atom.start),
         )
     }
 
@@ -320,7 +327,11 @@ impl TextInput {
     }
 }
 
-fn word_edge<'a>(graphemes: impl Iterator<Item = (usize, &'a str)>, fallback: usize) -> usize {
+fn word_edge<'a>(
+    graphemes: impl Iterator<Item = (usize, &'a str)>,
+    fallback: usize,
+    empty: usize,
+) -> usize {
     let mut seen_word = false;
     for (boundary, grapheme) in graphemes {
         if grapheme.starts_with(char::is_whitespace) {
@@ -331,7 +342,7 @@ fn word_edge<'a>(graphemes: impl Iterator<Item = (usize, &'a str)>, fallback: us
             seen_word = true;
         }
     }
-    fallback
+    if seen_word { fallback } else { empty }
 }
 
 fn printable(text: &str, limit: usize, multiline: bool) -> Option<Cow<'_, str>> {
@@ -359,6 +370,43 @@ fn printable(text: &str, limit: usize, multiline: bool) -> Option<Cow<'_, str>> 
 mod tests {
     use super::*;
     const LIMIT: usize = 64;
+
+    #[test]
+    fn adjacent_words_and_attachments_remain_separate_edit_units() {
+        let token = |start: usize| std::iter::once(start..start + "[File 1]".len());
+        let mut input = TextInput::multiline(LIMIT);
+        input.insert("[File 1]draft");
+        assert_eq!(
+            input.edit_with_atomic_ranges(EditAction::DeletePreviousWord, token(0)),
+            Some(8..13)
+        );
+        assert_eq!(input.value, "[File 1]");
+        assert_eq!(
+            input.edit_with_atomic_ranges(EditAction::DeletePreviousWord, token(0)),
+            Some(0..8)
+        );
+        assert!(input.value.is_empty());
+
+        input.insert("éword[File 1]tail");
+        let before = "éword".len();
+        let after = before + 8;
+        input.cursor = 0;
+        for expected in [before, after, input.value.len()] {
+            input.edit_with_atomic_ranges(EditAction::WordRight, token(before));
+            assert_eq!(input.cursor, expected);
+        }
+        for expected in [after, before, 0] {
+            input.edit_with_atomic_ranges(EditAction::WordLeft, token(before));
+            assert_eq!(input.cursor, expected);
+        }
+        input.cursor = after;
+        assert_eq!(
+            input.edit_with_atomic_ranges(EditAction::DeletePreviousWord, token(before)),
+            Some(before..after)
+        );
+        assert_eq!(input.value, "éwordtail");
+    }
+
     #[test]
     fn oversized_insert_preserves_content_and_cursor_atomically() {
         let mut input = TextInput::new("existing界".into(), LIMIT);

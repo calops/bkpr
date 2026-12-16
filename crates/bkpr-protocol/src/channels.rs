@@ -293,6 +293,10 @@ impl ChannelAttachmentSpan {
         mentions: impl Iterator<Item = (u32, u32)> + Clone,
     ) -> Result<()> {
         ensure!(
+            attachments.len() <= MAX_ATTACHMENTS,
+            "too many attachment references"
+        );
+        ensure!(
             spans.len() <= MAX_ATTACHMENTS,
             "too many inline attachment spans"
         );
@@ -589,20 +593,25 @@ impl fmt::Display for AttachmentReference {
 }
 
 impl AttachmentDescriptor {
-    /// Derive a display reference using this descriptor's zero-based slot in the post.
-    pub fn reference(&self, slot: usize) -> AttachmentReference {
+    /// Display category derived from committed media metadata, not content or access validation.
+    pub fn kind(&self) -> AttachmentKind {
         let image = self.media_type == AttachmentMediaType::Png
             || self.file.as_ref().is_some_and(|file| {
                 file.mime_type
                     .split_once('/')
                     .is_some_and(|(family, _)| family.eq_ignore_ascii_case("image"))
             });
+        if image {
+            AttachmentKind::Image
+        } else {
+            AttachmentKind::File
+        }
+    }
+
+    /// Derive a display reference using this descriptor's zero-based slot in the post.
+    pub fn reference(&self, slot: usize) -> AttachmentReference {
         AttachmentReference {
-            kind: if image {
-                AttachmentKind::Image
-            } else {
-                AttachmentKind::File
-            },
+            kind: self.kind(),
             ordinal: slot + 1,
         }
     }

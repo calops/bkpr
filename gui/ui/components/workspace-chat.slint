@@ -12,7 +12,7 @@ export struct ChatBlock {
     text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int, table-rows: [ChatTableRow],
 }
 export struct ChatAttachment {
-    id: string, name: string, description: string, size: string, previewable: bool,
+    id: string, name: string, description: string, size: string, previewable: bool, inline-action: string,
 }
 export struct ChatRow {
     id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
@@ -50,6 +50,7 @@ component MessageTag inherits Rectangle {
 
 component MarkdownBlock inherits VerticalLayout {
     in property <ChatBlock> block;
+    callback follow-link(string);
     padding-top: root.block.blank-lines * 9px;
     property <bool> code: root.block.kind == ChatBlockKind.code;
     property <bool> quote: root.block.kind == ChatBlockKind.quote;
@@ -58,6 +59,7 @@ component MarkdownBlock inherits VerticalLayout {
     }
     if root.block.kind == ChatBlockKind.table: MarkdownTable {
         rows: root.block.table-rows; gutter: ChatFormatting.gutter;
+        follow-link(key) => { root.follow-link(key); }
     }
     if root.block.kind != ChatBlockKind.rule && root.block.kind != ChatBlockKind.table: Rectangle {
         min-height: block-content.preferred-height;
@@ -76,6 +78,7 @@ component MarkdownBlock inherits VerticalLayout {
                     ? max(16px, 23px - root.block.level * 2px) : root.code ? 13px : 15px;
                 default-color: root.quote ? Theme.secondary : Theme.ink;
                 link-color: Theme.accent;
+                link-clicked(key) => { root.follow-link(key); }
             }
         }
     }
@@ -182,7 +185,14 @@ component Post inherits VerticalLayout {
         if root.coordinator: MessageTag { label: "Coordinator"; tint: Theme.info; }
     }
     if root.body.length > 0: VerticalLayout {
-        for block in root.body: MarkdownBlock { block: block; }
+        for block in root.body: MarkdownBlock {
+            block: block;
+            follow-link(key) => {
+                if (root.attachments-available && !root.transfer-active) {
+                    root.preview-attachment(":styled:" + key);
+                }
+            }
+        }
     }
     for attachment in root.attachments: AttachmentCard {
         action-key: root.post-id + ":" + attachment.id;
@@ -313,7 +323,9 @@ export component WorkspaceChat inherits Rectangle {
     in property <string> channels-action-label;
     callback back();
     callback select-channel(int);
-    callback edit-draft(string) -> string;
+    out property <int> caret-byte-offset: composer.caret-byte-offset;
+    out property <int> anchor-byte-offset: composer.anchor-byte-offset;
+    callback edit-draft(string, int, int, int, int) -> string;
     callback post(string);
     callback attach();
     callback clear-attachment();
@@ -350,7 +362,7 @@ export component WorkspaceChat inherits Rectangle {
         && (root.connected
             ? root.writable && root.can-send && (composer.composing
                 ? root.native-focus-commits-preedit
-                : composer.text != "" || (root.attachment-ready && root.attachment-label != ""))
+                : composer.text != "")
             : composer.text != "");
     private property <length> footer-top: composition-note.visible ? composition-note.y
         : composer.visible ? composer.y : root.height - 12px;
@@ -483,9 +495,9 @@ export component WorkspaceChat inherits Rectangle {
 
     background: Theme.card-face;
     clip: true;
-    changed draft => { if (!root.connected) { root.replace-draft(root.draft); } }
-    public function replace-draft(text: string) {
-        if (composer.text != text) { composer.text = text; }
+    changed draft => { if (!root.connected) { root.replace-draft(root.draft, -1, -1); } }
+    public function replace-draft(text: string, anchor: int, caret: int) {
+        if (composer.text != text) { composer.replace-text(text, anchor, caret); }
     }
 
     scroll-keys := FocusScope {
@@ -756,16 +768,17 @@ export component WorkspaceChat inherits Rectangle {
         editor-read-only: root.connected && !root.draft-editable;
         action-label: root.connected ? "Send message" : "Send preview message";
         attach-label: "Attach file";
-        attachment-label: root.attachment-label;
+        attachment-label: root.connected ? "" : root.attachment-label;
         can-submit: root.can-submit;
         supports-attachments: root.attachments-supported;
         can-attach: root.active && !root.channels-open && root.attachments-supported
             && root.can-attach && (!root.connected || root.writable);
         commit-by-blurring: root.connected;
+        attach-commits-preedit: root.connected && root.native-focus-commits-preedit;
         attach => { root.attach(); }
         clear-attachment => { root.clear-attachment(); }
-        edit(text) => {
-            let retained = root.edit-draft(text);
+        edit-with-selection(text, old-anchor, old-caret, anchor, caret) => {
+            let retained = root.edit-draft(text, old-anchor, old-caret, anchor, caret);
             return root.connected ? retained : text;
         }
         relinquish-focus => { scroll-keys.focus(); }

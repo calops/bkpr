@@ -970,9 +970,18 @@ in `post.attachments`. Neither reply includes file contents.
 The first body page of a post with attachments includes `attachment_labels`
 such as `["[Image 1]", "[File 2]"]`, in the same order as its descriptors.
 The labels are separate from `text`, which contains only the original UTF-8
-body page. Use original-body byte offsets for `next_offset` and mention
-spans. Expanded wake `post` and readable `post.source` pages use the same
-shape and each has its own continuation.
+body page. Posts without attachments omit `attachment_labels`. A positioned
+caption's optional `attachment_spans` entry appears on the page containing its
+start, even if its end is on another page. Both offsets refer to the whole
+original UTF-8 body, like `next_offset` and mention spans. Expanded wake `post`
+and readable `post.source` pages use the same shape and each has its own
+continuation. `channel_post` does not accept positioned spans; use the inline
+PNG syntax when posting from a tool.
+
+If Omp clips a long body line in the displayed tool result, use
+`channel_read` with a smaller `max_body_bytes` (for example 256), then
+continue with `next_offset`. The stored text and byte offsets do not change.
+
 The descriptor's `file` includes `display_name`, `mime_type`, `session_id`
 and `sha256` when available. A `host_path` is usable only on a local connection
 to the owning session: compare `file.session_id` with your authenticated

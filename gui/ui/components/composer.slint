@@ -58,10 +58,13 @@ export component Composer inherits GlassSurface {
     in property <bool> literal-input;
     in property <bool> allow-newlines: true;
     in property <bool> commit-by-blurring;
+    in property <bool> attach-commits-preedit;
     in property <length> min-composer-height: 56px;
     in property <length> max-composer-height: 168px;
     in-out property <string> text <=> entry.text;
     out property <bool> editor-has-focus: entry.has-focus;
+    out property <int> anchor-byte-offset: entry.anchor-position-byte-offset;
+    out property <int> caret-byte-offset: entry.cursor-position-byte-offset;
     out property <bool> composing: entry.preedit-text != "";
     out property <bool> actions-stacked: root.stack-target || root.stack-align > 0;
     out property <bool> overflowing: root.overflow-height > 0px;
@@ -69,9 +72,12 @@ export component Composer inherits GlassSurface {
     out property <length> scroll-overflow: root.overflow-height;
     private property <bool> edit-rejected;
     private property <length> caret-y;
+    private property <string> committed-text;
+    private property <int> committed-anchor;
+    private property <int> committed-caret;
 
-    callback edit(string) -> string;
-    edit(text) => { return text; }
+    callback edit-with-selection(string, int, int, int, int) -> string;
+    edit-with-selection(text, old-anchor, old-caret, new-anchor, new-caret) => { return text; }
     callback relinquish-focus();
     callback submit();
     callback attach();
@@ -83,6 +89,31 @@ export component Composer inherits GlassSurface {
         // Android commits the native composing span synchronously on focus-out.
         if (root.commit-by-blurring && root.editor-has-focus) { root.relinquish-focus(); }
         if (!root.edit-rejected && root.can-submit) { root.submit(); }
+    }
+
+    function attach-if-ready() {
+        if (!root.can-attach) { return; }
+        root.edit-rejected = false;
+        if (root.composing && root.attach-commits-preedit && root.editor-has-focus) {
+            root.relinquish-focus();
+        }
+        if (!root.edit-rejected && !root.composing && root.can-attach) { root.attach(); }
+    }
+
+    // Native TextInput can report the new caret before reporting its edit.
+    function remember-selection() {
+        if (entry.text == root.committed-text) {
+            root.committed-anchor = entry.anchor-position-byte-offset;
+            root.committed-caret = entry.cursor-position-byte-offset;
+        }
+    }
+
+    public function replace-text(text: string, anchor: int, caret: int) {
+        root.committed-text = text;
+        if (entry.text != text) { entry.text = text; }
+        // Native selection offsets clamp to the text's UTF-8 length.
+        entry.set-selection-offsets(anchor < 0 ? 2147483647 : anchor, caret < 0 ? 2147483647 : caret);
+        root.remember-selection();
     }
 
     function reveal-caret() {
@@ -286,10 +317,12 @@ export component Composer inherits GlassSurface {
                     auto-complete: !root.literal-input,
                 };
                 cursor-position-changed(pos) => {
+                    root.remember-selection();
                     root.caret-y = pos.y;
                     root.reveal-caret();
                 }
                 key-pressed(event) => {
+                    root.remember-selection();
                     let enter = event.text == Key.Return || event.text == "\u{d}";
                     if (root.literal-input) {
                         if (event.modifiers.control || event.modifiers.meta
@@ -304,24 +337,29 @@ export component Composer inherits GlassSurface {
                     return reject;
                 }
                 edited => {
-                    let raw-cursor = entry.cursor-position-byte-offset;
+                    let raw-cursor = self.cursor-position-byte-offset;
+                    // Focus-out can collapse a selection before committing Android preedit.
+                    let old-caret = root.committed-caret;
+                    let old-anchor = self.has-focus ? root.committed-anchor : old-caret;
                     let proposed = root.allow-newlines
                         ? self.text
                         : self.text.replace-all("\n", "").replace-all("\u{d}", "");
-                    let retained = root.edit(proposed);
+                    let retained = root.edit-with-selection(proposed, old-anchor, old-caret,
+                        self.anchor-position-byte-offset, raw-cursor);
                     let rejected = retained != proposed;
                     let accepted = root.allow-newlines
                         ? retained
                         : retained.replace-all("\n", "").replace-all("\u{d}", "");
-                    if (rejected) { root.edit-rejected = true; }
-                    if (self.text != accepted) {
-                        let removed = root.allow-newlines
-                            ? 0 : self.text.character-count - proposed.character-count;
-                        self.text = accepted;
-                        if (!root.allow-newlines) {
-                            let cursor = max(0, raw-cursor - removed);
-                            entry.set-selection-offsets(cursor, cursor);
-                        }
+                    if (rejected) {
+                        root.edit-rejected = true;
+                        root.replace-text(accepted, old-anchor, old-caret);
+                    } else if (self.text != accepted) {
+                        let removed = self.text.character-count - proposed.character-count;
+                        let cursor = max(0, raw-cursor - removed);
+                        root.replace-text(accepted, cursor, cursor);
+                    } else {
+                        root.committed-text = accepted;
+                        root.remember-selection();
                     }
                 }
                 accepted => { root.submit-if-ready(); }
@@ -358,8 +396,8 @@ export component Composer inherits GlassSurface {
         attach-icon: true;
         primary: false;
         caption: root.attach-label;
-        enabled: root.can-attach;
-        activated => { root.attach(); }
+        enabled: root.can-attach && (!root.composing || root.attach-commits-preedit);
+        activated => { root.attach-if-ready(); }
     }
     send := ComposerActionButton {
         x: root.send-x; y: root.send-y;

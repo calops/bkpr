@@ -9,7 +9,8 @@ use bkpr_foreground_transport::{
     read_channel_history, upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
-    ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow, chat_markdown,
+    ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow,
+    chat_markdown_with_attachments,
 };
 pub(super) use composer::Composer;
 use slint::{Model, ModelRc, VecModel};
@@ -54,6 +55,8 @@ struct PendingUpload {
 struct PendingPick {
     pick_id: i32,
     target: AttachmentTarget,
+    caret: i32,
+    draft_revision: u64,
 }
 
 #[derive(Default)]
@@ -270,14 +273,50 @@ impl Rows {
         self.model.extend(messages.into_iter().map(|message| {
             self.last = message.sequence;
             self.text_bytes += message_bytes(&message);
+            let id = message
+                .presentation
+                .id
+                .as_ref()
+                .map(|id| id.as_ref())
+                .unwrap_or_default();
+            let attachments = message
+                .attachments
+                .into_iter()
+                .enumerate()
+                .map(|(slot, attachment)| {
+                    let positioned = !id.is_empty()
+                        && message
+                            .attachment_spans
+                            .iter()
+                            .any(|span| span.attachment_id == attachment.id);
+                    ChatAttachment {
+                        id: attachment.id.as_ref().into(),
+                        inline_action: if positioned {
+                            slint::format!("bkpr-inline:{id}:{slot}")
+                        } else {
+                            Default::default()
+                        },
+                        name: attachment.name.into(),
+                        description: attachment.description.unwrap_or_default().into(),
+                        size: attachment_size(attachment.byte_len).into(),
+                        previewable: attachment.previewable,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let body = chat_markdown_with_attachments(
+                &message.text,
+                message.attachment_spans.iter().filter_map(|span| {
+                    let attachment = attachments
+                        .iter()
+                        .find(|attachment| attachment.id.as_str() == span.attachment_id.as_ref())?;
+                    (!attachment.inline_action.is_empty()).then_some((
+                        span.start as usize..span.end as usize,
+                        attachment.inline_action.as_str(),
+                    ))
+                }),
+            );
             ChatRow {
-                id: message
-                    .presentation
-                    .id
-                    .as_ref()
-                    .map(|id| id.as_ref())
-                    .unwrap_or_default()
-                    .into(),
+                id: id.into(),
                 author: message.author.into(),
                 timestamp: message
                     .presentation
@@ -290,7 +329,7 @@ impl Rows {
                         )
                     })
                     .unwrap_or_default(),
-                body: chat_markdown(&message.text),
+                body,
                 intent: match message.presentation.intent {
                     PostIntent::Note => ChatIntent::Note,
                     PostIntent::Report => ChatIntent::Report,
@@ -299,19 +338,7 @@ impl Rows {
                 reply: message.presentation.reply_to.is_some(),
                 source: message.presentation.has_source,
                 coordinator: message.presentation.coordinator,
-                attachments: ModelRc::new(VecModel::from(
-                    message
-                        .attachments
-                        .into_iter()
-                        .map(|attachment| ChatAttachment {
-                            id: attachment.id.as_ref().into(),
-                            name: attachment.name.into(),
-                            description: attachment.description.unwrap_or_default().into(),
-                            size: attachment_size(attachment.byte_len).into(),
-                            previewable: attachment.previewable,
-                        })
-                        .collect::<Vec<_>>(),
-                )),
+                attachments: ModelRc::new(VecModel::from(attachments)),
             }
         }));
     }
@@ -555,7 +582,11 @@ impl PaneBrowser {
                 && owner.is_channel(&channel)
                 && owner.view.get_chat_live()
             {
-                owner.preview_attachment(&post, &id);
+                if let Some(action) = id.strip_prefix(":styled:") {
+                    owner.activate_inline_attachment(&post, action);
+                } else {
+                    owner.preview_attachment(&post, &id);
+                }
             }
         });
         let weak = Rc::downgrade(owner);
@@ -571,12 +602,6 @@ impl PaneBrowser {
         owner.view.on_attach_chat(move || {
             if let Some(owner) = weak.upgrade() {
                 owner.request_attachment_picker();
-            }
-        });
-        let weak = Rc::downgrade(owner);
-        owner.view.on_clear_chat_attachment(move || {
-            if let Some(owner) = weak.upgrade() {
-                owner.clear_chat_attachment();
             }
         });
         let weak = Rc::downgrade(owner);
@@ -652,7 +677,7 @@ impl PaneBrowser {
         {
             return;
         }
-        let target = {
+        let (target, draft_revision) = {
             let remotes = self.remotes.borrow();
             let Some(catalog) = remotes.selected() else {
                 return;
@@ -673,13 +698,17 @@ impl PaneBrowser {
             if !catalog.composer.can_upload(draft) {
                 return;
             }
-            AttachmentTarget {
-                host: catalog.row.id.to_string(),
-                endpoint: catalog.endpoint.clone(),
-                panes,
-                channel,
-            }
+            (
+                AttachmentTarget {
+                    host: catalog.row.id.to_string(),
+                    endpoint: catalog.endpoint.clone(),
+                    panes,
+                    channel,
+                },
+                catalog.composer.draft_revision(),
+            )
         };
+        let caret = self.view.get_chat_caret_byte_offset();
         let (launch, pick_id) = {
             let mut flow = self.attachment.borrow_mut();
             if flow.pending_pick.is_some() || flow.pending_upload.is_some() {
@@ -693,7 +722,12 @@ impl PaneBrowser {
                 flow.next_pick = 1;
             }
             let pick_id = flow.next_pick;
-            flow.pending_pick = Some(PendingPick { pick_id, target });
+            flow.pending_pick = Some(PendingPick {
+                pick_id,
+                target,
+                caret,
+                draft_revision,
+            });
             (launch, pick_id)
         };
         self.publish_selected_composer();
@@ -728,7 +762,13 @@ impl PaneBrowser {
                 _ => None,
             }
         };
-        let Some(PendingPick { target, .. }) = pending else {
+        let Some(PendingPick {
+            target,
+            caret,
+            draft_revision,
+            ..
+        }) = pending
+        else {
             if !path.is_empty() {
                 discard_temp(Path::new(&path));
             }
@@ -763,23 +803,33 @@ impl PaneBrowser {
         } else {
             mime
         };
-        let label = name.clone();
-        let upload_id = {
+        let stage = {
             let mut remotes = self.remotes.borrow_mut();
-            remotes.selected_mut().and_then(|catalog| {
-                let panes = catalog.panes.clone()?;
-                let channel = catalog.chat.selected.clone()?;
-                let draft = composer::Target::new(&panes, &channel);
-                catalog.composer.begin_upload(draft, label.clone())
-            })
+            let Some(catalog) = remotes.selected_mut() else {
+                discard_temp(Path::new(&path));
+                return;
+            };
+            if catalog.composer.draft_revision() != draft_revision {
+                Err("Draft changed while choosing the attachment; choose it again.".into())
+            } else {
+                let draft = composer::Target::new(&target.panes, &target.channel);
+                catalog
+                    .composer
+                    .begin_upload(draft, name.clone(), caret, &mime)
+                    .map(|(id, after)| {
+                        self.restore_composer_text_at(catalog, after, after);
+                        id
+                    })
+            }
         };
-        let Some(upload_id) = upload_id else {
-            discard_temp(Path::new(&path));
-            self.publish_selected_composer();
-            self.view.set_chat_post_status(
-                "Could not attach file: too many drafts are retained or a post is pending.".into(),
-            );
-            return;
+        let upload_id = match stage {
+            Ok(id) => id,
+            Err(error) => {
+                discard_temp(Path::new(&path));
+                self.publish_selected_composer();
+                self.view.set_chat_post_status(error);
+                return;
+            }
         };
         self.attachment.borrow_mut().pending_upload = Some(PendingUpload {
             target,
@@ -890,15 +940,14 @@ impl PaneBrowser {
             .is_some_and(|error| error.is::<bkpr_foreground_transport::AuthorityChanged>());
         let error = result.as_ref().err().map(|error| format!("{error:#}"));
         let mut remotes = self.remotes.borrow_mut();
-        let Some(catalog) = remotes.selected_mut() else {
-            return;
-        };
-        let (Some(panes), Some(channel)) = (catalog.panes.clone(), catalog.chat.selected.clone())
+        let Some(catalog) = remotes
+            .get_mut(&target.host)
+            .filter(|catalog| Arc::ptr_eq(&catalog.endpoint, &target.endpoint))
         else {
             return;
         };
-        let draft = composer::Target::new(&panes, &channel);
-        let changed = catalog.composer.finish_upload(
+        let draft = composer::Target::new(&target.panes, &target.channel);
+        let completion = catalog.composer.finish_upload(
             draft,
             upload_id,
             result.map_err(|error| format!("{error:#}")),
@@ -916,28 +965,15 @@ impl PaneBrowser {
             }
             return;
         }
-        if changed && visible {
+        if visible && !matches!(completion, composer::UploadCompletion::Stale) {
+            if let composer::UploadCompletion::Removed(range) = completion {
+                self.restore_composer_after_marker_removal(catalog, range);
+            }
             self.publish_composer(catalog);
             if let Some(error) = error {
                 self.view
                     .set_chat_post_status(slint::format!("Attachment upload failed: {error}"));
             }
-        }
-    }
-
-    fn clear_chat_attachment(&self) {
-        self.cancel_attachment_work(false);
-        let mut remotes = self.remotes.borrow_mut();
-        let Some(catalog) = remotes.selected_mut() else {
-            return;
-        };
-        let (Some(panes), Some(channel)) = (catalog.panes.clone(), catalog.chat.selected.clone())
-        else {
-            return;
-        };
-        let draft = composer::Target::new(&panes, &channel);
-        if catalog.composer.clear_attachment(draft) {
-            self.publish_composer(catalog);
         }
     }
 
@@ -953,7 +989,14 @@ impl PaneBrowser {
         }
         let mut remotes = self.remotes.borrow_mut();
         if let Some(catalog) = remotes.selected_mut() {
-            catalog.composer.cancel_uploading();
+            let selected = catalog
+                .panes
+                .as_deref()
+                .zip(catalog.chat.selected.as_ref())
+                .map(|(panes, channel)| composer::Target::new(panes, channel));
+            if let Some(range) = catalog.composer.cancel_uploading(selected) {
+                self.restore_composer_after_marker_removal(catalog, range);
+            }
             self.publish_composer(catalog);
         }
     }
@@ -975,6 +1018,31 @@ impl PaneBrowser {
             publish: Box::new(publish),
         }));
         self.view.set_attachment_export_supported(true);
+    }
+
+    fn activate_inline_attachment(self: &Rc<Self>, post: &str, action: &str) {
+        if action.is_empty() {
+            return;
+        }
+        let attachment = self.remotes.borrow().selected().and_then(|catalog| {
+            let row = catalog
+                .chat
+                .history
+                .pages
+                .iter()
+                .flat_map(|page| page.model.iter())
+                .find(|row| row.id == post)?;
+            row.attachments
+                .iter()
+                .find(|attachment| attachment.inline_action == action)
+        });
+        if let Some(attachment) = attachment {
+            if attachment.previewable {
+                self.preview_attachment(post, &attachment.id);
+            } else {
+                self.save_attachment(post, &attachment.id);
+            }
+        }
     }
 
     fn attachment_target(
@@ -1263,11 +1331,10 @@ impl PaneBrowser {
         self.view.set_chat_busy(false);
         self.view.set_chat_live(false);
         self.view.set_chat_writable(false);
-        self.view.invoke_restore_chat_draft(Default::default());
+        self.view
+            .invoke_restore_chat_draft(Default::default(), -1, -1);
         self.view.set_chat_post_status(Default::default());
         self.view.set_chat_can_send(false);
-        self.view.set_chat_attachment_label("".into());
-        self.view.set_chat_attachment_ready(false);
         self.view.set_chat_can_attach(false);
         self.view.set_chat_can_discard(false);
         self.view.set_chat_cached(false);
@@ -1850,6 +1917,7 @@ mod tests {
                 sequence,
                 presentation: Default::default(),
                 attachments: Vec::new(),
+                attachment_spans: Vec::new(),
             })
             .collect()
     }

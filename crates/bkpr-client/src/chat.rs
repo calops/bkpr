@@ -2,7 +2,7 @@ use super::{chat_controls, chat_draft::Draft, chat_images, transport};
 use crate::attachment_desktop;
 use crate::download_paths;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use bkpr_protocol::roles::{RoleGrant, RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
 use bkpr_tui_framework::dropdown::Dropdown;
@@ -333,6 +333,7 @@ pub(super) enum JobKind {
         through: u64,
     },
     Send(ChannelId),
+    AttachmentSupport,
     RoleSet(ChannelId),
     AssignRole(String),
     EditorRead(u64),
@@ -350,6 +351,7 @@ pub(super) enum JobKind {
 
 pub(super) enum Job {
     Upload(UploadJob),
+    AttachmentSupport(ChannelId),
     Request(ChannelRequest),
     Role(RoleRequest),
     Image(ChannelId, AttachmentId),
@@ -365,6 +367,7 @@ pub(super) enum Job {
 
 pub(super) enum Completion {
     Response(ChannelResponse),
+    AttachmentSupport(AttachmentSpanSupport),
     Role(RoleResponse),
     Image(Option<chat_images::Loaded>),
     File(AttachmentId, attachment_desktop::Receipt),
@@ -381,6 +384,33 @@ impl Job {
     pub(super) fn run(self, endpoint: &transport::Endpoint, wake: impl Fn()) -> Result<Completion> {
         let request = match self {
             Self::Upload(job) => job.prepare_post(endpoint, wake)?,
+            Self::AttachmentSupport(channel_id) => {
+                let payload = endpoint.checked_payload(Operation::Channels {
+                    request: ChannelRequest::History {
+                        channel_id: channel_id.clone(),
+                        before: None,
+                        after: None,
+                        limit: 1,
+                        supports_file_attachments: true,
+                        supports_attachment_spans: true,
+                    },
+                })?;
+                let Payload::Channels(ChannelResponse::History {
+                    cursor,
+                    supports_attachment_spans,
+                    ..
+                }) = payload
+                else {
+                    bail!("unexpected attachment support response");
+                };
+                ensure!(
+                    cursor.channel_id == channel_id,
+                    "attachment support response was for another channel"
+                );
+                return Ok(Completion::AttachmentSupport(
+                    AttachmentSpanSupport::from_advertisement(supports_attachment_spans),
+                ));
+            }
             Self::Request(request) => request,
             Self::Role(request) => {
                 return super::roles_ui::request(endpoint, request).map(Completion::Role);
@@ -461,9 +491,29 @@ impl Feedback {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AttachmentSpanSupport {
+    #[default]
+    Unknown,
+    Legacy,
+    Supported,
+}
+
+impl AttachmentSpanSupport {
+    fn from_advertisement(supported: bool) -> Self {
+        if supported {
+            Self::Supported
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Chat {
-    supports_attachment_spans: bool,
+    // A Chat belongs to one App and registered endpoint runtime; reconnect constructs a new App.
+    attachment_span_support: AttachmentSpanSupport,
+    waiting_attachment_send: Option<(DraftTarget, u64)>,
     catalog: HashMap<ChannelId, ChannelSummary>,
     catalog_ready: bool,
     attention: HashMap<String, usize>,
@@ -1957,6 +2007,21 @@ impl Chat {
                         }),
                     );
                 }
+                if !draft.files.is_empty()
+                    && self.attachment_span_support == AttachmentSpanSupport::Unknown
+                {
+                    let revision = draft.revision;
+                    let target = self.draft_target(false).expect("active writable composer");
+                    self.waiting_attachment_send = Some((target, revision));
+                    if self
+                        .pending
+                        .values()
+                        .any(|kind| *kind == JobKind::AttachmentSupport)
+                    {
+                        return Effect::Notify("Checking inline attachment support");
+                    }
+                    return Effect::Submit(JobKind::AttachmentSupport, Job::AttachmentSupport(id));
+                }
                 match draft.post(id.clone()) {
                     Ok(request) => request,
                     Err(error) => {
@@ -1971,7 +2036,7 @@ impl Chat {
                 id.clone(),
                 &draft.files,
                 request,
-                self.supports_attachment_spans,
+                self.attachment_span_support == AttachmentSpanSupport::Supported,
             );
             self.sends.insert(id.clone(), Send::Uploading(flight));
             return Effect::Submit(JobKind::Send(id), Job::Upload(job));
@@ -2167,13 +2232,24 @@ impl Chat {
             _ => None,
         };
         if let Some(entry) = entry {
-            self.drafts.entry(active.id.clone()).or_default().reply_to =
-                Some(entry.message.message.id.clone());
+            let draft = self.drafts.entry(active.id.clone()).or_default();
+            draft.reply_to = Some(entry.message.message.id.clone());
+            draft.revision = draft.revision.wrapping_add(1);
             self.redraw();
         }
     }
 
     pub(super) fn next_job(&mut self, read_only: bool) -> Option<(JobKind, Job)> {
+        if self.attachment_span_support != AttachmentSpanSupport::Unknown
+            && let Some((target, revision)) = self.waiting_attachment_send.take()
+            && self.is_current_draft_target(&target, read_only)
+            && self
+                .current_draft()
+                .is_some_and(|draft| draft.revision == revision)
+            && let Effect::Submit(kind, job) = self.send(false)
+        {
+            return Some((kind, job));
+        }
         if let Some(editor) = &mut self.editor
             && let Some(request) = editor.form.take_observation()
         {
@@ -2388,6 +2464,28 @@ impl Chat {
                 }
             });
         }
+        if kind == JobKind::AttachmentSupport {
+            match result {
+                Ok(Completion::AttachmentSupport(support)) => {
+                    self.attachment_span_support = support
+                }
+                result if self.attachment_span_support == AttachmentSpanSupport::Unknown => {
+                    let (target, _) = self.waiting_attachment_send.take()?;
+                    let error = result.err().unwrap_or_else(|| {
+                        anyhow::anyhow!("unexpected attachment support response")
+                    });
+                    self.draft_failure(
+                        &target,
+                        format!(
+                            "Couldn't check inline attachment support: {}",
+                            error_text(&error)
+                        ),
+                    );
+                }
+                _ => {}
+            }
+            return None;
+        }
         if let JobKind::SelectDraftFile(target) = kind {
             let failed = match result {
                 Ok(Completion::DraftFile(file)) => self
@@ -2417,7 +2515,8 @@ impl Chat {
                         older,
                         supports_attachment_spans,
                     }) => {
-                        self.supports_attachment_spans |= supports_attachment_spans;
+                        self.attachment_span_support =
+                            AttachmentSpanSupport::from_advertisement(supports_attachment_spans);
                         active.history.apply(load, entries, older)
                     }
                     Err(error) => active.history.error = Some(error_text(&error)),
@@ -2907,7 +3006,10 @@ pub(super) mod tests {
     }
 
     fn open_chat() -> (Chat, ChannelId) {
-        let mut chat = Chat::default();
+        let mut chat = Chat {
+            attachment_span_support: AttachmentSpanSupport::Legacy,
+            ..Chat::default()
+        };
         let summary = channel("desk");
         let id = summary.id.clone();
         chat.replace_catalog(HashMap::from([(id.clone(), summary)]));
@@ -2942,7 +3044,7 @@ pub(super) mod tests {
     #[test]
     fn positioned_draft_files_share_exact_caret_edits_and_send_slots() {
         let (mut chat, _) = open_chat();
-        chat.supports_attachment_spans = true;
+        chat.attachment_span_support = AttachmentSpanSupport::Supported;
         chat.paste("前:  後 [File 1]", false);
         chat.draft().unwrap().input.cursor = "前: ".len();
         let target = chat.draft_target(false).unwrap();
@@ -2989,6 +3091,153 @@ pub(super) mod tests {
             "[File 1]"
         );
         assert_eq!(span.attachment_id, post.attachments[0]);
+    }
+
+    fn fixture_file(name: &str) -> super::super::composer_files::DraftFile {
+        let mut spool = super::super::composer_files::Spool::new().unwrap();
+        spool.write_chunk(b"attachment fixture").unwrap();
+        spool.finish(name.into(), "text/plain".into()).unwrap()
+    }
+
+    #[test]
+    fn hover_pins_identity_but_release_uses_current_caret() {
+        for (old, new, caret, expected) in [
+            ("old longer title", "短", "短".len(), "短[File 1]X"),
+            ("abcd", "a界𐍈b", "a界".len(), "a界[File 1]X𐍈b"),
+        ] {
+            let (mut chat, channel) = open_chat();
+            chat.paste(old, false);
+            let hover = chat.draft_target(false).unwrap();
+            chat.draft().unwrap().edit(EditAction::Clear);
+            chat.paste(new, false);
+            chat.draft().unwrap().input.cursor = caret;
+            assert!(chat.begin_stage(&hover));
+            chat.paste("X", false);
+            chat.stage_files(&hover, vec![fixture_file("drop.txt")])
+                .unwrap();
+            chat.end_stage(&hover);
+            assert_eq!(chat.current_draft().unwrap().input.value, expected);
+            chat.drafts.remove(&channel);
+            chat.paste("unrelated replacement", false);
+            assert!(!chat.is_current_draft_target(&hover, false));
+            assert!(!chat.begin_stage(&hover));
+            assert!(
+                chat.stage_files(&hover, vec![fixture_file("late.txt")])
+                    .is_err()
+            );
+            assert_eq!(
+                chat.current_draft().unwrap().input.value,
+                "unrelated replacement"
+            );
+        }
+    }
+
+    #[test]
+    fn send_discovers_attachment_support_before_upload_even_without_history() {
+        for (supported, history_failed) in [(true, false), (true, true), (false, true)] {
+            let (mut chat, channel) = open_chat();
+            chat.attachment_span_support = AttachmentSpanSupport::Unknown;
+            let history = chat.track(JobKind::History {
+                epoch: chat.epoch,
+                load: Load::Latest,
+            });
+            if history_failed {
+                chat.complete(&history, Err(anyhow::anyhow!("history unavailable")));
+            }
+            let target = chat.draft_target(false).unwrap();
+            chat.stage_files(&target, vec![fixture_file("body.txt")])
+                .unwrap();
+            let Effect::Submit(kind, Job::AttachmentSupport(id)) = chat.send(false) else {
+                panic!("unknown support must not begin uploading or assume legacy");
+            };
+            assert_eq!(id, channel);
+            assert!(chat.sends.is_empty());
+            let request = chat.track(kind);
+            chat.complete(
+                &request,
+                Ok(Completion::AttachmentSupport(
+                    AttachmentSpanSupport::from_advertisement(supported),
+                )),
+            );
+            let Some((JobKind::Send(id), Job::Upload(job))) = chat.next_job(false) else {
+                panic!("a conclusive reply should continue the same Send");
+            };
+            assert_eq!(id, channel);
+            let request = job
+                .prepare_post_with(|| {}, |_, _, _, _| Ok(AttachmentId("exact".into())))
+                .unwrap();
+            let ChannelRequest::PostUser { post, .. } = request else {
+                panic!("expected post")
+            };
+            assert_eq!(post.text, "[File 1]");
+            assert_eq!(post.attachments, [AttachmentId("exact".into())]);
+            assert_eq!(post.attachment_spans.len(), usize::from(supported));
+        }
+    }
+
+    #[test]
+    fn pending_capability_check_does_not_send_changed_draft_or_block_text() {
+        let (mut chat, _) = open_chat();
+        chat.attachment_span_support = AttachmentSpanSupport::Unknown;
+        let target = chat.draft_target(false).unwrap();
+        chat.stage_files(&target, vec![fixture_file("body.txt")])
+            .unwrap();
+        let Effect::Submit(kind, _) = chat.send(false) else {
+            panic!("check not queued")
+        };
+        let request = chat.track(kind);
+        chat.draft().unwrap().edit(EditAction::Clear);
+        chat.paste("text only", false);
+        let Effect::Submit(_, Job::Request(ChannelRequest::PostUser { post, .. })) =
+            chat.send(false)
+        else {
+            panic!("text-only Send requires no support check");
+        };
+        assert_eq!(post.text, "text only");
+        chat.complete(
+            &request,
+            Ok(Completion::AttachmentSupport(
+                AttachmentSpanSupport::Supported,
+            )),
+        );
+        assert!(!matches!(chat.next_job(false), Some((JobKind::Send(_), _))));
+    }
+
+    #[test]
+    fn reverse_caret_insertions_do_not_reorder_upload_slots() {
+        let (mut chat, _) = open_chat();
+        chat.attachment_span_support = AttachmentSpanSupport::Supported;
+        chat.paste("word", false);
+        let target = chat.draft_target(false).unwrap();
+        chat.stage_files(&target, vec![fixture_file("first")])
+            .unwrap();
+        chat.draft().unwrap().input.cursor = 0;
+        chat.stage_files(&target, vec![fixture_file("second")])
+            .unwrap();
+        let Effect::Submit(_, Job::Upload(job)) = chat.send(false) else {
+            panic!("upload")
+        };
+        let ChannelRequest::PostUser { post, .. } = job
+            .prepare_post_with(
+                || {},
+                |file, _, _, _| Ok(AttachmentId(file.name().to_owned())),
+            )
+            .unwrap()
+        else {
+            panic!("post")
+        };
+        assert_eq!(post.text, "[File 2]word[File 1]");
+        assert_eq!(
+            post.attachments,
+            [AttachmentId("first".into()), AttachmentId("second".into())]
+        );
+        assert_eq!(
+            post.attachment_spans
+                .iter()
+                .map(|span| span.attachment_id.as_ref())
+                .collect::<Vec<_>>(),
+            ["second", "first"]
+        );
     }
 
     #[test]

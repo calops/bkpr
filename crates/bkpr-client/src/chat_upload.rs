@@ -22,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 pub(in crate::app) struct DraftTarget {
     pub(super) channel: ChannelId,
     id: uuid::Uuid,
-    caret: usize,
 }
 
 struct Flight {
@@ -213,7 +212,6 @@ impl Chat {
         Some(DraftTarget {
             channel: channel.clone(),
             id: draft.id,
-            caret: draft.input.cursor,
         })
     }
 
@@ -242,7 +240,7 @@ impl Chat {
             if draft.staging.is_some() {
                 false
             } else {
-                draft.staging = Some(target.caret);
+                draft.staging = Some(draft.input.cursor);
                 true
             }
         });
@@ -295,7 +293,7 @@ impl Chat {
         {
             return Err("Choose attachments totaling at most 4 GiB per draft");
         }
-        let at = draft.staging.unwrap_or(target.caret);
+        let at = draft.staging.unwrap_or(draft.input.cursor);
         draft.insert_attachments(at, files)?;
         self.redraw_target(target);
         Ok(())
@@ -312,9 +310,9 @@ impl Chat {
         let Some(draft) = self.matching_draft(target) else {
             return false;
         };
-        draft.paste(text);
+        let accepted = draft.paste_at_anchor(text);
         self.redraw_target(target);
-        true
+        accepted
     }
 
     pub(super) fn upload_progress(&self) -> Option<UploadProgress> {

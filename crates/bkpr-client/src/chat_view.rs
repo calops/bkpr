@@ -40,7 +40,6 @@ pub(in crate::app) struct Entry {
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
     inline_files: Vec<Option<usize>>,
-    inline_previews: [bool; MAX_ATTACHMENTS],
     references: Vec<Reference>,
 }
 
@@ -113,17 +112,15 @@ impl Entry {
                 }
             })
             .collect();
-        let mut inline_previews = [false; MAX_ATTACHMENTS];
         let inline_files: Vec<_> = document
             .images()
             .iter()
             .map(|image| {
                 let id = image.destination.strip_prefix("attachment:")?;
-                let slot = message
+                message
                     .attachments
                     .iter()
-                    .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())?;
-                (!std::mem::replace(&mut inline_previews[slot], true)).then_some(slot)
+                    .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())
             })
             .collect();
         Self {
@@ -132,7 +129,6 @@ impl Entry {
             width: 0,
             graphics: false,
             inline_files,
-            inline_previews,
             files,
             file_grid: Vec::new(),
             references,
@@ -582,8 +578,7 @@ fn attempt_composer_layout(
     let count = items.iter().flatten().count();
     let min_rows = if stacked { 2 } else { 1 };
     let min_wrap = if block > 0 { 2 } else { 1 };
-    let wide = draft.is_some_and(Draft::has_wide_grapheme);
-    let required_wrap = if wide { min_wrap.max(2) } else { min_wrap };
+    let required_wrap = min_wrap.max(draft.map_or(1, Draft::minimum_wrap));
     let scrollbar = if draft.is_some_and(|draft| !draft.fits_rows(base_wrap, max_rows)) {
         let narrowed = base_wrap.saturating_sub(1);
         if narrowed < min_wrap {
@@ -3517,6 +3512,8 @@ fn paint_history(
                 });
             }
         }
+        let mut inline_mounted = [false; MAX_ATTACHMENTS];
+        let mut inline_requested = [false; MAX_ATTACHMENTS];
         for block in entry.layout.illustrations() {
             let image_line = line + block.rows.start;
             if image_line >= end || line + block.rows.end <= start {
@@ -3527,13 +3524,16 @@ fn paint_history(
             let illustration = markdown::Illustration::new(width, graphics);
             let origin = image_line as i32 - start as i32;
             let mounted = if graphics {
-                wanted.push(file.id.clone());
+                if !std::mem::replace(&mut inline_requested[slot], true) {
+                    wanted.push(file.id.clone());
+                }
                 images.visible(channel, &file.id).is_some_and(|image| {
                     illustration.mount(&mut paint.images, image, (i32::from(x - area.x), origin))
                 })
             } else {
                 false
             };
+            inline_mounted[slot] |= mounted;
             if !mounted {
                 illustration.placeholder(
                     &mut paint.surface.frame,
@@ -3566,7 +3566,7 @@ fn paint_history(
                     x + bounds.x,
                     i32::from(area.y) + item_line as i32 - start as i32,
                     theme,
-                    graphics && !entry.inline_previews[slot],
+                    graphics && !inline_mounted[slot],
                 );
             }
         }
@@ -3687,6 +3687,7 @@ mod tests {
     ];
 
     fn open_channel(chat: &mut Chat, last_sequence: u64) {
+        chat.attachment_span_support = super::super::AttachmentSpanSupport::Legacy;
         let id = ChannelId("fixture-channel".into());
         chat.open("workspace".into());
         chat.replace_catalog(HashMap::from([(
@@ -4439,7 +4440,7 @@ mod tests {
         open_channel(&mut chat, 0);
         let caption = "caption for two files · café\nsecond line";
         let body = format!("{caption}[File 1] [File 2]");
-        chat.supports_attachment_spans = true;
+        chat.attachment_span_support = super::super::AttachmentSpanSupport::Supported;
         chat.paste(caption, false);
         file_rows(
             &mut chat,
@@ -5335,34 +5336,24 @@ mod tests {
     }
 
     #[test]
-    fn composer_prompt_fallback_returns_when_editing_frees_space() {
-        let mut chat = Chat::default();
-        open_channel(&mut chat, 0);
-        file_rows(&mut chat, &["0", "1", "2", "3", "4", "5", "6", "7"]);
-        chat.paste(&format!("{}abc", "ab\n".repeat(9)), false);
-        let theme = Theme::default();
-        let screen = Size {
-            cols: 30,
-            rows: 24,
-            ..size()
-        };
-        chat.redraw();
-        paint_thread(&mut chat, screen, &theme);
-        let composer = chat.paint.composer.unwrap();
-        assert_eq!(composer.prompt, COMPOSER_FALLBACK_PROMPT);
-        assert!(composer.fallback_layout);
-        assert_eq!(composer.controls.iter().flatten().count(), 1);
-
-        let draft = chat.draft().unwrap();
-        draft.clear_attachments();
-        draft.input.cursor = 0;
-        draft.edit(bkpr_tui_framework::EditAction::DeleteToLineEnd);
-        draft.edit(bkpr_tui_framework::EditAction::Delete);
-        chat.redraw();
-        paint_thread(&mut chat, screen, &theme);
-        let composer = chat.paint.composer.unwrap();
-        assert_eq!(composer.prompt, COMPOSER_PROMPT);
-        assert!(chat.surface().frame.cursor.visible);
+    fn narrow_composer_keeps_a_whole_attachment_caption_and_a_send_action() {
+        for cols in [36, 37] {
+            let mut chat = Chat::default();
+            open_channel(&mut chat, 0);
+            chat.paste("prefix ", false);
+            file_rows(&mut chat, &["notes.txt"]);
+            let theme = Theme::default();
+            paint_thread(&mut chat, Size { cols, ..size() }, &theme);
+            paint_plain_buttons(&mut chat, &theme);
+            assert!(chat.paint.has_hit(Hit::Send));
+            assert!(chat.surface().frame.rows.iter().any(|row| {
+                row.cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+                    .contains("[File 1]")
+            }));
+        }
     }
 
     #[test]
@@ -6023,10 +6014,11 @@ mod tests {
                     &Theme::default(),
                     graphics,
                 );
-                assert_eq!(paint.images.placements.len(), usize::from(graphics));
+                assert_eq!(paint.images.placements.len(), 2 * usize::from(graphics));
+                assert_eq!(paint.images.images.len(), usize::from(graphics));
                 let entry = &entries[0];
                 assert_eq!(entry.file_grid.len(), 2);
-                assert_eq!(entry.layout.illustrations().len(), 1);
+                assert_eq!(entry.layout.illustrations().len(), 2);
                 assert_eq!(
                     wanted,
                     if graphics {
@@ -6100,6 +6092,57 @@ mod tests {
         assert!(entry.file_grid.is_empty());
     }
 
+    #[test]
+    fn offscreen_inline_preview_restores_the_same_pixels_on_the_visible_card() {
+        let mut message = attachment_post(1, &["diagram.png"]).message;
+        message.attachments[0].file.as_mut().unwrap().mime_type = "image/png".into();
+        message.text = "![diagram](attachment:file-1-0)\n\nText before the card.".into();
+        let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        let screen = Size {
+            cols: 60,
+            rows: 4,
+            ..size()
+        };
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: screen.cols,
+            height: screen.rows,
+        };
+        let mut images = chat_images::Cache::default();
+        let channel = ChannelId("fixture-channel".into());
+        let id = AttachmentId("file-1-0".into());
+        assert!(images.begin(&channel, &id));
+        images
+            .finish(&channel, &id, Ok(Some(chat_images::ready_png())))
+            .unwrap();
+        let mut paint = Paint {
+            history: area,
+            surface: UiSurface::new(screen),
+            images: graphics_frame(screen),
+            ..Paint::default()
+        };
+        let mut wanted = Vec::new();
+        paint_history(
+            &mut paint,
+            &mut entries,
+            &mut images,
+            &mut wanted,
+            &channel,
+            None,
+            &Theme::default(),
+            true,
+        );
+        assert!(paint.start >= entries[0].layout.illustrations()[0].rows.end);
+        assert!(paint.has_hit(Hit::File(CardKey {
+            sequence: 1,
+            slot: 0
+        })));
+        assert_eq!(paint.images.placements.len(), 1);
+        assert_eq!(paint.images.images.len(), 1);
+        assert_eq!(wanted, [id]);
+    }
+
     fn annotate_attachment(message: &mut ChannelMessage, slot: usize, caption: &str) {
         let start = message.text.find(caption).expect("fixture caption") as u32;
         message
@@ -6115,8 +6158,13 @@ mod tests {
     fn attachment_reference_opens_only_the_matching_post_slot() {
         let posts = [1, 2].map(|sequence| {
             let mut message = attachment_post(sequence, &["first.pdf", "second.pdf"]).message;
-            message.text = "Plain [File 1], actual [File 2].".into();
-            annotate_attachment(&mut message, 1, "[File 2]");
+            message.text = "Plain [File 2], actual [File 2].".into();
+            let start = message.text.rfind("[File 2]").unwrap() as u32;
+            message.attachment_spans.push(ChannelAttachmentSpan {
+                start,
+                end: start + 8,
+                attachment_id: message.attachments[1].id.clone(),
+            });
             Entry::new(CopyAction::Save, message)
         });
         let mut chat = thread_with_posts(VecDeque::from(posts));
@@ -6133,6 +6181,13 @@ mod tests {
         };
         let wanted = reference(&chat, 1);
         let other = reference(&chat, 2);
+        let literal = (wanted.0 - text_width("[File 2], actual ") as u16, wanted.1);
+        chat.update_button_pointer(Some(literal));
+        assert!(!chat.press_button());
+        assert!(matches!(
+            chat.release_button(false),
+            super::super::Effect::None
+        ));
         chat.update_button_pointer(Some(wanted));
         assert!(chat.press_button());
         chat.update_button_pointer(Some(other));
