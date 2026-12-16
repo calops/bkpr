@@ -104,6 +104,22 @@ impl PaneGeometry {
         }
     }
 
+    fn geometry(
+        &self,
+        index: usize,
+        inset: Option<[u32; 2]>,
+    ) -> Option<(Rect, DecorationGeometry)> {
+        let (&rect, &geometry) = self.rects.get(index).zip(self.placements.get(index))?;
+        if rect.width < 3 || rect.height < 3 {
+            return None;
+        }
+        let geometry = match inset {
+            Some(inset) => inset_geometry(geometry, inset)?,
+            None => geometry,
+        };
+        Some((rect, geometry))
+    }
+
     fn place(
         &self,
         graphics: &SvgGraphics,
@@ -113,13 +129,10 @@ impl PaneGeometry {
         style: DecorationStyle,
         exclusions: &[Rect],
     ) -> bool {
-        let Some((&rect, &geometry)) = self.rects.get(index).zip(self.placements.get(index)) else {
+        let Some((rect, geometry)) = self.geometry(index, None) else {
             return false;
         };
-        rect.width >= 3
-            && rect.height >= 3
-            && graphics
-                .decorate_window_with_geometry(frame, rect, style, base, exclusions, geometry)
+        graphics.decorate_window_with_geometry(frame, rect, style, base, exclusions, geometry)
     }
 }
 
@@ -496,29 +509,22 @@ impl ChromeGraphics {
         let Some(styles) = self.1.as_ref() else {
             return false;
         };
-        let Some((&pane, &geometry)) = self
+        let Some((cached, geometry)) = self
             .3
             .workspace
-            .rects
-            .get(index)
-            .zip(self.3.workspace.placements.get(index))
+            .geometry(index, Some(styles[NATIVE_PANE].inset_px))
         else {
             return false;
         };
-        if pane != rect || rect.width < 3 || rect.height < 3 {
-            return false;
-        }
-        let Some(geometry) = inset_geometry(geometry, styles[NATIVE_PANE].inset_px) else {
-            return false;
-        };
-        self.0.decorate_window_with_geometry(
-            frame,
-            rect,
-            styles[RAISED_PANE],
-            base,
-            exclusions,
-            geometry,
-        )
+        cached == rect
+            && self.0.decorate_window_with_geometry(
+                frame,
+                rect,
+                styles[RAISED_PANE],
+                base,
+                exclusions,
+                geometry,
+            )
     }
 
     /// Paint the tiled sections in the native graphics frame, beneath any overlays.
@@ -863,9 +869,21 @@ mod tests {
             "raised material should occupy the frame/padding band"
         );
         let geometry = chrome.3.workspace.placements[0];
-        let inset = inset_geometry(geometry, [10, 20]).expect("inset raised geometry");
-        assert_eq!(inset.bounds_px, [60, 50, 360, 210]);
-        assert_eq!(inset.clip_px, geometry.clip_px);
+        let reference_geometry = DecorationGeometry {
+            bounds_px: [60, 50, 360, 210],
+            clip_px: geometry.clip_px,
+        };
+        let mut reference = bkpr_tui_framework::blank(size);
+        bkpr_tui_framework::text(&mut reference, 9, 5, "native terminal content", false);
+        assert!(chrome.decorate_window_with_geometry(
+            &mut reference,
+            rect,
+            true,
+            64,
+            &[body],
+            reference_geometry,
+        ));
+        assert_eq!(raised.placements, reference.placements);
 
         let mut recessed = bkpr_tui_framework::blank(size);
         assert!(chrome.decorate_pane(&mut recessed, rect, 0, 64, false, &[body]));

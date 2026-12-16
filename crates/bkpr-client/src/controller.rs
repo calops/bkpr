@@ -5274,7 +5274,7 @@ mod tests {
     }
 
     #[test]
-    fn zoom_badge_is_visible_in_plain_and_fancy_chrome() {
+    fn zoom_badge_is_visible_in_plain_and_fallback_chrome_and_replaced_by_raised_material() {
         let (registry, _) = zoom_registry();
         let mut state = Controller::new(&registry);
         assert!(state.toggle_zoom(&registry));

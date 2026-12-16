@@ -313,6 +313,29 @@ struct ViewFailure {
     diagnostic: diagnostics::DiagnosticId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestorePhase {
+    /// Normal attached view whose snapshots are live.
+    Active,
+    /// Hidden sibling suspended by client-local zoom.
+    Suspended,
+    /// Waiting for a snapshot of the provisional restore policy.
+    CheckpointPending,
+    /// Provisional restore policy observed; ready for final policy.
+    CheckpointObserved,
+    /// Waiting for a snapshot of the final restored policy.
+    FinalPending,
+}
+
+fn same_view_spec(left: &ViewSpec, right: &ViewSpec) -> bool {
+    left.size == right.size
+        && left.interactive == right.interactive
+        && left.visible == right.visible
+        && left.input == right.input
+        && left.clipboard == right.clipboard
+        && left.kitty_graphics == right.kitty_graphics
+}
+
 struct Attached {
     view: String,
     spec: ViewSpec,
@@ -327,12 +350,53 @@ struct Attached {
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
     queued_colors: Option<(u64, ThemeId, u64)>,
     retirement_requested: bool,
-    suspended: bool,
+    restore: RestorePhase,
     retirement_policy: RetirementPolicy,
     retirement_focus_out: bool,
     retirement_error: Option<anyhow::Error>,
 }
 impl Attached {
+    /// Metadata from a fresh active projection; suspended/restoring views use registry facts.
+    fn live_metadata(&self) -> Option<&PaneSnapshot> {
+        (self.restore == RestorePhase::Active).then_some(&self.metadata)
+    }
+
+    /// Apply a polled snapshot while fencing clipboard authority and metadata across
+    /// suspension and the two-step restore checkpoint.
+    fn apply_snapshot(&mut self, mut snapshot: updates::Snapshot) -> Result<()> {
+        let matched = snapshot
+            .metadata
+            .views
+            .iter()
+            .any(|info| info.id == self.view && same_view_spec(&info.spec, &self.spec));
+        let allow_clipboard = match self.restore {
+            RestorePhase::Active => self.spec.clipboard,
+            RestorePhase::FinalPending => matched && self.spec.clipboard,
+            RestorePhase::Suspended
+            | RestorePhase::CheckpointPending
+            | RestorePhase::CheckpointObserved => false,
+        };
+        if !allow_clipboard {
+            snapshot.metadata.clipboard = None;
+        }
+        let phase = self.restore;
+        self.apply(snapshot)?;
+        if !allow_clipboard {
+            self.metadata.clipboard = None;
+            self.clipboard_id = None;
+        }
+        match (phase, matched) {
+            (RestorePhase::CheckpointPending, true) => {
+                self.restore = RestorePhase::CheckpointObserved;
+            }
+            (RestorePhase::FinalPending, true) => {
+                self.restore = RestorePhase::Active;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn retire(
         &mut self,
         input: &InputPump,
@@ -608,6 +672,7 @@ struct App {
     /// creations; durable configuration storage belongs to issue #9.
     recent_directories: Vec<PathBuf>,
     selection_epoch: u64,
+    presentation_epoch: u64,
     modal_epoch: u64,
     external_warning_presented: bool,
     responses: Vec<DeviceResponse>,
@@ -986,20 +1051,18 @@ impl App {
         self.state.reconcile(&self.registry);
         self.synchronize_tree_focus();
     }
-    fn zoom_target_available(&self, target: &SidebarTarget) -> bool {
+    fn zoom_available(registry: &RegistrySnapshot, target: &SidebarTarget) -> bool {
         let SidebarTarget::Pane { workspace, pane } = target else {
             return false;
         };
-        let Some(workspace) = self
-            .registry
+        let Some(workspace) = registry
             .workspaces
             .iter()
             .find(|candidate| candidate.id == *workspace)
         else {
             return false;
         };
-        let window_id = self
-            .registry
+        let window_id = registry
             .panes
             .iter()
             .find(|info| {
@@ -1007,7 +1070,7 @@ impl App {
             })
             .and_then(|info| info.window_id.as_deref())
             .or_else(|| {
-                self.registry
+                registry
                     .graphical_panes
                     .iter()
                     .find(|info| info.id == *pane && info.workspace_id == workspace.id)
@@ -1023,6 +1086,19 @@ impl App {
                 })
         })
     }
+    fn zoom_target_available(&self, target: &TreeTarget) -> bool {
+        let TreeNode::Native(native) = &target.node else {
+            return false;
+        };
+        let tree = self.tree.lock().unwrap();
+        if let Some(session) = tree.session(target.owner) {
+            Self::zoom_available(&session.registry, native)
+        } else if target.owner == self.tree_owner() {
+            Self::zoom_available(&self.registry, native)
+        } else {
+            false
+        }
+    }
     fn toggle_zoom(&mut self) -> Result<()> {
         anyhow::ensure!(
             !self.chat.visible(),
@@ -1030,6 +1106,8 @@ impl App {
         );
         self.retire_resize();
         if self.state.toggle_zoom(&self.registry) {
+            self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
+            self.select_current_lease();
             Ok(())
         } else {
             bail!("focused pane already fills this window")
@@ -1168,9 +1246,10 @@ impl App {
         }
         if let TreeNode::Native(native) = &target.node
             && let SidebarTarget::Pane { pane, .. } = native
-            && self.zoom_target_available(native)
+            && Self::zoom_available(&session.registry, native)
         {
-            let zoomed = self.state.zoom_pane() == Some(pane.as_str());
+            let zoomed =
+                target.owner == self.tree_owner() && self.state.zoom_pane() == Some(pane.as_str());
             actions.push(item(
                 if zoomed { "󰡍" } else { "󰊓" },
                 if zoomed { "Unzoom pane" } else { "Zoom pane" },
@@ -1456,6 +1535,9 @@ impl App {
             self.spawn_defaults.is_some() && !self.socket.is_revoked()
         };
         if !backend_available {
+            if matches!(action, Action::ToggleZoom | Action::ExitZoom) {
+                return self.state.zoomed() && !self.chat.visible();
+            }
             return matches!(
                 action,
                 Action::CommandPrefix
@@ -1471,8 +1553,6 @@ impl App {
                     | Action::ActivateSelected
                     | Action::OpenThemes
                     | Action::ToggleChrome
-                    | Action::ToggleZoom
-                    | Action::ExitZoom
                     | Action::Cancel
                     | Action::Submit
                     | Action::Edit(_)
@@ -1536,10 +1616,6 @@ impl App {
             Action::ToggleZoom if self.state.sidebar.active => self
                 .sidebar_target
                 .as_ref()
-                .and_then(|target| match &target.node {
-                    TreeNode::Native(native) => Some(native),
-                    TreeNode::Session => None,
-                })
                 .is_some_and(|target| self.zoom_target_available(target)),
             Action::ToggleZoom => {
                 !self.chat.visible() && self.state.can_toggle_zoom(&self.registry)
@@ -1822,7 +1898,12 @@ impl App {
             .as_ref()
             .and_then(|id| self.registry.panes.iter().find(|pane| &pane.id == id))
             .and_then(|pane| {
-                recognized_harness(pane, self.views.get(&pane.id).map(|view| &view.metadata))
+                recognized_harness(
+                    pane,
+                    self.views
+                        .get(&pane.id)
+                        .and_then(|view| view.live_metadata()),
+                )
             })
             .and_then(|harness| harness.managed.as_ref())
             .map(|managed| managed.launch_id.as_str());
@@ -1908,7 +1989,7 @@ impl App {
             &self.registry,
             self.state.focused.as_deref(),
             tree.project_slots(self.tree_owner()),
-            |pane| self.views.get(pane).map(|view| &view.metadata),
+            |pane| self.views.get(pane).and_then(|view| view.live_metadata()),
         ));
     }
     fn finder_intent(&mut self, intent: crate::finder::FinderIntent) -> Result<()> {
@@ -2360,6 +2441,7 @@ impl App {
             self.close_search();
         }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
         self.state.focus(pane);
     }
     fn switch(&mut self, workspace: String) {
@@ -2369,6 +2451,7 @@ impl App {
             self.close_search();
         }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
         self.state.switch(workspace, &self.registry);
         self.activate_layout();
     }
@@ -2379,6 +2462,7 @@ impl App {
             self.close_search();
         }
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
         self.state.switch_window(window, &self.registry);
         self.activate_layout();
     }
@@ -2860,6 +2944,12 @@ impl App {
         match self.enqueue(pane, request) {
             Ok(()) => Ok(true),
             Err(error) => {
+                if error
+                    .downcast_ref::<updates::InputRejected>()
+                    .is_some_and(|rejected| rejected.0.capacity)
+                {
+                    return Ok(false);
+                }
                 self.scope_input_result(Err(error))?;
                 Ok(false)
             }
@@ -2882,7 +2972,8 @@ impl App {
         let revision = self.colors.revision;
         let mut pending = Vec::new();
         for (pane, view) in &mut self.views {
-            let owns_size = view.spec.visible
+            let owns_size = view.restore == RestorePhase::Active
+                && view.spec.visible
                 && !view.retirement_requested
                 && view
                     .metadata
@@ -2960,7 +3051,7 @@ impl App {
             }
             let result = view.pump.latest().and_then(|snapshot| {
                 if let Some(snapshot) = snapshot {
-                    view.apply(snapshot)?;
+                    view.apply_snapshot(snapshot)?;
                 }
                 Ok(())
             });
@@ -3322,11 +3413,10 @@ impl App {
             .iter()
             .any(|info| info.id == pane && info.status == PaneStatus::Exited)
             || self.views.get(pane).is_some_and(|attached| {
-                attached.metadata.error.is_none()
-                    && matches!(
-                        attached.metadata.lifecycle.as_str(),
-                        "exited" | "terminated"
-                    )
+                attached.live_metadata().is_some_and(|metadata| {
+                    metadata.error.is_none()
+                        && matches!(metadata.lifecycle.as_str(), "exited" | "terminated")
+                })
             })
     }
     fn active(&self) -> Option<(String, String)> {
@@ -3893,19 +3983,32 @@ impl App {
             })
             .cloned()
             .collect::<Vec<_>>();
-        if self
-            .consent
-            .as_ref()
-            .is_some_and(|c| removed.contains(&c.pane) && (!self.backgrounded || !c.state.sent))
-        {
+        let hidden_candidates: Vec<(String, String)> = self
+            .views
+            .iter()
+            .filter(|(pane, attached)| {
+                !attached.retirement_requested
+                    && attached.restore != RestorePhase::Suspended
+                    && layout_visible.contains(*pane)
+                    && !visible.contains(*pane)
+                    && !self.view_failures.contains_key(*pane)
+                    && (attached.spec.visible
+                        || attached.spec.interactive
+                        || attached.spec.clipboard)
+            })
+            .map(|(pane, attached)| (pane.clone(), attached.view.clone()))
+            .collect();
+        if self.consent.as_ref().is_some_and(|c| {
+            (removed.contains(&c.pane) || hidden_candidates.iter().any(|(pane, _)| pane == &c.pane))
+                && (!self.backgrounded || !c.state.sent)
+        }) {
             let result = self.finish_consent(ClipboardResponse::denied());
             self.scope_input_result(result)?;
         }
         if !self.backgrounded
-            && self
-                .paste_target
-                .as_ref()
-                .is_some_and(|(pane, _)| removed.contains(pane))
+            && self.paste_target.as_ref().is_some_and(|(pane, _)| {
+                removed.contains(pane) || hidden_candidates.iter().any(|(hidden, _)| hidden == pane)
+            })
         {
             let result = self.abort_listing("paste origin left the visible layout");
             self.scope_input_result(result)?;
@@ -3913,43 +4016,6 @@ impl App {
         for id in removed {
             let result = self.retire_view(&id, true);
             self.scope_input_result(result)?;
-        }
-        let hidden_specs: Vec<(String, ViewSpec)> = self
-            .views
-            .iter()
-            .filter_map(|(pane, attached)| {
-                if attached.retirement_requested
-                    || !layout_visible.contains(pane)
-                    || visible.contains(pane)
-                    || self.view_failures.contains_key(pane)
-                {
-                    return None;
-                }
-                (attached.spec.visible || attached.spec.interactive || attached.spec.clipboard)
-                    .then(|| {
-                        let mut spec = attached.spec.clone();
-                        spec.visible = false;
-                        spec.interactive = false;
-                        spec.clipboard = false;
-                        (pane.clone(), spec)
-                    })
-            })
-            .collect();
-        for (pane, spec) in hidden_specs {
-            let Some(view) = self.views.get(&pane).map(|attached| attached.view.clone()) else {
-                continue;
-            };
-            if self.queue_control(
-                &pane,
-                PaneRequest::Update {
-                    view_id: view,
-                    spec: spec.clone(),
-                },
-            )? {
-                let attached = self.views.get_mut(&pane).unwrap();
-                attached.spec = spec;
-                attached.suspended = true;
-            }
         }
         let mut index = 0;
         while index < self.retiring_candidates.len() {
@@ -4008,47 +4074,107 @@ impl App {
                 if attached.retirement_requested {
                     continue;
                 }
-                if attached.spec.clipboard
-                    && !spec.clipboard
-                    && self.device_busy(id, &attached.view)
-                {
-                    continue;
-                }
-                if attached.spec.size != local
-                    || !attached.spec.visible
-                    || attached.spec.interactive != spec.interactive
-                    || attached.spec.input != spec.input
-                    || attached.spec.clipboard != spec.clipboard
-                    || attached.spec.kitty_graphics != spec.kitty_graphics
-                    || attached.suspended
-                    || self.lease_pending.contains(id)
-                {
-                    let view = attached.view.clone();
-                    let activate =
-                        (self.lease_pending.contains(id) || attached.suspended) && spec.interactive;
-                    let request = if activate {
-                        PaneRequest::Activate {
-                            view_id: view,
-                            spec: spec.clone(),
+                match attached.restore {
+                    RestorePhase::CheckpointPending | RestorePhase::FinalPending => continue,
+                    RestorePhase::Suspended => {
+                        let view = attached.view.clone();
+                        let mut step = spec.clone();
+                        step.visible = true;
+                        step.interactive = false;
+                        step.clipboard = false;
+                        if self.queue_control(
+                            id,
+                            PaneRequest::Update {
+                                view_id: view,
+                                spec: step.clone(),
+                            },
+                        )? {
+                            let attached = self.views.get_mut(id).unwrap();
+                            attached.spec = step;
+                            attached.restore = RestorePhase::CheckpointPending;
+                            attached.metadata.clipboard = None;
+                            attached.clipboard_id = None;
                         }
-                    } else {
-                        PaneRequest::Update {
-                            view_id: view,
-                            spec: spec.clone(),
+                    }
+                    RestorePhase::CheckpointObserved => {
+                        if same_view_spec(&spec, &attached.spec) {
+                            let attached = self.views.get_mut(id).unwrap();
+                            attached.spec = spec;
+                            attached.restore = RestorePhase::Active;
+                            self.lease_pending.remove(id);
+                            continue;
                         }
-                    };
-                    let reassert_focus =
-                        activate && spec.input && self.state.focused.as_ref() == Some(id);
-                    if self.queue_control(id, request)? {
-                        let attached = self.views.get_mut(id).unwrap();
-                        attached.spec = spec;
-                        attached.suspended = false;
-                        self.lease_pending.remove(id);
-                        if reassert_focus
-                            && let Some(intent) = &mut self.focus_intent
-                            && intent.pane == *id
+                        let view = attached.view.clone();
+                        let activate =
+                            self.lease_pending.contains(id) && spec.interactive && foreground;
+                        let request = if activate {
+                            PaneRequest::Activate {
+                                view_id: view,
+                                spec: spec.clone(),
+                            }
+                        } else {
+                            PaneRequest::Update {
+                                view_id: view,
+                                spec: spec.clone(),
+                            }
+                        };
+                        let reassert_focus =
+                            activate && spec.input && self.state.focused.as_ref() == Some(id);
+                        if self.queue_control(id, request)? {
+                            let attached = self.views.get_mut(id).unwrap();
+                            attached.spec = spec;
+                            attached.restore = RestorePhase::FinalPending;
+                            self.lease_pending.remove(id);
+                            if reassert_focus
+                                && let Some(intent) = &mut self.focus_intent
+                                && intent.pane == *id
+                            {
+                                intent.pending = true;
+                            }
+                        }
+                    }
+                    RestorePhase::Active => {
+                        if attached.spec.clipboard
+                            && !spec.clipboard
+                            && self.device_busy(id, &attached.view)
                         {
-                            intent.pending = true;
+                            continue;
+                        }
+                        if attached.spec.size != local
+                            || !attached.spec.visible
+                            || attached.spec.interactive != spec.interactive
+                            || attached.spec.input != spec.input
+                            || attached.spec.clipboard != spec.clipboard
+                            || attached.spec.kitty_graphics != spec.kitty_graphics
+                            || self.lease_pending.contains(id)
+                        {
+                            let view = attached.view.clone();
+                            let activate =
+                                self.lease_pending.contains(id) && spec.interactive && foreground;
+                            let request = if activate {
+                                PaneRequest::Activate {
+                                    view_id: view,
+                                    spec: spec.clone(),
+                                }
+                            } else {
+                                PaneRequest::Update {
+                                    view_id: view,
+                                    spec: spec.clone(),
+                                }
+                            };
+                            let reassert_focus =
+                                activate && spec.input && self.state.focused.as_ref() == Some(id);
+                            if self.queue_control(id, request)? {
+                                let attached = self.views.get_mut(id).unwrap();
+                                attached.spec = spec;
+                                self.lease_pending.remove(id);
+                                if reassert_focus
+                                    && let Some(intent) = &mut self.focus_intent
+                                    && intent.pane == *id
+                                {
+                                    intent.pending = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -4081,6 +4207,38 @@ impl App {
                         self.begin_pane_attach(id, local);
                     }
                 }
+            }
+        }
+        for (pane, view) in hidden_candidates {
+            let Some(attached) = self.views.get(&pane) else {
+                continue;
+            };
+            if attached.retirement_requested
+                || self.view_failures.contains_key(&pane)
+                || attached.restore == RestorePhase::Suspended
+                || !(attached.spec.visible || attached.spec.interactive || attached.spec.clipboard)
+            {
+                continue;
+            }
+            if self.device_busy(&pane, &view) {
+                continue;
+            }
+            let mut spec = attached.spec.clone();
+            spec.visible = false;
+            spec.interactive = false;
+            spec.clipboard = false;
+            if self.queue_control(
+                &pane,
+                PaneRequest::Update {
+                    view_id: view,
+                    spec: spec.clone(),
+                },
+            )? {
+                let attached = self.views.get_mut(&pane).unwrap();
+                attached.spec = spec;
+                attached.restore = RestorePhase::Suspended;
+                attached.metadata.clipboard = None;
+                attached.clipboard_id = None;
             }
         }
         self.notify_focus()
@@ -4116,6 +4274,11 @@ impl App {
         self.application_has_focus()
             .then(|| self.active())
             .flatten()
+            .filter(|(pane, _)| {
+                self.views
+                    .get(pane)
+                    .is_some_and(|view| view.restore == RestorePhase::Active)
+            })
     }
 
     fn notify_focus(&mut self) -> Result<()> {
@@ -4370,6 +4533,7 @@ impl App {
             lane: updates::InputLane::Commands,
             stopped,
             unknown_outcome,
+            capacity: false,
             not_dispatched,
             error: format!("{error:#}; following pane input was not dispatched"),
         })
@@ -4521,6 +4685,7 @@ impl App {
             !consent.state.paste
                 && self.views.get(&consent.pane).is_none_or(|view| {
                     self.view_failures.contains_key(&consent.pane)
+                        || view.restore != RestorePhase::Active
                         || view.clipboard_id.as_ref() != Some(&consent.state.id)
                 })
         }) {
@@ -4550,6 +4715,7 @@ impl App {
             .iter()
             .filter(|(id, view)| {
                 !view.retirement_requested
+                    && view.restore == RestorePhase::Active
                     && view.spec.clipboard
                     && !self.view_failures.contains_key(*id)
                     && view.metadata.clipboard.is_some()
@@ -6104,8 +6270,9 @@ impl App {
         if self.history_key(&event, rects)? {
             return Ok(false);
         }
-        if crate::keyguide::lookup(self.guide_context(), &event)
-            == Some(crate::keyguide::Action::ExitZoom)
+        if self.state.zoomed()
+            && crate::keyguide::lookup(self.guide_context(), &event)
+                == Some(crate::keyguide::Action::ExitZoom)
         {
             self.state.suppressed.insert(event.key.clone());
             self.toggle_zoom()?;
@@ -7416,7 +7583,7 @@ fn attach(
         transports: Vec::new(),
         queued_colors: None,
         retirement_requested: false,
-        suspended: false,
+        restore: RestorePhase::Active,
         retirement_policy: RetirementPolicy::Visible,
         retirement_focus_out: false,
         retirement_error: None,
@@ -7514,6 +7681,7 @@ impl App {
             path_completion: None,
             recent_directories: Vec::new(),
             selection_epoch: 0,
+            presentation_epoch: 0,
             modal_epoch: 0,
             external_warning_presented: false,
             responses: Vec::new(),
@@ -7893,7 +8061,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 terminal.observed_focus() != Some(false),
             )?;
             app.poll_views();
-            app.sync_pane_feedback(size, &layout_rects);
+            app.notify_focus()?;
+            app.sync_pane_feedback(size, rects);
             let search = app.flush_search();
             app.scope_input_result(search)?;
             let tick = app.selection_tick();
@@ -8157,7 +8326,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             placeholders.retain(|_, (_, visible)| std::mem::take(visible));
             if let Some(finder) = &mut app.finder {
                 finder.update_registry(&app.registry, tree.project_slots(active_owner), |pane| {
-                    app.views.get(pane).map(|view| &view.metadata)
+                    app.views.get(pane).and_then(|view| view.live_metadata())
                 });
             }
             let regular_modal = consent_open
@@ -9996,6 +10165,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     continue;
                 }
                 let app = sessions.app_mut();
+                let presentation_before = (
+                    app.presentation_epoch,
+                    app.state.sidebar.active,
+                    app.chat.visible(),
+                    app.state.form.is_some(),
+                    app.sidebar_menu.is_some(),
+                );
                 match event {
                     ClientEvent::Reply(response) => {
                         if let Some(key) = response.strip_prefix(b"key;") {
@@ -10078,7 +10254,16 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     }
                     _ => {}
                 }
-                if app.session_action.is_some() {
+                if app.session_action.is_some()
+                    || presentation_before
+                        != (
+                            app.presentation_epoch,
+                            app.state.sidebar.active,
+                            app.chat.visible(),
+                            app.state.form.is_some(),
+                            app.sidebar_menu.is_some(),
+                        )
+                {
                     break;
                 }
             }
@@ -10599,6 +10784,7 @@ pub(super) mod tests {
                 path_completion: None,
                 recent_directories: Vec::new(),
                 selection_epoch: 0,
+                presentation_epoch: 0,
                 modal_epoch: 0,
                 external_warning_presented: false,
                 responses: Vec::new(),
@@ -12148,7 +12334,7 @@ pub(super) mod tests {
                 transports: Vec::new(),
                 queued_colors: None,
                 retirement_requested: false,
-                suspended: false,
+                restore: RestorePhase::Active,
                 retirement_policy: RetirementPolicy::Visible,
                 retirement_focus_out: false,
                 retirement_error: None,
@@ -16452,6 +16638,7 @@ pub(super) mod tests {
             let (kind, spec) = match request {
                 PaneRequest::Update { spec, .. } => ("update", spec),
                 PaneRequest::Activate { spec, .. } => ("activate", spec),
+                PaneRequest::Focus { .. } => continue,
                 _ => panic!("unexpected pane request"),
             };
             updates.push(CapturedPaneUpdate {
@@ -16484,6 +16671,425 @@ pub(super) mod tests {
             clipboard,
             input: true,
         }
+    }
+
+    fn pending_clipboard(request_id: &str, view_id: &str) -> ClipboardPending {
+        ClipboardPending {
+            request_id: request_id.into(),
+            view_id: view_id.into(),
+            request: ClipboardRequest {
+                operation: ClipboardOperation::Write {
+                    contents: vec![ClipboardContent {
+                        mime: "text/plain".into(),
+                        data: b"clipboard".to_vec(),
+                    }],
+                },
+                location: ClipboardLocation::Standard,
+                name: String::new(),
+                granted: true,
+                can_remember: false,
+                paste_offer_id: None,
+            },
+        }
+    }
+
+    fn snapshot_for_view(
+        view: &Attached,
+        spec: ViewSpec,
+        clipboard: Option<ClipboardPending>,
+    ) -> updates::Snapshot {
+        let mut metadata = view.metadata.clone();
+        metadata.snapshot_revision = metadata.snapshot_revision.wrapping_add(1);
+        metadata.views = vec![ViewInfo {
+            id: view.view.clone(),
+            spec,
+            activity: 1,
+            scrollback_offset: 0,
+        }];
+        metadata.clipboard_pending = clipboard.is_some();
+        metadata.clipboard = clipboard;
+        updates::Snapshot {
+            metadata,
+            scene: None,
+            transports: Vec::new(),
+            sequence: 1,
+            held_as_of: 0,
+        }
+    }
+
+    fn apply_view_snapshot(
+        app: &mut App,
+        pane: &str,
+        spec: ViewSpec,
+        clipboard: Option<ClipboardPending>,
+    ) {
+        let snapshot = snapshot_for_view(&app.views[pane], spec, clipboard);
+        app.views
+            .get_mut(pane)
+            .unwrap()
+            .apply_snapshot(snapshot)
+            .unwrap();
+    }
+
+    #[test]
+    fn pane_zoom_fences_clipboard_and_metadata_until_restoration_confirmed() {
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        let original = app.views["beta"].spec.clone();
+        let view_id = app.views["beta"].view.clone();
+
+        app.toggle_zoom().unwrap();
+        let zoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        assert_eq!(app.views["beta"].restore, RestorePhase::Suspended);
+        assert!(app.views["beta"].live_metadata().is_none());
+        assert!(app.views["beta"].metadata.clipboard.is_none());
+
+        app.toggle_zoom().unwrap();
+        let unzoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &unzoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        assert_eq!(app.views["beta"].restore, RestorePhase::CheckpointPending);
+        let step = app.views["beta"].spec.clone();
+        assert!(step.visible && !step.interactive && !step.clipboard);
+
+        let stale = snapshot_for_view(
+            &app.views["beta"],
+            original,
+            Some(pending_clipboard("stale", &view_id)),
+        );
+        app.views
+            .get_mut("beta")
+            .unwrap()
+            .apply_snapshot(stale)
+            .unwrap();
+        assert_eq!(app.views["beta"].restore, RestorePhase::CheckpointPending);
+        assert!(app.views["beta"].metadata.clipboard.is_none());
+        assert!(app.views["beta"].clipboard_id.is_none());
+        assert!(app.views["beta"].live_metadata().is_none());
+
+        let checkpoint = snapshot_for_view(
+            &app.views["beta"],
+            step,
+            Some(pending_clipboard("checkpoint", &view_id)),
+        );
+        app.views
+            .get_mut("beta")
+            .unwrap()
+            .apply_snapshot(checkpoint)
+            .unwrap();
+        assert_eq!(app.views["beta"].restore, RestorePhase::CheckpointObserved);
+        assert!(app.views["beta"].metadata.clipboard.is_none());
+        assert!(app.views["beta"].live_metadata().is_none());
+
+        app.sync_views(pointer.size, &layout, &unzoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        assert_eq!(app.views["beta"].restore, RestorePhase::FinalPending);
+        let final_spec = app.views["beta"].spec.clone();
+        assert!(final_spec.visible && final_spec.interactive && final_spec.clipboard);
+        let fresh = snapshot_for_view(
+            &app.views["beta"],
+            final_spec,
+            Some(pending_clipboard("fresh", &view_id)),
+        );
+        app.views
+            .get_mut("beta")
+            .unwrap()
+            .apply_snapshot(fresh)
+            .unwrap();
+        assert_eq!(app.views["beta"].restore, RestorePhase::Active);
+        assert!(app.views["beta"].live_metadata().is_some());
+        assert_eq!(
+            app.views["beta"]
+                .metadata
+                .clipboard
+                .as_ref()
+                .unwrap()
+                .request_id,
+            "fresh"
+        );
+    }
+
+    #[test]
+    fn pane_zoom_unfocused_restoration_does_not_claim_sizing() {
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        app.toggle_zoom().unwrap();
+        let zoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+
+        app.toggle_zoom().unwrap();
+        let unzoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &unzoomed, false)
+            .unwrap();
+        let first = captured_pane_updates(&capture);
+        assert!(
+            first.iter().all(|update| update.kind == "update"),
+            "{first:?}"
+        );
+        assert_eq!(app.views["beta"].restore, RestorePhase::CheckpointPending);
+        let step = app.views["beta"].spec.clone();
+        apply_view_snapshot(&mut app, "beta", step, None);
+        app.sync_views(pointer.size, &layout, &unzoomed, false)
+            .unwrap();
+        let second = captured_pane_updates(&capture);
+        assert!(
+            second.iter().all(|update| update.kind == "update"),
+            "{second:?}"
+        );
+        assert!(second.iter().all(|update| update.kind != "activate"));
+        assert!(second.iter().any(|update| {
+            update.pane == "beta" && update.visible && update.interactive && update.clipboard
+        }));
+    }
+
+    #[test]
+    fn pane_zoom_restores_focus_in_after_activation_is_confirmed() {
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        app.toggle_zoom().unwrap();
+        let zoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+
+        app.focus("beta".into());
+        let unzoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &unzoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        app.notify_focus().unwrap();
+        while capture.try_recv().is_ok() {}
+        let step = app.views["beta"].spec.clone();
+        apply_view_snapshot(&mut app, "beta", step, None);
+        app.sync_views(pointer.size, &layout, &unzoomed, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        assert_eq!(app.views["beta"].restore, RestorePhase::FinalPending);
+        app.notify_focus().unwrap();
+        assert!(!matches!(
+            capture.try_recv(),
+            Ok(Operation::Pane {
+                request: PaneRequest::Focus { focused: true, .. },
+                ..
+            })
+        ));
+        let final_spec = app.views["beta"].spec.clone();
+        apply_view_snapshot(&mut app, "beta", final_spec, None);
+        assert_eq!(app.views["beta"].restore, RestorePhase::Active);
+        app.notify_focus().unwrap();
+        let mut focused = false;
+        while let Ok(operation) = capture.try_recv() {
+            if let Operation::Pane {
+                pane_id,
+                request:
+                    PaneRequest::Focus {
+                        view_id,
+                        focused: true,
+                    },
+            } = operation
+            {
+                focused |= pane_id == "beta" && view_id == "beta-view";
+            }
+        }
+        assert!(focused, "focus-in must follow confirmed activation");
+    }
+
+    #[test]
+    fn pane_zoom_suspension_cancels_inflight_enhanced_paste() {
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        let mut paste = consent(true);
+        paste.pane = "beta".into();
+        paste.view = "beta-view".into();
+        app.consent = Some(paste);
+        app.toggle_zoom().unwrap();
+        let zoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        assert!(app.consent.is_none());
+        assert_eq!(app.views["beta"].restore, RestorePhase::Suspended);
+        while let Ok(operation) = capture.try_recv() {
+            assert!(!matches!(
+                operation,
+                Operation::Pane {
+                    request: PaneRequest::PasteContents { .. },
+                    ..
+                }
+            ));
+        }
+
+        let (mut app, capture) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let layout = app.layout_rects(pointer.size);
+        let presented = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &presented, true)
+            .unwrap();
+        while capture.try_recv().is_ok() {}
+        app.paste_reply(b"5522;type=read:status=OK:pw=cHc=;")
+            .unwrap();
+        assert!(app.paste_offer.is_some());
+        app.focus("beta".into());
+        app.toggle_zoom().unwrap();
+        let zoomed = app.rects(pointer.size);
+        app.sync_views(pointer.size, &layout, &zoomed, true)
+            .unwrap();
+        assert!(app.paste_offer.is_none());
+        assert!(app.paste_target.is_none());
+        assert_eq!(app.views["focused-pane"].restore, RestorePhase::Suspended);
+    }
+
+    #[test]
+    fn dense_grid_zoom_prioritizes_focused_update_and_defers_policy_backpressure() {
+        let (mut app, capture) = fixture();
+        for index in 0..9 {
+            let pane = format!("grid-{index}");
+            let view = format!("grid-view-{index}");
+            attach_named_fixture(&mut app, &pane, &view);
+            app.registry.panes.last_mut().unwrap().workspace_id = Some("grid".into());
+            app.registry.panes.last_mut().unwrap().window_id = Some("grid-window".into());
+        }
+        app.state.focused = Some("grid-0".into());
+        app.notified_focus = None;
+        app.focus_intent = None;
+        app.lease_pending.clear();
+        let size = size();
+        let layout: Vec<(String, Rect)> = (0..9)
+            .map(|index| {
+                (
+                    format!("grid-{index}"),
+                    Rect {
+                        x: index as u16 * 3,
+                        y: 0,
+                        width: 10,
+                        height: 8,
+                    },
+                )
+            })
+            .collect();
+        let full = app.screen_geometry(size).1;
+        let presented = vec![("grid-0".to_string(), full)];
+        app.sync_views(size, &layout, &presented, true).unwrap();
+        assert!(app.input_failures.is_empty());
+        assert!(app.latest_diagnostic().is_none());
+        let first = captured_pane_updates(&capture);
+        assert_eq!(first.len(), 8);
+        assert_eq!(first.first().unwrap().pane, "grid-0");
+        assert_eq!(
+            first
+                .iter()
+                .filter(|update| update.pane == "grid-0")
+                .count(),
+            1
+        );
+
+        app.sync_views(size, &layout, &presented, true).unwrap();
+        assert!(app.input_failures.is_empty());
+        assert!(app.latest_diagnostic().is_none());
+        let second = captured_pane_updates(&capture);
+        assert_eq!(second.len(), 1);
+        assert!(!first.iter().any(|update| update.pane == second[0].pane));
+        assert!(second[0].pane.starts_with("grid-"));
+        assert!(!second[0].visible && !second[0].interactive && !second[0].clipboard);
+    }
+
+    #[test]
+    fn unavailable_session_does_not_advertise_zoom() {
+        let (mut app, _) = fixture();
+        resize_fixture(&mut app);
+        app.socket = Endpoint::unavailable();
+        app.spawn_defaults = None;
+        assert!(!app.supports_action(crate::keyguide::Action::ToggleZoom));
+        assert!(!app.supports_action(crate::keyguide::Action::ExitZoom));
+
+        let (mut app, _) = fixture();
+        resize_fixture(&mut app);
+        app.toggle_zoom().unwrap();
+        app.socket = Endpoint::unavailable();
+        app.spawn_defaults = None;
+        assert!(app.supports_action(crate::keyguide::Action::ToggleZoom));
+        assert!(app.supports_action(crate::keyguide::Action::ExitZoom));
+        app.toggle_zoom().unwrap();
+        assert!(!app.state.zoomed());
+    }
+
+    #[test]
+    fn collapsed_zoom_feedback_resolves_from_presented_rects() {
+        let (mut app, _capture) = fixture();
+        attach_fixture(&mut app);
+        attach_named_fixture(&mut app, "beta", "beta-view");
+        app.registry.workspaces = vec![Workspace {
+            id: "resize".into(),
+            name: "resize".into(),
+            revision: 1,
+            windows: vec![Window {
+                id: "resize-window".into(),
+                name: "Resize".into(),
+                revision: 1,
+                layout: Some(LayoutNode::Split {
+                    axis: Axis::Vertical,
+                    ratio: 500,
+                    first: Box::new(LayoutNode::Leaf {
+                        pane_id: "focused-pane".into(),
+                    }),
+                    second: Box::new(LayoutNode::Leaf {
+                        pane_id: "beta".into(),
+                    }),
+                }),
+            }],
+        }];
+        for pane in &mut app.registry.panes {
+            pane.workspace_id = Some("resize".into());
+            pane.window_id = Some("resize-window".into());
+        }
+        app.state = Controller::new(&app.registry);
+        app.state.focus("beta".into());
+        app.toggle_zoom().unwrap();
+        let tiny = Size {
+            cols: 30,
+            rows: 4,
+            ..size()
+        };
+        let layout = app.layout_rects(tiny);
+        let presented = app.rects(tiny);
+        assert_eq!(layout.len(), 1);
+        assert_eq!(layout[0].0, "focused-pane");
+        assert_eq!(presented[0].0, "beta");
+        app.sync_views(tiny, &layout, &presented, true).unwrap();
+        let viewport = app.pane_content(presented[0].1).size(tiny);
+        app.begin_pane_attach("beta", viewport);
+        assert!(app.pane_feedback.contains_key("beta"));
+        app.sync_pane_feedback(tiny, &presented);
+        assert!(
+            !app.pane_feedback.contains_key("beta"),
+            "a presented frame must resolve its loading feedback"
+        );
     }
 
     #[test]
@@ -16551,8 +17157,8 @@ pub(super) mod tests {
         assert_eq!(
             captured_pane_updates(&capture),
             vec![
-                pane_update("focused-pane", original, "update", true, true, true),
-                pane_update("beta", peer, "activate", true, true, true),
+                pane_update("focused-pane", original, "activate", true, true, true),
+                pane_update("beta", peer, "update", true, false, false),
             ]
         );
 
@@ -16658,8 +17264,8 @@ pub(super) mod tests {
         assert_eq!(
             captured_pane_updates(&capture),
             vec![
+                pane_update("focused-pane", full, "activate", true, true, true),
                 pane_update("beta", peer, "update", false, false, false),
-                pane_update("focused-pane", full, "update", true, true, true),
             ]
         );
         assert_eq!(app.views["beta"].spec.size, peer);
@@ -16680,8 +17286,8 @@ pub(super) mod tests {
         assert_eq!(
             captured_pane_updates(&capture),
             vec![
-                pane_update("focused-pane", original, "update", true, true, true),
-                pane_update("beta", peer, "activate", true, true, true),
+                pane_update("focused-pane", original, "activate", true, true, true),
+                pane_update("beta", peer, "update", true, false, false),
             ]
         );
         assert_eq!(app.views["beta"].spec.size, peer);
@@ -17113,6 +17719,77 @@ pub(super) mod tests {
         );
         select(&mut app, "solo", "solo");
         assert!(!app.supports_action(crate::keyguide::Action::ToggleZoom));
+    }
+
+    #[test]
+    fn sidebar_zoom_availability_uses_the_target_owners_registry() {
+        let (mut app, _) = fixture();
+        let pointer = resize_fixture(&mut app);
+        let own = app.tree_owner();
+        let foreign_owner = TreeOwner {
+            slot: 1,
+            generation: 1,
+        };
+        let own_session = metadata_session(&app, own, SessionStatus::Online);
+        let mut foreign_session =
+            (*metadata_session(&app, foreign_owner, SessionStatus::Online)).clone();
+        let mut foreign = app.registry.clone();
+        foreign.revision += 1;
+        foreign.workspaces.truncate(1);
+        foreign.workspaces[0].id = "foreign".into();
+        foreign.workspaces[0].windows.truncate(1);
+        foreign.workspaces[0].windows[0].id = "foreign-window".into();
+        match foreign.workspaces[0].windows[0].layout.as_mut().unwrap() {
+            LayoutNode::Split { first, second, .. } => {
+                **first = LayoutNode::Leaf {
+                    pane_id: "foreign-a".into(),
+                };
+                **second = LayoutNode::Leaf {
+                    pane_id: "foreign-b".into(),
+                };
+            }
+            layout => {
+                *layout = LayoutNode::Leaf {
+                    pane_id: "foreign-a".into(),
+                }
+            }
+        }
+        foreign.panes[0].id = "foreign-a".into();
+        foreign.panes[1].id = "foreign-b".into();
+        for pane in &mut foreign.panes {
+            pane.workspace_id = Some("foreign".into());
+            pane.window_id = Some("foreign-window".into());
+        }
+        foreign_session.registry = Arc::new(foreign);
+        app.tree
+            .lock()
+            .unwrap()
+            .reconcile(vec![own_session, Arc::new(foreign_session)], own);
+        app.state.sidebar.active = true;
+        app.sidebar_backend_available = true;
+        let target = TreeTarget {
+            owner: foreign_owner,
+            node: TreeNode::Native(SidebarTarget::Pane {
+                workspace: "foreign".into(),
+                pane: "foreign-b".into(),
+            }),
+        };
+        app.sidebar_target = Some(target.clone());
+        assert!(
+            app.supports_action(crate::keyguide::Action::ToggleZoom),
+            "availability must resolve the target owner's registry"
+        );
+        app.open_sidebar_menu(Some(target), (0, 0), pointer.size);
+        let menu = app.sidebar_menu.as_mut().expect("foreign pane menu");
+        let mut found = false;
+        for _ in 0..32 {
+            if menu.widget.selected() == Some(&crate::keyguide::Action::ToggleZoom) {
+                found = true;
+                break;
+            }
+            menu.widget.navigate(true);
+        }
+        assert!(found, "foreign pane menu must offer Zoom pane");
     }
 
     include!("diagnostic_tests.rs");

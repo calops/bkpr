@@ -207,6 +207,7 @@ pub(crate) struct InputFailure {
     pub lane: InputLane,
     pub stopped: bool,
     pub unknown_outcome: bool,
+    pub(crate) capacity: bool,
     pub not_dispatched: usize,
     pub error: String,
 }
@@ -252,6 +253,7 @@ impl InputFailure {
             lane: InputLane::request(request),
             stopped: false,
             unknown_outcome: false,
+            capacity: false,
             not_dispatched: 0,
             error: String::new(),
         }
@@ -259,6 +261,16 @@ impl InputFailure {
     pub(crate) fn admission(operation: &Operation, error: impl std::fmt::Display) -> InputRejected {
         let mut failure = Self::context(operation);
         failure.id = Self::new_id();
+        failure.error = error.to_string();
+        InputRejected(failure)
+    }
+    pub(crate) fn capacity_admission(
+        operation: &Operation,
+        error: impl std::fmt::Display,
+    ) -> InputRejected {
+        let mut failure = Self::context(operation);
+        failure.id = Self::new_id();
+        failure.capacity = true;
         failure.error = error.to_string();
         InputRejected(failure)
     }
@@ -565,7 +577,7 @@ impl InputPump {
         };
         budget
             .acquire(requests, bytes)
-            .map_err(|error| InputFailure::admission(operation, error).into())
+            .map_err(|error| InputFailure::capacity_admission(operation, error).into())
     }
     fn reserve_before(
         &self,
