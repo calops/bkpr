@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
 mod chat_markdown;
-pub use chat_markdown::chat_markdown;
+pub use chat_markdown::{chat_markdown, chat_markdown_with_attachments};
 mod usage;
 pub use usage::{UsageProjection, usage_projection};
 mod recording;
@@ -1114,6 +1114,14 @@ fn offline_window(comparison: bool, reference: bool) -> Result<AppWindow, slint:
     let app = AppWindow::new()?;
     app.global::<ChatFormatting>()
         .on_markdown(|body| chat_markdown(&body));
+    app.global::<ChatImages>()
+        .on_lookup(|_, _, _| ChatImageState {
+            image: Default::default(),
+            available: false,
+            busy: false,
+            failed: false,
+            status: "".into(),
+        });
     let replay = std::rc::Rc::new(std::cell::RefCell::new(recording::Replay::new()));
     let last = replay.borrow().last_index();
     app.set_replay_last(last);

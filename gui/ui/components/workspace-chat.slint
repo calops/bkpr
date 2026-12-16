@@ -6,12 +6,13 @@ import { Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
 
 export struct ChannelChoice { id: string, label: string }
-export enum ChatBlockKind { prose, heading, code, quote, rule, table }
+export enum ChatBlockKind { prose, heading, code, quote, rule, table, image }
 export enum ChatIntent { note, report, question }
 export struct ChatBlock {
     text: styled-text, kind: ChatBlockKind, level: int, blank-lines: int, table-rows: [ChatTableRow],
+    attachment: string, label: string,
 }
-export struct ChatAttachment { id: string, name: string, description: string, size: string, previewable: bool }
+export struct ChatAttachment { id: string, name: string, description: string, size: string, previewable: bool, byte-len: int }
 export struct ChatRow {
     id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
     timestamp: string,
@@ -20,6 +21,47 @@ export struct ChatRow {
 export struct ChatPage { rows: [ChatRow] }
 export struct ChatPreview {
     post: string, attachment: string, busy: bool, saving: bool, status: string, raster: image,
+}
+export struct ChatImageState {
+    image: image, available: bool, busy: bool, failed: bool, status: string,
+}
+export global ChatImages {
+    in-out property <int> revision: 0;
+    pure callback lookup(string, string, bool) -> ChatImageState;
+}
+
+// Shared lazy image slot: reports viewport visibility and exposes the bounded cache state.
+component ChatImageSlot inherits Rectangle {
+    in property <string> post-id;
+    in property <string> attachment-id;
+    in property <bool> full: true;
+    in property <bool> watching: true;
+    in property <bool> inline-size: false;
+    in property <length> card-height: 56px;
+    in property <length> viewport-top;
+    in property <length> viewport-height;
+    height: root.inline-size
+        ? (root.image-state.available
+            ? min(260px, root.width * root.image-state.image.height
+                / max(1, root.image-state.image.width))
+            : 0px)
+        : root.card-height;
+    out property <ChatImageState> image-state: {
+        ChatImages.revision;
+        ChatImages.lookup(root.post-id, root.attachment-id, root.full);
+    };
+    private property <bool> on-screen: root.watching && root.width > 0px
+        && root.absolute-position.y + max(1px, root.height) > root.viewport-top
+        && root.absolute-position.y < root.viewport-top + max(1px, root.viewport-height);
+    callback visibility(bool);
+    callback activated();
+    init => { if (root.watching) { root.visibility(root.on-screen); } }
+    changed on-screen => { if (root.watching) { root.visibility(root.on-screen); } }
+    @children
+    hit := TouchArea {
+        enabled: root.watching;
+        clicked => { root.activated(); }
+    }
 }
 
 enum ChatStatus { normal, loading, warning, offline, read-only }
@@ -44,16 +86,50 @@ component MessageTag inherits Rectangle {
 
 component MarkdownBlock inherits VerticalLayout {
     in property <ChatBlock> block;
+    in property <string> post-id;
+    in property <bool> images-available;
+    in property <length> viewport-top;
+    in property <length> viewport-height;
+    callback open-image();
+    callback image-visible(bool);
     padding-top: root.block.blank-lines * 9px;
     property <bool> code: root.block.kind == ChatBlockKind.code;
     property <bool> quote: root.block.kind == ChatBlockKind.quote;
+    property <bool> image: root.block.kind == ChatBlockKind.image;
     if root.block.kind == ChatBlockKind.rule: Rectangle {
         height: 1px; background: Theme.rule;
     }
     if root.block.kind == ChatBlockKind.table: MarkdownTable {
         rows: root.block.table-rows; gutter: ChatFormatting.gutter;
     }
-    if root.block.kind != ChatBlockKind.rule && root.block.kind != ChatBlockKind.table: Rectangle {
+    if root.image: VerticalLayout {
+        slot := ChatImageSlot {
+            width: parent.width;
+            inline-size: true;
+            post-id: root.post-id; attachment-id: root.block.attachment; full: true;
+            watching: root.images-available;
+            viewport-top: root.viewport-top; viewport-height: root.viewport-height;
+            visibility(visible) => { root.image-visible(visible); }
+            activated => { root.open-image(); }
+            if slot.image-state.available: Image {
+                width: parent.width; height: parent.height;
+                source: slot.image-state.image;
+                image-fit: contain;
+                accessible-label: root.block.label;
+            }
+        }
+        if !slot.image-state.available: Text {
+            text: slot.image-state.busy ? "Loading image…"
+                : slot.image-state.failed
+                    ? (slot.image-state.status != "" ? slot.image-state.status : root.block.label)
+                    : root.block.label;
+            color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+            accessible-label: root.block.label;
+            accessible-live-region: polite;
+        }
+    }
+    if root.block.kind != ChatBlockKind.rule && root.block.kind != ChatBlockKind.table
+        && root.block.kind != ChatBlockKind.image: Rectangle {
         min-height: block-content.preferred-height;
         border-radius: root.code ? Theme.tile-radius : 0px;
         background: root.code ? Theme.inset : transparent;
@@ -78,33 +154,68 @@ component MarkdownBlock inherits VerticalLayout {
 component AttachmentCard inherits Rectangle {
     in property <ChatAttachment> attachment;
     in property <ChatPreview> preview;
+    in property <string> post-id;
     in property <bool> available;
+    in property <bool> images-available;
+    in property <length> viewport-top;
+    in property <length> viewport-height;
     in property <bool> export-supported;
     in property <bool> transfer-active;
     callback save();
     callback toggle();
+    callback open-image();
+    callback image-visible(bool);
     border-width: 1px; border-color: Theme.rule; border-radius: Theme.tile-radius;
     background: Theme.pill-tint;
-    min-height: details.preferred-height;
-    details := VerticalLayout {
-        padding: 8px; spacing: 3px;
-        Text { text: attachment.name; color: Theme.ink; font-size: 14px; font-weight: 700; wrap: word-wrap; }
-        Text { text: attachment.size; color: Theme.secondary; font-size: 12px; }
-        if attachment.description != "": Text {
-            text: attachment.description; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
-        }
-        if attachment.previewable || root.export-supported: HorizontalLayout {
-            alignment: start;
-            spacing: 5px;
-            if attachment.previewable: PillButton {
-                caption: root.preview.attachment != "" && !root.preview.saving ? "Hide preview" : "Show preview";
-                label: self.caption; enabled: root.available && !root.transfer-active;
-                activated => { root.toggle(); }
+    min-height: card-content.preferred-height;
+    card-content := VerticalLayout {
+        padding: 8px; spacing: 6px;
+        HorizontalLayout {
+            spacing: 9px;
+            if root.attachment.previewable: thumb := ChatImageSlot {
+                width: 56px; card-height: 56px;
+                post-id: root.post-id; attachment-id: root.attachment.id; full: false;
+                watching: root.images-available;
+                viewport-top: root.viewport-top; viewport-height: root.viewport-height;
+                background: Theme.inset; border-radius: Theme.tile-radius;
+                border-width: 1px; border-color: Theme.rule; clip: true;
+                visibility(visible) => { root.image-visible(visible); }
+                activated => { root.open-image(); }
+                if thumb.image-state.available: Image {
+                    width: parent.width; height: parent.height;
+                    source: thumb.image-state.image; image-fit: contain;
+                    accessible-label: root.attachment.description != "" ? root.attachment.description : root.attachment.name;
+                }
+                if !thumb.image-state.available && thumb.image-state.busy: Spinner {
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    width: 18px; height: 18px; indeterminate: true; accessible-role: none;
+                }
+                if !thumb.image-state.available && !thumb.image-state.busy: Text {
+                    text: "PNG"; color: Theme.muted; font-size: 10px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                }
             }
-            if root.export-supported: PillButton {
-                caption: "Save file"; label: self.caption;
-                enabled: root.available && !root.transfer-active;
-                activated => { root.save(); }
+            details := VerticalLayout {
+                horizontal-stretch: 1; min-width: 0px; spacing: 3px;
+                Text { text: attachment.name; color: Theme.ink; font-size: 14px; font-weight: 700; wrap: word-wrap; }
+                Text { text: attachment.size; color: Theme.secondary; font-size: 12px; }
+                if attachment.description != "": Text {
+                    text: attachment.description; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                }
+                if attachment.previewable || root.export-supported: HorizontalLayout {
+                    alignment: start;
+                    spacing: 5px;
+                    if attachment.previewable: PillButton {
+                        caption: root.preview.attachment != "" && !root.preview.saving ? "Hide preview" : "Show preview";
+                        label: self.caption; enabled: root.available && !root.transfer-active;
+                        activated => { root.toggle(); }
+                    }
+                    if root.export-supported: PillButton {
+                        caption: "Save file"; label: self.caption;
+                        enabled: root.available && !root.transfer-active;
+                        activated => { root.save(); }
+                    }
+                }
             }
         }
         CardReveal {
@@ -119,11 +230,18 @@ component AttachmentCard inherits Rectangle {
                         color: Theme.secondary; font-size: 13px; vertical-alignment: center;
                     }
                 }
-                if root.preview.raster.width > 0: Image {
-                    source: root.preview.raster;
-                    height: min(220px, self.width * self.source.height / max(1, self.source.width));
-                    image-fit: contain;
-                    accessible-label: root.attachment.description != "" ? root.attachment.description : root.attachment.name;
+                if root.preview.raster.width > 0: Rectangle {
+                    height: min(260px, self.width * root.preview.raster.height
+                        / max(1, root.preview.raster.width));
+                    Image {
+                        width: parent.width; height: parent.height;
+                        source: root.preview.raster;
+                        image-fit: contain;
+                        accessible-label: root.attachment.description != "" ? root.attachment.description : root.attachment.name;
+                    }
+                    if root.available: TouchArea {
+                        clicked => { root.open-image(); }
+                    }
                 }
                 if root.preview.status != "": Text {
                     text: root.preview.status; color: Theme.secondary; font-size: 13px; wrap: word-wrap;
@@ -134,6 +252,7 @@ component AttachmentCard inherits Rectangle {
 }
 
 component Post inherits VerticalLayout {
+    in property <string> post-id;
     in property <string> author;
     in property <string> timestamp;
     in property <[ChatBlock]> body;
@@ -145,10 +264,15 @@ component Post inherits VerticalLayout {
     in property <[ChatAttachment]> attachments;
     in property <ChatPreview> preview;
     in property <bool> attachments-available;
+    in property <bool> images-available;
+    in property <length> viewport-top;
+    in property <length> viewport-height;
     in property <bool> export-supported;
     in property <bool> transfer-active;
     callback save-attachment(string);
     callback preview-attachment(string);
+    callback open-image(string);
+    callback image-visible(string, bool, bool);
     spacing: 5px;
     HorizontalLayout {
         spacing: 8px;
@@ -171,14 +295,24 @@ component Post inherits VerticalLayout {
         if root.coordinator: MessageTag { label: "Coordinator"; tint: Theme.info; }
     }
     if root.body.length > 0: VerticalLayout {
-        for block in root.body: MarkdownBlock { block: block; }
+        for block in root.body: MarkdownBlock {
+            block: block; post-id: root.post-id;
+            images-available: root.images-available;
+            viewport-top: root.viewport-top; viewport-height: root.viewport-height;
+            open-image => { root.open-image(block.attachment); }
+            image-visible(visible) => { root.image-visible(block.attachment, true, visible); }
+        }
     }
     for attachment in root.attachments: AttachmentCard {
-        attachment: attachment; available: root.attachments-available;
+        attachment: attachment; preview: root.preview.attachment == attachment.id ? root.preview : {};
+        post-id: root.post-id; available: root.attachments-available;
+        images-available: root.images-available;
+        viewport-top: root.viewport-top; viewport-height: root.viewport-height;
         export-supported: root.export-supported; transfer-active: root.transfer-active;
         save => { root.save-attachment(attachment.id); }
-        preview: root.preview.attachment == attachment.id ? root.preview : {};
         toggle => { root.preview-attachment(attachment.id); }
+        open-image => { root.open-image(attachment.id); }
+        image-visible(visible) => { root.image-visible(attachment.id, false, visible); }
     }
 }
 
@@ -186,19 +320,29 @@ component HistoryPosts inherits VerticalLayout {
     in property <[ChatRow]> rows;
     in property <ChatPreview> preview;
     in property <bool> attachments-available;
+    in property <bool> images-available;
+    in property <length> viewport-top;
+    in property <length> viewport-height;
     in property <bool> export-supported;
     callback save-attachment(string, string);
     callback preview-attachment(string, string);
+    callback open-image(string, string);
+    callback image-visible(string, string, bool, bool);
     spacing: 19px;
     for row in root.rows: Post {
+        post-id: row.id;
         author: row.author; body: row.body; attachments: row.attachments; intent: row.intent;
         timestamp: row.timestamp;
         reply: row.reply; source: row.source; coordinator: row.coordinator;
         preview: root.preview.post == row.id ? root.preview : {};
         attachments-available: root.attachments-available;
+        images-available: root.images-available;
+        viewport-top: root.viewport-top; viewport-height: root.viewport-height;
         export-supported: root.export-supported; transfer-active: root.preview.saving && root.preview.busy;
         save-attachment(id) => { root.save-attachment(row.id, id); }
         preview-attachment(id) => { root.preview-attachment(row.id, id); }
+        open-image(id) => { root.open-image(row.id, id); }
+        image-visible(id, full, visible) => { root.image-visible(row.id, id, full, visible); }
     }
 }
 
@@ -269,6 +413,7 @@ export component WorkspaceChat inherits Rectangle {
     in property <[string]> posted;
     in property <string> draft;
     in property <bool> active;
+    in property <bool> input-enabled: true;
     in property <float> back-openness: -1;
     in property <duration> navigation-duration: Theme.navigation;
     in property <bool> connected;
@@ -311,7 +456,10 @@ export component WorkspaceChat inherits Rectangle {
     callback channels-action();
     callback preview-attachment(string, string);
     callback save-attachment(string, string);
+    callback open-image(string, string);
+    callback image-visible(string, string, bool, bool);
     public function focus-back() { back-button.focus-action(); }
+    public function focus-content() { scroll-keys.focus(); }
     public function prepare-to-leave() {
         if (root.connected && composer.editor-has-focus) { scroll-keys.focus(); }
     }
@@ -333,7 +481,7 @@ export component WorkspaceChat inherits Rectangle {
     private property <bool> can-page: root.active && root.connected && !root.channels-open
         && !root.busy && root.error-message == "";
     private property <bool> can-load-older: root.can-page && root.has-older;
-    private property <bool> can-submit: root.active && !root.channels-open
+    private property <bool> can-submit: root.active && root.input-enabled && !root.channels-open
         && (root.connected
             ? root.writable && root.can-send && (composer.composing
                 ? root.native-focus-commits-preedit
@@ -479,7 +627,7 @@ export component WorkspaceChat inherits Rectangle {
         width: root.width; height: root.height;
         focus-on-click: false;
         key-pressed(event) => {
-            if (!root.active || root.channels-open) { return reject; }
+            if (!root.active || !root.input-enabled || root.channels-open) { return reject; }
             if (event.text == Key.Home) {
                 root.scroll-by(-thread.content-height);
                 return accept;
@@ -501,7 +649,7 @@ export component WorkspaceChat inherits Rectangle {
         thread := Flickable {
             width: root.width;
             height: root.height;
-            interactive: root.active && !root.channels-open;
+            interactive: root.active && root.input-enabled && !root.channels-open;
             content-width: self.width;
             content-height: max(self.height - self.top, messages.y + messages.height);
             accessible-role: region;
@@ -531,9 +679,13 @@ export component WorkspaceChat inherits Rectangle {
                     visible: root.inserted.length > 0;
                     rows: root.inserted;
                     preview: root.preview; attachments-available: root.active && root.live;
+                    images-available: root.active && root.live;
+                    viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                     export-supported: root.export-supported;
                     save-attachment(post, id) => { root.save-attachment(post, id); }
                     preview-attachment(post, id) => { root.preview-attachment(post, id); }
+                    open-image(post, id) => { root.open-image(post, id); }
+                    image-visible(post, id, full, visible) => { root.image-visible(post, id, full, visible); }
                 }
                 rows := VerticalLayout {
                     y: root.insertion-height; width: parent.width; height: self.preferred-height;
@@ -541,9 +693,13 @@ export component WorkspaceChat inherits Rectangle {
                     spacing: 19px;
                     for page in root.history: HistoryPosts {
                         rows: page.rows; preview: root.preview; attachments-available: root.active && root.live;
+                        images-available: root.active && root.live;
+                        viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                         export-supported: root.export-supported;
                         save-attachment(post, id) => { root.save-attachment(post, id); }
                         preview-attachment(post, id) => { root.preview-attachment(post, id); }
+                        open-image(post, id) => { root.open-image(post, id); }
+                        image-visible(post, id, full, visible) => { root.image-visible(post, id, full, visible); }
                     }
                     for item in root.samples: Post {
                         author: item.author; body: ChatFormatting.markdown(item.body); own: item.own;
@@ -739,14 +895,14 @@ export component WorkspaceChat inherits Rectangle {
         visible: !root.connected || root.channel-id != "";
         editor-label: "Message " + root.channel-name;
         placeholder: self.editor-label + (root.connected && !root.writable ? " (read-only)" : "");
-        editor-enabled: root.active && !root.channels-open && (!root.connected || root.writable);
+        editor-enabled: root.active && root.input-enabled && !root.channels-open && (!root.connected || root.writable);
         editor-read-only: root.connected && !root.draft-editable;
         action-label: root.connected ? "Send message" : "Send preview message";
         attach-label: "Attach file";
         attachment-label: root.attachment-label;
         can-submit: root.can-submit;
         supports-attachments: root.attachments-supported;
-        can-attach: root.active && !root.channels-open && root.attachments-supported
+        can-attach: root.active && root.input-enabled && !root.channels-open && root.attachments-supported
             && root.can-attach && (!root.connected || root.writable);
         commit-by-blurring: root.connected;
         attach => { root.attach(); }

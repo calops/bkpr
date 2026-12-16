@@ -6,7 +6,8 @@ import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, Works
 import { AgentPicker } from "components/agent-picker.slint";
 import { Composer } from "components/composer.slint";
 import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow, ChatPreview } from "components/workspace-chat.slint";
-export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatAttachment, ChatPreview }
+import { ImageViewer } from "components/image-viewer.slint";
+export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatAttachment, ChatPreview, ChatImages, ChatImageState }
     from "components/workspace-chat.slint";
 export { ChatTableRow, ChatTableCell, ChatTableAlignment } from "components/markdown-table.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
@@ -93,7 +94,7 @@ component TerminalHeader inherits Rectangle {
     @children
 }
 
-enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, remote-modal, backend-prompt, new-workspace, picker, pane, chat, channels }
+enum BackPage { none, workspaces, manage, settings, profile, profile-confirmation, remote-modal, backend-prompt, new-workspace, picker, pane, chat, channels, viewer }
 enum BackMotion { idle, held, cancelling, committing }
 export enum OutgoingPage { workspaces, pane, chat }
 
@@ -104,12 +105,20 @@ component PhoneWindow inherits Window {
     in property <bool> native-back-enabled;
     in property <BackPage> back-page;
     in property <BackPage> back-parent;
+    in-out property <bool> viewer-open;
+    in property <string> viewer-post;
+    in property <string> viewer-attachment;
+    in property <string> viewer-title;
+    in property <string> viewer-fallback;
     in property <bool> back-allowed: true;
     in property <float> page-openness: 1;
     out property <BackPage> motion-page: root.back-motion == BackMotion.idle ? root.back-page : root.back-origin;
     out property <bool> can-handle-back: root.back-page != BackPage.none;
     private property <bool> back-started-with-keyboard;
     private property <bool> back-key-pending;
+    out property <bool> viewer-blocking: root.viewer-open
+        || (root.back-motion != BackMotion.idle && root.back-origin == BackPage.viewer);
+    out property <float> viewer-openness: viewer.openness;
     out property <bool> navigation-ready: root.back-motion != BackMotion.committing;
     // Keep platform ownership separate from the painted transition. If an
     // async route change drops the preview, its late invoke must not pop a new page.
@@ -145,6 +154,10 @@ component PhoneWindow inherits Window {
     }
     changed back-allowed => {
         if (!root.back-allowed) { root.back-key-pending = false; root.abort-back(); }
+    }
+    changed viewer-open => {
+        root.invalidate-back-preview();
+        if (root.viewer-open) { viewer.focus-viewer(); }
     }
 
     protected function abort-back() {
@@ -294,6 +307,16 @@ component PhoneWindow inherits Window {
                 return reject;
             }
             @children
+            viewer := ImageViewer {
+                width: parent.width; height: parent.height;
+                open: root.viewer-open;
+                back-openness: root.back-openness(BackPage.viewer);
+                post-id: root.viewer-post;
+                attachment-id: root.viewer-attachment;
+                title: root.viewer-title;
+                fallback-label: root.viewer-fallback;
+                dismiss => { root.request-back(); }
+            }
         }
     }
     forward-focus: route-keys;
@@ -311,17 +334,20 @@ export component AppWindow inherits PhoneWindow {
     public function back-interrupted() { root.interrupt-back(); }
     public function back-invoked() { root.deliver-back(); }
 
-    back-page: root.listing ? BackPage.none
+    back-page: root.viewer-open ? BackPage.viewer
+        : root.listing ? BackPage.none
         : root.configuring ? BackPage.profile : root.attaching ? BackPage.manage
         : root.showing-settings ? BackPage.settings
         : root.naming-workspace ? BackPage.new-workspace : root.picking-agent ? BackPage.picker
         : root.showing-pane ? BackPage.pane
         : root.chatting ? (chat.channels-open ? BackPage.channels : BackPage.chat)
         : BackPage.workspaces;
-    back-parent: root.configuring ? BackPage.manage
+    back-parent: root.back-page == BackPage.viewer ? (root.chatting ? BackPage.chat : BackPage.workspaces)
+        : root.configuring ? BackPage.manage
         : root.attaching || root.showing-settings || root.view == -1 ? BackPage.none
         : root.chatting && chat.channels-open ? BackPage.chat : BackPage.workspaces;
-    page-openness: root.motion-page == BackPage.channels ? chat.normal-menu-openness
+    page-openness: root.motion-page == BackPage.viewer ? root.viewer-openness
+        : root.motion-page == BackPage.channels ? chat.normal-menu-openness
         : root.motion-page == BackPage.picker ? picker.normal-openness
         : root.motion-page == BackPage.profile ? fixture-profile.normal-openness
         : root.motion-page == BackPage.manage ? fixture-manage.normal-openness
@@ -331,7 +357,10 @@ export component AppWindow inherits PhoneWindow {
         : root.motion-page == BackPage.chat ? fixture-chat.normal-openness : fixture-workspaces.normal-openness;
     changed view => { root.invalidate-back-preview(); }
     changed selected-workspace => { root.invalidate-back-preview(); }
-    commit-back => { root.go-back(); }
+    commit-back => {
+        if (root.viewer-open) { root.viewer-open = false; }
+        else { root.go-back(); }
+    }
     callback show-recording(int);
     callback replay-selected(int);
     in property <int> replay-last;
@@ -725,6 +754,7 @@ export component AppWindow inherits PhoneWindow {
                 x: 0px;
                 width: parent.width; height: parent.height;
                 active: root.chatting;
+                input-enabled: !root.viewer-blocking;
                 back-openness: root.back-openness(BackPage.channels);
                 navigation-duration: root.back-duration(BackPage.channels);
                 property <WorkspaceFixture> workspace: root.workspaces[root.selected-workspace];
@@ -1010,6 +1040,10 @@ export component ForegroundPane inherits PhoneWindow {
     in property <string> chat-error;
     in property <ChatPreview> chat-preview;
     callback preview-attachment(string, string, string);
+    callback open-chat-image(string, string, string);
+    callback chat-image-visible(string, string, string, bool, bool);
+    callback close-chat-image();
+    callback chat-image-settled();
     in property <bool> attachment-export-supported;
     callback save-attachment(string, string, string);
     callback read-page(int);
@@ -1078,18 +1112,21 @@ export component ForegroundPane inherits PhoneWindow {
         : root.profile-open ? (profile.confirming-replacement ? BackPage.profile-confirmation : BackPage.profile)
         : root.host-verification-id != "" || root.password-enrollment-id != "" ? BackPage.remote-modal
         : root.workspace-form-open ? BackPage.new-workspace
+        : root.viewer-open ? BackPage.viewer
         : root.reading-chat ? (connected-chat.channels-open ? BackPage.channels : BackPage.chat)
         : root.watching ? BackPage.pane
         : root.route == CatalogRoute.manage ? BackPage.manage
         : root.route == CatalogRoute.settings ? BackPage.settings
         : root.route == CatalogRoute.sessions ? BackPage.none : BackPage.workspaces;
-    back-parent: root.back-page == BackPage.profile-confirmation ? BackPage.profile
+    back-parent: root.back-page == BackPage.viewer ? BackPage.chat
+        : root.back-page == BackPage.profile-confirmation ? BackPage.profile
         : root.back-page == BackPage.profile ? BackPage.manage
         : root.back-page == BackPage.remote-modal ? BackPage.manage
         : root.back-page == BackPage.new-workspace ? BackPage.workspaces
         : root.back-page == BackPage.channels ? BackPage.chat
         : root.back-page == BackPage.pane || root.back-page == BackPage.chat ? BackPage.workspaces : BackPage.none;
-    page-openness: root.motion-page == BackPage.profile-confirmation ? profile.normal-confirmation-openness
+    page-openness: root.motion-page == BackPage.viewer ? root.viewer-openness
+        : root.motion-page == BackPage.profile-confirmation ? profile.normal-confirmation-openness
         : root.motion-page == BackPage.backend-prompt ? consent.normal-openness
         : root.motion-page == BackPage.remote-modal ? catalog.remote-modal-openness
         : root.motion-page == BackPage.profile ? live-profile.normal-openness
@@ -1099,9 +1136,11 @@ export component ForegroundPane inherits PhoneWindow {
         : root.motion-page == BackPage.pane ? live-pane.normal-openness
         : root.motion-page == BackPage.manage ? catalog.manage-openness
         : root.motion-page == BackPage.settings ? live-settings.normal-openness : catalog.workspace-openness;
-    back-allowed: root.can-connect && !root.backend-prompt-busy && !root.creating-workspace-content && (!root.profile-open || !root.profile-busy);
+    back-allowed: root.viewer-open || (root.can-connect && !root.backend-prompt-busy && !root.creating-workspace-content && (!root.profile-open || !root.profile-busy));
     commit-back => {
-        if (root.backend-prompt-open) {
+        if (root.viewer-open) {
+            root.close-chat-image();
+        } else if (root.backend-prompt-open) {
             root.decide-backend-prompt(false);
         } else if (root.host-verification-id != "") {
             root.resolve-host-verification(root.host-verification-id, false);
@@ -1133,7 +1172,12 @@ export component ForegroundPane inherits PhoneWindow {
         root.outgoing-pane-session = "";
         root.outgoing-pane-workspace = "";
         root.outgoing-pane-name = "";
-        if (page == BackPage.pane) { root.outgoing-finished(OutgoingPage.pane); }
+        if (page == BackPage.viewer) {
+            root.chat-image-settled();
+            if (root.reading-chat && root.can-connect && !connected-chat.channels-open) {
+                connected-chat.focus-content();
+            }
+        } else if (page == BackPage.pane) { root.outgoing-finished(OutgoingPage.pane); }
         else if (page == BackPage.chat) { root.outgoing-finished(OutgoingPage.chat); }
         else if (page == BackPage.workspaces) { root.outgoing-finished(OutgoingPage.workspaces); }
     }
@@ -1318,6 +1362,7 @@ export component ForegroundPane inherits PhoneWindow {
         connected-chat := WorkspaceChat {
             width: parent.width; height: parent.height;
             active: root.reading-chat && root.can-connect;
+            input-enabled: !root.viewer-blocking;
             back-openness: root.back-openness(BackPage.channels);
             navigation-duration: root.back-duration(BackPage.channels);
             connected: true; writable: root.chat-writable;
@@ -1342,6 +1387,10 @@ export component ForegroundPane inherits PhoneWindow {
             export-supported: root.attachment-export-supported;
             save-attachment(post, id) => { root.save-attachment(root.chat-channel-id, post, id); }
             preview-attachment(post, id) => { root.preview-attachment(root.chat-channel-id, post, id); }
+            open-image(post, id) => { root.open-chat-image(root.chat-channel-id, post, id); }
+            image-visible(post, id, full, visible) => {
+                root.chat-image-visible(root.chat-channel-id, post, id, full, visible);
+            }
             back => { root.request-back(); }
             select-channel(index) => { root.choose-chat-channel(self.channels[index].id); }
             edit-draft(text) => { return root.edit-chat-draft(root.chat-channel-id, text); }

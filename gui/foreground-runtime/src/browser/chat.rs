@@ -1,15 +1,17 @@
 mod composer;
+mod images;
 
 use super::{Catalog, Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, AttachmentPreview, ChannelEntry, ChannelPage,
-    ChannelUpdate, DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
-    download_attachment, list_workspace_channels, new_post_key, read_attachment_preview,
-    read_channel_history, upload_channel_file, watch_channel,
+    AttachmentDescriptor, AttachmentId, ChannelEntry, ChannelPage, ChannelUpdate,
+    DownloadedAttachment, HistoryBound, MessageEntry, PostIntent, SessionRefused,
+    download_attachment, list_workspace_channels, new_post_key, read_channel_history,
+    upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
-    ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow, chat_markdown,
+    ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow,
+    chat_markdown_with_attachments,
 };
 pub(super) use composer::Composer;
 use slint::{Model, ModelRc, VecModel};
@@ -93,6 +95,7 @@ pub(super) struct Chat {
     inactive: VecDeque<ChannelHistory>,
     watching: bool,
     retry: Retry,
+    images: images::Images,
 }
 
 #[derive(Clone, Copy)]
@@ -270,6 +273,19 @@ impl Rows {
         self.model.extend(messages.into_iter().map(|message| {
             self.last = message.sequence;
             self.text_bytes += message_bytes(&message);
+            let attachments = message
+                .attachments
+                .iter()
+                .map(|attachment| ChatAttachment {
+                    id: attachment.id.as_ref().into(),
+                    name: attachment.name.as_str().into(),
+                    description: attachment.description.as_deref().unwrap_or_default().into(),
+                    size: attachment_size(attachment.byte_len).into(),
+                    previewable: attachment.previewable,
+                    byte_len: i32::try_from(attachment.byte_len).unwrap_or(i32::MAX),
+                })
+                .collect::<Vec<_>>();
+            let body = chat_markdown_with_attachments(&message.text, &attachments);
             ChatRow {
                 id: message
                     .presentation
@@ -290,7 +306,7 @@ impl Rows {
                         )
                     })
                     .unwrap_or_default(),
-                body: chat_markdown(&message.text),
+                body,
                 intent: match message.presentation.intent {
                     PostIntent::Note => ChatIntent::Note,
                     PostIntent::Report => ChatIntent::Report,
@@ -299,19 +315,7 @@ impl Rows {
                 reply: message.presentation.reply_to.is_some(),
                 source: message.presentation.has_source,
                 coordinator: message.presentation.coordinator,
-                attachments: ModelRc::new(VecModel::from(
-                    message
-                        .attachments
-                        .into_iter()
-                        .map(|attachment| ChatAttachment {
-                            id: attachment.id.as_ref().into(),
-                            name: attachment.name.into(),
-                            description: attachment.description.unwrap_or_default().into(),
-                            size: attachment_size(attachment.byte_len).into(),
-                            previewable: attachment.previewable,
-                        })
-                        .collect::<Vec<_>>(),
-                )),
+                attachments: ModelRc::new(VecModel::from(attachments)),
             }
         }));
     }
@@ -593,6 +597,7 @@ impl PaneBrowser {
                     );
                 }
             });
+        Self::bind_chat_images(owner);
         Self::bind_composer(owner);
     }
 
@@ -1097,83 +1102,6 @@ impl PaneBrowser {
             && current.saving == pending.saving
     }
 
-    fn preview_attachment(self: &Rc<Self>, post: &str, id: &str) {
-        let current = self.view.get_chat_preview();
-        if current.saving && current.busy {
-            return;
-        }
-        if !current.saving && current.post == post && current.attachment == id {
-            self.clear_attachment_preview();
-            return;
-        }
-        let Some((endpoint, panes, channel)) = self.attachment_target(post, id, true) else {
-            return;
-        };
-        let pending = ChatPreview {
-            post: post.into(),
-            attachment: id.into(),
-            busy: true,
-            ..Default::default()
-        };
-        self.view.set_chat_preview(pending.clone());
-        let attachment = AttachmentId(id.to_owned());
-        let weak = Rc::downgrade(self);
-        let started = self.runtime.borrow_mut().lookup_chat_attachment(
-            move || async move {
-                read_attachment_preview(
-                    &endpoint.config,
-                    &endpoint.pin,
-                    &endpoint.identity,
-                    &panes.session,
-                    &channel,
-                    attachment,
-                    LOOKUP_DEADLINE,
-                )
-                .await
-            },
-            {
-                let pending = pending.clone();
-                move |result| {
-                    if let Some(owner) = weak.upgrade() {
-                        owner.complete_attachment_preview(pending, result);
-                    }
-                }
-            },
-        );
-        if let Err(error) = started {
-            self.complete_attachment_preview(pending, Err(error));
-        }
-    }
-
-    fn complete_attachment_preview(
-        &self,
-        mut pending: ChatPreview,
-        result: anyhow::Result<Option<AttachmentPreview>>,
-    ) {
-        if !self.attachment_is_current(&pending) {
-            return;
-        }
-        pending.busy = false;
-        match result {
-            Ok(Some(image)) => {
-                pending.raster =
-                    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
-                        &image.rgba,
-                        image.width,
-                        image.height,
-                    ));
-            }
-            Ok(None) => pending.status = "No image preview is available.".into(),
-            Err(error) => pending.status = slint::format!("Could not load preview: {error:#}"),
-        }
-        self.view.set_chat_preview(pending);
-    }
-
-    fn clear_attachment_preview(&self) {
-        self.view.set_chat_preview(ChatPreview::default());
-        self.runtime.borrow_mut().cancel_chat_attachment();
-    }
-
     fn reader_anchor(&self) -> Anchor {
         Anchor {
             y: self.view.get_chat_anchor(),
@@ -1182,6 +1110,7 @@ impl PaneBrowser {
     }
 
     pub(super) fn retain_reader(&self) {
+        self.pause_chat_images();
         let anchor = self.reader_anchor();
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.retain_chat(anchor);
@@ -1190,6 +1119,7 @@ impl PaneBrowser {
 
     pub(super) fn pause_reader_watch(&self) -> bool {
         self.clear_attachment_preview();
+        self.pause_chat_images();
         let mut borrowed = self.remotes.borrow_mut();
         let Some(catalog) = borrowed.selected_mut() else {
             return false;
@@ -1232,6 +1162,7 @@ impl PaneBrowser {
         } else {
             self.watch_history();
         }
+        self.resume_chat_images();
     }
 
     fn set_chat_error(&self, message: slint::SharedString, can_retry: bool) {
@@ -1246,6 +1177,7 @@ impl PaneBrowser {
 
     pub(super) fn leave_reader(&self) {
         self.clear_attachment_preview();
+        self.reset_chat_viewer_props();
         self.cancel_post();
         self.cancel_attachment_work(true);
         self.resume_chat.set(false);
@@ -1278,6 +1210,7 @@ impl PaneBrowser {
         self.view.set_chat_workspace("".into());
         self.view.set_chat_older(false);
         self.view.set_chat_newer(false);
+        self.reset_chat_viewer_props();
     }
 
     fn open_workspace_chat(self: &Rc<Self>) {
@@ -1511,6 +1444,8 @@ impl PaneBrowser {
             chat.switch_to(selected, anchor)
         };
         self.clear_attachment_preview();
+        self.reset_chat_viewer_props();
+        self.clear_chat_images();
         self.show_channel(restored_anchor);
     }
 
@@ -1673,6 +1608,8 @@ impl PaneBrowser {
                 self.restore_composer_text(catalog);
                 self.publish_composer(catalog);
                 drop(borrowed);
+                self.reset_chat_viewer_props();
+                self.clear_chat_images();
                 self.cancel_attachment_work(true);
                 self.view.set_chat_channel_id("".into());
                 self.publish_channels();

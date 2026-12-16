@@ -1,4 +1,6 @@
-use crate::{ChatBlock, ChatBlockKind, ChatTableAlignment, ChatTableCell, ChatTableRow};
+use crate::{
+    ChatAttachment, ChatBlock, ChatBlockKind, ChatTableAlignment, ChatTableCell, ChatTableRow,
+};
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use slint::{ModelRc, StyledText, VecModel};
 use std::{borrow::Cow, ops::Range};
@@ -6,13 +8,29 @@ use std::{borrow::Cow, ops::Range};
 // GFM pads short rows with empty cells. Bound that expansion before building UI models.
 const TABLE_CELL_BUDGET: usize = 2048;
 
+struct ParsedImage {
+    span: Range<usize>,
+    alt: String,
+    destination: String,
+}
+
 /// Project a UTF-8 chat body once for the shared timeline. The original body is
 /// not modified, and untrusted markup cannot fetch assets or open links.
 pub fn chat_markdown(body: &str) -> ModelRc<ChatBlock> {
-    ModelRc::new(VecModel::from(blocks(body)))
+    ModelRc::new(VecModel::from(blocks(body, &[])))
 }
 
-fn blocks(body: &str) -> Vec<ChatBlock> {
+/// Project a chat body with same-post attachment images resolved as inline blocks.
+/// Only `attachment:` references to previewable attachments in the same post are
+/// resolved; every other destination remains ordinary Markdown fallback text.
+pub fn chat_markdown_with_attachments(
+    body: &str,
+    attachments: &[ChatAttachment],
+) -> ModelRc<ChatBlock> {
+    ModelRc::new(VecModel::from(blocks(body, attachments)))
+}
+
+fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
     let mut result = Vec::new();
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
     let mut events = Parser::new_ext(body, options).into_offset_iter();
@@ -39,17 +57,59 @@ fn blocks(body: &str) -> Vec<ChatBlock> {
                 let mut code = String::new();
                 let mut inner: Option<Range<usize>> = None;
                 let mut depth = 1;
+                let mut images: Vec<ParsedImage> = Vec::new();
+                let mut active_image: Option<(usize, ParsedImage)> = None;
                 for (event, range) in events.by_ref() {
-                    match event {
-                        Event::Start(_) => depth += 1,
-                        Event::End(_) => {
+                    match &event {
+                        Event::Start(child) => {
+                            if matches!(&tag, Tag::Paragraph) && depth == 1 {
+                                if let Tag::Image { dest_url, .. } = child {
+                                    active_image = Some((
+                                        depth,
+                                        ParsedImage {
+                                            span: range.clone(),
+                                            alt: String::new(),
+                                            destination: dest_url.to_string(),
+                                        },
+                                    ));
+                                }
+                            }
+                            depth += 1;
+                        }
+                        Event::End(child_end) => {
                             depth -= 1;
                             if depth == 0 {
                                 break;
                             }
+                            let finished = if let Some((image_depth, image)) = &mut active_image {
+                                if depth == *image_depth && matches!(child_end, TagEnd::Image) {
+                                    image.span.start = image.span.start.min(range.start);
+                                    image.span.end = image.span.end.max(range.end);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if finished {
+                                if let Some((_, image)) = active_image.take() {
+                                    images.push(image);
+                                }
+                            }
                         }
-                        Event::Text(text) if matches!(tag, Tag::CodeBlock(_)) => {
-                            code.push_str(&text);
+                        Event::Text(text) | Event::Code(text) => {
+                            if let Some((_, image)) = &mut active_image {
+                                image.alt.push_str(text);
+                            }
+                            if matches!(&tag, Tag::CodeBlock(_)) {
+                                code.push_str(text);
+                            }
+                        }
+                        Event::SoftBreak | Event::HardBreak => {
+                            if let Some((_, image)) = &mut active_image {
+                                image.alt.push(' ');
+                            }
                         }
                         _ => {}
                     }
@@ -58,6 +118,19 @@ fn blocks(body: &str) -> Vec<ChatBlock> {
                         inner.end = inner.end.max(range.end);
                     } else {
                         inner = Some(range);
+                    }
+                }
+                if matches!(&tag, Tag::Paragraph) {
+                    if let Some(blocks) = split_paragraph(body, &outer, &images, attachments) {
+                        let mut first = true;
+                        for block in blocks {
+                            result.push(ChatBlock {
+                                blank_lines: if first { gap } else { 0 },
+                                ..block
+                            });
+                            first = false;
+                        }
+                        continue;
                     }
                 }
                 let raw = &body[outer];
@@ -145,6 +218,76 @@ fn table<'a>(
     None
 }
 
+fn split_paragraph(
+    body: &str,
+    outer: &Range<usize>,
+    images: &[ParsedImage],
+    attachments: &[ChatAttachment],
+) -> Option<Vec<ChatBlock>> {
+    let mut resolved = Vec::new();
+    for image in images {
+        let Some(id) = image.destination.strip_prefix("attachment:") else {
+            continue;
+        };
+        let Some(attachment) = attachments
+            .iter()
+            .find(|attachment| attachment.id.as_str() == id && attachment.previewable)
+        else {
+            continue;
+        };
+        if image.span.start < outer.start
+            || image.span.end > outer.end
+            || image.span.start >= image.span.end
+        {
+            continue;
+        }
+        resolved.push((image, attachment));
+    }
+    if resolved.is_empty() {
+        return None;
+    }
+    resolved.sort_by_key(|(image, _)| image.span.start);
+    let mut blocks = Vec::new();
+    let mut cursor = outer.start;
+    for (image, attachment) in resolved {
+        if image.span.start < cursor {
+            continue;
+        }
+        let before = body[cursor..image.span.start].trim();
+        if !before.is_empty() {
+            blocks.push(ChatBlock {
+                text: styled(before),
+                ..Default::default()
+            });
+        }
+        let alt = image.alt.trim();
+        let label = if !alt.is_empty() {
+            alt.to_owned()
+        } else if !attachment.description.is_empty() {
+            attachment.description.to_string()
+        } else {
+            attachment.name.to_string()
+        };
+        blocks.push(ChatBlock {
+            kind: ChatBlockKind::Image,
+            attachment: attachment.id.clone(),
+            label: label.as_str().into(),
+            text: StyledText::from_plain_text(label.as_str()),
+            ..Default::default()
+        });
+        cursor = image.span.end;
+    }
+    let after = body[cursor..outer.end].trim_matches(['\r', '\n']);
+    let after = after.trim();
+    if !after.is_empty() {
+        blocks.push(ChatBlock {
+            text: styled(after),
+            ..Default::default()
+        });
+    }
+    (!blocks.is_empty()).then_some(blocks)
+}
+
 fn styled(source: &str) -> StyledText {
     StyledText::from_markdown(source).unwrap_or_else(|_| StyledText::from_plain_text(source))
 }
@@ -175,10 +318,22 @@ mod tests {
     use super::*;
     use slint::Model as _;
 
+    fn attachment(id: &str, description: &str, previewable: bool) -> ChatAttachment {
+        let name = format!("{id}.png");
+        ChatAttachment {
+            id: id.into(),
+            name: name.as_str().into(),
+            description: description.into(),
+            size: "1.0 KiB".into(),
+            previewable,
+            byte_len: 1024,
+        }
+    }
+
     #[test]
     fn table_cells_preserve_inline_style_alignment_and_padding() {
         let body = "Before\n\n| Name | Result | Count |\n| :--- | :---: | ---: |\n| **A** | `x\\|y` | 32 |\n| B |\n\nAfter";
-        let rendered = blocks(body);
+        let rendered = blocks(body, &[]);
         assert_eq!(rendered.len(), 3);
         assert_eq!(rendered[1].kind, ChatBlockKind::Table);
         assert_eq!(rendered[1].blank_lines, 1);
@@ -203,7 +358,7 @@ mod tests {
     fn an_over_budget_table_keeps_its_source_and_does_not_consume_the_next_paragraph() {
         let row = "| value |\n";
         let table = format!("| name |\n| --- |\n{}", row.repeat(TABLE_CELL_BUDGET));
-        let rendered = blocks(&format!("{table}\nAfter"));
+        let rendered = blocks(&format!("{table}\nAfter"), &[]);
         assert_eq!(rendered[0].kind, ChatBlockKind::Prose);
         assert_eq!(rendered[0].text, StyledText::from_plain_text(&table));
         assert_eq!(rendered[1].text, styled("After"));
@@ -212,7 +367,7 @@ mod tests {
     #[test]
     fn projects_headings_and_preserves_blank_lines_and_code() {
         let body = "# **Outcome**\n\nFirst paragraph.\n\n\nSecond paragraph.\n\n```sh\n  echo '**not bold**'\n\n  true\n```\n";
-        let blocks = blocks(body);
+        let blocks = blocks(body, &[]);
         assert_eq!(blocks[0].kind, ChatBlockKind::Heading);
         assert_eq!(blocks[0].text, styled("**Outcome**"));
         assert_eq!(blocks[1].blank_lines, 1);
@@ -222,5 +377,62 @@ mod tests {
             blocks[3].text,
             StyledText::from_plain_text("  echo '**not bold**'\n\n  true")
         );
+    }
+
+    #[test]
+    fn resolves_same_post_attachment_images_inline_and_preserves_text() {
+        let rendered = blocks(
+            "Before ![diagram](attachment:img-1) after\n\n![no alt](attachment:img-2)",
+            &[
+                attachment("img-1", "Diagram description", true),
+                attachment("img-2", "Fallback description", true),
+            ],
+        );
+        assert_eq!(rendered.len(), 4);
+        assert_eq!(rendered[0].kind, ChatBlockKind::Prose);
+        assert_eq!(rendered[0].text, styled("Before"));
+        assert_eq!(rendered[1].kind, ChatBlockKind::Image);
+        assert_eq!(rendered[1].attachment, "img-1");
+        assert_eq!(rendered[1].label, "diagram");
+        assert_eq!(rendered[2].kind, ChatBlockKind::Prose);
+        assert_eq!(rendered[2].text, styled("after"));
+        assert_eq!(rendered[2].blank_lines, 0);
+        assert_eq!(rendered[3].kind, ChatBlockKind::Image);
+        assert_eq!(rendered[3].attachment, "img-2");
+        assert_eq!(rendered[3].label, "Fallback description");
+        assert_eq!(rendered[3].blank_lines, 1);
+    }
+
+    #[test]
+    fn unknown_remote_non_png_and_nested_images_stay_plain_fallback() {
+        let attachments = [
+            attachment("img-1", "Description", false),
+            attachment("img-2", "Description", true),
+        ];
+        let body = "![not eligible](attachment:img-1)\n\n![unknown](attachment:missing)\n\n![remote](https://example.test/image.png)\n\n![local](/tmp/image.png)\n\n```\n![code](attachment:img-2)\n```\n\n[![linked](attachment:img-2)](https://example.test)";
+        let rendered = blocks(body, &attachments);
+        assert!(
+            rendered
+                .iter()
+                .all(|block| block.kind != ChatBlockKind::Image),
+            "no unresolved or nested reference may become an image block"
+        );
+        assert_eq!(rendered.last().unwrap().kind, ChatBlockKind::Prose);
+    }
+
+    #[test]
+    fn attachment_image_requires_exact_post_membership_and_preview_eligibility() {
+        let attachments = [attachment("img-1", "", true)];
+        let rendered = blocks(
+            "![x](attachment:img-1)\n\n![x](attachment: img-1)",
+            &attachments,
+        );
+        let images: Vec<_> = rendered
+            .iter()
+            .filter(|block| block.kind == ChatBlockKind::Image)
+            .collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].attachment, "img-1");
+        assert_eq!(images[0].label, "x");
     }
 }
