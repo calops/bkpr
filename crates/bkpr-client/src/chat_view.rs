@@ -34,6 +34,12 @@ const COMPOSER_PROMPT: &str = "\u{3009}";
 const COMPOSER_REPLY_PROMPT: &str = "\u{21aa}";
 const COMPOSER_FALLBACK_PROMPT: &str = ">";
 
+#[derive(Clone, Copy, Default)]
+struct InlineResolution {
+    dimensions: Option<(u32, u32)>,
+    probed: Option<u64>,
+}
+
 pub(in crate::app) struct Entry {
     pub(super) message: ChannelMessage,
     document: markdown::Document,
@@ -41,6 +47,7 @@ pub(in crate::app) struct Entry {
     graphics: bool,
     cells: (u32, u32),
     geometry: Vec<Option<markdown::IllustrationImage>>,
+    resolved: Vec<InlineResolution>,
     inline_observed: Option<(bool, u64)>,
     layout: markdown::Layout,
     files: Vec<tile::Content<'static>>,
@@ -71,6 +78,7 @@ impl Entry {
             .iter()
             .map(|slot| slot.map(|_| markdown::IllustrationImage::Pending))
             .collect();
+        let resolved = vec![InlineResolution::default(); message.attachments.len()];
         Self {
             message,
             document,
@@ -78,6 +86,7 @@ impl Entry {
             graphics: false,
             cells: (0, 0),
             geometry,
+            resolved,
             inline_observed: None,
             inline_files,
             files,
@@ -107,21 +116,27 @@ impl Entry {
         if revision_changed {
             for index in 0..self.inline_files.len() {
                 let next = if let Some(slot) = self.inline_files[index] {
-                    let file = &self.message.attachments[slot];
-                    let previous = self.geometry[index]
-                        .filter(|image| matches!(image, markdown::IllustrationImage::Sized { .. }));
-                    let observed = if graphics {
-                        dimensions(&file.id).map(|(width, height)| {
-                            markdown::IllustrationImage::Sized { width, height }
-                        })
+                    let previous = self.geometry[index];
+                    if matches!(previous, Some(markdown::IllustrationImage::Sized { .. })) {
+                        previous
+                    } else if !graphics {
+                        Some(markdown::IllustrationImage::Pending)
                     } else {
-                        None
-                    };
-                    Some(
-                        observed
-                            .or(previous)
-                            .unwrap_or(markdown::IllustrationImage::Pending),
-                    )
+                        let resolution = &mut self.resolved[slot];
+                        if resolution.dimensions.is_none() && resolution.probed != Some(revision) {
+                            resolution.dimensions = dimensions(&self.message.attachments[slot].id);
+                            resolution.probed = Some(revision);
+                        }
+                        Some(
+                            resolution
+                                .dimensions
+                                .map(|(width, height)| markdown::IllustrationImage::Sized {
+                                    width,
+                                    height,
+                                })
+                                .unwrap_or(markdown::IllustrationImage::Pending),
+                        )
+                    }
                 } else {
                     None
                 };
@@ -367,6 +382,90 @@ impl HistoryRow {
         let entry = &entries[index];
         entry.document.row(&entry.layout, self.offset)
     }
+}
+
+#[derive(Clone, Copy)]
+enum LayoutAnchor {
+    Illustration { image: usize, offset: usize },
+    Prose(usize),
+}
+
+fn illustration_coverage(layout: &markdown::Layout, end: usize) -> usize {
+    let mut covered = 0usize;
+    let mut cursor = 0usize;
+    for block in layout.illustrations() {
+        if block.rows.start >= end {
+            break;
+        }
+        let start = block.rows.start.max(cursor);
+        let stop = block.rows.end.min(end);
+        if stop > start {
+            covered += stop - start;
+            cursor = stop;
+        }
+    }
+    covered
+}
+
+fn layout_anchor_target(layout: &markdown::Layout, row: usize) -> LayoutAnchor {
+    if let Some(block) = layout
+        .illustrations()
+        .iter()
+        .find(|block| block.rows.contains(&row))
+    {
+        return LayoutAnchor::Illustration {
+            image: block.image,
+            offset: row.saturating_sub(block.rows.start),
+        };
+    }
+    let prose = row
+        .saturating_add(1)
+        .saturating_sub(illustration_coverage(layout, row.saturating_add(1)));
+    LayoutAnchor::Prose(prose)
+}
+
+fn resolve_layout_anchor(
+    layout: &markdown::Layout,
+    target: LayoutAnchor,
+    fallback: usize,
+) -> usize {
+    let len = layout.len();
+    if len == 0 {
+        return 0;
+    }
+    let resolved = match target {
+        LayoutAnchor::Illustration { image, offset } => layout
+            .illustrations()
+            .iter()
+            .find(|block| block.image == image)
+            .map(|block| {
+                let rows = block.rows.len();
+                block.rows.start + if rows == 0 { 0 } else { offset.min(rows - 1) }
+            }),
+        LayoutAnchor::Prose(ordinal) => {
+            let mut cursor = 0usize;
+            let mut seen = 0usize;
+            let mut found = None;
+            for block in layout.illustrations() {
+                let start = block.rows.start.min(len).max(cursor);
+                let gap = start.saturating_sub(cursor);
+                if ordinal > seen && ordinal <= seen.saturating_add(gap) {
+                    found = Some(cursor + (ordinal - seen - 1).min(gap - 1));
+                    break;
+                }
+                seen += gap;
+                cursor = cursor.max(block.rows.end.min(len));
+            }
+            if found.is_none() {
+                let gap = len.saturating_sub(cursor);
+                if ordinal > seen && ordinal <= seen.saturating_add(gap) {
+                    found = Some(cursor + (ordinal - seen - 1).min(gap - 1));
+                }
+            }
+            found
+        }
+    };
+    resolved.unwrap_or_else(|| fallback.min(len - 1))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2594,7 +2693,7 @@ impl Chat {
         paint.history = history_rect;
         paint.images.begin_frame(history_rect.size(screen));
         paint.target(history_rect, Hit::History(None));
-        paint_history(
+        let anchor = paint_history(
             paint,
             &mut history.entries,
             &mut self.images,
@@ -2604,6 +2703,7 @@ impl Chat {
             theme,
             graphics,
         );
+        history.anchor = anchor;
         history.visible_through = paint.rendered.last().copied().unwrap_or(0);
         if history.entries.is_empty() && history.error.is_none() && history_rect.height != 0 {
             let label = if history.loaded {
@@ -3221,13 +3321,13 @@ fn paint_history(
     images: &mut chat_images::Cache,
     wanted: &mut Vec<chat_images::ImageWant>,
     channel: &ChannelId,
-    anchor: Option<Anchor>,
+    mut anchor: Option<Anchor>,
     theme: &Theme,
     graphics: bool,
-) {
+) -> Option<Anchor> {
     let area = paint.history;
     if area.width == 0 || area.height == 0 {
-        return;
+        return anchor;
     }
     let background = paint.surface.frame.rows[usize::from(area.y)].cells[usize::from(area.x)]
         .style
@@ -3241,9 +3341,39 @@ fn paint_history(
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
+        let prefix = usize::from(compact) + entry.meta_rows();
+        let old_layout_len = entry.layout.len();
+        let target = anchor
+            .filter(|anchor| {
+                anchor.sequence == entry.sequence()
+                    && anchor.line >= prefix
+                    && anchor.line < prefix + old_layout_len
+            })
+            .map(|anchor| layout_anchor_target(&entry.layout, anchor.line - prefix));
         entry.wrap(width, graphics, cells, revision, |id| {
             images.inline_dimensions(channel, id)
         });
+        if let Some(anchor) = anchor
+            .as_mut()
+            .filter(|anchor| anchor.sequence == entry.sequence())
+        {
+            if anchor.line < prefix {
+            } else if anchor.line < prefix + old_layout_len {
+                let fallback = anchor.line - prefix;
+                anchor.line = prefix
+                    + resolve_layout_anchor(
+                        &entry.layout,
+                        target.expect("layout anchor target"),
+                        fallback,
+                    );
+            } else {
+                anchor.line = prefix
+                    + entry.layout.len()
+                    + anchor.line.saturating_sub(prefix + old_layout_len);
+            }
+            let max_line = entry.len(compact) + usize::from(index + 1 < entry_count) - 1;
+            anchor.line = anchor.line.min(max_line);
+        }
         let len = entry.len(compact) + usize::from(index + 1 < entry_count);
         paint.ranges.push(Range {
             sequence: entry.sequence(),
@@ -3562,6 +3692,7 @@ fn paint_history(
             paint.rendered.push(sequence);
         }
     }
+    anchor
 }
 
 fn history_columns(width: u16) -> (u16, u16) {
@@ -4091,7 +4222,7 @@ mod tests {
                 ..Paint::default()
             };
             paint.cards.focus = focus;
-            paint_history(
+            let _ = paint_history(
                 &mut paint,
                 entries,
                 &mut chat_images::Cache::default(),
@@ -6049,7 +6180,7 @@ mod tests {
                 };
                 paint.cards.focus = Some((target, 0));
                 let mut wanted = Vec::new();
-                paint_history(
+                let _ = paint_history(
                     &mut paint,
                     &mut entries,
                     &mut chat_images::Cache::default(),
@@ -6167,6 +6298,267 @@ mod tests {
     }
 
     #[test]
+    fn resolved_inline_dimensions_are_probed_once_per_slot_and_revision() {
+        let mut message = attachment_post(1, &["diagram.png"]).message;
+        message.attachments[0].file.as_mut().unwrap().mime_type = "image/png".into();
+        message.text = "![one](attachment:file-1-0)\n\n![two](attachment:file-1-0)".into();
+        let mut entry = Entry::new(CopyAction::Save, message.clone());
+        let mut lookups = 0;
+        entry.wrap(40, true, (8, 16), 1, |_| {
+            lookups += 1;
+            Some((100, 200))
+        });
+        assert_eq!(lookups, 1);
+        assert!(entry.geometry.iter().all(|geometry| matches!(
+            geometry,
+            Some(markdown::IllustrationImage::Sized {
+                width: 100,
+                height: 200
+            })
+        )));
+        entry.wrap(40, true, (8, 16), 2, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 1);
+        entry.wrap(40, false, (8, 16), 3, |_| {
+            lookups += 1;
+            None
+        });
+        entry.wrap(40, true, (8, 16), 4, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 1);
+
+        let mut unresolved = Entry::new(CopyAction::Save, message);
+        let mut lookups = 0;
+        unresolved.wrap(40, true, (8, 16), 1, |_| {
+            lookups += 1;
+            None
+        });
+        assert_eq!(lookups, 1);
+        assert!(
+            unresolved
+                .geometry
+                .iter()
+                .all(|geometry| matches!(geometry, Some(markdown::IllustrationImage::Pending)))
+        );
+        unresolved.wrap(40, true, (8, 16), 2, |_| {
+            lookups += 1;
+            Some((80, 40))
+        });
+        assert_eq!(lookups, 2);
+        assert!(unresolved.geometry.iter().all(|geometry| matches!(
+            geometry,
+            Some(markdown::IllustrationImage::Sized {
+                width: 80,
+                height: 40
+            })
+        )));
+    }
+
+    #[test]
+    fn layout_anchor_mapping_preserves_image_and_prose_identity() {
+        let document =
+            markdown::Document::parse("![a](attachment:a)\n\n![b](attachment:b)\n\nAfter");
+        let mut pending = markdown::Layout::default();
+        document.layout_illustrations(60, (10, 20), true, &mut pending, |_| {
+            Some(markdown::IllustrationImage::Pending)
+        });
+        let mut packed = markdown::Layout::default();
+        document.layout_illustrations(60, (10, 20), true, &mut packed, |_| {
+            Some(markdown::IllustrationImage::Sized {
+                width: 100,
+                height: 100,
+            })
+        });
+        let old_second = pending.illustrations()[1].rows.start;
+        let target = layout_anchor_target(&pending, old_second);
+        let new_second = packed.illustrations()[1].rows.start;
+        assert_eq!(
+            resolve_layout_anchor(&packed, target, old_second),
+            new_second
+        );
+        let old_prose = pending.len() - 1;
+        let target = layout_anchor_target(&pending, old_prose);
+        assert_eq!(
+            resolve_layout_anchor(&packed, target, old_prose),
+            packed.len() - 1
+        );
+    }
+
+    #[test]
+    fn image_reflow_remaps_a_held_anchor_to_the_same_inline_image() {
+        let channel = ChannelId("fixture-channel".into());
+        let mut message = attachment_post(1, &["a.png", "b.png"]).message;
+        for file in &mut message.attachments {
+            file.file.as_mut().unwrap().mime_type = "image/png".into();
+        }
+        message.text = "![a](attachment:file-1-0)\n\n![b](attachment:file-1-1)\n\nAfter".into();
+        for index in 0..20 {
+            message.text.push_str(&format!("\n\ntail {index}"));
+        }
+        let screen = Size {
+            cols: 30,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let area = Rect {
+            x: 0,
+            y: 1,
+            width: 30,
+            height: 20,
+        };
+        let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        let mut cache = chat_images::Cache::default();
+        cache.start_frame();
+        let mut pending = Paint {
+            history: area,
+            surface: UiSurface::new(screen),
+            images: ImageShards::new(area.size(screen)),
+            ..Paint::default()
+        };
+        let _ = paint_history(
+            &mut pending,
+            &mut entries,
+            &mut cache,
+            &mut Vec::new(),
+            &channel,
+            None,
+            &Theme::default(),
+            true,
+        );
+        let prefix = 1 + entries[0].meta_rows();
+        let blocks = entries[0].layout.illustrations();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[1].rows.start >= blocks[0].rows.end);
+        let held = Some(Anchor {
+            sequence: 1,
+            line: prefix + blocks[1].rows.start,
+        });
+
+        cache.start_frame();
+        for id in ["file-1-0", "file-1-1"] {
+            let id = AttachmentId(id.into());
+            let flight = cache
+                .begin(&channel, &id, chat_images::ImageClass::Inline)
+                .unwrap();
+            assert!(
+                cache
+                    .finish(
+                        &channel,
+                        &id,
+                        chat_images::ImageClass::Inline,
+                        flight,
+                        Ok(Some(chat_images::test_loaded(100, 200))),
+                    )
+                    .is_some()
+            );
+        }
+        let mut packed = Paint {
+            history: area,
+            surface: UiSurface::new(screen),
+            images: ImageShards::new(area.size(screen)),
+            ..Paint::default()
+        };
+        let mapped = paint_history(
+            &mut packed,
+            &mut entries,
+            &mut cache,
+            &mut Vec::new(),
+            &channel,
+            held,
+            &Theme::default(),
+            true,
+        );
+        let blocks = entries[0].layout.illustrations();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].rows, blocks[1].rows);
+        assert_eq!(
+            mapped.map(|anchor| (anchor.sequence, anchor.line)),
+            Some((1, prefix + blocks[1].rows.start))
+        );
+        assert_eq!(packed.start, prefix + blocks[1].rows.start);
+    }
+
+    #[test]
+    fn image_reflow_invalidates_history_selection_on_changed_text_rows() {
+        let mut message = attachment_post(2, &["a.png", "b.png"]).message;
+        for file in &mut message.attachments {
+            file.file.as_mut().unwrap().mime_type = "image/png".into();
+        }
+        message.text =
+            "![a](attachment:file-2-0)\n\n![b](attachment:file-2-1)\n\nSelectable prose".into();
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        let size = Size {
+            cols: 30,
+            rows: 40,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let outer = Rect {
+            width: size.cols,
+            height: size.rows,
+            ..Rect::default()
+        };
+        let theme = Theme::default();
+        chat.paint(outer, size, &theme, false, true, true, BACKGROUNDS);
+        let row = {
+            let entries = &chat.active.as_ref().unwrap().history.entries;
+            *chat
+                .paint
+                .rows
+                .iter()
+                .find(|row| {
+                    row.text(entries)
+                        .is_some_and(|view| view.runs().any(|run| run.text.contains("Selectable")))
+                })
+                .expect("visible prose row")
+        };
+        assert!(chat.begin_history_selection(
+            outer,
+            size,
+            outer.x + row.x + row.prefix,
+            outer.y + row.y,
+        ));
+        assert!(chat.drag_history_selection(
+            outer,
+            size,
+            outer.x + row.end - 1,
+            outer.y + row.y,
+            true,
+        ));
+        assert!(!chat.history_selection_spans().is_empty());
+
+        let channel = ChannelId("fixture-channel".into());
+        chat.images.start_frame();
+        for id in ["file-2-0", "file-2-1"] {
+            let id = AttachmentId(id.into());
+            let flight = chat
+                .images
+                .begin(&channel, &id, chat_images::ImageClass::Inline)
+                .unwrap();
+            assert!(
+                chat.images
+                    .finish(
+                        &channel,
+                        &id,
+                        chat_images::ImageClass::Inline,
+                        flight,
+                        Ok(Some(chat_images::test_loaded(100, 200))),
+                    )
+                    .is_some()
+            );
+        }
+        chat.redraw();
+        chat.paint(outer, size, &theme, false, true, true, BACKGROUNDS);
+        assert!(chat.history_selection_spans().is_empty());
+        assert!(chat.paint.selection.is_none());
+    }
+
+    #[test]
     fn inline_originals_flow_in_cached_rows_and_only_visible_slots_request_jobs() {
         let channel = ChannelId("fixture-channel".into());
         let mut message = attachment_post(1, &["a.png", "b.png"]).message;
@@ -6214,7 +6606,7 @@ mod tests {
             ..Paint::default()
         };
         let mut wanted = Vec::new();
-        paint_history(
+        let _ = paint_history(
             &mut paint,
             &mut entries,
             &mut cache,
@@ -6264,7 +6656,7 @@ mod tests {
         };
         let mut wanted = Vec::new();
         cache.start_frame();
-        paint_history(
+        let _ = paint_history(
             &mut paint,
             &mut entries,
             &mut cache,

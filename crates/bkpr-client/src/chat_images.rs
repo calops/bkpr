@@ -308,6 +308,7 @@ impl Slot {
 enum State {
     Pending { flight: u64 },
     Retry { visit: u64 },
+    Budget { needed: usize },
     Ready(Arc<Image>),
     Fallback,
 }
@@ -362,10 +363,20 @@ impl Cache {
         class: ImageClass,
     ) -> Option<u64> {
         let frame = self.frame;
-        if let Some(slot) = self.slot_mut(class, channel, attachment) {
+        let retry = if let Some(slot) = self.slot_mut(class, channel, attachment) {
             slot.observe(frame);
-            let retry = matches!(&slot.state, State::Retry { visit } if *visit != slot.visit);
-            if !retry {
+            match &slot.state {
+                State::Retry { visit } if *visit != slot.visit => Some(None),
+                State::Budget { needed } => Some(Some(*needed)),
+                _ => return None,
+            }
+        } else {
+            None
+        };
+        if let Some(budget) = retry {
+            if let Some(needed) = budget
+                && !self.can_reclaim(class, channel, attachment, needed)
+            {
                 return None;
             }
             let flight = self.alloc_flight()?;
@@ -414,6 +425,55 @@ impl Cache {
         Some(flight)
     }
 
+    fn can_reclaim(
+        &self,
+        class: ImageClass,
+        channel: &ChannelId,
+        attachment: &AttachmentId,
+        needed: usize,
+    ) -> bool {
+        if needed > self.max_bytes {
+            return false;
+        }
+        let reclaimable = self.reclaimable_bytes(class, channel, attachment);
+        self.bytes
+            .saturating_sub(reclaimable)
+            .saturating_add(needed)
+            <= self.max_bytes
+    }
+
+    fn reclaimable_bytes(
+        &self,
+        class: ImageClass,
+        channel: &ChannelId,
+        attachment: &AttachmentId,
+    ) -> usize {
+        let frame = self.frame;
+        let mut reclaimable = 0usize;
+        for (entry_class, map) in [
+            (ImageClass::Thumbnail, &self.thumbnails),
+            (ImageClass::Inline, &self.inline),
+        ] {
+            for (entry_channel, entries) in map {
+                for (entry_attachment, slot) in entries {
+                    if entry_class == class
+                        && entry_channel == channel
+                        && entry_attachment == attachment
+                    {
+                        continue;
+                    }
+                    if slot.last_visible != frame
+                        && !matches!(&slot.state, State::Pending { .. })
+                        && slot.bytes != 0
+                    {
+                        reclaimable = reclaimable.saturating_add(slot.bytes);
+                    }
+                }
+            }
+        }
+        reclaimable
+    }
+
     /// Publish an attempt, including a failure to admit it. Register a returned
     /// payload with the terminal guard before submitting a frame that uses it.
     pub(super) fn finish(
@@ -445,9 +505,7 @@ impl Cache {
                     return None;
                 }
                 if over_budget {
-                    slot.state = State::Retry {
-                        visit: pending_visit,
-                    };
+                    slot.state = State::Budget { needed: bytes };
                     return None;
                 }
                 slot.state = State::Ready(image);
@@ -752,6 +810,68 @@ mod tests {
                 .is_some()
         );
         assert!(cache.inline_visible(&channel, &attachment).is_some());
+    }
+
+    #[test]
+    fn budget_retry_waits_for_visible_capacity_changes_and_reclaims_hidden_bytes() {
+        let mut cache = Cache {
+            max_bytes: 500,
+            ..Cache::default()
+        };
+        let channel = ChannelId("channel".into());
+        let first = AttachmentId("first".into());
+        let second = AttachmentId("second".into());
+        cache.start_frame();
+        let first_flight = cache.begin(&channel, &first, ImageClass::Inline).unwrap();
+        let second_flight = cache.begin(&channel, &second, ImageClass::Inline).unwrap();
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &first,
+                    ImageClass::Inline,
+                    first_flight,
+                    Ok(Some(test_loaded(10, 10))),
+                )
+                .is_some()
+        );
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &second,
+                    ImageClass::Inline,
+                    second_flight,
+                    Ok(Some(test_loaded(10, 10))),
+                )
+                .is_none()
+        );
+        assert!(cache.inline_visible(&channel, &first).is_some());
+        assert!(cache.inline_visible(&channel, &second).is_none());
+
+        for _ in 0..3 {
+            cache.start_frame();
+            assert!(cache.inline_visible(&channel, &first).is_some());
+            assert!(cache.inline_visible(&channel, &second).is_none());
+            assert!(cache.begin(&channel, &second, ImageClass::Inline).is_none());
+        }
+
+        cache.start_frame();
+        assert!(cache.inline_visible(&channel, &second).is_none());
+        let retry = cache.begin(&channel, &second, ImageClass::Inline).unwrap();
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &second,
+                    ImageClass::Inline,
+                    retry,
+                    Ok(Some(test_loaded(10, 10))),
+                )
+                .is_some()
+        );
+        assert!(cache.inline_dimensions(&channel, &first).is_none());
+        assert_eq!(cache.inline_dimensions(&channel, &second), Some((10, 10)));
     }
 
     #[test]

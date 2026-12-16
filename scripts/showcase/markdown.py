@@ -150,16 +150,30 @@ def inline_proof(path: Path, rows: tuple[int, int, int], packed: bool) -> dict |
     return {"rectangles_px": boxes, "stripe_contrast": contrasts} if arranged else None
 
 
-def capture_inline(
-    surface: Surface, label: str, content: str, rows: tuple[int, int, int], packed: bool
-) -> dict:
+def capture_inline(surface: Surface, label: str, packed: bool) -> dict:
     target = surface.owned.evidence / f"{label}.png"
-    deadline = time.monotonic() + 15
+    deadline = time.monotonic() + 25
     while (remaining := deadline - time.monotonic()) > 0:
-        surface.owned.command([surface.tools["import"], "-window", surface.window, target], timeout=remaining)
-        if proof := inline_proof(target, rows, packed):
-            target.with_suffix(".txt").write_text(content, encoding="utf-8")
-            return proof | {"frame_sha256": digest(target)}
+        content = surface.rc("get-text", "--extent", "screen")
+        if posted(content, "Illustration complete.") and (
+            ("After illustration, before attachment cards." in content) == packed
+        ):
+            lines = content.splitlines()
+            before = next((i for i, line in enumerate(lines) if "Before illustration." in line), None)
+            after = next((i for i, line in enumerate(lines) if "After illustration" in line), None)
+            if before is not None and after is not None and after > before + 1:
+                grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
+                rows = (before + 1, after, int(grid["lines"]))
+                surface.owned.command(
+                    [surface.tools["import"], "-window", surface.window, target],
+                    timeout=remaining,
+                )
+                if proof := inline_proof(target, rows, packed):
+                    settled = surface.rc("get-text", "--extent", "screen")
+                    settled_grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
+                    if settled == content and int(settled_grid["lines"]) == rows[2]:
+                        target.with_suffix(".txt").write_text(settled, encoding="utf-8")
+                        return proof | {"frame_sha256": digest(target)}
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     raise RuntimeError(f"Original inline images did not present {'side by side' if packed else 'on separate rows'}")
 
@@ -270,16 +284,8 @@ print('EACCES')
             for width, packed in ((240, True), (76, False)):
                 surface.rc("resize-os-window", "--action", "resize", "--unit", "cells",
                            "--width", str(width), "--height", "64")
-                content = surface.screen(
-                    lambda text: posted(text, "Illustration complete.") and
-                    (("After illustration, before attachment cards." in text) == packed),
-                    "Complete inline illustration after resize")
-                lines = content.splitlines()
-                before = next(i for i, line in enumerate(lines) if "Before illustration." in line)
-                after = next(i for i, line in enumerate(lines) if "After illustration" in line)
-                grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
                 name = f"inline-{mode}-{width}"
-                result[name] = capture_inline(surface, name, content, (before + 1, after, grid["lines"]), packed)
+                result[name] = capture_inline(surface, name, packed)
         surface.key("ctrl+b")
         surface.key("d")
         if surface.terminal.wait(timeout=20) != 0:
