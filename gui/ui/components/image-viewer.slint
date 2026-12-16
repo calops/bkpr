@@ -32,6 +32,9 @@ export component ImageViewer inherits Rectangle {
     private property <bool> pinching;
     private property <bool> dragging;
     private property <bool> gesture-moved;
+    private property <bool> tap-pending;
+    private property <length> tap-x;
+    private property <length> tap-y;
     private property <float> pinch-start-zoom: 1.0;
     private property <length> pinch-start-pan-x: 0px;
     private property <length> pinch-start-pan-y: 0px;
@@ -63,12 +66,14 @@ export component ImageViewer inherits Rectangle {
         root.pinching = false;
         root.dragging = false;
         root.gesture-moved = false;
+        root.tap-pending = false;
     }
     function clamp-pan() {
         root.pan-x = clamp(root.pan-x, -root.max-pan-x, root.max-pan-x);
         root.pan-y = clamp(root.pan-y, -root.max-pan-y, root.max-pan-y);
     }
     function toggle-zoom() {
+        root.tap-pending = false;
         if (root.zoom > 1.5) {
             root.zoom = 1.0;
             root.pan-x = 0px;
@@ -84,6 +89,12 @@ export component ImageViewer inherits Rectangle {
     changed post-id => { root.reset-view(); }
 
     public function focus-viewer() { viewer-keys.focus(); }
+
+    Timer {
+        interval: 500ms;
+        running: root.tap-pending;
+        triggered => { root.tap-pending = false; }
+    }
 
     viewer-keys := FocusScope {
         x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -189,8 +200,18 @@ export component ImageViewer inherits Rectangle {
                 width: parent.width; height: parent.height;
                 enabled: root.open && root.state.available && !root.pinching;
                 mouse-cursor: pointer;
-                double-clicked => {
-                    if (!root.gesture-moved && !root.pinching) { root.toggle-zoom(); }
+                // Slint's synthesized touch Exit clears its double-click state after release.
+                clicked => {
+                    if (!root.gesture-moved && !root.pinching) {
+                        if (root.tap-pending && abs(self.mouse-x - root.tap-x) <= 16px
+                            && abs(self.mouse-y - root.tap-y) <= 16px) {
+                            root.toggle-zoom();
+                        } else {
+                            root.tap-x = self.mouse-x;
+                            root.tap-y = self.mouse-y;
+                            root.tap-pending = true;
+                        }
+                    }
                 }
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
@@ -201,8 +222,9 @@ export component ImageViewer inherits Rectangle {
                     } else if (event.kind == PointerEventKind.move && self.pressed) {
                         let dx = self.mouse-x - self.pressed-x;
                         let dy = self.mouse-y - self.pressed-y;
-                        if (dx > 4px || dx < -4px || dy > 4px || dy < -4px) {
+                        if (abs(dx) > 8px || abs(dy) > 8px) {
                             root.gesture-moved = true;
+                            root.tap-pending = false;
                             if (root.zoom > 1.0) { root.dragging = true; }
                         }
                         if (root.dragging) {
@@ -210,6 +232,7 @@ export component ImageViewer inherits Rectangle {
                             root.pan-y = clamp(root.drag-start-pan-y + dy, -root.max-pan-y, root.max-pan-y);
                         }
                     } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                        if (event.kind == PointerEventKind.cancel) { root.tap-pending = false; }
                         root.dragging = false;
                         root.clamp-pan();
                     }
@@ -221,6 +244,7 @@ export component ImageViewer inherits Rectangle {
                 enabled: root.open && root.state.available;
                 started => {
                     root.pinching = true;
+                    root.tap-pending = false;
                     root.pinch-start-zoom = root.zoom;
                     root.pinch-start-pan-x = root.pan-x;
                     root.pinch-start-pan-y = root.pan-y;

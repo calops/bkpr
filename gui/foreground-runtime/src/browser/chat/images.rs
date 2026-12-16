@@ -1201,9 +1201,13 @@ impl Images {
 
     pub(super) fn clear(&self) -> bool {
         let changed = self.store.borrow_mut().clear();
+        self.reset_projection();
+        changed
+    }
+
+    fn reset_projection(&self) {
         self.rows.borrow_mut().clear();
         self.model.set_vec(Vec::<ChatImageState>::new());
-        changed
     }
 
     fn finish(
@@ -1332,6 +1336,16 @@ impl PaneBrowser {
         } else {
             self.clear_chat_image_projection();
         }
+    }
+
+    pub(super) fn rebuild_chat_image_projection(&self) {
+        {
+            let remotes = self.remotes.borrow();
+            if let Some(catalog) = remotes.selected() {
+                catalog.chat.images.reset_projection();
+            }
+        }
+        self.publish_chat_image_projection();
     }
 
     pub(super) fn publish_chat_image_visit(&self) {
@@ -1495,7 +1509,9 @@ impl PaneBrowser {
     }
 
     fn start_chat_image_job(self: &Rc<Self>, request: StartRequest, target: ImageTarget) {
-        if let Some(status) = source_limit_status(target.byte_len) {
+        if request.key.full
+            && let Some(status) = source_limit_status(target.byte_len)
+        {
             self.complete_chat_image(
                 request.key,
                 request.attempt,
@@ -1964,5 +1980,26 @@ mod tests {
         let states = images.model();
         assert!(states.row_data(first as usize).unwrap().busy);
         assert!(!states.row_data(second as usize).unwrap().busy);
+    }
+
+    #[test]
+    fn history_replacement_retires_old_rows_but_reuses_cached_images() {
+        let images = Images::default();
+        for index in 0..128 {
+            images.resolve(&index.to_string(), "old", true);
+        }
+        let key = Key::full("retained", "image");
+        images.resolve(&key.post, &key.attachment, true);
+        let request = images
+            .set_visible(key.clone(), 0, true, images.visit())
+            .remove(0);
+        images.finish(&key, request.attempt, Ok(Some((image(2, 1), 8))));
+        let _ = images.store.borrow_mut().fence_views();
+        images.reset_projection();
+
+        let row = images.resolve(&key.post, &key.attachment, true);
+        let states = images.model();
+        assert_eq!(states.row_count(), 1);
+        assert_eq!(states.row_data(row as usize).unwrap().image.size().width, 2);
     }
 }

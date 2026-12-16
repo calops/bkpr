@@ -1,6 +1,6 @@
 //! Seed one verified file attachment and post through a registered user session endpoint.
 //!
-//! Usage: `channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT [--inline-image]`
+//! Usage: `channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT [--inline-image|--legacy-image]`
 //!
 //! Prints one JSON record with the committed attachment descriptor. It never retries
 //! an ambiguous upload receipt and detaches its own registration before exiting.
@@ -11,9 +11,11 @@ use bkpr_client::{
 };
 use bkpr_protocol::{
     Operation, Payload,
-    channels::{ChannelPost, ChannelRequest, ChannelResponse},
+    channels::{
+        AttachmentMediaType, AttachmentUpload, ChannelPost, ChannelRequest, ChannelResponse,
+    },
 };
-use std::{env, path::Path, time::SystemTime};
+use std::{env, fs, path::Path, time::SystemTime};
 use tokio_util::sync::CancellationToken;
 
 fn channel_request(
@@ -28,13 +30,14 @@ fn channel_request(
 
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
-    let inline = arguments
-        .get(7)
-        .is_some_and(|flag| flag == "--inline-image");
-    ensure!(
-        arguments.len() == 7 || arguments.len() == 8 && inline,
-        "usage: channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT [--inline-image]"
-    );
+    let inline_format = match (arguments.len(), arguments.get(7).map(String::as_str)) {
+        (7, _) => None,
+        (8, Some("--inline-image")) => Some(AttachmentMediaType::File),
+        (8, Some("--legacy-image")) => Some(AttachmentMediaType::Png),
+        _ => bail!(
+            "usage: channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT [--inline-image|--legacy-image]"
+        ),
+    };
     let socket = Path::new(&arguments[0]);
     let session_name = arguments[1].as_str();
     let workspace = arguments[2].clone();
@@ -56,7 +59,7 @@ fn main() -> Result<()> {
         display_name,
         mime,
         text,
-        inline,
+        inline_format,
     );
     let detached = client.detach();
     let receipt = result?;
@@ -72,7 +75,7 @@ fn seed(
     display_name: &str,
     mime: &str,
     text: &str,
-    inline: bool,
+    inline_format: Option<AttachmentMediaType>,
 ) -> Result<serde_json::Value> {
     let ChannelResponse::Listed { channels, .. } = channel_request(
         endpoint,
@@ -95,21 +98,39 @@ fn seed(
         .context("system clock before epoch")?
         .as_nanos();
     let key = format!("fixture-file-{stamp}-{}", std::process::id());
-    let mut source = Source::open(source_path)?;
-    let cancel = CancellationToken::new();
-    let attachment = TransferClient::User(endpoint).upload(
-        &channel,
-        &key,
-        &mut source,
-        UploadMetadata {
-            display_name,
-            media_type: mime,
-            alt_text: None,
-        },
-        &cancel,
-        |_| {},
-    )?;
-    let text = if inline {
+    let attachment = if inline_format == Some(AttachmentMediaType::Png) {
+        let ChannelResponse::AttachmentUploaded { attachment } = channel_request(
+            endpoint,
+            ChannelRequest::UploadAttachment {
+                channel_id: channel.clone(),
+                upload: AttachmentUpload {
+                    media_type: AttachmentMediaType::Png,
+                    alt_text: Some(display_name.to_owned()),
+                    bytes: fs::read(source_path)?,
+                },
+            },
+        )?
+        else {
+            bail!("expected legacy PNG upload receipt");
+        };
+        attachment
+    } else {
+        let mut source = Source::open(source_path)?;
+        let cancel = CancellationToken::new();
+        TransferClient::User(endpoint).upload(
+            &channel,
+            &key,
+            &mut source,
+            UploadMetadata {
+                display_name,
+                media_type: mime,
+                alt_text: None,
+            },
+            &cancel,
+            |_| {},
+        )?
+    };
+    let text = if inline_format.is_some() {
         format!(
             "{text}\n\n![Fixture illustration](attachment:{})",
             attachment.id.as_ref()
@@ -135,10 +156,7 @@ fn seed(
             },
         },
     )?;
-    let file = attachment
-        .file
-        .as_ref()
-        .context("upload omitted file metadata")?;
+    let file = &attachment.file;
     Ok(serde_json::json!({
         "channel_id": channel,
         "attachment": attachment,

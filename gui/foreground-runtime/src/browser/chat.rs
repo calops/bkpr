@@ -1740,11 +1740,13 @@ impl PaneBrowser {
             }
         };
         let opening = snapshot && !self.view.get_chat_live();
+        let mut rebuilt = false;
         if snapshot && (history.pages.is_empty() || page.messages.is_empty()) {
             let changed = !history.loaded || !history.pages.is_empty() || !page.messages.is_empty();
             history.latest(page.messages, page.next_before);
             if changed {
                 self.publish_history(history, false);
+                rebuilt = true;
             }
         } else {
             let follows =
@@ -1766,7 +1768,10 @@ impl PaneBrowser {
                         .insert_row(model.row_count(), history.pages.back().unwrap().page())
                         .expect("chat history model supports appending");
                 }
-                LiveChange::Replace => self.publish_history(history, false),
+                LiveChange::Replace => {
+                    self.publish_history(history, false);
+                    rebuilt = true;
+                }
             }
         }
         self.publish_history_controls(history);
@@ -1777,7 +1782,11 @@ impl PaneBrowser {
             self.publish_composer(catalog);
         }
         drop(borrowed);
-        self.publish_chat_image_visit();
+        if rebuilt {
+            self.rebuild_chat_image_projection();
+        } else {
+            self.publish_chat_image_visit();
+        }
     }
 
     fn publish_history_controls(&self, history: &History) {
@@ -1855,7 +1864,11 @@ impl PaneBrowser {
                             owner.publish_history(&chat.history, inserted);
                         }
                         drop(borrowed);
-                        owner.publish_chat_image_visit();
+                        if publish {
+                            owner.rebuild_chat_image_projection();
+                        } else {
+                            owner.publish_chat_image_visit();
+                        }
                     }
                     Err(error) => {
                         owner.chat_failed(error, "History unavailable", Retry::History(direction));
