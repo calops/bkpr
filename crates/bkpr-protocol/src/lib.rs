@@ -15,6 +15,8 @@ pub use context::*;
 pub mod display;
 mod harness;
 pub use harness::*;
+/// Durable native-integration ownership record layout and validation.
+pub mod integration;
 mod model;
 pub mod path_wire;
 pub use model::*;

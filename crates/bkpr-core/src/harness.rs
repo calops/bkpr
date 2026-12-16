@@ -12,6 +12,8 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(crate) struct SpawnEnvironment {
     pub socket: PathBuf,
+    /// Private directory exposing only the matching `bkpr` utility.
+    pub utilities: PathBuf,
     pub executable: PathBuf,
 }
 /// Integration data root for a pane's environment, relative to `XDG_DATA_HOME` or HOME.
@@ -29,7 +31,7 @@ fn integration_data_root_with(
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| home.join(".local/share"))
     };
-    base.join(INTEGRATION_DATA_SUBDIR)
+    base.join(bkpr_protocol::integration::INTEGRATION_DATA_SUBDIR)
 }
 /// Resolve the durable integration ownership root for one pane environment.
 pub(crate) fn integration_data_root(home: &Path, isolated_environment: bool) -> PathBuf {
@@ -38,40 +40,6 @@ pub(crate) fn integration_data_root(home: &Path, isolated_environment: bool) -> 
         isolated_environment,
         std::env::var_os("XDG_DATA_HOME").as_deref(),
     )
-}
-/// Whether the owning host/account has any private owned integration record for this harness.
-pub(crate) fn durable_integration_present(data_root: &Path, kind: HarnessKind) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    if !kind.is_managed() {
-        return false;
-    }
-    let uid = unsafe { libc::geteuid() };
-    let profiles = data_root.join(kind.as_str()).join(INTEGRATION_PROFILES_DIR);
-    let Ok(meta) = std::fs::symlink_metadata(&profiles) else {
-        return false;
-    };
-    if !meta.is_dir() || meta.uid() != uid {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(&profiles) else {
-        return false;
-    };
-    entries.take(64).flatten().any(|entry| {
-        let Ok(file_type) = entry.file_type() else {
-            return false;
-        };
-        if !file_type.is_dir() {
-            return false;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path().join(INTEGRATION_MANIFEST_FILE))
-        else {
-            return false;
-        };
-        meta.is_file()
-            && meta.uid() == uid
-            && meta.nlink() == 1
-            && meta.permissions().mode() & 0o077 == 0
-    })
 }
 #[derive(Clone)]
 pub(crate) struct Launch {
@@ -624,8 +592,8 @@ pub(crate) fn validate_callback(peer: &Peer, launch: &Launch) -> Result<Vec<Proc
     Ok(chain)
 }
 
-pub(crate) fn provision(socket: &Path, executable: &Path) -> Result<SpawnEnvironment> {
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) fn provision(root: &Path, socket: &Path, executable: &Path) -> Result<SpawnEnvironment> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     ensure!(
         socket.is_absolute() && executable.is_absolute(),
         "capture paths must be absolute"
@@ -637,8 +605,44 @@ pub(crate) fn provision(socket: &Path, executable: &Path) -> Result<SpawnEnviron
             && meta.permissions().mode() & 0o022 == 0,
         "bkpr must be an executable not writable by other users"
     );
+    let utilities = root.join("utility-bin");
+    if !utilities.exists() {
+        std::fs::create_dir(&utilities)?;
+        std::fs::set_permissions(&utilities, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let meta = std::fs::symlink_metadata(&utilities)?;
+    ensure!(
+        meta.is_dir()
+            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.permissions().mode() & 0o077 == 0,
+        "utility directory must be private and user-owned"
+    );
+    for entry in std::fs::read_dir(&utilities)? {
+        ensure!(
+            entry?.file_name() == "bkpr",
+            "refusing foreign utility entry"
+        );
+    }
+    let path = utilities.join("bkpr");
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(
+                meta.file_type().is_symlink() && meta.uid() == unsafe { libc::geteuid() },
+                "refusing foreign utility entry"
+            );
+            if std::fs::read_link(&path)? != executable {
+                std::fs::remove_file(&path)?;
+                symlink(executable, &path)?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            symlink(executable, &path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(SpawnEnvironment {
         socket: socket.to_owned(),
+        utilities,
         executable: executable.to_owned(),
     })
 }
@@ -1097,27 +1101,52 @@ mod tests {
         );
     }
     #[test]
-    fn durable_integration_presence_requires_private_owned_manifest_records() {
+    fn durable_integration_presence_requires_valid_private_owned_manifest_records() {
+        use bkpr_protocol::integration::{
+            INTEGRATION_MANIFEST_FILE, durable_integration_present, manifest_path,
+        };
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("integrations");
-        let profile = data
-            .join("claude")
-            .join(INTEGRATION_PROFILES_DIR)
-            .join("hash");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(!durable_integration_present(&data, HarnessKind::Claude));
-        let manifest = profile.join(INTEGRATION_MANIFEST_FILE);
-        std::fs::write(&manifest, b"{}").unwrap();
-        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(durable_integration_present(&data, HarnessKind::Claude));
-        assert!(!durable_integration_present(&data, HarnessKind::Codex));
-        assert!(!durable_integration_present(&data, HarnessKind::Cursor));
-        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!durable_integration_present(&data, HarnessKind::Claude));
-        std::fs::remove_file(&manifest).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("integrations");
+        let kind = HarnessKind::Claude;
+        let manifest_path = manifest_path(&data, kind, &[]);
+        let profile = manifest_path.parent().unwrap();
+        std::fs::create_dir_all(profile).unwrap();
+        std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = data.join("claude/versions/root");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(durable_integration_present(&data, kind), Some(false));
+        let valid = serde_json::json!({
+            "schema": 1,
+            "kind": "claude",
+            "program": "/bin/bkpr",
+            "version": "test",
+            "root": root,
+            "assets": [],
+            "entries": [],
+            "files": [],
+            "removals": [],
+        });
+        std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind), Some(true));
+        assert_eq!(
+            durable_integration_present(&data, HarnessKind::Codex),
+            Some(false)
+        );
+        assert_eq!(
+            durable_integration_present(&data, HarnessKind::Cursor),
+            None
+        );
+        std::fs::write(&manifest_path, b"{}").unwrap();
+        assert_eq!(durable_integration_present(&data, kind), None);
+        std::fs::write(&manifest_path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(durable_integration_present(&data, kind), None);
+        std::fs::remove_file(&manifest_path).unwrap();
+        assert_eq!(durable_integration_present(&data, kind), Some(false));
+        let manifest = manifest_path.with_file_name(INTEGRATION_MANIFEST_FILE);
         symlink("/missing-manifest", &manifest).unwrap();
-        assert!(!durable_integration_present(&data, HarnessKind::Claude));
+        assert_eq!(durable_integration_present(&data, kind), None);
     }
 }

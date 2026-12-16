@@ -428,6 +428,7 @@ dependencies = [
  "bytes",
  "compact_str",
  "flate2",
+ "libc",
  "planus",
  "png",
  "schemars",

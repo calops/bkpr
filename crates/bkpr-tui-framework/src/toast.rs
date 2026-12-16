@@ -256,6 +256,11 @@ impl ToastStack {
         changed
     }
 
+    /// Returns whether one more notice can be retained without evicting an existing card.
+    pub fn has_capacity(&self) -> bool {
+        self.cards.len() < MAX_CARDS
+    }
+
     /// Returns the earliest retained expiry for event-loop scheduling.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.cards.iter().map(|card| card.deadline).min()

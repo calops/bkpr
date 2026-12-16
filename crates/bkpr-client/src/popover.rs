@@ -1382,7 +1382,8 @@ mod tests {
             birth: "birth".into(),
             cwd: "/fixture".into(),
             managed: None,
-            durable_integration: false,
+            launch_selector: None,
+            durable_integration: Some(false),
         });
         let target = SidebarTarget::Pane {
             workspace: "work".into(),

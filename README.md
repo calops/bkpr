@@ -175,8 +175,9 @@ bkpr run pi
 
 `bkpr run` is the explicit managed launch path. It connects the harness's own
 conversation to Bkpr's messaging and recovery tools. Native arguments still
-work, for example `bkpr run codex -- resume`. Managed shells do not receive
-harness PATH wrappers or edit shell profiles.
+work, for example `bkpr run codex -- resume`. Managed shells prepend only a
+private matching `bkpr` utility to `PATH`; they do not receive harness PATH
+wrappers or edit shell profiles.
 
 Managed harnesses are Claude Code, Codex, Omp, OpenCode 2, Pi and Antigravity.
 The optional `nix develop .#harnesses` shell supplies pinned native CLIs.

@@ -6,22 +6,19 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::HarnessKind;
+pub(super) use bkpr_protocol::integration::omp_scope_mcp as scope_mcp;
+use bkpr_protocol::integration::{
+    OMP_MCP_FIELDS as MCP_FIELDS, OMP_MCP_FILENAMES as MCP_FILENAMES,
+    OMP_USER_MCP_FILENAME as USER_MCP_FILENAME,
+};
 use saphyr::{LoadableYamlNode, Yaml};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
     Change, Manifest,
     config::Document,
     types::{Asset, Bundle, Definition, Format, OwnedFile, Paths, read_native},
 };
-
-const USER_MCP_FILENAME: &str = "mcp.json";
-const MCP_FILENAMES: [&str; 2] = [USER_MCP_FILENAME, ".mcp.json"];
-const MCP_FIELDS: [(&str, &str); 3] = [
-    ("mcp-type", "type"),
-    ("mcp-command", "command"),
-    ("mcp-args", "args"),
-];
 
 fn mcp_keys() -> [String; 2] {
     ["mcpServers".into(), "bkpr".into()]
@@ -299,7 +296,11 @@ pub(super) fn location(paths: &Paths, loader: &Path) -> Result<PathBuf> {
     for candidate in std::iter::once(current.clone()).chain(
         MCP_FILENAMES.map(|name| paths.manifest(HarnessKind::Omp, &[loader, &agent.join(name)])),
     ) {
-        if exists(&candidate)? || exists(&candidate.with_file_name("pending.json"))? {
+        if exists(&candidate)?
+            || exists(
+                &candidate.with_file_name(bkpr_protocol::integration::INTEGRATION_PENDING_FILE),
+            )?
+        {
             ensure!(
                 found.is_none(),
                 "multiple Omp ownership records for {}",
@@ -324,81 +325,6 @@ fn exists(path: &Path) -> Result<bool> {
 // Keep a migrated profile at its original ownership location, so the existing
 // transaction can replace both native config and ownership under one journal.
 // The scope path confers no ownership over the retired MCP settings.
-/// Resolve the optional historical profile identity without claiming any settings.
-pub(super) fn scope_mcp(manifest: &Manifest) -> Result<Option<&Path>> {
-    ensure!(
-        manifest.files.len() == 1 && manifest.files[0].id == "extension",
-        "invalid Omp extension ownership"
-    );
-    let loader = &manifest.files[0].path;
-    let agent = loader
-        .parent()
-        .and_then(Path::parent)
-        .context("invalid Omp discovery path")?;
-    ensure!(
-        *loader == agent.join("extensions/bkpr.ts"),
-        "invalid Omp discovery path"
-    );
-    let file = if let Some(entry) = manifest.entries.first() {
-        ensure!(
-            manifest.omp_legacy_mcp.is_none(),
-            "invalid legacy Omp scope"
-        );
-        Some(entry.file.as_path())
-    } else {
-        manifest.omp_legacy_mcp.as_deref()
-    };
-    if let Some(file) = file {
-        ensure!(
-            MCP_FILENAMES.iter().any(|name| file == agent.join(name)),
-            "invalid Omp MCP ownership path"
-        );
-    }
-    Ok(file)
-}
-
-/// Verify that the schema-one record attests to the exact historical transport.
-pub(super) fn validate_legacy_record(
-    manifest: &Manifest,
-    path: &Path,
-    mcp: Option<&Path>,
-) -> Result<()> {
-    if manifest.entries.is_empty() {
-        return Ok(());
-    }
-    let file = mcp.context("missing legacy Omp scope")?;
-    let args = json!([
-        "capture",
-        "installed-mcp",
-        "--harness",
-        "omp",
-        "--installation",
-        path.with_file_name("manifest.json")
-    ]);
-    let values = [json!("stdio"), json!(manifest.program), args];
-    ensure!(
-        manifest.entries.len() == MCP_FIELDS.len()
-            && MCP_FIELDS
-                .into_iter()
-                .zip(values)
-                .all(|((id, key), value)| {
-                    manifest.entries.iter().any(|entry| {
-                        entry.id == id
-                            && entry.file == file
-                            && entry.format == Format::Json
-                            && entry.keys == ["mcpServers", "bkpr", key]
-                            && !entry.array
-                            && entry.marker.is_none()
-                            && !entry.legacy_default
-                            && !entry.legacy_preserved
-                            && entry.value == value
-                    })
-                }),
-        "unsupported legacy Omp MCP ownership record"
-    );
-    Ok(())
-}
-
 fn server_denied(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Value>(bytes).is_ok_and(|config| {
         config

@@ -197,6 +197,7 @@ struct Session {
     membership: Membership,
     presentation: Option<Arc<crate::tree::Session>>,
     stop: StopState,
+    harness_hints: Arc<Mutex<crate::harness_hint::Seen>>,
 }
 
 impl Session {
@@ -228,6 +229,7 @@ impl Session {
             membership: Membership::default(),
             presentation: None,
             stop: StopState::None,
+            harness_hints: Arc::new(Mutex::new(crate::harness_hint::Seen::default())),
         }
     }
 
@@ -341,7 +343,6 @@ pub(super) struct Coordinator {
     pub(super) tree: Arc<Mutex<crate::tree::Tree>>,
     pub(super) toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
-    harness_hints: Arc<Mutex<crate::harness_hint::Seen>>,
     tree_owner: Option<crate::tree::Owner>,
     release_owners: HashMap<String, (usize, u64)>,
     offer_origins: VecDeque<OfferOrigin>,
@@ -645,7 +646,6 @@ impl Coordinator {
         let tree = Arc::new(Mutex::new(crate::tree::Tree::new()));
         let toasts = Arc::new(Mutex::new(toast::ToastStack::default()));
         let diagnostics = Arc::new(Mutex::new(diagnostics::Store::default()));
-        let harness_hints = Arc::new(Mutex::new(crate::harness_hint::Seen::default()));
         let registry = empty_registry();
         let state = Controller::new(&registry);
         let socket = Endpoint::unavailable();
@@ -663,7 +663,7 @@ impl Coordinator {
                 tree: Arc::clone(&tree),
                 toasts: Arc::clone(&toasts),
                 diagnostics: Arc::clone(&diagnostics),
-                harness_hints: Arc::clone(&harness_hints),
+                harness_hints: Arc::new(Mutex::new(crate::harness_hint::Seen::default())),
             },
         );
         let sessions = targets
@@ -683,7 +683,6 @@ impl Coordinator {
             tree,
             toasts,
             diagnostics,
-            harness_hints,
             tree_owner: None,
             release_owners: HashMap::new(),
             offer_origins: VecDeque::new(),
@@ -1511,7 +1510,7 @@ impl Coordinator {
                                     tree: Arc::clone(&self.tree),
                                     toasts: Arc::clone(&self.toasts),
                                     diagnostics: Arc::clone(&self.diagnostics),
-                                    harness_hints: Arc::clone(&self.harness_hints),
+                                    harness_hints: Arc::clone(&self.sessions[index].harness_hints),
                                 },
                             )
                         });

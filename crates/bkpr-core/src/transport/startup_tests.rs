@@ -223,6 +223,8 @@ fn agent_control_cannot_consume_a_saved_pane_while_automatic_batch_is_pending() 
     let mut initial = spec(&first_home);
     initial.argv = vec![
         launcher.to_str().unwrap().into(),
+        "run".into(),
+        "codex".into(),
         "--ignored".into(),
         "--exact".into(),
         "transport::startup_tests::startup_control_peer_fixture".into(),

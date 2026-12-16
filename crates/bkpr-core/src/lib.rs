@@ -1726,6 +1726,11 @@ fn run_pane(
         }
         if let Some(environment) = &shared.spawn_environment {
             cmd.env("BKPR_SOCKET", &environment.socket);
+            let mut paths = vec![environment.utilities.clone()];
+            paths.extend(std::env::split_paths(
+                &std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            ));
+            cmd.env("PATH", std::env::join_paths(paths)?);
         }
         if !spec.isolated_environment
             && let Some(socket) = &shared.ssh_agent_socket

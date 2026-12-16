@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use bkpr_protocol::channels::{ChannelWake, MAX_ID_BYTES};
 use bkpr_protocol::roles::RoleWake;
 use bkpr_protocol::{
-    CaptureEvent, CaptureGrant, ConversationSource, HarnessKind, Operation, Payload,
+    CaptureEvent, CaptureGrant, ConversationSource, HarnessKind, Operation, Payload, RUN_SELECTORS,
 };
 use serde::Deserialize;
 use std::{
@@ -153,28 +153,6 @@ pub(super) fn sanitize_request_error(error: anyhow::Error, credential: &str) -> 
         busy,
     )
 }
-const MANAGED_NAMES: &[&str] = &[
-    "claude",
-    "claude-code",
-    "claude.exe",
-    "codex",
-    "omp",
-    "agy",
-    "antigravity",
-    "opencode",
-    "opencode2",
-    "cursor",
-    "cursor-agent",
-    "copilot",
-    "copilot-cli",
-    "github-copilot",
-    "aider",
-    "cline",
-    ".cline",
-    "goose",
-    "pi",
-];
-
 /// Utilities run before the TUI's UTF-8 parser, preserving native argv bytes.
 pub(crate) fn dispatch(arguments: Vec<OsString>) -> Result<Option<i32>> {
     let mut arguments = arguments.into_iter();
@@ -211,7 +189,7 @@ fn explicit_kind(name: &str) -> Result<HarnessKind> {
     if name == "cursor" {
         return Ok(HarnessKind::Cursor);
     }
-    if !MANAGED_NAMES.contains(&name) {
+    if !RUN_SELECTORS.contains(&name) {
         bail!("unknown harness; {HARNESS_HELP}");
     }
     HarnessKind::from_command(name).context("unsupported harness command")

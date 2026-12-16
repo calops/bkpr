@@ -25,12 +25,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
-use types::{Definition, Entry, Format, Paths, Removal};
+use types::{Definition, Entry, Format, Manifest, Paths, StoredFile};
 
 const MAX_FILE: u64 = 16 * 1024 * 1024;
-const SCHEMA: u32 = 1;
 
 /// Native command-line overrides applied before profile and policy discovery.
 #[derive(Default)]
@@ -90,27 +89,6 @@ enum Mode {
     Uninstall,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct StoredFile {
-    id: String,
-    path: PathBuf,
-    digest: String,
-    executable: bool,
-}
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-struct Manifest {
-    schema: u32,
-    kind: HarnessKind,
-    program: PathBuf,
-    version: String,
-    root: PathBuf,
-    assets: Vec<StoredFile>,
-    entries: Vec<Entry>,
-    files: Vec<StoredFile>,
-    removals: Vec<Removal>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    omp_legacy_mcp: Option<PathBuf>,
-}
 #[derive(Serialize)]
 struct Report {
     harness: HarnessKind,
@@ -191,7 +169,7 @@ fn paths() -> Result<Paths> {
     ensure!(base.is_absolute(), "XDG_DATA_HOME must be absolute");
     Ok(Paths {
         home,
-        data: base.join(bkpr_protocol::INTEGRATION_DATA_SUBDIR),
+        data: base.join(bkpr_protocol::integration::INTEGRATION_DATA_SUBDIR),
         program: env::current_exe()?,
         cwd: env::current_dir()?,
         environment: env::vars_os().collect(),
@@ -242,7 +220,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 fn stored(definition: &Definition, program: &Path) -> Manifest {
     Manifest {
-        schema: SCHEMA,
+        schema: bkpr_protocol::integration::INTEGRATION_SCHEMA,
         kind: definition.kind,
         program: program.to_owned(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -286,47 +264,7 @@ fn same_required_installation(manifest: &Manifest, expected: Manifest) -> bool {
 }
 
 fn safe_path(path: &Path) -> Result<()> {
-    ensure!(
-        path.is_absolute()
-            && !path
-                .components()
-                .any(|part| matches!(part, Component::ParentDir)),
-        "integration path must be absolute without parent traversal"
-    );
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(metadata) => {
-                ensure!(
-                    !metadata.file_type().is_symlink(),
-                    "refusing symlink integration path {}",
-                    ancestor.display()
-                );
-                if ancestor != path {
-                    ensure!(
-                        metadata.is_dir(),
-                        "integration ancestor is not a directory: {}",
-                        ancestor.display()
-                    );
-                }
-                if metadata.is_dir() {
-                    let uid = metadata.uid();
-                    let mode = metadata.permissions().mode();
-                    ensure!(
-                        (uid == 0 || uid == unsafe { libc::geteuid() })
-                            && (mode & 0o022 == 0 || uid == 0 && mode & 0o1000 != 0),
-                        "unsafe integration directory {}",
-                        ancestor.display()
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("inspect integration path {}", ancestor.display()));
-            }
-        }
-    }
-    Ok(())
+    bkpr_protocol::integration::safe_path(path)
 }
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     safe_path(path)?;
@@ -447,82 +385,13 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
     Ok(file)
 }
 fn ownership<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    if let Err(error) = fs::symlink_metadata(path) {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        return Err(error.into());
-    }
-    let Some(bytes) = read(path)? else {
-        return Ok(None);
-    };
-    let parent = path.parent().context("invalid installation record path")?;
-    let directory = fs::metadata(parent)?;
-    ensure!(
-        directory.uid() == unsafe { libc::geteuid() }
-            && directory.permissions().mode() & 0o077 == 0
-            && fs::metadata(path)?.permissions().mode() & 0o077 == 0,
-        "installation ownership must be private and owned"
-    );
-    Ok(Some(serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow::anyhow!("invalid installation ownership record {}", path.display())
-    })?))
+    bkpr_protocol::integration::read_owned_record(path)
 }
 fn validate_scope(path: &Path, kind: HarnessKind, manifest: &Manifest) -> Result<()> {
-    ensure!(
-        manifest.schema == SCHEMA && manifest.kind == kind,
-        "unsupported or mismatched installation ownership record"
-    );
-    let data = path
-        .ancestors()
-        .nth(4)
-        .context("invalid installation ownership path")?;
-    let reference = Paths {
-        home: PathBuf::from("/"),
-        data: data.to_owned(),
-        program: manifest.program.clone(),
-        cwd: PathBuf::from("/"),
-        environment: BTreeMap::new(),
-    };
-    let mut files: Vec<_> = manifest
-        .entries
-        .iter()
-        .map(|entry| entry.file.as_path())
-        .chain(manifest.files.iter().map(|file| file.path.as_path()))
-        .collect();
-    if kind == HarnessKind::Omp {
-        let legacy_mcp = omp::scope_mcp(manifest)?;
-        files.extend(legacy_mcp);
-        omp::validate_legacy_record(manifest, path, legacy_mcp)?;
-    } else {
-        ensure!(
-            manifest.omp_legacy_mcp.is_none(),
-            "unexpected legacy Omp scope"
-        );
-    }
-    ensure!(
-        reference.manifest(kind, &files) == path.with_file_name("manifest.json")
-            && manifest.root.parent() == Some(data.join(kind.as_str()).join("versions").as_path()),
-        "installation ownership record has an invalid scope"
-    );
-    for asset in &manifest.assets {
-        ensure!(
-            asset.path.starts_with(&manifest.root)
-                && !asset
-                    .path
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir)),
-            "installation asset escaped its immutable root"
-        );
-    }
-    Ok(())
+    bkpr_protocol::integration::validate_manifest_scope(path, kind, manifest)
 }
 fn record(path: &Path, kind: HarnessKind) -> Result<Option<Manifest>> {
-    let manifest = ownership(path)?;
-    if let Some(manifest) = &manifest {
-        validate_scope(path, kind, manifest)?;
-    }
-    Ok(manifest)
+    bkpr_protocol::integration::read_manifest_record(path, kind)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -553,7 +422,10 @@ impl Ownership {
     fn read(path: &Path, kind: HarnessKind) -> Result<Self> {
         Ok(Self {
             previous: record(path, kind)?,
-            pending: journal(&path.with_file_name("pending.json"), kind)?,
+            pending: journal(
+                &path.with_file_name(bkpr_protocol::integration::INTEGRATION_PENDING_FILE),
+                kind,
+            )?,
         })
     }
 
@@ -739,7 +611,9 @@ fn runtime_at(
     let definition = definition(paths, kind, overlays, false)?;
     let path = location(paths, &definition)?;
     ensure!(
-        !path.with_file_name("pending.json").exists(),
+        !path
+            .with_file_name(bkpr_protocol::integration::INTEGRATION_PENDING_FILE)
+            .exists(),
         "integration update is incomplete; run bkpr install {} --update",
         kind.as_str()
     );
@@ -788,7 +662,9 @@ pub(super) fn validate_command(path: &Path, kind: HarnessKind) -> Result<()> {
         "installed command is stale; update the integration"
     );
     ensure!(
-        !path.with_file_name("pending.json").exists(),
+        !path
+            .with_file_name(bkpr_protocol::integration::INTEGRATION_PENDING_FILE)
+            .exists(),
         "integration update is incomplete; run bkpr install {} --update",
         kind.as_str()
     );
@@ -1112,7 +988,10 @@ fn publish_bundle(definition: &Definition) -> Result<()> {
         })
         .collect();
     let bytes = serde_json::to_vec(&assets)?;
-    let record = definition.bundle.root.join(".bundle.json");
+    let record = definition
+        .bundle
+        .root
+        .join(bkpr_protocol::integration::INTEGRATION_BUNDLE_FILE);
     if let Some(before) = read(&record)? {
         ensure!(
             before == bytes,
@@ -1144,7 +1023,8 @@ fn publish_bundle(definition: &Definition) -> Result<()> {
     sync_directory(&definition.bundle.root)
 }
 fn commit(plan: &Plan, manifest_path: &Path, removing: bool) -> Result<()> {
-    let pending = manifest_path.with_file_name("pending.json");
+    let pending =
+        manifest_path.with_file_name(bkpr_protocol::integration::INTEGRATION_PENDING_FILE);
     let previous_journal = read(&pending)?;
     let journal = serde_json::to_vec(&plan.journal)?;
     ensure!(

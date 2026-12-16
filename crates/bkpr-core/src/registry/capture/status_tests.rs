@@ -19,7 +19,8 @@ fn status_summary_is_identity_scoped_prioritized_and_last_update_wins() {
         birth: "birth".into(),
         cwd: "/tmp".into(),
         managed: None,
-        durable_integration: false,
+        launch_selector: None,
+        durable_integration: Some(false),
     };
     let mut published = crate::Published {
         lifecycle: "running".into(),

@@ -523,8 +523,9 @@ enough for its `.agent` companion; both must fit the portable Unix socket limit.
 ### Harness capture
 
 Managed launches use `bkpr run HARNESS` without edits to shell profiles or the
-harnesses' persistent configuration. Managed shells do not receive harness PATH
-wrappers; use explicit commands:
+harnesses' persistent configuration. Managed shells prepend only a private
+matching `bkpr` utility to `PATH` and do not receive harness PATH wrappers; use
+explicit commands:
 
 ```sh
 bkpr run claude

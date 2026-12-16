@@ -168,7 +168,8 @@ mod tests {
             pid: 123,
             birth: "original-birth".into(),
             cwd: "/fixture".into(),
-            durable_integration: false,
+            launch_selector: None,
+            durable_integration: Some(false),
             managed: Some(ManagedHarness {
                 launch_id: LAUNCH.into(),
                 conversation: Some(NativeConversation {

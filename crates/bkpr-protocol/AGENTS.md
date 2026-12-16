@@ -15,6 +15,7 @@ Shared domain types, pure validation, control schemas and bounded codecs. Every 
 - `scene_wire.rs` encodes canonical frames and complete changed-row replacements. `DecodedScene::apply` checks fallible baseline prerequisites before mutating the consumer's frame/revision.
 - `path_wire.rs` preserves non-UTF-8 Unix path bytes at JSON boundaries. `Payload`/`PanePayload` keep binary scenes separate from metadata; JSON conversion is diagnostic, not a native fallback.
 - `image_source.rs` names `planus_v1_sources`, selects an image's original PNG/zlib payload when it is no larger than its pixels, and decodes such payloads with bounds: exact-length zlib inflation in 64KiB turns rejecting trailing data, and PNG expansion to the engine's RGBA with dimensions checked before pixel allocation.
+- `integration.rs` owns the durable installer ownership record layout, path hashing and read/scope validation shared by the installer and daemon's off-path integration presence check. It carries no authority, launch grant or writable filesystem mutation; callers still enforce timing and publication. `libc` 0.2 (already present transitively in the workspace) supplies Unix euid and no-follow/nonblocking open flags for those ownership checks.
 
 ## Contracts and pitfalls
 

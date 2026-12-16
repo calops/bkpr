@@ -33,7 +33,7 @@ impl Registry {
                 "configure harnesses before first pane"
             );
         }
-        let environment = harness::provision(socket, executable)?;
+        let environment = harness::provision(&self.inner.root, socket, executable)?;
         let _transaction = self.inner.transaction.lock().unwrap();
         let state = self.inner.state.lock().unwrap();
         ensure!(
@@ -360,7 +360,7 @@ impl Registry {
         ensure!(is_connected(), "capture caller disconnected");
         let select = |caller: &Process| -> Result<Option<(String, Pane, Process)>> {
             let mut selected = None;
-            for (id, pane, root, _) in self.running_panes() {
+            for (id, pane, root) in self.running_panes() {
                 if !proc::foreground(caller, &root) {
                     continue;
                 }
@@ -475,20 +475,6 @@ impl Registry {
             return Err(error);
         }
         drop(transaction);
-        let durable_integration = {
-            let state = self.inner.state.lock().unwrap();
-            let root = state
-                .record
-                .registry
-                .panes
-                .iter()
-                .find(|info| info.id == id)
-                .map(|info| harness::integration_data_root(&info.home, info.isolated_environment));
-            drop(state);
-            root.is_some_and(|root| {
-                self.integration_present(&root, kind, caller.pid as u32, &caller.identity)
-            })
-        };
         if let Err(error) = self.publish_facts(
             &id,
             &pane,
@@ -499,7 +485,8 @@ impl Registry {
                 birth: caller.identity,
                 cwd,
                 managed: Some(managed),
-                durable_integration,
+                launch_selector: None,
+                durable_integration: None,
             }),
             None,
         ) {
@@ -559,9 +546,7 @@ impl Registry {
                 .and_then(|managed| managed.conversation.as_ref())
                 .is_some_and(|conversation| conversation.generation == 1);
         let ended = managed.is_none();
-        let supervisor =
-            visible.pid == original.root.pid as u32 && visible.birth == original.root.identity;
-        if ended && supervisor {
+        if ended {
             info.harness = None;
         } else {
             info.harness.as_mut().unwrap().managed = managed;
@@ -614,61 +599,71 @@ impl Registry {
         }
         Ok(())
     }
-    fn running_panes(&self) -> Vec<(String, Pane, Process, PathBuf)> {
+    fn running_panes(&self) -> Vec<(String, Pane, Process)> {
         let panes = {
             let state = self.inner.state.lock().unwrap();
             if state.closing {
                 return Vec::new();
             }
-            let roots: HashMap<_, _> = state
-                .record
-                .registry
-                .panes
-                .iter()
-                .map(|pane| {
-                    (
-                        pane.id.clone(),
-                        harness::integration_data_root(&pane.home, pane.isolated_environment),
-                    )
-                })
-                .collect();
             state
                 .live
                 .iter()
-                .filter_map(|(id, pane)| Some((id.clone(), pane.clone(), roots.get(id)?.clone())))
+                .map(|(id, pane)| (id.clone(), pane.clone()))
                 .collect::<Vec<_>>()
         };
         panes
             .into_iter()
-            .filter_map(|(id, pane, data_root)| {
+            .filter_map(|(id, pane)| {
                 if pane.shared.finished.load(Ordering::Acquire) {
                     return None;
                 }
                 let root = pane.shared.root.lock().unwrap().clone()?;
-                Some((id, pane, root, data_root))
+                Some((id, pane, root))
             })
             .collect()
     }
-    fn integration_present(
+    /// Reuse the published observation for an unchanged unmanaged launch; otherwise scan once.
+    fn observe_launch(
         &self,
-        data_root: &Path,
+        pane_id: &str,
         kind: HarnessKind,
         pid: u32,
         birth: &str,
-    ) -> bool {
-        let key = (data_root.to_owned(), kind.as_str(), pid, birth.to_owned());
-        if let Some(present) = self.inner.durable_integrations.lock().unwrap().get(&key) {
-            return *present;
+    ) -> (Option<String>, Option<bool>) {
+        let (previous, data_root) = {
+            let state = self.inner.state.lock().unwrap();
+            let Some(info) = state
+                .record
+                .registry
+                .panes
+                .iter()
+                .find(|info| info.id == pane_id)
+            else {
+                return (None, None);
+            };
+            let previous = info
+                .harness
+                .as_ref()
+                .filter(|harness| {
+                    harness.managed.is_none()
+                        && harness.kind == kind
+                        && harness.pid == pid
+                        && harness.birth == birth
+                })
+                .cloned();
+            let data_root = harness::integration_data_root(&info.home, info.isolated_environment);
+            (previous, data_root)
+        };
+        if let Some(previous) = previous {
+            return (previous.launch_selector, previous.durable_integration);
         }
-        let present = harness::durable_integration_present(data_root, kind);
-        let mut cache = self.inner.durable_integrations.lock().unwrap();
-        if cache.len() >= 128
-            && let Some(oldest) = cache.keys().next().cloned()
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(key, present);
-        present
+        let selector = proc::launch_selector(pid as i32, kind);
+        let durable = if kind.is_managed() {
+            bkpr_protocol::integration::durable_integration_present(&data_root, kind)
+        } else {
+            None
+        };
+        (selector, durable)
     }
     fn publish_facts(
         &self,
@@ -973,7 +968,7 @@ impl Registry {
     pub(super) fn observe_processes(&self) {
         self.observe_processes_with(|panes| {
             #[cfg(target_os = "linux")]
-            return proc::pane_snapshot(panes.iter().map(|(_, _, root, _)| root)).ok();
+            return proc::pane_snapshot(panes.iter().map(|(_, _, root)| root)).ok();
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = panes;
@@ -989,9 +984,7 @@ impl Registry {
 
     fn observe_processes_with(
         &self,
-        scoped_snapshot: impl FnOnce(
-            &[(String, Pane, Process, PathBuf)],
-        ) -> Option<HashMap<i32, Process>>,
+        scoped_snapshot: impl FnOnce(&[(String, Pane, Process)]) -> Option<HashMap<i32, Process>>,
     ) {
         let panes = self.running_panes();
         if panes.is_empty() {
@@ -1005,7 +998,7 @@ impl Registry {
             )
         };
         let clear_facts = |version| {
-            for (id, pane, _, _) in &panes {
+            for (id, pane, _) in &panes {
                 let _ = self.publish_facts(id, pane, None, None, Some(version));
             }
         };
@@ -1076,7 +1069,7 @@ impl Registry {
 
     fn publish_process_sample(
         &self,
-        panes: &[(String, Pane, Process, PathBuf)],
+        panes: &[(String, Pane, Process)],
         valid_launches: &[Launch],
         table: &HashMap<i32, Process>,
         version: u64,
@@ -1090,7 +1083,7 @@ impl Registry {
             foreground.entry(p.tty).or_default().push(p);
         }
         let mut kinds = HashMap::new();
-        for (id, pane, root, data_root) in panes {
+        for (id, pane, root) in panes {
             let publish = |cwd, harness| {
                 self.publish_process_facts(id, pane, cwd, harness, Some(version), scoped)
                     .unwrap_or(true)
@@ -1175,15 +1168,22 @@ impl Registry {
                 }
                 continue;
             }
+            let unmanaged = managed.is_none();
             let info = selected.and_then(|(_, p, kind)| {
-                cwd.clone().map(|cwd| HarnessInfo {
+                let cwd = cwd.clone()?;
+                let (launch_selector, durable_integration) = if unmanaged {
+                    self.observe_launch(id, kind, p.pid as u32, &p.identity)
+                } else {
+                    (None, None)
+                };
+                Some(HarnessInfo {
                     kind,
                     pid: p.pid as u32,
                     birth: p.identity.clone(),
                     cwd,
                     managed: managed.map(|l| l.managed),
-                    durable_integration: kind.is_managed()
-                        && self.integration_present(data_root, kind, p.pid as u32, &p.identity),
+                    launch_selector,
+                    durable_integration,
                 })
             });
             if !publish(cwd, info) {
