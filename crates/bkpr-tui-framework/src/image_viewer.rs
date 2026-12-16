@@ -212,12 +212,13 @@ pub(crate) enum Alignment {
     CellEnd { vertical_inset: u32 },
 }
 
-/// Fit against the full box, then reject invisible placements without rescaling.
-pub(crate) fn fit_placement(
+/// Insert one already-fitted image extent into a full destination box.
+pub(crate) fn place_extent(
     image: &Image,
     size: Size,
     (col, row): (i32, i32),
     (columns, rows): (u16, u16),
+    (width, height): (u32, u32),
     alignment: Alignment,
     placement_id: u32,
 ) -> Option<Placement> {
@@ -228,10 +229,13 @@ pub(crate) fn fit_placement(
         Alignment::Center => 0,
         Alignment::CellEnd { vertical_inset } => vertical_inset,
     };
-    let (width, height) = crate::pixel_view::aspect_fit(
-        (image.width, image.height),
-        (available_width, available_height.checked_sub(2 * inset)?),
-    )?;
+    if width == 0
+        || height == 0
+        || width > available_width
+        || height > available_height.checked_sub(2 * inset)?
+    {
+        return None;
+    }
     let (x, y) = match alignment {
         Alignment::Center => (
             (available_width - width) / 2,
@@ -273,6 +277,37 @@ pub(crate) fn fit_placement(
         layer: ImageLayer::BelowText,
         z: -1,
     })
+}
+
+/// Fit against the full box, then reject invisible placements without rescaling.
+pub(crate) fn fit_placement(
+    image: &Image,
+    size: Size,
+    origin: (i32, i32),
+    (columns, rows): (u16, u16),
+    alignment: Alignment,
+    placement_id: u32,
+) -> Option<Placement> {
+    let (cw, ch) = (size.cell_width, size.cell_height);
+    let available_width = u32::from(columns).checked_mul(cw)?;
+    let available_height = u32::from(rows).checked_mul(ch)?;
+    let inset = match alignment {
+        Alignment::Center => 0,
+        Alignment::CellEnd { vertical_inset } => vertical_inset,
+    };
+    let (width, height) = crate::pixel_view::aspect_fit(
+        (image.width, image.height),
+        (available_width, available_height.checked_sub(2 * inset)?),
+    )?;
+    place_extent(
+        image,
+        size,
+        origin,
+        (columns, rows),
+        (width, height),
+        alignment,
+        placement_id,
+    )
 }
 
 // Kitty can scale the original raster directly when trailing edges are on

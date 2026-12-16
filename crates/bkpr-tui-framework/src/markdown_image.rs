@@ -1,5 +1,5 @@
 //! Inline image slots share the scene's aspect fitting without attachment-card policy.
-use crate::image_viewer::{Alignment, fit_placement};
+use crate::image_viewer::{Alignment, place_extent};
 use crate::pixel_view::aspect_fit;
 use bkpr_protocol::{Frame, Image};
 use std::{ops::Range, sync::Arc};
@@ -27,6 +27,7 @@ pub struct IllustrationBlock {
     pub rows: Range<usize>,
     /// Horizontal slot within the message's content width.
     pub columns: Range<u16>,
+    fitted: Option<(u32, u32)>,
     illustration: Illustration,
 }
 
@@ -36,11 +37,13 @@ impl IllustrationBlock {
         image: usize,
         columns: Range<u16>,
         rows: Range<usize>,
+        fitted: Option<(u32, u32)>,
     ) -> Self {
         Self {
             image,
             rows,
             columns,
+            fitted,
             illustration,
         }
     }
@@ -88,14 +91,18 @@ impl IllustrationBlock {
         if !self.illustration.images_supported {
             return false;
         }
+        let Some(fitted) = self.fitted else {
+            return false;
+        };
         let Some(left) = origin.0.checked_add(i32::from(self.columns.start)) else {
             return false;
         };
-        let Some(placement) = fit_placement(
+        let Some(placement) = place_extent(
             image,
             frame.size,
             (left, origin.1),
             (self.column_width(), self.illustration.image_rows),
+            fitted,
             Alignment::Center,
             0,
         ) else {
@@ -141,10 +148,10 @@ impl Illustration {
         usize::from(self.image_rows)
     }
 
-    /// Columns needed to preserve the image's fitted size within the full inline box.
-    pub(crate) fn slot_columns(self, image: IllustrationImage) -> u16 {
+    /// One fitted pixel extent within the full inline box and its rounded column slot.
+    pub(crate) fn slot(self, image: IllustrationImage) -> (u16, Option<(u32, u32)>) {
         let IllustrationImage::Sized { width, height } = image else {
-            return self.columns;
+            return (self.columns, None);
         };
         if !self.images_supported
             || width == 0
@@ -153,23 +160,27 @@ impl Illustration {
             || self.cell_height == 0
             || self.columns == 0
         {
-            return self.columns;
+            return (self.columns, None);
         }
         let Some(available_width) = u32::from(self.columns).checked_mul(self.cell_width) else {
-            return self.columns;
+            return (self.columns, None);
         };
         let Some(available_height) = u32::from(self.image_rows).checked_mul(self.cell_height)
         else {
-            return self.columns;
+            return (self.columns, None);
         };
-        let Some((fit_width, _)) = aspect_fit((width, height), (available_width, available_height))
+        let Some((fit_width, fit_height)) =
+            aspect_fit((width, height), (available_width, available_height))
         else {
-            return self.columns;
+            return (self.columns, None);
         };
         let columns = fit_width.div_ceil(self.cell_width);
-        u16::try_from(columns)
-            .unwrap_or(self.columns)
-            .clamp(1, self.columns)
+        (
+            u16::try_from(columns)
+                .unwrap_or(self.columns)
+                .clamp(1, self.columns),
+            Some((fit_width, fit_height)),
+        )
     }
 }
 
@@ -183,8 +194,9 @@ mod tests {
         image: usize,
         columns: Range<u16>,
         rows: Range<usize>,
+        fitted: Option<(u32, u32)>,
     ) -> IllustrationBlock {
-        IllustrationBlock::new(illustration, image, columns, rows)
+        IllustrationBlock::new(illustration, image, columns, rows, fitted)
     }
 
     #[test]
@@ -206,7 +218,12 @@ mod tests {
         });
         let illustration = Illustration::new(size.cols, size.cell_width, size.cell_height, true);
         let rows = illustration.height();
-        let illustration_block = block(illustration, 0, 0..size.cols, 0..rows);
+        let (columns, fitted) = illustration.slot(IllustrationImage::Sized {
+            width: image.width,
+            height: image.height,
+        });
+        assert_eq!(columns, size.cols);
+        let illustration_block = block(illustration, 0, 0..columns, 0..rows, fitted);
         let mut frame = crate::graphics_frame(size);
         assert!(illustration_block.mount(&mut frame, &image, (0, 0)));
         assert!(illustration_block.mount(&mut frame, &image, (0, -2)));
@@ -217,14 +234,47 @@ mod tests {
         assert_eq!((first.width, first.height), (second.width, second.height));
         assert_eq!(first.row - second.row, 2);
         let unsupported = Illustration::new(size.cols, size.cell_width, size.cell_height, false);
-        let unsupported_block = block(unsupported, 0, 0..size.cols, 0..unsupported.height());
+        let unsupported_block = block(unsupported, 0, 0..size.cols, 0..unsupported.height(), None);
         assert!(!unsupported_block.mount(&mut frame, &image, (0, 0)));
+    }
+
+    #[test]
+    fn packed_images_keep_the_original_fitted_extent() {
+        let size = Size {
+            cols: 60,
+            rows: 20,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let image = Arc::new(Image {
+            id: 1,
+            generation: 1,
+            width: 109,
+            height: 2400,
+            format: PixelFormat::Rgba,
+            pixels: vec![0; 109 * 2400 * 4],
+            source: None,
+        });
+        let illustration = Illustration::new(size.cols, size.cell_width, size.cell_height, true);
+        let (slot, fitted) = illustration.slot(IllustrationImage::Sized {
+            width: image.width,
+            height: image.height,
+        });
+        assert_eq!(slot, 1);
+        assert_eq!(fitted, Some((10, 240)));
+        let illustration_block = block(illustration, 0, 0..slot, 0..illustration.height(), fitted);
+        let mut frame = crate::graphics_frame(size);
+        assert!(illustration_block.mount(&mut frame, &image, (0, 0)));
+        assert_eq!(
+            (frame.placements[0].width, frame.placements[0].height),
+            (10, 240)
+        );
     }
 
     #[test]
     fn unsupported_images_keep_alt_text_clipped_to_the_history() {
         let illustration = Illustration::new(6, 9, 20, false);
-        let illustration_block = block(illustration, 0, 0..6, 0..illustration.height());
+        let illustration_block = block(illustration, 0, 0..6, 0..illustration.height(), None);
         let size = Size {
             cols: 20,
             rows: 5,

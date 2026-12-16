@@ -346,6 +346,7 @@ pub(super) enum JobKind {
         channel: ChannelId,
         attachment: AttachmentId,
         request: chat_images::ImageRequest,
+        flight: u64,
     },
 }
 
@@ -353,7 +354,12 @@ pub(super) enum Job {
     Upload(UploadJob),
     Request(ChannelRequest),
     Role(RoleRequest),
-    Image(ChannelId, AttachmentId, chat_images::ImageRequest),
+    Image(
+        ChannelId,
+        AttachmentId,
+        chat_images::ImageRequest,
+        CancellationToken,
+    ),
     File(
         ChannelId,
         AttachmentDescriptor,
@@ -389,8 +395,8 @@ impl Job {
                 let receipt = attachment_desktop::run(endpoint, &channel, &file, action, &cancel)?;
                 return Ok(Completion::File(file.id, receipt));
             }
-            Self::Image(channel, attachment, request) => {
-                return chat_images::load(endpoint, channel, attachment, request)
+            Self::Image(channel, attachment, request, cancel) => {
+                return chat_images::load(endpoint, channel, attachment, request, &cancel)
                     .map(Completion::Image);
             }
             Self::SelectDraftFile(path) => {
@@ -495,6 +501,7 @@ pub(super) struct Chat {
     file_cursor: Option<usize>,
     paint: Paint,
     images: chat_images::Cache,
+    image_cancels: HashMap<u64, CancellationToken>,
     file_guard: Option<DropGuard>,
     existing_destination: Option<(u64, AttachmentId, std::path::PathBuf)>,
     transports: Vec<bkpr_tui_framework::PreparedTransport>,
@@ -664,7 +671,41 @@ impl Chat {
     pub(super) fn hide_previews(&mut self) {
         self.images.start_frame();
         self.images_wanted.clear();
+        self.cancel_stale_image_jobs();
         self.redraw();
+    }
+
+    /// Cancel pending image flights that no longer match the painted demand.
+    pub(super) fn cancel_stale_image_jobs(&mut self) {
+        let active = self.active.as_ref().map(|active| &active.id);
+        let stale: Vec<_> = self
+            .pending
+            .values()
+            .filter_map(|kind| {
+                let JobKind::Image {
+                    channel,
+                    attachment,
+                    request,
+                    flight,
+                } = kind
+                else {
+                    return None;
+                };
+                let wanted = active == Some(channel)
+                    && self
+                        .images_wanted
+                        .iter()
+                        .any(|want| want.attachment == *attachment && want.request == *request);
+                (!wanted).then(|| (*flight, channel.clone(), attachment.clone(), *request))
+            })
+            .collect();
+        for (flight, channel, attachment, request) in stale {
+            if let Some(cancel) = self.image_cancels.remove(&flight) {
+                cancel.cancel();
+            }
+            self.images
+                .cancel(&channel, &attachment, request.class(), flight);
+        }
     }
 
     pub(super) fn jump(
@@ -2218,25 +2259,31 @@ impl Chat {
                 }),
             ));
         }
-        if self
-            .pending
-            .values()
-            .any(|kind| matches!(kind, JobKind::Image { .. }))
-        {
+        if self.pending.values().any(|kind| {
+            matches!(kind, JobKind::Image { flight, .. } if self.image_cancels.contains_key(flight))
+        }) {
             return None;
         }
         for want in &self.images_wanted {
-            if self
+            if let Some(flight) = self
                 .images
                 .begin(channel, &want.attachment, want.request.class())
             {
+                let cancel = CancellationToken::new();
+                self.image_cancels.insert(flight, cancel.clone());
                 return Some((
                     JobKind::Image {
                         channel: channel.clone(),
                         attachment: want.attachment.clone(),
                         request: want.request,
+                        flight,
                     },
-                    Job::Image(channel.clone(), want.attachment.clone(), want.request),
+                    Job::Image(
+                        channel.clone(),
+                        want.attachment.clone(),
+                        want.request,
+                        cancel,
+                    ),
                 ));
             }
         }
@@ -2430,14 +2477,16 @@ impl Chat {
                 channel,
                 attachment,
                 request,
+                flight,
             } => {
+                self.image_cancels.remove(&flight);
                 let image = result.and_then(|result| match result {
                     Completion::Image(image) => Ok(image),
                     _ => bail!("invalid channel image response"),
                 });
                 if let Some(transport) =
                     self.images
-                        .finish(&channel, &attachment, request.class(), image)
+                        .finish(&channel, &attachment, request.class(), flight, image)
                 {
                     self.transports.push(transport);
                 }
@@ -3457,7 +3506,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn preview_failure_retries_on_reentry_even_if_the_old_attempt_is_still_pending() {
+    fn preview_retries_current_demand_while_an_old_canceled_attempt_stays_pending() {
         let (mut chat, channel) = open_chat();
         let attachment = AttachmentId("preview".into());
         let mut message = posted(12);
@@ -3514,9 +3563,11 @@ pub(super) mod tests {
             );
         };
         let request = |chat: &mut Chat| {
-            let (kind, Job::Image(owner, image, request)) = chat.next_job(true).unwrap() else {
+            let (kind, Job::Image(owner, image, request, cancel)) = chat.next_job(true).unwrap()
+            else {
                 panic!("expected a preview job");
             };
+            assert!(!cancel.is_cancelled());
             assert_eq!(owner, channel);
             assert_eq!(image, attachment);
             assert_eq!(request, chat_images::ImageRequest::Thumbnail);
@@ -3533,14 +3584,18 @@ pub(super) mod tests {
         paint(&mut chat);
         let first = request(&mut chat);
         reenter(&mut chat);
+        let current = request(&mut chat);
+        assert!(
+            chat.complete(
+                &first,
+                Ok(Completion::Image(Some(chat_images::test_loaded(10, 10))))
+            )
+            .is_none()
+        );
+        assert!(chat.transports.is_empty());
         assert!(chat.next_job(true).is_none());
         assert!(
-            chat.complete(&first, Err(anyhow::anyhow!("preview workers busy")))
-                .is_none()
-        );
-        let retry = request(&mut chat);
-        assert!(
-            chat.complete(&retry, Err(anyhow::anyhow!("job not admitted")))
+            chat.complete(&current, Err(anyhow::anyhow!("preview workers busy")))
                 .is_none()
         );
 
@@ -3559,6 +3614,101 @@ pub(super) mod tests {
         assert!(chat.complete(&retry, Ok(Completion::Image(None))).is_none());
         reenter(&mut chat);
         assert!(chat.next_job(true).is_none());
+    }
+
+    #[test]
+    fn disabling_graphics_cancels_the_pending_inline_flight_and_fences_late_bytes() {
+        let (mut chat, channel) = open_chat();
+        let attachment = AttachmentId("diagram".into());
+        let message = ChannelMessage {
+            message: posted(12),
+            text: "![diagram](attachment:diagram)".into(),
+            attachments: vec![AttachmentDescriptor {
+                id: attachment.clone(),
+                media_type: AttachmentMediaType::Png,
+                alt_text: None,
+                byte_len: 113,
+                file: None,
+            }],
+            current_delegation: None,
+        };
+        let history = &mut chat.active.as_mut().unwrap().history;
+        history
+            .entries
+            .push_back(view::Entry::new(CopyAction::Save, message));
+        history.loaded = true;
+        history.load = None;
+        let size = bkpr_protocol::Size {
+            cols: 40,
+            rows: 18,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let theme = bkpr_tui_framework::Theme::default();
+        let paint = |chat: &mut Chat, graphics: bool| {
+            chat.paint(
+                bkpr_tui_framework::Rect {
+                    width: size.cols,
+                    height: size.rows,
+                    ..Default::default()
+                },
+                size,
+                &theme,
+                true,
+                graphics,
+                true,
+                [bkpr_protocol::ColorSource::Default; 3],
+            );
+        };
+
+        paint(&mut chat, true);
+        let (kind, Job::Image(owner, image, request, cancel)) = chat.next_job(true).unwrap() else {
+            panic!("expected an inline image job");
+        };
+        assert_eq!(owner, channel);
+        assert_eq!(image, attachment);
+        assert_eq!(request, chat_images::ImageRequest::InlineLegacy);
+        assert!(!cancel.is_cancelled());
+        let old_key = chat.track(kind);
+
+        paint(&mut chat, false);
+        assert!(cancel.is_cancelled());
+        assert!(chat.next_job(true).is_none());
+
+        paint(&mut chat, true);
+        let (kind, Job::Image(owner, image, request, current_cancel)) =
+            chat.next_job(true).unwrap()
+        else {
+            panic!("expected a replacement inline image job");
+        };
+        assert_eq!(owner, channel);
+        assert_eq!(image, attachment);
+        assert_eq!(request, chat_images::ImageRequest::InlineLegacy);
+        assert!(!current_cancel.is_cancelled());
+        let current_key = chat.track(kind);
+
+        assert!(
+            chat.complete(
+                &old_key,
+                Ok(Completion::Image(Some(chat_images::test_loaded(10, 10))))
+            )
+            .is_none()
+        );
+        assert!(chat.transports.is_empty());
+        assert_eq!(chat.images.inline_dimensions(&channel, &attachment), None);
+
+        assert!(
+            chat.complete(
+                &current_key,
+                Ok(Completion::Image(Some(chat_images::test_loaded(10, 10))))
+            )
+            .is_none()
+        );
+        assert_eq!(chat.transports.len(), 1);
+        assert_eq!(
+            chat.images.inline_dimensions(&channel, &attachment),
+            Some((10, 10))
+        );
     }
 
     #[test]

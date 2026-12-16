@@ -1,6 +1,5 @@
 use super::*;
 
-const MAX_CANONICAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RASTER_WORKING_BYTES: usize = 128 * 1024 * 1024;
 // Tagged Kitty 0.49.2 rejects uploaded image dimensions above 10000. Larger
 // visible projections are represented by bounded, phase-preserving tiles.
@@ -310,7 +309,7 @@ pub(super) fn prepare<'a>(frame: &'a Frame, viewport: Size) -> Result<Prepared<'
         canonical_bytes = canonical_bytes
             .checked_add(image.pixels.len())
             .context("image byte total overflow")?;
-        if canonical_bytes > MAX_CANONICAL_BYTES {
+        if canonical_bytes > super::MAX_IMAGE_FRAME_BYTES {
             bail!("aggregate image byte limit");
         }
         if images.insert(image.key(), image.as_ref()).is_some() {
@@ -618,6 +617,72 @@ mod constant_axis_tests {
         let mut actual = projection(key);
         reuse_constant_axes(&mut actual, viewport());
         assert_eq!(actual.derived, Some(key));
+    }
+
+    #[test]
+    fn canonical_frame_limit_is_independent_per_graphics_surface() {
+        let viewport = Size {
+            cols: 10,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let (width, height) = (4096u32, 2049u32);
+        let bytes = width as usize * height as usize * 4;
+        let placement = |id: u32| Placement {
+            image_id: id,
+            generation: 1,
+            placement_id: 1,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 8,
+            height: 16,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::AboveText,
+            z: 0,
+        };
+        let mut first = crate::blank(viewport);
+        first.images.push(Arc::new(Image {
+            id: 1,
+            generation: 1,
+            width,
+            height,
+            format: PixelFormat::Rgba,
+            pixels: vec![0; bytes],
+            source: None,
+        }));
+        first.placements.push(placement(1));
+        assert!(prepare(&first, viewport).is_ok());
+        let mut second = crate::blank(viewport);
+        second.images.push(Arc::new(Image {
+            id: 2,
+            generation: 1,
+            width,
+            height,
+            format: PixelFormat::Rgba,
+            pixels: vec![0; bytes],
+            source: None,
+        }));
+        second.placements.push(placement(2));
+        assert!(prepare(&second, viewport).is_ok());
+
+        let mut combined = crate::blank(viewport);
+        combined.images.append(&mut first.images);
+        combined.images.append(&mut second.images);
+        combined.placements.push(placement(1));
+        combined.placements.push(placement(2));
+        assert!(
+            prepare(&combined, viewport)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("aggregate image byte limit")
+        );
     }
 
     #[test]

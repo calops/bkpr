@@ -2,7 +2,8 @@ use super::super::roles_ui;
 use super::upload::UploadProgress;
 use super::{Active, Anchor, Chat, CopyAction, Draft, Picker, Roster, Send, chat_images};
 use bkpr_protocol::{
-    ColorSource, Cursor, CursorShape, Frame, ImageKey, SelectionSpan, Size, Style, channels::*,
+    ColorSource, Cursor, CursorShape, Frame, Image, ImageKey, SelectionSpan, Size, Style,
+    channels::*,
 };
 use bkpr_tui_framework::{
     Rect, Role, Theme, UiSurface,
@@ -14,7 +15,9 @@ use bkpr_tui_framework::{
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
+    fmt::Write as _,
     hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
@@ -385,6 +388,94 @@ impl HistorySelection {
     }
 }
 
+struct ImageShard {
+    key: Option<ImageKey>,
+    id: String,
+    frame: Frame,
+    used: bool,
+}
+
+struct ImageShards {
+    size: Size,
+    shards: Vec<ImageShard>,
+}
+
+impl ImageShards {
+    fn new(size: Size) -> Self {
+        Self {
+            size,
+            shards: Vec::new(),
+        }
+    }
+
+    fn begin_frame(&mut self, size: Size) {
+        self.size = size;
+        for shard in &mut self.shards {
+            shard.used = false;
+            shard.frame.size = size;
+            shard.frame.images.clear();
+            shard.frame.placements.clear();
+        }
+    }
+
+    fn reset(&mut self) {
+        for shard in &mut self.shards {
+            shard.used = false;
+            shard.frame.images.clear();
+            shard.frame.placements.clear();
+        }
+    }
+
+    fn frame_for(&mut self, image: &Arc<Image>) -> &mut Frame {
+        let key = image.key();
+        let index = if let Some(index) = self.shards.iter().position(|shard| shard.key == Some(key))
+        {
+            index
+        } else if let Some(index) = self.shards.iter().position(|shard| !shard.used) {
+            index
+        } else {
+            self.shards.push(ImageShard {
+                key: None,
+                id: String::new(),
+                frame: graphics_frame(self.size),
+                used: false,
+            });
+            self.shards.len() - 1
+        };
+        let shard = &mut self.shards[index];
+        if shard.key != Some(key) {
+            shard.key = Some(key);
+            shard.id.clear();
+            write!(shard.id, "ui:chat-images:{}:{}", key.id, key.generation)
+                .expect("write image shard id");
+        }
+        shard.used = true;
+        debug_assert!(image.pixels.len() <= bkpr_tui_framework::MAX_IMAGE_FRAME_BYTES);
+        &mut shard.frame
+    }
+
+    fn surfaces(&self) -> impl Iterator<Item = (&str, &Frame)> {
+        self.shards
+            .iter()
+            .filter(|shard| !shard.frame.placements.is_empty())
+            .map(|shard| (shard.id.as_str(), &shard.frame))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shards
+            .iter()
+            .all(|shard| shard.frame.placements.is_empty())
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<Arc<Image>> {
+        self.shards
+            .iter()
+            .rev()
+            .filter(|shard| !shard.frame.placements.is_empty())
+            .find_map(|shard| bkpr_tui_framework::image_viewer::hit_test(&shard.frame, x, y))
+    }
+}
+
 pub(super) struct Paint {
     pub(super) surface: UiSurface,
     pub(super) rendered: Vec<u64>,
@@ -403,7 +494,7 @@ pub(super) struct Paint {
     inlays: Vec<(Rect, Rect, Option<u8>)>,
     inlay_mask: Option<u8>,
     outer: Rect,
-    images: Frame,
+    images: ImageShards,
     history: Rect,
     completion_capacity: usize,
     mention_visible: bool,
@@ -674,7 +765,7 @@ impl Default for Paint {
             inlays: Vec::with_capacity(2),
             inlay_mask: None,
             outer: Rect::default(),
-            images: graphics_frame(initial),
+            images: ImageShards::new(initial),
             history: Rect::default(),
             completion_capacity: 0,
             mention_visible: false,
@@ -855,8 +946,7 @@ impl Paint {
         self.row_highlights = [None; 2];
         self.inlays.clear();
         self.inlay_mask = None;
-        self.images.images.clear();
-        self.images.placements.clear();
+        self.images.reset();
         self.start = 0;
         self.tail = 0;
         self.surface.paint(key.size, Vec::new(), None);
@@ -1488,19 +1578,34 @@ impl Chat {
         self.paint.outer
     }
 
-    pub(in crate::app) fn image_surface(&self) -> Option<(Rect, &Frame)> {
-        if self.paint.images.placements.is_empty() {
+    fn image_area(&self) -> Option<Rect> {
+        if self.paint.images.is_empty() {
             return None;
         }
         let history = self.paint.history;
-        Some((
-            Rect {
-                x: self.paint.outer.x + history.x,
-                y: self.paint.outer.y + history.y,
-                ..history
-            },
-            &self.paint.images,
-        ))
+        Some(Rect {
+            x: self.paint.outer.x + history.x,
+            y: self.paint.outer.y + history.y,
+            ..history
+        })
+    }
+
+    pub(in crate::app) fn image_surfaces(&self) -> impl Iterator<Item = (Rect, &str, &Frame)> {
+        let area = self.image_area();
+        self.paint
+            .images
+            .surfaces()
+            .filter_map(move |(id, frame)| area.map(|rect| (rect, id, frame)))
+    }
+
+    pub(in crate::app) fn image_at(&self, (x, y): (u16, u16)) -> Option<Arc<Image>> {
+        let area = self.image_area()?;
+        if !area.contains(x, y) {
+            return None;
+        }
+        self.paint
+            .images
+            .hit_test(f32::from(x - area.x) + 0.5, f32::from(y - area.y) + 0.5)
     }
 
     /// Hit only text in the current painted channel history, leaving typing to the composer.
@@ -1853,6 +1958,7 @@ impl Chat {
         self.paint.begin(key, theme);
         self.paint.upload_progress = progress;
         let composer_text = self.paint_contents(screen, key, theme);
+        self.cancel_stale_image_jobs();
         self.paint.cards.discard_hidden_focus();
         if let Some(text) = composer_text {
             let draft = self
@@ -2486,7 +2592,7 @@ impl Chat {
             );
         }
         paint.history = history_rect;
-        paint.images.size = history_rect.size(screen);
+        paint.images.begin_frame(history_rect.size(screen));
         paint.target(history_rect, Hit::History(None));
         paint_history(
             paint,
@@ -3410,7 +3516,8 @@ fn paint_history(
                 images
                     .inline_visible(channel, &file.id)
                     .is_some_and(|image| {
-                        block.mount(&mut paint.images, image, (i32::from(x - area.x), origin))
+                        let frame = paint.images.frame_for(image);
+                        block.mount(frame, image, (i32::from(x - area.x), origin))
                     })
             } else {
                 false
@@ -5592,7 +5699,7 @@ mod tests {
             pixels: [80, 90, 100, 255].repeat(30),
             source: None,
         });
-        let graphics = &mut app.chat.paint.images;
+        let graphics = app.chat.paint.images.frame_for(&image);
         graphics.images.push(Arc::clone(&image));
         graphics.placements.push(Placement {
             image_id: image.id,
@@ -5611,7 +5718,7 @@ mod tests {
             layer: ImageLayer::AboveText,
             z: 0,
         });
-        let (area, _) = app.chat.image_surface().unwrap();
+        let area = app.chat.image_area().unwrap();
         let hits = Scene {
             size,
             surfaces: vec![Surface {
@@ -5653,6 +5760,84 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn chat_image_shards_split_resources_and_reuse_stable_surface_ids() {
+        use bkpr_protocol::{Image, ImageLayer, PixelFormat, Placement};
+        use std::sync::Arc;
+
+        let size = Size {
+            cols: 20,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let image = |id| {
+            Arc::new(Image {
+                id,
+                generation: 7,
+                width: 1,
+                height: 1,
+                format: PixelFormat::Rgba,
+                pixels: vec![1, 2, 3, 255],
+                source: None,
+            })
+        };
+        let first = image(1);
+        let second = image(2);
+        let third = image(3);
+        let mount = |shards: &mut ImageShards, image: &Arc<Image>, col: i32| {
+            let frame = shards.frame_for(image);
+            frame.images.push(Arc::clone(image));
+            frame.placements.push(Placement {
+                image_id: image.id,
+                generation: image.generation,
+                placement_id: 1,
+                col,
+                row: 0,
+                offset_x: 0,
+                offset_y: 0,
+                width: 8,
+                height: 16,
+                source_x: 0,
+                source_y: 0,
+                source_width: 1,
+                source_height: 1,
+                layer: ImageLayer::AboveText,
+                z: 0,
+            });
+        };
+        let mut shards = ImageShards::new(size);
+        mount(&mut shards, &first, 0);
+        let first_id = shards.surfaces().next().unwrap().0.to_owned();
+        mount(&mut shards, &second, 1);
+        assert_eq!(shards.shards.len(), 2);
+        assert!(shards.surfaces().all(|(_, frame)| frame.images.len() == 1));
+        assert!(
+            shards
+                .surfaces()
+                .any(|(_, frame)| frame.placements[0].col == 0)
+        );
+        assert!(
+            shards
+                .surfaces()
+                .any(|(_, frame)| frame.placements[0].col == 1)
+        );
+
+        shards.begin_frame(size);
+        assert!(shards.is_empty());
+        mount(&mut shards, &first, 0);
+        mount(&mut shards, &second, 1);
+        assert_eq!(shards.shards.len(), 2);
+        assert_eq!(shards.shards[0].id, first_id);
+        mount(&mut shards, &third, 2);
+        assert_eq!(shards.shards.len(), 3);
+        assert!(shards.surfaces().all(|(id, frame)| {
+            id.starts_with("ui:chat-images:")
+                && frame.images.len() == 1
+                && frame.placements.len() == 1
+        }));
     }
 
     #[test]
@@ -5859,7 +6044,7 @@ mod tests {
                 let mut paint = Paint {
                     history: area,
                     surface: UiSurface::new(screen),
-                    images: graphics_frame(area.size(screen)),
+                    images: ImageShards::new(area.size(screen)),
                     ..Paint::default()
                 };
                 paint.cards.focus = Some((target, 0));
@@ -5993,13 +6178,16 @@ mod tests {
         cache.start_frame();
         for id in ["file-1-0", "file-1-1"] {
             let id = AttachmentId(id.into());
-            assert!(cache.begin(&channel, &id, chat_images::ImageClass::Inline));
+            let flight = cache
+                .begin(&channel, &id, chat_images::ImageClass::Inline)
+                .unwrap();
             assert!(
                 cache
                     .finish(
                         &channel,
                         &id,
                         chat_images::ImageClass::Inline,
+                        flight,
                         Ok(Some(chat_images::test_loaded(100, 200))),
                     )
                     .is_some()
@@ -6022,7 +6210,7 @@ mod tests {
         let mut paint = Paint {
             history: area,
             surface: UiSurface::new(screen),
-            images: graphics_frame(area.size(screen)),
+            images: ImageShards::new(area.size(screen)),
             ..Paint::default()
         };
         let mut wanted = Vec::new();
@@ -6050,11 +6238,13 @@ mod tests {
         assert_eq!(inline.len(), 2);
         assert_eq!(inline[0].attachment, AttachmentId("file-1-0".into()));
         assert_eq!(inline[1].attachment, AttachmentId("file-1-1".into()));
-        assert_eq!(paint.images.placements.len(), 2);
-        assert_eq!(paint.images.placements[0].col, 0);
-        assert_eq!(paint.images.placements[1].col, 9);
-        assert_eq!(paint.images.placements[0].width, 80);
-        assert_eq!(paint.images.placements[0].height, 160);
+        let frames: Vec<_> = paint.images.surfaces().map(|(_, frame)| frame).collect();
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|frame| frame.placements.len() == 1));
+        assert_eq!(frames[0].placements[0].col, 0);
+        assert_eq!(frames[1].placements[0].col, 9);
+        assert_eq!(frames[0].placements[0].width, 80);
+        assert_eq!(frames[0].placements[0].height, 160);
 
         let mut scroll_message = attachment_post(1, &["a.png", "b.png"]).message;
         for file in &mut scroll_message.attachments {
@@ -6069,7 +6259,7 @@ mod tests {
         let mut paint = Paint {
             history: short_area,
             surface: UiSurface::new(screen),
-            images: graphics_frame(short_area.size(screen)),
+            images: ImageShards::new(short_area.size(screen)),
             ..Paint::default()
         };
         let mut wanted = Vec::new();
@@ -6089,7 +6279,7 @@ mod tests {
                 .iter()
                 .any(|want| want.request.class() == chat_images::ImageClass::Inline)
         );
-        assert!(paint.images.placements.is_empty());
+        assert!(paint.images.is_empty());
     }
 
     #[test]

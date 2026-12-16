@@ -362,7 +362,8 @@ impl Document {
                     let mut item_index = image_index;
                     let mut item = first;
                     let end_line = loop {
-                        let width = illustration.slot_columns(item).max(1).min(viewport);
+                        let (width, fitted) = illustration.slot(item);
+                        let width = width.max(1).min(viewport);
                         let place = if row_active {
                             cursor
                                 .checked_add(1)
@@ -396,6 +397,7 @@ impl Document {
                             item_index,
                             left..right,
                             row_rows.clone(),
+                            fitted,
                         ));
                         row_blocks += 1;
                         cursor = right;
@@ -514,11 +516,15 @@ impl Document {
 
     fn blank_gap(&self, index: usize) -> bool {
         self.lines.get(index).is_some_and(|line| {
-            line.text.is_empty()
-                && !line.verbatim
+            !line.verbatim
+                && !line.code_header
                 && !line.prefix.quote
                 && line.prefix.item.is_none()
                 && line.prefix.indent == 0
+                && self
+                    .text
+                    .get(line.text.clone())
+                    .is_some_and(|text| text.chars().all(|ch| ch.is_whitespace()))
         })
     }
 
@@ -1650,6 +1656,24 @@ mod tests {
                 .any(|run| run.text.contains("Between"))
         });
         assert!(between);
+    }
+
+    #[test]
+    fn whitespace_between_illustrations_flows() {
+        let document = Document::parse("![a](attachment:a) ![b](attachment:b)");
+        let mut layout = Layout::default();
+        document.layout_illustrations(60, (10, 20), true, &mut layout, |_| {
+            Some(IllustrationImage::Sized {
+                width: 100,
+                height: 100,
+            })
+        });
+        let blocks = layout.illustrations();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].rows, 0..12);
+        assert_eq!(blocks[1].rows, 0..12);
+        assert_eq!(blocks[0].columns, 0..24);
+        assert_eq!(blocks[1].columns, 25..49);
     }
 
     #[test]

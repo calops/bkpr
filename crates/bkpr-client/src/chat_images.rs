@@ -10,7 +10,7 @@ use bkpr_protocol::{
         ChannelResponse, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION,
     },
 };
-use bkpr_tui_framework::{PreparedTransport, decode_png_rgba};
+use bkpr_tui_framework::{MAX_IMAGE_FRAME_BYTES, PreparedTransport, decode_png_rgba};
 use std::{
     collections::HashMap,
     sync::{
@@ -18,12 +18,13 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use tokio_util::sync::CancellationToken;
 
 const MAX_ENTRIES: usize = 64;
 const MAX_RETAINED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_INLINE_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_INLINE_DIMENSION: u32 = 4096;
-const MAX_INLINE_DECODED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INLINE_DECODED_BYTES: usize = MAX_IMAGE_FRAME_BYTES;
 const MAX_THUMBNAIL_DECODED_BYTES: usize =
     MAX_THUMBNAIL_DIMENSION as usize * MAX_THUMBNAIL_DIMENSION as usize * 4;
 
@@ -107,21 +108,34 @@ pub(super) fn load(
     channel: ChannelId,
     attachment: AttachmentId,
     request: ImageRequest,
+    cancel: &CancellationToken,
 ) -> Result<Option<Loaded>> {
-    match request {
-        ImageRequest::Thumbnail => load_thumbnail(endpoint, channel, attachment),
-        ImageRequest::InlineLegacy => load_inline_legacy(endpoint, channel, attachment),
+    check_canceled(cancel)?;
+    let loaded = match request {
+        ImageRequest::Thumbnail => load_thumbnail(endpoint, channel, attachment, cancel)?,
+        ImageRequest::InlineLegacy => load_inline_legacy(endpoint, channel, attachment, cancel)?,
         ImageRequest::InlineFile { byte_len } => {
-            load_inline_file(endpoint, channel, attachment, byte_len)
+            load_inline_file(endpoint, channel, attachment, byte_len, cancel)?
         }
+    };
+    check_canceled(cancel)?;
+    Ok(loaded)
+}
+
+fn check_canceled(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!("image preview canceled");
     }
+    Ok(())
 }
 
 fn load_thumbnail(
     endpoint: &Endpoint,
     channel_id: ChannelId,
     attachment_id: AttachmentId,
+    cancel: &CancellationToken,
 ) -> Result<Option<Loaded>> {
+    check_canceled(cancel)?;
     let response = endpoint.checked_payload(Operation::Channels {
         request: ChannelRequest::GetAttachmentThumbnail {
             channel_id,
@@ -136,6 +150,7 @@ fn load_thumbnail(
         bail!("unexpected channel thumbnail reply");
     };
     ensure!(returned == attachment_id, "unexpected thumbnail identity");
+    check_canceled(cancel)?;
     Ok(bytes.and_then(|bytes| {
         let source: Arc<[u8]> = Arc::from(bytes.as_ref());
         decode_png(
@@ -152,7 +167,9 @@ fn load_inline_legacy(
     endpoint: &Endpoint,
     channel_id: ChannelId,
     attachment_id: AttachmentId,
+    cancel: &CancellationToken,
 ) -> Result<Option<Loaded>> {
+    check_canceled(cancel)?;
     let response = endpoint.checked_payload(Operation::Channels {
         request: ChannelRequest::GetAttachment {
             channel_id,
@@ -173,6 +190,7 @@ fn load_inline_legacy(
     if bytes.len() > MAX_INLINE_SOURCE_BYTES {
         return Ok(None);
     }
+    check_canceled(cancel)?;
     let source: Arc<[u8]> = Arc::from(bytes.as_ref());
     Ok(decode_png(
         source,
@@ -188,11 +206,11 @@ fn load_inline_file(
     channel: ChannelId,
     attachment_id: AttachmentId,
     byte_len: u32,
+    cancel: &CancellationToken,
 ) -> Result<Option<Loaded>> {
     if byte_len as usize > MAX_INLINE_SOURCE_BYTES {
         return Ok(None);
     }
-    let cancel = endpoint.file_cancellation();
     let Some((attachment, bytes)) = TransferClient::User(endpoint).read_file_bytes(
         &channel,
         &attachment_id,
@@ -202,6 +220,7 @@ fn load_inline_file(
     else {
         return Ok(None);
     };
+    check_canceled(cancel)?;
     ensure!(
         attachment.id == attachment_id,
         "unexpected attachment identity"
@@ -220,6 +239,7 @@ fn load_inline_file(
         bytes.len() == attachment.byte_len as usize,
         "attachment length mismatch"
     );
+    check_canceled(cancel)?;
     let source: Arc<[u8]> = Arc::from(bytes);
     Ok(decode_png(
         source,
@@ -286,7 +306,7 @@ impl Slot {
 }
 
 enum State {
-    Pending { visit: u64 },
+    Pending { flight: u64 },
     Retry { visit: u64 },
     Ready(Arc<Image>),
     Fallback,
@@ -303,6 +323,7 @@ pub(super) struct Cache {
     bytes: usize,
     max_bytes: usize,
     inline_revision: u64,
+    next_flight: u64,
 }
 
 impl Default for Cache {
@@ -315,6 +336,7 @@ impl Default for Cache {
             bytes: 0,
             max_bytes: MAX_RETAINED_BYTES,
             inline_revision: 0,
+            next_flight: 0,
         }
     }
 }
@@ -331,32 +353,33 @@ impl Cache {
         self.inline_revision
     }
 
-    /// Reserve one worker job for an uncached resource or a new visible visit
+    /// Reserve one worker flight for an uncached resource or a new visible visit
     /// after a transient failure. Repaints during the same visit do not retry.
     pub(super) fn begin(
         &mut self,
         channel: &ChannelId,
         attachment: &AttachmentId,
         class: ImageClass,
-    ) -> bool {
+    ) -> Option<u64> {
         let frame = self.frame;
         if let Some(slot) = self.slot_mut(class, channel, attachment) {
             slot.observe(frame);
-            if let State::Retry { visit } = &slot.state
-                && *visit != slot.visit
-            {
-                slot.state = State::Pending { visit: slot.visit };
-                return true;
+            let retry = matches!(&slot.state, State::Retry { visit } if *visit != slot.visit);
+            if !retry {
+                return None;
             }
-            return false;
+            let flight = self.alloc_flight()?;
+            self.slot_mut(class, channel, attachment)?.state = State::Pending { flight };
+            return Some(flight);
         }
         if self.count >= MAX_ENTRIES && !self.evict(None, false) {
-            return false;
+            return None;
         }
+        let flight = self.alloc_flight()?;
         let slot = Slot {
             last_visible: frame,
             visit: frame,
-            state: State::Pending { visit: frame },
+            state: State::Pending { flight },
             bytes: 0,
         };
         self.entries_mut(class)
@@ -364,7 +387,31 @@ impl Cache {
             .or_default()
             .insert(attachment.clone(), slot);
         self.count += 1;
-        true
+        Some(flight)
+    }
+
+    /// Retire a pending flight that no longer serves the visible frame. A late
+    /// receipt with its old flight id is ignored by [`Self::finish`].
+    pub(super) fn cancel(
+        &mut self,
+        channel: &ChannelId,
+        attachment: &AttachmentId,
+        class: ImageClass,
+        flight: u64,
+    ) {
+        if let Some(slot) = self.slot_mut(class, channel, attachment)
+            && matches!(slot.state, State::Pending { flight: pending } if pending == flight)
+        {
+            slot.state = State::Retry {
+                visit: slot.visit.wrapping_sub(1),
+            };
+        }
+    }
+
+    fn alloc_flight(&mut self) -> Option<u64> {
+        let flight = self.next_flight.checked_add(1)?;
+        self.next_flight = flight;
+        Some(flight)
     }
 
     /// Publish an attempt, including a failure to admit it. Register a returned
@@ -374,12 +421,14 @@ impl Cache {
         channel: &ChannelId,
         attachment: &AttachmentId,
         class: ImageClass,
+        flight: u64,
         result: Result<Option<Loaded>>,
     ) -> Option<PreparedTransport> {
-        let pending_visit = match &self.slot_mut(class, channel, attachment)?.state {
-            State::Pending { visit } => *visit,
-            _ => return None,
-        };
+        let slot = self.slot_mut(class, channel, attachment)?;
+        if !matches!(slot.state, State::Pending { flight: pending } if pending == flight) {
+            return None;
+        }
+        let pending_visit = slot.visit;
         match result {
             Ok(Some(loaded)) => {
                 let Loaded { image, transport } = loaded;
@@ -392,7 +441,7 @@ impl Cache {
                 let over_budget =
                     bytes > self.max_bytes || self.bytes.saturating_add(bytes) > self.max_bytes;
                 let slot = self.slot_mut(class, channel, attachment)?;
-                if !matches!(&slot.state, State::Pending { visit } if *visit == pending_visit) {
+                if !matches!(slot.state, State::Pending { flight: pending } if pending == flight) {
                     return None;
                 }
                 if over_budget {
@@ -411,14 +460,14 @@ impl Cache {
             }
             Ok(None) => {
                 let slot = self.slot_mut(class, channel, attachment)?;
-                if matches!(&slot.state, State::Pending { visit } if *visit == pending_visit) {
+                if matches!(slot.state, State::Pending { flight: pending } if pending == flight) {
                     slot.state = State::Fallback;
                 }
                 None
             }
             Err(_) => {
                 let slot = self.slot_mut(class, channel, attachment)?;
-                if matches!(&slot.state, State::Pending { visit } if *visit == pending_visit) {
+                if matches!(slot.state, State::Pending { flight: pending } if pending == flight) {
                     slot.state = State::Retry {
                         visit: pending_visit,
                     };
@@ -500,7 +549,7 @@ impl Cache {
         let frame = self.frame;
         let inactive = |slot: &Slot| {
             slot.last_visible != frame
-                && !matches!(slot.state, State::Pending { .. })
+                && !matches!(&slot.state, State::Pending { .. })
                 && (!require_bytes || slot.bytes != 0)
         };
         let mut candidate: Option<(ImageClass, u64, ChannelId, AttachmentId)> = None;
@@ -581,17 +630,17 @@ mod tests {
         let other = ChannelId("two".into());
         let attachment = AttachmentId("attachment".into());
         let class = ImageClass::Thumbnail;
-        assert!(cache.begin(&channel, &attachment, class));
-        assert!(!cache.begin(&channel, &attachment, class));
+        let flight = cache.begin(&channel, &attachment, class).unwrap();
+        assert!(cache.begin(&channel, &attachment, class).is_none());
         assert!(
             cache
-                .finish(&channel, &attachment, class, Ok(None))
+                .finish(&channel, &attachment, class, flight, Ok(None))
                 .is_none()
         );
         cache.start_frame(); // hidden
         cache.start_frame(); // visible again
-        assert!(!cache.begin(&channel, &attachment, class));
-        assert!(cache.begin(&other, &attachment, class));
+        assert!(cache.begin(&channel, &attachment, class).is_none());
+        assert!(cache.begin(&other, &attachment, class).is_some());
     }
 
     #[test]
@@ -602,16 +651,21 @@ mod tests {
         let keys: Vec<_> = (0..MAX_ENTRIES)
             .map(|index| AttachmentId(index.to_string()))
             .collect();
-        for key in &keys {
-            assert!(cache.begin(&channel, key, class));
-        }
+        let flights: Vec<_> = keys
+            .iter()
+            .map(|key| cache.begin(&channel, key, class).unwrap())
+            .collect();
         let next = AttachmentId("next".into());
         cache.start_frame();
-        assert!(!cache.begin(&channel, &next, class));
+        assert!(cache.begin(&channel, &next, class).is_none());
         let first = &keys[0];
-        assert!(cache.finish(&channel, first, class, Ok(None)).is_none());
-        assert!(cache.begin(&channel, &next, class));
-        assert!(!cache.begin(&channel, &keys[1], class));
+        assert!(
+            cache
+                .finish(&channel, first, class, flights[0], Ok(None))
+                .is_none()
+        );
+        assert!(cache.begin(&channel, &next, class).is_some());
+        assert!(cache.begin(&channel, &keys[1], class).is_none());
     }
 
     #[test]
@@ -619,13 +673,18 @@ mod tests {
         let mut cache = Cache::default();
         let channel = ChannelId("channel".into());
         let attachment = AttachmentId("attachment".into());
-        assert!(cache.begin(&channel, &attachment, ImageClass::Inline));
-        assert!(cache.begin(&channel, &attachment, ImageClass::Thumbnail));
+        let inline_flight = cache
+            .begin(&channel, &attachment, ImageClass::Inline)
+            .unwrap();
+        let thumbnail_flight = cache
+            .begin(&channel, &attachment, ImageClass::Thumbnail)
+            .unwrap();
         let revision = cache.inline_revision();
         let transport = cache.finish(
             &channel,
             &attachment,
             ImageClass::Inline,
+            inline_flight,
             Ok(Some(test_loaded(100, 100))),
         );
         assert!(transport.is_some());
@@ -638,7 +697,13 @@ mod tests {
         );
         assert!(
             cache
-                .finish(&channel, &attachment, ImageClass::Thumbnail, Ok(None))
+                .finish(
+                    &channel,
+                    &attachment,
+                    ImageClass::Thumbnail,
+                    thumbnail_flight,
+                    Ok(None)
+                )
                 .is_none()
         );
         assert!(cache.inline_visible(&channel, &attachment).is_some());
@@ -654,13 +719,16 @@ mod tests {
         let channel = ChannelId("channel".into());
         let attachment = AttachmentId("attachment".into());
         cache.start_frame();
-        assert!(cache.begin(&channel, &attachment, ImageClass::Inline));
+        let flight = cache
+            .begin(&channel, &attachment, ImageClass::Inline)
+            .unwrap();
         assert!(
             cache
                 .finish(
                     &channel,
                     &attachment,
                     ImageClass::Inline,
+                    flight,
                     Ok(Some(test_loaded(100, 100))),
                 )
                 .is_none()
@@ -669,18 +737,75 @@ mod tests {
         cache.start_frame();
         cache.start_frame();
         cache.max_bytes = MAX_RETAINED_BYTES;
-        assert!(cache.begin(&channel, &attachment, ImageClass::Inline));
+        let retry = cache
+            .begin(&channel, &attachment, ImageClass::Inline)
+            .unwrap();
         assert!(
             cache
                 .finish(
                     &channel,
                     &attachment,
                     ImageClass::Inline,
+                    retry,
                     Ok(Some(test_loaded(100, 100))),
                 )
                 .is_some()
         );
         assert!(cache.inline_visible(&channel, &attachment).is_some());
+    }
+
+    #[test]
+    fn canceled_flight_ignores_late_ready_and_retries_a_new_flight() {
+        let mut cache = Cache::default();
+        let channel = ChannelId("channel".into());
+        let attachment = AttachmentId("attachment".into());
+        cache.start_frame();
+        let flight = cache
+            .begin(&channel, &attachment, ImageClass::Inline)
+            .unwrap();
+        cache.cancel(&channel, &attachment, ImageClass::Inline, flight);
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &attachment,
+                    ImageClass::Inline,
+                    flight,
+                    Ok(Some(test_loaded(100, 100))),
+                )
+                .is_none()
+        );
+        assert!(cache.inline_visible(&channel, &attachment).is_none());
+        let retry = cache
+            .begin(&channel, &attachment, ImageClass::Inline)
+            .unwrap();
+        assert_ne!(retry, flight);
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &attachment,
+                    ImageClass::Inline,
+                    flight,
+                    Ok(Some(test_loaded(100, 100))),
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .finish(
+                    &channel,
+                    &attachment,
+                    ImageClass::Inline,
+                    retry,
+                    Ok(Some(test_loaded(100, 100))),
+                )
+                .is_some()
+        );
+        assert_eq!(
+            cache.inline_dimensions(&channel, &attachment),
+            Some((100, 100))
+        );
     }
 
     fn png_fixture(width: u32, height: u32) -> Vec<u8> {
@@ -716,6 +841,10 @@ mod tests {
         let source = loaded.image.source.as_ref().unwrap();
         assert_eq!(source.encoding, ImageSourceEncoding::Png);
         assert_eq!(source.bytes.as_ref(), bytes.as_slice());
+        assert_eq!(
+            image_bytes(&loaded.image),
+            loaded.image.pixels.len() + bytes.len()
+        );
         let thumbnail = decode_png(
             Arc::from(bytes),
             MAX_THUMBNAIL_BYTES,

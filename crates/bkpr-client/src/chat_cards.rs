@@ -303,7 +303,10 @@ pub(super) fn paint_content(
         chat_images::want(wanted, &file.id, chat_images::ImageRequest::Thumbnail);
         images
             .thumbnail_visible(channel, &file.id)
-            .is_some_and(|image| preview.mount(&mut paint.images, image))
+            .is_some_and(|image| {
+                let frame = paint.images.frame_for(image);
+                preview.mount(frame, image)
+            })
     } else {
         false
     };
