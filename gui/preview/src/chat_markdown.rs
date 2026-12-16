@@ -60,12 +60,16 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
                 let mut depth = 1;
                 let mut images: Vec<ParsedImage> = Vec::new();
                 let mut active_image: Option<(usize, ParsedImage)> = None;
-                let mut paragraph_depth = matches!(&tag, Tag::Paragraph).then_some(1);
+                let mut image_parent_depths = if matches!(&tag, Tag::Paragraph) {
+                    vec![1]
+                } else {
+                    Vec::new()
+                };
                 for (event, range) in events.by_ref() {
                     match &event {
                         Event::Start(child) => {
                             if active_image.is_none()
-                                && paragraph_depth == Some(depth)
+                                && image_parent_depths.contains(&depth)
                                 && let Tag::Image { dest_url, .. } = child
                             {
                                 active_image = Some((
@@ -77,8 +81,8 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
                                     },
                                 ));
                             }
-                            if matches!(child, Tag::Paragraph) && paragraph_depth.is_none() {
-                                paragraph_depth = Some(depth + 1);
+                            if matches!(child, Tag::Paragraph | Tag::Item) {
+                                image_parent_depths.push(depth + 1);
                             }
                             depth += 1;
                         }
@@ -103,10 +107,10 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
                                     images.push(image);
                                 }
                             }
-                            if matches!(child_end, TagEnd::Paragraph)
-                                && paragraph_depth == Some(depth + 1)
+                            if matches!(child_end, TagEnd::Paragraph | TagEnd::Item)
+                                && image_parent_depths.last() == Some(&(depth + 1))
                             {
-                                paragraph_depth = None;
+                                image_parent_depths.pop();
                             }
                         }
                         Event::Text(text) | Event::Code(text) => {
