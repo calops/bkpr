@@ -708,6 +708,7 @@ fn restored_foreground_facts_are_stripped_and_metadata_writes_do_not_persist_the
             cwd: fixture.home.clone(),
             launch_selector: None,
             durable_integration: Some(false),
+            integration_resolved: true,
             managed: Some(ManagedHarness {
                 launch_id: "not-live".into(),
                 conversation: Some(NativeConversation {
@@ -1239,6 +1240,7 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
                 .into_iter()
                 .find(|pane| pane.id == pane_id)
                 .and_then(|pane| pane.harness)
+                && harness.integration_resolved
                 && harness.durable_integration == expected
             {
                 return harness;

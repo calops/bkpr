@@ -89,6 +89,7 @@ fn seed_launch_command(
                 managed: Some(managed),
                 launch_selector: None,
                 durable_integration: None,
+                integration_resolved: true,
             }),
             None,
         )

@@ -2103,6 +2103,18 @@ impl App {
         self.pending_hints = remaining;
     }
 
+    /// Withdraw hints that never reached a complete visible presentation before backgrounding.
+    pub(super) fn withdraw_pending_harness_hints(&mut self) {
+        self.settle_harness_hints();
+        if self.pending_hints.is_empty() {
+            return;
+        }
+        let mut toasts = self.toasts.lock().unwrap();
+        for (id, _) in self.pending_hints.drain(..) {
+            toasts.dismiss(id);
+        }
+    }
+
     fn focus(&mut self, pane: String) {
         self.select_pane(pane);
         self.select_current_lease();
@@ -15190,6 +15202,7 @@ pub(super) mod tests {
                 managed: None,
                 launch_selector: None,
                 durable_integration: Some(durable_integration),
+                integration_resolved: true,
             }),
             harness_status: None,
             harness_status_changed_at_ms: None,
@@ -15314,6 +15327,7 @@ pub(super) mod tests {
                     managed: None,
                     launch_selector: None,
                     durable_integration: Some(true),
+                    integration_resolved: true,
                 }),
                 harness_status: None,
                 harness_status_changed_at_ms: None,
@@ -15398,6 +15412,7 @@ pub(super) mod tests {
                     managed: None,
                     launch_selector: None,
                     durable_integration: Some(false),
+                    integration_resolved: true,
                 }),
                 harness_status: None,
                 harness_status_changed_at_ms: None,
@@ -15409,16 +15424,15 @@ pub(super) mod tests {
         app.registry.revision += 1;
         app.present_harness_hints(true);
         paint_test_toasts(&mut app, small);
-        let (deadline, visible) = {
+        let deadline = {
             let toasts = app.toasts.lock().unwrap();
             assert!(!toasts.is_empty());
-            assert!(
-                toasts.cards().count() < 3,
-                "small viewport must hide a card"
-            );
-            (toasts.next_deadline().unwrap(), toasts.cards().count())
+            toasts.next_deadline().unwrap()
         };
-        assert_eq!(app.pending_hints.len(), 3 - visible);
+        assert!(
+            !app.pending_hints.is_empty(),
+            "small viewport must retain incomplete guidance pending"
+        );
         {
             let mut toasts = app.toasts.lock().unwrap();
             assert!(toasts.expire(deadline));
@@ -15447,6 +15461,53 @@ pub(super) mod tests {
         app.present_harness_hints(true);
         paint_test_toasts(&mut app, small);
         assert_eq!(app.toasts.lock().unwrap().cards().count(), 1);
+    }
+
+    #[test]
+    fn backgrounding_withdraws_unpresented_hint_cards() {
+        let (mut app, _) = fixture();
+        let small = Size {
+            cols: 80,
+            rows: 12,
+            ..size()
+        };
+        app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
+            .into_iter()
+            .enumerate()
+            .map(|(index, kind)| PaneInfo {
+                id: format!("withdraw-pane-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind,
+                    pid: 300 + index as u32,
+                    birth: format!("withdraw-birth-{index}"),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: Some(false),
+                    integration_resolved: true,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: "/work".into(),
+                isolated_environment: false,
+            })
+            .collect();
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, small);
+        assert!(!app.pending_hints.is_empty());
+        let before = app.toasts.lock().unwrap().cards().count();
+        app.withdraw_pending_harness_hints();
+        assert!(app.pending_hints.is_empty());
+        assert!(app.toasts.lock().unwrap().cards().count() < before);
     }
 
     include!("diagnostic_tests.rs");

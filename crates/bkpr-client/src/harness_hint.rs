@@ -36,12 +36,12 @@ impl Hint {
         let name = self.kind.display_name();
         if self.durable_integration == Some(false) {
             format!(
-                "{name} is running outside a managed launch. Launch it with 'bkpr run {command}' to connect it to Bkpr; run 'bkpr install {}' to install its durable integration.",
+                "{name} is running outside a managed launch. Run 'bkpr run {command}'; install: 'bkpr install {}'.",
                 self.kind.as_str()
             )
         } else {
             format!(
-                "{name} is running outside a managed launch. Launch it with 'bkpr run {command}' to connect it to Bkpr."
+                "{name} is running outside a managed launch. Run 'bkpr run {command}' to connect."
             )
         }
     }
@@ -53,7 +53,7 @@ pub(crate) fn for_pane(pane: &PaneInfo) -> Option<Hint> {
         return None;
     }
     let harness = pane.harness.as_ref()?;
-    if !harness.kind.is_managed() || harness.managed.is_some() {
+    if !harness.integration_resolved || !harness.kind.is_managed() || harness.managed.is_some() {
         return None;
     }
     Some(Hint {
@@ -148,6 +148,7 @@ mod tests {
                 managed: None,
                 launch_selector: None,
                 durable_integration: Some(false),
+                integration_resolved: true,
             }),
             harness_status: None,
             harness_status_changed_at_ms: None,
@@ -195,6 +196,15 @@ mod tests {
         let mut stopped = pane(HarnessKind::Claude, 41, "birth");
         stopped.status = PaneStatus::Exited;
         assert!(for_pane(&stopped).is_none());
+
+        let mut pending = pane(HarnessKind::Claude, 41, "pending");
+        pending.harness.as_mut().unwrap().durable_integration = None;
+        pending.harness.as_mut().unwrap().integration_resolved = false;
+        assert!(for_pane(&pending).is_none());
+        pending.harness.as_mut().unwrap().integration_resolved = true;
+        let settled = for_pane(&pending).unwrap().message();
+        assert!(settled.contains("bkpr run claude"));
+        assert!(!settled.contains("bkpr install"));
     }
 
     #[test]

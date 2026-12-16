@@ -416,6 +416,56 @@ pub fn validate_manifest_scope(path: &Path, kind: HarnessKind, manifest: &Manife
     Ok(())
 }
 
+/// Resolve the integration data root from an observed process environment and fallback pane home.
+pub fn integration_data_root_from_environment(
+    fallback_home: &Path,
+    environment: &BTreeMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    let home = environment
+        .get(OsStr::new("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback_home.to_owned());
+    if !home.is_absolute() {
+        return None;
+    }
+    let base = match environment.get(OsStr::new("XDG_DATA_HOME")) {
+        Some(value) if value.is_empty() => home.join(".local/share"),
+        Some(value) => {
+            let path = PathBuf::from(value);
+            if !path.is_absolute() {
+                return None;
+            }
+            path
+        }
+        None => home.join(".local/share"),
+    };
+    Some(base.join(INTEGRATION_DATA_SUBDIR))
+}
+
+/// Extract Omp's explicit interactive `--profile` override from native arguments.
+pub fn omp_profile_override(arguments: &[OsString]) -> Result<Option<OsString>> {
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index]
+            .to_str()
+            .context("Omp arguments must be UTF-8")?;
+        if argument == "--" {
+            break;
+        }
+        if argument == "--profile" {
+            let value = arguments
+                .get(index + 1)
+                .context("incomplete Omp profile option")?;
+            return Ok(Some(value.clone()));
+        }
+        if let Some(value) = argument.strip_prefix("--profile=") {
+            return Ok(Some(value.into()));
+        }
+        index += 1;
+    }
+    Ok(None)
+}
+
 /// Native filesystem recognition helpers, unavailable to portable protocol consumers.
 #[cfg(feature = "unix-integration")]
 mod native {

@@ -1220,4 +1220,44 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn observed_environment_scope_helpers_match_installer_rules() {
+        use bkpr_protocol::integration::{
+            integration_data_root_from_environment, omp_profile_override,
+        };
+        use std::{collections::BTreeMap, ffi::OsString};
+        let mut environment = BTreeMap::new();
+        environment.insert(OsString::from("HOME"), OsString::from("/home/observed"));
+        assert_eq!(
+            integration_data_root_from_environment(Path::new("/fallback"), &environment),
+            Some(PathBuf::from(
+                "/home/observed/.local/share/bkpr/integrations"
+            ))
+        );
+        environment.insert(OsString::from("XDG_DATA_HOME"), OsString::from("/data"));
+        assert_eq!(
+            integration_data_root_from_environment(Path::new("/fallback"), &environment),
+            Some(PathBuf::from("/data/bkpr/integrations"))
+        );
+        environment.insert(OsString::from("XDG_DATA_HOME"), OsString::from("relative"));
+        assert_eq!(
+            integration_data_root_from_environment(Path::new("/fallback"), &environment),
+            None
+        );
+        let arguments = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            omp_profile_override(&arguments(&["--profile", "review"])).unwrap(),
+            Some(OsString::from("review"))
+        );
+        assert_eq!(
+            omp_profile_override(&arguments(&["--profile=work"])).unwrap(),
+            Some(OsString::from("work"))
+        );
+        assert_eq!(
+            omp_profile_override(&arguments(&["--", "--profile", "ignored"])).unwrap(),
+            None
+        );
+        assert!(omp_profile_override(&arguments(&["--profile"])).is_err());
+    }
 }

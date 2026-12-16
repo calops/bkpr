@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -217,6 +217,7 @@ pub(super) struct IntegrationObservation {
     pub(super) launch_selector: Option<String>,
     pub(super) durable: Option<bool>,
     pub(super) pending: bool,
+    pub(super) last_used: u64,
 }
 pub(super) struct IntegrationProbe {
     pub(super) key: IntegrationKey,
@@ -252,6 +253,7 @@ struct Inner {
     status_wake: crossbeam_channel::Sender<()>,
     status_events: crossbeam_channel::Receiver<()>,
     integration_observations: Mutex<BTreeMap<IntegrationKey, IntegrationObservation>>,
+    integration_tick: std::sync::atomic::AtomicU64,
     integration_wake: Mutex<Option<crossbeam_channel::Sender<IntegrationProbe>>>,
     integration_cancel: Arc<std::sync::atomic::AtomicBool>,
     integration_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -589,8 +591,16 @@ impl Clone for Registry {
     }
 }
 fn integration_present(probe: &IntegrationProbe) -> Option<bool> {
+    let environment = crate::harness_process::environment(probe.pid);
     if probe.kind == HarnessKind::Omp {
-        let environment = crate::harness_process::environment(probe.pid)?;
+        let mut environment = environment?;
+        let arguments = crate::harness_process::arguments(probe.pid)?;
+        if let Some(profile) =
+            bkpr_protocol::integration::omp_profile_override(arguments.get(1..).unwrap_or_default())
+                .ok()?
+        {
+            environment.insert(OsString::from("OMP_PROFILE"), profile);
+        }
         let home = environment
             .get(OsStr::new("HOME"))
             .map(PathBuf::from)
@@ -600,13 +610,26 @@ fn integration_present(probe: &IntegrationProbe) -> Option<bool> {
         let loader = bkpr_protocol::integration::omp_agent_directory(&home, &cwd, &environment)
             .ok()?
             .join("extensions/bkpr.ts");
+        let data_root = bkpr_protocol::integration::integration_data_root_from_environment(
+            &probe.home,
+            &environment,
+        )?;
         bkpr_protocol::integration::durable_integration_present(
-            &probe.data_root,
+            &data_root,
             probe.kind,
             Some(&loader),
         )
     } else {
-        bkpr_protocol::integration::durable_integration_present(&probe.data_root, probe.kind, None)
+        let data_root = match &environment {
+            Some(environment) => {
+                bkpr_protocol::integration::integration_data_root_from_environment(
+                    &probe.home,
+                    environment,
+                )?
+            }
+            None => probe.data_root.clone(),
+        };
+        bkpr_protocol::integration::durable_integration_present(&data_root, probe.kind, None)
     }
 }
 
@@ -669,9 +692,9 @@ impl Registry {
             .integration_cancel
             .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.inner.integration_wake.lock().unwrap().take();
-        if let Some(worker) = self.inner.integration_worker.lock().unwrap().take() {
-            let _ = worker.join();
-        }
+        // Advisory filesystem probes do not own registry state or the state-root lease;
+        // detach so blocked I/O can never stall session teardown.
+        drop(self.inner.integration_worker.lock().unwrap().take());
     }
     pub(crate) fn lease_released(&self) -> Arc<LeaseReleased> {
         self.inner._lease.released.clone()
@@ -836,6 +859,7 @@ impl Registry {
                 status_wake,
                 status_events,
                 integration_observations: Mutex::new(BTreeMap::new()),
+                integration_tick: std::sync::atomic::AtomicU64::new(0),
                 integration_wake: Mutex::new(None),
                 integration_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 integration_worker: Mutex::new(None),

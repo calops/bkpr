@@ -487,6 +487,7 @@ impl Registry {
                 managed: Some(managed),
                 launch_selector: None,
                 durable_integration: None,
+                integration_resolved: true,
             }),
             None,
         ) {
@@ -631,45 +632,77 @@ impl Registry {
         birth: &str,
         cwd: Option<&Path>,
         probe_integration: bool,
-    ) -> Option<(Option<String>, Option<bool>)> {
+    ) -> (Option<String>, Option<bool>, bool) {
         let key = IntegrationKey {
             pane_id: pane_id.to_owned(),
             kind: kind.as_str(),
             pid,
             birth: birth.to_owned(),
         };
+        let now = self
+            .inner
+            .integration_tick
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
         {
-            let observations = self.inner.integration_observations.lock().unwrap();
-            if let Some(observation) = observations.get(&key)
-                && !observation.pending
-            {
-                return Some((observation.launch_selector.clone(), observation.durable));
+            let mut observations = self.inner.integration_observations.lock().unwrap();
+            if let Some(observation) = observations.get_mut(&key) {
+                observation.last_used = now;
+                return (
+                    observation.launch_selector.clone(),
+                    (!observation.pending)
+                        .then_some(observation.durable)
+                        .flatten(),
+                    !observation.pending,
+                );
             }
         }
         if !probe_integration {
-            return None;
+            return (None, None, false);
         }
         let (home, isolated_environment) = {
             let state = self.inner.state.lock().unwrap();
-            let info = state
+            let Some(info) = state
                 .record
                 .registry
                 .panes
                 .iter()
-                .find(|info| info.id == pane_id)?;
+                .find(|info| info.id == pane_id)
+            else {
+                return (None, None, false);
+            };
             (info.home.clone(), info.isolated_environment)
         };
         let data_root = harness::integration_data_root(&home, isolated_environment);
         let selector = proc::launch_selector(pid as i32, kind);
-        let sender = self.inner.integration_wake.lock().unwrap().clone()?;
+        let Some(sender) = self.inner.integration_wake.lock().unwrap().clone() else {
+            return (selector, None, false);
+        };
         let mut observations = self.inner.integration_observations.lock().unwrap();
-        if let Some(observation) = observations.get(&key)
-            && !observation.pending
-        {
-            return Some((observation.launch_selector.clone(), observation.durable));
+        if let Some(observation) = observations.get_mut(&key) {
+            observation.last_used = now;
+            return (
+                observation.launch_selector.clone(),
+                (!observation.pending)
+                    .then_some(observation.durable)
+                    .flatten(),
+                !observation.pending,
+            );
         }
-        while observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS {
-            observations.pop_first();
+        if observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS {
+            let victim = observations
+                .iter()
+                .filter(|(_, observation)| !observation.pending)
+                .min_by_key(|(_, observation)| observation.last_used)
+                .or_else(|| {
+                    observations
+                        .iter()
+                        .min_by_key(|(_, observation)| observation.last_used)
+                })
+                .map(|(key, _)| key.clone());
+            if let Some(victim) = victim {
+                observations.remove(&victim);
+            }
         }
         observations.insert(
             key.clone(),
@@ -677,6 +710,7 @@ impl Registry {
                 launch_selector: selector.clone(),
                 durable: None,
                 pending: true,
+                last_used: now,
             },
         );
         let probe = IntegrationProbe {
@@ -689,9 +723,8 @@ impl Registry {
         };
         if sender.try_send(probe).is_err() {
             observations.remove(&key);
-            return None;
         }
-        None
+        (selector, None, false)
     }
     fn publish_facts(
         &self,
@@ -1225,7 +1258,7 @@ impl Registry {
             let unmanaged = managed.is_none();
             let info = selected.and_then(|(_, p, kind)| {
                 let cwd = cwd.clone()?;
-                let (launch_selector, durable_integration) = if unmanaged {
+                let (launch_selector, durable_integration, integration_resolved) = if unmanaged {
                     self.observe_launch(
                         id,
                         kind,
@@ -1233,9 +1266,9 @@ impl Registry {
                         &p.identity,
                         Some(&cwd),
                         probe_integration,
-                    )?
+                    )
                 } else {
-                    (None, None)
+                    (None, None, true)
                 };
                 Some(HarnessInfo {
                     kind,
@@ -1245,6 +1278,7 @@ impl Registry {
                     managed: managed.map(|l| l.managed),
                     launch_selector,
                     durable_integration,
+                    integration_resolved,
                 })
             });
             if !publish(cwd, info) {

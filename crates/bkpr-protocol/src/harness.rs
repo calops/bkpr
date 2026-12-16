@@ -238,6 +238,13 @@ pub struct HarnessInfo {
     /// Family-wide records do not prove the active native profile loaded its settings.
     #[serde(default)]
     pub durable_integration: Option<bool>,
+    /// Whether the off-path integration probe has settled this execution's observation. Legacy
+    /// frames omit it and default to settled so unknown guidance remains run-only.
+    #[serde(default = "default_true")]
+    pub integration_resolved: bool,
+}
+fn default_true() -> bool {
+    true
 }
 /// Process identity qualified by birth to distinguish reused PIDs.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

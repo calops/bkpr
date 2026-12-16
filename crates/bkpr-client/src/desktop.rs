@@ -337,6 +337,7 @@ mod tests {
                 cwd: "/".into(),
                 launch_selector: None,
                 durable_integration: None,
+                integration_resolved: true,
                 managed: Some(ManagedHarness {
                     launch_id: "launch".into(),
                     conversation: Some(NativeConversation {

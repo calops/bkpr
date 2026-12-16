@@ -1358,6 +1358,7 @@ impl Coordinator {
         let old = self.selected;
         self.remember_origins();
         if let Some(app) = self.sessions[old].app.as_mut() {
+            app.withdraw_pending_harness_hints();
             app.backgrounded = true;
             app.chat.hide_previews();
             app.role_activity(Some(false), false);

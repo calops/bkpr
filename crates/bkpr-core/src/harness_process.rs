@@ -341,6 +341,9 @@ fn run_selector(name: &str, kind: HarnessKind) -> bool {
 pub(crate) fn environment(pid: i32) -> Option<BTreeMap<OsString, OsString>> {
     platform::environment(pid).ok().flatten()
 }
+pub(crate) fn arguments(pid: i32) -> Option<Vec<OsString>> {
+    platform::arguments(pid).ok()
+}
 pub(crate) fn launch_selector(pid: i32, kind: HarnessKind) -> Option<String> {
     let args = platform::arguments(pid).ok();
     if let Some(name) = args

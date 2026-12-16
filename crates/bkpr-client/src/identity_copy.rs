@@ -170,6 +170,7 @@ mod tests {
             cwd: "/fixture".into(),
             launch_selector: None,
             durable_integration: Some(false),
+            integration_resolved: true,
             managed: Some(ManagedHarness {
                 launch_id: LAUNCH.into(),
                 conversation: Some(NativeConversation {

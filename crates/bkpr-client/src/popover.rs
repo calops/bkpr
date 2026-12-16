@@ -1384,6 +1384,7 @@ mod tests {
             managed: None,
             launch_selector: None,
             durable_integration: Some(false),
+            integration_resolved: true,
         });
         let target = SidebarTarget::Pane {
             workspace: "work".into(),
