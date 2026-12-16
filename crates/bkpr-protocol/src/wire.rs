@@ -89,7 +89,16 @@ impl<'a> Budget<'a> {
 #[derive(Default)]
 pub struct Codec {
     builder: Builder,
-    graphical_panes: bool,
+    reply_support: ReplySupport,
+}
+
+/// Capabilities a requester explicitly accepts in its reply, independently of admission.
+#[derive(Clone, Copy, Default)]
+pub struct ReplySupport {
+    /// The reply may contain graphical layout nodes and metadata.
+    pub graphical_panes: bool,
+    /// The reply may carry a typed pre-dispatch authority refusal.
+    pub authority_failure: bool,
 }
 impl Codec {
     /// Create an encoder with empty reusable storage.
@@ -102,7 +111,14 @@ impl Codec {
     /// Older family-11 daemons ignore the advertisement; check `SessionInfo` for
     /// their support before presenting graphical pane operations.
     pub fn with_graphical_panes(mut self) -> Self {
-        self.graphical_panes = true;
+        self.reply_support.graphical_panes = true;
+        self
+    }
+
+    /// Opt in to typed authority refusals in replies to encoded requests.
+    /// Older daemons ignore the advertisement.
+    pub fn with_authority_failures(mut self) -> Self {
+        self.reply_support.authority_failure = true;
         self
     }
 
@@ -120,7 +136,8 @@ impl Codec {
             &mut self.builder,
             request.version,
             operation,
-            self.graphical_panes,
+            self.reply_support.graphical_panes,
+            self.reply_support.authority_failure,
         );
         let bytes = self.builder.finish(root, None);
         ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
@@ -145,7 +162,8 @@ impl Codec {
             &mut self.builder,
             PROTOCOL_VERSION,
             operation,
-            self.graphical_panes,
+            self.reply_support.graphical_panes,
+            self.reply_support.authority_failure,
         );
         let bytes = self.builder.finish(root, None);
         ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
@@ -275,18 +293,18 @@ pub fn decode_request_charged(
     decode_request_inner(bytes, Some(charge)).map(|(request, _)| request)
 }
 
-/// Decode and charge a request, returning its graphical metadata opt-in separately.
-pub fn decode_request_with_graphical_support(
+/// Decode and charge a request, returning its opt-in reply capabilities separately.
+pub fn decode_request_with_reply_support(
     bytes: &[u8],
     charge: &mut dyn FnMut(usize) -> Result<()>,
-) -> Result<(Request, bool)> {
+) -> Result<(Request, ReplySupport)> {
     decode_request_inner(bytes, Some(charge))
 }
 
 fn decode_request_inner(
     bytes: &[u8],
     charge: Option<&mut dyn FnMut(usize) -> Result<()>>,
-) -> Result<(Request, bool)> {
+) -> Result<(Request, ReplySupport)> {
     ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
     let root = g::RequestRef::read_as_root(bytes)?;
     let version = root.version()?;
@@ -299,7 +317,10 @@ fn decode_request_inner(
     let operation = operations::read_operation(root.operation()?, &mut budget, 0)?;
     Ok((
         Request { version, operation },
-        root.supports_graphical_panes()?,
+        ReplySupport {
+            graphical_panes: root.supports_graphical_panes()?,
+            authority_failure: root.supports_authority_failure()?,
+        },
     ))
 }
 /// Decode an unframed response with version and codec limits, copying binary payload bytes.

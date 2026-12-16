@@ -1,6 +1,6 @@
 use super::*;
 use crate::drive_mux;
-use bkpr_protocol::{ClientAuthority, PROTOCOL_VERSION, Payload, Response, wire};
+use bkpr_protocol::{ClientAuthority, PROTOCOL_VERSION, Payload, RequestFailure, Response, wire};
 use std::{future::poll_fn, pin::pin};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

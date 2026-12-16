@@ -9,6 +9,9 @@ fn wire(socket: &Path, operation: Operation) -> Value {
     wire_request(socket, Request::new(operation))
 }
 fn wire_request(socket: &Path, request: Request) -> Value {
+    wire_request_with_codec(socket, request, &mut wire::Codec::new())
+}
+fn wire_request_with_codec(socket: &Path, request: Request, codec: &mut wire::Codec) -> Value {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -18,11 +21,8 @@ fn wire_request(socket: &Path, request: Request) -> Value {
         version: PROTOCOL_VERSION,
         ..request
     };
-    let mut frame = wire::encode_frame(
-        wire::Kind::Request,
-        wire::Codec::new().encode_request(&request).unwrap(),
-    )
-    .unwrap();
+    let mut frame =
+        wire::encode_frame(wire::Kind::Request, codec.encode_request(&request).unwrap()).unwrap();
     frame[4..8].copy_from_slice(&version.to_le_bytes());
     stream.write_all(&frame).unwrap();
     let bytes = wire::read_frame(&mut stream, wire::Kind::Response, wire::MAX_RESPONSE).unwrap();
@@ -997,6 +997,93 @@ fn takeover_retains_exact_new_client_and_repeated_activation_does_not_detach_lat
     assert!(server.live(&later));
     assert_eq!(server.managed(&first, Operation::Inspect)["ok"], false);
     assert_eq!(other.managed(&newcomer, Operation::Inspect)["ok"], false);
+}
+
+#[test]
+fn takeover_refuses_the_exact_attachment_before_publishing_its_detach_event() {
+    use bkpr_protocol::{RequestAuthorityLoss, RequestFailure, channels::ChannelRequest};
+
+    let server = Server::new("takeover-admission");
+    let mut victim = server.register();
+    assert_eq!(server.activate(&victim, false)["ok"], true);
+    let winner = server.register();
+    let lease = server.registry.inner.clients.lock().unwrap()[&victim.authority.client_id].clone();
+    let mut codec = wire::Codec::new().with_authority_failures();
+    let request = |authority| {
+        Request::new(Operation::Client {
+            authority,
+            request: Box::new(Operation::Channels {
+                request: ChannelRequest::List {
+                    workspace_id: "fixture".into(),
+                    after: None,
+                    limit: 1,
+                },
+            }),
+        })
+    };
+    let mut bad_token = victim.authority.clone();
+    bad_token.token = "wrong-token".into();
+    let rejected = wire_request_with_codec(&server.socket, request(bad_token), &mut codec);
+    assert_eq!(rejected["ok"], false);
+    assert!(rejected["failure"].is_null(), "{rejected}");
+
+    let (typed, legacy, event_pending, takeover) = thread::scope(|scope| {
+        let before_notification = lease.handshake.lock().unwrap();
+        let takeover = scope.spawn(|| server.activate(&winner, true));
+        eventually(|| !server.live(&victim));
+        let typed = wire_request_with_codec(
+            &server.socket,
+            request(victim.authority.clone()),
+            &mut codec,
+        );
+        let legacy = wire_request(&server.socket, request(victim.authority.clone()));
+        let event_pending = !takeover.is_finished();
+        drop(before_notification);
+        (typed, legacy, event_pending, takeover.join().unwrap())
+    });
+    assert!(event_pending);
+    assert_eq!(takeover["ok"], true);
+    assert_eq!(victim.event().reason, "takeover");
+    assert_eq!(typed["ok"], false);
+    assert_eq!(
+        typed["failure"],
+        json!(RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::AttachmentRetired
+        })
+    );
+    assert_eq!(legacy["ok"], false);
+    assert!(legacy["failure"].is_null(), "{legacy}");
+    assert_eq!(legacy["error"], typed["error"]);
+    assert!(server.live(&winner));
+}
+
+#[test]
+fn replacement_registration_refuses_stale_instance_only_with_typed_opt_in() {
+    use bkpr_protocol::{RequestAuthorityLoss, RequestFailure};
+
+    let server = Server::new("replacement-registration");
+    let session = server.session();
+    let request = || {
+        Request::new(Operation::ClientRegister {
+            session_id: session.session_id.clone(),
+            daemon_id: session.daemon_id.clone(),
+            session_instance_id: Uuid::new_v4().to_string(),
+        })
+    };
+    let mut codec = wire::Codec::new().with_authority_failures();
+    let typed = wire_request_with_codec(&server.socket, request(), &mut codec);
+    assert_eq!(typed["ok"], false);
+    assert_eq!(
+        typed["failure"],
+        json!(RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::SessionIdentityMismatch
+        })
+    );
+    let legacy = wire_request(&server.socket, request());
+    assert_eq!(legacy["ok"], false);
+    assert!(legacy["failure"].is_null(), "{legacy}");
+    assert_eq!(legacy["error"], typed["error"]);
+    assert!(server.registry.inner.clients.lock().unwrap().is_empty());
 }
 
 #[test]

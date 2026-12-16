@@ -323,7 +323,10 @@ impl ForegroundRuntime {
         mut updated: impl FnMut(ChannelUpdate) + 'static,
         completed: impl FnOnce(Result<()>) + 'static,
     ) -> Result<()> {
-        self.pause();
+        self.cancel_chat_attachment();
+        if self.revoke_current() {
+            self.clear_projection();
+        }
         let (stop, closed) = watch::channel(false);
         let (updates, mut inbox) = mpsc::channel(1);
         let (finished, result) = oneshot::channel();
@@ -405,6 +408,10 @@ impl ForegroundRuntime {
     fn revoke(&mut self) -> bool {
         self.cancel_chat_lookup();
         self.cancel_chat_attachment();
+        self.revoke_current()
+    }
+
+    fn revoke_current(&mut self) -> bool {
         let Some(current) = self.current.take() else {
             return false;
         };

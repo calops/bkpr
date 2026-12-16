@@ -1,12 +1,12 @@
 use super::{
-    AuthorityChanged, Config, HostPin, MAX_METADATA, NativeClient, SessionFence, SessionInfo,
-    UserIdentity, control_payload, native_payload,
+    AuthorityChanged, Config, HostPin, MAX_METADATA, NativeClient, NativeRejection, SessionFence,
+    SessionInfo, UserIdentity, control_payload,
     observer::{read_client_event, watch_registered_with_events},
     prepare,
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
-    Operation, RequestFailure,
+    Operation,
     usage::{MAX_WAIT_MS, UsageCursor, UsageView},
 };
 use std::time::Duration;
@@ -73,30 +73,28 @@ async fn subscribe(client: &mut NativeClient<'_>, updates: &mpsc::Sender<UsageVi
     loop {
         let response = timeout(
             Duration::from_secs(10),
-            client.request_response(
+            client.request(
                 &Operation::Usage {
                     after: cursor.clone(),
                     wait_ms: if cursor.is_some() { MAX_WAIT_MS } else { 0 },
                     curated: true,
                 },
                 MAX_METADATA,
-                || Ok(()),
             ),
         )
         .await
-        .context("usage subscription deadline expired")??;
-        if !response.ok
-            && response.result.is_none()
-            && matches!(response.failure, Some(RequestFailure::Busy { .. }))
-        {
-            tokio::time::sleep(backoff).await;
-            backoff = backoff.saturating_mul(2).min(MAX_BUSY_BACKOFF);
-            continue;
-        }
+        .context("usage subscription deadline expired")?;
+        let payload = match response {
+            Err(error) if NativeRejection::is_busy(&error) => {
+                tokio::time::sleep(backoff).await;
+                backoff = backoff.saturating_mul(2).min(MAX_BUSY_BACKOFF);
+                continue;
+            }
+            response => response?,
+        };
         backoff = BUSY_BACKOFF;
-        let snapshot: UsageView =
-            serde_json::from_value(control_payload(native_payload(response)?)?)
-                .context("decoding curated usage (requires a matching daemon)")?;
+        let snapshot: UsageView = serde_json::from_value(control_payload(payload)?)
+            .context("decoding curated usage (requires a matching daemon)")?;
         snapshot.validate()?;
         if let Some(previous) = &cursor
             && previous.instance_id == snapshot.instance_id

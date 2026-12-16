@@ -716,6 +716,21 @@ pub enum RequestFailure {
         /// Identity of the occupied target.
         target_id: String,
     },
+    /// The registered authority was refused before application dispatch.
+    AuthorityChanged {
+        /// The exact admission check that refused the request.
+        reason: RequestAuthorityLoss,
+    },
+}
+
+/// Positive evidence that a registered request cannot use its selected authority.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestAuthorityLoss {
+    /// The selected client attachment no longer exists or has been retired.
+    AttachmentRetired,
+    /// The exact session, daemon or runtime supplied at registration does not match.
+    SessionIdentityMismatch,
 }
 
 /// Whether a failed request is proven not to have reached dispatch.

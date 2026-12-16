@@ -1314,7 +1314,7 @@ async fn with_registration<T>(
     }
     let result = under_lease(&mut control, &welcome, async {
         let mut lifetime = open_stream(opens).await?.compat();
-        let mut codec = wire::Codec::new();
+        let mut codec = wire::Codec::new().with_authority_failures();
         let mut framed = Vec::new();
         let register = Request::new(Operation::ClientRegister {
             session_id: session.session_id.clone(),
@@ -1485,7 +1485,7 @@ impl<'a> NativeClient<'a> {
     fn fork(&self) -> Self {
         Self {
             opens: self.opens,
-            codec: wire::Codec::new(),
+            codec: wire::Codec::new().with_authority_failures(),
             framed: Vec::new(),
             authority: self.authority,
         }
@@ -1592,22 +1592,46 @@ impl fmt::Display for NativeRejection {
 
 impl std::error::Error for NativeRejection {}
 
+impl NativeRejection {
+    fn is_busy(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some_and(|rejection| {
+            matches!(
+                rejection.failure,
+                Some(bkpr_protocol::RequestFailure::Busy { .. })
+            )
+        })
+    }
+}
+
+fn rejected_native_authority(
+    failure: Option<&bkpr_protocol::RequestFailure>,
+) -> Option<AuthorityChanged> {
+    use bkpr_protocol::{RequestAuthorityLoss, RequestFailure};
+    Some(AuthorityChanged(match failure? {
+        RequestFailure::SessionClosing { .. } => "native session is closing",
+        RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::AttachmentRetired,
+        } => "native attachment was revoked",
+        RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::SessionIdentityMismatch,
+        } => "native session changed during registration",
+        RequestFailure::Busy { .. } => return None,
+    }))
+}
+
 fn native_payload(response: Response) -> Result<Payload> {
     if !response.ok {
         ensure!(
             response.result.is_none(),
             "contradictory native failure receipt"
         );
-        let session_closing = matches!(
-            response.failure,
-            Some(bkpr_protocol::RequestFailure::SessionClosing { .. })
-        );
+        let authority = rejected_native_authority(response.failure.as_ref());
         let error = anyhow::Error::new(NativeRejection {
             failure: response.failure,
             diagnostic: response.error,
         });
-        return Err(if session_closing {
-            error.context(AuthorityChanged("native session is closing"))
+        return Err(if let Some(authority) = authority {
+            error.context(authority)
         } else {
             error
         });
@@ -1960,7 +1984,7 @@ mod tests {
                         panic!("stale selection reached native work")
                     }) => result,
                     result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
-                    () = send_replacement_welcome(server_io) => unreachable!(),
+                    () = serve_native_registration(server_io, None) => unreachable!(),
                 }
             })
             .await
@@ -2057,7 +2081,73 @@ mod tests {
         }
     }
 
-    async fn send_replacement_welcome(server_io: tokio::io::DuplexStream) {
+    #[tokio::test]
+    async fn registration_refusal_needs_typed_authority_after_a_matching_welcome() {
+        use bkpr_protocol::{RequestAuthorityLoss, RequestFailure, RequestOutcome};
+
+        for (failure, authority) in [
+            (None, None),
+            (
+                Some(RequestFailure::AuthorityChanged {
+                    reason: RequestAuthorityLoss::SessionIdentityMismatch,
+                }),
+                Some("native session changed during registration"),
+            ),
+            (
+                Some(RequestFailure::SessionClosing {
+                    outcome: RequestOutcome::NotDispatched,
+                }),
+                Some("native session is closing"),
+            ),
+        ] {
+            let response = Response {
+                version: PROTOCOL_VERSION,
+                ok: false,
+                result: None,
+                error: Some("session, daemon or session instance identity changed".into()),
+                failure,
+            };
+            let hello = Hello {
+                session_name: "selected".into(),
+                native_family: PROTOCOL_VERSION,
+                required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                connection_nonce: [3; remote_wire::NONCE_LEN],
+                forward_agent: false,
+            };
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (opens, requests) = mpsc::channel(1);
+            let client_mux =
+                yamux::Connection::new(client_io.compat(), Default::default(), yamux::Mode::Client);
+            let result = timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = with_registration(&opens, hello, Some(SessionFence {
+                        session_id: "session",
+                        daemon_id: "daemon",
+                        session_instance_id: Some("current-instance"),
+                    }), None, async |_, _| -> Result<()> {
+                        panic!("refused registration reached native work")
+                    }) => result,
+                    result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
+                    () = serve_native_registration(server_io, Some(response)) => unreachable!(),
+                }
+            }).await.expect("registration refusal stalled");
+            let Err(error) = result else {
+                panic!("native registration was not refused")
+            };
+            assert_eq!(
+                error
+                    .downcast_ref::<AuthorityChanged>()
+                    .map(|error| error.0),
+                authority
+            );
+            assert!(!NativeRejection::is_busy(&error));
+        }
+    }
+
+    async fn serve_native_registration(
+        server_io: tokio::io::DuplexStream,
+        response: Option<Response>,
+    ) {
         let mut mux = yamux::Connection::new(
             server_io.compat(),
             yamux::Config::default(),
@@ -2094,7 +2184,31 @@ mod tests {
         };
         tokio::select! {
             () = reply => unreachable!(),
-            _ = poll_fn(|cx| mux.poll_next_inbound(cx)) => panic!("unexpected native registration stream"),
+            stream = poll_fn(|cx| mux.poll_next_inbound(cx)) => {
+                let Some(response) = response else {
+                    panic!("unexpected native registration stream");
+                };
+                let mut registration = stream.unwrap().unwrap().compat();
+                let reply = async {
+                    let mut header = [0; wire::HEADER_LEN];
+                    registration.read_exact(&mut header).await.unwrap();
+                    let size = wire::frame_payload_len(&header, Kind::Request, MAX_ACK).unwrap();
+                    let mut body = vec![0; size];
+                    registration.read_exact(&mut body).await.unwrap();
+                    let (request, support) = wire::decode_request_with_reply_support(&body, &mut |_| Ok(())).unwrap();
+                    assert!(support.authority_failure);
+                    assert!(matches!(request.operation, Operation::ClientRegister { session_instance_id, .. } if session_instance_id == "current-instance"));
+                    let mut codec = wire::Codec::new();
+                    let frame = wire::encode_frame(Kind::Response, codec.encode_response(&response).unwrap()).unwrap();
+                    registration.write_all(&frame).await.unwrap();
+                    registration.flush().await.unwrap();
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    () = reply => unreachable!(),
+                    _ = poll_fn(|cx| mux.poll_next_inbound(cx)) => std::future::pending::<()>().await,
+                }
+            },
         }
     }
 

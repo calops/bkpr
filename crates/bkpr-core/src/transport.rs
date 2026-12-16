@@ -2,7 +2,7 @@
 //!
 //! One framing, admission and response-drain implementation serves both roles.
 
-use crate::registry::{Registry, RegistryBusy, SessionClosing};
+use crate::registry::{Registry, RegistryBusy, SessionClosing, sessions::NativeAuthorityFailure};
 mod administration;
 mod bulk_files;
 mod capacity;
@@ -682,11 +682,14 @@ impl BoundSocket {
                     let mut status_stream = None;
                     let mut pending_response = None;
                     let mut dispatched = false;
+                    let mut supports_authority_failure = false;
                     let mut diagnostic = None;
                     let mut response_target = None;
                     let mut service = None;
                     let result = (|| -> Result<Option<Payload>> {
-                        let (request, supports_graphical, request_buffer) = incoming?;
+                        let (request, reply_support, request_buffer) = incoming?;
+                        let supports_graphical = reply_support.graphical_panes;
+                        supports_authority_failure = reply_support.authority_failure;
                         pending_response = Some(reader.admit(&responses)?);
                         service = endpoint.upgrade();
                         let service = service.as_ref().context("endpoint is shutting down")?;
@@ -849,7 +852,7 @@ impl BoundSocket {
                         Ok(Some(payload)) => Ok(payload),
                         Err(error) => Err(error),
                     };
-                    let reply = response(result, dispatched);
+                    let reply = response_with_opt_ins(result, dispatched, supports_authority_failure);
                     // Encoding is short work; a stalled reader retains only its
                     // byte reservation, never an encoder or decoder worker slot.
                     let response_stage = response_work.enter();
@@ -967,6 +970,14 @@ impl BoundSocket {
 }
 
 fn response(result: Result<Payload>, dispatched: bool) -> Response {
+    response_with_opt_ins(result, dispatched, false)
+}
+
+fn response_with_opt_ins(
+    result: Result<Payload>,
+    dispatched: bool,
+    supports_authority_failure: bool,
+) -> Response {
     match result {
         Ok(value) => Response {
             version: PROTOCOL_VERSION,
@@ -979,7 +990,11 @@ fn response(result: Result<Payload>, dispatched: bool) -> Response {
             version: PROTOCOL_VERSION,
             ok: false,
             result: None,
-            failure: if let Some(busy) = error.downcast_ref::<RegistryBusy>() {
+            failure: if supports_authority_failure
+                && let Some(loss) = error.downcast_ref::<NativeAuthorityFailure>()
+            {
+                Some(RequestFailure::AuthorityChanged { reason: loss.0 })
+            } else if let Some(busy) = error.downcast_ref::<RegistryBusy>() {
                 Some(RequestFailure::Busy {
                     target_id: busy.target_id.clone(),
                 })

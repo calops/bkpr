@@ -132,13 +132,13 @@ pub struct HistoryPage {
 /// Read-only updates from one selected channel's foreground watch.
 #[derive(Debug)]
 pub enum ChannelUpdate {
-    /// Replace the current history window with a fresh latest page.
+    /// Replace the history window with a latest page; does not change freshness.
     Snapshot(HistoryPage),
-    /// Newly observed posts in ascending sequence order, with no repeats.
+    /// Newly observed posts in ascending sequence order; does not change freshness.
     Appended(HistoryPage),
     /// A read was refused before dispatch. Retain the transcript as cached while retrying.
     Retrying,
-    /// A retried subscription confirmed the cursor without publishing any posts.
+    /// The initial snapshot or all data needed to recover through the observed head precedes this.
     Current,
     /// The daemon ended this subscription after any final history updates.
     Closed,
@@ -147,12 +147,14 @@ pub enum ChannelUpdate {
 /// Observe one exact channel over pinned SSH without opening a pane or marking it read.
 ///
 /// Pass the catalog's exact runtime identity, a channel selected in that session,
-/// and a dedicated `mpsc::channel(1)`. The first update is a snapshot; catch-up
-/// appends only unseen posts, or replaces the history window after a gap.
+/// and a dedicated `mpsc::channel(1)`. The first data update is a snapshot;
+/// a retry notice can precede it. Catch-up appends only unseen posts, or
+/// replaces the history window after a gap. Only `ChannelUpdate::Current`
+/// marks the transcript live.
 /// A true stop signal, a dropped stop sender or a closed update receiver
 /// requests bounded detach. Dropping the future immediately closes its socket.
-/// Typed Busy reads retry in the same attachment without advancing the cursor.
-/// Other errors end the watch without reconnecting.
+/// A typed Busy read retries at most twice in the same attachment with the
+/// same bounds. Other errors end the watch without reconnecting.
 pub async fn watch_channel(
     config: &Config,
     pin: &HostPin,
@@ -396,11 +398,10 @@ fn upload_payload(response: Response) -> Result<Payload> {
             response.error.as_deref().unwrap_or("no diagnostic")
         );
         return Err(
-            if matches!(
-                response.failure,
-                Some(RequestFailure::SessionClosing { .. })
-            ) {
-                error.context(AuthorityChanged("native upload authority ended"))
+            if response.result.is_none()
+                && let Some(authority) = super::rejected_native_authority(response.failure.as_ref())
+            {
+                error.context(authority)
             } else {
                 error
             },
@@ -552,9 +553,12 @@ fn post_outcome(
             .error
             .unwrap_or_else(|| "native post failed".to_owned());
         return match response.failure {
-            Some(RequestFailure::SessionClosing {
-                outcome: RequestOutcome::NotDispatched,
-            }) => PostOutcome::AuthorityChanged(diagnostic),
+            Some(
+                RequestFailure::SessionClosing {
+                    outcome: RequestOutcome::NotDispatched,
+                }
+                | RequestFailure::AuthorityChanged { .. },
+            ) => PostOutcome::AuthorityChanged(diagnostic),
             Some(RequestFailure::Busy { .. }) => PostOutcome::Rejected(diagnostic),
             // An untyped error can itself be the daemon's fallback after a committed reply
             // failed to encode. It doesn't prove that nothing posted.
@@ -651,8 +655,8 @@ async fn verify_post_scope(client: &mut NativeClient<'_>, selected: &ChannelEntr
 /// List one page in the exact workspace and live session over pinned SSH.
 ///
 /// Pass a continuation only from a prior page of this workspace and session.
-/// The deadline covers connect through detach. Typed Busy reads retry within
-/// that deadline. No pane view is attached.
+/// The deadline covers connect through detach. A typed Busy read retries at
+/// most twice within that deadline. No pane view is attached.
 pub async fn list_workspace_channels(
     config: &Config,
     pin: &HostPin,
@@ -690,8 +694,9 @@ fn list_after(operation: &Operation) -> Option<&ChannelId> {
 /// Read one page for a channel selected from this exact live session over pinned SSH.
 ///
 /// The deadline covers connect through detach. Timeout, error or cancellation
-/// closes the connection. Typed Busy reads retry within the deadline. This neither
-/// attaches a pane view, subscribes to changes, nor advances the read position.
+/// closes the connection. A typed Busy read retries at most twice within the
+/// deadline. This neither attaches a pane view, subscribes to changes, nor
+/// advances the read position.
 pub async fn read_channel_history(
     config: &Config,
     pin: &HostPin,
@@ -950,10 +955,7 @@ async fn observe_channel(
     channel_id: &ChannelId,
     updates: &mpsc::Sender<ChannelUpdate>,
 ) -> Result<()> {
-    let Ok(permit) = updates.reserve().await else {
-        return Ok(());
-    };
-    let mut delivery = WatchDelivery::new(updates, permit);
+    let mut delivery = WatchDelivery::new(updates);
     let page = watch_history(
         client,
         &mut delivery,
@@ -965,10 +967,11 @@ async fn observe_channel(
     let mut through = last_post(&page);
     let mut cursor = page.cursor.clone();
     let mut more = false;
-    delivery.send(ChannelUpdate::Snapshot(page));
+    let mut history_has_more = false;
+    delivery.send(ChannelUpdate::Snapshot(page)).await?;
+    delivery.mark_current().await?;
 
-    while let Ok(permit) = updates.reserve().await {
-        let mut delivery = WatchDelivery::new(updates, permit);
+    loop {
         let previous = cursor.sequence;
         let response = delivery
             .read(
@@ -986,21 +989,10 @@ async fn observe_channel(
         let batch = project_changes(response, channel_id, previous)?;
         cursor = batch.cursor;
         more = batch.more;
-        if batch.posts == 0 {
-            if batch.closed {
-                delivery.send(ChannelUpdate::Closed);
-                return Ok(());
-            }
-            if delivery.retrying {
-                delivery.send(ChannelUpdate::Current);
-            }
-            continue;
-        }
-
         let mut remaining = batch.posts;
         // A post contributes one public change. This bounds catch-up by this batch
         // even while more posts arrive, and reserves queue capacity before each read.
-        loop {
+        while remaining != 0 {
             let page = watch_history(
                 client,
                 &mut delivery,
@@ -1030,32 +1022,31 @@ async fn observe_channel(
                 through = last_post(&page);
                 cursor = page.cursor.clone();
                 more = false;
-                delivery.send(ChannelUpdate::Snapshot(page));
+                history_has_more = false;
+                delivery.send(ChannelUpdate::Snapshot(page)).await?;
                 break;
             }
             through = last_post(&page);
             remaining -= count;
-            if page.next_after.is_none() {
+            history_has_more = page.next_after.is_some();
+            if !history_has_more {
                 // This history snapshot covers every post through its own cursor,
                 // including commits after the subscription reply.
                 cursor = page.cursor.clone();
                 more = false;
             }
-            delivery.send(ChannelUpdate::Appended(page));
-            if remaining == 0 {
-                break;
-            }
-            let Ok(permit) = updates.reserve().await else {
-                return Ok(());
-            };
-            delivery = WatchDelivery::new(updates, permit);
+            delivery.send(ChannelUpdate::Appended(page)).await?;
         }
         if batch.closed {
-            let _ = updates.send(ChannelUpdate::Closed).await;
+            delivery.send(ChannelUpdate::Closed).await?;
             return Ok(());
         }
+        // A capped history page can advertise posts beyond this Subscribe batch.
+        // Renew from the change cursor, not the newer cursor of uncovered history.
+        if delivery.retrying && !more && !history_has_more {
+            delivery.mark_current().await?;
+        }
     }
-    Ok(())
 }
 
 struct WatchDelivery<'a> {
@@ -1065,15 +1056,24 @@ struct WatchDelivery<'a> {
 }
 
 impl<'a> WatchDelivery<'a> {
-    fn new(
-        updates: &'a mpsc::Sender<ChannelUpdate>,
-        permit: mpsc::Permit<'a, ChannelUpdate>,
-    ) -> Self {
+    fn new(updates: &'a mpsc::Sender<ChannelUpdate>) -> Self {
         Self {
             updates,
-            permit: Some(permit),
+            permit: None,
             retrying: false,
         }
+    }
+
+    async fn reserve(&mut self) -> Result<()> {
+        if self.permit.is_none() {
+            self.permit = Some(
+                self.updates
+                    .reserve()
+                    .await
+                    .context("channel observer closed")?,
+            );
+        }
+        Ok(())
     }
 
     async fn read(
@@ -1081,27 +1081,28 @@ impl<'a> WatchDelivery<'a> {
         client: &mut NativeClient<'_>,
         operation: &Operation,
     ) -> Result<ChannelResponse> {
+        self.reserve().await?;
         read_channel_operation(client, operation, CHANNEL_WATCH_IO_TIMEOUT, async || {
             if !self.retrying {
+                self.send(ChannelUpdate::Retrying).await?;
                 self.retrying = true;
-                self.permit
-                    .take()
-                    .expect("reserved update")
-                    .send(ChannelUpdate::Retrying);
-                self.permit = Some(
-                    self.updates
-                        .reserve()
-                        .await
-                        .context("channel observer closed")?,
-                );
+                self.reserve().await?;
             }
             Ok(())
         })
         .await
     }
 
-    fn send(self, update: ChannelUpdate) {
-        self.permit.expect("reserved update").send(update);
+    async fn send(&mut self, update: ChannelUpdate) -> Result<()> {
+        self.reserve().await?;
+        self.permit.take().expect("reserved update").send(update);
+        Ok(())
+    }
+
+    async fn mark_current(&mut self) -> Result<()> {
+        self.send(ChannelUpdate::Current).await?;
+        self.retrying = false;
+        Ok(())
     }
 }
 
@@ -1117,13 +1118,7 @@ async fn read_channel_operation(
             .await
             .context("foreground SSH channel request deadline expired")?;
         match result {
-            Err(error)
-                if error
-                    .downcast_ref::<NativeRejection>()
-                    .is_some_and(|rejection| {
-                        matches!(rejection.failure, Some(RequestFailure::Busy { .. }))
-                    }) =>
-            {
+            Err(error) if NativeRejection::is_busy(&error) => {
                 let Some(delay) = delays.next() else {
                     return Err(error);
                 };
@@ -1477,119 +1472,406 @@ mod tests {
         assert!(error.is::<AuthorityChanged>());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn subscription_retries_only_typed_busy_at_the_same_cursor_and_within_budget() {
-        use bkpr_protocol::{ClientAuthority, PROTOCOL_VERSION, wire};
+    const WATCH_CHANNEL: &str = "desk";
+
+    fn subscribe_after(sequence: u64, wait_ms: u32) -> Operation {
+        let channel_id = ChannelId(WATCH_CHANNEL.into());
+        Operation::Channels {
+            request: ChannelRequest::Subscribe {
+                channel_id: channel_id.clone(),
+                after: Some(ChannelCursor {
+                    channel_id,
+                    sequence,
+                }),
+                limit: MAX_PAGE_LIMIT,
+                wait_ms,
+            },
+        }
+    }
+
+    fn history_read(bound: HistoryBound, limit: u16) -> Operation {
+        history_operation(&ChannelId(WATCH_CHANNEL.into()), bound, limit)
+    }
+
+    fn history_reply(sequence: u64, posts: &[u64], next_after: Option<u64>) -> Response {
+        let mut page = history(WATCH_CHANNEL, posts, None, next_after);
+        let ChannelResponse::History { cursor, .. } = &mut page else {
+            unreachable!();
+        };
+        cursor.sequence = sequence;
+        read_success(page)
+    }
+
+    fn read_success(payload: ChannelResponse) -> Response {
+        Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: true,
+            result: Some(Payload::Channels(payload)),
+            error: None,
+            failure: None,
+        }
+    }
+
+    fn read_rejection(failure: Option<RequestFailure>) -> Response {
+        Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("channel store busy".into()),
+            failure,
+        }
+    }
+
+    fn busy() -> Response {
+        read_rejection(Some(RequestFailure::Busy {
+            target_id: "channel-store".into(),
+        }))
+    }
+
+    async fn channel_script<T>(
+        steps: impl IntoIterator<Item = (Operation, Response)>,
+        work: impl AsyncFnOnce(&mut NativeClient<'_>) -> T,
+    ) -> T {
+        use bkpr_protocol::{ClientAuthority, wire};
         use std::future::poll_fn;
         use tokio::io::AsyncReadExt as _;
         use tokio_util::compat::{FuturesAsyncReadCompatExt as _, TokioAsyncReadCompatExt as _};
 
-        let channel = ChannelId("desk".into());
-        let cursor = ChannelCursor {
-            channel_id: channel.clone(),
-            sequence: 17,
+        let (socket, peer) = tokio::io::duplex(MAX_METADATA);
+        let (opens, inbound) = mpsc::channel(1);
+        let mux = yamux::Connection::new(socket.compat(), Default::default(), yamux::Mode::Client);
+        let mut peer =
+            yamux::Connection::new(peer.compat(), Default::default(), yamux::Mode::Server);
+        let authority = ClientAuthority {
+            client_id: "observer".into(),
+            token: "fixture".into(),
         };
-        let request = Operation::Channels {
-            request: ChannelRequest::Subscribe {
-                channel_id: channel.clone(),
-                after: Some(cursor.clone()),
-                limit: MAX_PAGE_LIMIT,
-                wait_ms: MAX_WAIT_MS,
-            },
+        let mut client = NativeClient {
+            opens: &opens,
+            codec: wire::Codec::new(),
+            framed: Vec::new(),
+            authority: &authority,
         };
-
-        // The same diagnostic must stop immediately unless backed by the typed
-        // admission receipt. Repeated typed failures exhaust the fixed budget.
-        for (failures, expected_attempts) in [(0, 1), (1, 2), (3, 3)] {
-            let (socket, peer) = tokio::io::duplex(MAX_METADATA);
-            let (opens, inbound) = mpsc::channel(1);
-            let mux =
-                yamux::Connection::new(socket.compat(), Default::default(), yamux::Mode::Client);
-            let mut peer =
-                yamux::Connection::new(peer.compat(), Default::default(), yamux::Mode::Server);
-            let authority = ClientAuthority {
-                client_id: "observer".into(),
-                token: "fixture".into(),
-            };
-            let mut client = NativeClient {
-                opens: &opens,
-                codec: wire::Codec::new(),
-                framed: Vec::new(),
-                authority: &authority,
-            };
-            let mut attempts = 0;
-            let serve = async {
-                loop {
-                    let stream = poll_fn(|cx| peer.poll_next_inbound(cx))
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    let mut stream = stream.compat();
-                    let mut header = [0; wire::HEADER_LEN];
-                    stream.read_exact(&mut header).await.unwrap();
-                    let len = wire::frame_payload_len(&header, wire::Kind::Request, MAX_METADATA)
-                        .unwrap();
-                    let mut bytes = vec![0; len];
-                    stream.read_exact(&mut bytes).await.unwrap();
-                    let Operation::Client { request, .. } =
-                        wire::decode_request(&bytes).unwrap().operation
-                    else {
-                        panic!("expected an authenticated request");
-                    };
-                    let Operation::Channels {
-                        request:
-                            ChannelRequest::Subscribe {
-                                channel_id,
-                                after,
-                                limit,
-                                wait_ms,
-                            },
-                    } = *request
-                    else {
-                        panic!("retried a different operation")
-                    };
-                    assert_eq!(
-                        (channel_id, after, limit, wait_ms),
-                        (
-                            channel.clone(),
-                            Some(cursor.clone()),
-                            MAX_PAGE_LIMIT,
-                            MAX_WAIT_MS
-                        )
-                    );
-                    attempts += 1;
-                    let response = Response {
-                        version: PROTOCOL_VERSION,
-                        ok: false,
-                        result: None,
-                        error: Some("channel store busy".into()),
-                        failure: (attempts <= failures).then(|| RequestFailure::Busy {
-                            target_id: "channel-store".into(),
-                        }),
-                    };
-                    let mut codec = wire::Codec::new();
-                    let mut frame = Vec::new();
-                    wire::write_frame(
-                        &mut frame,
-                        wire::Kind::Response,
-                        codec.encode_response(&response).unwrap(),
-                    )
+        let mut script = steps.into_iter();
+        let serve = async {
+            let mut codec = wire::Codec::new();
+            let mut frame = Vec::new();
+            loop {
+                let stream = poll_fn(|cx| peer.poll_next_inbound(cx))
+                    .await
+                    .unwrap()
                     .unwrap();
-                    stream.write_all(&frame).await.unwrap();
-                    stream.flush().await.unwrap();
+                let (Operation::Channels { request: expected }, response) =
+                    script.next().expect("unexpected channel request")
+                else {
+                    panic!("fixture expected a channel request");
+                };
+                let mut stream = stream.compat();
+                let mut header = [0; wire::HEADER_LEN];
+                stream.read_exact(&mut header).await.unwrap();
+                let len =
+                    wire::frame_payload_len(&header, wire::Kind::Request, MAX_METADATA).unwrap();
+                let mut bytes = vec![0; len];
+                stream.read_exact(&mut bytes).await.unwrap();
+                let Operation::Client { request, .. } =
+                    wire::decode_request(&bytes).unwrap().operation
+                else {
+                    panic!("expected an authenticated request");
+                };
+                let Operation::Channels { request } = *request else {
+                    panic!("expected a channel operation");
+                };
+                assert_eq!(request, expected);
+                frame.clear();
+                wire::write_frame(
+                    &mut frame,
+                    wire::Kind::Response,
+                    codec.encode_response(&response).unwrap(),
+                )
+                .unwrap();
+                stream.write_all(&frame).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        };
+        let result = timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                result = work(&mut client) => result,
+                result = crate::drive_mux(mux, inbound) => panic!("native client ended: {result:?}"),
+                () = serve => unreachable!(),
+            }
+        })
+        .await
+        .expect("channel exchange failed to stop");
+        assert!(
+            script.next().is_none(),
+            "channel exchange ended before the script"
+        );
+        result
+    }
+
+    async fn watch_script(
+        steps: impl IntoIterator<Item = (Operation, Response)>,
+    ) -> Vec<ChannelUpdate> {
+        channel_script(steps, async |client| {
+            let (updates, mut inbox) = mpsc::channel(1);
+            let channel_id = ChannelId(WATCH_CHANNEL.into());
+            let observe = async move { observe_channel(client, &channel_id, &updates).await };
+            let receive = async {
+                let mut received = Vec::new();
+                while let Some(update) = inbox.recv().await {
+                    received.push(update);
                 }
+                received
             };
-            let result = timeout(Duration::from_secs(3), async {
-                tokio::select! {
-                    result = read_channel_operation(&mut client, &request, CHANNEL_WATCH_IO_TIMEOUT, async || Ok(())) => result,
-                    result = crate::drive_mux(mux, inbound) => panic!("native client ended: {result:?}"),
-                    () = serve => unreachable!(),
-                }
-            }).await.expect("channel read failed to stop");
-            let error = result.unwrap_err();
-            assert!(!error.is::<AuthorityChanged>());
-            assert_eq!(attempts, expected_attempts);
+            let (result, received) = tokio::join!(observe, receive);
+            result.unwrap();
+            received
+        })
+        .await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscription_retries_only_typed_busy_at_the_same_cursor_and_within_budget() {
+        let malformed = Response {
+            result: Some(Payload::Control(serde_json::Value::Null)),
+            ..busy()
+        };
+        let session_closing = read_rejection(Some(RequestFailure::SessionClosing {
+            outcome: RequestOutcome::NotDispatched,
+        }));
+        for (responses, authority_changed) in [
+            (vec![read_rejection(None)], false),
+            (vec![busy(), read_rejection(None)], false),
+            (vec![busy(), busy(), busy()], false),
+            (vec![malformed], false),
+            (vec![session_closing], true),
+        ] {
+            let steps = responses
+                .into_iter()
+                .map(|response| (subscribe_after(17, MAX_WAIT_MS), response));
+            let error = channel_script(steps, async |client| {
+                read_channel_operation(
+                    client,
+                    &subscribe_after(17, MAX_WAIT_MS),
+                    CHANNEL_WATCH_IO_TIMEOUT,
+                    async || Ok(()),
+                )
+                .await
+                .unwrap_err()
+            })
+            .await;
+            assert_eq!(error.is::<AuthorityChanged>(), authority_changed);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_channel_recovery_marks_current_after_the_snapshot() {
+        use ChannelSubscriptionStatus::{Active, Closed};
+        use ChannelUpdate::{Closed as WatchClosed, Current, Retrying, Snapshot};
+
+        let received = watch_script([
+            (history_read(HistoryBound::Latest, MAX_PAGE_LIMIT), busy()),
+            (
+                history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                history_reply(10, &[5], None),
+            ),
+            (subscribe_after(10, MAX_WAIT_MS), busy()),
+            (
+                subscribe_after(10, MAX_WAIT_MS),
+                read_success(changes(WATCH_CHANNEL, 12, &[], false, Active)),
+            ),
+            (
+                subscribe_after(12, MAX_WAIT_MS),
+                read_success(changes(WATCH_CHANNEL, 12, &[], false, Closed)),
+            ),
+        ])
+        .await;
+        let [
+            Retrying,
+            Snapshot(page),
+            Current,
+            Retrying,
+            Current,
+            WatchClosed,
+        ] = received.as_slice()
+        else {
+            panic!("unexpected watch updates: {received:?}");
+        };
+        assert_eq!(last_post(page), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_survives_metadata_continuations_and_distinct_retry_budgets() {
+        use ChannelChangeKind::{Post, Settings};
+        use ChannelSubscriptionStatus::{Active, Closed};
+        use ChannelUpdate::{Appended, Closed as WatchClosed, Current, Retrying, Snapshot};
+
+        let metadata_page = |after| {
+            let head = after + u64::from(MAX_PAGE_LIMIT);
+            let metadata: Vec<_> = (after + 1..=head).map(|seq| (seq, Settings)).collect();
+            read_success(changes(WATCH_CHANNEL, head, &metadata, true, Active))
+        };
+        let first = 10;
+        let second = first + u64::from(MAX_PAGE_LIMIT);
+        let third = second + u64::from(MAX_PAGE_LIMIT);
+        let head = third + 1;
+        let received = watch_script([
+            (
+                history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                history_reply(first, &[5], None),
+            ),
+            (subscribe_after(first, MAX_WAIT_MS), busy()),
+            (subscribe_after(first, MAX_WAIT_MS), busy()),
+            (subscribe_after(first, MAX_WAIT_MS), metadata_page(first)),
+            (subscribe_after(second, 0), busy()),
+            (subscribe_after(second, 0), busy()),
+            (subscribe_after(second, 0), metadata_page(second)),
+            (
+                subscribe_after(third, 0),
+                read_success(changes(WATCH_CHANNEL, head, &[(head, Post)], false, Active)),
+            ),
+            (
+                history_read(HistoryBound::After(5), 1),
+                history_reply(head, &[6], None),
+            ),
+            (
+                subscribe_after(head, MAX_WAIT_MS),
+                read_success(changes(WATCH_CHANNEL, head, &[], false, Closed)),
+            ),
+        ])
+        .await;
+        let [
+            Snapshot(_),
+            Current,
+            Retrying,
+            Appended(page),
+            Current,
+            WatchClosed,
+        ] = received.as_slice()
+        else {
+            panic!("unexpected watch updates: {received:?}");
+        };
+        assert_eq!(last_post(page), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn byte_limited_catch_up_queues_every_page_before_current_or_closed() {
+        use ChannelChangeKind::Post;
+        use ChannelSubscriptionStatus::{Active, Closed};
+        use ChannelUpdate::{Appended, Closed as WatchClosed, Current, Retrying, Snapshot};
+
+        for status in [Active, Closed] {
+            let steps = [
+                (
+                    history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                    history_reply(10, &[5], None),
+                ),
+                (
+                    subscribe_after(10, MAX_WAIT_MS),
+                    read_success(changes(
+                        WATCH_CHANNEL,
+                        13,
+                        &[(11, Post), (12, Post), (13, Post)],
+                        false,
+                        status,
+                    )),
+                ),
+                (history_read(HistoryBound::After(5), 3), busy()),
+                (
+                    history_read(HistoryBound::After(5), 3),
+                    history_reply(13, &[6], Some(6)),
+                ),
+                (history_read(HistoryBound::After(6), 2), busy()),
+                (
+                    history_read(HistoryBound::After(6), 2),
+                    history_reply(14, &[7, 8], None),
+                ),
+            ];
+            let final_poll = (status == Active).then(|| {
+                (
+                    subscribe_after(14, MAX_WAIT_MS),
+                    read_success(changes(WATCH_CHANNEL, 14, &[], false, Closed)),
+                )
+            });
+            let received = watch_script(steps.into_iter().chain(final_poll)).await;
+            let [
+                Snapshot(_),
+                Current,
+                Retrying,
+                Appended(first),
+                Appended(second),
+                tail @ ..,
+            ] = received.as_slice()
+            else {
+                panic!("unexpected watch updates: {received:?}");
+            };
+            assert_eq!(last_post(first), 6);
+            assert_eq!(
+                second
+                    .messages
+                    .iter()
+                    .map(|post| post.sequence)
+                    .collect::<Vec<_>>(),
+                [7, 8]
+            );
+            match status {
+                Active => assert!(matches!(tail, [Current, WatchClosed])),
+                Closed => assert!(matches!(tail, [WatchClosed])),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capped_history_keeps_recovery_pending_beyond_the_subscription_batch() {
+        use ChannelChangeKind::Post;
+        use ChannelSubscriptionStatus::{Active, Closed};
+        use ChannelUpdate::{Appended, Closed as WatchClosed, Current, Retrying, Snapshot};
+
+        let received = watch_script([
+            (
+                history_read(HistoryBound::Latest, MAX_PAGE_LIMIT),
+                history_reply(10, &[5], None),
+            ),
+            (subscribe_after(10, MAX_WAIT_MS), busy()),
+            (
+                subscribe_after(10, MAX_WAIT_MS),
+                read_success(changes(WATCH_CHANNEL, 11, &[(11, Post)], false, Active)),
+            ),
+            (
+                history_read(HistoryBound::After(5), 1),
+                history_reply(12, &[6], Some(6)),
+            ),
+            (
+                subscribe_after(11, MAX_WAIT_MS),
+                read_success(changes(WATCH_CHANNEL, 11, &[], false, Active)),
+            ),
+            (
+                subscribe_after(11, MAX_WAIT_MS),
+                read_success(changes(WATCH_CHANNEL, 12, &[(12, Post)], false, Active)),
+            ),
+            (
+                history_read(HistoryBound::After(6), 1),
+                history_reply(12, &[7], None),
+            ),
+            (
+                subscribe_after(12, MAX_WAIT_MS),
+                read_success(changes(WATCH_CHANNEL, 12, &[], false, Closed)),
+            ),
+        ])
+        .await;
+        let [
+            Snapshot(_),
+            Current,
+            Retrying,
+            Appended(first),
+            Appended(second),
+            Current,
+            WatchClosed,
+        ] = received.as_slice()
+        else {
+            panic!("unexpected watch updates: {received:?}");
+        };
+        assert_eq!((last_post(first), last_post(second)), (6, 7));
     }
 
     #[test]
