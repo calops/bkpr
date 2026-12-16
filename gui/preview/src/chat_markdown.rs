@@ -102,10 +102,8 @@ fn blocks(body: &str, attachments: &[ChatAttachment]) -> Vec<ChatBlock> {
                             } else {
                                 false
                             };
-                            if finished {
-                                if let Some((_, image)) = active_image.take() {
-                                    images.push(image);
-                                }
+                            if finished && let Some((_, image)) = active_image.take() {
+                                images.push(image);
                             }
                             if matches!(child_end, TagEnd::Paragraph | TagEnd::Item)
                                 && image_parent_depths.last() == Some(&(depth + 1))

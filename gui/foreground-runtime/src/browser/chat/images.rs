@@ -131,6 +131,7 @@ impl LoadError {
 type ImageFuture = Pin<Box<dyn Future<Output = Result<Loaded, LoadError>>>>;
 type ImageOp = Box<dyn FnOnce() -> ImageFuture + Send>;
 type ImageOutcome = Result<Loaded, LoadError>;
+type ProjectedOutcome = Result<Option<(Image, usize)>, LoadError>;
 
 fn empty_image_state() -> ChatImageState {
     ChatImageState {
@@ -420,10 +421,9 @@ struct Slot {
 struct InFlight {
     key: Key,
     attempt: u64,
-    #[allow(dead_code)]
-    explicit: bool,
 }
 
+#[derive(Default)]
 struct Store {
     slots: HashMap<Key, Slot>,
     preview: Option<Key>,
@@ -434,22 +434,6 @@ struct Store {
     visit: i32,
     dirty: Vec<Key>,
     in_flight: [Option<InFlight>; 2],
-}
-
-impl Default for Store {
-    fn default() -> Self {
-        Self {
-            slots: HashMap::new(),
-            preview: None,
-            viewer: None,
-            tick: 0,
-            total_bytes: 0,
-            ready_count: 0,
-            visit: 0,
-            dirty: Vec::new(),
-            in_flight: [None, None],
-        }
-    }
 }
 
 impl Drop for Store {
@@ -675,16 +659,10 @@ impl Store {
         if self.in_flight[lane].is_some() {
             return None;
         }
-        let can_start = self.slots.get(key).is_some_and(|slot| {
-            matches!(&slot.state, State::Idle)
-                || matches!(
-                    &slot.state,
-                    State::Failed {
-                        permanent: false,
-                        ..
-                    }
-                )
-        });
+        let can_start = self
+            .slots
+            .get(key)
+            .is_some_and(|slot| matches!(slot.state, State::Idle));
         if !can_start {
             return None;
         }
@@ -701,7 +679,6 @@ impl Store {
         self.in_flight[lane] = Some(InFlight {
             key: key.clone(),
             attempt,
-            explicit,
         });
         self.mark(key);
         Some(StartRequest {
@@ -724,15 +701,7 @@ impl Store {
                 if key.full != full {
                     continue;
                 }
-                let startable = matches!(&slot.state, State::Idle)
-                    || matches!(
-                        &slot.state,
-                        State::Failed {
-                            permanent: false,
-                            ..
-                        }
-                    );
-                if !startable || !self.wanted(key) {
+                if !matches!(slot.state, State::Idle) || !self.wanted(key) {
                     continue;
                 }
                 let priority = if self.roles_explicit(key) { 0 } else { 1 };
@@ -785,6 +754,21 @@ impl Store {
         remove && self.remove_slot(key)
     }
 
+    fn retry_transient(&mut self, key: &Key) {
+        if let Some(slot) = self.slots.get_mut(key)
+            && matches!(
+                slot.state,
+                State::Failed {
+                    permanent: false,
+                    ..
+                }
+            )
+        {
+            slot.state = State::Idle;
+            self.mark(key);
+        }
+    }
+
     fn set_visible(
         &mut self,
         key: &Key,
@@ -796,11 +780,15 @@ impl Store {
             return Vec::new();
         }
         if visible {
+            let was_wanted = self.wanted(key);
             if !self.slots.contains_key(key) && !self.ensure_slot(key) {
                 return Vec::new();
             }
             if let Some(slot) = self.slots.get_mut(key) {
                 slot.visible.insert(occurrence);
+            }
+            if !was_wanted {
+                self.retry_transient(key);
             }
         } else {
             let explicit = self.roles_explicit(key);
@@ -842,6 +830,7 @@ impl Store {
                 self.preview = None;
                 return if pump { self.pump() } else { Vec::new() };
             }
+            self.retry_transient(key);
             self.cancel_current_lane_background(key.lane());
         }
         if pump { self.pump() } else { Vec::new() }
@@ -862,6 +851,7 @@ impl Store {
                 self.viewer = None;
                 return self.pump();
             }
+            self.retry_transient(key);
             self.cancel_current_lane_background(key.lane());
         }
         self.pump()
@@ -944,7 +934,7 @@ impl Store {
         &mut self,
         key: &Key,
         attempt: u64,
-        outcome: ImageOutcome,
+        outcome: ProjectedOutcome,
     ) -> (bool, Vec<StartRequest>) {
         let lane = key.lane();
         if self.in_flight[lane]
@@ -1144,11 +1134,11 @@ impl Images {
         }
     }
 
-    pub(super) fn state(&self, key: &Key) -> ChatImageState {
+    fn state(&self, key: &Key) -> ChatImageState {
         self.store.borrow().state(key)
     }
 
-    pub(super) fn set_visible(
+    fn set_visible(
         &self,
         key: Key,
         occurrence: i32,
@@ -1163,7 +1153,7 @@ impl Images {
         requests
     }
 
-    pub(super) fn set_preview(&self, key: Option<Key>) -> Vec<StartRequest> {
+    fn set_preview(&self, key: Option<Key>) -> Vec<StartRequest> {
         let requests = self.store.borrow_mut().set_preview(key);
         self.flush();
         requests
@@ -1174,16 +1164,15 @@ impl Images {
         self.flush();
     }
 
-    pub(super) fn set_viewer(&self, key: Option<Key>) -> Vec<StartRequest> {
+    fn set_viewer(&self, key: Option<Key>) -> Vec<StartRequest> {
         let requests = self.store.borrow_mut().set_viewer(key);
         self.flush();
         requests
     }
 
-    pub(super) fn fence_views(&self) -> Vec<StartRequest> {
+    fn fence_views(&self) {
         self.store.borrow_mut().fence_views();
         self.flush();
-        Vec::new()
     }
 
     pub(super) fn pause_loading(&self) -> bool {
@@ -1198,13 +1187,13 @@ impl Images {
         changed
     }
 
-    pub(super) fn start_wanted(&self) -> Vec<StartRequest> {
+    fn start_wanted(&self) -> Vec<StartRequest> {
         let requests = self.store.borrow_mut().start_wanted();
         self.flush();
         requests
     }
 
-    pub(super) fn abort_request(&self, request: &StartRequest) -> Vec<StartRequest> {
+    fn abort_request(&self, request: &StartRequest) -> Vec<StartRequest> {
         let requests = self.store.borrow_mut().abort_request(request);
         self.flush();
         requests
@@ -1217,11 +1206,11 @@ impl Images {
         changed
     }
 
-    pub(super) fn finish(
+    fn finish(
         &self,
         key: &Key,
         attempt: u64,
-        outcome: ImageOutcome,
+        outcome: ProjectedOutcome,
     ) -> (Option<ChatImageState>, Vec<StartRequest>) {
         let (applied, requests) = self.store.borrow_mut().finish(key, attempt, outcome);
         self.flush();
@@ -1263,7 +1252,7 @@ impl Images {
 }
 
 pub(super) fn fence_chat_images(images: &Images) {
-    let _ = images.fence_views();
+    images.fence_views();
 }
 
 impl PaneBrowser {
@@ -1284,9 +1273,7 @@ impl PaneBrowser {
                 if let Some(owner) = weak.upgrade() {
                     owner.chat_image_visible(
                         channel.as_str(),
-                        post.as_str(),
-                        attachment.as_str(),
-                        full,
+                        Key::new(post.as_str(), attachment.as_str(), full),
                         occurrence,
                         visit,
                         visible,
@@ -1565,13 +1552,9 @@ impl PaneBrowser {
     }
 
     fn complete_chat_image(self: &Rc<Self>, key: Key, attempt: u64, result: ImageOutcome) {
-        let outcome = result.and_then(|loaded| match loaded {
-            Loaded::Empty => Ok(None),
-            Loaded::Pixels(pixels) => {
-                let Pixels { pixels, bytes } = pixels;
-                let image = Image::from_rgba8(pixels);
-                Ok(Some((image, bytes)))
-            }
+        let outcome = result.map(|loaded| match loaded {
+            Loaded::Empty => None,
+            Loaded::Pixels(Pixels { pixels, bytes }) => Some((Image::from_rgba8(pixels), bytes)),
         });
         let (state, requests) = {
             let Ok(remotes) = self.remotes.try_borrow() else {
@@ -1614,9 +1597,7 @@ impl PaneBrowser {
     fn chat_image_visible(
         self: &Rc<Self>,
         channel: &str,
-        post: &str,
-        attachment: &str,
-        full: bool,
+        key: Key,
         occurrence: i32,
         visit: i32,
         visible: bool,
@@ -1631,10 +1612,13 @@ impl PaneBrowser {
         {
             return;
         }
-        if visible && self.image_target(post, attachment, true).is_none() {
+        if visible
+            && self
+                .image_target(&key.post, &key.attachment, true)
+                .is_none()
+        {
             return;
         }
-        let key = Key::new(post, attachment, full);
         let requests = {
             let Ok(remotes) = self.remotes.try_borrow() else {
                 return;
@@ -1785,7 +1769,6 @@ impl PaneBrowser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slint::Model as _;
 
     fn image(width: u32, height: u32) -> Image {
         let rgba = vec![0u8; width as usize * height as usize * 4];
@@ -1854,10 +1837,19 @@ mod tests {
         let other = Key::new("post-4", "four", false);
         let requests = store.set_visible(&other, 0, true, visit);
         let request = requests.into_iter().next().unwrap();
-        store.finish(&other, request.attempt, Ok(Some((image(1, 1), 64))));
+        let (_, requests) = store.finish(&other, request.attempt, Ok(Some((image(1, 1), 64))));
         assert!(store.state(&other).failed);
+        assert!(requests.is_empty());
         assert!(store.state(&pinned).available);
         assert!(store.total_bytes <= MAX_CACHE_BYTES);
+
+        store.set_visible(&pinned, 0, false, visit);
+        store.set_visible(&other, 0, false, visit);
+        let requests = store.set_visible(&other, 0, true, visit);
+        let request = requests.into_iter().next().unwrap();
+        store.finish(&other, request.attempt, Ok(Some((image(1, 1), 64))));
+        assert!(store.state(&other).available);
+        assert!(!store.state(&pinned).available);
     }
 
     #[test]

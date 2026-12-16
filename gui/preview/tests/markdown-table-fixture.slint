@@ -1,12 +1,12 @@
-import { MarkdownTable } from "../../ui/components/markdown-table.slint";
-export { ChatTableRow, ChatTableCell, ChatTableAlignment } from "../../ui/components/markdown-table.slint";
+import { MarkdownTable, ChatTableRow, ChatTableCell, ChatTableAlignment } from "../../ui/components/markdown-table.slint";
+export { ChatTableRow, ChatTableCell, ChatTableAlignment }
 
 export component MarkdownTableFixture inherits Window {
     in property <[ChatTableRow]> rows;
     in property <length> viewport-width: 393px;
     out property <length> content-height: markdown.preferred-height;
-    width: root.viewport-width;
-    height: 240px;
+    preferred-width: root.viewport-width;
+    preferred-height: 240px;
     markdown := MarkdownTable {
         x: 0px; y: 0px;
         width: root.viewport-width;

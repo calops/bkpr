@@ -1,6 +1,6 @@
 //! Seed one verified file attachment and post through a registered user session endpoint.
 //!
-//! Usage: `channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT`
+//! Usage: `channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT [--inline-image]`
 //!
 //! Prints one JSON record with the committed attachment descriptor. It never retries
 //! an ambiguous upload receipt and detaches its own registration before exiting.
@@ -28,12 +28,15 @@ fn channel_request(
 
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
+    let inline = arguments
+        .get(7)
+        .is_some_and(|flag| flag == "--inline-image");
     ensure!(
-        arguments.len() == 7,
-        "usage: channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT"
+        arguments.len() == 7 || arguments.len() == 8 && inline,
+        "usage: channel_file_fixture SESSION_SOCKET SESSION_NAME WORKSPACE SOURCE DISPLAY_NAME MIME TEXT [--inline-image]"
     );
     let socket = Path::new(&arguments[0]);
-    let session_name = &arguments[1];
+    let session_name = arguments[1].as_str();
     let workspace = arguments[2].clone();
     let source_path = Path::new(&arguments[3]);
     let display_name = &arguments[4];
@@ -53,6 +56,7 @@ fn main() -> Result<()> {
         display_name,
         mime,
         text,
+        inline,
     );
     let detached = client.detach();
     let receipt = result?;
@@ -68,6 +72,7 @@ fn seed(
     display_name: &str,
     mime: &str,
     text: &str,
+    inline: bool,
 ) -> Result<serde_json::Value> {
     let ChannelResponse::Listed { channels, .. } = channel_request(
         endpoint,
@@ -104,6 +109,14 @@ fn seed(
         &cancel,
         |_| {},
     )?;
+    let text = if inline {
+        format!(
+            "{text}\n\n![Fixture illustration](attachment:{})",
+            attachment.id.as_ref()
+        )
+    } else {
+        text.into()
+    };
     let post_key = format!("fixture-post-{stamp}-{}", std::process::id());
     let response = channel_request(
         endpoint,
@@ -111,7 +124,7 @@ fn seed(
             channel_id: channel.clone(),
             post: ChannelPost {
                 idempotency_key: post_key,
-                text: text.into(),
+                text,
                 intent: Default::default(),
                 mentions: Vec::new(),
                 reply_to: None,
