@@ -69,7 +69,8 @@ pub struct ForegroundRuntime {
     current: Option<Active>,
     worker: Worker,
     input_generation: Rc<Cell<u64>>,
-    chat_lookup: Option<FiniteWork>,
+    chat_catalog: Option<FiniteWork>,
+    chat_history: Option<FiniteWork>,
     chat_attachment: Option<FiniteWork>,
     chat_upload: Option<WriteWork>,
     chat_post: Option<WriteWork>,
@@ -91,7 +92,8 @@ impl ForegroundRuntime {
             current: None,
             worker: Worker::new()?,
             input_generation: Rc::new(Cell::new(0)),
-            chat_lookup: None,
+            chat_catalog: None,
+            chat_history: None,
             chat_attachment: None,
             chat_upload: None,
             chat_post: None,
@@ -251,16 +253,29 @@ impl ForegroundRuntime {
         Ok(())
     }
 
-    fn lookup_chat<T: Send + 'static, F: Future<Output = Result<T>>>(
+    fn lookup_chat_catalog<T: Send + 'static, F: Future<Output = Result<T>>>(
         &mut self,
         operation: impl FnOnce() -> F + Send + 'static,
         completed: impl FnOnce(Result<T>) + 'static,
     ) -> Result<()> {
-        FiniteWork::start(&mut self.chat_lookup, operation, completed)
+        FiniteWork::start(&mut self.chat_catalog, operation, completed)
     }
 
-    fn cancel_chat_lookup(&mut self) {
-        FiniteWork::cancel(&mut self.chat_lookup);
+    fn lookup_chat_history<T: Send + 'static, F: Future<Output = Result<T>>>(
+        &mut self,
+        operation: impl FnOnce() -> F + Send + 'static,
+        completed: impl FnOnce(Result<T>) + 'static,
+    ) -> Result<()> {
+        FiniteWork::start(&mut self.chat_history, operation, completed)
+    }
+
+    fn cancel_chat_lookups(&mut self) {
+        FiniteWork::cancel(&mut self.chat_catalog);
+        self.cancel_chat_history();
+    }
+
+    fn cancel_chat_history(&mut self) {
+        FiniteWork::cancel(&mut self.chat_history);
     }
 
     fn lookup_chat_attachment<T: Send + 'static, F: Future<Output = Result<T>>>(
@@ -323,7 +338,10 @@ impl ForegroundRuntime {
         mut updated: impl FnMut(ChannelUpdate) + 'static,
         completed: impl FnOnce(Result<()>) + 'static,
     ) -> Result<()> {
-        self.pause();
+        self.cancel_chat_attachment();
+        if self.revoke_current() {
+            self.clear_projection();
+        }
         let (stop, closed) = watch::channel(false);
         let (updates, mut inbox) = mpsc::channel(1);
         let (finished, result) = oneshot::channel();
@@ -386,13 +404,15 @@ impl ForegroundRuntime {
         self.stop_chat_upload();
         self.cancel_chat_post();
         self.cancel_creation();
-        let chat = self.chat_lookup.map(|lookup| lookup.worker.join());
+        let catalog = self.chat_catalog.map(|lookup| lookup.worker.join());
+        let history = self.chat_history.map(|lookup| lookup.worker.join());
         let attachment = self.chat_attachment.map(|lookup| lookup.worker.join());
         let upload = self.chat_upload.map(|upload| upload.worker.join());
         let post = self.chat_post.map(|post| post.worker.join());
         let creation = self.creation.map(|creation| creation.worker.join());
         self.worker.join()?;
-        chat.transpose()?;
+        catalog.transpose()?;
+        history.transpose()?;
         attachment.transpose()?;
         upload.transpose()?;
         post.transpose()?;
@@ -403,8 +423,12 @@ impl ForegroundRuntime {
     }
 
     fn revoke(&mut self) -> bool {
-        self.cancel_chat_lookup();
+        self.cancel_chat_lookups();
         self.cancel_chat_attachment();
+        self.revoke_current()
+    }
+
+    fn revoke_current(&mut self) -> bool {
         let Some(current) = self.current.take() else {
             return false;
         };

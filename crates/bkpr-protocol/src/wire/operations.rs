@@ -1585,6 +1585,18 @@ pub(super) fn write_request_failure(
             let offset = g::RequestFailureBusy::create(builder, target_id);
             g::RequestFailure::create_request_failure_busy(builder, offset)
         }
+        RequestFailure::AuthorityChanged { reason } => {
+            let reason = match reason {
+                crate::RequestAuthorityLoss::AttachmentRetired => {
+                    g::RequestAuthorityLoss::AttachmentRetired
+                }
+                crate::RequestAuthorityLoss::SessionIdentityMismatch => {
+                    g::RequestAuthorityLoss::SessionIdentityMismatch
+                }
+            };
+            let offset = g::RequestFailureAuthorityChanged::create(builder, reason);
+            g::RequestFailure::create_request_failure_authority_changed(builder, offset)
+        }
     })
 }
 
@@ -1603,6 +1615,21 @@ pub(super) fn read_request_failure(
         g::RequestFailureRef::RequestFailureBusy(value) => RequestFailure::Busy {
             target_id: read_text(value.target_id()?, budget)?,
         },
+        g::RequestFailureRef::RequestFailureAuthorityChanged(value) => {
+            RequestFailure::AuthorityChanged {
+                reason: match value.reason()? {
+                    g::RequestAuthorityLoss::AttachmentRetired => {
+                        crate::RequestAuthorityLoss::AttachmentRetired
+                    }
+                    g::RequestAuthorityLoss::SessionIdentityMismatch => {
+                        crate::RequestAuthorityLoss::SessionIdentityMismatch
+                    }
+                    g::RequestAuthorityLoss::Unspecified => {
+                        anyhow::bail!("authority refusal omitted its reason")
+                    }
+                },
+            }
+        }
     })
 }
 

@@ -1212,7 +1212,7 @@ fn managed_and_unmanaged_headless_requests_preserve_input_and_cleanup_receipts()
                 agent_socket: None,
             },
             &stream,
-            false,
+            Default::default(),
         )
         .unwrap();
     for name in [
@@ -1236,7 +1236,7 @@ fn managed_and_unmanaged_headless_requests_preserve_input_and_cleanup_receipts()
         let result = f
             .fixture
             .registry
-            .client_request(authority.clone(), operation, &stream, false)
+            .client_request(authority.clone(), operation, &stream, Default::default())
             .unwrap()
             .into_json()
             .unwrap();
@@ -1273,7 +1273,12 @@ fn managed_and_unmanaged_headless_requests_preserve_input_and_cleanup_receipts()
         panic!("test expected native operation");
     };
     let worker = thread::spawn(move || {
-        registry.client_request(worker_authority, operation, &worker_stream, false)
+        registry.client_request(
+            worker_authority,
+            operation,
+            &worker_stream,
+            Default::default(),
+        )
     });
     let blocked = entered_rx.recv_timeout(Duration::from_secs(8));
     let pane = f.fixture.registry.inner.state.lock().unwrap().live[&f.pane].clone();
@@ -1393,7 +1398,7 @@ fn queued_managed_headless_key_loses_its_client_grant_on_takeover() {
                 agent_socket: None,
             },
             &stream,
-            false,
+            Default::default(),
         )
         .unwrap();
     let pane = f.fixture.registry.inner.state.lock().unwrap().live[&f.pane].clone();
@@ -1434,8 +1439,9 @@ fn queued_managed_headless_key_loses_its_client_grant_on_takeover() {
     .unwrap() else {
         panic!("test expected native operation");
     };
-    let worker =
-        thread::spawn(move || registry.client_request(authority, operation, &worker_stream, false));
+    let worker = thread::spawn(move || {
+        registry.client_request(authority, operation, &worker_stream, Default::default())
+    });
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while pane.commands.is_empty() && std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -1473,7 +1479,7 @@ fn queued_managed_headless_key_loses_its_client_grant_on_takeover() {
             agent_socket: None,
         },
         &new_stream,
-        false,
+        Default::default(),
     );
     let _ = resume.send(());
     let result = worker.join().unwrap();
@@ -1521,7 +1527,7 @@ fn managed_headless_read_cannot_complete_after_client_detachment() {
                 agent_socket: None,
             },
             &stream,
-            false,
+            Default::default(),
         )
         .unwrap();
     let (entered, entered_rx) = std::sync::mpsc::sync_channel(1);
@@ -1541,8 +1547,9 @@ fn managed_headless_read_cannot_complete_after_client_detachment() {
     else {
         panic!("test expected native operation");
     };
-    let worker =
-        thread::spawn(move || registry.client_request(authority, operation, &worker_stream, false));
+    let worker = thread::spawn(move || {
+        registry.client_request(authority, operation, &worker_stream, Default::default())
+    });
     let blocked = entered_rx.recv_timeout(Duration::from_secs(8));
     f.fixture
         .registry

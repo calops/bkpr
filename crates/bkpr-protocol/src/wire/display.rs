@@ -570,7 +570,7 @@ mod tests {
         let action = g::DisplayAction::create_display_send(&mut b, send);
         let display = g::OperationDisplay::create(&mut b, target, action);
         let operation = g::Operation::create_operation_display(&mut b, display);
-        let root = g::Request::create(&mut b, crate::PROTOCOL_VERSION, operation, false);
+        let root = g::Request::create(&mut b, crate::PROTOCOL_VERSION, operation, false, false);
         let err = wire::decode_request(b.finish(root, None)).unwrap_err();
         assert!(format!("{err:#}").contains("outside the source pixels"));
     }
