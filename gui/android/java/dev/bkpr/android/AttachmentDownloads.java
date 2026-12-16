@@ -57,6 +57,7 @@ final class AttachmentDownloads {
     private int active;
     private boolean permissionRequested;
     private boolean channelsReady;
+    private boolean closed;
     private PendingCompletion pendingCompletion;
 
     private static final class Transfer {
@@ -68,9 +69,11 @@ final class AttachmentDownloads {
         String phase = "Downloading…";
         long total;
         long received;
+        long published;
         int lastPercent = -1;
         long lastNotifyMs;
         boolean copyStarted;
+        boolean progressQueued;
 
         Transfer(long id) {
             this.id = id;
@@ -193,6 +196,7 @@ final class AttachmentDownloads {
 
     void started(long transfer, String name) {
         synchronized (this) {
+            if (closed) return;
             Transfer current = transfers.get(transfer);
             if (current == null) {
                 if (transfers.size() >= MAX_TRANSFERS) return;
@@ -203,6 +207,7 @@ final class AttachmentDownloads {
             current.phase = "Downloading…";
             current.total = 0;
             current.received = 0;
+            current.published = 0;
             current.copyStarted = false;
             current.lastPercent = -1;
             postProgressLocked(current, true);
@@ -211,6 +216,7 @@ final class AttachmentDownloads {
 
     void progress(long transfer, long copied, long total) {
         synchronized (this) {
+            if (closed) return;
             Transfer current = transfers.get(transfer);
             if (current == null || current.copyStarted) return;
             if (total > 0) current.total = total;
@@ -224,7 +230,7 @@ final class AttachmentDownloads {
             Transfer current = transfers.get(transfer);
             if (current == null || current.copyStarted) return;
             transfers.remove(transfer);
-            notifications.execute(() -> cancelProgress(current));
+            enqueueNotification(() -> cancelProgress(current));
         }
     }
 
@@ -235,7 +241,7 @@ final class AttachmentDownloads {
             return false;
         }
         synchronized (this) {
-            if (permissionRequested) return false;
+            if (closed || permissionRequested) return false;
             permissionRequested = true;
             return true;
         }
@@ -248,11 +254,20 @@ final class AttachmentDownloads {
             pendingCompletion = null;
         }
         if (pending == null) return;
-        notifications.execute(() -> {
+        enqueueNotification(() -> {
             if (!deliverCompletion(pending)) {
                 activity.notice("Saved to " + pending.label + ".");
             }
         });
+    }
+
+    private boolean enqueueNotification(Runnable task) {
+        try {
+            notifications.execute(task);
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
     }
 
     boolean save(int fd, String name, String mime, long transferId) {
@@ -263,7 +278,7 @@ final class AttachmentDownloads {
             final ParcelFileDescriptor owned = source;
             final Transfer pending;
             synchronized (this) {
-                if (active >= MAX_ACTIVE || worker.isShutdown()) {
+                if (closed || active >= MAX_ACTIVE || worker.isShutdown()) {
                     closeQuietly(owned);
                     return false;
                 }
@@ -280,9 +295,15 @@ final class AttachmentDownloads {
                     transfer.name = name;
                 }
                 long size = owned.getStatSize();
-                if (transfer.total <= 0 && size > 0) transfer.total = size;
+                if (size > 0) {
+                    // Handoff only occurs after transport verified the complete file.
+                    transfer.total = size;
+                    transfer.received = size;
+                } else if (transfer.total <= 0 && transfer.received > 0) {
+                    transfer.total = transfer.received;
+                }
                 transfer.phase = "Saving…";
-                transfer.received = 0;
+                transfer.published = 0;
                 transfer.copyStarted = true;
                 transfer.lastPercent = -1;
                 postProgressLocked(transfer, true);
@@ -302,7 +323,7 @@ final class AttachmentDownloads {
                 } catch (RejectedExecutionException error) {
                     active--;
                     transfers.remove(pending.id);
-                    notifications.execute(() -> cancelProgress(pending));
+                    enqueueNotification(() -> cancelProgress(pending));
                     closeQuietly(owned);
                     return false;
                 }
@@ -331,7 +352,12 @@ final class AttachmentDownloads {
             failure = "Could not save the attachment. Check the download folder in Settings.";
         }
         if (failure == null && destination != null) {
-            finishSuccess(transfer, destination, mime, label);
+            try {
+                finishSuccess(transfer, destination, mime, label);
+            } catch (RuntimeException error) {
+                // The completed file stays published even when notification delivery fails.
+                activity.notice("Saved to " + label + ".");
+            }
         } else {
             cancelTransfer(transfer);
             activity.notice(failure == null
@@ -344,7 +370,7 @@ final class AttachmentDownloads {
         synchronized (this) {
             transfers.remove(transfer.id);
         }
-        notifications.execute(() -> cancelProgress(transfer));
+        enqueueNotification(() -> cancelProgress(transfer));
     }
 
     private Uri publish(InputStream input, String name, String mime, Uri tree, Transfer transfer)
@@ -397,8 +423,8 @@ final class AttachmentDownloads {
 
     private void reportCopy(Transfer transfer, long copied) {
         synchronized (this) {
-            if (transfers.get(transfer.id) != transfer || copied <= transfer.received) return;
-            transfer.received = copied;
+            if (transfers.get(transfer.id) != transfer || copied <= transfer.published) return;
+            transfer.published = copied;
             postProgressLocked(transfer, false);
         }
     }
@@ -407,7 +433,7 @@ final class AttachmentDownloads {
         synchronized (this) {
             transfers.remove(transfer.id);
         }
-        notifications.execute(() -> cancelProgress(transfer));
+        enqueueNotification(() -> cancelProgress(transfer));
         PendingCompletion pending =
                 new PendingCompletion(transfer, destination, mime, label, title(transfer));
         if (needsPermissionRequest()) {
@@ -423,15 +449,21 @@ final class AttachmentDownloads {
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
             notified = false;
-        } catch (ExecutionException error) {
+        } catch (ExecutionException | RejectedExecutionException error) {
             notified = false;
         }
         if (!notified) activity.notice("Saved to " + label + ".");
     }
 
+    private static int cumulativePercent(long total, long received, long published) {
+        if (total <= 0) return 0;
+        long done = Math.min(total, Math.max(0, received)) + Math.min(total, Math.max(0, published));
+        long maximum = total > Long.MAX_VALUE / 2 ? Long.MAX_VALUE : total * 2;
+        return (int) Math.min(100L, done * 100L / maximum);
+    }
+
     private void postProgressLocked(Transfer transfer, boolean force) {
-        int percent = transfer.total > 0
-                ? (int) Math.min(100L, transfer.received * 100L / transfer.total) : 0;
+        int percent = cumulativePercent(transfer.total, transfer.received, transfer.published);
         long now = SystemClock.uptimeMillis();
         if (!force) {
             if (transfer.total <= 0 || percent == transfer.lastPercent) return;
@@ -439,7 +471,12 @@ final class AttachmentDownloads {
         }
         transfer.lastPercent = percent;
         transfer.lastNotifyMs = now;
-        notifications.execute(() -> deliverProgress(transfer.id));
+        if (transfer.progressQueued) return;
+        transfer.progressQueued = true;
+        final long id = transfer.id;
+        if (!enqueueNotification(() -> deliverProgress(id))) {
+            transfer.progressQueued = false;
+        }
     }
 
     private void deliverProgress(long id) {
@@ -447,21 +484,24 @@ final class AttachmentDownloads {
         String phase;
         long total;
         long received;
+        long published;
         String tag;
         synchronized (this) {
             Transfer transfer = transfers.get(id);
             if (transfer == null) return;
+            transfer.progressQueued = false;
             title = title(transfer);
             phase = transfer.phase;
             total = transfer.total;
             received = transfer.received;
+            published = transfer.published;
             tag = transfer.progressTag;
         }
         ensureChannels();
         if (!notificationsAllowed(PROGRESS_CHANNEL)) return;
         NotificationManager manager = notificationManager();
         if (manager == null) return;
-        int percent = total > 0 ? (int) Math.min(100L, received * 100L / total) : 0;
+        int percent = cumulativePercent(total, received, published);
         Notification.Builder builder = new Notification.Builder(activity, PROGRESS_CHANNEL)
                 .setSmallIcon(icon())
                 .setContentTitle(title)
@@ -480,35 +520,35 @@ final class AttachmentDownloads {
     }
 
     private boolean deliverCompletion(PendingCompletion pending) {
-        cancelProgress(pending.transfer);
-        ensureChannels();
-        if (!notificationsAllowed(COMPLETE_CHANNEL)) return false;
-        NotificationManager manager = notificationManager();
-        if (manager == null) return false;
-        Intent open = new Intent(activity, AttachmentOpenActivity.class)
-                .setAction(AttachmentOpenActivity.ACTION_OPEN)
-                .setData(Uri.fromParts("bkpr-download", pending.transfer.token, null))
-                .putExtra(EXTRA_URI, pending.destination.toString())
-                .putExtra(EXTRA_MIME, pending.mime == null || pending.mime.isEmpty()
-                        ? "application/octet-stream" : pending.mime)
-                .putExtra(EXTRA_NAME, pending.name)
-                .putExtra(EXTRA_TAG, pending.transfer.completeTag);
-        PendingIntent content = PendingIntent.getActivity(activity, (int) pending.transfer.id, open,
-                PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder builder = new Notification.Builder(activity, COMPLETE_CHANNEL)
-                .setSmallIcon(icon())
-                .setContentTitle(pending.name)
-                .setContentText("Saved to " + pending.label)
-                .setContentIntent(content)
-                .setAutoCancel(false)
-                .setOngoing(false)
-                .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setCategory(Notification.CATEGORY_STATUS)
-                .setShowWhen(true);
         try {
+            cancelProgress(pending.transfer);
+            ensureChannels();
+            if (!notificationsAllowed(COMPLETE_CHANNEL)) return false;
+            NotificationManager manager = notificationManager();
+            if (manager == null) return false;
+            Intent open = new Intent(activity, AttachmentOpenActivity.class)
+                    .setAction(AttachmentOpenActivity.ACTION_OPEN)
+                    .setData(Uri.fromParts("bkpr-download", pending.transfer.token, null))
+                    .putExtra(EXTRA_URI, pending.destination.toString())
+                    .putExtra(EXTRA_MIME, pending.mime == null || pending.mime.isEmpty()
+                            ? "application/octet-stream" : pending.mime)
+                    .putExtra(EXTRA_NAME, pending.name)
+                    .putExtra(EXTRA_TAG, pending.transfer.completeTag);
+            PendingIntent content = PendingIntent.getActivity(activity, (int) pending.transfer.id, open,
+                    PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder builder = new Notification.Builder(activity, COMPLETE_CHANNEL)
+                    .setSmallIcon(icon())
+                    .setContentTitle(pending.name)
+                    .setContentText("Saved to " + pending.label)
+                    .setContentIntent(content)
+                    .setAutoCancel(false)
+                    .setOngoing(false)
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setCategory(Notification.CATEGORY_STATUS)
+                    .setShowWhen(true);
             manager.notify(pending.transfer.completeTag, 0, builder.build());
             return true;
-        } catch (SecurityException ignored) {
+        } catch (RuntimeException error) {
             return false;
         }
     }
@@ -577,6 +617,18 @@ final class AttachmentDownloads {
     }
 
     void close() {
+        java.util.List<Transfer> retire;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            retire = new java.util.ArrayList<>(transfers.values());
+            transfers.clear();
+        }
+        for (Transfer transfer : retire) {
+            enqueueNotification(() -> cancelProgress(transfer));
+        }
+        // Let already accepted copies publish and callback; the notification
+        // daemon stays available for their late completion without rejection.
         worker.shutdown();
     }
 }
