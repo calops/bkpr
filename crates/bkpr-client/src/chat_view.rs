@@ -69,6 +69,47 @@ struct ReferencePaint {
     presentation: Option<(ButtonState, bool)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DraftReferenceKey {
+    id: uuid::Uuid,
+    rect: Rect,
+    slot: usize,
+    kind: AttachmentKind,
+}
+
+struct DraftReferencePaint {
+    key: DraftReferenceKey,
+    glyph: Option<char>,
+    graphical: bool,
+}
+
+impl DraftReferencePaint {
+    fn new(key: DraftReferenceKey) -> Self {
+        Self {
+            key,
+            glyph: None,
+            graphical: false,
+        }
+    }
+
+    fn paint(&mut self, frame: &mut Frame, theme: &Theme, draft: &Draft, caption: &str) {
+        let glyph = if self.graphical {
+            *self.glyph.get_or_insert_with(|| {
+                let file = &draft.files[self.key.slot].file;
+                cards::file_icon(file.name(), file.mime()).glyph
+            })
+        } else {
+            ' '
+        };
+        Reference {
+            label: &caption[1..caption.len() - 1],
+            kind: self.key.kind,
+            glyph,
+        }
+        .paint(frame, theme, self.key.rect, ButtonState::Idle, self.graphical);
+    }
+}
+
 fn reference_face(kind: AttachmentKind) -> crate::chrome_graphics::FormControlFace {
     use crate::chrome_graphics::FormControlFace;
     match kind {
@@ -648,7 +689,7 @@ pub(super) struct Paint {
     pub(super) rendered: Vec<u64>,
     cards: Cards,
     references: Vec<ReferencePaint>,
-    draft_references: Vec<(Rect, usize)>,
+    draft_references: Vec<DraftReferencePaint>,
     hits: Vec<(Rect, Hit)>,
     button_pointer: Option<(u16, u16)>,
     button_press: Option<(Rect, Hit)>,
@@ -976,6 +1017,7 @@ impl Paint {
         self.hits.clear();
         self.cards.clear();
         self.references.clear();
+        self.draft_references.clear();
         self.controls_key = None;
         self.button_press = None;
         self.button_pointer = None;
@@ -1616,8 +1658,7 @@ impl Chat {
             picker: self.picker.map(|(picker, _)| picker),
             sources: graphics.chat_control_sources(),
         };
-        // This layer owns its whole placement budget. A full cells/layout
-        // paint invalidates it; otherwise replaying the same inputs is a no-op.
+        // Composer-only clears restore caption cells without touching placements.
         if paint.controls_key == Some(key) && effects.size == paint.surface.frame.size {
             return;
         }
@@ -1652,27 +1693,15 @@ impl Chat {
                 }
             }
             if let Some(draft) = self.drafts.get(&active.id) {
-                for &(rect, slot) in &paint.draft_references {
-                    let file = &draft.files[slot].file;
-                    let caption = draft.reference_label(slot, usize::from(paint.composer_width));
-                    let kind = file.attachment_kind();
+                for reference in &mut paint.draft_references {
+                    let DraftReferenceKey { rect, slot, kind, .. } = reference.key;
                     let graphical = place(effects, rect, ButtonState::Idle, reference_face(kind));
-                    let reference = Reference {
-                        label: &caption[1..caption.len() - 1],
-                        kind,
-                        glyph: if graphical {
-                            cards::file_icon(file.name(), file.mime()).glyph
-                        } else {
-                            ' '
-                        },
-                    };
-                    reference.paint(
-                        &mut paint.surface.frame,
-                        theme,
-                        rect,
-                        ButtonState::Idle,
-                        graphical,
-                    );
+                    if reference.graphical != graphical {
+                        reference.graphical = graphical;
+                        let caption =
+                            draft.reference_label(slot, usize::from(paint.composer_width));
+                        reference.paint(&mut paint.surface.frame, theme, draft, caption);
+                    }
                 }
             }
         }
@@ -3467,10 +3496,7 @@ fn paint_composer(
             }
         }
     }
-    if !paint.draft_references.is_empty() {
-        paint.draft_references.clear();
-        paint.controls_key = None;
-    }
+    let mut reference_count = 0;
     if let Some(draft) = draft {
         let base_style = card_style(theme, Role::Base, background);
         let mention_style = card_style(theme, Role::Secondary, background);
@@ -3500,15 +3526,39 @@ fn paint_composer(
                             break;
                         }
                         let rect = row(x, y, width);
+                        let file = &draft.files[slot];
+                        let kind = file.file.attachment_kind();
                         if value.starts_with('[') {
-                            paint.draft_references.push((rect, slot));
-                            paint.controls_key = None;
+                            let key = DraftReferenceKey {
+                                id: file.id,
+                                rect,
+                                slot,
+                                kind,
+                            };
+                            let references = &mut paint.draft_references;
+                            if let Some(reference) = references.get_mut(reference_count) {
+                                if reference.key != key {
+                                    *reference = DraftReferencePaint::new(key);
+                                    paint.controls_key = None;
+                                }
+                            } else {
+                                references.push(DraftReferencePaint::new(key));
+                                paint.controls_key = None;
+                            }
+                            references[reference_count].paint(
+                                &mut paint.surface.frame,
+                                theme,
+                                draft,
+                                value,
+                            );
+                            reference_count += 1;
+                        } else {
+                            let role = match kind {
+                                AttachmentKind::Image => Role::Accent,
+                                AttachmentKind::File => Role::Info,
+                            };
+                            paint.card_line(theme, rect, value, role, false, background);
                         }
-                        let role = match draft.files[slot].file.attachment_kind() {
-                            AttachmentKind::Image => Role::Accent,
-                            AttachmentKind::File => Role::Info,
-                        };
-                        paint.card_line(theme, rect, value, role, false, background);
                     } else {
                         paint.styled_line(row(x, y, width), value, &base_style, false);
                     }
@@ -3524,6 +3574,10 @@ fn paint_composer(
                 style_cells(&mut paint.surface.frame, x, y, width, &mention_style);
             }
         }
+    }
+    if reference_count < paint.draft_references.len() {
+        paint.draft_references.truncate(reference_count);
+        paint.controls_key = None;
     }
     let caret_row = caret.saturating_sub(visible_from);
     if composer.focused && text_columns > 0 && caret_row < usize::from(composer.rows) {
@@ -3897,7 +3951,6 @@ fn paint_history(
                 });
             }
         }
-        let mut inline_mounted = [false; MAX_ATTACHMENTS];
         for block in entry.layout.illustrations() {
             let image_line = line + block.rows.start;
             if image_line >= end || line + block.rows.end <= start {
@@ -3917,7 +3970,6 @@ fn paint_history(
             } else {
                 false
             };
-            inline_mounted[slot] |= mounted;
             if !mounted {
                 block.placeholder(
                     &mut paint.surface.frame,
@@ -3950,7 +4002,7 @@ fn paint_history(
                     x + bounds.x,
                     i32::from(area.y) + item_line as i32 - start as i32,
                     theme,
-                    graphics && !inline_mounted[slot],
+                    graphics,
                 );
             }
         }
@@ -4234,14 +4286,17 @@ mod tests {
             assert!(self.graphics.drain().unwrap(), "no material publication");
         }
 
-        fn paint(&mut self, chat: &mut Chat) {
-            let rect = Rect {
+        fn rect(&self) -> Rect {
+            Rect {
                 width: self.size.cols,
                 height: self.size.rows,
                 ..Rect::default()
-            };
+            }
+        }
+
+        fn paint_cells(&self, chat: &mut Chat) {
             chat.paint(
-                rect,
+                self.rect(),
                 self.size,
                 &self.theme,
                 false,
@@ -4249,8 +4304,13 @@ mod tests {
                 true,
                 self.backgrounds,
             );
+        }
+
+        fn paint(&mut self, chat: &mut Chat) {
+            self.paint_cells(chat);
             self.inlays.images.clear();
             self.inlays.placements.clear();
+            let rect = self.rect();
             let ready = self.graphics.decorate_chat_panes(
                 &mut self.inlays,
                 rect,
@@ -6626,12 +6686,18 @@ mod tests {
                     wanted,
                     if graphics {
                         let attachment = &entry.message.attachments[0];
-                        vec![chat_images::ImageWant {
-                            attachment: attachment.id.clone(),
-                            request: chat_images::ImageRequest::InlineFile {
-                                byte_len: attachment.byte_len,
+                        vec![
+                            chat_images::ImageWant {
+                                attachment: attachment.id.clone(),
+                                request: chat_images::ImageRequest::InlineFile {
+                                    byte_len: attachment.byte_len,
+                                },
                             },
-                        }]
+                            chat_images::ImageWant {
+                                attachment: attachment.id.clone(),
+                                request: chat_images::ImageRequest::Thumbnail,
+                            },
+                        ]
                     } else {
                         vec![]
                     }
@@ -6712,74 +6778,92 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_inline_preview_does_not_hide_the_visible_card_thumbnail() {
+    fn clipped_and_offscreen_inline_images_leave_the_card_thumbnail_pickable() {
         let mut message = attachment_post(1, &["diagram.png"]).message;
         message.attachments[0].file.as_mut().unwrap().mime_type = "image/png".into();
         message.text = "![diagram](attachment:file-1-0)\n\nText before the card.".into();
-        let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
-        let screen = Size {
-            cols: 60,
-            rows: 4,
-            ..size()
-        };
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: screen.cols,
-            height: screen.rows,
-        };
-        let mut images = chat_images::Cache::default();
         let channel = ChannelId("fixture-channel".into());
-        let id = AttachmentId("file-1-0".into());
-        let kind = chat_images::ImageClass::Thumbnail;
+        let id = &message.attachments[0].id;
+        let mut images = chat_images::Cache::default();
         images.start_frame();
-        let flight = images.begin(&channel, &id, kind).unwrap();
-        images
-            .finish(
+        for kind in [chat_images::ImageClass::Inline, chat_images::ImageClass::Thumbnail] {
+            let flight = images.begin(&channel, id, kind).unwrap();
+            images
+                .finish(
+                    &channel,
+                    id,
+                    kind,
+                    flight,
+                    Ok(Some(chat_images::ready_png())),
+                )
+                .unwrap();
+        }
+        let original = images.inline_visible(&channel, id).unwrap().key();
+        let thumbnail = images.thumbnail_visible(&channel, id).unwrap().key();
+        assert_ne!(original, thumbnail);
+
+        for (rows, inline_visible) in [(4, false), (8, true)] {
+            let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message.clone())]);
+            let screen = Size { cols: 60, rows, ..size() };
+            let area = Rect {
+                width: screen.cols,
+                height: screen.rows,
+                ..Rect::default()
+            };
+            let mut chat = Chat {
+                paint: Paint {
+                    history: area,
+                    surface: UiSurface::new(screen),
+                    images: ImageShards::new(area.size(screen)),
+                    ..Paint::default()
+                },
+                ..Chat::default()
+            };
+            let mut wanted = Vec::new();
+            let _ = paint_history(
+                &mut chat.paint,
+                &mut entries,
+                &mut images,
+                &mut wanted,
                 &channel,
-                &id,
-                kind,
-                flight,
-                Ok(Some(chat_images::ready_png())),
-            )
-            .unwrap();
-        let mut paint = Paint {
-            history: area,
-            surface: UiSurface::new(screen),
-            images: ImageShards::new(area.size(screen)),
-            ..Paint::default()
-        };
-        let mut wanted = Vec::new();
-        let _ = paint_history(
-            &mut paint,
-            &mut entries,
-            &mut images,
-            &mut wanted,
-            &channel,
-            None,
-            &Theme::default(),
-            true,
-        );
-        assert!(paint.start >= entries[0].layout.illustrations()[0].rows.end);
-        assert!(paint.has_hit(Hit::File(CardKey {
-            sequence: 1,
-            slot: 0
-        })));
-        assert_eq!(
-            paint
-                .images
-                .surfaces()
-                .map(|(_, frame)| frame.placements.len())
-                .sum::<usize>(),
-            1
-        );
-        assert_eq!(
-            wanted,
-            [chat_images::ImageWant {
-                attachment: id,
+                None,
+                &Theme::default(),
+                true,
+            );
+            let placement = |key| {
+                chat.image_surfaces()
+                    .find_map(|(_, _, frame)| {
+                        (frame.images[0].key() == key).then(|| frame.placements[0].clone())
+                    })
+            };
+            let preview = placement(thumbnail).expect("visible card has its own image");
+            let card_point = (preview.col as u16 + 1, preview.row as u16 + 1);
+            assert_eq!(chat.image_at(card_point).unwrap().key(), thumbnail);
+            assert_eq!(
+                chat.paint.hit(card_point.0, card_point.1),
+                Some(Hit::File(CardKey { sequence: 1, slot: 0 }))
+            );
+            let mut expected = Vec::new();
+            if inline_visible {
+                let image = placement(original).expect("inline image extends into the viewport");
+                assert!(image.row < 0);
+                assert_eq!(
+                    chat.image_at((image.col as u16 + 1, 0)).unwrap().key(),
+                    original
+                );
+                expected.push(chat_images::ImageWant {
+                    attachment: id.clone(),
+                    request: chat_images::ImageRequest::inline(&message.attachments[0]),
+                });
+            } else {
+                assert!(placement(original).is_none());
+            }
+            expected.push(chat_images::ImageWant {
+                attachment: id.clone(),
                 request: chat_images::ImageRequest::Thumbnail,
-            }]
-        );
+            });
+            assert_eq!(wanted, expected);
+        }
     }
 
     fn annotate_attachment(message: &mut ChannelMessage, slot: usize, caption: &str) {
@@ -6813,14 +6897,14 @@ mod tests {
         renderer.paint(&mut chat);
         let hit = |slot| Hit::FileReference(CardKey { sequence: 1, slot });
         let posted = [0, 1].map(|slot| hit_rect(&chat, hit(slot)).unwrap());
-        let draft = [0, 1].map(|slot| chat.paint.draft_references[slot]);
+        let draft = [0, 1].map(|slot| chat.paint.draft_references[slot].key.rect);
         for slot in 0..2 {
             assert_eq!(
                 rect_text(&chat.surface().frame, posted[slot]),
                 captions[slot]
             );
             assert_eq!(
-                rect_text(&chat.surface().frame, draft[slot].0),
+                rect_text(&chat.surface().frame, draft[slot]),
                 captions[slot]
             );
         }
@@ -6832,10 +6916,52 @@ mod tests {
             let glyph = devicons::icon_for_file(std::path::Path::new(keys[slot]), &None).icon;
             let expected = format!("{glyph} File {}", slot + 1);
             assert_eq!(hit_rect(&chat, hit(slot)), Some(posted[slot]));
-            assert_eq!(chat.paint.draft_references[slot], draft[slot]);
+            assert_eq!(chat.paint.draft_references[slot].key.rect, draft[slot]);
             assert_eq!(rect_text(&chat.surface().frame, posted[slot]), expected);
-            assert_eq!(rect_text(&chat.surface().frame, draft[slot].0), expected);
+            assert_eq!(rect_text(&chat.surface().frame, draft[slot]), expected);
         }
+    }
+
+    #[test]
+    fn typing_after_a_stationary_draft_caption_restores_cells_without_replacing_effects() {
+        let mut message = attachment_post(1, &["posted.pdf"]).message;
+        message.text = "Open [File 1]".into();
+        annotate_attachment(&mut message, 0, "[File 1]");
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        draft_file_rows(&mut chat, [("diagram.png", "image/png")]);
+        let mut renderer = AttachmentPaint::new(size());
+        renderer.load_materials();
+        renderer.paint(&mut chat);
+
+        let hit = Hit::FileReference(CardKey { sequence: 1, slot: 0 });
+        let posted = hit_rect(&chat, hit).unwrap();
+        let draft = chat.paint.draft_references[0].key.rect;
+        let draft_text = rect_text(&chat.surface().frame, draft);
+        let posted_text = rect_text(&chat.surface().frame, posted);
+        assert_ne!(draft_text, "[Image 1]");
+        let caret = chat.surface().frame.cursor.x;
+        let effects = renderer.effects.clone();
+        let controls = chat.paint.controls_key;
+        assert!(controls.is_some());
+
+        chat.key(&type_x(), false);
+        renderer.paint_cells(&mut chat);
+        let frame = &chat.surface().frame;
+        assert_eq!(rect_text(frame, row(caret, draft.y, 1)), "x");
+        assert_eq!(rect_text(frame, draft), draft_text);
+        assert_eq!(rect_text(frame, posted), posted_text);
+        assert!(chat.paint.controls_key == controls);
+        renderer.paint(&mut chat);
+        assert_eq!(renderer.effects, effects);
+
+        chat.key(&key("ArrowLeft"), false);
+        chat.key(&key("ArrowLeft"), false);
+        chat.key(&type_x(), false);
+        renderer.paint(&mut chat);
+        let moved = row(draft.x + 1, draft.y, draft.width);
+        assert_eq!(rect_text(&chat.surface().frame, moved), draft_text);
+        assert_ne!(renderer.effects.placements, effects.placements);
+        assert_eq!(hit_rect(&chat, hit), Some(posted));
     }
 
     #[test]
