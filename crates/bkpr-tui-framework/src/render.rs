@@ -54,26 +54,16 @@ pub const MAX_IMAGE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SCENE_IMAGES: usize = geometry::MAX_IMAGES;
 /// Maximum image placements admitted across one composed scene.
 pub const MAX_SCENE_PLACEMENTS: usize = geometry::MAX_PLACEMENTS;
+/// Error text reported when a composed scene exceeds the resource limit.
+pub const SCENE_RESOURCE_LIMIT_ERROR: &str = "composed scene resource limit";
 
-/// Conservative upper bound on the placements a frame can project into one scene.
-pub fn placement_budget(frame: &Frame) -> usize {
-    frame
-        .placements
-        .iter()
-        .map(|placement| {
-            let columns = placement
-                .width
-                .max(1)
-                .div_ceil(geometry::MAX_TILE_DIMENSION);
-            let rows = placement
-                .height
-                .max(1)
-                .div_ceil(geometry::MAX_TILE_DIMENSION);
-            usize::try_from(columns)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(usize::try_from(rows).unwrap_or(usize::MAX))
-        })
-        .fold(0_usize, usize::saturating_add)
+/// Estimate the pre-occlusion placements a frame projects into `viewport`.
+///
+/// Follows the renderer's host cell scaling and tile splitting. Later opaque
+/// UI surfaces may clip projections into additional fragments after this
+/// estimate; composition fallback handles that final limit.
+pub fn placement_budget(frame: &Frame, viewport: Size) -> usize {
+    geometry::projected_placement_count(frame, viewport)
 }
 
 struct ProjectionResource {
@@ -718,39 +708,12 @@ fn row_damage_spans(
     out.truncate(write);
 }
 
-fn row_damage(row: Option<&Row>, previous: Option<&Row>, cols: u16) -> Option<(u16, u16)> {
-    let mut current = row_glyphs(row, cols).peekable();
-    let mut old = row_glyphs(previous, cols).peekable();
-    let (mut start, mut end) = (cols, 0);
-    loop {
-        let a = current.peek().copied();
-        let b = old.peek().copied();
-        if a.is_none() && b.is_none() {
-            break;
-        }
-        if a != b {
-            for (left, right, _) in a.into_iter().chain(b) {
-                start = start.min(left);
-                end = end.max(right);
-            }
-        }
-        // Walk both rows in physical-column order. Comparing complete glyph
-        // extents expands damage across either side of a wide/narrow change.
-        if a.is_some_and(|(_, right, _)| b.is_none_or(|(_, old_right, _)| right <= old_right)) {
-            current.next();
-        }
-        if b.is_some_and(|(_, right, _)| a.is_none_or(|(_, new_right, _)| right <= new_right)) {
-            old.next();
-        }
-    }
-    (start < end).then_some((start, end))
-}
-
 type DamageSpan = (u16, u16);
+const DAMAGE_GAP_MERGE_COLUMNS: u16 = 1;
 
 #[derive(Default)]
 struct ScaledDamage {
-    rows: Vec<(bool, Option<DamageSpan>)>,
+    rows: Vec<(bool, Vec<DamageSpan>)>,
     retired: Vec<ScaledGlyph>,
     spans: Vec<DamageSpan>,
 }
@@ -759,10 +722,11 @@ impl ScaledDamage {
     fn needs_paint(&self, glyph: ScaledGlyph, other: &[ScaledGlyph]) -> bool {
         let (left, right) = glyph.columns();
         glyph.rows().any(|y| {
-            self.rows
-                .get(usize::from(y))
-                .and_then(|&(_, span)| span)
-                .is_some_and(|(start, end)| left < end && right > start)
+            self.rows.get(usize::from(y)).is_some_and(|(_, spans)| {
+                spans
+                    .iter()
+                    .any(|&(start, end)| left < end && right > start)
+            })
         }) || other
             .binary_search_by_key(&glyph.position(), |other| other.position())
             .map(|index| other[index])
@@ -796,7 +760,59 @@ impl ScaledDamage {
             }
         }
         self.spans.truncate(write);
+        let mut merged = 0;
+        for read in 0..write {
+            let (left, right) = self.spans[read];
+            if merged > 0
+                && left
+                    <= self.spans[merged - 1]
+                        .1
+                        .saturating_add(DAMAGE_GAP_MERGE_COLUMNS)
+            {
+                self.spans[merged - 1].1 = self.spans[merged - 1].1.max(right);
+            } else {
+                self.spans[merged] = (left, right);
+                merged += 1;
+            }
+        }
+        self.spans.truncate(merged);
         self.spans.iter().copied()
+    }
+}
+
+#[derive(Default)]
+enum KeptIds {
+    #[default]
+    None,
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl KeptIds {
+    fn push(&mut self, id: usize) {
+        match self {
+            Self::None => *self = Self::One(id),
+            Self::One(first) => *self = Self::Many(vec![*first, id]),
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        match self {
+            Self::One(id) => {
+                let id = *id;
+                *self = Self::None;
+                Some(id)
+            }
+            Self::Many(ids) => {
+                let id = ids.pop();
+                if ids.is_empty() {
+                    *self = Self::None;
+                }
+                id
+            }
+            Self::None => None,
+        }
     }
 }
 
@@ -921,35 +937,47 @@ fn draw_prepared(
     }
     let mut to_place = Vec::new();
     if update_placements {
-        let mut new_counts: HashMap<geometry::Projection, usize> = HashMap::new();
-        for projection in &prepared.placements {
-            *new_counts
-                .entry(placement_key(projection))
-                .or_insert(0_usize) += 1;
+        #[derive(Default)]
+        struct Match {
+            remaining: usize,
+            kept: KeptIds,
         }
-        let mut kept: HashMap<geometry::Projection, Vec<usize>> = HashMap::new();
+        let mut matches: HashMap<geometry::Projection, Match> =
+            HashMap::with_capacity(prepared.placements.len());
+        for projection in &prepared.placements {
+            matches
+                .entry(placement_key(projection))
+                .or_default()
+                .remaining += 1;
+        }
         for old in &previous_projections {
             let resource = projection_resource(graphics, old);
             let content = placement_key(old);
             if resource.is_some()
-                && let Some(count) = new_counts.get_mut(&content)
-                && *count > 0
+                && let Some(pending) = matches.get_mut(&content)
+                && pending.remaining > 0
             {
-                *count -= 1;
-                kept.entry(content).or_default().push(old.placement_id);
+                pending.remaining -= 1;
+                pending.kept.push(old.placement_id);
             } else if let Some(id) = resource {
                 write!(out, "\x1b_Ga=d,d=i,i={id},p={},q=2\x1b\\", old.placement_id)?;
             }
         }
         let mut used = HashSet::new();
-        for ids in kept.values() {
-            used.extend(ids.iter().copied());
+        for pending in matches.values() {
+            match &pending.kept {
+                KeptIds::One(id) => {
+                    used.insert(*id);
+                }
+                KeptIds::Many(ids) => used.extend(ids.iter().copied()),
+                KeptIds::None => {}
+            }
         }
         let mut next_free = 1_usize;
         for (index, projection) in prepared.placements.iter_mut().enumerate() {
             let content = placement_key(projection);
-            if let Some(ids) = kept.get_mut(&content)
-                && let Some(id) = ids.pop()
+            if let Some(pending) = matches.get_mut(&content)
+                && let Some(id) = pending.kept.pop()
             {
                 projection.placement_id = id;
                 continue;
@@ -969,18 +997,18 @@ fn draw_prepared(
     scale_damage.rows.clear();
     scale_damage.retired.clear();
     if !full && text_changed && (!retained.is_empty() || !scaled.is_empty()) {
+        let mut spans = Vec::new();
         scale_damage
             .rows
             .extend((0..usize::from(viewport.rows)).map(|y| {
                 let row = frame.rows.get(y);
                 let old = graphics.text.rows.get(y);
                 let changed = row != old;
-                (
-                    changed,
-                    changed
-                        .then(|| row_damage(row, old, viewport.cols))
-                        .flatten(),
-                )
+                spans.clear();
+                if changed {
+                    row_damage_spans(row, old, viewport.cols, &mut spans);
+                }
+                (changed, spans.clone())
             }));
     }
     if clear_uncertain {
@@ -1007,8 +1035,8 @@ fn draw_prepared(
     for y in 0..viewport.rows as usize {
         let row = frame.rows.get(y);
         let old = graphics.text.rows.get(y);
-        let cached = scale_damage.rows.get(y).copied();
-        let row_changed = cached.map_or_else(|| row != old, |(changed, _)| changed);
+        let cached = scale_damage.rows.get(y);
+        let row_changed = cached.map_or_else(|| row != old, |(changed, _)| *changed);
         if !full && !row_changed && scale_damage.retired.is_empty() {
             continue;
         }

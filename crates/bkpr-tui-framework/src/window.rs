@@ -550,9 +550,10 @@ fn append_title(rows: &mut Vec<TextLine>, size: Size, title: &str) {
 }
 
 /// Append pane borders for tiled windows whose perimeters share cells.
-/// Ordinary borders join at split intersections; focused panes own shared
-/// cells and hovered panes add passive corner brackets. Rectangles must lie
-/// within `size`; bodies must not overlap.
+/// Ordinary and focused borders use rounded corners, while focused panes
+/// color the full perimeter and own shared cells; hovered panes add passive
+/// heavy corner brackets. Rectangles must lie within `size`; bodies must not
+/// overlap.
 pub fn pane_border_rows(size: Size, panes: &[(Rect, PaneChrome)], out: &mut Vec<TextLine>) {
     let fits = |rect: &Rect| {
         rect.width >= 3
@@ -571,8 +572,8 @@ pub fn pane_border_rows(size: Size, panes: &[(Rect, PaneChrome)], out: &mut Vec<
         .chain(valid(PaneChrome::Focused))
     {
         let corners = match chrome {
-            PaneChrome::Normal => Border::Rounded.corners(),
-            PaneChrome::Hovered | PaneChrome::Focused => ('┏', '┓', '┗', '┛'),
+            PaneChrome::Normal | PaneChrome::Focused => Border::Rounded.corners(),
+            PaneChrome::Hovered => ('┏', '┓', '┗', '┛'),
         };
         append_perimeter_rows(rect, corners, out);
     }
@@ -878,10 +879,10 @@ mod tests {
         paint(
             &focused,
             &[
-                (0, 0, "┏"),
-                (4, 0, "┓"),
-                (0, 4, "┗"),
-                (4, 4, "┛"),
+                (0, 0, "╭"),
+                (4, 0, "╮"),
+                (0, 4, "╰"),
+                (4, 4, "╯"),
                 (2, 0, "─"),
                 (0, 2, "│"),
                 (8, 0, "╮"),
@@ -932,9 +933,10 @@ mod tests {
         paint(
             &hovered_focus,
             &[
-                (0, 0, "┏"),
-                (4, 0, "┓"),
-                (4, 4, "┛"),
+                (0, 0, "╭"),
+                (4, 0, "╮"),
+                (0, 4, "╰"),
+                (4, 4, "╯"),
                 (8, 0, "┓"),
                 (8, 4, "┛"),
             ],

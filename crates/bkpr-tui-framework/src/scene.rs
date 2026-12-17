@@ -1540,6 +1540,7 @@ impl Renderer {
     /// the ordinary glyph at the same anchor. On verified hosts a three-times
     /// offer falls back to double-size, then ordinary, when cells in the block
     /// are clipped, covered, selected, or have incompatible content or colors.
+    /// A composed-placement overflow reports [`SCENE_RESOURCE_LIMIT_ERROR`] before output.
     pub fn render_with_cell_artwork(
         &mut self,
         out: &mut impl Write,
@@ -1833,7 +1834,7 @@ impl Renderer {
         if prepared.images.len() > geometry::MAX_IMAGES
             || prepared.placements.len() > geometry::MAX_PLACEMENTS
         {
-            bail!("composed scene resource limit");
+            bail!("{}", super::SCENE_RESOURCE_LIMIT_ERROR);
         }
         self.scaled.clear();
         if let Some(offer) = scaled.filter(|(_, glyphs)| !glyphs.is_empty())
@@ -3530,13 +3531,14 @@ mod scene_tests {
         let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers);
         assert!(out.contains(scaled_wide) && out.contains(scaled_narrow));
 
-        // Different glyphs on each side make ordinary row damage span the
-        // retained lower half, even though its own canonical cells did not change.
+        // Disjoint ordinary damage on either side does not retire the retained
+        // lower half, even though those glyph cells changed on the same row.
         text(&mut fallback, 0, 1, "北", false);
         text(&mut fallback, 7, 1, "南", false);
         let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers);
-        assert!(out.find(retire_wide).unwrap() < out.find("北").unwrap());
-        assert!(out.find("南").unwrap() < out.find(scaled_wide).unwrap());
+        assert!(out.find("北").unwrap() < out.find("南").unwrap());
+        assert!(!out.contains(retire_wide));
+        assert!(!out.contains(scaled_wide));
         assert!(!out.contains("\x1b[1;10H"));
 
         let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers[..1]);

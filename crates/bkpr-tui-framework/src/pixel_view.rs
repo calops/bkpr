@@ -567,7 +567,7 @@ impl View {
         self.fit
     }
 
-    /// Conservative image and placement cost this view may need when admitted.
+    /// Pre-occlusion image and placement estimate for this view's retained tiles.
     pub fn retained_budget(&self) -> (usize, usize) {
         let (columns, rows) = self.fit.tile_grid();
         let stock = usize::try_from(u64::from(columns).saturating_mul(u64::from(rows)))

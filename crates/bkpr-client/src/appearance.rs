@@ -66,9 +66,8 @@ fn derive_inks(
             }
         }
     }
-    let accent = evidence.palette.get(&4).copied().unwrap_or(foreground);
     let inactive = styles[Role::Border as usize].foreground;
-    let ink = inferred_face(accent, &[background, inactive], Intent::FocusedInk);
+    let ink = focus_ring_ink(evidence, background, inactive);
     let focused = &mut styles[Role::FocusedBorder as usize];
     focused.foreground = ink;
     focused.foreground_source = ColorSource::Rgb(ink);
@@ -77,6 +76,19 @@ fn derive_inks(
     let hovered = &mut styles[Role::HoverBorder as usize];
     hovered.foreground = hover_ink;
     hovered.foreground_source = ColorSource::Rgb(hover_ink);
+}
+
+const FOCUS_RING_ACCENT_PERCENT: u16 = 60;
+
+pub(crate) fn focus_ring_ink(
+    evidence: &ColorProbe,
+    background: [u8; 3],
+    inactive: [u8; 3],
+) -> [u8; 3] {
+    let fallback = evidence.foreground.unwrap_or(background);
+    let accent = evidence.palette.get(&4).copied().unwrap_or(fallback);
+    let subtle = blend(accent, background, FOCUS_RING_ACCENT_PERCENT);
+    inferred_face(subtle, &[background, inactive], Intent::FocusedInk)
 }
 
 fn markdown_ink(foreground: [u8; 3], background: [u8; 3], accent: [u8; 3]) -> [u8; 3] {
@@ -174,7 +186,8 @@ pub(crate) fn pane_emphasis_styles(
 ) -> [DecorationStyle; 2] {
     use bkpr_tui_framework::decoration::DecorationKind;
     let styles = theme_styles(host);
-    let focused = styles.base[Role::FocusedBorder as usize].foreground;
+    let inactive = styles.base[Role::Border as usize].foreground;
+    let focused = focus_ring_ink(host, pane.background, inactive);
     let hovered = styles.base[Role::HoverBorder as usize].foreground;
     let max = size.cell_width.saturating_mul(900).max(900);
     let focus_width = (size.cell_width.saturating_mul(360))
@@ -799,6 +812,40 @@ mod tests {
     }
 
     #[test]
+    fn focused_ring_blends_accent_toward_its_actual_background() {
+        let host = palette_probe([205, 214, 244], [30, 30, 46]);
+        let accent = host.palette[&4];
+        let mut theme = Theme::default();
+        update_theme(&mut theme, &host);
+        let focused = theme.style(Role::FocusedBorder);
+        let background = focused.background;
+        let (floor, _) = Intent::FocusedInk.bounds();
+        assert_ne!(focused.foreground, accent);
+        let separation = Metric::OkLab.measure(focused.foreground, background);
+        assert!(separation >= floor);
+        assert!(separation < Metric::OkLab.measure(accent, background));
+        let size = Size {
+            cols: 40,
+            rows: 10,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let pane = decoration_styles(&host, size).unwrap()[0];
+        let [focus_mark, hover_mark] = pane_emphasis_styles(&host, size, pane);
+        let mark = focus_mark.mark.unwrap();
+        assert_ne!(mark, accent);
+        assert_eq!(
+            mark,
+            focus_ring_ink(&host, pane.background, theme.style(Role::Border).foreground)
+        );
+        assert!(
+            Metric::OkLab.measure(mark, pane.background)
+                < Metric::OkLab.measure(accent, pane.background)
+        );
+        assert_ne!(mark, hover_mark.mark.unwrap());
+    }
+
+    #[test]
     fn inferred_faces_stay_distinct_across_light_and_dark_palette_extremes() {
         for (foreground, background) in [
             ([255; 3], [0; 3]),
@@ -1395,7 +1442,11 @@ mod tests {
             assert_eq!(focus.kind, DecorationKind::RecessedRim);
             assert_eq!(
                 focus.mark,
-                Some(theme.style(Role::FocusedBorder).foreground)
+                Some(focus_ring_ink(
+                    &host,
+                    pane.background,
+                    theme.style(Role::Border).foreground
+                ))
             );
             assert_eq!(hover.kind, DecorationKind::CornerBrackets);
             assert_eq!(hover.mark, Some(theme.style(Role::HoverBorder).foreground));

@@ -34,6 +34,7 @@ use termwiz::input::{InputEvent, InputParser, Modifiers, MouseButtons};
 /// frames before optional pane chrome claims slots.
 const NON_PANE_SCENE_IMAGE_RESERVE: usize = bkpr_tui_framework::MAX_SCENE_IMAGES / 4;
 const NON_PANE_SCENE_PLACEMENT_RESERVE: usize = bkpr_tui_framework::MAX_SCENE_PLACEMENTS / 4;
+const PANE_PLACEMENT_BASE: u32 = 0x10000;
 
 fn material_caption(frame: &Frame, rect: Rect, bottom: bool) -> Rect {
     let y = rect.y
@@ -3508,14 +3509,124 @@ impl App {
             kitty_graphics: self.colors.graphics.supported(),
         }
     }
-    fn pane_chrome_limits(&self, rects: &[(String, Rect)]) -> crate::chrome_graphics::PaneLimits {
+    #[allow(clippy::too_many_arguments)]
+    fn decorate_pane_chrome(
+        &self,
+        graphics: &crate::chrome_graphics::ChromeGraphics,
+        frame: &mut Frame,
+        rects: &[(String, Rect)],
+        chat_frame: Option<Rect>,
+        size: Size,
+        zoomed_rect: Option<Rect>,
+        hovered_pane: Option<&str>,
+        next_pane_graphics: &mut Vec<Rect>,
+    ) {
+        let frame_states = rects
+            .iter()
+            .map(|(id, rect)| (Some(id.as_str()), *rect))
+            .chain(chat_frame.map(|rect| (None, rect)));
+        next_pane_graphics.clear();
+        let sidebar_width = self.screen_geometry(size).0.width;
+        let zoom_body = zoomed_rect.map(|rect| self.pane_content(rect));
+        let pane_limits = self.pane_chrome_limits(rects, size);
+        let mut used_edge = false;
+        let mut used_native = false;
+        let mut base_ok = true;
+        for (index, (_, rect)) in frame_states.clone().enumerate() {
+            let raised = Some(rect) == zoomed_rect;
+            let exclusions: &[Rect] = if raised { zoom_body.as_slice() } else { &[] };
+            let base = PANE_PLACEMENT_BASE + index as u32 * 128;
+            let decorated = if raised {
+                graphics.decorate_raised_pane(frame, rect, index, base, exclusions)
+            } else {
+                let edge = rect.x == sidebar_width;
+                let placed = graphics.place_pane_base(
+                    frame,
+                    rect,
+                    index,
+                    base,
+                    crate::chrome_graphics::PaneBase {
+                        transparent_left_gutter: edge,
+                        exclusions,
+                        limits: pane_limits,
+                    },
+                );
+                if placed {
+                    if edge {
+                        used_edge = true;
+                    } else {
+                        used_native = true;
+                    }
+                }
+                placed
+            };
+            if !decorated {
+                base_ok = false;
+                break;
+            }
+            next_pane_graphics.push(rect);
+        }
+        let mut overlay_ok = base_ok;
+        if base_ok {
+            for chrome in [
+                bkpr_tui_framework::window::PaneChrome::Focused,
+                bkpr_tui_framework::window::PaneChrome::Hovered,
+            ] {
+                for (index, (pane_id, rect)) in frame_states.clone().enumerate() {
+                    if Some(rect) == zoomed_rect || !next_pane_graphics.contains(&rect) {
+                        continue;
+                    }
+                    let wanted = crate::controller::pane_chrome(
+                        pane_id,
+                        self.state.focused.as_deref(),
+                        hovered_pane,
+                    );
+                    if wanted != chrome {
+                        continue;
+                    }
+                    let content = self.pane_content(rect);
+                    let base = PANE_PLACEMENT_BASE + index as u32 * 128 + 64;
+                    if !graphics.place_pane_overlay(
+                        frame,
+                        rect,
+                        index,
+                        base,
+                        crate::chrome_graphics::PaneOverlay {
+                            chrome,
+                            exclusions: std::slice::from_ref(&content),
+                            limits: pane_limits,
+                        },
+                    ) {
+                        overlay_ok = false;
+                        break;
+                    }
+                }
+                if !overlay_ok {
+                    break;
+                }
+            }
+        }
+        if !overlay_ok {
+            frame.images.clear();
+            frame.placements.clear();
+            next_pane_graphics.clear();
+        } else if used_edge || used_native {
+            graphics.retain_pane_materials(frame, pane_limits.images, used_edge);
+        }
+    }
+
+    fn pane_chrome_limits(
+        &self,
+        rects: &[(String, Rect)],
+        viewport: Size,
+    ) -> crate::chrome_graphics::PaneLimits {
         let mut pane_images = 0_usize;
         let mut pane_placements = 0_usize;
         for (id, _) in rects {
             if let Some(frame) = self.views.get(id).and_then(|view| view.frame.as_ref()) {
                 pane_images = pane_images.saturating_add(frame.images.len());
-                pane_placements =
-                    pane_placements.saturating_add(bkpr_tui_framework::placement_budget(frame));
+                pane_placements = pane_placements
+                    .saturating_add(bkpr_tui_framework::placement_budget(frame, viewport));
             }
             if let Some(view) = self.graphical_scene(id) {
                 let (images, placements) = view.retained_budget();
@@ -6780,6 +6891,22 @@ impl App {
             let route = self
                 .overlays
                 .route_pointer(mouse.x, mouse.y, phase, event_button);
+            let inside_sidebar = mouse.x < self.screen_geometry(size).0.width;
+            let over_popover = matches!(
+                &route,
+                PointerRoute::Target {
+                    id: crate::popover::SURFACE_ID,
+                    ..
+                }
+            ) && self
+                .overlays
+                .layer(crate::popover::SURFACE_ID)
+                .is_some_and(|layer| layer.placement.outer.contains(mouse.x, mouse.y));
+            let preserves_tree_pointer =
+                over_popover || (inside_sidebar && matches!(&route, PointerRoute::Pass));
+            if !preserves_tree_pointer {
+                self.clear_tree_pointer();
+            }
             let in_modal = matches!(
                 route,
                 PointerRoute::Target {
@@ -6798,7 +6925,6 @@ impl App {
                     self.choose_clipboard(choice)?;
                 }
                 if in_modal {
-                    self.clear_tree_pointer();
                     return Ok(());
                 }
             } else if self.role_prompt().is_some() {
@@ -6813,7 +6939,6 @@ impl App {
                     self.decide_role(approve);
                 }
                 if in_modal {
-                    self.clear_tree_pointer();
                     return Ok(());
                 }
             }
@@ -6850,7 +6975,6 @@ impl App {
                     self.choose_form(choice, size);
                 }
                 if in_modal {
-                    self.clear_tree_pointer();
                     return Ok(());
                 }
             }
@@ -6894,7 +7018,6 @@ impl App {
                 self.schedule_path_completion()?;
             }
             if handled_completion {
-                self.clear_tree_pointer();
                 return Ok(());
             }
             if primary_release
@@ -6913,28 +7036,11 @@ impl App {
                 self.recovery.cancel_button_press();
                 self.chat.cancel_editor_press();
             }
-            let inside_sidebar = mouse.x < self.screen_geometry(size).0.width;
-            let over_popover = matches!(
-                &route,
-                PointerRoute::Target {
-                    id: crate::popover::SURFACE_ID,
-                    ..
-                }
-            ) && self
-                .overlays
-                .layer(crate::popover::SURFACE_ID)
-                .is_some_and(|layer| layer.placement.outer.contains(mouse.x, mouse.y));
-            let preserves_tree_pointer =
-                over_popover || (inside_sidebar && matches!(&route, PointerRoute::Pass));
-            if !preserves_tree_pointer {
-                self.clear_tree_pointer();
-            }
             match route {
                 PointerRoute::Target {
                     id: crate::usage::SURFACE_ID,
                     ..
                 } => {
-                    self.clear_tree_pointer();
                     if let Some(layout) = self.usage_layout(size) {
                         match event_button {
                             MouseButton::WheelUp => {
@@ -7135,6 +7241,18 @@ impl App {
             }
         }
         if matches!(&captured, Some(PointerCapture::Ui)) && !wheel {
+            let inside_sidebar = mouse.x < self.screen_geometry(size).0.width;
+            if inside_sidebar {
+                let target = workspace_hits
+                    .iter()
+                    .find(|(_, row)| *row == mouse.y)
+                    .map(|(target, _)| target);
+                let mut tree = self.tree.lock().unwrap();
+                tree.pointer_row = Some(mouse.y);
+                tree.hover(target);
+            } else {
+                self.clear_tree_pointer();
+            }
             if event_button == MouseButton::Left && action == MouseAction::Release {
                 self.chat
                     .update_button_pointer(chat_target.then_some(point));
@@ -8307,105 +8425,17 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             graphics.set_enabled(app.chrome_graphics_enabled);
             graphics.prepare_tree_guides(&theme);
             graphics.prepare(ui_colors, size, &marker_sources);
-            let frame_states = rects
-                .iter()
-                .map(|(id, rect)| (Some(id.as_str()), *rect))
-                .chain(chat_frame.map(|rect| (None, rect)));
-            graphics.prepare_panes(size, frame_states.clone().map(|(_, rect)| rect));
-            let pane_placement_base = 0x10000;
-            next_pane_graphics.clear();
-            let sidebar_width = app.screen_geometry(size).0.width;
-            let zoom_body = zoomed_rect.map(|rect| app.pane_content(rect));
-            let pane_limits = app.pane_chrome_limits(rects);
-            let mut used_edge = false;
-            let mut used_native = false;
-            for (index, (_, rect)) in frame_states.clone().enumerate() {
-                let raised = Some(rect) == zoomed_rect;
-                let exclusions: &[Rect] = if raised { zoom_body.as_slice() } else { &[] };
-                let base = pane_placement_base + index as u32 * 128;
-                let decorated = if raised {
-                    graphics.decorate_raised_pane(
-                        &mut chrome_surface.frame,
-                        rect,
-                        index,
-                        base,
-                        exclusions,
-                    )
-                } else {
-                    let edge = rect.x == sidebar_width;
-                    let placed = graphics.place_pane_base(
-                        &mut chrome_surface.frame,
-                        rect,
-                        index,
-                        base,
-                        crate::chrome_graphics::PaneBase {
-                            transparent_left_gutter: edge,
-                            exclusions,
-                            limits: pane_limits,
-                        },
-                    );
-                    if placed {
-                        if edge {
-                            used_edge = true;
-                        } else {
-                            used_native = true;
-                        }
-                    }
-                    placed
-                };
-                if decorated {
-                    next_pane_graphics.push(rect);
-                }
-            }
-            let mut overlay_ok = true;
-            for chrome in [
-                bkpr_tui_framework::window::PaneChrome::Focused,
-                bkpr_tui_framework::window::PaneChrome::Hovered,
-            ] {
-                for (index, (pane_id, rect)) in frame_states.clone().enumerate() {
-                    if Some(rect) == zoomed_rect || !next_pane_graphics.contains(&rect) {
-                        continue;
-                    }
-                    let wanted = crate::controller::pane_chrome(
-                        pane_id,
-                        app.state.focused.as_deref(),
-                        hovered_pane,
-                    );
-                    if wanted != chrome {
-                        continue;
-                    }
-                    let content = app.pane_content(rect);
-                    let base = pane_placement_base + index as u32 * 128 + 64;
-                    if !graphics.place_pane_overlay(
-                        &mut chrome_surface.frame,
-                        rect,
-                        index,
-                        base,
-                        crate::chrome_graphics::PaneOverlay {
-                            chrome,
-                            exclusions: std::slice::from_ref(&content),
-                            limits: pane_limits,
-                        },
-                    ) {
-                        overlay_ok = false;
-                        break;
-                    }
-                }
-                if !overlay_ok {
-                    break;
-                }
-            }
-            if !overlay_ok {
-                chrome_surface.frame.images.clear();
-                chrome_surface.frame.placements.clear();
-                next_pane_graphics.clear();
-            } else if used_edge || used_native {
-                graphics.retain_pane_materials(
-                    &mut chrome_surface.frame,
-                    pane_limits.images,
-                    used_edge,
-                );
-            }
+            graphics.prepare_panes(size, rects.iter().map(|(_, rect)| *rect).chain(chat_frame));
+            app.decorate_pane_chrome(
+                &graphics,
+                &mut chrome_surface.frame,
+                rects,
+                chat_frame,
+                size,
+                zoomed_rect,
+                hovered_pane,
+                &mut next_pane_graphics,
+            );
             if pane_graphics != next_pane_graphics {
                 std::mem::swap(&mut pane_graphics, &mut next_pane_graphics);
                 // Readiness is display-list data, not destructive glyph edits.
@@ -9254,7 +9284,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     &mut chrome_surface.frame,
                     chat_rect,
                     app.chat.inlays(),
-                    pane_placement_base + (rects.len() as u32 + 1) * 128,
+                    PANE_PLACEMENT_BASE + (rects.len() as u32 + 1) * 128,
                     app.chat.decoration_cutouts(),
                 );
                 app.chat.set_graphical_inlays(ready, &chat_theme);
@@ -10151,14 +10181,81 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
                 let scene = Scene { size, surfaces };
                 graphics.register_uploads(&mut terminal);
-                renderer.render_with_cell_artwork(
+                if let Err(error) = renderer.render_with_cell_artwork(
                     &mut out,
                     &scene,
                     &app.colors,
                     &mut terminal,
                     Some(&tree_artwork),
                     chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
-                )?;
+                ) {
+                    if error.to_string() == bkpr_tui_framework::SCENE_RESOURCE_LIMIT_ERROR
+                        && !pane_graphics.is_empty()
+                    {
+                        drop(scene);
+                        chrome_surface.frame.images.clear();
+                        chrome_surface.frame.placements.clear();
+                        pane_graphics.clear();
+                        next_pane_graphics.clear();
+                        let tree = shared_tree.lock().unwrap();
+                        let popup_blocked = consent_open
+                            || app.state.form.is_some()
+                            || app.state.prefix
+                            || app.picker_open()
+                            || app.sidebar_menu.is_some()
+                            || app.search_open()
+                            || app.usage.focused;
+                        let popup = crate::controller::tree_popup_target(&tree, popup_blocked)
+                            .map(|target| (target, popover_theme.background(Role::Panel, false)));
+                        let hovered_pane = crate::controller::hovered_visible_pane(
+                            tree.hover.as_ref(),
+                            active_owner,
+                            rects,
+                        );
+                        crate::controller::tree_chrome(
+                            &mut chrome_surface,
+                            crate::controller::TreeChromeContext {
+                                native: crate::controller::ChromeContext {
+                                    size,
+                                    state: &app.state,
+                                    rects,
+                                    chat_frame,
+                                    pane_graphics: &pane_graphics,
+                                    guide_rows,
+                                    hovered_pane,
+                                },
+                                tree: &tree,
+                                active: active_owner,
+                                popup,
+                            },
+                            &mut chrome_projects,
+                            &mut working_titles,
+                        );
+                        crate::controller::theme_tree_chrome(
+                            &mut chrome_surface,
+                            &theme,
+                            crate::controller::TreeChromeContext {
+                                native: crate::controller::ChromeContext {
+                                    size,
+                                    state: &app.state,
+                                    rects,
+                                    chat_frame,
+                                    pane_graphics: &pane_graphics,
+                                    guide_rows,
+                                    hovered_pane,
+                                },
+                                tree: &tree,
+                                active: active_owner,
+                                popup,
+                            },
+                            &project_palette,
+                            &chrome_projects,
+                            (&mut chrome_foregrounds, &mut guide_projection),
+                        );
+                        continue;
+                    }
+                    return Err(error);
+                }
                 for graphical in app.graphical_views.values() {
                     graphical.submitted.set(None);
                 }
@@ -18334,22 +18431,30 @@ pub(super) mod tests {
             }],
         }
         .hit_map();
+        let send_packet =
+            |parser: &mut InputParser, demux: &mut ReplyDemux, app: &mut App, packet: &str| {
+                for event in decode_input(parser, demux.feed(packet.as_bytes()), false) {
+                    let ClientEvent::Mouse {
+                        event,
+                        button,
+                        action,
+                    } = event
+                    else {
+                        panic!("expected decoded SGR mouse event");
+                    };
+                    app.mouse(event, Some((button, action)), size, &[], &tree_hits, &hits)
+                        .unwrap();
+                }
+            };
         let mut parser = InputParser::new();
         let mut demux = ReplyDemux::default();
         let mut motion = |app: &mut App, x: u16, y: u16| {
-            let packet = format!("\x1b[<35;{};{}M", x + 1, y + 1);
-            for event in decode_input(&mut parser, demux.feed(packet.as_bytes()), false) {
-                let ClientEvent::Mouse {
-                    event,
-                    button,
-                    action,
-                } = event
-                else {
-                    panic!("expected decoded SGR mouse motion event");
-                };
-                app.mouse(event, Some((button, action)), size, &[], &tree_hits, &hits)
-                    .unwrap();
-            }
+            send_packet(
+                &mut parser,
+                &mut demux,
+                app,
+                &format!("\x1b[<35;{};{}M", x + 1, y + 1),
+            );
         };
         let focused = app.state.focused.clone();
         let views = app.views.len();
@@ -18459,31 +18564,25 @@ pub(super) mod tests {
         {
             let mut popup_parser = InputParser::new();
             let mut popup_demux = ReplyDemux::default();
-            let mut send = |app: &mut App, packet: &str| {
-                for event in decode_input(
-                    &mut popup_parser,
-                    popup_demux.feed(packet.as_bytes()),
-                    false,
-                ) {
-                    let ClientEvent::Mouse {
-                        event,
-                        button,
-                        action,
-                    } = event
-                    else {
-                        panic!("expected decoded SGR mouse event");
-                    };
-                    app.mouse(event, Some((button, action)), size, &[], &tree_hits, &hits)
-                        .unwrap();
-                }
-            };
-            send(
+            send_packet(
+                &mut popup_parser,
+                &mut popup_demux,
                 &mut app,
                 &format!("\x1b[<0;{};{}M", popup.x + 3, popup.y + 2),
             );
-            send(&mut app, &format!("\x1b[<32;{};2M", width + 6));
+            send_packet(
+                &mut popup_parser,
+                &mut popup_demux,
+                &mut app,
+                &format!("\x1b[<32;{};2M", width + 6),
+            );
             assert!(app.tree.lock().unwrap().hover.is_none());
-            send(&mut app, &format!("\x1b[<0;{};2m", width + 6));
+            send_packet(
+                &mut popup_parser,
+                &mut popup_demux,
+                &mut app,
+                &format!("\x1b[<0;{};2m", width + 6),
+            );
         }
         assert!(app.tree.lock().unwrap().hover.is_none());
         motion(&mut app, 3, pane_row);
@@ -18517,28 +18616,21 @@ pub(super) mod tests {
             let mut drag_parser = InputParser::new();
             let mut drag_demux = ReplyDemux::default();
             let mut send = |app: &mut App, packet: &str| {
-                for event in
-                    decode_input(&mut drag_parser, drag_demux.feed(packet.as_bytes()), false)
-                {
-                    let ClientEvent::Mouse {
-                        event,
-                        button,
-                        action,
-                    } = event
-                    else {
-                        panic!("expected decoded SGR mouse event");
-                    };
-                    app.mouse(event, Some((button, action)), size, &[], &tree_hits, &hits)
-                        .unwrap();
-                }
+                send_packet(&mut drag_parser, &mut drag_demux, app, packet);
             };
             send(&mut app, &format!("\x1b[<0;4;{}M", pane_row + 1));
             assert!(matches!(app.pointer_capture, Some(PointerCapture::Ui)));
             send(&mut app, &format!("\x1b[<32;{};2M", width + 6));
             assert!(app.tree.lock().unwrap().hover.is_none());
             send(&mut app, &format!("\x1b[<0;{};2m", width + 6));
+            send(&mut app, &format!("\x1b[<0;4;{}M", pane_row + 1));
+            send(&mut app, &format!("\x1b[<32;4;{}M", other_row + 1));
+            assert_eq!(app.tree.lock().unwrap().hover, Some(other_target.clone()));
+            send(&mut app, &format!("\x1b[<0;4;{}m", other_row + 1));
+            assert_eq!(app.tree.lock().unwrap().hover, Some(other_target.clone()));
+            assert!(app.session_action.is_none());
         }
-        assert!(app.tree.lock().unwrap().hover.is_none());
+        assert_eq!(app.tree.lock().unwrap().hover, Some(other_target.clone()));
         assert_eq!(app.state.focused.as_deref(), Some("focused-pane"));
         motion(&mut app, 3, pane_row);
         assert!(app.tree.lock().unwrap().hover.is_some());
@@ -18567,7 +18659,11 @@ pub(super) mod tests {
         let full_images = bkpr_tui_framework::MAX_SCENE_IMAGES - NON_PANE_SCENE_IMAGE_RESERVE;
         let full_placements =
             bkpr_tui_framework::MAX_SCENE_PLACEMENTS - NON_PANE_SCENE_PLACEMENT_RESERVE;
-        let limits = app.pane_chrome_limits(&rects);
+        let viewport = Size {
+            cols: 3000,
+            ..size()
+        };
+        let limits = app.pane_chrome_limits(&rects, viewport);
         assert_eq!(limits.images, full_images);
         assert_eq!(limits.placements, full_placements);
         {
@@ -18609,7 +18705,7 @@ pub(super) mod tests {
                 });
             }
         }
-        let limits = app.pane_chrome_limits(&rects);
+        let limits = app.pane_chrome_limits(&rects, viewport);
         assert_eq!(limits.images, full_images - 500);
         assert_eq!(limits.placements, full_placements - 3002);
         {
@@ -18651,9 +18747,171 @@ pub(super) mod tests {
                 });
             }
         }
-        let limits = app.pane_chrome_limits(&rects);
+        let limits = app.pane_chrome_limits(&rects, viewport);
         assert_eq!(limits.images, 0);
         assert_eq!(limits.placements, 0);
+    }
+
+    #[test]
+    fn pane_chrome_limits_follow_projected_viewport_scale() {
+        let (mut app, _) = fixture();
+        attach_fixture(&mut app);
+        let rects = vec![(
+            "focused-pane".to_owned(),
+            Rect {
+                x: 4,
+                y: 0,
+                width: 40,
+                height: 10,
+            },
+        )];
+        app.views
+            .get_mut("focused-pane")
+            .unwrap()
+            .frame
+            .as_mut()
+            .unwrap()
+            .placements
+            .push(Placement {
+                image_id: 1,
+                generation: 1,
+                placement_id: 1,
+                col: 0,
+                row: 0,
+                offset_x: 0,
+                offset_y: 0,
+                width: 5_001,
+                height: 1,
+                source_x: 0,
+                source_y: 0,
+                source_width: 1,
+                source_height: 1,
+                layer: ImageLayer::BelowText,
+                z: 0,
+            });
+        let host = Size {
+            cols: 800,
+            rows: 24,
+            cell_width: 16,
+            cell_height: 32,
+        };
+        let limits = app.pane_chrome_limits(&rects, host);
+        assert_eq!(
+            limits.placements,
+            bkpr_tui_framework::MAX_SCENE_PLACEMENTS - NON_PANE_SCENE_PLACEMENT_RESERVE - 2
+        );
+    }
+
+    #[test]
+    fn pane_chrome_base_budget_failure_rolls_back_the_whole_pane_group() {
+        let (mut app, _) = fixture();
+        attach_fixture(&mut app);
+        attach_named_fixture(&mut app, "other-pane", "other-view");
+        app.state.focused = Some("focused-pane".into());
+        let size = size();
+        let rects = vec![
+            (
+                "focused-pane".to_owned(),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 35,
+                    height: 10,
+                },
+            ),
+            (
+                "other-pane".to_owned(),
+                Rect {
+                    x: 40,
+                    y: 0,
+                    width: 35,
+                    height: 10,
+                },
+            ),
+        ];
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        host.palette.insert(4, [137, 180, 250]);
+        host.palette.insert(6, [148, 226, 213]);
+        let mut graphics = crate::chrome_graphics::ChromeGraphics::new(None).unwrap();
+        graphics.prepare(&host, size, &[]);
+        graphics.prepare_panes(size, rects.iter().map(|(_, rect)| *rect));
+        let mut poll = libc::pollfd {
+            fd: graphics.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(graphics.drain().unwrap());
+        let base_cost = |index: usize, rect: Rect| {
+            let mut probe = blank(size);
+            let placed = graphics.place_pane_base(
+                &mut probe,
+                rect,
+                index,
+                PANE_PLACEMENT_BASE + index as u32 * 128,
+                crate::chrome_graphics::PaneBase {
+                    transparent_left_gutter: false,
+                    exclusions: &[],
+                    limits: crate::chrome_graphics::PaneLimits {
+                        images: usize::MAX,
+                        placements: usize::MAX,
+                    },
+                },
+            );
+            assert!(placed);
+            probe.placements.len()
+        };
+        let needed = base_cost(0, rects[0].1) + base_cost(1, rects[1].1) - 1;
+        let available = bkpr_tui_framework::MAX_SCENE_PLACEMENTS - NON_PANE_SCENE_PLACEMENT_RESERVE;
+        let placeholders = available.checked_sub(needed).expect("fixture budget fits");
+        let frame = app
+            .views
+            .get_mut("focused-pane")
+            .unwrap()
+            .frame
+            .as_mut()
+            .unwrap();
+        for placement_id in 1..=placeholders as u32 {
+            frame.placements.push(Placement {
+                image_id: 1,
+                generation: 1,
+                placement_id,
+                col: 0,
+                row: 0,
+                offset_x: 0,
+                offset_y: 0,
+                width: 1,
+                height: 1,
+                source_x: 0,
+                source_y: 0,
+                source_width: 1,
+                source_height: 1,
+                layer: ImageLayer::BelowText,
+                z: 0,
+            });
+        }
+        let mut chrome = blank(size);
+        let mut next = Vec::new();
+        app.decorate_pane_chrome(
+            &graphics,
+            &mut chrome,
+            &rects,
+            None,
+            size,
+            None,
+            None,
+            &mut next,
+        );
+        assert!(next.is_empty());
+        assert!(chrome.images.is_empty());
+        assert!(chrome.placements.is_empty());
     }
 
     include!("diagnostic_tests.rs");

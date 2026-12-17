@@ -2567,7 +2567,7 @@ mod tests {
         let corner = usize::from(outer.x);
         paint(&mut surface, &[(pane, outer)], None, &[]);
         let native = surface.frame.rows[0].cells[corner].clone();
-        assert_eq!(native.text, "┏");
+        assert_eq!(native.text, "╭");
         paint(&mut surface, &[], Some(outer), &[]);
         assert_eq!(surface.frame.rows[0].cells[corner], native);
         paint(&mut surface, &[], Some(outer), &[outer]);
@@ -5684,7 +5684,7 @@ mod tests {
             ("┓".into(), hover_ink)
         );
         assert_eq!(cell(&surface, b.x + 5, b.y), ("─".into(), border_ink));
-        assert_eq!(cell(&surface, a.x, a.y), ("┏".into(), focus_ink));
+        assert_eq!(cell(&surface, a.x, a.y), ("╭".into(), focus_ink));
         let row = hovered_hits
             .iter()
             .find(|(target, _)| {

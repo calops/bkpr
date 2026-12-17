@@ -1407,17 +1407,20 @@ Pending or ambiguous submissions cannot be unsent; cancellation remains blocked.
 Focused overlays faint the underlying text without changing canonical pane
 styles or images. Passive cards and the key guide never take keyboard focus.
 
-Hovering or keyboard-selecting sidebar items opens passive, scrollable metadata.
-Hovering a visible pane row also highlights that pane with corner brackets and a
-one-cell hover-ink link bar on the sidebar row. This highlight is passive: it
-never changes focus, input routing, pointer capture, hit regions or the logical
-cursor, and it never attaches hidden views or queries the backend. The focused
-pane keeps its full outline or accent rim and wins when it is also hovered;
-hover only colors the four corners of a secondary pane. Rows for hidden panes
-or panes in other workspaces open their metadata card without a pane highlight.
-Hovering a pane row keeps that pane highlighted while the pointer remains on
-the row or inside its open metadata popup; moving to another row or overlay, or
-leaving the sidebar, updates or clears the highlight.
+Hovering or keyboard-selecting sidebar terminal-pane items opens passive,
+scrollable metadata. Hovering a visible pane row also highlights that pane with
+corner brackets and a one-cell hover-ink link bar on the sidebar row. This
+highlight is passive: it never changes focus, input routing, pointer capture,
+hit regions or the logical cursor, and it never attaches hidden views or
+queries the backend. The focused pane keeps its full rounded outline or accent
+rim, using its accent hue blended toward the actual frame background, and wins
+when it is also hovered; hover only colors the four corners of a secondary
+pane. Rows for hidden terminal panes or terminal panes in other
+workspaces open their metadata card without a pane highlight; graphical pane
+rows have no metadata card. Hovering a pane row keeps that pane highlighted
+while the pointer remains on the row or inside its open metadata popup; moving
+to another row or overlay, keyboard navigation, or leaving the sidebar updates
+or clears the highlight.
 Clicking an item keeps its popup open, and you can move the pointer into the
 popup without closing it. Leaving the sidebar with Escape or Ctrl-Space closes
 the popup. Rows preserve status, repository and worktree details, semantic colors,
@@ -1474,16 +1477,16 @@ and semantic status/count colors retain their own styling.
 
 `Ctrl-b g` switches decorative chrome between fancy and rounded text rendering.
 Plain pane borders use a subdued ink and join at split intersections. The
-focused pane keeps its accent outline and corner brackets without junctions; a
-hovered secondary pane shows only hover-ink corner brackets and a link bar on
-its sidebar row. Plain hints stay inside the sidebar, and pane titles are shown
+focused pane keeps a rounded accent outline without junctions; a hovered
+secondary pane shows only hover-ink heavy corner brackets and a link bar on its
+sidebar row. Plain hints stay inside the sidebar, and pane titles are shown
 in the sidebar rather than on the frame. Fancy panes reserve one extra column on
 each side of terminal content where there's room. Switching to plain chrome
 gives those columns back to the pane. Unzoomed fancy pane frames carry the same
-focus and hover hierarchy: focused panes show an opaque accent rim, hovered
-secondary panes show opaque hover-ink corner brackets, and both marks sit in
-the frame band outside native content so application backgrounds cannot hide
-them. A zoomed pane keeps its raised material instead. This preference does not
+focus and hover hierarchy: focused panes show an opaque accent rim blended
+toward the pane background, hovered secondary panes show opaque hover-ink
+corner brackets, and both marks sit in the frame band outside native content so
+application backgrounds cannot hide them. A zoomed pane keeps its raised material instead. This preference does not
 disable application-owned graphics.
 Enabled buttons highlight on hover and activate on a matching primary press and
 release. Plain buttons use brackets; fancy buttons have a raised edge

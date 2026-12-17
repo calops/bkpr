@@ -518,6 +518,46 @@ impl ChromeGraphics {
         self.0.decorate_joined(frame, base, exclusions)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn place_pane_material(
+        &self,
+        frame: &mut Frame,
+        rect: Rect,
+        index: usize,
+        placement_base: u32,
+        style: DecorationStyle,
+        exclusions: &[Rect],
+        limits: PaneLimits,
+    ) -> bool {
+        if self.3.workspace.rects.get(index) != Some(&rect) {
+            return false;
+        }
+        let Some(key) = self.0.decoration_key(style) else {
+            return false;
+        };
+        if !frame.images.iter().any(|image| image.key() == key)
+            && frame.images.len() >= limits.images
+        {
+            return false;
+        }
+        let saved_images = frame.images.len();
+        let saved_placements = frame.placements.len();
+        let placed =
+            self.3
+                .workspace
+                .place(&self.0, frame, index, placement_base, style, exclusions);
+        if !placed
+            || frame.images.len() > limits.images
+            || frame.placements.len() > limits.placements
+            || frame.placements.len() == saved_placements
+        {
+            frame.images.truncate(saved_images);
+            frame.placements.truncate(saved_placements);
+            return false;
+        }
+        true
+    }
+
     /// Paint the cached workspace pane's base frame and split clip.
     pub(crate) fn place_pane_base(
         &self,
@@ -530,42 +570,20 @@ impl ChromeGraphics {
         let Some(styles) = self.1.as_ref() else {
             return false;
         };
-        if self.3.workspace.rects.get(index) != Some(&rect) {
-            return false;
-        }
         let style = if base.transparent_left_gutter {
             styles[SIDEBAR_EDGE_PANE]
         } else {
             styles[NATIVE_PANE]
         };
-        let Some(key) = self.0.decoration_key(style) else {
-            return false;
-        };
-        if !frame.images.iter().any(|image| image.key() == key)
-            && frame.images.len() >= base.limits.images
-        {
-            return false;
-        }
-        let saved_images = frame.images.len();
-        let saved_placements = frame.placements.len();
-        let placed = self.3.workspace.place(
-            &self.0,
+        self.place_pane_material(
             frame,
+            rect,
             index,
             placement_base,
             style,
             base.exclusions,
-        );
-        if !placed
-            || frame.images.len() > base.limits.images
-            || frame.placements.len() > base.limits.placements
-            || frame.placements.len() == saved_placements
-        {
-            frame.images.truncate(saved_images);
-            frame.placements.truncate(saved_placements);
-            return false;
-        }
-        true
+            base.limits,
+        )
     }
 
     /// Paint the focused or hovered mark overlay above the base pane frame.
@@ -586,37 +604,15 @@ impl ChromeGraphics {
             PaneChrome::Focused => styles[FOCUS_PANE],
             PaneChrome::Hovered => styles[HOVER_PANE],
         };
-        if self.3.workspace.rects.get(index) != Some(&rect) {
-            return false;
-        }
-        let Some(key) = self.0.decoration_key(style) else {
-            return false;
-        };
-        if !frame.images.iter().any(|image| image.key() == key)
-            && frame.images.len() >= overlay.limits.images
-        {
-            return false;
-        }
-        let saved_images = frame.images.len();
-        let saved_placements = frame.placements.len();
-        let placed = self.3.workspace.place(
-            &self.0,
+        self.place_pane_material(
             frame,
+            rect,
             index,
             placement_base,
             style,
             overlay.exclusions,
-        );
-        if !placed
-            || frame.images.len() > overlay.limits.images
-            || frame.placements.len() > overlay.limits.placements
-            || frame.placements.len() == saved_placements
-        {
-            frame.images.truncate(saved_images);
-            frame.placements.truncate(saved_placements);
-            return false;
-        }
-        true
+            overlay.limits,
+        )
     }
 
     /// Retain inactive pane variants within the remaining image budget.
@@ -1102,11 +1098,11 @@ mod tests {
         assert_eq!(focused.kind, DecorationKind::RecessedRim);
         assert_eq!(
             focused.mark,
-            Some(
-                theme
-                    .style(bkpr_tui_framework::Role::FocusedBorder)
-                    .foreground
-            )
+            Some(crate::appearance::focus_ring_ink(
+                &host,
+                normal.background,
+                theme.style(bkpr_tui_framework::Role::Border).foreground
+            ))
         );
         assert_eq!(hovered.kind, DecorationKind::CornerBrackets);
         assert_eq!(

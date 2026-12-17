@@ -328,8 +328,9 @@ fn retained_budget_covers_stock_and_current_tiles() {
     assert!(tiles > 0);
     let mut view = View::new(fit);
     assert_eq!(view.retained_budget(), (tiles, tiles));
-    let extra = tiles + 2;
-    for id in 1..=extra {
+    let extra_images = tiles + 2;
+    let extra_placements = tiles + 3;
+    for id in 1..=extra_images {
         view.frame.images.push(Arc::new(Image {
             id: id as u32,
             generation: 1,
@@ -339,8 +340,10 @@ fn retained_budget_covers_stock_and_current_tiles() {
             pixels: vec![0, 0, 0, 255],
             source: None,
         }));
+    }
+    for id in 1..=extra_placements {
         view.frame.placements.push(Placement {
-            image_id: id as u32,
+            image_id: 1,
             generation: 1,
             placement_id: id as u32,
             col: 0,
@@ -357,5 +360,5 @@ fn retained_budget_covers_stock_and_current_tiles() {
             z: -1,
         });
     }
-    assert_eq!(view.retained_budget(), (extra, extra));
+    assert_eq!(view.retained_budget(), (extra_images, extra_placements));
 }

@@ -323,6 +323,23 @@ fn changing_one_placement_only_retires_that_placement() {
     let first_id = physical_id("1");
     let second_id = physical_id("2");
     frame.placements[1].image_id = 3;
+    frame.placements.push(Placement {
+        image_id: 3,
+        generation: 1,
+        placement_id: 3,
+        col: 2,
+        row: 0,
+        offset_x: 0,
+        offset_y: 0,
+        width: 8,
+        height: 16,
+        source_x: 0,
+        source_y: 0,
+        source_width: 1,
+        source_height: 1,
+        layer: ImageLayer::BelowText,
+        z: 0,
+    });
     let mut second = Vec::new();
     draw(
         &mut second,
@@ -341,7 +358,36 @@ fn changing_one_placement_only_retires_that_placement() {
     assert!(text.contains(",p=2,"));
     terminal.feed(&second).unwrap();
     let snapshot = terminal.snapshot().unwrap();
-    assert_eq!(snapshot.placements.len(), 2);
+    assert_eq!(snapshot.placements.len(), 3);
+    assert_eq!(snapshot.images.len(), 2);
+    let shared = snapshot
+        .placements
+        .iter()
+        .find(|placement| placement.col == 1)
+        .unwrap()
+        .image_id;
+    for (col, rgba) in [
+        (0, [255, 0, 0, 255]),
+        (1, [0, 0, 255, 255]),
+        (2, [0, 0, 255, 255]),
+    ] {
+        let placement = snapshot
+            .placements
+            .iter()
+            .find(|placement| placement.col == col)
+            .unwrap();
+        let image = snapshot
+            .images
+            .iter()
+            .find(|image| {
+                image.id == placement.image_id && image.generation == placement.generation
+            })
+            .unwrap();
+        assert_eq!(image.pixels[..4], rgba);
+        if col == 2 {
+            assert_eq!(placement.image_id, shared);
+        }
+    }
 }
 
 fn consent() -> Consent {
