@@ -536,7 +536,7 @@ impl ChromeGraphics {
         sections: &[(Rect, Rect, Option<u8>)],
         base: u32,
         selection: &[bkpr_protocol::SelectionSpan],
-        row_highlights: [Option<Rect>; 2],
+        row_backgrounds: impl IntoIterator<Item = Rect>,
     ) -> u8 {
         let Some(styles) = self.1.as_ref().filter(|_| self.0.is_enabled()) else {
             return 0;
@@ -552,7 +552,7 @@ impl ChromeGraphics {
         // These terminal backgrounds must remain visible beneath their text.
         let cutouts = &mut self.3.chat_cutouts;
         cutouts.clear();
-        cutouts.extend(row_highlights.into_iter().flatten().map(|rect| Rect {
+        cutouts.extend(row_backgrounds.into_iter().map(|rect| Rect {
             x: origin.x + rect.x,
             y: origin.y + rect.y,
             ..rect
@@ -1217,7 +1217,7 @@ mod tests {
         let mut sections = split.map(|rect| (rect, crate::controller::content(rect), None));
         let mut chat = bkpr_tui_framework::graphics_frame(size);
         assert_eq!(
-            chrome.decorate_chat_panes(&mut chat, origin, &sections, 1, &[], [None; 2]),
+            chrome.decorate_chat_panes(&mut chat, origin, &sections, 1, &[], []),
             0b111
         );
         let mut native = bkpr_tui_framework::graphics_frame(size);
@@ -1238,7 +1238,7 @@ mod tests {
         sections[2].2 = Some(6);
         let mut tinted = bkpr_tui_framework::graphics_frame(size);
         assert_eq!(
-            chrome.decorate_chat_panes(&mut tinted, origin, &sections, 1, &[], [None; 2]),
+            chrome.decorate_chat_panes(&mut tinted, origin, &sections, 1, &[], []),
             0b111
         );
         assert_eq!(tinted.images.len(), 2);
@@ -1273,7 +1273,7 @@ mod tests {
         let original = plain.clone();
         assert!(!chrome.decorate_pane(&mut plain, rect, 0, 64, false, &[]));
         assert_eq!(
-            chrome.decorate_chat_panes(&mut plain, origin, &sections, 1, &[], [None; 2]),
+            chrome.decorate_chat_panes(&mut plain, origin, &sections, 1, &[], []),
             0
         );
         for raised in [false, true] {

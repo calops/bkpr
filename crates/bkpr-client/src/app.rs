@@ -9083,7 +9083,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     app.chat.inlays(),
                     pane_placement_base + (rects.len() as u32 + 1) * 64,
                     app.chat.history_selection_spans(),
-                    app.chat.row_highlights(),
+                    app.chat.row_backgrounds(),
                 );
                 app.chat.set_graphical_inlays(ready, &chat_theme);
                 app.chat

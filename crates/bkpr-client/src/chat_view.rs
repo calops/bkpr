@@ -707,6 +707,7 @@ pub(super) struct Paint {
     picker_feedback: Option<(window::PopupRim, Option<usize>)>,
     hovered_channel: Option<ChannelId>,
     row_highlights: [Option<Rect>; 2],
+    code_backgrounds: Vec<Rect>,
     inlays: Vec<(Rect, Rect, Option<u8>)>,
     inlay_mask: Option<u8>,
     outer: Rect,
@@ -982,6 +983,7 @@ impl Default for Paint {
             picker_feedback: None,
             hovered_channel: None,
             row_highlights: [None; 2],
+            code_backgrounds: Vec::new(),
             inlays: Vec::with_capacity(2),
             inlay_mask: None,
             outer: Rect::default(),
@@ -1173,6 +1175,7 @@ impl Paint {
         self.picker_menu = None;
         self.picker_feedback = None;
         self.row_highlights = [None; 2];
+        self.code_backgrounds.clear();
         self.inlays.clear();
         self.inlay_mask = None;
         self.images.reset();
@@ -1869,8 +1872,12 @@ impl Chat {
         }
     }
 
-    pub(in crate::app) fn row_highlights(&self) -> [Option<Rect>; 2] {
-        self.paint.row_highlights
+    pub(in crate::app) fn row_backgrounds(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.paint
+            .row_highlights
+            .into_iter()
+            .flatten()
+            .chain(self.paint.code_backgrounds.iter().copied())
     }
 
     pub(in crate::app) fn geometry(&self) -> Rect {
@@ -3905,7 +3912,16 @@ fn paint_history(
                 .expect("visible row");
             let prefix = wrapped.continuation_prefix as u16;
             let copyable = !wrapped.code_header;
-            wrapped.paint_background(&mut paint.surface.frame, theme, row(x, y, width));
+            let bounds = row(x, y, width);
+            if wrapped.paint_background(&mut paint.surface.frame, theme, bounds) {
+                if let Some(previous) = paint.code_backgrounds.last_mut()
+                    && previous.y + previous.height == y
+                {
+                    previous.height += 1;
+                } else {
+                    paint.code_backgrounds.push(bounds);
+                }
+            }
             for run in wrapped.runs() {
                 if let Some(slot) = run.source.as_ref().and_then(|source| {
                     let span = entry.message.attachment_spans.iter().find(|span| {
@@ -4093,7 +4109,7 @@ fn role_style(theme: &Theme, role: Role, selected: bool) -> &Style {
 }
 
 fn card_style(theme: &Theme, role: Role, background: ColorSource) -> Style {
-    let mut style = theme.panel_style(role).clone();
+    let mut style = theme.style(role).clone();
     style.background = match background {
         ColorSource::Rgb(color) => color,
         _ => theme.defaults().1,
@@ -4325,7 +4341,7 @@ mod tests {
                 chat.inlays(),
                 1,
                 chat.history_selection_spans(),
-                chat.row_highlights(),
+                chat.row_backgrounds(),
             );
             chat.set_graphical_inlays(ready, &self.theme);
             chat.paint_buttons(&mut self.effects, &self.theme, &self.graphics);
@@ -5254,7 +5270,7 @@ mod tests {
         paint_thread(&mut chat, short, &theme);
         chat.key(&key("ArrowDown"), false);
         paint_thread(&mut chat, short, &theme);
-        let chosen = chat.row_highlights()[1].unwrap();
+        let chosen = chat.row_backgrounds().next().unwrap();
         assert_eq!(chat.paint.hit(chosen.x, chosen.y), Some(Hit::Mention(1)));
         chat.key(&key("Enter"), false);
         assert_eq!(chat.drafts[&channel].input.value, "@Second ");
@@ -7495,16 +7511,11 @@ mod tests {
             host.feed(b"10;rgb:ffff/ffff/ffff");
             host.feed(b"11;rgb:0000/0000/0000");
             let mut theme = Theme::default();
-            crate::appearance::update_theme(&mut theme, &host);
+            let [list, _, _] = crate::appearance::chat_backgrounds(&host).unwrap();
+            crate::appearance::update_chat_theme(&mut theme, &host, Some(list));
             paint_thread(&mut chat, screen, &theme);
             let first = *chat.paint.rows.first().unwrap();
             let last = *chat.paint.rows.last().unwrap();
-            assert_eq!(
-                chat.paint.surface.frame.rows[usize::from(first.y)].cells[usize::from(first.x)]
-                    .style
-                    .background_source,
-                theme.panel_style(Role::Base).background_source,
-            );
             let outer = chat.paint.outer;
             assert!(chat.begin_history_selection(
                 outer,

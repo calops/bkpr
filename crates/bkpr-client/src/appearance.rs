@@ -275,30 +275,25 @@ fn interaction_faces(background: [u8; 3], foreground: [u8; 3]) -> ([u8; 3], [u8;
     (hover, selected)
 }
 
-fn apply_face_background(styles: &mut ThemeStyles, evidence: &ColorProbe, background: [u8; 3]) {
-    for table in [&mut styles.base, &mut styles.panel] {
-        for role in ROLES {
-            if !matches!(role, Role::Selected | Role::Hover) {
-                let style = &mut table[role as usize];
-                style.background = background;
-                style.background_source = ColorSource::Rgb(background);
-            }
+fn apply_base_background(styles: &mut ThemeStyles, evidence: &ColorProbe, background: [u8; 3]) {
+    for role in ROLES {
+        if !matches!(role, Role::Selected | Role::Hover) {
+            let style = &mut styles.base[role as usize];
+            style.background = background;
+            style.background_source = ColorSource::Rgb(background);
         }
     }
     let Some(foreground) = evidence.foreground else {
         return;
     };
     derive_inks(&mut styles.base, evidence, foreground, background);
-    derive_inks(&mut styles.panel, evidence, foreground, background);
     let (hover, selection) = interaction_faces(background, foreground);
-    for table in [&mut styles.base, &mut styles.panel] {
-        for (role, color) in [(Role::Selected, selection), (Role::Hover, hover)] {
-            let style = &mut table[role as usize];
-            style.background = color;
-            style.background_source = ColorSource::Rgb(color);
-            style.inverse = false;
-            style.underline = 0;
-        }
+    for (role, color) in [(Role::Selected, selection), (Role::Hover, hover)] {
+        let style = &mut styles.base[role as usize];
+        style.background = color;
+        style.background_source = ColorSource::Rgb(color);
+        style.inverse = false;
+        style.underline = 0;
     }
     for role in ROLES {
         let style = &mut styles.selected[role as usize];
@@ -532,13 +527,14 @@ pub(crate) fn update_region_theme(theme: &mut Theme, host: &ColorProbe, region: 
     theme.update(host, 256 + region as u64, |evidence| {
         let mut styles = theme_styles(evidence);
         if let Some(background) = region.background(evidence) {
-            apply_face_background(&mut styles, evidence, background);
+            apply_base_background(&mut styles, evidence, background);
+            styles.panel.clone_from(&styles.base);
         }
         styles
     })
 }
 
-/// Theme the chat view against its actual list fill so selected/hover faces stay visible.
+/// Theme chat against its actual list fill, keeping the recessed panel for Markdown code.
 pub(crate) fn update_chat_theme(
     theme: &mut Theme,
     host: &ColorProbe,
@@ -547,7 +543,7 @@ pub(crate) fn update_chat_theme(
     theme.update(host, 512, |evidence| {
         let mut styles = theme_styles(evidence);
         if let Some(background) = background {
-            apply_face_background(&mut styles, evidence, background);
+            apply_base_background(&mut styles, evidence, background);
         }
         styles
     })
@@ -1037,6 +1033,12 @@ mod tests {
                 let [neutral, _, _] = chat_backgrounds(&host).unwrap();
                 let mut chat_theme = Theme::default();
                 update_chat_theme(&mut chat_theme, &host, Some(neutral));
+                assert_bounds(
+                    "chat code against prose",
+                    neutral,
+                    &[chat_theme.panel_style(Role::Base).background],
+                    Intent::ChatFill,
+                );
                 for role in [Role::Selected, Role::Hover] {
                     let face = chat_theme.style(role).background;
                     let intent = if role == Role::Selected {
