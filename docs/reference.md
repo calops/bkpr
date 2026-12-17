@@ -873,6 +873,21 @@ launch-local `bkpr-control` skill (subject to native skill selection), and Pi
 appends the shared usage instructions to the native system prompt, with or
 without installation.
 
+Managed launches also tell the agent it is running inside a Bkpr pane and that
+Bkpr owns panes, windows, workspaces, the sidebar and managed peers. User
+references to panes, windows, the sidebar and workspaces mean Bkpr unless stated
+otherwise (not tmux, Zellij or another multiplexer), and the agent should use
+the Bkpr tools available in that launch. Where the native integration loads the
+shared Bkpr MCP, the preamble arrives once in its MCP instructions: Claude,
+Codex, Omp, OpenCode and Antigravity. Omp appends those instructions to its
+native system prompt, and Pi appends the shared text through its native
+system-prompt guide. Native settings that keep the Bkpr MCP from loading (for
+example an explicit Claude `--mcp-config` without `bkpr`) leave managed capture
+active without this preamble. Claude's MCP instructions place the preamble and
+wake guidance before the detailed guide so both survive Claude's instruction
+truncation limit. Unmanaged launches and inactive installed integrations do not
+receive it.
+
 Each managed Omp loads the Bkpr tools automatically, even without `bkpr install omp`.
 Its extension starts the tool server inside that launch, registers its catalog
 with Omp, and handles native binding and wakes. In Omp, read the three

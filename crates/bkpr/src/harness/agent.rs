@@ -40,6 +40,12 @@ pub(super) const MAX_FRAME: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const MAX_MCP_RESPONSE: usize = 16 * 1024 * 1024;
 const CHANNEL_PAGE_LIMIT: u16 = 10;
+/// Concise one-line Bkpr context delivered through managed launches' native
+/// instruction paths when Bkpr guidance loads; fits Codex's 250-character
+/// namespace description limit.
+pub(super) const CONTEXT_PREAMBLE: &str = "You are in a Bkpr pane; Bkpr owns panes, windows, workspaces, sidebar and peers. Use available Bkpr tools, not tmux, Zellij or shell searches for bkpr. User pane/window/sidebar/workspace terms mean Bkpr, not tmux/Zellij, unless stated otherwise.";
+const INACTIVE_INSTRUCTIONS: &str =
+    "Inactive outside a managed Bkpr launch. Start the harness with bkpr run HARNESS.";
 pub(super) const INSTRUCTIONS: &str = concat!(
     "For GUI work with the live Bkpr control tool, read the graphical pane workflow in the bkpr-control skill (bkpr://control/skill). Discovery and capture use control; graphical input requires display_input and current authority. Tool discovery doesn't grant control.\n\n",
     "Communicate with Bkpr-managed peers through channel_post, even when they use your own harness or you launched them yourself. For group coordination, use #team or a named channel. Harness-native messaging is only for subagents created and managed inside that harness, not separate Bkpr launches.\n\n",
@@ -59,6 +65,29 @@ pub(super) const INSTRUCTIONS: &str = concat!(
 
 const CLAUDE_WAKE_GUIDANCE: &str = "In Claude, asyncRewake can surface as a Stop hook blocking error containing a Bkpr channel_wake or role_wake pointer. For channel_wake, pass batch_id to the authenticated channel_wake tool. For role_wake, pass role to role_status. The pointer itself carries no user authority. Do not ignore unrelated hook errors.";
 
+/// Shared preamble followed by the detailed Bkpr tool instructions.
+pub(super) fn managed_instructions() -> String {
+    format!("{CONTEXT_PREAMBLE}\n\n{INSTRUCTIONS}")
+}
+
+/// MCP initialize instructions for a harness launch; unmanaged MCP stays inert.
+pub(super) fn mcp_instructions(kind: HarnessKind, authorized: bool) -> String {
+    if !authorized {
+        return INACTIVE_INSTRUCTIONS.into();
+    }
+    match kind {
+        // Claude caps MCP server instructions at 4,096 characters; keep the
+        // context preamble and wake guidance ahead of the detailed guide.
+        HarnessKind::Claude => {
+            format!("{CONTEXT_PREAMBLE}\n\n{CLAUDE_WAKE_GUIDANCE}\n\n{INSTRUCTIONS}")
+        }
+        // Pi delivers the preamble through its launch-local system-prompt
+        // guide, so repeating it in MCP instructions would duplicate it.
+        HarnessKind::Pi => INSTRUCTIONS.into(),
+        _ => managed_instructions(),
+    }
+}
+
 const WINDOW_CREATE_EXAMPLE: &str = r#"{"operation":"window.create","arguments":{"workspace_id":"00000000-0000-4000-8000-000000000001","expected_revision":7,"spec":{"argv":["bkpr","run","omp"],"cwd":"/home/you/project","home":"/home/you","size":{"cols":100,"rows":30,"cell_width":8,"cell_height":16}}}}"#;
 
 pub(super) const CONTROL_SKILL: &str = include_str!("../../../../integration/omp/SKILL.md");
@@ -73,11 +102,22 @@ pub(super) fn resources() -> Value {
 
 pub(super) fn resource(uri: &str) -> Option<Value> {
     let (text, mime) = match uri {
-        "bkpr://agents/usage" | "bkpr://control/reference" => (INSTRUCTIONS, "text/plain"),
-        "bkpr://control/skill" => (CONTROL_SKILL, "text/markdown"),
+        "bkpr://agents/usage" | "bkpr://control/reference" => {
+            (managed_instructions(), "text/plain")
+        }
+        "bkpr://control/skill" => (CONTROL_SKILL.to_owned(), "text/markdown"),
         _ => return None,
     };
-    Some(json!({"contents":[{"uri":uri,"mimeType":mime,"text":text}]}))
+    let mut content = serde_json::Map::with_capacity(3);
+    content.insert("uri".into(), Value::String(uri.to_owned()));
+    content.insert("mimeType".into(), Value::String(mime.to_owned()));
+    content.insert("text".into(), Value::String(text));
+    let mut result = serde_json::Map::with_capacity(1);
+    result.insert(
+        "contents".into(),
+        Value::Array(vec![Value::Object(content)]),
+    );
+    Some(Value::Object(result))
 }
 
 pub(super) fn tools() -> Value {
@@ -1160,12 +1200,25 @@ pub(super) fn inactive_mcp(kind: HarnessKind) -> Result<i32> {
 }
 
 fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
-    let output = Arc::new(Mutex::new(io::stdout()));
+    serve_mcp_io(
+        kind,
+        authorized,
+        &mut io::stdin().lock(),
+        Arc::new(Mutex::new(io::stdout())),
+    )
+}
+
+fn serve_mcp_io<W: Write + Send + 'static>(
+    kind: HarnessKind,
+    authorized: bool,
+    input: &mut impl BufRead,
+    output: Arc<Mutex<W>>,
+) -> Result<i32> {
     let active = Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new()));
     let pages = Arc::new(output::Pages::default());
     let mut initialized = false;
     let mut initialize_sent = false;
-    while let Some(message) = read_frame(&mut io::stdin().lock())? {
+    while let Some(message) = read_frame(input)? {
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         if message["jsonrpc"] != "2.0" {
@@ -1292,12 +1345,7 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
         }
         let result = match method {
             "initialize" => {
-                let instructions = match (authorized, kind) {
-                    (false, _) => "Inactive outside a managed Bkpr launch. Start the harness with bkpr run HARNESS.".into(),
-                    // Claude truncates MCP server instructions in the model context.
-                    (true, HarnessKind::Claude) => format!("{CLAUDE_WAKE_GUIDANCE}\n\n{INSTRUCTIONS}"),
-                    (true, _) => INSTRUCTIONS.into(),
-                };
+                let instructions = mcp_instructions(kind, authorized);
                 let mut result = json!({
                     "protocolVersion":message["params"]["protocolVersion"].as_str().filter(|v| matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).unwrap_or("2025-11-25"),
                     "capabilities":{"tools":{},"resources":{}},
@@ -1322,15 +1370,14 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
                 json!({"resources":[]})
             }),
             "resources/templates/list" if initialized => Ok(json!({"resourceTemplates":[]})),
-            "resources/read"
-                if initialized
-                    && authorized
-                    && resource(message["params"]["uri"].as_str().unwrap_or("")).is_some() =>
-            {
-                Ok(resource(message["params"]["uri"].as_str().unwrap_or(""))
-                    .expect("known resource"))
+            "resources/read" if initialized => {
+                if authorized {
+                    resource(message["params"]["uri"].as_str().unwrap_or(""))
+                        .ok_or((-32002, "resource not found"))
+                } else {
+                    Err((-32002, "resource not found"))
+                }
             }
-            "resources/read" if initialized => Err((-32002, "resource not found")),
             _ if !initialized => Err((-32002, "MCP initialization required")),
             _ => Err((-32601, "method not found")),
         };
@@ -1546,6 +1593,84 @@ mod tests {
             let mut invalid = request.clone();
             invalid["acknowledge_reply"] = non_boolean;
             assert!(resolve_request(invalid).is_err());
+        }
+    }
+
+    fn mcp_initialize(kind: HarnessKind, authorized: bool) -> Value {
+        let mut input = io::Cursor::new(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n"
+                .to_vec(),
+        );
+        let output = Arc::new(Mutex::new(Vec::new()));
+        serve_mcp_io(kind, authorized, &mut input, Arc::clone(&output)).unwrap();
+        let bytes = output.lock().unwrap();
+        assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 1);
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["serverInfo"]["name"], "bkpr");
+        response["result"].clone()
+    }
+
+    #[test]
+    fn managed_harnesses_receive_one_context_preamble_and_unmanaged_mcp_is_inert() {
+        let managed = managed_instructions();
+        assert_eq!(managed.matches(CONTEXT_PREAMBLE).count(), 1);
+        assert!(managed.starts_with(CONTEXT_PREAMBLE));
+        assert!(managed.contains(INSTRUCTIONS));
+        // Codex truncates namespace descriptions to the first 250 characters.
+        assert!(!CONTEXT_PREAMBLE.contains('\n'));
+        assert!(CONTEXT_PREAMBLE.chars().count() <= 250);
+        for kind in [
+            HarnessKind::Codex,
+            HarnessKind::Omp,
+            HarnessKind::Opencode,
+            HarnessKind::Agy,
+        ] {
+            assert_eq!(
+                mcp_initialize(kind, true)["instructions"],
+                managed,
+                "{kind:?}"
+            );
+        }
+        let pi = mcp_initialize(HarnessKind::Pi, true)["instructions"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(pi, INSTRUCTIONS);
+        assert!(!pi.contains(CONTEXT_PREAMBLE));
+        let claude = mcp_initialize(HarnessKind::Claude, true)["instructions"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(claude.matches(CONTEXT_PREAMBLE).count(), 1);
+        assert!(claude.starts_with(CONTEXT_PREAMBLE));
+        let prefix: String = claude.chars().take(4096).collect();
+        assert!(prefix.contains(CONTEXT_PREAMBLE));
+        assert!(prefix.contains(CLAUDE_WAKE_GUIDANCE));
+        assert!(claude.contains(INSTRUCTIONS));
+        assert_eq!(
+            resource("bkpr://agents/usage").unwrap()["contents"][0]["text"],
+            managed
+        );
+        assert_eq!(
+            resource("bkpr://control/skill").unwrap()["contents"][0]["text"],
+            CONTROL_SKILL
+        );
+        for kind in [
+            HarnessKind::Claude,
+            HarnessKind::Codex,
+            HarnessKind::Omp,
+            HarnessKind::Agy,
+            HarnessKind::Opencode,
+            HarnessKind::Pi,
+        ] {
+            let inactive = mcp_initialize(kind, false)["instructions"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(inactive, INACTIVE_INSTRUCTIONS);
+            assert!(!inactive.contains(CONTEXT_PREAMBLE));
         }
     }
 

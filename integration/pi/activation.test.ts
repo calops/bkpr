@@ -36,13 +36,19 @@ test('the launch hint registers one native Pi MCP with private credentials and e
   const restore = activationEnvironment();
   const directory = await mkdtemp(join(tmpdir(), 'bkpr-installed-pi-'));
   const captureFile = join(directory, 'capture # %.json');
-  const servers: Array<[string, { command: string; args: string[] }]> = [];
-  const api = { on() {}, registerMcpServer(name: string, config: { command: string; args: string[] }) { servers.push([name, config]); } } as unknown as ExtensionAPI;
+  const servers: Array<[string, { command: string; args: string[]; description?: string }]> = [];
+  const api = { on() {}, registerMcpServer(name: string, config: { command: string; args: string[]; description?: string }) { servers.push([name, config]); } } as unknown as ExtensionAPI;
   try {
     await writeFile(captureFile, JSON.stringify({ grant: { kind: 'pi', launch_id: 'launch', pane_id: 'pane', token: 'private-capability' }, program: '/private/bkpr', socket: '/private/socket' }), { mode: 0o600 });
     process.env.BKPR_INTEGRATION_FILE = captureFile;
     await bkpr(api);
-    expect(servers).toEqual([['bkpr', { command: '/private/bkpr', args: ['capture', 'mcp', '--harness', 'pi', '--capture-file', captureFile] }]]);
+    expect(servers).toHaveLength(1);
+    const [name, config] = servers[0];
+    expect(name).toBe('bkpr');
+    expect(config).toMatchObject({ command: '/private/bkpr', args: ['capture', 'mcp', '--harness', 'pi', '--capture-file', captureFile] });
+    expect(typeof config.description).toBe('string');
+    expect(config.description!.length).toBeGreaterThan(0);
+    expect(config.description).not.toContain('\n');
     expect(JSON.stringify(servers)).not.toContain('private-capability');
     // A present explicit native option is never replaced by a valid inherited hint.
     await expect(optionalNativeCallbacks('pi', '/missing/explicit-native-context')).rejects.toThrow('invalid private native capture setup');
