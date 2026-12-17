@@ -1,3 +1,20 @@
+## [0.18.0](https://github.com/calops/bkpr/compare/v0.17.0...v0.18.0) (2026-12-17)
+
+### Features
+
+* **chat:** improve inline images and mobile attachments ([#283](https://github.com/calops/bkpr/issues/283)) ([2286389](https://github.com/calops/bkpr/commit/22863890ce69175e68fe1214a314b27ec92175fe))
+* **chat:** show numbered attachment references ([#276](https://github.com/calops/bkpr/issues/276)) ([7557651](https://github.com/calops/bkpr/commit/7557651ee66b243803f425c24bfa89363053cfe6)), closes [#271](https://github.com/calops/bkpr/issues/271)
+* **client:** add pane zoom ([#280](https://github.com/calops/bkpr/issues/280)) ([ce22bcd](https://github.com/calops/bkpr/commit/ce22bcdb2a9ca3c1127664766092e6fd3cdac8b0)), closes [#28](https://github.com/calops/bkpr/issues/28)
+* **client:** improve create-dialog working directory field ([#279](https://github.com/calops/bkpr/issues/279)) ([8b56e8c](https://github.com/calops/bkpr/commit/8b56e8c7e13a3b0fa1982d4ff7135e81e911ae46)), closes [#9](https://github.com/calops/bkpr/issues/9)
+* **harness:** replace automatic wrappers with bkpr run hint ([#282](https://github.com/calops/bkpr/issues/282)) ([8eb0fb1](https://github.com/calops/bkpr/commit/8eb0fb1ddd036870524fdf84945e19fa140899aa))
+* **roles:** restore Coordinator after orderly shutdown ([#273](https://github.com/calops/bkpr/issues/273)) ([892d52e](https://github.com/calops/bkpr/commit/892d52e689283cc1b1231566ed6c24f99c9cebb3))
+
+### Bug Fixes
+
+* **ci:** upgrade workflows to Node 24 action releases ([#268](https://github.com/calops/bkpr/issues/268)) ([2cd2652](https://github.com/calops/bkpr/commit/2cd2652ba86a1b5c6654880080d957087e2b9ead))
+* keep the forwarded SSH agent across attachments ([#277](https://github.com/calops/bkpr/issues/277)) ([0c1d06f](https://github.com/calops/bkpr/commit/0c1d06ff513584f9a4d71d739e9b6a48603ef3e2))
+* **mobile:** preserve active sessions during channel contention ([#275](https://github.com/calops/bkpr/issues/275)) ([428f8ac](https://github.com/calops/bkpr/commit/428f8ac85c667199aa84b2c147424cbe2cd0adb5)), closes [#272](https://github.com/calops/bkpr/issues/272)
+
 ## [0.17.0](https://github.com/calops/bkpr/compare/v0.16.0...v0.17.0) (2026-12-16)
 
 ### Features
