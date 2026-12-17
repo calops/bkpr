@@ -73,6 +73,7 @@ pub(super) enum ComposerEdit<'a> {
     Vertical(usize, isize),
     Wheel(usize, usize, isize),
     RemoveFile(uuid::Uuid),
+    FocusCompletion(Arc<CompletionEdit<'static>>),
     Complete(Box<CompletionEdit<'static>>),
 }
 
@@ -92,6 +93,7 @@ impl ComposerEdit<'_> {
             Self::Vertical(width, delta) => ComposerEdit::Vertical(width, delta),
             Self::Wheel(width, rows, delta) => ComposerEdit::Wheel(width, rows, delta),
             Self::RemoveFile(id) => ComposerEdit::RemoveFile(id),
+            Self::FocusCompletion(edit) => ComposerEdit::FocusCompletion(edit),
             Self::Complete(edit) => ComposerEdit::Complete(edit),
         }
     }
@@ -112,9 +114,8 @@ impl ComposerEdit<'_> {
                 draft.remove_attachment(index);
                 return Some(index);
             }
-            Self::Complete(edit) => {
-                draft.apply_completion(edit);
-            }
+            Self::FocusCompletion(edit) => draft.focus_completion(edit),
+            Self::Complete(edit) => draft.replay_completion(edit),
         }
         None
     }
@@ -1216,6 +1217,16 @@ impl Chat {
         )
     }
 
+    pub(super) fn accepts_draft_paste(&self, read_only: bool) -> bool {
+        self.is_attending()
+            && !self.file_focused()
+            && self.writable(read_only)
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|active| !self.sends.contains_key(&active.id))
+    }
+
     pub(super) fn paste(&mut self, text: &str, read_only: bool) {
         if let Some((target, prompt)) = &mut self.path_prompt {
             if target.editable(read_only) {
@@ -1225,12 +1236,7 @@ impl Chat {
             if !read_only {
                 editor.form.paste(text);
             }
-        } else if !self.file_focused()
-            && !self.channel_chooser
-            && self.members_scroll.is_none()
-            && self.writable(read_only)
-            && let Some(active) = &self.active
-            && !self.sends.contains_key(&active.id)
+        } else if self.accepts_draft_paste(read_only)
             && let Some(draft) = self.draft()
         {
             draft.paste(text);
@@ -1730,6 +1736,7 @@ impl Chat {
         &self,
         event: &'a KeyEvent,
         read_only: bool,
+        listing: bool,
     ) -> Option<ComposerEdit<'a>> {
         let context = self.context();
         if !matches!(context, Context::Chat | Context::ChatMention)
@@ -1749,6 +1756,20 @@ impl Chat {
             }
             Some(Action::Chat(ChatAction::Choose)) if context == Context::ChatMention => {
                 self.composer_completion_edit(None, read_only)
+            }
+            Some(Action::Navigate(navigation))
+                if listing
+                    && context == Context::ChatMention
+                    && self.paint.completion_capacity() > 0 =>
+            {
+                let active = self.active.as_ref()?;
+                let draft = self.current_draft()?;
+                let entries = active
+                    .mention_roster(&self.candidates, draft)
+                    .ready_entries();
+                draft
+                    .completion_focus(completion_delta(navigation), entries)
+                    .map(ComposerEdit::FocusCompletion)
             }
             None => self.composer_key_edit(event),
             _ => None,
@@ -1809,7 +1830,11 @@ impl Chat {
             self.invalidate_file_buttons();
             self.redraw();
         }
-        if let Err(message) = result {
+        if let Err(message) = result
+            && self
+                .matching_draft(target)
+                .is_some_and(|draft| draft.completion_rejection().is_none())
+        {
             self.draft_failure(target, message.into());
         }
         true
@@ -1836,6 +1861,9 @@ impl Chat {
                 selection = slot.and_then(|slot| files.checked_sub(1).map(|last| slot.min(last)));
                 removed = true;
             }
+        }
+        if let Some(message) = draft.completion_rejection() {
+            draft.error = Some(message.into());
         }
         if self
             .active
@@ -2036,13 +2064,8 @@ impl Chat {
                 && self.paint.completion_capacity() > 0
                 && let Some(draft) = self.drafts.get_mut(&active.id)
             {
-                let delta = if navigation == Navigation::Previous {
-                    -1
-                } else {
-                    1
-                };
                 draft.move_completion(
-                    delta,
+                    completion_delta(navigation),
                     active
                         .mention_roster(&self.candidates, draft)
                         .ready_entries(),
@@ -2125,6 +2148,10 @@ impl Chat {
             None if retry => return Effect::None,
             None => {
                 let draft = self.drafts.entry(id.clone()).or_default();
+                if let Some(message) = draft.completion_rejection() {
+                    draft.error = Some(message.into());
+                    return Effect::None;
+                }
                 if let Some(target) = draft.role_target() {
                     let target = target.and_then(|target| match self.roles_enabled {
                         Some(true) => Ok(target.cloned()),
@@ -3130,6 +3157,14 @@ impl History {
     }
 }
 
+fn completion_delta(navigation: Navigation) -> isize {
+    if navigation == Navigation::Previous {
+        -1
+    } else {
+        1
+    }
+}
+
 fn channel_order(channel: &ChannelSummary) -> (u8, &str, &ChannelId) {
     let order = match (channel.role_thread, channel.direct, channel.name.as_str()) {
         (_, false, "#desk") => 0,
@@ -3176,6 +3211,19 @@ pub(super) mod tests {
         chat.replace_catalog(HashMap::from([(id.clone(), summary)]));
         chat.open("workspace".into());
         (chat, id)
+    }
+
+    pub(in crate::app) fn set_mention_members(chat: &mut Chat, entries: Vec<ChannelRosterEntry>) {
+        let members = &mut chat.active.as_mut().unwrap().members;
+        members.entries = entries;
+        members.ready = true;
+        members.next = None;
+        chat.redraw();
+    }
+
+    pub(in crate::app) fn draft_text_and_error(chat: &Chat) -> (&str, Option<&str>) {
+        let draft = chat.current_draft().unwrap();
+        (&draft.input.value, draft.error.as_deref())
     }
 
     #[test]

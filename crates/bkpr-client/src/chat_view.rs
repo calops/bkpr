@@ -106,7 +106,13 @@ impl DraftReferencePaint {
             kind: self.key.kind,
             glyph,
         }
-        .paint(frame, theme, self.key.rect, ButtonState::Idle, self.graphical);
+        .paint(
+            frame,
+            theme,
+            self.key.rect,
+            ButtonState::Idle,
+            self.graphical,
+        );
     }
 }
 
@@ -1694,7 +1700,9 @@ impl Chat {
             }
             if let Some(draft) = self.drafts.get(&active.id) {
                 for reference in &mut paint.draft_references {
-                    let DraftReferenceKey { rect, slot, kind, .. } = reference.key;
+                    let DraftReferenceKey {
+                        rect, slot, kind, ..
+                    } = reference.key;
                     let graphical = place(effects, rect, ButtonState::Idle, reference_face(kind));
                     if reference.graphical != graphical {
                         reference.graphical = graphical;
@@ -6786,7 +6794,10 @@ mod tests {
         let id = &message.attachments[0].id;
         let mut images = chat_images::Cache::default();
         images.start_frame();
-        for kind in [chat_images::ImageClass::Inline, chat_images::ImageClass::Thumbnail] {
+        for kind in [
+            chat_images::ImageClass::Inline,
+            chat_images::ImageClass::Thumbnail,
+        ] {
             let flight = images.begin(&channel, id, kind).unwrap();
             images
                 .finish(
@@ -6804,7 +6815,11 @@ mod tests {
 
         for (rows, inline_visible) in [(4, false), (8, true)] {
             let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message.clone())]);
-            let screen = Size { cols: 60, rows, ..size() };
+            let screen = Size {
+                cols: 60,
+                rows,
+                ..size()
+            };
             let area = Rect {
                 width: screen.cols,
                 height: screen.rows,
@@ -6831,17 +6846,19 @@ mod tests {
                 true,
             );
             let placement = |key| {
-                chat.image_surfaces()
-                    .find_map(|(_, _, frame)| {
-                        (frame.images[0].key() == key).then(|| frame.placements[0].clone())
-                    })
+                chat.image_surfaces().find_map(|(_, _, frame)| {
+                    (frame.images[0].key() == key).then(|| frame.placements[0].clone())
+                })
             };
             let preview = placement(thumbnail).expect("visible card has its own image");
             let card_point = (preview.col as u16 + 1, preview.row as u16 + 1);
             assert_eq!(chat.image_at(card_point).unwrap().key(), thumbnail);
             assert_eq!(
                 chat.paint.hit(card_point.0, card_point.1),
-                Some(Hit::File(CardKey { sequence: 1, slot: 0 }))
+                Some(Hit::File(CardKey {
+                    sequence: 1,
+                    slot: 0
+                }))
             );
             let mut expected = Vec::new();
             if inline_visible {
@@ -6933,7 +6950,10 @@ mod tests {
         renderer.load_materials();
         renderer.paint(&mut chat);
 
-        let hit = Hit::FileReference(CardKey { sequence: 1, slot: 0 });
+        let hit = Hit::FileReference(CardKey {
+            sequence: 1,
+            slot: 0,
+        });
         let posted = hit_rect(&chat, hit).unwrap();
         let draft = chat.paint.draft_references[0].key.rect;
         let draft_text = rect_text(&chat.surface().frame, draft);

@@ -359,7 +359,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
         results['uri_confirmation_required'] = True
         require(history() == after_png and artifact_inventory(artifact_root) == persisted_before_files,
                 'Unconfirmed URI list created a post or changed managed files')
-        ui.key('Return')
+        ui.key('y')
     ui.screen(all_staged, 'All explicit file URIs staged in paste order')
     require(history() == after_png and artifact_inventory(artifact_root) == persisted_before_files,
             'URI paste created a post or changed managed files before Send')
@@ -452,8 +452,12 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     literal = str(files[1])
 
     def literal_draft(t):
-        return any(line.partition('› ')[2].rstrip().removesuffix('Attach').rstrip() == literal
-                   for line in t.splitlines())
+        for line in t.splitlines():
+            text = line.partition('〉 ')[2]
+            before, match, controls = text.partition(literal)
+            if match and not before and controls.startswith('  '):
+                return True
+        return False
 
     marker = f'peer-live-{uuid.uuid4().hex[:12]}'
     literal_inventory = artifact_inventory(artifact_root)

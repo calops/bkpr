@@ -1,7 +1,7 @@
 use bkpr_protocol::channels::*;
 use bkpr_protocol::roles::{RoleGrantId, WorkspaceRole};
 use bkpr_tui_framework::{EditAction, TextInput, markdown, safe_text, text_width};
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone)]
@@ -14,8 +14,14 @@ struct Mention {
 #[derive(Clone)]
 pub(super) struct Completion {
     start: usize,
-    selected: usize,
+    focus: CompletionFocus,
     slash: bool,
+}
+
+#[derive(Clone)]
+enum CompletionFocus {
+    Row(usize),
+    Exact(Arc<CompletionEdit<'static>>),
 }
 
 #[derive(Clone, Copy)]
@@ -31,11 +37,50 @@ pub(super) enum CompletionEdit<'a> {
         name: Cow<'a, str>,
         binding: Cow<'a, ChannelMentionBinding>,
         coordinator_grant: Option<Cow<'a, RoleGrantId>>,
+        role_target: bool,
     },
     Slash(&'static str),
 }
 
-impl CompletionEdit<'_> {
+impl<'a> CompletionEdit<'a> {
+    fn from_choice(choice: Choice<'a>, role_target: bool) -> Option<Self> {
+        let (entry, coordinator_grant) = match choice {
+            Choice::Agent(entry) => (entry, None),
+            Choice::Coordinator(entry, grant) => (entry, Some(Cow::Borrowed(grant))),
+            Choice::Slash(command) => return Some(Self::Slash(command)),
+        };
+        Some(Self::Agent {
+            name: Cow::Borrowed(&entry.participant.display_name),
+            binding: Cow::Borrowed(entry.binding.as_ref()?),
+            coordinator_grant,
+            role_target,
+        })
+    }
+
+    fn matches_choice(&self, choice: Choice<'_>, role: bool) -> bool {
+        match (self, choice) {
+            (Self::Slash(command), Choice::Slash(choice)) => *command == choice,
+            (
+                Self::Agent {
+                    binding,
+                    coordinator_grant,
+                    role_target,
+                    ..
+                },
+                choice,
+            ) if *role_target == role => {
+                let (entry, grant) = match choice {
+                    Choice::Agent(entry) => (entry, None),
+                    Choice::Coordinator(entry, grant) => (entry, Some(grant)),
+                    Choice::Slash(_) => return false,
+                };
+                entry.binding.as_ref() == Some(binding.as_ref())
+                    && coordinator_grant.as_deref() == grant
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn into_owned(self) -> CompletionEdit<'static> {
         match self {
             Self::Slash(command) => CompletionEdit::Slash(command),
@@ -43,10 +88,12 @@ impl CompletionEdit<'_> {
                 name,
                 binding,
                 coordinator_grant,
+                role_target,
             } => CompletionEdit::Agent {
                 name: Cow::Owned(name.into_owned()),
                 binding: Cow::Owned(binding.into_owned()),
                 coordinator_grant: coordinator_grant.map(|grant| Cow::Owned(grant.into_owned())),
+                role_target,
             },
         }
     }
@@ -84,6 +131,7 @@ pub(super) struct PasteCheckpoint {
     anchor: Option<usize>,
     scroll: usize,
     completion: Option<Completion>,
+    completion_rejected: bool,
 }
 
 pub(super) struct Draft {
@@ -94,6 +142,7 @@ pub(super) struct Draft {
     pub input: TextInput,
     mentions: Vec<Mention>,
     pub completion: Option<Completion>,
+    completion_rejected: bool,
     pub reply_to: Option<MessageId>,
     pub error: Option<String>,
     pub(super) scroll: usize,
@@ -109,6 +158,7 @@ impl Default for Draft {
             input: TextInput::multiline(MAX_POST_BYTES),
             mentions: Vec::new(),
             completion: None,
+            completion_rejected: false,
             reply_to: None,
             error: None,
             scroll: 0,
@@ -116,7 +166,13 @@ impl Default for Draft {
     }
 }
 
+const COMPLETION_REJECTED: &str = "Clipboard paste conflicted with your selection. Choose the intended completion again or clear the draft before sending.";
+
 impl Draft {
+    pub(super) fn completion_rejection(&self) -> Option<&'static str> {
+        self.completion_rejected.then_some(COMPLETION_REJECTED)
+    }
+
     pub(super) fn role_target(
         &self,
     ) -> Option<Result<Option<&ChannelMentionBinding>, &'static str>> {
@@ -159,7 +215,9 @@ impl Draft {
 
     pub(super) fn invalidate_completion(&mut self) -> bool {
         if let Some(completion) = &mut self.completion {
-            completion.selected = 0;
+            if let CompletionFocus::Row(row) = &mut completion.focus {
+                *row = 0;
+            }
             true
         } else {
             false
@@ -178,6 +236,7 @@ impl Draft {
             anchor: self.staging,
             scroll: self.scroll,
             completion: self.completion.clone(),
+            completion_rejected: self.completion_rejected,
         }
     }
 
@@ -188,11 +247,30 @@ impl Draft {
         self.staging = checkpoint.anchor;
         self.scroll = checkpoint.scroll;
         self.completion = checkpoint.completion;
+        self.completion_rejected = checkpoint.completion_rejected;
     }
 
     pub(super) fn paste_at_anchor(&mut self, at: usize, text: &str) -> Result<(), &'static str> {
-        self.insert_anchored(at, &paste_text(text), Vec::new())
-            .ok_or("Clipboard text exceeds the message size limit")
+        let inserted = self
+            .insert_anchored(at, &paste_text(text), Vec::new())
+            .ok_or("Clipboard text exceeds the message size limit")?;
+        if let Some(completion) = &mut self.completion {
+            let valid = if completion.slash {
+                self.input.cursor == self.input.value.len()
+                    && slash_options(&self.input.value)
+                        .is_some_and(|(start, _)| start == completion.start)
+            } else {
+                if at <= completion.start {
+                    completion.start += inserted;
+                }
+                let start = completion.start;
+                self.query().is_some() && self.mention_start_allowed(start)
+            };
+            if !valid {
+                self.completion = None;
+            }
+        }
+        Ok(())
     }
 
     fn replace_text(&mut self, range: Range<usize>, text: &str) -> Option<Range<usize>> {
@@ -215,18 +293,25 @@ impl Draft {
         at: usize,
         text: &str,
         attachments: Vec<DraftAttachment>,
-    ) -> Option<()> {
+    ) -> Option<usize> {
         let cursor = self.input.cursor;
-        let inserted = self.replace_text(at..at, text)?;
-        self.splice(at..at, inserted.len());
+        let inserted = self.replace_text(at..at, text)?.len();
+        self.splice(at..at, inserted);
         let added_files = !attachments.is_empty();
         self.files.extend(attachments);
         if cursor != at || added_files {
-            self.set_cursor(cursor + if cursor >= at { inserted.len() } else { 0 });
+            self.set_cursor(cursor + if cursor >= at { inserted } else { 0 });
         }
-        self.completion = None;
         self.error = None;
-        Some(())
+        Some(inserted)
+    }
+
+    fn mention_start_allowed(&self, at: usize) -> bool {
+        self.input.value[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ':' | ','))
+            && allows_mention(&self.input.value, at)
     }
 
     pub(super) fn insert(&mut self, value: &str, typed: bool) -> bool {
@@ -240,19 +325,17 @@ impl Draft {
         self.error = None;
         let at = inserted.start;
         self.splice(at..at, inserted.len());
-        if typed && value == "@" && self.mentions.len() < MAX_MENTIONS {
-            let boundary = self.input.value[..at]
-                .chars()
-                .next_back()
-                .is_none_or(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | ':' | ','));
-            if boundary && allows_mention(&self.input.value, at) {
-                self.completion = Some(Completion {
-                    start: at,
-                    selected: 0,
-                    slash: false,
-                });
-                return true;
-            }
+        if typed
+            && value == "@"
+            && self.mentions.len() < MAX_MENTIONS
+            && self.mention_start_allowed(at)
+        {
+            self.completion = Some(Completion {
+                start: at,
+                focus: CompletionFocus::Row(0),
+                slash: false,
+            });
+            return true;
         }
         if typed
             && self.input.cursor == self.input.value.len()
@@ -263,7 +346,7 @@ impl Draft {
         {
             self.completion = Some(Completion {
                 start,
-                selected: 0,
+                focus: CompletionFocus::Row(0),
                 slash: true,
             });
             return false;
@@ -298,6 +381,9 @@ impl Draft {
 
     fn splice(&mut self, removed: Range<usize>, inserted: usize) {
         self.revision = self.revision.wrapping_add(1);
+        if self.input.value.is_empty() {
+            self.completion_rejected = false;
+        }
         let delta = inserted as isize - removed.len() as isize;
         let remap = |bytes: &mut Range<usize>| {
             if bytes.end <= removed.start {
@@ -381,7 +467,9 @@ impl Draft {
             return Ok(());
         }
         self.insert_anchored(at, &text, staged)
-            .ok_or("Not enough space in the message to insert the attachment")
+            .ok_or("Not enough space in the message to insert the attachment")?;
+        self.completion = None;
+        Ok(())
     }
 
     /// The display-only label for one atomic attachment at this wrap width.
@@ -507,7 +595,7 @@ impl Draft {
         {
             self.completion = None;
         } else if let Some(completion) = &mut self.completion {
-            completion.selected = 0;
+            completion.focus = CompletionFocus::Row(0);
         }
     }
 
@@ -519,24 +607,57 @@ impl Draft {
         roster.iter().filter(move |entry| {
             query.as_ref().is_some_and(|query| {
                 entry.binding.is_some()
-                    && (query.is_empty()
-                        || entry
-                            .participant
-                            .display_name
-                            .to_lowercase()
-                            .contains(query)
-                        || entry.participant.id.0.contains(query))
+                    && matches_agent(
+                        query,
+                        &entry.participant.display_name,
+                        &entry.participant.id,
+                    )
             })
         })
     }
 
+    fn selected_choice(&self, roster: &[ChannelRosterEntry]) -> Option<usize> {
+        let completion = self.completion.as_ref()?;
+        match &completion.focus {
+            CompletionFocus::Exact(focused) => {
+                let role = self.completing_role_target();
+                self.candidates(roster)
+                    .position(|choice| focused.matches_choice(choice, role))
+            }
+            CompletionFocus::Row(selected) => Some(*selected),
+        }
+    }
+
+    fn moved_choice(&self, delta: isize, roster: &[ChannelRosterEntry]) -> usize {
+        self.selected_choice(roster)
+            .map_or(0, |selected| selected.saturating_add_signed(delta))
+            .min(self.candidates(roster).count().saturating_sub(1))
+    }
+
     pub(super) fn move_completion(&mut self, delta: isize, roster: &[ChannelRosterEntry]) {
-        let count = self.candidates(roster).count();
+        let selected = self.moved_choice(delta, roster);
         if let Some(completion) = &mut self.completion {
-            completion.selected = completion
-                .selected
-                .saturating_add_signed(delta)
-                .min(count.saturating_sub(1));
+            completion.focus = CompletionFocus::Row(selected);
+        }
+    }
+
+    pub(super) fn completion_focus(
+        &self,
+        delta: isize,
+        roster: &[ChannelRosterEntry],
+    ) -> Option<Arc<CompletionEdit<'static>>> {
+        let choice = self
+            .candidates(roster)
+            .nth(self.moved_choice(delta, roster))?;
+        let edit = CompletionEdit::from_choice(choice, self.completing_role_target())?;
+        Some(Arc::new(edit.into_owned()))
+    }
+
+    pub(super) fn focus_completion(&mut self, edit: &Arc<CompletionEdit<'static>>) {
+        if let Some(completion) = &mut self.completion {
+            completion.focus = CompletionFocus::Exact(Arc::clone(edit));
+        } else {
+            self.reject_completion();
         }
     }
 
@@ -576,15 +697,16 @@ impl Draft {
         roster: &'a [ChannelRosterEntry],
         capacity: usize,
     ) -> impl Iterator<Item = (usize, Choice<'a>, bool)> {
-        let selected = self
-            .completion
-            .as_ref()
-            .map_or(0, |completion| completion.selected);
+        let selected = self.selected_choice(roster);
         self.candidates(roster)
             .enumerate()
-            .skip(selected.saturating_sub(capacity.saturating_sub(1)))
+            .skip(
+                selected
+                    .unwrap_or(0)
+                    .saturating_sub(capacity.saturating_sub(1)),
+            )
             .take(capacity)
-            .map(move |(index, entry)| (index, entry, index == selected))
+            .map(move |(index, entry)| (index, entry, Some(index) == selected))
     }
 
     pub(super) fn completion_edit<'a>(
@@ -597,16 +719,7 @@ impl Draft {
         let (_, choice, _) = self
             .choices(roster, capacity)
             .find(|&(choice, _, chosen)| index.map_or(chosen, |index| choice == index))?;
-        let (entry, coordinator_grant) = match choice {
-            Choice::Agent(entry) => (entry, None),
-            Choice::Coordinator(entry, grant) => (entry, Some(Cow::Borrowed(grant))),
-            Choice::Slash(command) => return Some(CompletionEdit::Slash(command)),
-        };
-        Some(CompletionEdit::Agent {
-            name: Cow::Borrowed(&entry.participant.display_name),
-            binding: Cow::Borrowed(entry.binding.as_ref()?),
-            coordinator_grant,
-        })
+        CompletionEdit::from_choice(choice, self.completing_role_target())
     }
 
     pub(super) fn select_mention(
@@ -615,41 +728,81 @@ impl Draft {
         capacity: usize,
         index: Option<usize>,
     ) -> bool {
-        self.completion_edit(roster, capacity, index)
-            .is_some_and(|edit| self.apply_completion(&edit))
-    }
-
-    pub(super) fn apply_completion(&mut self, edit: &CompletionEdit<'_>) -> bool {
-        let Some(completion) = &self.completion else {
+        let Some(edit) = self.completion_edit(roster, capacity, index) else {
             return false;
         };
+        match self.apply_completion(&edit) {
+            Ok(opened_mention) => {
+                self.completion_rejected = false;
+                opened_mention
+            }
+            Err(error) => {
+                self.error = Some(error.into());
+                false
+            }
+        }
+    }
+
+    pub(super) fn replay_completion(&mut self, edit: &CompletionEdit<'_>) {
+        let compatible = match edit {
+            CompletionEdit::Slash(command) => self
+                .candidates(&[])
+                .any(|choice| matches!(choice, Choice::Slash(option) if option == *command)),
+            CompletionEdit::Agent {
+                name,
+                binding,
+                coordinator_grant,
+                role_target,
+            } => {
+                *role_target == self.completing_role_target()
+                    && self.query().is_some_and(|query| {
+                        if coordinator_grant.is_some() {
+                            "coordinator".starts_with(&query.to_ascii_lowercase())
+                        } else {
+                            matches_agent(&query.to_lowercase(), name, &binding.participant_id)
+                        }
+                    })
+            }
+        };
+        if !compatible || self.apply_completion(edit).is_err() {
+            self.reject_completion();
+        }
+    }
+
+    fn reject_completion(&mut self) {
+        self.completion = None;
+        self.completion_rejected = true;
+    }
+
+    fn apply_completion(&mut self, edit: &CompletionEdit<'_>) -> Result<bool, &'static str> {
+        let completion = self.completion.as_ref().ok_or(COMPLETION_REJECTED)?;
         let range = completion.start..self.input.cursor;
         match edit {
             CompletionEdit::Slash(command) if completion.slash => {
                 if *command == "@" {
-                    return self.insert("@", true);
+                    return Ok(self.insert("@", true));
                 }
-                let Some(inserted) = self.replace_text(range.clone(), command) else {
-                    return false;
-                };
+                let inserted = self
+                    .replace_text(range.clone(), command)
+                    .ok_or(COMPLETION_REJECTED)?;
                 self.splice(range, inserted.len());
                 self.completion = None;
-                self.insert(" ", true)
+                Ok(self.insert(" ", true))
             }
             CompletionEdit::Agent {
                 name,
                 binding,
                 coordinator_grant,
+                ..
             } if !completion.slash => {
                 let value = if coordinator_grant.is_some() {
                     "@coordinator ".into()
                 } else {
                     format!("@{} ", safe_text(name))
                 };
-                let Some(inserted) = self.replace_text(range.clone(), &value) else {
-                    self.error = Some("Mention would exceed the message size limit".into());
-                    return false;
-                };
+                let inserted = self
+                    .replace_text(range.clone(), &value)
+                    .ok_or("Mention would exceed the message size limit")?;
                 self.splice(range, inserted.len());
                 self.mentions.push(Mention {
                     bytes: inserted.start..inserted.end - 1,
@@ -658,9 +811,9 @@ impl Draft {
                 });
                 self.completion = None;
                 self.error = None;
-                false
+                Ok(false)
             }
-            _ => false,
+            _ => Err(COMPLETION_REJECTED),
         }
     }
 
@@ -974,6 +1127,10 @@ impl Draft {
     }
 }
 
+fn matches_agent(query: &str, name: &str, id: &ParticipantId) -> bool {
+    query.is_empty() || name.to_lowercase().contains(query) || id.0.contains(query)
+}
+
 fn paste_text(text: &str) -> std::borrow::Cow<'_, str> {
     if text.len() > 2 * MAX_POST_BYTES || !text.contains('\r') {
         return std::borrow::Cow::Borrowed(text);
@@ -1051,12 +1208,12 @@ mod tests {
             .completion_edit(&roster, 2, Some(1))
             .unwrap()
             .into_owned();
-        draft.apply_completion(&selected);
+        draft.apply_completion(&selected).unwrap();
 
         draft.restore_paste_checkpoint(before_offer);
         draft.paste_at_anchor(0, "prefix ").unwrap();
         draft.insert("@", true);
-        draft.apply_completion(&selected);
+        draft.replay_completion(&selected);
 
         let ChannelRequest::PostUser { post, bindings, .. } =
             draft.post(ChannelId("desk".into())).unwrap()
@@ -1065,6 +1222,25 @@ mod tests {
         };
         assert_eq!(post.text, "prefix @Twin ");
         assert_eq!(bindings, [roster[1].binding.clone().unwrap()]);
+    }
+
+    #[test]
+    fn an_anchored_paste_shifts_an_open_exact_role_query() {
+        let roster = twin_roster();
+        let mut draft = Draft::default();
+        draft.insert("/role coordinator ", true);
+        draft.insert("@", true);
+        draft.insert("Tw", true);
+        let selected = draft
+            .completion_edit(&roster, 2, Some(1))
+            .unwrap()
+            .into_owned();
+
+        draft.paste_at_anchor(0, " ").unwrap();
+        draft.replay_completion(&selected);
+
+        assert_eq!(draft.input.value, " /role coordinator @Twin ");
+        assert_eq!(draft.role_target(), Some(Ok(roster[1].binding.as_ref())));
     }
 
     #[test]

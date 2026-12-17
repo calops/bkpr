@@ -10223,10 +10223,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         if !app.resize_capturing() && app.sidebar_menu.is_none() =>
                     {
                         app.role_activity(terminal.observed_focus(), true);
-                        if let Some(text) = app.defer_composer_text(text) {
-                            let result = app.paste(text);
-                            app.scope_input_result(result)?;
-                        }
+                        let result = app.bracketed_paste(text);
+                        app.scope_input_result(result)?;
                     }
                     event @ (ClientEvent::Legacy(InputEvent::Mouse(_))
                     | ClientEvent::Mouse { .. }) => {

@@ -192,11 +192,13 @@ impl Chat {
         target: &DraftTarget,
         read_only: bool,
     ) -> bool {
-        self.can_target_draft(read_only)
-            && self
-                .active
-                .as_ref()
-                .is_some_and(|active| active.id == target.channel)
+        self.can_target_draft(read_only) && self.owns_current_draft(target)
+    }
+
+    pub(in crate::app) fn owns_current_draft(&self, target: &DraftTarget) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| active.id == target.channel)
             && self
                 .drafts
                 .get(&target.channel)
