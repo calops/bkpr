@@ -2927,13 +2927,33 @@ bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
 
 The request methods are `health`, `inspect`, `subscribe`, `policy_get` and
 `policy_set`. Inspection/subscription queries contain `scope`, `kinds` and
-`limit` (1..64). Scope selectors are AND-combined `session_id`, `workspace_id`
-and `pane_id`; empty `kinds` means all. A session endpoint always clamps reads
-to its own persistent session ID and rejects a conflicting selector. Policy
-writes require an explicit host control socket; workspace/pane policy selectors
-also require a session ID. The most-specific matching policy overrides broader
-rules; ambiguous equal-specificity rules are rejected. An empty policy kind list
-disables that exact scope.
+`limit` (1..64), plus optional `include_channel_attention` and
+`include_session_aggregates` flags that both default to false so requests from
+older readers keep their previous selection. Scope selectors are AND-combined `session_id`, `workspace_id`
+and `pane_id`; empty `kinds` means all. Kinds are `attention`, `error`, `idle`,
+`done` and `all_idle`. A session endpoint always clamps reads to its own
+persistent session ID and rejects a conflicting selector. Policy writes require
+an explicit host control socket; workspace/pane policy selectors also require a
+session ID. The most-specific matching policy overrides broader rules; ambiguous
+equal-specificity rules are rejected. An empty policy kind list disables that
+exact scope.
+
+The default host policy enables `attention`, `error` and `all_idle`. Channel
+question and report attention, blocked question/permission/auth or uncategorized
+attention, and explicit errors notify; per-agent working-to-idle (`idle`) and
+explicit completion (`done`) are tracked but suppressed by default. `all_idle`
+is an aggregate session-wide notification emitted once on an explicit idle
+transition when every tracked live pane in a session is idle after at least one
+explicit working observation since the previous episode; withdrawal does not
+fabricate idle, and any tracked pane reporting working re-arms it. Its source is
+the session without pane or workspace identity, so only host and session-scoped
+policy rules match it. Storage schema version 2 migrates an existing version-1
+host whose root rule is exactly the previous implicit default vector
+(`attention`, `error`, `idle`, `done` in that order) to the new defaults;
+customized, reordered and scoped rules are preserved. Version 1 had no
+provenance marker, so an explicit identical root rule is indistinguishable from
+that default. Explicitly enable any suppressed kind with `policy_set`, using the
+kind names above.
 
 ```sh
 bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
@@ -2941,7 +2961,8 @@ bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
 ```
 
 `inspect` without `after` returns the newest matching retained page, ordered by
-sequence. `subscribe` without `after` establishes a current baseline without
+sequence; legacy queries advance past filtered channel and session aggregate
+records according to their flags. `subscribe` without `after` establishes a current baseline without
 replaying history. To resume, pass the returned cursor unchanged as `after`;
 it contains `store_id`, `sequence` and `loss_generation`. Foreign/future cursors
 are rejected. The cursor advances through filtered entries, and `gap` reports
@@ -2978,7 +2999,7 @@ does not open an HTTP enrollment listener. Requests use the nested shape
 | `public_key` | Persistent host VAPID public key for distributor registration. |
 | `enroll` | Subscription, network policy, source scope, kinds, optional device label and request ID; commits a pending generation and encrypted challenge. |
 | `confirm` | Destination ID, generation and challenge nonce; activates only after proof. |
-| `list` | Bounded secret-free destination/settings summaries, including pending and retired state. |
+| `list` | Bounded secret-free destination/settings summaries, including pending and retired state; `supports_all_idle` opts into the complete kind projection while legacy requests omit aggregate kinds. |
 | `update` | Expected destination generation, scope, kinds and request ID; changes future delivery without replaying history. |
 | `test` | Destination ID, generation and request ID; durably queues an explicit test. |
 | `revoke` | Exact destination generation; removes subscription secrets and cancels undispatched work. |

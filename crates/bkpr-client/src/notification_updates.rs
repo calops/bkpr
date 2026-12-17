@@ -26,6 +26,7 @@ async fn observe(endpoint: &Endpoint, publisher: &mut Publisher<NotificationPage
             request: NotificationRequest::Subscribe {
                 query: NotificationQuery {
                     include_channel_attention: true,
+                    include_session_aggregates: true,
                     ..NotificationQuery::default()
                 },
                 wait_ms: if after.is_none() {
@@ -81,6 +82,7 @@ mod tests {
         ChannelAttentionKind, ChannelNotificationSource, HarnessKind, Notification,
         NotificationCursor, NotificationHealth, NotificationKind, NotificationSource,
         PROTOCOL_VERSION, PaneNotificationSource, ProcessIdentity, Response, SessionInfo,
+        SessionNotificationSource,
     };
     use std::{
         io::Read,
@@ -165,6 +167,7 @@ mod tests {
             query,
             NotificationQuery {
                 include_channel_attention: true,
+                include_session_aggregates: true,
                 ..NotificationQuery::default()
             },
         );
@@ -238,8 +241,26 @@ mod tests {
                 expires_at_ms: 100,
             });
             respond(subscribe(&listener, Some(("first", 42))), channel_page);
+            let mut aggregate_page = page("first", 44, &[]);
+            aggregate_page.notifications.push(Notification {
+                sequence: 44,
+                id: "record-44".into(),
+                source: NotificationSource::Session(SessionNotificationSource {
+                    session: SessionInfo {
+                        name: "fixture".into(),
+                        session_id: "session".into(),
+                        daemon_id: "daemon".into(),
+                        session_instance_id: "instance".into(),
+                    },
+                }),
+                kind: NotificationKind::AllIdle,
+                attention_kind: None,
+                observed_at_ms: 1,
+                expires_at_ms: 100,
+            });
+            respond(subscribe(&listener, Some(("first", 43))), aggregate_page);
             respond(
-                subscribe(&listener, Some(("first", 43))),
+                subscribe(&listener, Some(("first", 44))),
                 page("replacement", 100, &[100]),
             );
             respond(subscribe(&listener, None), page("replacement", 110, &[]));
@@ -275,6 +296,15 @@ mod tests {
                     };
                     assert_eq!(source.intent, ChannelAttentionKind::Question);
                     assert_eq!(source.sequence, 8);
+                    let aggregate = receiver.recv().await.unwrap().unwrap();
+                    assert_eq!(aggregate.notifications.len(), 1);
+                    assert_eq!(aggregate.notifications[0].sequence, 44);
+                    assert_eq!(aggregate.notifications[0].kind, NotificationKind::AllIdle);
+                    let NotificationSource::Session(source) = &aggregate.notifications[0].source
+                    else {
+                        panic!("expected session aggregate notification");
+                    };
+                    assert_eq!(source.session.session_id, "session");
                     let baseline = receiver.recv().await.unwrap().unwrap();
                     assert_eq!(baseline.cursor.store_id, "replacement");
                     assert_eq!(baseline.cursor.sequence, 110);

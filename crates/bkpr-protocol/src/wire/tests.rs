@@ -260,7 +260,12 @@ fn push_requests_are_structural_and_reject_invalid_revisions() {
     };
     let requests = [
         PushRequest::PublicKey {},
-        PushRequest::List {},
+        PushRequest::List {
+            supports_all_idle: false,
+        },
+        PushRequest::List {
+            supports_all_idle: true,
+        },
         PushRequest::Diagnostics {},
         PushRequest::Enroll {
             request_id: "enroll".into(),
@@ -353,6 +358,7 @@ fn notifications_roundtrip_structural_requests_and_optional_cursors() {
         NotificationKind::Error,
         NotificationKind::Idle,
         NotificationKind::Done,
+        NotificationKind::AllIdle,
     ];
     for scope in [
         NotificationScope::default(),
@@ -381,17 +387,18 @@ fn notifications_roundtrip_structural_requests_and_optional_cursors() {
             }),
         ] {
             for enabled in [Vec::new(), kinds.clone()] {
-                for (limit, include_channel_attention) in [
-                    (1, false),
-                    (1, true),
-                    (MAX_NOTIFICATION_LIMIT, false),
-                    (MAX_NOTIFICATION_LIMIT, true),
+                for (limit, include_channel_attention, include_session_aggregates) in [
+                    (1, false, false),
+                    (1, true, false),
+                    (MAX_NOTIFICATION_LIMIT, false, true),
+                    (MAX_NOTIFICATION_LIMIT, true, true),
                 ] {
                     let query = NotificationQuery {
                         scope: scope.clone(),
                         kinds: enabled.clone(),
                         limit,
                         include_channel_attention,
+                        include_session_aggregates,
                     };
                     assert_request(Operation::Notifications {
                         request: NotificationRequest::Inspect {
@@ -456,7 +463,7 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
             None::<planus::Offset<str>>,
         );
         let kinds = builder.create_vector(kinds);
-        let query = g::NotificationQuery::create(&mut builder, scope, kinds, limit, false);
+        let query = g::NotificationQuery::create(&mut builder, scope, kinds, limit, false, false);
         let store_id = builder.create_string(store_id);
         let cursor = g::NotificationCursor::create(&mut builder, store_id, 0, 0);
         let inspect = g::NotificationRequestInspect::create(&mut builder, query, Some(cursor));
@@ -475,11 +482,12 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
         panic!("expected notification inspection");
     };
     assert!(!query.include_channel_attention);
+    assert!(!query.include_session_aggregates);
     for bytes in [
         unchecked_inspect(0, &[], "store", "session"),
         unchecked_inspect(65, &[], "store", "session"),
         unchecked_inspect(1, &[g::NotificationKind::Error; 2], "store", "session"),
-        unchecked_inspect(1, &[g::NotificationKind::Error; 5], "store", "session"),
+        unchecked_inspect(1, &[g::NotificationKind::Error; 6], "store", "session"),
         unchecked_inspect(1, &[], "", "session"),
         unchecked_inspect(1, &[], &"s".repeat(257), "session"),
         unchecked_inspect(1, &[], "store", "bad\nsession"),
@@ -508,6 +516,19 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
     let kinds = indirect(&unknown_kind, kinds_field);
     unknown_kind[kinds + 4] = 255;
     assert!(decode_request(&unknown_kind).is_err());
+    let all_idle = unchecked_inspect(
+        1,
+        &[
+            g::NotificationKind::Attention,
+            g::NotificationKind::Error,
+            g::NotificationKind::Idle,
+            g::NotificationKind::Done,
+            g::NotificationKind::AllIdle,
+        ],
+        "store",
+        "session",
+    );
+    assert!(decode_request(&all_idle).is_ok());
 }
 
 #[test]

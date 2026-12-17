@@ -104,21 +104,7 @@ impl Desktop {
                 remaining.min(u128::from(u64::MAX)) as u64
             ))
             .unwrap_or(now);
-        let state = match &record.source {
-            NotificationSource::Channel(source) => match source.intent {
-                ChannelAttentionKind::Question => "Channel question",
-                ChannelAttentionKind::Report => "Channel report",
-            },
-            NotificationSource::Pane(_) => match (record.kind, record.attention_kind.as_deref()) {
-                (NotificationKind::Attention, Some("permission")) => "Permission needed",
-                (NotificationKind::Attention, Some("question")) => "Question waiting",
-                (NotificationKind::Attention, Some("auth")) => "Authentication needed",
-                (NotificationKind::Attention, _) => "Attention needed",
-                (NotificationKind::Error, _) => "Error reported",
-                (NotificationKind::Idle, _) => "Became idle",
-                (NotificationKind::Done, _) => "Completion reported",
-            },
-        };
+        let state = alert_state(&record);
         self.present(
             Target {
                 owner,
@@ -248,6 +234,29 @@ impl Desktop {
             .map(|target| target.expires)
             .chain(self.channels.iter().map(|alert| alert.ready))
             .min()
+    }
+}
+
+fn alert_state(record: &Notification) -> &'static str {
+    match &record.source {
+        NotificationSource::Channel(source) => match source.intent {
+            ChannelAttentionKind::Question => "Channel question",
+            ChannelAttentionKind::Report => "Channel report",
+        },
+        NotificationSource::Session(_) => match record.kind {
+            NotificationKind::AllIdle => "All agents are idle",
+            _ => "Session update",
+        },
+        NotificationSource::Pane(_) => match (record.kind, record.attention_kind.as_deref()) {
+            (NotificationKind::Attention, Some("permission")) => "Permission needed",
+            (NotificationKind::Attention, Some("question")) => "Question waiting",
+            (NotificationKind::Attention, Some("auth")) => "Authentication needed",
+            (NotificationKind::Attention, _) => "Attention needed",
+            (NotificationKind::Error, _) => "Error reported",
+            (NotificationKind::Idle, _) => "Became idle",
+            (NotificationKind::Done, _) => "Completion reported",
+            (NotificationKind::AllIdle, _) => "All agents are idle",
+        },
     }
 }
 
@@ -452,5 +461,21 @@ mod tests {
         let mut changed = pane;
         changed.status = PaneStatus::Exited;
         assert!(!source_is_current(&source, &session, &changed));
+    }
+    #[test]
+    fn session_aggregate_alert_uses_the_session_wide_idle_label() {
+        let (session, _, _) = fixture();
+        let record = Notification {
+            sequence: 1,
+            id: "aggregate".into(),
+            source: NotificationSource::Session(bkpr_protocol::SessionNotificationSource {
+                session,
+            }),
+            kind: NotificationKind::AllIdle,
+            attention_kind: None,
+            observed_at_ms: 1,
+            expires_at_ms: 100,
+        };
+        assert_eq!(alert_state(&record), "All agents are idle");
     }
 }

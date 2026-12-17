@@ -233,11 +233,7 @@ fn registry_watcher_receives_hidden_harness_status_without_admitting_any_views()
             .iter()
             .map(|record| record.kind)
             .collect::<Vec<_>>(),
-        [
-            NotificationKind::Attention,
-            NotificationKind::Error,
-            NotificationKind::Done
-        ]
+        [NotificationKind::Attention, NotificationKind::Error]
     );
     assert!(page.notifications.iter().all(|record| {
         let source = record.source.as_pane().unwrap();

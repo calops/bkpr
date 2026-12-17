@@ -15,20 +15,59 @@ Per-pane ordering and feed epochs fence replacement; no status-only process scan
 or second terminal parser is introduced.
 
 Routine working reports, duplicate reports and disabled notification kinds do
-not write episode state to disk. Episode suppression is volatile and withdrawn
-with its source; a restart never restores live authority from historical rows.
-Distinct attention categories remain eligible within an episode. Only an
-explicit working-to-idle transition produces idle; done requires an explicit
-report. The default policy enables attention, error, idle and done. Existing persisted policy overrides are preserved.
+not write durable notification records. Episode state remains tracked in the
+volatile worker so policy changes never replay an episode that already
+happened. Episode suppression is volatile and withdrawn with its source; a
+restart never restores live authority from historical rows. Distinct attention
+categories remain eligible within an episode. Only an explicit working-to-idle
+transition produces per-agent idle; done requires an explicit report.
 
-Existing stores retain their saved policy, including an earlier default. To explicitly enable every kind on an existing host without restarting it:
+All notification eligibility goes through the host policy rules keyed by the
+typed `NotificationKind` table:
+
+| Backend source/event | Kind | Default |
+| --- | --- | --- |
+| Committed channel attention (questions and reports selected by channel policy) | `attention` | enabled |
+| Blocked agent attention (question, permission or auth category, or uncategorized) | `attention` | enabled |
+| Explicit harness error | `error` | enabled |
+| All observed live agents in a session become idle after activity | `all_idle` | enabled |
+| Individual working-to-idle transition | `idle` | disabled |
+| Explicit harness-reported done | `done` | disabled |
+
+Channel attention shares the `attention` kind with blocked agent attention:
+both channel question and report intents notify by default once the channel's
+attention settings make the post user-attention. Blocked attention delivers
+every validated category, including `auth`, because each requests explicit user
+action. Completion and per-agent idle are still derived and recorded in volatile
+state; only their default notification eligibility is suppressed, and both can
+be enabled later through policy rules.
+
+The aggregate `all_idle` alert is session-wide across workspaces. Relevant live
+agents are the session's currently tracked pane observations; withdrawal or
+replacement removes a pane without fabricating idle. A session enters an
+all-idle episode only on an explicit idle transition when every tracked pane is
+idle and at least one agent reported `working` since the previous episode. It
+notifies once per episode and re-arms only when a tracked agent reports
+`working` again. Its structured source is the owning session without pane or
+workspace identity, so host and session policy rules control it and workspace
+or pane rules do not match it.
+
+Storage schema version 2 migrates an existing version-1 host whose root policy
+is exactly the previous implicit default vector (`attention`, `error`, `idle`,
+`done`, in that order) to the new defaults above. Any customized or reordered
+root policy and every scoped rule are preserved, and storage version 2 never
+migrates an explicit later policy back. Version 1 recorded no policy provenance,
+so an explicitly saved root rule identical in content and order to that implicit
+default is indistinguishable and migrates as well. An explicit override that
+includes the suppressed kinds remains available:
 
 ```sh
 bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \
-  '{"version":12,"op":"notifications","request":{"method":"policy_set","policy":{"scope":{},"kinds":["attention","error","idle","done"]}}}'
+  '{"version":12,"op":"notifications","request":{"method":"policy_set","policy":{"scope":{},"kinds":["attention","error","all_idle","idle","done"]}}}'
 ```
 
-More-specific saved rules still override the host rule. This changes event eligibility, not the TUI's local focused-pane suppression.
+More-specific saved rules still override the host rule. This changes event
+eligibility, not the TUI's local focused-pane suppression.
 
 One bounded worker owns the host's private `notifications/notifications.sqlite3`.
 `rusqlite` 0.42.0 is MIT-licensed and actively maintained
@@ -81,16 +120,11 @@ Status comes only from currently authorized OSC 7501/native observations under t
 
 Current status publication coalesces state and frontend waits expose latest snapshots. Relevant validated transitions must be captured before coalescing can erase attention episodes; do not implement notifications by diffing client snapshots. Repeated reports, status text/progress changes and unrelated registry revisions must not manufacture new attention requests. Source withdrawal, native outlet EOF, foreground loss, binding replacement and clears are not successful task completion.
 
-Initial event/rule candidates:
-
-| Event | Initial policy |
-| --- | --- |
-| Question/permission/other blocked attention | Notify configured destinations. |
-| Explicit harness error | Notify configured destinations. |
-| Working to idle | Configurable; describe as idle, never infer task success. |
-| Explicit harness-reported done | Eligible according to user preferences; do not invent completion where absent. |
-| Execution exit | Separate lifecycle fact; distinguish user-requested closure from unexpected exit. |
-| Working/progress | Update/coalesce an existing presentation where supported, not a notification storm. |
+The default policy table above is authoritative for all implemented event
+eligibility. Execution exit remains a separate lifecycle fact, distinguishing
+user-requested closure from unexpected exit. Working/progress updates coalesce
+an existing presentation where supported instead of producing a notification
+storm; idle and done keep their explicit evidence requirements.
 
 CI completion, application bells and explicit OSC application notification requests are later event sources with separate provenance and opt-in policy. Arbitrary OSC 9/99/777 content must not become authenticated harness status.
 
@@ -104,8 +138,11 @@ An interrupted transfer retries the same message identity, independently of the
 unread badge and agent wakes. Pending transfer expires seven days after the post.
 The notification source identifies the original session, workspace, channel and
 message. Push does not contain chat text or attachment contents.
-Native notification queries opt in with `include_channel_attention`. Older
-queries retain their pane-only view and advance past filtered channel records.
+Native notification queries opt in with `include_channel_attention` for
+channel attention and `include_session_aggregates` for session-wide aggregate
+alerts. Requests omitting the new flag retain their previous channel/pane
+selection and advance past session aggregate records; older pane-only requests
+also omit `include_channel_attention`.
 
 ## Events, notifications and deliveries
 
@@ -195,8 +232,11 @@ subscription secrets do not. Empty filters mute automatic alerts without
 destroying the proven route.
 
 Eligible notification records and their outbox admissions commit in one SQLite
-transaction, independent of terminal/session lifetime. New enrollment and filter
-changes never replay notification history. Enrollment/update/test receipts
+transaction, independent of terminal/session lifetime. Legacy `list` requests
+receive only kinds their older readers can decode; aggregate-aware clients opt
+into the complete destination-kind projection with `supports_all_idle`, while
+new mobile builds surface `all_idle` as "All agents are idle". New enrollment
+and filter changes never replay notification history. Enrollment/update/test receipts
 promise exact-request deduplication for seven days and return its expiry; the
 bounded ledger rejects saturation rather than dropping an unexpired promise.
 Do not blindly retry an ambiguous mutation after its receipt horizon.
@@ -331,6 +371,13 @@ Clicking opens the original message. The TUI suppresses presentation only
 when the exact source is rendered in the physically focused channel view.
 The catalog supplies unread badges, not notifications. New attachments and
 reconnects start a fresh feed baseline without replaying older alerts.
+
+Session-wide aggregate idle alerts use the owning session as their source. The
+OS alert title is `Bkpr · All agents are idle` and its body is the session name;
+terminals that support only a title combine both into that title. They have no
+pane or workspace navigation target, so activation closes the alert without
+selecting or creating a pane. Pane alerts keep exact-source focus suppression;
+aggregate alerts are not suppressed by a single focused pane.
 
 Unconfirmed/unsupported OSC 99 means no OS presentation attempt; a UI toast is not an OS delivery receipt. OSC 99 has no provider-acceptance/display acknowledgement, so successful writes remain unknown outcomes. Multiple TUI instances may independently notify, and the OS may group or discard attempts. No direct native fallback or new dependency is installed: [notify-rust 4.19](https://docs.rs/notify-rust/4.19.0/notify_rust/) was evaluated, but a TUI-local native provider can target the wrong machine when the TUI itself is SSH-hosted. The selected terminal path preserves viewing-machine ownership.
 

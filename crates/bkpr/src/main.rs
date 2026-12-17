@@ -213,7 +213,7 @@ fn remote_notifications(roots: &session::Roots) -> Result<()> {
         } => matches!(
             **request,
             PushRequest::PublicKey {}
-                | PushRequest::List {}
+                | PushRequest::List { .. }
                 | PushRequest::Diagnostics {}
                 | PushRequest::Enroll { .. }
                 | PushRequest::Confirm { .. }

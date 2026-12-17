@@ -78,6 +78,7 @@ final class PushPayload {
             case "error": return "Task reported an error";
             case "idle": return "Task is idle";
             case "done": return "Task done";
+            case "all_idle": return "All agents are idle";
             default: throw new JSONException("Unknown push status");
         }
     }

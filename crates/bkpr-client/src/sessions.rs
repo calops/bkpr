@@ -1975,36 +1975,43 @@ impl Coordinator {
                 .then(|| session.app.as_ref().and_then(App::focused_application))
                 .flatten();
             for record in page.notifications {
-                let NotificationSource::Pane(source) = &record.source else {
-                    if let NotificationSource::Channel(source) = &record.source
-                        && crate::desktop::source_session_is_current(
-                            &source.session,
-                            attachment.info(),
-                        )
-                    {
+                if !crate::desktop::source_session_is_current(
+                    record.source.session(),
+                    attachment.info(),
+                ) {
+                    continue;
+                }
+                match &record.source {
+                    NotificationSource::Pane(source) => {
+                        let context = session
+                            .app
+                            .as_ref()
+                            .map(|app| {
+                                crate::desktop::Context::resolve(
+                                    source,
+                                    attachment.info(),
+                                    &app.registry,
+                                )
+                            })
+                            .unwrap_or_default();
+                        if context.current
+                            && attended
+                                .as_ref()
+                                .is_some_and(|(pane, _)| *pane == source.pane_id)
+                        {
+                            continue;
+                        }
+                        let context = context.description(source);
+                        self.desktop.show(owner, record, &context, terminal, out)?;
+                    }
+                    NotificationSource::Channel(_) => {
                         self.desktop.queue_channel(owner, record);
                     }
-                    continue;
-                };
-                if !crate::desktop::source_session_is_current(&source.session, attachment.info()) {
-                    continue;
+                    NotificationSource::Session(_) => {
+                        let context = safe_text(&attachment.info().name);
+                        self.desktop.show(owner, record, &context, terminal, out)?;
+                    }
                 }
-                let context = session
-                    .app
-                    .as_ref()
-                    .map(|app| {
-                        crate::desktop::Context::resolve(source, attachment.info(), &app.registry)
-                    })
-                    .unwrap_or_default();
-                if context.current
-                    && attended
-                        .as_ref()
-                        .is_some_and(|(pane, _)| *pane == source.pane_id)
-                {
-                    continue;
-                }
-                let context = context.description(source);
-                self.desktop.show(owner, record, &context, terminal, out)?;
             }
             out.flush()?;
             break;
@@ -2279,6 +2286,24 @@ impl Coordinator {
             NotificationSource::Channel(channel) => {
                 self.start_channel_activation(target.owner, channel);
                 // Dispatch the rest of this input batch before completion can change focus.
+                return Ok(false);
+            }
+            NotificationSource::Session(source) => {
+                let current = self.sessions.get(target.owner.slot).is_some_and(|session| {
+                    session.present
+                        && session.generation == target.owner.generation
+                        && session.owner.as_ref().is_some_and(|attachment| {
+                            crate::desktop::source_session_is_current(
+                                &source.session,
+                                attachment.info(),
+                            )
+                        })
+                });
+                if !current {
+                    self.app_mut()
+                        .notify("Notification source is no longer available".into());
+                }
+                // Session-wide aggregate alerts have no pane or workspace to open.
                 return Ok(false);
             }
         };
