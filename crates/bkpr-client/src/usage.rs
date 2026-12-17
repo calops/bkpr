@@ -598,7 +598,7 @@ impl State {
         };
         let key = |index: u16| {
             let (source, usage) = snapshot.report(snapshot.accounts[usize::from(index)]);
-            usage.account.key(&source.launch_id)
+            usage.account.curated_key(source.harness, &source.launch_id)
         };
         if self.icons_dirty {
             let was_disambiguating = self.disambiguating_icons;
@@ -927,7 +927,9 @@ fn build_details(
                     snapshot.report(snapshot.accounts[usize::from(report.accounts[0])]);
                 account_ink(
                     brand,
-                    observation.account.key(&anchor.launch_id),
+                    observation
+                        .account
+                        .curated_key(anchor.harness, &anchor.launch_id),
                     provider.multiple_accounts,
                     icons,
                     palette,

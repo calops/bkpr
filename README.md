@@ -98,8 +98,10 @@ Banked resets show the reported count and next expiry, never a quota refill.
 Unknown (`?`) or elapsed (`past`) expiry does not change the banked reset count.
 The summary labels each provider when several are shown. Equivalent reports can
 share one display row without identifying the account. Measured Omp credentials
-and OpenCode members stay separate when their identity is unknown. Details shows
-the latest original reports from live launches, with resets and expiry in UTC.
+other than OpenCode Go and OpenCode members stay separate when their identity is
+unknown; unattributed Omp OpenCode Go reports are assumed to be one account and
+merge newest-sample-first. Details shows the latest original reports from live
+launches, with resets and expiry in UTC.
 Focused panes emphasize their own reported usage. Workspace chat emphasizes
 usage associated with live agents across all windows in that workspace. Focus
 changes emphasis without changing the displayed reports or their order.
@@ -354,7 +356,8 @@ status from each live launch. Reset countdowns and
 observation ages use days/hours/minutes; a due reset never fabricates a refill.
 Used-fraction bars are green, yellow from 50%, and red from 80%; applications
 can supply another named threshold policy. Account labels appear only for
-multiple distinct identities per provider, including source-local unknown credentials.
+multiple distinct identities per provider, including source-local unknown credentials;
+unattributed Omp OpenCode Go reports are treated as one account.
 The overview has no focused harness, so fresh observations keep their severity
 colors regardless of a publisher's credential selection. The daemon withdraws a
 launch's observations when it ends. Connection loss can leave cached observations,

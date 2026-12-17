@@ -22,7 +22,7 @@ impl Inputs<'_> {
         (source, &source.report.accounts[usize::from(account)])
     }
 
-    fn report_rank(&self, reference: UsageReportRef) -> (bool, bool, u64, &str) {
+    fn report_rank(&self, reference: UsageReportRef) -> (bool, bool, u64, &str, u8) {
         let (source, usage) = self.report(reference);
         let windows = windows(usage);
         let stamp = windows
@@ -35,6 +35,7 @@ impl Inputs<'_> {
             !windows.is_empty(),
             stamp.unwrap_or_else(|| rank_stamp(source, report_stamp(usage))),
             &source.launch_id,
+            reference.1,
         )
     }
 
@@ -47,6 +48,7 @@ impl Inputs<'_> {
                     has_quantity(window),
                     rank_stamp(source, usage.window_sample_at_ms(window)),
                     &source.launch_id,
+                    reference.1,
                 );
                 let entry = selected
                     .entry(window.id.as_str())
@@ -110,6 +112,45 @@ fn separate_unverified(source: &UsageSource, usage: &AccountUsage) -> bool {
         && (source.harness == HarnessKind::Omp
             || source.opencode_workspace_id(&usage.account).is_some()
             || source.harness == HarnessKind::Opencode && usage.account.local_id.is_none())
+}
+
+/// Explicit product fallback: Omp's unattributed OpenCode Go reports lack a
+/// cross-launch credential identity, so all such reports are assumed to belong
+/// to one account. Separate keys in one Omp profile will merge.
+fn assumed_single_omp_opencode_go(
+    source: &UsageSource,
+    provider_id: &str,
+    account_id: Option<&str>,
+) -> bool {
+    source.harness == HarnessKind::Omp && provider_id == "opencode-go" && account_id.is_none()
+}
+
+fn account_group_key<'a>(source: &'a UsageSource, usage: &'a AccountUsage) -> UsageAccountKey<'a> {
+    usage.account.curated_key(source.harness, &source.launch_id)
+}
+
+fn selection_group_key<'a>(
+    source: &'a UsageSource,
+    selection: &'a UsageSelection,
+) -> Option<UsageAccountKey<'a>> {
+    if assumed_single_omp_opencode_go(
+        source,
+        &selection.provider_id,
+        selection.account_id.as_deref(),
+    ) && let Some(local_id) = selection.local_id.as_deref()
+    {
+        return source
+            .report
+            .accounts
+            .iter()
+            .find(|usage| {
+                usage.account.provider_id == selection.provider_id
+                    && usage.account.account_id.is_none()
+                    && usage.account.local_id.as_deref() == Some(local_id)
+            })
+            .map(|usage| account_group_key(source, usage));
+    }
+    Some(selection.key(&source.launch_id))
 }
 
 fn unavailable(usage: &AccountUsage) -> Option<&str> {
@@ -250,7 +291,7 @@ pub(super) fn project(
     for (index, source) in sources.iter().enumerate() {
         for (account, usage) in source.report.accounts.iter().enumerate() {
             orders
-                .entry(usage.account.key(&source.launch_id))
+                .entry(account_group_key(source, usage))
                 .or_default()
                 .push(UsageReportRef(index as u16, account as u8));
         }
@@ -287,12 +328,14 @@ pub(super) fn project(
                         .report
                         .accounts
                         .iter()
-                        .map(|usage| positions[&usage.account.key(&source.launch_id)]),
+                        .map(|usage| positions[&account_group_key(source, usage)]),
                 );
             } else {
                 for selection in &source.report.active {
                     if selection.account_id.is_some() || selection.local_id.is_some() {
-                        if let Some(&account) = positions.get(&selection.key(&source.launch_id)) {
+                        if let Some(key) = selection_group_key(source, selection)
+                            && let Some(&account) = positions.get(&key)
+                        {
                             selected.push(account);
                         }
                     } else {
@@ -302,11 +345,15 @@ pub(super) fn project(
                             .iter()
                             .filter(|usage| usage.account.provider_id == selection.provider_id);
                         if let Some(usage) = reported.next()
-                            && reported.next().is_none()
                             && (usage.account.account_id.is_none()
                                 || provider_counts[selection.provider_id.as_str()] == 1)
                         {
-                            selected.push(positions[&usage.account.key(&source.launch_id)]);
+                            let account = positions[&account_group_key(source, usage)];
+                            if reported.all(|other| {
+                                positions[&account_group_key(source, other)] == account
+                            }) {
+                                selected.push(account);
+                            }
                         }
                     }
                 }

@@ -60,10 +60,11 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   same response without a per-report store identity and credential generation.
   Runtime, configuration and environment-only Go probes lack a row ID, and
   [Go's own report](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/usage/opencode-go.ts#L169-L178)
-  identifies the plan and endpoint, not the credential. Bkpr keeps unverified
-  measurements separate across launches and doesn't inspect credential stores.
-  An opaque native credential tag
-  is tracked in [Omp #22995](https://github.com/can1357/oh-my-pi/issues/22995).
+  identifies the plan and endpoint, not the credential. Unverified measurements
+  stay launch-separated except for the explicit Omp OpenCode Go fallback in
+  Publication requirements; Bkpr doesn't inspect credential stores. An opaque
+  native credential tag is tracked in
+  [Omp #22995](https://github.com/can1357/oh-my-pi/issues/22995).
   Native [banked-reset details in 19.2.1](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage.ts#L74-L144)
   provide `availableCount` and per-credit `expiresAt`; redemption cooldown and
   ordinary quota refill are separate facts. One typed reset inventory retains
@@ -129,7 +130,10 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
 Launch authentication supplies provenance; a caller must not choose another
 launch, pane or harness. Sequence reports within a launch independently of native
 conversation binding. Unknown account identity remains source-qualified and must
-not merge unrelated accounts. Keep backend receipt time separate from native
+not merge unrelated accounts, except the explicit product fallback that assumes
+unattributed Omp OpenCode Go reports are one account across launches (newest
+sample wins; distinct keys in one Omp profile merge; other providers and
+accounts are unaffected). Keep backend receipt time separate from native
 observation time; retaining an old value is not a fresh observation. Preserve
 all independently reported windows and unknown fields. Neither a reset time
 passing nor a missing window establishes zero use or renewed availability.
