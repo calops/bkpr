@@ -1736,7 +1736,6 @@ impl Chat {
         &self,
         event: &'a KeyEvent,
         read_only: bool,
-        listing: bool,
     ) -> Option<ComposerEdit<'a>> {
         let context = self.context();
         if !matches!(context, Context::Chat | Context::ChatMention)
@@ -1758,9 +1757,7 @@ impl Chat {
                 self.composer_completion_edit(None, read_only)
             }
             Some(Action::Navigate(navigation))
-                if listing
-                    && context == Context::ChatMention
-                    && self.paint.completion_capacity() > 0 =>
+                if context == Context::ChatMention && self.paint.completion_capacity() > 0 =>
             {
                 let active = self.active.as_ref()?;
                 let draft = self.current_draft()?;

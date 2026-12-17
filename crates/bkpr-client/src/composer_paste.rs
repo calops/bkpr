@@ -726,11 +726,7 @@ impl App {
         if !capture.orders_edits() {
             return false;
         }
-        let Some(edit) = self.chat.composer_input_edit(
-            event,
-            self.options.read_only,
-            matches!(capture.phase, Phase::Listing(_)),
-        ) else {
+        let Some(edit) = self.chat.composer_input_edit(event, self.options.read_only) else {
             return false;
         };
         self.order_composer_edit(edit).is_none()
@@ -773,10 +769,11 @@ impl App {
             }
             return None;
         }
-        if matches!(capture.phase, Phase::Listing(_)) {
-            // Render type-ahead immediately, but retain the preceding edit
-            // state once so a text reply can take its original place in order.
-            if capture.checkpoint.is_none() {
+        let listing = matches!(capture.phase, Phase::Listing(_));
+        if listing || matches!(edit, ComposerEdit::FocusCompletion(_)) {
+            // Listing paints type-ahead. Known text defers content edits, but
+            // picker navigation still paints and replays its exact identity.
+            if listing && capture.checkpoint.is_none() {
                 capture.checkpoint = self.chat.checkpoint_composer_paste(&capture.target);
             }
             if !self
@@ -785,7 +782,7 @@ impl App {
             {
                 return Some(edit);
             }
-            capture.visible_edits += 1;
+            capture.visible_edits += usize::from(listing);
         }
         capture.defer(edit);
         None
@@ -1287,6 +1284,35 @@ mod tests {
                 posted_binding(&mut app, &channel, "prefix @Twin "),
                 selected
             );
+        }
+    }
+
+    #[test]
+    fn completion_navigation_after_mime_listing_keeps_the_latest_identity() {
+        for choose_during_read in [false, true] {
+            let (mut app, channel, _) = composer();
+            let screen = bkpr_protocol::Size {
+                cols: 120,
+                ..size()
+            };
+            let roster = twin_roster();
+            let first = roster[0].binding.clone().unwrap();
+            set_mention_members(&mut app.chat, roster);
+            start_offer(&mut app);
+            type_key(&mut app, screen, "Digit2", "@");
+            paint_composer_frame(&mut app, screen);
+            type_key(&mut app, screen, "ArrowDown", "");
+            assert!(!finish_offer(&mut app, TEXT).is_empty());
+            type_key(&mut app, screen, "ArrowUp", "");
+            if choose_during_read {
+                type_key(&mut app, screen, "Enter", "");
+            }
+            finish_read(&mut app, TEXT, "cHJlZml4IA==");
+            if !choose_during_read {
+                paint_composer_frame(&mut app, screen);
+                type_key(&mut app, screen, "Enter", "");
+            }
+            assert_eq!(posted_binding(&mut app, &channel, "prefix @Twin "), first);
         }
     }
 
