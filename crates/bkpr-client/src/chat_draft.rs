@@ -204,8 +204,10 @@ impl Draft {
     }
 
     fn set_cursor(&mut self, cursor: usize) {
-        self.input
-            .set_cursor_with_atomic_ranges(cursor, self.files.iter().map(|file| file.bytes.clone()));
+        self.input.set_cursor_with_atomic_ranges(
+            cursor,
+            self.files.iter().map(|file| file.bytes.clone()),
+        );
     }
 
     fn insert_anchored(
@@ -1045,7 +1047,10 @@ mod tests {
         let mut draft = Draft::default();
         let before_offer = draft.paste_checkpoint();
         draft.insert("@", true);
-        let selected = draft.completion_edit(&roster, 2, Some(1)).unwrap().into_owned();
+        let selected = draft
+            .completion_edit(&roster, 2, Some(1))
+            .unwrap()
+            .into_owned();
         draft.apply_completion(&selected);
 
         draft.restore_paste_checkpoint(before_offer);

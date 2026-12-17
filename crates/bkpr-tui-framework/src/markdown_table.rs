@@ -253,9 +253,8 @@ impl Table {
                         layout.rows.push(LayoutRow::Text(range))
                     });
                 }
-                let indent = (usize::from(columns >= 4) * 2).min(
-                    columns.saturating_sub(atom_width(document, &document.lines[value].text)),
-                );
+                let indent = (usize::from(columns >= 4) * 2)
+                    .min(columns.saturating_sub(atom_width(document, &document.lines[value].text)));
                 document.reflow_line(value, columns - indent, |range| {
                     let start = layout.cells.len();
                     layout.cells.push(Cell {

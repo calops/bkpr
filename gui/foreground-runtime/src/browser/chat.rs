@@ -1,11 +1,12 @@
 mod composer;
+mod images;
 
 use super::{Catalog, Page, PaneBrowser};
 use crate::EndpointRequest;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, AttachmentPreview, ChannelEntry, ChannelId, ChannelPage,
-    ChannelUpdate, DownloadedAttachment, HistoryBound, HistoryPage, MessageEntry, PostIntent,
-    download_attachment, list_workspace_channels, new_post_key, read_attachment_preview,
+    AttachmentDescriptor, AttachmentId, ChannelEntry, ChannelId, ChannelPage, ChannelUpdate,
+    DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES, MessageEntry,
+    PostIntent, download_attachment_with_progress, list_workspace_channels, new_post_key,
     read_channel_history, upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
@@ -15,10 +16,13 @@ use bkpr_mobile_preview::{
 pub(super) use composer::Composer;
 use slint::{Model, ModelRc, SharedString, VecModel};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -28,8 +32,64 @@ const LIVE_PAGE_ROWS: usize = 64;
 const LIVE_PAGE_BYTES: usize = 256 * 1024;
 const LOOKUP_DEADLINE: Duration = Duration::from_secs(30);
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(600);
+static NEXT_TRANSFER: AtomicU64 = AtomicU64::new(1);
 
-type Export = dyn Fn(&DownloadedAttachment) -> anyhow::Result<()>;
+type Export = dyn Fn(u64, &DownloadedAttachment) -> anyhow::Result<()>;
+
+/// Lifecycle of one explicit attachment download before platform handoff.
+///
+/// `started` runs on the foreground event thread. `progress` and `ended` may
+/// run on a download or foreground thread, so implementations must be cheap,
+/// thread-safe and must not call back into the browser.
+pub trait AttachmentExportObserver: Send + Sync {
+    /// One verified download started with its display name.
+    fn started(&self, transfer: u64, name: &str);
+    /// Cumulative bytes written to the private download file and its exact total.
+    fn progress(&self, transfer: u64, copied: u64, total: u64);
+    /// The transfer ended without platform handoff because it failed or was cancelled.
+    fn ended(&self, transfer: u64);
+}
+
+struct NoopObserver;
+
+impl AttachmentExportObserver for NoopObserver {
+    fn started(&self, _: u64, _: &str) {}
+    fn progress(&self, _: u64, _: u64, _: u64) {}
+    fn ended(&self, _: u64) {}
+}
+
+struct ExportTransfer {
+    transfer: u64,
+    observer: Arc<dyn AttachmentExportObserver>,
+    handed_off: bool,
+}
+
+impl ExportTransfer {
+    fn new(transfer: u64, observer: Arc<dyn AttachmentExportObserver>) -> Self {
+        Self {
+            transfer,
+            observer,
+            handed_off: false,
+        }
+    }
+
+    fn hand_off(mut self) {
+        self.handed_off = true;
+    }
+}
+
+impl Drop for ExportTransfer {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            self.observer.ended(self.transfer);
+        }
+    }
+}
+
+struct DownloadedExport {
+    attachment: DownloadedAttachment,
+    transfer: ExportTransfer,
+}
 
 fn file_glyph(name: &str, mime: &str) -> SharedString {
     let glyph = bkpr_file_icons::resolve(name, mime).glyph;
@@ -40,6 +100,7 @@ fn file_glyph(name: &str, mime: &str) -> SharedString {
 pub(super) struct AttachmentExport {
     directory: PathBuf,
     publish: Box<Export>,
+    observer: Arc<dyn AttachmentExportObserver>,
 }
 
 #[derive(Clone)]
@@ -151,6 +212,7 @@ pub(super) struct Chat {
     watch: WatchState,
     catalog_lookup: LookupState<CatalogLookup>,
     history_lookup: LookupState<HistoryBound>,
+    images: images::Images,
 }
 
 #[derive(Clone, Copy)]
@@ -384,11 +446,13 @@ impl Rows {
                         description: attachment.description.unwrap_or_default().into(),
                         size: attachment_size(attachment.byte_len).into(),
                         previewable: attachment.previewable,
+                        byte_len: i32::try_from(attachment.byte_len).unwrap_or(i32::MAX),
                     }
                 })
                 .collect::<Vec<_>>();
             let body = chat_markdown_with_attachments(
                 &message.text,
+                &attachments,
                 message.attachment_spans.iter().filter_map(|span| {
                     let attachment = attachments
                         .iter()
@@ -718,6 +782,7 @@ impl PaneBrowser {
                     );
                 }
             });
+        Self::bind_chat_images(owner);
         Self::bind_composer(owner);
     }
 
@@ -1062,7 +1127,9 @@ impl PaneBrowser {
             && self.view.get_chat_draft_edit_unsettled()
             && let Some(error) = error
         {
-            catalog.composer.defer_upload_failure(draft, upload_id, error);
+            catalog
+                .composer
+                .defer_upload_failure(draft, upload_id, error);
             return;
         }
         let completion = catalog.composer.finish_upload(
@@ -1136,7 +1203,9 @@ impl PaneBrowser {
                 .panes
                 .as_deref()
                 .zip(catalog.chat.selected.as_ref())
-                .filter(|(_, channel)| self.view.get_chat_channel_id().as_str() == channel.id.as_ref())
+                .filter(|(_, channel)| {
+                    self.view.get_chat_channel_id().as_str() == channel.id.as_ref()
+                })
                 .map(|(panes, channel)| composer::Target::new(panes, channel));
             let defer = selected.is_some() && self.view.get_chat_draft_edit_unsettled();
             if let Some(range) = catalog.composer.cancel_uploading(selected, defer) {
@@ -1158,9 +1227,26 @@ impl PaneBrowser {
         directory: PathBuf,
         publish: impl Fn(&DownloadedAttachment) -> anyhow::Result<()> + 'static,
     ) {
+        self.configure_attachment_export_with_observer(
+            directory,
+            move |_, attachment| publish(attachment),
+            NoopObserver,
+        );
+    }
+
+    /// Configure an explicit user-facing file export and observe its download
+    /// lifecycle before platform handoff. `publish` receives the transfer identity
+    /// so the platform can continue the same transfer while copying the handled file.
+    pub fn configure_attachment_export_with_observer(
+        &self,
+        directory: PathBuf,
+        publish: impl Fn(u64, &DownloadedAttachment) -> anyhow::Result<()> + 'static,
+        observer: impl AttachmentExportObserver + 'static,
+    ) {
         self.attachment_export.replace(Some(AttachmentExport {
             directory,
             publish: Box::new(publish),
+            observer: Arc::new(observer),
         }));
         self.view.set_attachment_export_supported(true);
     }
@@ -1220,20 +1306,39 @@ impl PaneBrowser {
         ))
     }
 
+    fn attachment_name(&self, post: &str, id: &str) -> Option<String> {
+        let remotes = self.remotes.borrow();
+        let catalog = remotes.selected()?;
+        let row = catalog
+            .chat
+            .history
+            .pages
+            .iter()
+            .flat_map(|page| page.model.iter())
+            .find(|row| row.id == post)?;
+        row.attachments
+            .iter()
+            .find(|attachment| attachment.id == id)
+            .map(|attachment| attachment.name.as_str().to_owned())
+    }
+
     fn save_attachment(self: &Rc<Self>, post: &str, id: &str) {
         let current = self.view.get_chat_preview();
         if current.saving && current.busy {
             return;
         }
-        let Some(directory) = self
+        let Some((directory, observer)) = self
             .attachment_export
             .borrow()
             .as_ref()
-            .map(|export| export.directory.clone())
+            .map(|export| (export.directory.clone(), export.observer.clone()))
         else {
             return;
         };
         let Some((endpoint, panes, channel)) = self.attachment_target(post, id, false) else {
+            return;
+        };
+        let Some(name) = self.attachment_name(post, id) else {
             return;
         };
         let pending = ChatPreview {
@@ -1243,13 +1348,18 @@ impl PaneBrowser {
             saving: true,
             ..Default::default()
         };
+        self.retire_attachment_preview_pin();
         self.view.set_chat_preview(pending.clone());
+        let transfer = NEXT_TRANSFER.fetch_add(1, Ordering::Relaxed);
+        observer.started(transfer, &name);
+        let export = ExportTransfer::new(transfer, observer.clone());
+        let progress_observer = observer;
         let attachment = AttachmentId(id.to_owned());
         let weak = Rc::downgrade(self);
         let started = self.runtime.borrow_mut().lookup_chat_attachment(
             move || async move {
                 let file = tempfile::tempfile_in(directory)?;
-                download_attachment(
+                let attachment = download_attachment_with_progress(
                     &endpoint.config,
                     &endpoint.pin,
                     &endpoint.identity,
@@ -1258,8 +1368,16 @@ impl PaneBrowser {
                     attachment,
                     file,
                     Duration::from_secs(600),
+                    MAX_ATTACHMENT_BYTES,
+                    move |copied, total| {
+                        progress_observer.progress(transfer, copied, total);
+                    },
                 )
-                .await
+                .await?;
+                Ok(DownloadedExport {
+                    attachment,
+                    transfer: export,
+                })
             },
             {
                 let pending = pending.clone();
@@ -1278,7 +1396,7 @@ impl PaneBrowser {
     fn complete_attachment_export(
         &self,
         mut pending: ChatPreview,
-        result: anyhow::Result<DownloadedAttachment>,
+        result: anyhow::Result<DownloadedExport>,
     ) {
         if !self.attachment_is_current(&pending) {
             return;
@@ -1288,10 +1406,15 @@ impl PaneBrowser {
             let export = handler
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("File export unavailable"))?;
-            (export.publish)(&download)
+            let transfer = download.transfer.transfer;
+            (export.publish)(transfer, &download.attachment)?;
+            Ok(download.transfer)
         });
         match exported {
-            Ok(()) => self.view.set_chat_preview(ChatPreview::default()),
+            Ok(transfer) => {
+                transfer.hand_off();
+                self.view.set_chat_preview(ChatPreview::default());
+            }
             Err(error) => {
                 pending.busy = false;
                 pending.status = slint::format!("Could not save file: {error:#}");
@@ -1310,87 +1433,6 @@ impl PaneBrowser {
             && current.saving == pending.saving
     }
 
-    fn preview_attachment(self: &Rc<Self>, post: &str, id: &str, reveal: bool) {
-        let current = self.view.get_chat_preview();
-        if current.saving && current.busy {
-            return;
-        }
-        if !current.saving && current.post == post && current.attachment == id {
-            self.clear_attachment_preview();
-            return;
-        }
-        let Some((endpoint, panes, channel)) = self.attachment_target(post, id, true) else {
-            return;
-        };
-        let pending = ChatPreview {
-            post: post.into(),
-            attachment: id.into(),
-            busy: true,
-            ..Default::default()
-        };
-        self.view.set_chat_preview(pending.clone());
-        if reveal {
-            self.view
-                .invoke_reveal_chat_preview(pending.post.clone(), pending.attachment.clone());
-        }
-        let attachment = AttachmentId(id.to_owned());
-        let weak = Rc::downgrade(self);
-        let started = self.runtime.borrow_mut().lookup_chat_attachment(
-            move || async move {
-                read_attachment_preview(
-                    &endpoint.config,
-                    &endpoint.pin,
-                    &endpoint.identity,
-                    &panes.session,
-                    &channel,
-                    attachment,
-                    LOOKUP_DEADLINE,
-                )
-                .await
-            },
-            {
-                let pending = pending.clone();
-                move |result| {
-                    if let Some(owner) = weak.upgrade() {
-                        owner.complete_attachment_preview(pending, result);
-                    }
-                }
-            },
-        );
-        if let Err(error) = started {
-            self.complete_attachment_preview(pending, Err(error));
-        }
-    }
-
-    fn complete_attachment_preview(
-        &self,
-        mut pending: ChatPreview,
-        result: anyhow::Result<Option<AttachmentPreview>>,
-    ) {
-        if !self.attachment_is_current(&pending) {
-            return;
-        }
-        pending.busy = false;
-        match result {
-            Ok(Some(image)) => {
-                pending.raster =
-                    slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
-                        &image.rgba,
-                        image.width,
-                        image.height,
-                    ));
-            }
-            Ok(None) => pending.status = "No image preview is available.".into(),
-            Err(error) => pending.status = slint::format!("Could not load preview: {error:#}"),
-        }
-        self.view.set_chat_preview(pending);
-    }
-
-    fn clear_attachment_preview(&self) {
-        self.view.set_chat_preview(ChatPreview::default());
-        self.runtime.borrow_mut().cancel_chat_attachment();
-    }
-
     fn reader_anchor(&self) -> Anchor {
         Anchor {
             y: self.view.get_chat_anchor(),
@@ -1399,6 +1441,7 @@ impl PaneBrowser {
     }
 
     pub(super) fn retain_reader(&self) {
+        self.retain_chat_images();
         let anchor = self.reader_anchor();
         if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
             catalog.retain_chat(anchor);
@@ -1407,6 +1450,8 @@ impl PaneBrowser {
 
     pub(super) fn pause_reader_watch(&self) -> bool {
         self.clear_attachment_preview();
+        self.view.set_chat_live(false);
+        self.pause_chat_images();
         let mut borrowed = self.remotes.borrow_mut();
         let Some(catalog) = borrowed.selected_mut() else {
             return false;
@@ -1448,6 +1493,7 @@ impl PaneBrowser {
             ResumeChat::Channels => self.load_channels(CatalogLookup::Initial),
             ResumeChat::Watch => self.watch_history(),
         }
+        self.resume_chat_images();
     }
 
     fn set_chat_error(&self, message: slint::SharedString, can_retry: bool) {
@@ -1462,6 +1508,7 @@ impl PaneBrowser {
 
     pub(super) fn leave_reader(&self) {
         self.clear_attachment_preview();
+        self.reset_chat_viewer_props();
         self.cancel_post();
         self.cancel_attachment_work(true);
         self.resume_chat.set(None);
@@ -1497,6 +1544,8 @@ impl PaneBrowser {
         self.view.set_chat_workspace("".into());
         self.view.set_chat_older(false);
         self.view.set_chat_newer(false);
+        self.reset_chat_viewer_props();
+        self.clear_chat_image_projection();
     }
 
     fn open_workspace_chat(self: &Rc<Self>) {
@@ -1745,10 +1794,13 @@ impl PaneBrowser {
         self.runtime.borrow_mut().cancel_chat_lookups();
         self.cancel_attachment_work(true);
         self.clear_attachment_preview();
+        self.reset_chat_viewer_props();
+        self.clear_chat_images();
         self.show_channel(restored_anchor);
     }
 
     fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
+        self.publish_chat_image_projection();
         let channel_id = {
             let borrowed = self.remotes.borrow();
             let Some(catalog) = borrowed.selected() else {
@@ -1963,6 +2015,8 @@ impl PaneBrowser {
                 self.restore_composer_text(catalog);
                 self.publish_watch_state(catalog);
                 drop(borrowed);
+                self.reset_chat_viewer_props();
+                self.clear_chat_images();
                 self.cancel_attachment_work(true);
                 self.view.set_chat_channel_id("".into());
                 self.publish_channels();
@@ -1970,11 +2024,13 @@ impl PaneBrowser {
             }
         };
         let history = &mut chat.history;
+        let mut rebuilt = false;
         if snapshot && (history.pages.is_empty() || page.messages.is_empty()) {
             let changed = !history.loaded || !history.pages.is_empty() || !page.messages.is_empty();
             history.latest(page.messages, page.next_before);
             if changed {
                 self.publish_history(history, false);
+                rebuilt = true;
             }
         } else {
             let follows = !chat.history_lookup.pending() && self.view.get_chat_following_latest();
@@ -1995,15 +2051,26 @@ impl PaneBrowser {
                         .insert_row(model.row_count(), history.pages.back().unwrap().page())
                         .expect("chat history model supports appending");
                 }
-                LiveChange::Replace => self.publish_history(history, false),
+                LiveChange::Replace => {
+                    self.publish_history(history, false);
+                    rebuilt = true;
+                }
             }
         }
         self.publish_history_controls(history);
+        let present = rebuilt.then(|| present_posts(history));
         if snapshot && !matches!(chat.watch, WatchState::Current) {
             self.view.set_chat_cached(history.loaded);
         }
         if chat.clear_obsolete_history_failure() {
             self.publish_chat_activity(chat);
+        }
+        drop(borrowed);
+        if let Some(present) = present {
+            self.reconcile_chat_images(&present);
+            self.rebuild_chat_image_projection();
+        } else {
+            self.publish_chat_image_visit();
         }
     }
 
@@ -2074,37 +2141,44 @@ impl PaneBrowser {
             return;
         };
         chat.history_lookup = LookupState::Idle;
-        match result {
+        let present = match result {
             Ok(page) => {
-                match bound {
-                    HistoryBound::Before(_) => {
-                        if chat.history.has_bound(bound)
-                            && chat.history.prepend(page.messages, page.next_before)
-                        {
-                            self.publish_history(&chat.history, true);
-                        }
-                    }
+                let inserted = match bound {
+                    HistoryBound::Before(_) => (chat.history.has_bound(bound)
+                        && chat.history.prepend(page.messages, page.next_before))
+                    .then_some(true),
                     HistoryBound::Latest => {
                         chat.history.complete_latest(
                             page.messages,
                             page.next_before,
                             requested_tail,
                         );
-                        self.publish_history(&chat.history, false);
+                        Some(false)
                     }
                     HistoryBound::After(_) => {
                         unreachable!("mobile paging jumps straight to latest")
                     }
-                }
+                };
+                let present = inserted.map(|inserted| {
+                    self.publish_history(&chat.history, inserted);
+                    present_posts(&chat.history)
+                });
                 self.publish_history_controls(&chat.history);
+                present
             }
             Err(error) if chat.history.has_bound(bound) => {
                 chat.history_lookup =
                     LookupState::Failed(bound, slint::format!("History unavailable: {error:#}"));
+                None
             }
-            Err(_) => (),
-        }
+            Err(_) => None,
+        };
         self.publish_chat_activity(chat);
+        drop(borrowed);
+        if let Some(present) = present {
+            self.reconcile_chat_images(&present);
+            self.rebuild_chat_image_projection();
+        }
     }
 
     fn publish_history(&self, history: &History, inserted: bool) {
@@ -2124,6 +2198,15 @@ impl PaneBrowser {
         self.view
             .set_chat_history_revision(self.view.get_chat_history_revision().wrapping_add(1));
     }
+}
+
+fn present_posts(history: &History) -> HashSet<String> {
+    history
+        .pages
+        .iter()
+        .flat_map(|page| page.model.iter())
+        .map(|row| row.id.as_str().to_owned())
+        .collect()
 }
 
 fn channel_order(channel: &ChannelEntry) -> (u8, &str) {
@@ -2824,5 +2907,40 @@ mod tests {
         assert!(Rc::ptr_eq(&cached, &history.pages.front().unwrap().model));
         assert_eq!(bodies(&history), expected(["1", "2", "3", "4", "5", "6"]));
         assert_eq!(history.bound(1), None);
+    }
+
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<String>>);
+
+    impl AttachmentExportObserver for Recorded {
+        fn started(&self, transfer: u64, name: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("started:{transfer}:{name}"));
+        }
+
+        fn progress(&self, transfer: u64, copied: u64, total: u64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("progress:{transfer}:{copied}/{total}"));
+        }
+
+        fn ended(&self, transfer: u64) {
+            self.0.lock().unwrap().push(format!("ended:{transfer}"));
+        }
+    }
+
+    #[test]
+    fn export_transfer_observes_end_only_before_handoff() {
+        let observer = Arc::new(Recorded::default());
+        let transfer = ExportTransfer::new(7, observer.clone());
+        drop(transfer);
+        assert_eq!(*observer.0.lock().unwrap(), ["ended:7"]);
+
+        let transfer = ExportTransfer::new(8, observer.clone());
+        transfer.hand_off();
+        assert_eq!(*observer.0.lock().unwrap(), ["ended:7"]);
     }
 }

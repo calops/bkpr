@@ -972,8 +972,10 @@ through 1 GiB inclusive, not URLs or symlink sources. It stages a snapshot
 under channel access controls and returns `attachment.id`. Include that ID in
 `channel_post.attachments` for the same channel. Use a shared workspace
 channel; direct channels do not support attachment transfers.
-For an inline PNG illustration, put `![description](attachment:ATTACHMENT_ID)`
-in the Markdown body and include that same ID in `channel_post.attachments`.
+Leave bulk screenshots and deliverables as attachments. To show a requested
+image or a PNG that directly illustrates the message, put
+`![description](attachment:ATTACHMENT_ID)` in the Markdown body and include
+that same ID in `channel_post.attachments`.
 The image appears at that point in the answer. All attachment cards and their
 usual file actions stay at the bottom of the message. References resolve only
 against that post's attachments. Other image sources remain inert alt text.
@@ -1673,7 +1675,7 @@ The filename and preview stay visible; the buttons don't move neighboring cards.
 Open is available for every file.
 Tab and Shift-Tab move between actions, Enter activates the action
 named in the key guide, and Esc returns to the composer. Only PNGs request a
-bounded thumbnail. Browsing never fetches the original.
+bounded thumbnail. The card itself doesn't fetch the original.
 Plain cards are solid rectangles without an outline. Fancy cards round the
 corners of the same theme-colored surface; both modes use the same action targets.
 
@@ -1757,11 +1759,13 @@ HTTP(S) and mail links carry OSC 8 click targets in supporting terminals;
 their destinations stay visible as a fallback. Other URI schemes remain text.
 
 PNG illustrations can reference the same post's attachments with
-`![description](attachment:ATTACHMENT_ID)`. Confirmed Kitty graphics support
-enables inline previews in both normal and fancy modes. Unavailable previews
-and other terminals retain alt text and file actions. Markdown never opens
-local paths or fetches remote images. Message text cannot inject terminal
-escapes; the shared renderer owns hyperlink and styling control sequences.
+`![description](attachment:ATTACHMENT_ID)`. With confirmed Kitty graphics
+support, the TUI displays the original image instead of scaling up the card
+thumbnail. Consecutive illustrations share a row when they fit and wrap
+otherwise, in both normal and fancy modes. When an image can't be displayed,
+its alt text and file actions remain available. Markdown never opens local
+paths or fetches remote images. Message text cannot inject terminal escapes;
+the shared renderer owns hyperlink and styling control sequences.
 
 `!` marks unread attention on the channel and owning workspace. Only the
 backend sets that flag. Viewing a different channel doesn't clear it. The

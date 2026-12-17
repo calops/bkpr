@@ -1,13 +1,17 @@
-//! Seed one inline illustration through a registered user endpoint in the isolated Markdown fixture.
+//! Seed inline illustrations through a registered user endpoint in the isolated Markdown fixture.
 use anyhow::{Context, Result, bail, ensure};
-use bkpr_client::transport::{Endpoint, RegisteredClient};
+use bkpr_client::{
+    channel_files::{Source, TransferClient, UploadMetadata},
+    transport::{Endpoint, RegisteredClient},
+};
 use bkpr_protocol::{
     Operation, Payload,
     channels::{
         AttachmentMediaType, AttachmentUpload, ChannelPost, ChannelRequest, ChannelResponse,
     },
 };
-use std::{env, fs, path::Path};
+use std::{env, fmt::Write as _, fs, path::Path};
+use tokio_util::sync::CancellationToken;
 
 fn request(endpoint: &Endpoint, request: ChannelRequest) -> Result<ChannelResponse> {
     match endpoint.checked_payload(Operation::Channels { request })? {
@@ -16,7 +20,7 @@ fn request(endpoint: &Endpoint, request: ChannelRequest) -> Result<ChannelRespon
     }
 }
 
-fn seed(endpoint: &Endpoint, workspace: String, png: &Path) -> Result<serde_json::Value> {
+fn seed(endpoint: &Endpoint, workspace: String, images: &[String]) -> Result<serde_json::Value> {
     let ChannelResponse::Listed { channels, .. } = request(
         endpoint,
         ChannelRequest::List {
@@ -33,25 +37,48 @@ fn seed(endpoint: &Endpoint, workspace: String, png: &Path) -> Result<serde_json
         .find(|channel| channel.name == "#desk")
         .context("missing fixture desk")?
         .id;
-    let ChannelResponse::AttachmentUploaded { attachment, .. } = request(
-        endpoint,
-        ChannelRequest::UploadAttachment {
-            channel_id: channel.clone(),
-            upload: AttachmentUpload {
-                media_type: AttachmentMediaType::Png,
-                alt_text: Some("Inline checkerboard illustration".into()),
-                bytes: fs::read(png)?,
-            },
-        },
-    )?
-    else {
-        bail!("expected uploaded attachment");
-    };
-    let id = attachment.id;
-    let text = format!(
-        "Before illustration.\n\n![Checkerboard 界](attachment:{id})\n\nAfter illustration, before attachment cards.\n\nIllustration complete.",
-        id = id.as_ref(),
-    );
+    let mut attachments = Vec::with_capacity(images.len());
+    let mut text = String::from("Before illustration.\n\n");
+    for (index, path) in images.iter().enumerate() {
+        let attachment = if index == 0 {
+            let ChannelResponse::AttachmentUploaded { attachment, .. } = request(
+                endpoint,
+                ChannelRequest::UploadAttachment {
+                    channel_id: channel.clone(),
+                    upload: AttachmentUpload {
+                        media_type: AttachmentMediaType::Png,
+                        alt_text: Some("Inline legacy illustration".into()),
+                        bytes: fs::read(path)?,
+                    },
+                },
+            )?
+            else {
+                bail!("expected uploaded attachment");
+            };
+            attachment
+        } else {
+            TransferClient::User(endpoint).upload(
+                &channel,
+                "markdown-inline-file",
+                &mut Source::open(Path::new(path))?,
+                UploadMetadata {
+                    display_name: "Inline file illustration.png",
+                    media_type: "image/png",
+                    alt_text: None,
+                },
+                &CancellationToken::new(),
+                |_| {},
+            )?
+        };
+        write!(
+            text,
+            "![Illustration {} 界](attachment:{})\n\n",
+            index + 1,
+            attachment.id.as_ref()
+        )?;
+        attachments.push(attachment.id);
+    }
+    text.push_str("After illustration, before attachment cards.\n\nIllustration complete.");
     request(
         endpoint,
         ChannelRequest::Post {
@@ -63,21 +90,21 @@ fn seed(endpoint: &Endpoint, workspace: String, png: &Path) -> Result<serde_json
                 intent: Default::default(),
                 mentions: Vec::new(),
                 reply_to: None,
-                attachments: vec![id.clone()],
+                attachments,
                 mention_spans: Vec::new(),
                 source: None,
                 acknowledge_reply: false,
             },
         },
     )?;
-    Ok(serde_json::json!({"attachment":id, "body":text, "syntax_profile":syntax_profile()}))
+    Ok(serde_json::json!({"body":text, "syntax_profile":syntax_profile()}))
 }
 
 fn main() -> Result<()> {
     let arguments: Vec<_> = env::args().skip(1).collect();
     ensure!(
-        arguments.len() == 3,
-        "usage: markdown_fixture SESSION_SOCKET WORKSPACE PNG"
+        arguments.len() == 4,
+        "usage: markdown_fixture SESSION_SOCKET WORKSPACE PNG PNG"
     );
     let mut client = RegisteredClient::register(Path::new(&arguments[0]))?;
     ensure!(
@@ -85,11 +112,7 @@ fn main() -> Result<()> {
         "refusing a non-fixture session"
     );
     client.activate_once(false)?;
-    let result = seed(
-        client.endpoint(),
-        arguments[1].clone(),
-        Path::new(&arguments[2]),
-    );
+    let result = seed(client.endpoint(), arguments[1].clone(), &arguments[2..]);
     let detached = client.detach();
     let receipt = result?;
     detached?;

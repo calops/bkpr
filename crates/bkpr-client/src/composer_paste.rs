@@ -655,7 +655,10 @@ impl App {
         event: &termwiz::input::MouseEvent,
         button: bkpr_protocol::MouseButton,
     ) -> bool {
-        if !self.current_composer_capture().is_some_and(Capture::orders_edits) {
+        if !self
+            .current_composer_capture()
+            .is_some_and(Capture::orders_edits)
+        {
             return false;
         }
         self.chat
@@ -670,7 +673,10 @@ impl App {
     }
 
     pub(super) fn composer_paste_complete_mention(&mut self, x: u16, y: u16) -> bool {
-        if !self.current_composer_capture().is_some_and(Capture::orders_edits) {
+        if !self
+            .current_composer_capture()
+            .is_some_and(Capture::orders_edits)
+        {
             return false;
         }
         self.chat
@@ -739,7 +745,10 @@ impl App {
     }
 
     fn order_composer_edit<'a>(&mut self, edit: ComposerEdit<'a>) -> Option<ComposerEdit<'a>> {
-        if !self.current_composer_capture().is_some_and(Capture::orders_edits) {
+        if !self
+            .current_composer_capture()
+            .is_some_and(Capture::orders_edits)
+        {
             return Some(edit);
         }
         let capture = self.composer_paste.as_mut().unwrap();
@@ -754,7 +763,10 @@ impl App {
             if capture.checkpoint.is_none() {
                 capture.checkpoint = self.chat.checkpoint_composer_paste(&capture.target);
             }
-            if !self.chat.apply_composer_edits(&capture.target, std::slice::from_ref(&edit)) {
+            if !self
+                .chat
+                .apply_composer_edits(&capture.target, std::slice::from_ref(&edit))
+            {
                 return Some(edit);
             }
             capture.visible_edits += 1;
@@ -913,8 +925,8 @@ mod tests {
     };
     use super::*;
     use bkpr_protocol::channels::{
-        ChannelId, ChannelRequest, ChannelSettings, ChannelSummary, MAX_ATTACHMENTS, MAX_POST_BYTES,
-        MembershipMode, MessageId,
+        ChannelId, ChannelRequest, ChannelSettings, ChannelSummary, MAX_ATTACHMENTS,
+        MAX_POST_BYTES, MembershipMode, MessageId,
     };
     use bkpr_protocol::{ColorSource, MouseAction, MouseButton};
     use bkpr_tui_framework::{Rect, Scene, Surface, SurfaceContent, Theme};

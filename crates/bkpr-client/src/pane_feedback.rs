@@ -287,6 +287,13 @@ impl App {
         theme: &Theme,
     ) {
         let now = Instant::now();
+        for (pane, feedback) in &mut self.pane_feedback {
+            if !rects.iter().any(|(id, _)| id == pane) {
+                feedback.rect = None;
+                let pending = feedback.notice == Notice::Opening;
+                feedback.loading.update(pending, false, now);
+            }
+        }
         for (pane, outer) in rects {
             let area = self.pane_content(*outer);
             let Some(feedback) = self.pane_feedback.get_mut(pane) else {

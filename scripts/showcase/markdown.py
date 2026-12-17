@@ -11,14 +11,15 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 
 sys.dont_write_bytecode = True
 
 from capture import PALETTE, Host, Session, spawn_spec, start_ssh
-from composer import Surface, file_view, pasted_preview
-from attachments import drop_namespace_capabilities, png
+from composer import Surface, file_view
+from attachments import drop_namespace_capabilities
 from runtime import (Changes, OwnedProcesses, digest, enter_namespace, native, private_environment,
                      start_display, supervise_namespace, write_json)
 
@@ -110,7 +111,74 @@ def activate_reference(surface: Surface, opened: Path) -> dict:
     return {"target": actual[0], "endpoint": "Kitty click to isolated logging opener; no browser/network"}
 
 
-def run(pair: Path, evidence: Path, label: str, *, remote: bool = False) -> None:
+ILLUSTRATION_COLORS = ((230, 43, 130), (70, 211, 79))
+
+
+def make_illustration(path: Path, color: tuple[int, int, int]) -> None:
+    with Image.new("RGB", (512, 256), color) as image:
+        draw = ImageDraw.Draw(image)
+        # A two-pixel pattern retains contrast at the inline size, but not at 160 px.
+        draw.rectangle((0, 100, 511, 155), fill="black")
+        for x in range(0, 512, 4):
+            draw.rectangle((x, 100, x + 1, 155), fill="white")
+        image.save(path)
+
+
+def inline_proof(path: Path, rows: tuple[int, int, int], packed: bool) -> dict | None:
+    first, last, total = rows
+    with Image.open(path) as frame, frame.convert("RGB") as rgb, rgb.crop(
+        (0, first * rgb.height // total, rgb.width, last * rgb.height // total)
+    ) as image:
+        boxes = []
+        contrasts = []
+        for color in ILLUSTRATION_COLORS:
+            r, g, b = ImageChops.difference(image, Image.new("RGB", image.size, color)).split()
+            mask = ImageChops.lighter(r, ImageChops.lighter(g, b)).point(lambda d: 255 if d == 0 else 0)
+            if not (box := mask.getbbox()):
+                return None
+            left, top, right, bottom = box
+            if right - left <= 160 or bottom - top < 60:
+                return None
+            detail = image.getchannel("R").crop((left + 5, (top + bottom) // 2, right - 5, (top + bottom) // 2 + 1))
+            low, high = detail.getextrema()
+            if high - low < 128:
+                return None
+            boxes.append(box)
+            contrasts.append(high - low)
+    left, right = boxes
+    arranged = abs(left[1] - right[1]) <= 1 and left[2] <= right[0] if packed else left[3] <= right[1]
+    return {"rectangles_px": boxes, "stripe_contrast": contrasts} if arranged else None
+
+
+def capture_inline(surface: Surface, label: str, packed: bool) -> dict:
+    target = surface.owned.evidence / f"{label}.png"
+    deadline = time.monotonic() + 25
+    while (remaining := deadline - time.monotonic()) > 0:
+        content = surface.rc("get-text", "--extent", "screen")
+        if posted(content, "Illustration complete.") and (
+            ("After illustration, before attachment cards." in content) == packed
+        ):
+            lines = content.splitlines()
+            before = next((i for i, line in enumerate(lines) if "Before illustration." in line), None)
+            after = next((i for i, line in enumerate(lines) if "After illustration" in line), None)
+            if before is not None and after is not None and after > before + 1:
+                grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
+                rows = (before + 1, after, int(grid["lines"]))
+                surface.owned.command(
+                    [surface.tools["import"], "-window", surface.window, target],
+                    timeout=remaining,
+                )
+                if proof := inline_proof(target, rows, packed):
+                    settled = surface.rc("get-text", "--extent", "screen")
+                    settled_grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
+                    if settled == content and int(settled_grid["lines"]) == rows[2]:
+                        target.with_suffix(".txt").write_text(settled, encoding="utf-8")
+                        return proof | {"frame_sha256": digest(target)}
+        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+    raise RuntimeError(f"Original inline images did not present {'side by side' if packed else 'on separate rows'}")
+
+
+def run(pair: Path, evidence: Path, label: str, *, remote: bool, inline_only: bool) -> None:
     evidence.mkdir(parents=True, exist_ok=False)
     root = Path(tempfile.mkdtemp(prefix="m-", dir="/tmp"))
     client_root = root / "c" if remote else root
@@ -162,7 +230,8 @@ def run(pair: Path, evidence: Path, label: str, *, remote: bool = False) -> None
         surface.click("Markdown")
         owned.command([tools["xdotool"], "mousemove", "1", "1"])
         surface.screen(lambda text: "#desk" in text and "Details" not in text, "Opened actual channel")
-        for name, message in (("table", TABLE), ("code", CODE), ("constructs", CONSTRUCTS)):
+        markdown_examples = () if inline_only else (("table", TABLE), ("code", CODE), ("constructs", CONSTRUCTS))
+        for name, message in markdown_examples:
             marker = f"{name.capitalize()} complete."
             surface.rc("send-text", "--bracketed-paste", "enable", "--", message)
             surface.screen(lambda text: marker in text, f"Pasted complete {name} draft")
@@ -188,10 +257,11 @@ def run(pair: Path, evidence: Path, label: str, *, remote: bool = False) -> None
                         result[f"link-{mode}-{width}"] = activate_reference(surface, opened)
                 surface.rc("resize-os-window", "--action", "resize", "--unit", "cells", "--width", "140", "--height", "48")
         workspace = session.registry()["workspaces"][0]["id"]
-        source = server_root / "illustration.png"
-        source.write_bytes(png("markdown"))
+        sources = [server_root / f"illustration-{i}.png" for i in range(len(ILLUSTRATION_COLORS))]
+        for source, color in zip(sources, ILLUSTRATION_COLORS, strict=True):
+            make_illustration(source, color)
         probe = native(pair / "markdown_fixture")
-        seeded = owned.command([*server_prefix, probe, session.endpoint, workspace, source])
+        seeded = owned.command([*server_prefix, probe, session.endpoint, workspace, *sources])
         receipt = json.loads(seeded.stdout)
         surface.screen(lambda text: posted(text, "Illustration complete."), "Inline illustration post")
         result["illustration"] = receipt
@@ -207,26 +277,15 @@ else:
     raise SystemExit('Client can read owner-side PNG')
 print('EACCES')
 """
-            denied = owned.command([*client_prefix, native(sys.executable), "-c", denial, source])
+            denied = owned.command([*client_prefix, native(sys.executable), "-c", denial, sources[0]])
             result["client_owner_path"] = denied.stdout.decode().strip()
         for mode in ("plain", "fancy"):
             presentation(surface, mode)
-            for width in (140, 96):
+            for width, packed in ((240, True), (76, False)):
                 surface.rc("resize-os-window", "--action", "resize", "--unit", "cells",
-                           "--width", str(width), "--height", "48")
-                content = surface.screen(
-                    lambda text: posted(text, "Illustration complete.") and
-                    (("After illustration, before attachment cards." in text) == (width == 140)),
-                    "Complete inline illustration after resize")
-                lines = content.splitlines()
-                before = next(i for i, line in enumerate(lines) if "Before illustration." in line)
-                after = next(i for i, line in enumerate(lines) if "After illustration" in line)
-                grid = json.loads(surface.rc("ls"))[0]["tabs"][0]["windows"][0]
-                proof = pasted_preview(surface, content, rows=(before + 1, after, grid["lines"]))
-                if proof["size_px"][0] < 100:
-                    raise RuntimeError(f"Only a thumbnail appeared, not an inline illustration: {proof}")
-                result[f"inline-{mode}-{width}"] = proof
-                surface.capture(f"inline-{mode}-{width}")
+                           "--width", str(width), "--height", "64")
+                name = f"inline-{mode}-{width}"
+                result[name] = capture_inline(surface, name, packed)
         surface.key("ctrl+b")
         surface.key("d")
         if surface.terminal.wait(timeout=20) != 0:
@@ -249,14 +308,16 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--label", default="markdown")
     parser.add_argument("--remote", action="store_true")
+    parser.add_argument("--inline-only", action="store_true", help="Run the real inline image checks only")
     parser.add_argument("--namespace-root", type=Path)
     parser.add_argument("--inside", action="store_true")
     args = parser.parse_args()
     pair, evidence = args.pair.resolve(strict=True), args.out.resolve()
+    inline_only = ["--inline-only"] if args.inline_only else []
     if args.namespace_root:
         enter_namespace(args.namespace_root, [(evidence, True), (pair, False)], [
             str(Path(__file__).resolve()), "--inside", "--remote",
-            "--pair", str(pair), "--out", str(evidence / "ssh"), "--label", args.label])
+            "--pair", str(pair), "--out", str(evidence / "ssh"), "--label", args.label, *inline_only])
     if args.inside:
         if {name for _, name in socket.if_nameindex()} != {"lo"}:
             raise RuntimeError("Remote fixture is not offline")
@@ -268,9 +329,9 @@ def main() -> None:
         for name in ("markdown.py", "composer.py", "attachments.py", "capture.py", "provider.py", "runtime.py", "frame.py"):
             shutil.copyfile(Path(__file__).with_name(name), controller / name)
         supervise_namespace(evidence, controller / "markdown.py", [
-            "--remote", "--pair", str(pair), "--out", str(evidence), "--label", args.label])
+            "--remote", "--pair", str(pair), "--out", str(evidence), "--label", args.label, *inline_only])
         return
-    run(pair, evidence, args.label, remote=args.remote)
+    run(pair, evidence, args.label, remote=args.remote, inline_only=args.inline_only)
 
 
 if __name__ == "__main__":

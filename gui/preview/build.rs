@@ -1,17 +1,50 @@
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+fn slint_path(path: &Path) -> String {
+    let mut result = String::from("\"");
+    for character in path.to_string_lossy().chars() {
+        match character {
+            '\\' => result.push_str("\\\\"),
+            '"' => result.push_str("\\\""),
+            _ => result.push(character),
+        }
+    }
+    result.push('"');
+    result
+}
+
 fn main() {
-    let fonts = [
+    let fonts: HashMap<String, PathBuf> = [
         ("fonts", "BKPR_GUI_FONTS"),
         ("terminal-fonts", "BKPR_GUI_TERMINAL_FONTS"),
     ]
     .map(|(library, variable)| {
         println!("cargo:rerun-if-env-changed={variable}");
-        let path = std::env::var_os(variable)
+        let path = env::var_os(variable)
             .unwrap_or_else(|| panic!("{variable} is unset; use nix develop .#mobile"));
         (library.into(), path.into())
-    });
+    })
+    .into();
     let config = slint_build::CompilerConfiguration::new()
-        .with_library_paths(fonts.into())
+        .with_library_paths(fonts)
         .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles);
     slint_build::compile_with_config("../ui/mobile.slint", config)
         .expect("compile the shared mobile UI");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        let fixture = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+            .join("tests/markdown-table-fixture.slint");
+        let fonts = env::var_os("BKPR_GUI_FONTS").expect("BKPR_GUI_FONTS is set");
+        let output =
+            PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("markdown-table-fixture.rs");
+        let wrapper = format!(
+            "slint::slint! {{\n    #[edition = \"1.19\"]\n    #[library_path(fonts) = {}]\n    export {{ MarkdownTableFixture, ChatTableRow, ChatTableCell, ChatTableAlignment }} from {};\n}}\n",
+            slint_path(Path::new(&fonts)),
+            slint_path(&fixture),
+        );
+        fs::write(output, wrapper).expect("write the Markdown table regression wrapper");
+    }
 }

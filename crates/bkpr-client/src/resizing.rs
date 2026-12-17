@@ -190,6 +190,10 @@ impl App {
     }
 
     pub(super) fn validate_resize(&mut self, size: Size) {
+        if self.state.zoomed() {
+            self.retire_resize();
+            return;
+        }
         if self.resizing.click.as_ref().is_some_and(|click| {
             self.options.read_only
                 || !self.host_focused
@@ -236,6 +240,10 @@ impl App {
         if self.options.read_only {
             bail!("read-only client cannot resize layouts");
         }
+        anyhow::ensure!(
+            !self.state.zoomed(),
+            "pane zoom is active; unzoom before resizing"
+        );
         if !self.host_focused
             || self.state.form.is_some()
             || self.picker_open()
@@ -400,6 +408,7 @@ impl App {
     pub(super) fn update_resize_hover(&mut self, size: Size, position: Option<(u16, u16)>) -> bool {
         let position = position.filter(|_| {
             !self.options.read_only
+                && !self.state.zoomed()
                 && self.host_focused
                 && self.state.form.is_none()
                 && !self.picker_open()
@@ -465,7 +474,7 @@ impl App {
     }
 
     pub(super) fn resize_feedback(&self, size: Size) -> Vec<Rect> {
-        if self.options.read_only || !self.host_focused {
+        if self.options.read_only || !self.host_focused || self.state.zoomed() {
             return Vec::new();
         }
         if self.chat.visible() {
@@ -516,6 +525,9 @@ impl App {
     }
 
     fn begin_divider_resize_at(&mut self, size: Size, x: u16, y: u16, at: Instant) -> Result<bool> {
+        if self.state.zoomed() {
+            return Ok(false);
+        }
         let previous = self.resizing.click.take();
         let area = self.screen_geometry(size).1;
         let Some(window) = self.state.current_window(&self.registry) else {

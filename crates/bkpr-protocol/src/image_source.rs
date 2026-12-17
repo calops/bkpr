@@ -1,7 +1,7 @@
 //! Original program image payloads carried inline by `planus_v1_sources` scenes.
 use crate::{Image, ImageSourceEncoding, PixelFormat};
 use anyhow::{Context, Result, ensure};
-use std::io::Read;
+use std::io::{BufRead, Read, Seek};
 
 /// Inline scene encoding whose images may carry their original PNG/zlib payload instead of pixels.
 pub const SOURCES_SCENE_ENCODING: &str = "planus_v1_sources";
@@ -48,6 +48,43 @@ pub fn decode_png_rgba(
     format: PixelFormat,
     decoded_len: usize,
 ) -> Result<Vec<u8>> {
+    let opened = open_png(body, width, height, format, decoded_len)?;
+    let mut pixels = vec![0; decoded_len];
+    decode_opened_png(opened, decoded_len, &mut pixels)?;
+    Ok(pixels)
+}
+
+/// Decode a static PNG directly into a caller-owned RGBA output slice.
+///
+/// `output` must be exactly `decoded_len` bytes. The decoder preserves the same
+/// format, complete-file checksum/termination checks and grayscale-alpha to RGBA
+/// conversion as [`decode_png_rgba`] without allocating a second full-size
+/// pixel buffer. Partial output is unspecified when this returns an error.
+pub fn decode_png_rgba_into(
+    body: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    decoded_len: usize,
+    output: &mut [u8],
+) -> Result<()> {
+    ensure!(output.len() == decoded_len, "PNG output length mismatch");
+    let opened = open_png(body, width, height, format, decoded_len)?;
+    decode_opened_png(opened, decoded_len, output)
+}
+
+struct OpenedPng<R: BufRead + Seek> {
+    reader: png::Reader<R>,
+    color: png::ColorType,
+}
+
+fn open_png(
+    body: &[u8],
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    decoded_len: usize,
+) -> Result<OpenedPng<std::io::Cursor<&[u8]>>> {
     ensure!(
         format == PixelFormat::Rgba,
         "PNG image must be declared RGBA"
@@ -61,7 +98,7 @@ pub fn decode_png_rgba(
             .checked_add(1024 * 1024)
             .context("PNG size limit")?,
     });
-    let mut reader = decoder.read_info()?;
+    let reader = decoder.read_info()?;
     let info = reader.info();
     ensure!(
         info.width == width && info.height == height && !info.is_animated(),
@@ -69,21 +106,58 @@ pub fn decode_png_rgba(
     );
     let (color, depth) = reader.output_color_type();
     ensure!(depth == png::BitDepth::Eight, "PNG output depth");
-    let mut buffer = vec![0; reader.output_buffer_size().context("PNG output size")?];
-    let frame = reader.next_frame(&mut buffer)?;
-    // Forwarded bytes must be a complete file: read through IEND, checking every chunk CRC.
-    reader.finish()?;
-    buffer.truncate(frame.buffer_size());
-    let pixels = match color {
-        png::ColorType::Rgba => buffer,
-        png::ColorType::GrayscaleAlpha => buffer
-            .chunks_exact(2)
-            .flat_map(|ga| [ga[0], ga[0], ga[0], ga[1]])
-            .collect(),
+    let output_len = reader.output_buffer_size().context("PNG output size")?;
+    match color {
+        png::ColorType::Rgba => {
+            ensure!(output_len == decoded_len, "PNG decoded length mismatch");
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let source_len = decoded_len / 2;
+            ensure!(
+                decoded_len.is_multiple_of(2) && output_len == source_len,
+                "PNG decoded length mismatch"
+            );
+        }
         _ => anyhow::bail!("unexpected PNG output color type"),
-    };
-    ensure!(pixels.len() == decoded_len, "PNG decoded length mismatch");
-    Ok(pixels)
+    }
+    Ok(OpenedPng { reader, color })
+}
+
+fn decode_opened_png<R: BufRead + Seek>(
+    mut opened: OpenedPng<R>,
+    decoded_len: usize,
+    output: &mut [u8],
+) -> Result<()> {
+    match opened.color {
+        png::ColorType::Rgba => {
+            let frame = opened.reader.next_frame(output)?;
+            ensure!(
+                frame.buffer_size() == decoded_len,
+                "PNG decoded length mismatch"
+            );
+            // Forwarded bytes must be a complete file: read through IEND, checking every chunk CRC.
+            opened.reader.finish()?;
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let source_len = decoded_len / 2;
+            let frame = opened.reader.next_frame(&mut output[..source_len])?;
+            ensure!(
+                frame.buffer_size() == source_len,
+                "PNG decoded length mismatch"
+            );
+            opened.reader.finish()?;
+            // Expand from the tail so each destination write only overwrites
+            // source pixels that have already been consumed.
+            for pixel in (0..source_len / 2).rev() {
+                let source = pixel * 2;
+                let (gray, alpha) = (output[source], output[source + 1]);
+                let destination = pixel * 4;
+                output[destination..destination + 4].copy_from_slice(&[gray, gray, gray, alpha]);
+            }
+        }
+        _ => anyhow::bail!("unexpected PNG output color type"),
+    }
+    Ok(())
 }
 
 /// Verify PNG image-data termination, including the zlib trailer a frame reader
@@ -189,6 +263,92 @@ mod tests {
         assert_eq!(decoded, rgba);
         assert!(decode_png_rgba(&png_bytes, 8, height, PixelFormat::Rgba, 8 * 8 * 4).is_err());
         assert!(decode_png_rgba(&png_bytes, width, height, PixelFormat::Rgb, 16 * 8 * 3).is_err());
+
+        let mut direct = vec![0u8; rgba.len()];
+        decode_png_rgba_into(
+            &png_bytes,
+            width,
+            height,
+            PixelFormat::Rgba,
+            rgba.len(),
+            &mut direct,
+        )
+        .unwrap();
+        assert_eq!(direct, rgba);
+        let mut short = vec![0u8; rgba.len() - 1];
+        assert!(
+            decode_png_rgba_into(
+                &png_bytes,
+                width,
+                height,
+                PixelFormat::Rgba,
+                rgba.len(),
+                &mut short,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn grayscale_alpha_direct_decode_matches_the_owned_path() {
+        let (width, height) = (4u32, 3u32);
+        let ga: Vec<u8> = (0..width * height)
+            .flat_map(|pixel| [pixel as u8 * 11, 255 - pixel as u8 * 7])
+            .collect();
+        let expected: Vec<u8> = ga
+            .chunks_exact(2)
+            .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
+            .collect();
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+            encoder.set_color(png::ColorType::GrayscaleAlpha);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&ga)
+                .unwrap();
+        }
+        let decoded = decode_png_rgba(
+            &png_bytes,
+            width,
+            height,
+            PixelFormat::Rgba,
+            (width * height * 4) as usize,
+        )
+        .unwrap();
+        let mut direct = vec![0u8; decoded.len()];
+        decode_png_rgba_into(
+            &png_bytes,
+            width,
+            height,
+            PixelFormat::Rgba,
+            direct.len(),
+            &mut direct,
+        )
+        .unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(direct, expected);
+        assert!(
+            decode_png_rgba_into(
+                &png_bytes,
+                width + 1,
+                height,
+                PixelFormat::Rgba,
+                decoded.len(),
+                &mut direct,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_decode_validates_before_allocating() {
+        let error = decode_png_rgba(b"not a png", 1, 1, PixelFormat::Rgb, usize::MAX).unwrap_err();
+        assert!(format!("{error:#}").contains("must be declared RGBA"));
+        let error = decode_png_rgba(b"not a png", 1, 1, PixelFormat::Rgba, usize::MAX).unwrap_err();
+        assert!(format!("{error:#}").contains("PNG size limit"));
     }
 
     #[test]

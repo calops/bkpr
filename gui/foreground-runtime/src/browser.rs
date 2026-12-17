@@ -31,6 +31,7 @@ use std::{
     sync::Arc,
 };
 
+pub use chat::AttachmentExportObserver;
 pub use push::{PushChallenge, PushDistributor, PushPlatform, PushTap};
 
 #[derive(Clone, Copy, PartialEq)]

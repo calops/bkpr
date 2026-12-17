@@ -836,8 +836,9 @@ impl PaneBrowser {
         let Some(catalog) = remotes.selected_mut() else {
             return;
         };
-        let Some(target) = writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
-            .filter(|target| target.channel == channel)
+        let Some(target) =
+            writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
+                .filter(|target| target.channel == channel)
         else {
             return;
         };
@@ -1519,8 +1520,15 @@ mod tests {
         );
         composer.finish(Phase::Unknown);
         composer.request_removal(desk, &second_key);
-        assert!(composer.apply_removals(desk, &mut Selection::default()).is_none());
-        assert_eq!(composer.text(desk).unwrap().as_str(), "[Image 1]猫 [File 1]");
+        assert!(
+            composer
+                .apply_removals(desk, &mut Selection::default())
+                .is_none()
+        );
+        assert_eq!(
+            composer.text(desk).unwrap().as_str(),
+            "[Image 1]猫 [File 1]"
+        );
     }
 
     #[test]
@@ -1543,8 +1551,15 @@ mod tests {
                 composer.finish_upload(desk, removed, Ok(descriptor("gone.txt", 20)));
                 composer.request_removal(desk, &format!("instance:{removed}"));
             }
-            assert_eq!(composer.text(desk).unwrap().as_str(), "漢字 [File 1][File 2]hello");
-            assert!(composer.apply_removals(target("other"), &mut Selection::default()).is_none());
+            assert_eq!(
+                composer.text(desk).unwrap().as_str(),
+                "漢字 [File 1][File 2]hello"
+            );
+            assert!(
+                composer
+                    .apply_removals(target("other"), &mut Selection::default())
+                    .is_none()
+            );
             let mut after = selection(start + 9, start + 9);
             composer
                 .edit_at(
@@ -1559,10 +1574,15 @@ mod tests {
             let post = composer.begin(desk).unwrap();
             assert_eq!(post.text.as_str(), "漢字 [File 1]candidate");
             assert_eq!(after.range(&post.text), Some(24..24));
-            assert_eq!(post.attachments, [kept.clone()]);
-            assert_eq!(post.attachment_spans, [ChannelAttachmentSpan {
-                start: 7, end: 15, attachment_id: kept.id
-            }]);
+            assert_eq!(post.attachments.as_slice(), std::slice::from_ref(&kept));
+            assert_eq!(
+                post.attachment_spans,
+                [ChannelAttachmentSpan {
+                    start: 7,
+                    end: 15,
+                    attachment_id: kept.id
+                }]
+            );
         }
     }
 

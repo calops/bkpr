@@ -1,4 +1,6 @@
-use crate::{ChatBlock, ChatBlockKind, ChatTableAlignment, ChatTableCell, ChatTableRow};
+use crate::{
+    ChatAttachment, ChatBlock, ChatBlockKind, ChatTableAlignment, ChatTableCell, ChatTableRow,
+};
 use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
 use slint::{ModelRc, StyledText, VecModel};
 use std::{borrow::Cow, ops::Range};
@@ -6,10 +8,16 @@ use std::{borrow::Cow, ops::Range};
 // GFM pads short rows with empty cells. Bound that expansion before building UI models.
 const TABLE_CELL_BUDGET: usize = 2048;
 
+struct ParsedImage {
+    span: Range<usize>,
+    alt: String,
+    destination: String,
+}
+
 /// Project a UTF-8 chat body once for the shared timeline. The original body is
 /// not modified, and untrusted markup cannot fetch assets or open links.
 pub fn chat_markdown(body: &str) -> ModelRc<ChatBlock> {
-    chat_markdown_with_attachments(body, [])
+    chat_markdown_with_attachments(body, &[], [])
 }
 
 /// A display annotation for one committed inline attachment caption.
@@ -22,11 +30,13 @@ pub struct AttachmentCaption<'a> {
     pub glyph: Option<&'a str>,
 }
 
+/// Project previewable same-post `attachment:` images as lazy image blocks.
 /// Render only the label inside each committed caption as a bold, theme-colored native link.
 /// The caller must authorize each action in the displayed post before acting. Invalid ranges
 /// stay inert; source that would hide an authorized caption is shown literally.
 pub fn chat_markdown_with_attachments<'a>(
     body: &str,
+    attachments: &[ChatAttachment],
     captions: impl IntoIterator<Item = AttachmentCaption<'a>>,
 ) -> ModelRc<ChatBlock> {
     let mut captions: Vec<_> = captions
@@ -56,18 +66,23 @@ pub fn chat_markdown_with_attachments<'a>(
         end = caption.range.end;
         true
     });
-    ModelRc::new(VecModel::from(blocks(body, &captions)))
+    ModelRc::new(VecModel::from(blocks(body, attachments, &captions)))
 }
 
 type Edit<'a> = (Range<usize>, Option<&'a AttachmentCaption<'a>>);
 
 const INLINE_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
 
-fn blocks(body: &str, captions: &[AttachmentCaption<'_>]) -> Vec<ChatBlock> {
+fn blocks(
+    body: &str,
+    attachments: &[ChatAttachment],
+    captions: &[AttachmentCaption<'_>],
+) -> Vec<ChatBlock> {
     let mut result = Vec::new();
     let options = INLINE_OPTIONS | Options::ENABLE_TABLES;
     let mut events = Parser::new_ext(body, options).into_offset_iter();
     let mut table_cells_left = TABLE_CELL_BUDGET;
+    let mut next_image_slot = 0;
     let mut end = 0;
     while let Some((event, outer)) = events.next() {
         let gap = append_gap(body, end..outer.start.max(end), captions, &mut result);
@@ -97,23 +112,81 @@ fn blocks(body: &str, captions: &[AttachmentCaption<'_>]) -> Vec<ChatBlock> {
                 let mut code_captions = Vec::new();
                 let mut inner: Option<Range<usize>> = None;
                 let mut depth = 1;
+                let mut images: Vec<ParsedImage> = Vec::new();
+                let mut active_image: Option<(usize, ParsedImage)> = None;
+                let mut image_parent_depths =
+                    if !attachments.is_empty() && matches!(&tag, Tag::Paragraph) {
+                        vec![1]
+                    } else {
+                        Vec::new()
+                    };
                 for (event, range) in events.by_ref() {
-                    match event {
-                        Event::Start(_) => depth += 1,
-                        Event::End(_) => {
+                    match &event {
+                        Event::Start(child) => {
+                            if !attachments.is_empty()
+                                && active_image.is_none()
+                                && image_parent_depths.contains(&depth)
+                                && let Tag::Image { dest_url, .. } = child
+                            {
+                                active_image = Some((
+                                    depth,
+                                    ParsedImage {
+                                        span: range.clone(),
+                                        alt: String::new(),
+                                        destination: dest_url.to_string(),
+                                    },
+                                ));
+                            }
+                            if !attachments.is_empty()
+                                && matches!(child, Tag::Paragraph | Tag::Item)
+                            {
+                                image_parent_depths.push(depth + 1);
+                            }
+                            depth += 1;
+                        }
+                        Event::End(child_end) => {
                             depth -= 1;
                             if depth == 0 {
                                 break;
                             }
-                        }
-                        Event::Text(text) if matches!(tag, Tag::CodeBlock(_)) => {
-                            // Synthesized indentation has no source offsets.
-                            for caption in visibility.cover(&range) {
-                                let start = code.len() + caption.range.start - range.start;
-                                code_captions
-                                    .push((start..start + caption.range.len(), Some(caption)));
+                            let finished = if let Some((image_depth, image)) = &mut active_image {
+                                if depth == *image_depth && matches!(child_end, TagEnd::Image) {
+                                    image.span.start = image.span.start.min(range.start);
+                                    image.span.end = image.span.end.max(range.end);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if finished && let Some((_, image)) = active_image.take() {
+                                images.push(image);
                             }
-                            code.push_str(&text);
+                            if matches!(child_end, TagEnd::Paragraph | TagEnd::Item)
+                                && image_parent_depths.last() == Some(&(depth + 1))
+                            {
+                                image_parent_depths.pop();
+                            }
+                        }
+                        Event::Text(text) | Event::Code(text) => {
+                            if let Some((_, image)) = &mut active_image {
+                                image.alt.push_str(text);
+                            }
+                            if matches!(&tag, Tag::CodeBlock(_)) {
+                                // Synthesized indentation has no source offsets.
+                                for caption in visibility.cover(&range) {
+                                    let start = code.len() + caption.range.start - range.start;
+                                    code_captions
+                                        .push((start..start + caption.range.len(), Some(caption)));
+                                }
+                                code.push_str(text);
+                            }
+                        }
+                        Event::SoftBreak | Event::HardBreak => {
+                            if let Some((_, image)) = &mut active_image {
+                                image.alt.push(' ');
+                            }
                         }
                         _ => {}
                     }
@@ -122,6 +195,24 @@ fn blocks(body: &str, captions: &[AttachmentCaption<'_>]) -> Vec<ChatBlock> {
                         inner.end = inner.end.max(range.end);
                     } else {
                         inner = Some(range);
+                    }
+                }
+                if !images.is_empty() {
+                    let source = SplitSource {
+                        body,
+                        outer: &outer,
+                        captions,
+                    };
+                    let images = resolved_images(&outer, &images, attachments);
+                    let mut split_visibility = visibility;
+                    let blocks = if matches!(&tag, Tag::BlockQuote(_)) {
+                        split_quote(source, images, &mut split_visibility)
+                    } else {
+                        split_paragraph(source, images, &mut split_visibility)
+                    };
+                    if let Some(blocks) = blocks.filter(|_| split_visibility.is_complete()) {
+                        push_split_blocks(&mut result, blocks, gap, &mut next_image_slot);
+                        continue;
                     }
                 }
                 Some(match tag {
@@ -151,7 +242,10 @@ fn blocks(body: &str, captions: &[AttachmentCaption<'_>]) -> Vec<ChatBlock> {
                                 body,
                                 outer.clone(),
                                 captions,
-                                InlineSyntax::Quote,
+                                InlineSyntax::Quote {
+                                    starts_line: true,
+                                    trim: false,
+                                },
                             ),
                             ..ChatBlock::default()
                         }
@@ -217,6 +311,26 @@ fn append_gap(
     (blank_lines(&from_first_line[source.len()..]) - 1).max(0)
 }
 
+fn push_split_blocks(
+    result: &mut Vec<ChatBlock>,
+    blocks: Vec<ChatBlock>,
+    gap: i32,
+    next_image_slot: &mut i32,
+) {
+    let mut first = true;
+    for mut block in blocks {
+        if block.kind == ChatBlockKind::Image {
+            block.image_slot = *next_image_slot;
+            *next_image_slot += 1;
+        }
+        result.push(ChatBlock {
+            blank_lines: if first { gap } else { 0 },
+            ..block
+        });
+        first = false;
+    }
+}
+
 fn table<'a>(
     body: &'a str,
     events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>,
@@ -261,6 +375,166 @@ fn table<'a>(
     None
 }
 
+fn resolved_images<'a>(
+    outer: &Range<usize>,
+    images: &'a [ParsedImage],
+    attachments: &'a [ChatAttachment],
+) -> Vec<(&'a ParsedImage, &'a ChatAttachment)> {
+    let mut resolved = Vec::new();
+    for image in images {
+        let Some(id) = image.destination.strip_prefix("attachment:") else {
+            continue;
+        };
+        let Some(attachment) = attachments
+            .iter()
+            .find(|attachment| attachment.id.as_str() == id && attachment.previewable)
+        else {
+            continue;
+        };
+        if image.span.start < outer.start
+            || image.span.end > outer.end
+            || image.span.start >= image.span.end
+        {
+            continue;
+        }
+        resolved.push((image, attachment));
+    }
+    resolved.sort_by_key(|(image, _)| image.span.start);
+    resolved
+}
+
+fn image_block(image: &ParsedImage, attachment: &ChatAttachment) -> ChatBlock {
+    let alt = image.alt.trim();
+    let label = if !alt.is_empty() {
+        alt.to_owned()
+    } else if !attachment.description.is_empty() {
+        attachment.description.to_string()
+    } else {
+        attachment.name.to_string()
+    };
+    ChatBlock {
+        kind: ChatBlockKind::Image,
+        attachment: attachment.id.clone(),
+        label: label.as_str().into(),
+        text: StyledText::from_plain_text(label.as_str()),
+        ..Default::default()
+    }
+}
+
+struct SplitSource<'a> {
+    body: &'a str,
+    outer: &'a Range<usize>,
+    captions: &'a [AttachmentCaption<'a>],
+}
+
+fn split_paragraph(
+    source: SplitSource<'_>,
+    images: Vec<(&ParsedImage, &ChatAttachment)>,
+    visibility: &mut SourceVisibility<'_>,
+) -> Option<Vec<ChatBlock>> {
+    split_images(source, images, visibility, false)
+}
+
+fn split_quote(
+    source: SplitSource<'_>,
+    images: Vec<(&ParsedImage, &ChatAttachment)>,
+    visibility: &mut SourceVisibility<'_>,
+) -> Option<Vec<ChatBlock>> {
+    split_images(source, images, visibility, true)
+}
+
+fn split_images(
+    source: SplitSource<'_>,
+    images: Vec<(&ParsedImage, &ChatAttachment)>,
+    visibility: &mut SourceVisibility<'_>,
+    quoted: bool,
+) -> Option<Vec<ChatBlock>> {
+    let mut blocks = Vec::new();
+    let mut cursor = source.outer.start;
+    for (image, attachment) in images {
+        if image.span.start < cursor {
+            continue;
+        }
+        // An explicitly annotated caption takes precedence over an image that would hide it.
+        let next = source
+            .captions
+            .partition_point(|caption| caption.range.end <= image.span.start);
+        if source
+            .captions
+            .get(next)
+            .is_some_and(|caption| caption.range.start < image.span.end)
+        {
+            continue;
+        }
+        source.push_text(cursor..image.span.start, quoted, visibility, &mut blocks);
+        blocks.push(image_block(image, attachment));
+        cursor = image.span.end;
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    source.push_text(cursor..source.outer.end, quoted, visibility, &mut blocks);
+    Some(blocks)
+}
+
+impl SplitSource<'_> {
+    fn push_text(
+        &self,
+        mut range: Range<usize>,
+        quoted: bool,
+        visibility: &mut SourceVisibility<'_>,
+        blocks: &mut Vec<ChatBlock>,
+    ) {
+        let raw = &self.body[range.clone()];
+        let (kind, syntax) =
+            if quoted {
+                let starts_line =
+                    range.start == self.outer.start || self.body[..range.start].ends_with('\n');
+                if raw.lines().enumerate().all(|(index, line)| {
+                    quote_line(line, starts_line || index > 0).trim().is_empty()
+                }) {
+                    return;
+                }
+                (
+                    ChatBlockKind::Quote,
+                    InlineSyntax::Quote {
+                        starts_line,
+                        trim: true,
+                    },
+                )
+            } else {
+                let trimmed = raw.trim_start();
+                let start = range.end - trimmed.len();
+                range = start..start + trimmed.trim_end().len();
+                if range.is_empty() {
+                    return;
+                }
+                (ChatBlockKind::Prose, InlineSyntax::Plain)
+            };
+        visibility.cover(&range);
+        blocks.push(ChatBlock {
+            kind,
+            text: styled_fragment(self.body, range, self.captions, syntax),
+            ..ChatBlock::default()
+        });
+    }
+}
+
+fn quote_body_from(source: &str, starts_line: bool) -> Cow<'_, str> {
+    if !source.contains('\n') {
+        return quote_line(source, starts_line).into();
+    }
+    let mut result = String::with_capacity(source.len());
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        result.push_str(quote_line(line, starts_line || index > 0));
+    }
+    result.into()
+}
+
+fn quote_line(line: &str, starts_line: bool) -> &str {
+    if starts_line { unquote(line) } else { line }
+}
+
 fn styled(source: &str) -> StyledText {
     StyledText::from_markdown(source).unwrap_or_else(|_| StyledText::from_plain_text(source))
 }
@@ -268,7 +542,7 @@ fn styled(source: &str) -> StyledText {
 #[derive(Clone, Copy)]
 enum InlineSyntax {
     Plain,
-    Quote,
+    Quote { starts_line: bool, trim: bool },
     TableCell,
 }
 
@@ -276,14 +550,7 @@ impl InlineSyntax {
     fn normalize(self, source: &str) -> Cow<'_, str> {
         match self {
             Self::Plain => source.trim_end_matches(['\r', '\n']).into(),
-            Self::Quote if !source.contains('\n') => unquote(source).into(),
-            Self::Quote => {
-                let mut result = String::with_capacity(source.len());
-                for line in source.split_inclusive('\n') {
-                    result.push_str(unquote(line));
-                }
-                result.into()
-            }
+            Self::Quote { starts_line, .. } => quote_body_from(source, starts_line),
             // In GFM, the pipe escape is removed even inside a code span.
             Self::TableCell if source.contains("\\|") => source.replace("\\|", "|").into(),
             Self::TableCell => source.into(),
@@ -293,9 +560,10 @@ impl InlineSyntax {
     fn inline_offset(self, prefix: &str) -> usize {
         match self {
             Self::Plain => prefix.len(),
-            Self::Quote => prefix
+            Self::Quote { starts_line, .. } => prefix
                 .split_inclusive('\n')
-                .map(|line| unquote(line).len())
+                .enumerate()
+                .map(|(index, line)| quote_line(line, starts_line || index > 0).len())
                 .sum(),
             Self::TableCell => prefix.len() - prefix.matches("\\|").count(),
         }
@@ -319,6 +587,7 @@ fn captions_in<'a>(
 
 // Projected children cover source in order. A skipped caption keeps this enclosing fragment
 // incomplete even if later captions are visible; the caller will keep the source instead.
+#[derive(Clone, Copy)]
 struct SourceVisibility<'a> {
     remaining: &'a [AttachmentCaption<'a>],
 }
@@ -385,16 +654,27 @@ fn styled_fragment(
     captions: &[AttachmentCaption<'_>],
     syntax: InlineSyntax,
 ) -> StyledText {
-    let normalized = syntax.normalize(&body[range.clone()]);
+    let untrimmed = syntax.normalize(&body[range.clone()]);
+    let (normalized, leading) = if matches!(syntax, InlineSyntax::Quote { trim: true, .. }) {
+        let left_trimmed = untrimmed.trim_start();
+        (
+            left_trimmed.trim_end(),
+            untrimmed.len() - left_trimmed.len(),
+        )
+    } else {
+        (untrimmed.as_ref(), 0)
+    };
     if captions.is_empty() {
-        return styled(&normalized);
+        return styled(normalized);
     }
 
     let exact = captions_in(&range, captions);
     let committed: Vec<_> = exact
         .iter()
         .filter_map(|caption| {
-            let at = syntax.inline_offset(&body[range.start..caption.range.start]);
+            let at = syntax
+                .inline_offset(&body[range.start..caption.range.start])
+                .checked_sub(leading)?;
             let span = at..at + caption.range.len();
             (normalized.get(span.clone()) == body.get(caption.range.clone()))
                 .then_some((span, caption))
@@ -404,7 +684,7 @@ fn styled_fragment(
         return literal_fragment(body, range, captions);
     }
     if committed.is_empty() && !normalized.contains(['[', '<']) {
-        return styled(&normalized);
+        return styled(normalized);
     }
     let mut candidates: Vec<_> = committed
         .iter()
@@ -412,7 +692,7 @@ fn styled_fragment(
         .collect();
     let mut edits = Vec::new();
     let mut style_depth = 0usize;
-    for (event, range) in Parser::new_ext(&normalized, INLINE_OPTIONS).into_offset_iter() {
+    for (event, range) in Parser::new_ext(normalized, INLINE_OPTIONS).into_offset_iter() {
         let protected = match event {
             // Authored HTML can override the native link tint or underline the decoration.
             Event::InlineHtml(html) if html.starts_with("<font") || html.starts_with("<u") => {
@@ -450,7 +730,7 @@ fn styled_fragment(
             .into_iter()
             .map(|(span, key)| (span, Some(key)))
             .collect::<Vec<_>>();
-        return literal_edited(&normalized, &edits, captions);
+        return literal_edited(normalized, &edits, captions);
     }
     edits.extend(
         candidates
@@ -458,12 +738,12 @@ fn styled_fragment(
             .map(|(range, key, _)| (range, Some(key))),
     );
     if edits.is_empty() {
-        return styled(&normalized);
+        return styled(normalized);
     }
     edits.sort_unstable_by_key(|(range, _)| range.start);
-    styled_edited(&normalized, &edits, captions, false).unwrap_or_else(|| {
+    styled_edited(normalized, &edits, captions, false).unwrap_or_else(|| {
         edits.retain(|(_, key)| key.is_some());
-        literal_edited(&normalized, &edits, captions)
+        literal_edited(normalized, &edits, captions)
     })
 }
 
@@ -566,6 +846,18 @@ mod tests {
     use super::*;
     use slint::Model as _;
 
+    fn attachment(id: &str, description: &str, previewable: bool) -> ChatAttachment {
+        ChatAttachment {
+            id: id.into(),
+            name: format!("{id}.png").into(),
+            description: description.into(),
+            size: "1.0 KiB".into(),
+            previewable,
+            byte_len: 1024,
+            ..Default::default()
+        }
+    }
+
     fn caption<'a>(body: &str, text: &str, action_key: &'a str) -> AttachmentCaption<'a> {
         let start = body.rfind(text).unwrap();
         AttachmentCaption {
@@ -580,6 +872,7 @@ mod tests {
         let body = "**Café** [File 1] then [File 1], *done*.";
         let rendered = chat_markdown_with_attachments(
             body,
+            &[],
             [AttachmentCaption {
                 glyph: Some("◆"),
                 ..caption(body, "[File 1]", "bkpr-inline:m:0")
@@ -601,6 +894,7 @@ mod tests {
         for body in [body.to_owned(), format!("{inline}\n\nThen [File 1].")] {
             let rendered = chat_markdown_with_attachments(
                 &body,
+                &[],
                 [caption(&body, "[File 1]", "bkpr-inline:m:0")],
             );
             let expected = if body.starts_with(inline) {
@@ -619,8 +913,11 @@ mod tests {
     #[test]
     fn forged_and_authentic_links_in_one_paragraph_do_not_share_a_target() {
         let body = "<bkpr-inline:m:0> *before* [File 1]";
-        let actual =
-            chat_markdown_with_attachments(body, [caption(body, "[File 1]", "bkpr-inline:m:0")]);
+        let actual = chat_markdown_with_attachments(
+            body,
+            &[],
+            [caption(body, "[File 1]", "bkpr-inline:m:0")],
+        );
         assert_eq!(
             actual.row_data(0).unwrap().text,
             StyledText::from_markdown(
@@ -633,8 +930,11 @@ mod tests {
     #[test]
     fn unsupported_markup_falls_back_to_literal_text_around_committed_caption() {
         let body = "<mark>Text</mark> [Image 1]";
-        let actual =
-            chat_markdown_with_attachments(body, [caption(body, "[Image 1]", "bkpr-inline:m:0")]);
+        let actual = chat_markdown_with_attachments(
+            body,
+            &[],
+            [caption(body, "[Image 1]", "bkpr-inline:m:0")],
+        );
         assert_eq!(
             actual.row_data(0).unwrap().text,
             StyledText::from_markdown(
@@ -651,7 +951,7 @@ mod tests {
             .into_iter()
             .zip(["one", "two"])
             .map(|(text, key)| caption(body, text, key));
-        let rendered = chat_markdown_with_attachments(body, captions);
+        let rendered = chat_markdown_with_attachments(body, &[], captions);
         assert_eq!(
             rendered.row_data(0).unwrap().text,
             StyledText::from_markdown(
@@ -674,7 +974,7 @@ mod tests {
             .into_iter()
             .zip(["one", "two", "three", "four"])
             .map(|(text, key)| caption(body, text, key));
-        let rendered = chat_markdown_with_attachments(body, captions);
+        let rendered = chat_markdown_with_attachments(body, &[], captions);
         assert_eq!(
             rendered.row_data(0).unwrap().text,
             StyledText::from_markdown(r"Header \[[**File 1**](<one>)\]").unwrap()
@@ -705,6 +1005,7 @@ mod tests {
         let body = "[first]: /before \"[File 1]\"\n\n**Visible**\n\n[last]: /after \"[Image 2]\"";
         let rendered = chat_markdown_with_attachments(
             body,
+            &[],
             [
                 AttachmentCaption {
                     glyph: Some("◆"),
@@ -731,6 +1032,7 @@ mod tests {
         let body = "| Name |\n| --- |\n| [File 1] | [File 2] |\n\n**After**";
         let rendered = chat_markdown_with_attachments(
             body,
+            &[],
             [
                 caption(body, "[File 1]", "one"),
                 caption(body, "[File 2]", "two"),
@@ -753,6 +1055,7 @@ mod tests {
         let body = "        café [File 1]\r\n\r\n    [Image 2]\r\n\r\n**After**";
         let rendered = chat_markdown_with_attachments(
             body,
+            &[],
             [
                 caption(body, "[File 1]", "one"),
                 caption(body, "[Image 2]", "two"),
@@ -777,6 +1080,7 @@ mod tests {
         let start = body.find("[File 1]").unwrap();
         let rendered = chat_markdown_with_attachments(
             body,
+            &[],
             [
                 AttachmentCaption {
                     range: start..start + "[File 1]".len(),
@@ -794,7 +1098,7 @@ mod tests {
             .unwrap()
         );
         let outside_only =
-            chat_markdown_with_attachments(body, [caption(body, "[File 1]", "outside")]);
+            chat_markdown_with_attachments(body, &[], [caption(body, "[File 1]", "outside")]);
         assert_eq!(
             outside_only.row_data(0).unwrap().text,
             StyledText::from_markdown(
@@ -809,6 +1113,7 @@ mod tests {
         let body = "<u >[File 1]</u>\n\n<u>Normal</u> [File 2]";
         let rendered = chat_markdown_with_attachments(
             body,
+            &[],
             [
                 caption(body, "[File 1]", "one"),
                 caption(body, "[File 2]", "two"),
@@ -827,7 +1132,7 @@ mod tests {
     #[test]
     fn table_cells_preserve_inline_style_alignment_and_padding() {
         let body = "Before\n\n| Name | Result | Count |\n| :--- | :---: | ---: |\n| **A** | `x\\|y` | 32 |\n| B |\n\nAfter";
-        let rendered = blocks(body, &[]);
+        let rendered = blocks(body, &[], &[]);
         assert_eq!(rendered.len(), 3);
         assert_eq!(rendered[1].kind, ChatBlockKind::Table);
         assert_eq!(rendered[1].blank_lines, 1);
@@ -852,7 +1157,7 @@ mod tests {
     fn an_over_budget_table_keeps_its_source_and_does_not_consume_the_next_paragraph() {
         let row = "| value |\n";
         let table = format!("| name |\n| --- |\n{}", row.repeat(TABLE_CELL_BUDGET));
-        let rendered = blocks(&format!("{table}\nAfter"), &[]);
+        let rendered = blocks(&format!("{table}\nAfter"), &[], &[]);
         assert_eq!(rendered[0].kind, ChatBlockKind::Prose);
         assert_eq!(rendered[0].text, StyledText::from_plain_text(&table));
         assert_eq!(rendered[1].text, styled("After"));
@@ -861,7 +1166,7 @@ mod tests {
     #[test]
     fn projects_headings_and_preserves_blank_lines_and_code() {
         let body = "# **Outcome**\n\nFirst paragraph.\n\n\nSecond paragraph.\n\n```sh\n  echo '**not bold**'\n\n  true\n```\n";
-        let blocks = blocks(body, &[]);
+        let blocks = blocks(body, &[], &[]);
         assert_eq!(blocks[0].kind, ChatBlockKind::Heading);
         assert_eq!(blocks[0].text, styled("**Outcome**"));
         assert_eq!(blocks[1].blank_lines, 1);
@@ -871,5 +1176,158 @@ mod tests {
             blocks[3].text,
             StyledText::from_plain_text("  echo '**not bold**'\n\n  true")
         );
+    }
+
+    #[test]
+    fn resolves_same_post_attachment_images_inline_and_preserves_text() {
+        let rendered = blocks(
+            "Before ![diagram](attachment:img-1) after\n\n![](attachment:img-2)",
+            &[
+                attachment("img-1", "Diagram description", true),
+                attachment("img-2", "Fallback description", true),
+            ],
+            &[],
+        );
+        assert_eq!(rendered.len(), 4);
+        assert_eq!(rendered[0].kind, ChatBlockKind::Prose);
+        assert_eq!(rendered[0].text, styled("Before"));
+        assert_eq!(rendered[1].kind, ChatBlockKind::Image);
+        assert_eq!(rendered[1].attachment, "img-1");
+        assert_eq!(rendered[1].label, "diagram");
+        assert_eq!(rendered[2].kind, ChatBlockKind::Prose);
+        assert_eq!(rendered[2].text, styled("after"));
+        assert_eq!(rendered[2].blank_lines, 0);
+        assert_eq!(rendered[3].kind, ChatBlockKind::Image);
+        assert_eq!(rendered[3].attachment, "img-2");
+        assert_eq!(rendered[3].label, "Fallback description");
+        assert_eq!(rendered[3].blank_lines, 1);
+    }
+
+    #[test]
+    fn unknown_remote_non_png_and_nested_images_stay_plain_fallback() {
+        let attachments = [
+            attachment("img-1", "Description", false),
+            attachment("img-2", "Description", true),
+        ];
+        let body = "![not eligible](attachment:img-1)\n\n![unknown](attachment:missing)\n\n![remote](https://example.test/image.png)\n\n![local](/tmp/image.png)\n\n```\n![code](attachment:img-2)\n```\n\n[![linked](attachment:img-2)](https://example.test)";
+        let rendered = blocks(body, &attachments, &[]);
+        assert!(
+            rendered
+                .iter()
+                .all(|block| block.kind != ChatBlockKind::Image),
+            "no unresolved or nested reference may become an image block"
+        );
+        assert_eq!(rendered.last().unwrap().kind, ChatBlockKind::Prose);
+    }
+
+    #[test]
+    fn nested_list_and_quote_images_resolve_with_distinct_slots() {
+        let attachments = [attachment("img-1", "Fallback", true)];
+        let body = "- before ![List alt](attachment:img-1) after\n\n> quote ![Quote alt](attachment:img-1)\n\n![Again](attachment:img-1)";
+        let rendered = blocks(body, &attachments, &[]);
+        let images: Vec<_> = rendered
+            .iter()
+            .filter(|block| block.kind == ChatBlockKind::Image)
+            .collect();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].label, "List alt");
+        assert_eq!(images[1].label, "Quote alt");
+        assert_eq!(images[2].label, "Again");
+        assert_eq!(
+            images
+                .iter()
+                .map(|block| block.image_slot)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn quoted_text_after_an_inline_image_keeps_literal_greater_than() {
+        let attachments = [attachment("img-1", "Fallback", true)];
+        let body = "> before ![Quote](attachment:img-1) >literal\n> >quoted marker\n> tail ![Again](attachment:img-1) >after";
+        let rendered = blocks(body, &attachments, &[]);
+        let texts: Vec<_> = rendered
+            .iter()
+            .filter(|block| block.kind == ChatBlockKind::Quote)
+            .map(|block| block.text.clone())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                styled("before"),
+                styled(">literal\n>quoted marker\ntail"),
+                styled(">after"),
+            ]
+        );
+    }
+
+    #[test]
+    fn exact_captions_survive_paragraph_and_quote_image_splits() {
+        let attachments = [attachment("img-1", "", true)];
+        let body = "[File 1] ![Diagram](attachment:img-1) [File 1]\n\n\
+                    > Café [File 2] ![Quote](attachment:img-1) after\n\
+                    > [File 3]";
+        let rendered = chat_markdown_with_attachments(
+            body,
+            &attachments,
+            [
+                caption(body, "[File 1]", "one"),
+                caption(body, "[File 2]", "two"),
+                caption(body, "[File 3]", "three"),
+            ],
+        );
+        assert_eq!(rendered.row_count(), 6);
+        assert_eq!(rendered.row_data(0).unwrap().text, styled("[File 1]"));
+        let diagram = rendered.row_data(1).unwrap();
+        assert_eq!(diagram.kind, ChatBlockKind::Image);
+        assert_eq!(diagram.image_slot, 0);
+        assert_eq!(
+            rendered.row_data(2).unwrap().text,
+            styled(r"\[[**File 1**](<one>)\]")
+        );
+        let before = rendered.row_data(3).unwrap();
+        assert_eq!(before.kind, ChatBlockKind::Quote);
+        assert_eq!(before.text, styled(r"Café \[[**File 2**](<two>)\]"));
+        let quote = rendered.row_data(4).unwrap();
+        assert_eq!(quote.kind, ChatBlockKind::Image);
+        assert_eq!(quote.image_slot, 1);
+        let after = rendered.row_data(5).unwrap();
+        assert_eq!(after.kind, ChatBlockKind::Quote);
+        assert_eq!(after.text, styled("after\n\\[[**File 3**](<three>)\\]"));
+    }
+
+    #[test]
+    fn caption_inside_image_source_remains_actionable_without_hiding_other_images() {
+        let attachments = [attachment("img-1", "", true)];
+        let body = "![alt](attachment:img-1 \"[File 1]\") ![Visible](attachment:img-1)";
+        let rendered =
+            chat_markdown_with_attachments(body, &attachments, [caption(body, "[File 1]", "one")]);
+        assert_eq!(rendered.row_count(), 2);
+        assert_eq!(
+            rendered.row_data(0).unwrap().text,
+            styled(r#"\!\[alt\]\(attachment\:img\-1 \"\[[**File 1**](<one>)\]\"\)"#)
+        );
+        let image = rendered.row_data(1).unwrap();
+        assert_eq!(image.kind, ChatBlockKind::Image);
+        assert_eq!(image.label, "Visible");
+        assert_eq!(image.image_slot, 0);
+    }
+
+    #[test]
+    fn attachment_image_requires_exact_post_membership_and_preview_eligibility() {
+        let attachments = [attachment("img-1", "", true)];
+        let rendered = blocks(
+            "![x](attachment:img-1)\n\n![x](attachment: img-1)",
+            &attachments,
+            &[],
+        );
+        let images: Vec<_> = rendered
+            .iter()
+            .filter(|block| block.kind == ChatBlockKind::Image)
+            .collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].attachment, "img-1");
+        assert_eq!(images[0].label, "x");
     }
 }
