@@ -137,13 +137,16 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
 
   // Use the built-in MCP implementation and its native default codemode exposure. File-configured
   // same-name servers and native MCP opt-outs retain Pi's own precedence and diagnostics.
+  const description = 'Bkpr pane, workspace, peer and control tools.';
   pi.registerMcpServer('bkpr', captureFile ? {
     command: native.program,
     args: ['capture', 'mcp', '--harness', 'pi', '--capture-file', captureFile],
+    description,
   } : {
     command: native.program,
     args: ['capture', 'mcp', '--harness', 'pi'],
     env: Object.fromEntries(Object.entries(native.environment).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    description,
   });
   pi.on('session_start', async (_event, ctx) => {
     if (disposed || ctx.mode !== 'tui') return;

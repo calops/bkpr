@@ -542,10 +542,13 @@ fn serve(
                                 )
                             })
                             .unwrap_or("2025-11-25");
+                        let mut advertised = agent::mcp_instructions(HarnessKind::Agy, true);
+                        advertised.push('\n');
+                        advertised.push_str(instructions);
                         json!({"jsonrpc":"2.0","id":id,"result":{
                             "protocolVersion":version,"capabilities":{"tools":{},"resources":{}},
                             "serverInfo":{"name":"bkpr","version":env!("CARGO_PKG_VERSION")},
-                            "instructions":format!("{}\n{instructions}", agent::INSTRUCTIONS)
+                            "instructions":advertised
                         }})
                     }
                     "ping" if initialized => json!({"jsonrpc":"2.0","id":id,"result":{}}),
@@ -874,6 +877,37 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn initialize_carries_shared_context_before_receiver_bootstrap() {
+        thread::scope(|scope| {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let worker = scope.spawn(move || {
+                serve(
+                    server.try_clone().unwrap(),
+                    &mut server,
+                    "RECEIVER_BOOTSTRAP",
+                    || Ok(()),
+                    |_, _| json!({}).into(),
+                )
+            });
+            client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            let mut replies = BufReader::new(client.try_clone().unwrap());
+            write_frame(
+                &mut client,
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+            )
+            .unwrap();
+            let reply = read_reply(&mut replies);
+            let instructions = reply["result"]["instructions"].as_str().unwrap();
+            assert_eq!(instructions.matches(agent::CONTEXT_PREAMBLE).count(), 1);
+            assert!(instructions.starts_with(agent::CONTEXT_PREAMBLE));
+            assert!(instructions.contains(agent::INSTRUCTIONS));
+            assert!(instructions.ends_with("\nRECEIVER_BOOTSTRAP"));
+            client.shutdown(Shutdown::Write).unwrap();
+            worker.join().unwrap().unwrap();
+        });
     }
 
     #[test]

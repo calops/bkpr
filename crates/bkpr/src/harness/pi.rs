@@ -2,7 +2,13 @@
 use super::{Capture, agent, assets, passthrough, run_managed, scrub};
 use anyhow::Result;
 use bkpr_protocol::HarnessKind;
-use std::{ffi::OsString, fs, io::IsTerminal, path::PathBuf, process::Command};
+use std::{
+    ffi::OsString,
+    fs,
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 /// Relative modules shared by installed and managed native extension loading.
 pub(super) const EXTENSION_FILES: &[(&str, &[u8])] = &[
@@ -115,6 +121,27 @@ fn interactive_arguments(arguments: &[OsString]) -> bool {
     true
 }
 
+fn write_guide(directory: &Path) -> Result<PathBuf> {
+    let guide = directory.join("bkpr-instructions.md");
+    assets::write_private(&guide, agent::managed_instructions().as_bytes())?;
+    Ok(guide)
+}
+
+fn append_managed_arguments(
+    command: &mut Command,
+    extension: Option<&Path>,
+    guide: &Path,
+    arguments: Vec<OsString>,
+) {
+    if let Some(extension) = extension {
+        command.arg("--extension").arg(extension);
+    }
+    command
+        .arg("--append-system-prompt")
+        .arg(guide)
+        .args(arguments);
+}
+
 /// Launch an interactive Pi TUI with a private native extension and shared MCP.
 /// Run supported interactive native launches with scoped capture; preserve native utility modes and exit status.
 pub(super) fn launch(executable: PathBuf, arguments: Vec<OsString>) -> Result<i32> {
@@ -140,18 +167,11 @@ pub(super) fn launch(executable: PathBuf, arguments: Vec<OsString>) -> Result<i3
         Some(extension)
     };
     assets::write_credentials(&capture, &directory.join("capture.json"))?;
-    let guide = directory.join("bkpr-instructions.md");
-    assets::write_private(&guide, agent::INSTRUCTIONS.as_bytes())?;
+    let guide = write_guide(directory)?;
     let mut command = Command::new(executable);
     scrub(&mut command);
     command.env("BKPR_INTEGRATION_FILE", directory.join("capture.json"));
-    if let Some(extension) = extension {
-        command.arg("--extension").arg(extension);
-    }
-    command
-        .arg("--append-system-prompt")
-        .arg(guide)
-        .args(arguments);
+    append_managed_arguments(&mut command, extension.as_deref(), &guide, arguments);
     let result = run_managed(&mut command, &capture);
     drop(package);
     result
@@ -160,6 +180,55 @@ pub(super) fn launch(executable: PathBuf, arguments: Vec<OsString>) -> Result<i3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_guide_reaches_native_arguments_and_carries_context() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let guide = write_guide(directory.path())?;
+        let extension = directory.path().join("extension.ts");
+        let mut command = Command::new("pi");
+        append_managed_arguments(
+            &mut command,
+            Some(&extension),
+            &guide,
+            vec![
+                OsString::from("--append-system-prompt"),
+                OsString::from("user prompt"),
+                OsString::from("--model"),
+                OsString::from("fixture"),
+            ],
+        );
+        let arguments: Vec<OsString> = command
+            .get_args()
+            .map(std::ffi::OsStr::to_os_string)
+            .collect();
+        assert_eq!(
+            &arguments[..6],
+            &[
+                OsString::from("--extension"),
+                extension.into_os_string(),
+                OsString::from("--append-system-prompt"),
+                guide.clone().into_os_string(),
+                OsString::from("--append-system-prompt"),
+                OsString::from("user prompt"),
+            ]
+        );
+        assert_eq!(
+            &arguments[6..],
+            &[OsString::from("--model"), OsString::from("fixture")]
+        );
+        let supplied = arguments
+            .iter()
+            .position(|argument| argument == "--append-system-prompt")
+            .map(|index| PathBuf::from(arguments[index + 1].clone()))
+            .unwrap();
+        assert_eq!(supplied, guide);
+        let text = std::fs::read_to_string(&supplied)?;
+        assert_eq!(text, agent::managed_instructions());
+        assert_eq!(text.matches(agent::CONTEXT_PREAMBLE).count(), 1);
+        assert!(text.contains(agent::INSTRUCTIONS));
+        Ok(())
+    }
 
     fn interactive(arguments: &[&str]) -> bool {
         interactive_arguments(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
