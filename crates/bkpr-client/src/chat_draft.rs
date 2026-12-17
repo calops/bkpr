@@ -1,15 +1,17 @@
 use bkpr_protocol::channels::*;
 use bkpr_protocol::roles::{RoleGrantId, WorkspaceRole};
 use bkpr_tui_framework::{EditAction, TextInput, markdown, safe_text, text_width};
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[derive(Clone)]
 struct Mention {
     bytes: Range<usize>,
     binding: ChannelMentionBinding,
     coordinator_grant: Option<RoleGrantId>,
 }
 
+#[derive(Clone)]
 pub(super) struct Completion {
     start: usize,
     selected: usize,
@@ -21,6 +23,33 @@ pub(super) enum Choice<'a> {
     Agent(&'a ChannelRosterEntry),
     Coordinator(&'a ChannelRosterEntry, &'a RoleGrantId),
     Slash(&'static str),
+}
+
+/// An explicit completion, frozen independently of the selectable roster row.
+pub(super) enum CompletionEdit<'a> {
+    Agent {
+        name: Cow<'a, str>,
+        binding: Cow<'a, ChannelMentionBinding>,
+        coordinator_grant: Option<Cow<'a, RoleGrantId>>,
+    },
+    Slash(&'static str),
+}
+
+impl CompletionEdit<'_> {
+    pub(super) fn into_owned(self) -> CompletionEdit<'static> {
+        match self {
+            Self::Slash(command) => CompletionEdit::Slash(command),
+            Self::Agent {
+                name,
+                binding,
+                coordinator_grant,
+            } => CompletionEdit::Agent {
+                name: Cow::Owned(name.into_owned()),
+                binding: Cow::Owned(binding.into_owned()),
+                coordinator_grant: coordinator_grant.map(|grant| Cow::Owned(grant.into_owned())),
+            },
+        }
+    }
 }
 
 fn slash_options(value: &str) -> Option<(usize, &'static [&'static str])> {
@@ -42,8 +71,19 @@ fn slash_options(value: &str) -> Option<(usize, &'static [&'static str])> {
 
 #[derive(Clone)]
 pub(super) struct DraftAttachment {
+    pub(super) id: uuid::Uuid,
     pub(super) bytes: Range<usize>,
     pub(super) file: super::composer_files::DraftFile,
+}
+
+/// Editable state before the visible type-ahead for an unclassified clipboard offer.
+pub(super) struct PasteCheckpoint {
+    input: TextInput,
+    mentions: Vec<Mention>,
+    files: Vec<DraftAttachment>,
+    anchor: Option<usize>,
+    scroll: usize,
+    completion: Option<Completion>,
 }
 
 pub(super) struct Draft {
@@ -130,23 +170,61 @@ impl Draft {
         self.insert(&paste_text(text), false);
     }
 
-    pub(super) fn paste_at_anchor(&mut self, text: &str) -> bool {
-        let Some(at) = self.staging else {
-            return false;
-        };
-        self.insert_anchored(at, &paste_text(text)).is_some()
+    pub(super) fn paste_checkpoint(&self) -> PasteCheckpoint {
+        PasteCheckpoint {
+            input: self.input.clone(),
+            mentions: self.mentions.clone(),
+            files: self.files.clone(),
+            anchor: self.staging,
+            scroll: self.scroll,
+            completion: self.completion.clone(),
+        }
     }
 
-    fn insert_anchored(&mut self, at: usize, text: &str) -> Option<Range<usize>> {
+    pub(super) fn restore_paste_checkpoint(&mut self, checkpoint: PasteCheckpoint) {
+        self.input = checkpoint.input;
+        self.mentions = checkpoint.mentions;
+        self.files = checkpoint.files;
+        self.staging = checkpoint.anchor;
+        self.scroll = checkpoint.scroll;
+        self.completion = checkpoint.completion;
+    }
+
+    pub(super) fn paste_at_anchor(&mut self, at: usize, text: &str) -> Result<(), &'static str> {
+        self.insert_anchored(at, &paste_text(text), Vec::new())
+            .ok_or("Clipboard text exceeds the message size limit")
+    }
+
+    fn replace_text(&mut self, range: Range<usize>, text: &str) -> Option<Range<usize>> {
+        self.input.replace_range_with_atomic_ranges(
+            range,
+            text,
+            self.files.iter().map(|file| file.bytes.clone()),
+        )
+    }
+
+    fn set_cursor(&mut self, cursor: usize) {
+        self.input
+            .set_cursor_with_atomic_ranges(cursor, self.files.iter().map(|file| file.bytes.clone()));
+    }
+
+    fn insert_anchored(
+        &mut self,
+        at: usize,
+        text: &str,
+        attachments: Vec<DraftAttachment>,
+    ) -> Option<()> {
         let cursor = self.input.cursor;
-        let inserted = self.input.replace_range(at..at, text)?;
-        if cursor != at {
-            self.input.cursor = cursor + if cursor > at { inserted.len() } else { 0 };
-        }
+        let inserted = self.replace_text(at..at, text)?;
         self.splice(at..at, inserted.len());
+        let added_files = !attachments.is_empty();
+        self.files.extend(attachments);
+        if cursor != at || added_files {
+            self.set_cursor(cursor + if cursor >= at { inserted.len() } else { 0 });
+        }
         self.completion = None;
         self.error = None;
-        Some(inserted)
+        Some(())
     }
 
     pub(super) fn insert(&mut self, value: &str, typed: bool) -> bool {
@@ -154,16 +232,7 @@ impl Draft {
             self.completion = None;
         }
         let cursor = self.input.cursor;
-        let atomic_edge = self
-            .files
-            .iter()
-            .any(|file| file.bytes.start == cursor || file.bytes.end == cursor);
-        let inserted = if atomic_edge {
-            self.input.replace_range(cursor..cursor, value)
-        } else {
-            self.input.insert_with_range(value)
-        };
-        let Some(inserted) = inserted else {
+        let Some(inserted) = self.replace_text(cursor..cursor, value) else {
             return false;
         };
         self.error = None;
@@ -269,13 +338,14 @@ impl Draft {
         };
         let bytes = file.bytes.clone();
         let cursor = self.input.cursor;
-        self.input.replace_range(bytes.clone(), "");
-        self.input.cursor = if cursor >= bytes.end {
+        self.replace_text(bytes.clone(), "");
+        let caret = if cursor >= bytes.end {
             cursor - bytes.len()
         } else {
             cursor.min(bytes.start)
         };
         self.splice(bytes, 0);
+        self.set_cursor(caret);
         self.error = None;
         self.completion = None;
     }
@@ -300,6 +370,7 @@ impl Draft {
             let start = at + text.len();
             text.push_str(&file.caption(self.files.len() + index));
             staged.push(DraftAttachment {
+                id: uuid::Uuid::new_v4(),
                 bytes: start..at + text.len(),
                 file,
             });
@@ -307,15 +378,8 @@ impl Draft {
         if staged.is_empty() {
             return Ok(());
         }
-        let caret_at_anchor = self.input.cursor == at;
-        let inserted = self
-            .insert_anchored(at, &text)
-            .ok_or("Not enough space in the message to insert the attachment")?;
-        if caret_at_anchor {
-            self.input.cursor = inserted.end;
-        }
-        self.files.extend(staged);
-        Ok(())
+        self.insert_anchored(at, &text, staged)
+            .ok_or("Not enough space in the message to insert the attachment")
     }
 
     /// The display-only label for one atomic attachment at this wrap width.
@@ -521,61 +585,81 @@ impl Draft {
             .map(move |(index, entry)| (index, entry, index == selected))
     }
 
+    pub(super) fn completion_edit<'a>(
+        &self,
+        roster: &'a [ChannelRosterEntry],
+        capacity: usize,
+        index: Option<usize>,
+    ) -> Option<CompletionEdit<'a>> {
+        self.completion.as_ref()?;
+        let (_, choice, _) = self
+            .choices(roster, capacity)
+            .find(|&(choice, _, chosen)| index.map_or(chosen, |index| choice == index))?;
+        let (entry, coordinator_grant) = match choice {
+            Choice::Agent(entry) => (entry, None),
+            Choice::Coordinator(entry, grant) => (entry, Some(Cow::Borrowed(grant))),
+            Choice::Slash(command) => return Some(CompletionEdit::Slash(command)),
+        };
+        Some(CompletionEdit::Agent {
+            name: Cow::Borrowed(&entry.participant.display_name),
+            binding: Cow::Borrowed(entry.binding.as_ref()?),
+            coordinator_grant,
+        })
+    }
+
     pub(super) fn select_mention(
         &mut self,
         roster: &[ChannelRosterEntry],
         capacity: usize,
         index: Option<usize>,
     ) -> bool {
-        if capacity == 0 {
-            return false;
-        }
+        self.completion_edit(roster, capacity, index)
+            .is_some_and(|edit| self.apply_completion(&edit))
+    }
+
+    pub(super) fn apply_completion(&mut self, edit: &CompletionEdit<'_>) -> bool {
         let Some(completion) = &self.completion else {
             return false;
         };
-        let Some((_, entry, _)) = self
-            .choices(roster, capacity)
-            .find(|&(choice, _, chosen)| index.map_or(chosen, |index| choice == index))
-        else {
-            return false;
-        };
-        if let Choice::Slash(command) = entry {
-            let range = completion.start..self.input.cursor;
-            if command == "@" {
-                return self.insert("@", true);
-            }
-            let Some(inserted) = self.input.replace_range(range.clone(), command) else {
-                return false;
-            };
-            self.splice(range, inserted.len());
-            self.completion = None;
-            return self.insert(" ", true);
-        }
-        let (entry, coordinator_grant) = match entry {
-            Choice::Agent(entry) => (entry, None),
-            Choice::Coordinator(entry, grant) => (entry, Some(grant.clone())),
-            Choice::Slash(_) => unreachable!(),
-        };
-        let value = if coordinator_grant.is_some() {
-            "@coordinator ".into()
-        } else {
-            format!("@{} ", safe_text(&entry.participant.display_name))
-        };
         let range = completion.start..self.input.cursor;
-        let Some(inserted) = self.input.replace_range(range.clone(), &value) else {
-            self.error = Some("Mention would exceed the message size limit".into());
-            return false;
-        };
-        let binding = entry.binding.as_ref().expect("eligible selection").clone();
-        self.splice(range, inserted.len());
-        self.mentions.push(Mention {
-            bytes: inserted.start..inserted.end - 1,
-            binding,
-            coordinator_grant,
-        });
-        self.completion = None;
-        self.error = None;
-        false
+        match edit {
+            CompletionEdit::Slash(command) if completion.slash => {
+                if *command == "@" {
+                    return self.insert("@", true);
+                }
+                let Some(inserted) = self.replace_text(range.clone(), command) else {
+                    return false;
+                };
+                self.splice(range, inserted.len());
+                self.completion = None;
+                self.insert(" ", true)
+            }
+            CompletionEdit::Agent {
+                name,
+                binding,
+                coordinator_grant,
+            } if !completion.slash => {
+                let value = if coordinator_grant.is_some() {
+                    "@coordinator ".into()
+                } else {
+                    format!("@{} ", safe_text(name))
+                };
+                let Some(inserted) = self.replace_text(range.clone(), &value) else {
+                    self.error = Some("Mention would exceed the message size limit".into());
+                    return false;
+                };
+                self.splice(range, inserted.len());
+                self.mentions.push(Mention {
+                    bytes: inserted.start..inserted.end - 1,
+                    binding: binding.as_ref().clone(),
+                    coordinator_grant: coordinator_grant.as_deref().cloned(),
+                });
+                self.completion = None;
+                self.error = None;
+                false
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn selection_label(entry: &ChannelRosterEntry, index: usize) -> (String, String) {
@@ -953,6 +1037,58 @@ mod tests {
                 role: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn clipboard_replay_uses_the_selected_mention_binding() {
+        let roster = twin_roster();
+        let mut draft = Draft::default();
+        let before_offer = draft.paste_checkpoint();
+        draft.insert("@", true);
+        let selected = draft.completion_edit(&roster, 2, Some(1)).unwrap().into_owned();
+        draft.apply_completion(&selected);
+
+        draft.restore_paste_checkpoint(before_offer);
+        draft.paste_at_anchor(0, "prefix ").unwrap();
+        draft.insert("@", true);
+        draft.apply_completion(&selected);
+
+        let ChannelRequest::PostUser { post, bindings, .. } =
+            draft.post(ChannelId("desk".into())).unwrap()
+        else {
+            panic!("expected user post");
+        };
+        assert_eq!(post.text, "prefix @Twin ");
+        assert_eq!(bindings, [roster[1].binding.clone().unwrap()]);
+    }
+
+    #[test]
+    fn prepend_graphemes_cannot_absorb_the_start_of_an_attachment_atom() {
+        for anchored in [false, true] {
+            let mut spool = crate::app::composer_files::Spool::new().unwrap();
+            spool.write_chunk(b"attachment").unwrap();
+            let file = spool
+                .finish("notes.txt".into(), "text/plain".into())
+                .unwrap();
+            let mut draft = Draft::default();
+            draft.insert_attachments(0, vec![file]).unwrap();
+            let id = draft.files[0].id;
+            draft.edit(EditAction::Left);
+            if anchored {
+                draft.paste_at_anchor(0, "\u{0600}").unwrap();
+            } else {
+                draft.paste("\u{0600}");
+            }
+            draft.insert("x", true);
+            assert_eq!(draft.input.value, "\u{0600}x[File 1]");
+            assert_eq!(draft.files[0].id, id);
+            assert_eq!(&draft.input.value[draft.files[0].bytes.clone()], "[File 1]");
+            draft.edit(EditAction::Backspace);
+            assert_eq!(draft.input.value, "[File 1]");
+            assert_eq!(draft.files[0].id, id);
+            draft.edit(EditAction::Delete);
+            assert!(draft.input.value.is_empty() && draft.files.is_empty());
+        }
     }
 
     fn assert_literal(draft: &Draft) {

@@ -6690,6 +6690,8 @@ impl App {
                 if self.chat.pressed_send() && self.composer_edits_waiting() {
                     self.chat.cancel_button_press();
                     self.notify("Finish or cancel the pending paste before sending".into());
+                } else if self.composer_paste_remove_file() {
+                    self.chat.cancel_button_press();
                 } else {
                     let effect = self.chat.release_button(self.options.read_only);
                     self.chat_effect(effect);
@@ -6897,6 +6899,12 @@ impl App {
                     return Ok(());
                 }
                 if wheel || action == MouseAction::Press {
+                    if event_button == MouseButton::Left
+                        && action == MouseAction::Press
+                        && self.composer_paste_complete_mention(event.x, event.y)
+                    {
+                        return Ok(());
+                    }
                     self.chat.redraw();
                     let effect =
                         self.chat

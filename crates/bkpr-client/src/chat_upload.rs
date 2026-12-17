@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::app) struct DraftTarget {
     pub(super) channel: ChannelId,
-    id: uuid::Uuid,
+    pub(super) id: uuid::Uuid,
 }
 
 struct Flight {
@@ -137,7 +137,7 @@ impl UploadJob {
         post.attachments.reserve(self.files.len());
         let mut completed = 0;
         let mut published = Instant::now();
-        for DraftAttachment { bytes, file } in self.files {
+        for DraftAttachment { bytes, file, .. } in self.files {
             ensure!(!self.flight.cancel.is_cancelled(), "upload canceled");
             let id = upload(&file, &self.channel, &self.flight.cancel, &mut |bytes| {
                 if published.elapsed() >= Duration::from_millis(100) {
@@ -304,15 +304,6 @@ impl Chat {
             draft.error = Some(message);
             self.redraw_target(target);
         }
-    }
-
-    pub(in crate::app) fn paste_target_text(&mut self, target: &DraftTarget, text: &str) -> bool {
-        let Some(draft) = self.matching_draft(target) else {
-            return false;
-        };
-        let accepted = draft.paste_at_anchor(text);
-        self.redraw_target(target);
-        accepted
     }
 
     pub(super) fn upload_progress(&self) -> Option<UploadProgress> {

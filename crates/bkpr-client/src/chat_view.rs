@@ -804,9 +804,11 @@ impl Paint {
         self.composer_width
     }
 
-    /// Whether the composer viewport currently overflows and draws a scrollbar.
+    /// Whether the painted composer has rows outside the viewport.
     pub(super) fn composer_scrollable(&self) -> bool {
-        self.composer.is_some_and(|composer| composer.scrollbar)
+        self.composer
+            .zip(self.composer_text.as_ref())
+            .is_some_and(|(composer, text)| text.lines.len() > usize::from(composer.rows))
     }
 
     /// Whether the painted composer has space to inspect staged file rows.
@@ -1286,13 +1288,41 @@ impl Chat {
         self.invalidate_picker_hits();
     }
 
-    pub(in crate::app) fn release_button(&mut self, read_only: bool) -> super::Effect {
-        let pressed = self.paint.button_press.take();
+    fn released_button_hit(&self) -> Option<Hit> {
+        let (surface, hit) = self.paint.button_press?;
         let current = self
             .paint
             .button_pointer
             .and_then(|point| self.paint.button_at(point));
-        if let Some((_, hit)) = pressed.filter(|pressed| Some(*pressed) == current) {
+        (current == Some((surface, hit))).then_some(hit)
+    }
+
+    pub(in crate::app) fn released_file_edit(
+        &self,
+        read_only: bool,
+    ) -> Option<super::ComposerEdit<'static>> {
+        let Hit::RemoveFile(index) = self.released_button_hit()? else {
+            return None;
+        };
+        self.draft_file_removal(index, read_only)
+    }
+
+    pub(in crate::app) fn composer_completion_at(
+        &self,
+        x: u16,
+        y: u16,
+        read_only: bool,
+    ) -> Option<super::ComposerEdit<'static>> {
+        let Hit::Mention(index) = self.paint.hit(x, y)? else {
+            return None;
+        };
+        self.composer_completion_edit(Some(index), read_only)
+    }
+
+    pub(in crate::app) fn release_button(&mut self, read_only: bool) -> super::Effect {
+        let hit = self.released_button_hit();
+        self.paint.button_press = None;
+        if let Some(hit) = hit {
             if let Hit::FileAction(key, action) = hit {
                 return self.activate_file(key, action);
             }
@@ -1305,9 +1335,9 @@ impl Chat {
             use crate::keyguide::ChatAction;
             match hit {
                 Hit::Attach => self.start_attach(read_only),
-                Hit::Send if self.supports(ChatAction::Send, read_only) => {
+                Hit::Send => {
                     self.redraw();
-                    return self.send(false);
+                    return self.send(false, read_only);
                 }
                 Hit::RemoveFile(index) => self.remove_draft_file(index, read_only),
                 Hit::CancelUpload if self.supports(ChatAction::CancelUpload, read_only) => {
@@ -1315,7 +1345,7 @@ impl Chat {
                 }
                 Hit::RetryPost if self.supports(ChatAction::Retry, read_only) => {
                     self.redraw();
-                    return self.send(true);
+                    return self.send(true, read_only);
                 }
                 _ => self.activate_button(hit, read_only),
             }
@@ -3244,9 +3274,17 @@ fn paint_composer(
                     .map(|line| draft.display_width(line.start..draft.input.cursor, wrap_width))
             })
             .unwrap_or(0);
+        let y = top + caret_row as u16;
+        let mut x = text_left + col.min(usize::from(text_columns - 1)) as u16;
+        // The narrow fallback can use the trailing caret cell for content.
+        // On a full row, place the caret on the last glyph's anchor, not its tail.
+        let cells = &paint.surface.frame.rows[usize::from(y)].cells;
+        while x > text_left && cells[usize::from(x)].width == 0 {
+            x -= 1;
+        }
         paint.surface.frame.cursor = Cursor {
-            x: text_left + col.min(usize::from(text_columns.saturating_sub(1))) as u16,
-            y: top + caret_row as u16,
+            x,
+            y,
             visible: true,
             blinking: false,
             shape: CursorShape::Bar,
@@ -5287,6 +5325,40 @@ mod tests {
     }
 
     #[test]
+    fn invite_fences_a_painted_attachment_send_before_support_resolves() {
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 0);
+        let mut summary = chat.summary().unwrap().clone();
+        summary.membership = MembershipMode::Explicit;
+        chat.upsert(summary);
+        chat.set_roles_enabled(true);
+        file_rows(&mut chat, &["notes.txt"]);
+        let theme = Theme::default();
+        let screen = Size { cols: 85, ..size() };
+        paint_thread(&mut chat, screen, &theme);
+        let send = hit_rect(&chat, Hit::Send).expect("painted Send");
+        chat.key(&alt_key("KeyI"), false);
+        assert!(chat.picker_open());
+
+        // Invite has changed input ownership, even before the old Send cells
+        // have been replaced by a frame without a Send button.
+        chat.update_button_pointer(Some((send.x, send.y)));
+        assert!(chat.press_button());
+        assert!(matches!(chat.release_button(false), Effect::None));
+        assert!(chat.waiting_attachment_send.is_none());
+
+        chat.key(&key("Escape"), false);
+        paint_thread(&mut chat, screen, &theme);
+        let send = hit_rect(&chat, Hit::Send).expect("Send after closing Invite");
+        chat.update_button_pointer(Some((send.x, send.y)));
+        assert!(chat.press_button());
+        assert!(matches!(
+            chat.release_button(false),
+            Effect::Submit(JobKind::AttachmentSupport, Job::AttachmentSupport(_))
+        ));
+    }
+
+    #[test]
     fn composer_fast_path_drops_the_scrollbar_when_unreserved_width_fits() {
         let mut chat = Chat::default();
         open_channel(&mut chat, 0);
@@ -5444,6 +5516,55 @@ mod tests {
             assert_eq!(app.chat.current_draft().unwrap().input.value, "abc");
             assert_eq!(app.chat.active_file_count(), 0);
         }
+    }
+
+    #[test]
+    fn compact_image_composer_keeps_a_real_caret_and_scrolls_without_a_track() {
+        let screen = Size {
+            cols: 24,
+            rows: 18,
+            ..size()
+        };
+        let theme = Theme::default();
+        let (mut app, _) = fixture();
+        app.state.sidebar.preferred_columns = Some(12);
+        open_channel(&mut app.chat, 0);
+        app.chat.paste(&"line\n".repeat(12), false);
+        draft_file_rows(&mut app.chat, [("diagram.png", "image/png")]);
+        app.chat.paste("\n界界", false);
+        let outer = app.chat_content(app.screen_geometry(screen).1);
+        let repaint = |chat: &mut Chat| {
+            chat.paint(outer, screen, &theme, false, false, true, BACKGROUNDS);
+        };
+        repaint(&mut app.chat);
+        let composer = app.chat.paint.composer.unwrap();
+        assert!(!composer.scrollbar);
+        let input = composer.input;
+        let frame = &app.chat.surface().frame;
+        assert!(frame.cursor.visible && input.contains(frame.cursor.x, frame.cursor.y));
+        assert_eq!(
+            rect_text(frame, row(input.x, frame.cursor.y, input.width)).trim_end(),
+            "界界"
+        );
+        assert_ne!(
+            frame.rows[usize::from(frame.cursor.y)].cells[usize::from(frame.cursor.x)].width,
+            0
+        );
+        assert!((input.y..input.y + input.height).any(|y| {
+            rect_text(frame, row(input.x, y, input.width)).contains("[I1]")
+        }));
+        assert!(app.chat.composer_wheel(
+            input.x,
+            input.y,
+            bkpr_protocol::MouseButton::WheelUp,
+            false
+        ));
+        repaint(&mut app.chat);
+        let frame = &app.chat.surface().frame;
+        assert!(frame.cursor.visible);
+        assert!((input.y..input.y + input.height).all(|y| {
+            !rect_text(frame, row(input.x, y, input.width)).contains("界界")
+        }));
     }
 
     #[test]

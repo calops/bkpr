@@ -1,4 +1,8 @@
-use super::{chat_controls, chat_draft::Draft, chat_images, transport};
+use super::{
+    chat_controls,
+    chat_draft::{CompletionEdit, Draft, PasteCheckpoint},
+    chat_images, transport,
+};
 use crate::attachment_desktop;
 use crate::download_paths;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
@@ -68,6 +72,8 @@ pub(super) enum ComposerEdit<'a> {
     Edit(EditAction),
     Vertical(usize, isize),
     Wheel(usize, usize, isize),
+    RemoveFile(uuid::Uuid),
+    Complete(Box<CompletionEdit<'static>>),
 }
 
 impl ComposerEdit<'_> {
@@ -85,21 +91,32 @@ impl ComposerEdit<'_> {
             Self::Edit(edit) => ComposerEdit::Edit(edit),
             Self::Vertical(width, delta) => ComposerEdit::Vertical(width, delta),
             Self::Wheel(width, rows, delta) => ComposerEdit::Wheel(width, rows, delta),
+            Self::RemoveFile(id) => ComposerEdit::RemoveFile(id),
+            Self::Complete(edit) => ComposerEdit::Complete(edit),
         }
     }
 
-    fn apply(self, draft: &mut Draft) {
+    fn apply(&self, draft: &mut Draft) -> Option<usize> {
         match self {
             Self::Insert(text, typed) => {
-                draft.insert(&text, typed);
+                draft.insert(text, *typed);
             }
-            Self::Paste(text) => draft.paste(&text),
-            Self::Edit(edit) => draft.edit(edit),
-            Self::Vertical(width, delta) => draft.move_vertical(width, delta),
+            Self::Paste(text) => draft.paste(text),
+            Self::Edit(edit) => draft.edit(*edit),
+            Self::Vertical(width, delta) => draft.move_vertical(*width, *delta),
             Self::Wheel(width, rows, delta) => {
-                draft.scroll_vertical(width, rows, delta);
+                draft.scroll_vertical(*width, *rows, *delta);
+            }
+            Self::RemoveFile(id) => {
+                let index = draft.files.iter().position(|file| file.id == *id)?;
+                draft.remove_attachment(index);
+                return Some(index);
+            }
+            Self::Complete(edit) => {
+                draft.apply_completion(edit);
             }
         }
+        None
     }
 }
 
@@ -1293,17 +1310,19 @@ impl Chat {
         }
     }
 
-    fn remove_draft_file(&mut self, index: usize, read_only: bool) {
+    fn draft_file_removal(&self, index: usize, read_only: bool) -> Option<ComposerEdit<'static>> {
         if !self.can_target_draft(read_only) {
-            return;
+            return None;
         }
-        if let Some(draft) = self.draft()
-            && index < draft.files.len()
+        let file = self.current_draft()?.files.get(index)?;
+        Some(ComposerEdit::RemoveFile(file.id))
+    }
+
+    fn remove_draft_file(&mut self, index: usize, read_only: bool) {
+        if let Some(edit) = self.draft_file_removal(index, read_only)
+            && let Some(target) = self.draft_target(read_only)
         {
-            draft.remove_attachment(index);
-            self.file_cursor = draft.files.len().checked_sub(1).map(|last| index.min(last));
-            self.invalidate_file_buttons();
-            self.redraw();
+            self.apply_composer_edits(&target, std::slice::from_ref(&edit));
         }
     }
 
@@ -1490,8 +1509,7 @@ impl Chat {
                 .is_some_and(|(target, form)| form.can_submit(target.editable(read_only))),
             ChatAction::Retry => self.writable(read_only) && matches!(send, Some(Send::Unknown(_))),
             ChatAction::Send => {
-                self.writable(read_only)
-                    && send.is_none()
+                self.can_target_draft(read_only)
                     && !self.completing()
                     && self
                         .current_draft()
@@ -1681,15 +1699,81 @@ impl Chat {
                 Some(ComposerEdit::Insert("\n".into(), false))
             }
             Some(Action::Chat(ChatAction::Edit(edit))) => Some(ComposerEdit::Edit(edit)),
+            Some(Action::Chat(ChatAction::RemoveFile))
+                if self.supports(ChatAction::RemoveFile, read_only) =>
+            {
+                self.draft_file_removal(self.file_cursor?, read_only)
+            }
+            Some(Action::Chat(ChatAction::Choose)) if context == Context::ChatMention => {
+                self.composer_completion_edit(None, read_only)
+            }
             None => self.composer_key_edit(event),
             _ => None,
         }
     }
 
+    fn composer_completion_edit(
+        &self,
+        index: Option<usize>,
+        read_only: bool,
+    ) -> Option<ComposerEdit<'static>> {
+        if !self.can_target_draft(read_only) {
+            return None;
+        }
+        let active = self.active.as_ref()?;
+        let draft = self.current_draft()?;
+        let entries = active.mention_roster(&self.candidates, draft).ready_entries();
+        let edit = draft.completion_edit(entries, self.paint.completion_capacity(), index)?;
+        Some(ComposerEdit::Complete(Box::new(edit.into_owned())))
+    }
+
+    pub(super) fn checkpoint_composer_paste(
+        &mut self,
+        target: &DraftTarget,
+    ) -> Option<PasteCheckpoint> {
+        self.matching_draft(target)
+            .map(|draft| draft.paste_checkpoint())
+    }
+
+    pub(super) fn finish_composer_text(
+        &mut self,
+        target: &DraftTarget,
+        checkpoint: Option<PasteCheckpoint>,
+        text: &str,
+        edits: &[ComposerEdit<'_>],
+    ) -> bool {
+        let Some(draft) = self
+            .matching_draft(target)
+            .filter(|draft| draft.staging.is_some())
+        else {
+            return false;
+        };
+        if let Some(checkpoint) = checkpoint {
+            draft.restore_paste_checkpoint(checkpoint);
+        }
+        let Some(anchor) = draft.staging else {
+            return false;
+        };
+        let result = draft.paste_at_anchor(anchor, text);
+        self.apply_composer_edits(target, edits);
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.id == target.channel)
+        {
+            self.invalidate_file_buttons();
+            self.redraw();
+        }
+        if let Err(message) = result {
+            self.draft_failure(target, message.into());
+        }
+        true
+    }
+
     pub(super) fn apply_composer_edits(
         &mut self,
         target: &DraftTarget,
-        edits: Vec<ComposerEdit<'static>>,
+        edits: &[ComposerEdit<'_>],
     ) -> bool {
         if edits.is_empty() {
             return true;
@@ -1697,18 +1781,24 @@ impl Chat {
         let Some(draft) = self.matching_draft(target) else {
             return false;
         };
-        let files = draft.files.len();
+        let mut files = draft.files.len();
+        let mut removed = false;
+        let mut selection = None;
         for edit in edits {
-            edit.apply(draft);
+            let slot = edit.apply(draft);
+            if draft.files.len() != files {
+                files = draft.files.len();
+                selection = slot.and_then(|slot| files.checked_sub(1).map(|last| slot.min(last)));
+                removed = true;
+            }
         }
-        let removed = draft.files.len() != files;
         if self
             .active
             .as_ref()
             .is_some_and(|active| active.id == target.channel)
         {
             if removed {
-                self.file_cursor = None;
+                self.file_cursor = selection;
                 self.invalidate_file_buttons();
                 self.redraw();
             } else {
@@ -1815,7 +1905,7 @@ impl Chat {
             }
             Some(Action::Chat(action @ (ChatAction::Retry | ChatAction::Send))) => {
                 self.redraw();
-                return self.send(action == ChatAction::Retry);
+                return self.send(action == ChatAction::Retry, read_only);
             }
             Some(Action::Chat(ChatAction::Newline)) => {
                 if let Some(draft) = self.draft() {
@@ -1948,7 +2038,7 @@ impl Chat {
         if let Some(edit) = self.composer_key_edit(event)
             && let Some(draft) = self.draft()
         {
-            edit.apply(draft);
+            let _ = edit.apply(draft);
             self.redraw_composer();
         }
     }
@@ -1971,8 +2061,16 @@ impl Chat {
         }
     }
 
-    fn send(&mut self, retry: bool) -> Effect {
+    fn send(&mut self, retry: bool, read_only: bool) -> Effect {
         self.cancel_button_press();
+        let action = if retry {
+            ChatAction::Retry
+        } else {
+            ChatAction::Send
+        };
+        if !self.supports(action, read_only) {
+            return Effect::None;
+        }
         let Some(id) = self.active.as_ref().map(|active| active.id.clone()) else {
             return Effect::None;
         };
@@ -1982,10 +2080,6 @@ impl Chat {
             None if retry => return Effect::None,
             None => {
                 let draft = self.drafts.entry(id.clone()).or_default();
-                if draft.staging.is_some() {
-                    draft.error = Some("Wait for the attachment selection before sending".into());
-                    return Effect::None;
-                }
                 if let Some(target) = draft.role_target() {
                     let target = target.and_then(|target| match self.roles_enabled {
                         Some(true) => Ok(target.cloned()),
@@ -2014,7 +2108,10 @@ impl Chat {
                     && self.attachment_span_support == AttachmentSpanSupport::Unknown
                 {
                     let revision = draft.revision;
-                    let target = self.draft_target(false).expect("active writable composer");
+                    let target = DraftTarget {
+                        channel: id.clone(),
+                        id: draft.id,
+                    };
                     self.waiting_attachment_send = Some((target, revision));
                     if self
                         .pending
@@ -2249,7 +2346,7 @@ impl Chat {
             && self
                 .current_draft()
                 .is_some_and(|draft| draft.revision == revision)
-            && let Effect::Submit(kind, job) = self.send(false)
+            && let Effect::Submit(kind, job) = self.send(false, read_only)
         {
             return Some((kind, job));
         }
@@ -3069,7 +3166,7 @@ pub(super) mod tests {
         draft.edit(EditAction::Backspace);
         assert_eq!(draft.input.value, "é 前:  [File 1] 後 [File 1]");
         assert_eq!(draft.files[0].file.name(), "second");
-        let Effect::Submit(_, Job::Upload(job)) = chat.send(false) else {
+        let Effect::Submit(_, Job::Upload(job)) = chat.send(false, false) else {
             panic!("expected exactly the surviving attachment to upload");
         };
         let request = job
@@ -3150,7 +3247,7 @@ pub(super) mod tests {
             let target = chat.draft_target(false).unwrap();
             chat.stage_files(&target, vec![fixture_file("body.txt")])
                 .unwrap();
-            let Effect::Submit(kind, Job::AttachmentSupport(id)) = chat.send(false) else {
+            let Effect::Submit(kind, Job::AttachmentSupport(id)) = chat.send(false, false) else {
                 panic!("unknown support must not begin uploading or assume legacy");
             };
             assert_eq!(id, channel);
@@ -3185,14 +3282,14 @@ pub(super) mod tests {
         let target = chat.draft_target(false).unwrap();
         chat.stage_files(&target, vec![fixture_file("body.txt")])
             .unwrap();
-        let Effect::Submit(kind, _) = chat.send(false) else {
+        let Effect::Submit(kind, _) = chat.send(false, false) else {
             panic!("check not queued")
         };
         let request = chat.track(kind);
         chat.draft().unwrap().edit(EditAction::Clear);
         chat.paste("text only", false);
         let Effect::Submit(_, Job::Request(ChannelRequest::PostUser { post, .. })) =
-            chat.send(false)
+            chat.send(false, false)
         else {
             panic!("text-only Send requires no support check");
         };
@@ -3217,7 +3314,7 @@ pub(super) mod tests {
         chat.draft().unwrap().input.cursor = 0;
         chat.stage_files(&target, vec![fixture_file("second")])
             .unwrap();
-        let Effect::Submit(_, Job::Upload(job)) = chat.send(false) else {
+        let Effect::Submit(_, Job::Upload(job)) = chat.send(false, false) else {
             panic!("upload")
         };
         let ChannelRequest::PostUser { post, .. } = job
@@ -3269,7 +3366,7 @@ pub(super) mod tests {
                     .unwrap();
                 chat.stage_files(&target, vec![file]).unwrap();
             }
-            let Effect::Submit(kind, Job::Upload(job)) = chat.send(false) else {
+            let Effect::Submit(kind, Job::Upload(job)) = chat.send(false, false) else {
                 panic!("expected an upload before posting the Coordinator draft");
             };
             let key = chat.track(kind);
@@ -3560,7 +3657,7 @@ pub(super) mod tests {
         let target = chat.draft_target(false).unwrap();
         assert!(chat.begin_stage(&target));
         chat.paste("with attachment", false);
-        assert!(matches!(chat.send(false), Effect::None));
+        assert!(matches!(chat.send(false, false), Effect::None));
         chat.select(other_id.clone());
         chat.paste("untouched", false);
         let mut spool = super::super::composer_files::Spool::new().unwrap();
@@ -3575,10 +3672,10 @@ pub(super) mod tests {
         assert_eq!(chat.drafts[&other_id].input.value, "untouched");
         chat.select(id.clone());
         assert!(matches!(
-            chat.send(false),
+            chat.send(false, false),
             Effect::Submit(JobKind::Send(_), Job::Upload(_))
         ));
-        assert!(!chat.paste_target_text(&target, "late"));
+        assert!(!chat.finish_composer_text(&target, None, "late", &[]));
         assert!(chat.cancel_upload());
     }
 
@@ -3589,7 +3686,7 @@ pub(super) mod tests {
             .entry(id.clone())
             .or_default()
             .paste("/role coordinator none");
-        assert!(matches!(chat.send(false), Effect::None));
+        assert!(matches!(chat.send(false, false), Effect::None));
         chat.set_roles_enabled(true);
         let Effect::Submit(
             kind,
@@ -3598,7 +3695,7 @@ pub(super) mod tests {
                 role: WorkspaceRole::Coordinator,
                 target: None,
             }),
-        ) = chat.send(false)
+        ) = chat.send(false, false)
         else {
             panic!("the reserved command should be a role mutation");
         };
@@ -3612,8 +3709,8 @@ pub(super) mod tests {
                     && summary.contains("outcome unknown")
                     && summary.contains("Check Members")
         ));
-        assert!(matches!(chat.send(true), Effect::None));
-        assert!(matches!(chat.send(false), Effect::None));
+        assert!(matches!(chat.send(true, false), Effect::None));
+        assert!(matches!(chat.send(false, false), Effect::None));
     }
 
     #[test]
@@ -3625,7 +3722,7 @@ pub(super) mod tests {
                 .or_default()
                 .paste("/role coordinator none");
             chat.set_roles_enabled(true);
-            let Effect::Submit(kind, Job::Role(_)) = chat.send(false) else {
+            let Effect::Submit(kind, Job::Role(_)) = chat.send(false, false) else {
                 panic!("expected a coordinator clear command");
             };
             let key = chat.track(kind);
@@ -3778,7 +3875,7 @@ pub(super) mod tests {
                 assert!(!chat.card_focused());
                 chat.paste("reply", false);
                 let Effect::Submit(_, Job::Request(ChannelRequest::PostUser { post, .. })) =
-                    chat.send(false)
+                    chat.send(false, false)
                 else {
                     panic!("expected a channel post");
                 };
@@ -3900,7 +3997,7 @@ pub(super) mod tests {
             .entry(id.clone())
             .or_default()
             .insert("hello", false);
-        let Effect::Submit(kind, Job::Request(original)) = chat.send(false) else {
+        let Effect::Submit(kind, Job::Request(original)) = chat.send(false, false) else {
             panic!("expected an original post");
         };
         let key = chat.track(kind);
@@ -3908,7 +4005,7 @@ pub(super) mod tests {
         assert!(chat.complete(&key, Err(error)).is_some());
 
         for error in ["not admitted", "binding changed"] {
-            let Effect::Submit(kind, Job::Request(retry)) = chat.send(true) else {
+            let Effect::Submit(kind, Job::Request(retry)) = chat.send(true, false) else {
                 panic!("expected an idempotent retry");
             };
             assert_eq!(retry, original);
@@ -3919,11 +4016,11 @@ pub(super) mod tests {
                 chat.complete(&key, Err(anyhow::anyhow!("{error}")))
                     .is_some()
             );
-            assert!(matches!(chat.send(false), Effect::None));
+            assert!(matches!(chat.send(false, false), Effect::None));
             assert!(chat.has_unknown_send());
         }
 
-        let Effect::Submit(kind, Job::Request(retry)) = chat.send(true) else {
+        let Effect::Submit(kind, Job::Request(retry)) = chat.send(true, false) else {
             panic!("expected an idempotent retry");
         };
         assert_eq!(retry, original);

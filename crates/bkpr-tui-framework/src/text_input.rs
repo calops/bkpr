@@ -40,7 +40,7 @@ pub enum EditAction {
 pub struct TextInput {
     /// Edited content; direct writes bypass sanitization and the byte bound.
     pub value: String,
-    /// UTF-8 byte offset at a grapheme boundary, not a display column.
+    /// UTF-8 byte offset at a grapheme or declared atom boundary, not a column.
     pub cursor: usize,
     limit: usize,
     multiline: bool,
@@ -108,6 +108,23 @@ impl TextInput {
     ///
     /// Panics if an accepted replacement uses an invalid UTF-8 byte range.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str) -> Option<Range<usize>> {
+        self.replace_range_with_atomic_ranges(range, text, std::iter::empty())
+    }
+
+    /// Replaces bytes as in [`Self::replace_range`], keeping the resulting caret out of
+    /// unchanged atomic ranges, even when Unicode would join a grapheme across their edges.
+    /// The caller supplies disjoint, nonempty UTF-8 ranges in the old value. The edit
+    /// may replace whole atoms but must not split them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an accepted replacement uses an invalid UTF-8 byte range.
+    pub fn replace_range_with_atomic_ranges(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        atoms: impl Iterator<Item = Range<usize>>,
+    ) -> Option<Range<usize>> {
         let remaining = self
             .limit
             .saturating_sub(self.value.len().saturating_sub(range.len()));
@@ -121,7 +138,7 @@ impl TextInput {
         if range.is_empty() && text.is_empty() {
             return None;
         }
-        Some(self.replace_bytes(range, &text))
+        Some(self.replace_bytes(range, &text, atoms))
     }
 
     /// Returns content change only; navigation can move the cursor while false.
@@ -143,12 +160,7 @@ impl TextInput {
         action: EditAction,
         atoms: impl Iterator<Item = Range<usize>> + Clone,
     ) -> Option<Range<usize>> {
-        if !atoms
-            .clone()
-            .any(|atom| self.cursor == atom.start || self.cursor == atom.end)
-        {
-            self.cursor = self.normalized_cursor();
-        }
+        self.cursor = self.aligned_cursor(self.cursor, atoms.clone(), false);
         let at = self.cursor;
         let left = atoms
             .clone()
@@ -219,13 +231,13 @@ impl TextInput {
             }
         }
         if let Some(mut range) = removed.filter(|range| !range.is_empty()) {
-            for atom in atoms {
+            for atom in atoms.clone() {
                 if atom.start < range.end && atom.end > range.start {
                     range.start = range.start.min(atom.start);
                     range.end = range.end.max(atom.end);
                 }
             }
-            self.replace_bytes(range.clone(), "");
+            self.replace_bytes(range.clone(), "", atoms);
             Some(range)
         } else {
             for atom in atoms {
@@ -242,11 +254,29 @@ impl TextInput {
         }
     }
 
-    fn replace_bytes(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
+    fn replace_bytes(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        atoms: impl Iterator<Item = Range<usize>>,
+    ) -> Range<usize> {
         let inserted = range.start..range.start + text.len();
-        self.value.replace_range(range, text);
-        self.cursor = inserted.end;
-        self.joined_cursor();
+        self.value.replace_range(range.clone(), text);
+        self.set_cursor_with_atomic_ranges(
+            inserted.end,
+            atoms.filter_map(|atom| {
+                if atom.end <= range.start {
+                    Some(atom)
+                } else if atom.start >= range.end {
+                    Some(
+                        inserted.end + (atom.start - range.end)
+                            ..inserted.end + (atom.end - range.end),
+                    )
+                } else {
+                    None
+                }
+            }),
+        );
         self.error = None;
         inserted
     }
@@ -275,26 +305,55 @@ impl TextInput {
     }
 
     fn normalized_cursor(&self) -> usize {
-        if self.cursor >= self.value.len() {
-            return self.value.len();
-        }
-        self.value
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .take_while(|&i| i <= self.cursor)
-            .last()
-            .unwrap_or(0)
+        self.aligned_cursor(self.cursor, std::iter::empty(), false)
     }
-    fn joined_cursor(&mut self) {
-        if self.cursor == self.value.len() {
-            return;
+
+    /// Moves to the first grapheme or atom boundary at or after `cursor`,
+    /// clamping to the value's length. Atoms are disjoint, nonempty UTF-8
+    /// ranges in the current value and define independent grapheme boundaries.
+    pub fn set_cursor_with_atomic_ranges(
+        &mut self,
+        cursor: usize,
+        atoms: impl Iterator<Item = Range<usize>>,
+    ) {
+        self.cursor = self.aligned_cursor(cursor, atoms, true);
+    }
+
+    fn aligned_cursor(
+        &self,
+        cursor: usize,
+        atoms: impl Iterator<Item = Range<usize>>,
+        forward: bool,
+    ) -> usize {
+        if cursor == 0 || cursor >= self.value.len() {
+            return cursor.min(self.value.len());
         }
-        self.cursor = self
-            .value
+        let mut start = 0;
+        let mut end = self.value.len();
+        for atom in atoms {
+            if cursor == atom.start || cursor == atom.end {
+                return cursor;
+            }
+            if atom.start < cursor && cursor < atom.end {
+                return if forward { atom.end } else { atom.start };
+            }
+            if atom.end < cursor {
+                start = start.max(atom.end);
+            } else {
+                end = end.min(atom.start);
+            }
+        }
+        let mut boundaries = self.value[start..end]
             .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .find(|&i| i >= self.cursor)
-            .unwrap_or(self.value.len());
+            .map(|(index, _)| start + index);
+        if forward {
+            boundaries.find(|&index| index >= cursor).unwrap_or(end)
+        } else {
+            boundaries
+                .take_while(|&index| index <= cursor)
+                .last()
+                .unwrap_or(start)
+        }
     }
     /// Returns a single-line grapheme-aligned horizontal viewport and caret cell column.
     /// Reserves a cell for the caret, including at the end of a full-width value.

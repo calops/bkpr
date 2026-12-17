@@ -1,6 +1,7 @@
 use super::{
     App, Background,
     chat::{ComposerEdit, DraftTarget},
+    chat_draft::PasteCheckpoint,
     composer_files, jobs,
 };
 use crate::keyguide::{self, Action, ChatAction, Context as KeyContext};
@@ -120,6 +121,8 @@ pub(super) struct Capture {
     cancel: CancellationToken,
     suffix: Vec<ComposerEdit<'static>>,
     suffix_bytes: usize,
+    checkpoint: Option<PasteCheckpoint>,
+    visible_edits: usize,
 }
 
 enum Phase {
@@ -222,13 +225,8 @@ impl Capture {
         self.awaits_text() || !self.suffix.is_empty()
     }
 
-    fn should_defer(&self, edit: &ComposerEdit<'_>) -> bool {
-        // Inserts at the anchor can stay visible while the MIME is unknown.
-        // An edit or movement needs the preceding content, and later inserts
-        // must not overtake it.
-        self.edits_waiting()
-            || matches!(self.phase, Phase::Listing(_))
-                && !matches!(edit, ComposerEdit::Insert(..) | ComposerEdit::Paste(_))
+    fn orders_edits(&self) -> bool {
+        self.awaits_text() || matches!(self.phase, Phase::Listing(_))
     }
 
     fn can_defer(&self, bytes: usize) -> bool {
@@ -315,6 +313,8 @@ impl App {
             cancel: CancellationToken::new(),
             suffix: Vec::new(),
             suffix_bytes: 0,
+            checkpoint: None,
+            visible_edits: 0,
         });
     }
 
@@ -357,15 +357,12 @@ impl App {
             return;
         };
         if format != Format::Text {
-            // File content is staged independently at the tracked anchor. Now
-            // that no text will be inserted first, release the ordered edits.
+            // The listing's type-ahead is already visible. A file comes in
+            // independently at the tracked anchor, so no edit needs replay.
+            capture.checkpoint = None;
+            capture.visible_edits = 0;
             capture.suffix_bytes = 0;
-            let edits = std::mem::take(&mut capture.suffix);
-            if !self.chat.apply_composer_edits(&capture.target, edits) {
-                self.cancel_composer_paste(None);
-                self.notify(LOST_SUFFIX.into());
-                return;
-            }
+            capture.suffix.clear();
             if !self.chat.draft_has_file_slot(&capture.target) {
                 self.cancel_composer_paste(Some(
                     "This draft is full; remove an attachment before pasting files",
@@ -457,19 +454,30 @@ impl App {
             return;
         }
         if read.format == Format::Text {
-            let result = clipboard_text(&read.bytes)
-                .map(|text| self.chat.paste_target_text(&capture.target, text));
-            let reason = match result {
-                Ok(true) => None,
-                Ok(false) => {
-                    self.notify(
-                        "The original draft is no longer writable; text was not pasted".into(),
+            let bytes = std::mem::take(&mut read.bytes);
+            match clipboard_text(&bytes) {
+                Ok("") => self.cancel_composer_paste(None),
+                Ok(text) => {
+                    let capture = self.composer_paste.take().unwrap();
+                    let accepted = self.chat.finish_composer_text(
+                        &capture.target,
+                        capture.checkpoint,
+                        text,
+                        &capture.suffix,
                     );
-                    None
+                    capture.cancel.cancel();
+                    self.chat.end_stage(&capture.target);
+                    if !accepted {
+                        self.notify(
+                            "The original draft is no longer writable; text was not pasted".into(),
+                        );
+                        if capture.visible_edits < capture.suffix.len() {
+                            self.notify(LOST_SUFFIX.into());
+                        }
+                    }
                 }
-                Err(reason) => Some(reason),
-            };
-            self.cancel_composer_paste(reason);
+                Err(reason) => self.cancel_composer_paste(Some(reason)),
+            }
             return;
         }
         if read.bytes.is_empty() {
@@ -629,7 +637,7 @@ impl App {
             }
             if !self
                 .chat
-                .apply_composer_edits(&capture.target, capture.suffix)
+                .apply_composer_edits(&capture.target, &capture.suffix[capture.visible_edits..])
             {
                 self.notify(LOST_SUFFIX.into());
             }
@@ -647,14 +655,27 @@ impl App {
         event: &termwiz::input::MouseEvent,
         button: bkpr_protocol::MouseButton,
     ) -> bool {
-        if !self.current_composer_capture().is_some_and(|capture| {
-            matches!(capture.phase, Phase::Listing(_)) || capture.edits_waiting()
-        }) {
+        if !self.current_composer_capture().is_some_and(Capture::orders_edits) {
             return false;
         }
         self.chat
             .composer_scroll_edit(event.x, event.y, button, self.options.read_only)
-            .is_some_and(|edit| self.defer_composer_edit(edit))
+            .is_some_and(|edit| self.order_composer_edit(edit).is_none())
+    }
+
+    pub(super) fn composer_paste_remove_file(&mut self) -> bool {
+        self.chat
+            .released_file_edit(self.options.read_only)
+            .is_some_and(|edit| self.order_composer_edit(edit).is_none())
+    }
+
+    pub(super) fn composer_paste_complete_mention(&mut self, x: u16, y: u16) -> bool {
+        if !self.current_composer_capture().is_some_and(Capture::orders_edits) {
+            return false;
+        }
+        self.chat
+            .composer_completion_at(x, y, self.options.read_only)
+            .is_some_and(|edit| self.order_composer_edit(edit).is_none())
     }
 
     pub(super) fn composer_paste_key(&mut self, event: &KeyEvent) -> bool {
@@ -687,17 +708,22 @@ impl App {
         let Some(capture) = self.current_composer_capture() else {
             return false;
         };
+        let context = self.chat.context();
+        let action = keyguide::lookup(context, event);
         if capture.edits_waiting()
-            && self.chat.context() == KeyContext::Chat
-            && keyguide::lookup(KeyContext::Chat, event) == Some(Action::Chat(ChatAction::Send))
+            && context == KeyContext::Chat
+            && action == Some(Action::Chat(ChatAction::Send))
         {
             self.notify("Finish or cancel the pending paste before sending".into());
             return true;
         }
+        if !capture.orders_edits() {
+            return false;
+        }
         let Some(edit) = self.chat.composer_input_edit(event, self.options.read_only) else {
             return false;
         };
-        capture.should_defer(&edit) && self.defer_composer_edit(edit)
+        self.order_composer_edit(edit).is_none()
     }
 
     fn current_composer_capture(&self) -> Option<&Capture> {
@@ -712,34 +738,42 @@ impl App {
             .is_some_and(Capture::edits_waiting)
     }
 
-    fn defer_composer_edit(&mut self, edit: ComposerEdit<'_>) -> bool {
-        let capture = self.composer_paste.as_mut().unwrap();
-        if capture.can_defer(edit.byte_len()) {
-            capture.defer(edit);
-            true
-        } else {
-            self.release_full_composer_suffix();
-            false
+    fn order_composer_edit<'a>(&mut self, edit: ComposerEdit<'a>) -> Option<ComposerEdit<'a>> {
+        if !self.current_composer_capture().is_some_and(Capture::orders_edits) {
+            return Some(edit);
         }
+        let capture = self.composer_paste.as_mut().unwrap();
+        if !capture.can_defer(edit.byte_len()) {
+            self.cancel_composer_paste(None);
+            self.notify("Clipboard paste canceled to keep typing responsive".into());
+            return Some(edit);
+        }
+        if matches!(capture.phase, Phase::Listing(_)) {
+            // Render type-ahead immediately, but retain the preceding edit
+            // state once so a text reply can take its original place in order.
+            if capture.checkpoint.is_none() {
+                capture.checkpoint = self.chat.checkpoint_composer_paste(&capture.target);
+            }
+            if !self.chat.apply_composer_edits(&capture.target, std::slice::from_ref(&edit)) {
+                return Some(edit);
+            }
+            capture.visible_edits += 1;
+        }
+        capture.defer(edit);
+        None
     }
 
     pub(super) fn defer_composer_text(&mut self, text: String) -> Option<String> {
-        if !self.composer_paste_focused() || !self.composer_edits_waiting() {
+        if !self.composer_paste_focused() {
             return Some(text);
         }
-        let capture = self.composer_paste.as_mut().unwrap();
-        if capture.can_defer(text.len()) {
-            capture.defer(ComposerEdit::Paste(text.into()));
-            None
-        } else {
-            self.release_full_composer_suffix();
-            Some(text)
-        }
-    }
-
-    fn release_full_composer_suffix(&mut self) {
-        self.cancel_composer_paste(None);
-        self.notify("Clipboard paste canceled to keep typing responsive".into());
+        self.order_composer_edit(ComposerEdit::Paste(text.into()))
+            .map(|edit| {
+                let ComposerEdit::Paste(text) = edit else {
+                    unreachable!();
+                };
+                text.into_owned()
+            })
     }
 }
 
@@ -879,7 +913,7 @@ mod tests {
     };
     use super::*;
     use bkpr_protocol::channels::{
-        ChannelId, ChannelRequest, ChannelSettings, ChannelSummary, MAX_ATTACHMENTS,
+        ChannelId, ChannelRequest, ChannelSettings, ChannelSummary, MAX_ATTACHMENTS, MAX_POST_BYTES,
         MembershipMode, MessageId,
     };
     use bkpr_protocol::{ColorSource, MouseAction, MouseButton};
@@ -992,8 +1026,7 @@ mod tests {
         start_offer(&mut app);
         let mut typed = key("KeyX");
         typed.text = "X".into();
-        assert!(!app.composer_paste_key(&typed));
-        let _ = app.chat.key(&typed, false);
+        assert!(app.composer_paste_key(&typed));
         assert!(!finish_offer(&mut app, TEXT).is_empty());
         assert!(app.composer_paste_key(&key("ArrowLeft")));
         assert!(app.defer_composer_text("+".into()).is_none());
@@ -1009,6 +1042,183 @@ mod tests {
         assert_eq!(posted_text(&mut app, &second), "untouched");
         select(&mut app, &first);
         assert_eq!(posted_text(&mut app, &first), "start:word+X");
+    }
+
+    fn paint_composer_frame(app: &mut App, screen: bkpr_protocol::Size) -> Rect {
+        let outer = app.chat_content(app.screen_geometry(screen).1);
+        app.chat.paint(
+            outer,
+            screen,
+            &Theme::default(),
+            false,
+            false,
+            true,
+            [ColorSource::Default; 3],
+        );
+        outer
+    }
+
+    fn cells_text(row: &bkpr_protocol::Row) -> String {
+        row.cells.iter().map(|cell| cell.text.as_str()).collect()
+    }
+
+    fn stage_fixture_file(app: &mut App, name: &str) {
+        let mut spool = composer_files::Spool::new().unwrap();
+        spool.write_chunk(b"fixture file").unwrap();
+        let file = spool.finish(name.into(), "text/plain".into()).unwrap();
+        let target = app.chat.draft_target(false).unwrap();
+        app.chat.stage_files(&target, vec![file]).unwrap();
+    }
+
+    #[test]
+    fn pending_text_and_file_removal_share_the_same_edit_order_and_identity() {
+        let screen = bkpr_protocol::Size {
+            cols: 120,
+            ..size()
+        };
+        for mouse in [false, true] {
+            for survivor in [false, true] {
+                let (mut app, channel, _) = composer();
+                app.chat.paste("X", false);
+                stage_fixture_file(&mut app, "remove-me.txt");
+                if survivor {
+                    app.chat.key(&key("Home"), false);
+                    stage_fixture_file(&mut app, "keep-me.txt");
+                    app.chat.key(&key("End"), false);
+                }
+                paint_composer_frame(&mut app, screen);
+                let mut select_first = key("ArrowDown");
+                select_first.modifiers = 4;
+                app.key(select_first, &mut io::sink(), screen, &[]).unwrap();
+
+                start_offer(&mut app);
+                for event in [key("ArrowLeft"), key("Backspace")] {
+                    app.key(event, &mut io::sink(), screen, &[]).unwrap();
+                }
+                if mouse {
+                    let outer = paint_composer_frame(&mut app, screen);
+                    let composer = app.chat.composer_drop_rect().unwrap();
+                    let row = app
+                        .chat
+                        .surface()
+                        .frame
+                        .rows
+                        .iter()
+                        .position(|row| cells_text(row).contains("remove-me.txt"))
+                        .expect("visible row for the original attachment");
+                    let hits = Scene {
+                        size: screen,
+                        surfaces: vec![Surface {
+                            palette: None,
+                            id: "ui:chat",
+                            content: SurfaceContent::Cells,
+                            rect: outer,
+                            frame: &app.chat.surface().frame,
+                            selection: &[],
+                            search: &[],
+                            focused: true,
+                            faint: false,
+                        }],
+                    }
+                    .hit_map();
+                    for action in [MouseAction::Press, MouseAction::Release] {
+                        app.mouse(
+                            MouseEvent {
+                                x: composer.x + composer.width - 1,
+                                y: outer.y + row as u16,
+                                mouse_buttons: if action == MouseAction::Press {
+                                    MouseButtons::LEFT
+                                } else {
+                                    MouseButtons::empty()
+                                },
+                                modifiers: Modifiers::empty(),
+                            },
+                            Some((MouseButton::Left, action)),
+                            screen,
+                            &[],
+                            &[],
+                            &hits,
+                        )
+                        .unwrap();
+                    }
+                } else {
+                    let mut remove = key("Delete");
+                    remove.modifiers = 4;
+                    app.key(remove, &mut io::sink(), screen, &[]).unwrap();
+                }
+
+                paint_composer_frame(&mut app, screen);
+                assert!(
+                    !app.chat
+                        .surface()
+                        .frame
+                        .rows
+                        .iter()
+                        .map(cells_text)
+                        .any(|line| line.contains("remove-me.txt"))
+                );
+                assert!(!finish_offer(&mut app, TEXT).is_empty());
+                finish_read(&mut app, TEXT, "WQ==");
+                if survivor {
+                    paint_composer_frame(&mut app, screen);
+                    let lines: Vec<_> = app
+                        .chat
+                        .surface()
+                        .frame
+                        .rows
+                        .iter()
+                        .map(cells_text)
+                        .collect();
+                    assert!(lines.iter().any(|line| line.contains("[File 1]XY")));
+                    assert!(lines.iter().any(|line| line.contains("keep-me.txt")));
+                    assert!(!lines.iter().any(|line| line.contains("remove-me.txt")));
+                } else {
+                    assert_eq!(posted_text(&mut app, &channel), "XY");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_text_gets_the_last_draft_byte_before_later_typing() {
+        for mime_known in [false, true] {
+            let (mut app, channel, _) = composer();
+            let original = "a".repeat(MAX_POST_BYTES - 1);
+            app.chat.paste(&original, false);
+            start_offer(&mut app);
+            if mime_known {
+                assert!(!finish_offer(&mut app, TEXT).is_empty());
+            }
+            let mut later = key("KeyZ");
+            later.text = "Z".into();
+            app.key(later, &mut io::sink(), size(), &[]).unwrap();
+            if !mime_known {
+                assert!(!finish_offer(&mut app, TEXT).is_empty());
+            }
+            finish_read(&mut app, TEXT, "WQ==");
+            assert_eq!(posted_text(&mut app, &channel), format!("{original}Y"));
+        }
+    }
+
+    #[test]
+    fn a_full_live_draft_reports_a_clipboard_size_error_without_retiring() {
+        let (mut app, channel, _) = composer();
+        let original = "a".repeat(MAX_POST_BYTES);
+        app.chat.paste(&original, false);
+        start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        finish_read(&mut app, TEXT, "WQ==");
+        paint_composer_frame(&mut app, size());
+        assert!(
+            app.chat
+                .surface()
+                .frame
+                .rows
+                .iter()
+                .map(cells_text)
+                .any(|line| line.contains("Clipboard text exceeds"))
+        );
+        assert_eq!(posted_text(&mut app, &channel), original);
     }
 
     #[test]
@@ -1189,6 +1399,7 @@ mod tests {
             app.key(event, &mut io::sink(), size, &[]).unwrap();
         }
         type_key(&mut app, "D");
+        assert!(surface(&mut app).contains("Before D"));
         let png = "aW1hZ2UvcG5n";
         assert!(!finish_offer(&mut app, png).is_empty());
         type_key(&mut app, "B");
@@ -1273,10 +1484,7 @@ mod tests {
             Err("Clipboard text is not valid UTF-8; copy it again as UTF-8 text"),
         );
         start_offer(&mut app);
-        let text = app
-            .defer_composer_text("; after cancel".into())
-            .expect("unclassified offers don't hold typing");
-        app.chat.paste(&text, false);
+        assert!(app.defer_composer_text("; after cancel".into()).is_none());
         assert!(app.composer_paste_key(&key("Escape")));
         assert_eq!(
             posted_text(&mut app, &channel),
