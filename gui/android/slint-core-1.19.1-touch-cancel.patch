@@ -4,10 +4,75 @@ LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0.
 
 A cancelled single-touch stream must emit pointer Exit, which clears the grab.
 A synthetic release first can activate a TouchArea on Android Back or IME cancel.
+Two-finger transitions must also cancel single-touch ownership instead of
+synthesizing a clickable release or final release. A remaining finger may
+continue panning after a gesture, but its final lift cancels rather than
+clicking.
 
+---
 --- a/input.rs
 +++ b/input.rs
-@@ -2638,13 +2638,15 @@
+@@ -2377,6 +2377,9 @@
+     active_touches: TouchMap,
+     /// The finger forwarded as mouse events during single-touch.
+     primary_touch_id: Option<i32>,
++    /// The primary press was synthesized from a remaining finger after multitouch.
++    /// Its release must cancel rather than become a click.
++    synthetic_primary: bool,
+     gesture_state: GestureRecognitionState,
+ }
+ 
+@@ -2385,6 +2388,7 @@
+         Self {
+             active_touches: TouchMap::default(),
+             primary_touch_id: None,
++            synthetic_primary: false,
+             gesture_state: GestureRecognitionState::Idle,
+         }
+     }
+@@ -2480,6 +2484,7 @@
+         if total == 1 {
+             // First finger: become primary, forward as mouse press.
+             self.primary_touch_id = Some(id);
++            self.synthetic_primary = false;
+             self.gesture_state = GestureRecognitionState::Idle;
+             events.push(MouseEvent::Pressed {
+                 position,
+@@ -2492,13 +2497,11 @@
+             // Second finger: transition Idle → TwoFingersDown.
+             let finger_ids = self.active_touches.first_two_ids().unwrap_or((0, 0));
+ 
+-            // Synthesize a Release for the primary finger to clear any
+-            // Flickable grab / delay state.
+-            let primary_pos = self
+-                .primary_touch_id
+-                .and_then(|pid| self.active_touches.get(pid))
+-                .map(|tp| tp.position)
+-                .unwrap_or(position);
++            // Cancel the single-touch ownership without synthesizing a release
++            // that TouchArea would treat as a click. Exit also clears Flickable
++            // grab / delayed-press state.
++            self.primary_touch_id = None;
++            self.synthetic_primary = false;
+ 
+             // Compute initial geometry for threshold detection.
+             let (initial_distance, last_angle) =
+@@ -2509,13 +2512,7 @@
+                 last_angle,
+             };
+ 
+-            events.push(MouseEvent::Released {
+-                position: primary_pos,
+-                button: PointerEventButton::Left,
+-                click_count: 0,
+-                touch_finger_id: id + 1,
+-                event_time: None,
+-            });
++            events.push(MouseEvent::Exit);
+         }
+         // 3+ fingers: tracked in active_touches but ignored for gesture.
+     }
+@@ -2638,13 +2635,16 @@
              GestureRecognitionState::Idle => {
                  if self.primary_touch_id == Some(id) {
                      self.primary_touch_id = None;
@@ -18,7 +83,8 @@ A synthetic release first can activate a TouchArea on Android Back or IME cancel
 -                        touch_finger_id: id + 1,
 -                        event_time: None,
 -                    });
-+                    if !is_cancelled {
++                    let synthetic = std::mem::take(&mut self.synthetic_primary);
++                    if !is_cancelled && !synthetic {
 +                        events.push(MouseEvent::Released {
 +                            position,
 +                            button: PointerEventButton::Left,
@@ -30,12 +96,88 @@ A synthetic release first can activate a TouchArea on Android Back or IME cancel
                      events.push(MouseEvent::Exit);
                  }
              }
-@@ -2921,7 +2923,7 @@
+@@ -2654,6 +2654,7 @@
+                     if let Some(remaining) = self.active_touches.first() {
+                         let remaining_pos = remaining.position;
+                         self.primary_touch_id = Some(remaining.id);
++                        self.synthetic_primary = true;
+                         events.push(MouseEvent::Pressed {
+                             position: remaining_pos,
+                             button: PointerEventButton::Left,
+@@ -2663,10 +2664,12 @@
+                         });
+                     } else {
+                         self.primary_touch_id = None;
++                        self.synthetic_primary = false;
+                         events.push(MouseEvent::Exit);
+                     }
+                 } else {
+                     self.primary_touch_id = None;
++                    self.synthetic_primary = false;
+                     events.push(MouseEvent::Exit);
+                 }
+             }
+@@ -2683,8 +2686,10 @@
+                 };
+                 if let Some((rid, _)) = remaining {
+                     self.primary_touch_id = Some(rid);
++                    self.synthetic_primary = true;
+                 } else {
+                     self.primary_touch_id = None;
++                    self.synthetic_primary = false;
+                 }
+ 
+                 events.push(MouseEvent::PinchGesture {
+@@ -2921,7 +2926,7 @@
  
          let evs =
              state.process(1, pt(100.0, 200.0), TouchPhase::Cancelled, None, Default::default());
 -        assert_eq!(classify(&evs), vec![Ev::Released(100.0, 200.0), Ev::Exit]);
 +        assert_eq!(classify(&evs), vec![Ev::Exit]);
+     }
+ 
+     #[test]
+@@ -2940,16 +2945,16 @@
+     // -----------------------------------------------------------------------
+ 
+     #[test]
+-    fn two_fingers_synthesize_release_then_gesture() {
++    fn two_fingers_cancel_primary_then_gesture() {
+         let mut state = TouchState::default();
+ 
+         // Finger 1 down.
+         let evs = state.process(1, pt(100.0, 200.0), TouchPhase::Started, None, Default::default());
+         assert_eq!(classify(&evs), vec![Ev::Pressed(100.0, 200.0)]);
+ 
+-        // Finger 2 down → synthesized release for finger 1.
++        // Finger 2 down cancels primary ownership without a clickable release.
+         let evs = state.process(2, pt(200.0, 200.0), TouchPhase::Started, None, Default::default());
+-        assert_eq!(classify(&evs), vec![Ev::Released(100.0, 200.0)]);
++        assert_eq!(classify(&evs), vec![Ev::Exit]);
+         assert!(matches!(state.gesture_state, GestureRecognitionState::TwoFingersDown { .. }));
+ 
+         // Move finger 2 far enough to trigger pinch (> 8px threshold).
+@@ -3072,6 +3077,11 @@
+         assert_eq!(classified, vec![Ev::PinchEnded, Ev::RotationEnded, Ev::Pressed(0.0, 0.0)]);
+         assert!(matches!(state.gesture_state, GestureRecognitionState::Idle));
+         assert_eq!(state.primary_touch_id, Some(1));
++
++        // The synthetic press may pan, but its lift must cancel without a click.
++        let evs = state.process(1, pt(0.0, 0.0), TouchPhase::Ended, None, Default::default());
++        assert_eq!(classify(&evs), vec![Ev::Exit]);
++        assert_eq!(state.primary_touch_id, None);
+     }
+ 
+     #[test]
+@@ -3104,6 +3114,11 @@
+         assert_eq!(classified, vec![Ev::Pressed(100.0, 200.0)]);
+         assert!(matches!(state.gesture_state, GestureRecognitionState::Idle));
+         assert_eq!(state.primary_touch_id, Some(1));
++
++        // A two-finger tap must not synthesize a release/click for that remaining finger.
++        let evs = state.process(1, pt(100.0, 200.0), TouchPhase::Ended, None, Default::default());
++        assert_eq!(classify(&evs), vec![Ev::Exit]);
++        assert_eq!(state.primary_touch_id, None);
      }
  
      #[test]

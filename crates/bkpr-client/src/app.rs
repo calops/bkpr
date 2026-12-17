@@ -7210,8 +7210,7 @@ impl App {
                 }
                 if pick_image
                     && !picker_target
-                    && let Some((area, frame)) = self.chat.image_surface()
-                    && let Some(image) = image_at(area, frame)
+                    && let Some(image) = self.chat.image_at((mouse.x, mouse.y))
                 {
                     self.chat.hover_channel(None);
                     return self.open_image_viewer(image, size, button);
@@ -9438,20 +9437,20 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         faint: faint_background,
                     });
                 }
-                if chat_rect.is_some()
-                    && let Some((rect, frame)) = app.chat.image_surface()
-                {
-                    surfaces.push(Surface {
-                        palette: None,
-                        id: "ui:chat-images",
-                        content: SurfaceContent::Graphics,
-                        rect,
-                        frame,
-                        selection: &[],
-                        search: &[],
-                        focused: false,
-                        faint: faint_background,
-                    });
+                if chat_rect.is_some() {
+                    for (rect, id, frame) in app.chat.image_surfaces() {
+                        surfaces.push(Surface {
+                            palette: None,
+                            id,
+                            content: SurfaceContent::Graphics,
+                            rect,
+                            frame,
+                            selection: &[],
+                            search: &[],
+                            focused: false,
+                            faint: faint_background,
+                        });
+                    }
                 }
                 if chat_rect.is_some()
                     && let Some((rect, frame)) = app.chat.picker_surface()

@@ -7,8 +7,7 @@ use crate::transport::{self, Endpoint};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{Operation, Payload, bulk, channels::*};
 use std::{
-    fs::File,
-    io::{self, Read, Seek},
+    io::{self, Read, Seek, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
@@ -349,6 +348,62 @@ impl TransferClient<'_> {
         )
     }
 
+    /// Read one original file attachment into memory for a bounded preview on this worker.
+    /// Rechecks current channel access, verifies the file's length and digest, and returns
+    /// `None` when the stored bytes exceed `limit` without allocating them.
+    pub(crate) fn read_file_bytes(
+        &self,
+        channel: &ChannelId,
+        id: &AttachmentId,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(AttachmentDescriptor, Vec<u8>)>> {
+        let cancel = self.cancellation(cancel);
+        if self.remote() {
+            return self.remote_file(channel, id, &cancel, |stream, attachment| {
+                let file = self.file(&attachment)?;
+                ensure!(
+                    attachment.media_type == AttachmentMediaType::File,
+                    "attachment is not a file"
+                );
+                let expected = decode_digest(&file.sha256)?;
+                let length = u64::from(attachment.byte_len);
+                let count = usize::try_from(length).context("attachment length")?;
+                if count > limit {
+                    return Ok(None);
+                }
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(count)
+                    .map_err(|_| anyhow::anyhow!("reserve attachment bytes"))?;
+                let digest = receive_file(stream, &mut bytes, length)?;
+                ensure!(digest == expected, "attachment digest mismatch");
+                Ok(Some((attachment, bytes)))
+            });
+        }
+        let attachment = self.resolve_with(channel, id, &cancel)?;
+        let file = self.file(&attachment)?;
+        ensure!(
+            attachment.media_type == AttachmentMediaType::File,
+            "attachment is not a file"
+        );
+        let expected = decode_digest(&file.sha256)?;
+        let length = u64::from(attachment.byte_len);
+        let count = usize::try_from(length).context("attachment length")?;
+        if count > limit {
+            return Ok(None);
+        }
+        let mut source = Source::open(&file.host_path)?;
+        ensure!(source.len() == length, "attachment length mismatch");
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(count)
+            .map_err(|_| anyhow::anyhow!("reserve attachment bytes"))?;
+        let digest = source.copy_to(&mut bytes, &cancel)?;
+        ensure!(digest == expected, "attachment digest mismatch");
+        Ok(Some((attachment, bytes)))
+    }
+
     /// Save verified bytes beside `dest`, then atomically publish. `overwrite` requires explicit consent.
     /// Local callers copy the authorized artifact; a local access error never triggers a remote fetch.
     pub fn download(
@@ -460,7 +515,7 @@ impl TransferClient<'_> {
     }
 }
 
-fn receive_file(stream: &mut UnixStream, out: &mut File, length: u64) -> Result<[u8; 32]> {
+fn receive_file<W: Write>(stream: &mut UnixStream, out: &mut W, length: u64) -> Result<[u8; 32]> {
     let digest = bulk::receive(stream, out, length)?;
     let mut extra = [0];
     ensure!(
@@ -990,6 +1045,82 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "attachment digest mismatch"
+        );
+    }
+
+    #[test]
+    fn bounded_file_read_returns_verified_original_bytes_and_honors_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let host_path = root.join("inline.png");
+        let bytes = b"\x89PNG\r\n\x1a\npreview";
+        fs::write(&host_path, bytes).unwrap();
+        let file = AttachmentFile {
+            session_id: "fixture-session".into(),
+            host_path,
+            display_name: "inline.png".into(),
+            mime_type: "image/png".into(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            download_only: false,
+        };
+        let attachment = AttachmentDescriptor {
+            id: AttachmentId("fixture-attachment".into()),
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            byte_len: bytes.len() as u32,
+            file: Some(file),
+        };
+        let channel = ChannelId("fixture-channel".into());
+        let connect = |request| {
+            let ChannelRequest::ResolveAttachment {
+                channel_id,
+                attachment_id,
+            } = request
+            else {
+                panic!("expected resolve");
+            };
+            assert_eq!(channel_id, channel);
+            assert_eq!(attachment_id, attachment.id);
+            let (socket, _peer) = UnixStream::pair()?;
+            Ok((
+                socket,
+                Payload::Channels(ChannelResponse::AttachmentResolved {
+                    attachment: attachment.clone(),
+                }),
+            ))
+        };
+        let client = TransferClient::Relay { connect: &connect };
+        let cancel = CancellationToken::new();
+        let (resolved, read) = client
+            .read_file_bytes(&channel, &attachment.id, usize::MAX, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved, attachment);
+        assert_eq!(read.as_slice(), &bytes[..]);
+        assert!(
+            client
+                .read_file_bytes(&channel, &attachment.id, bytes.len() - 1, &cancel)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut stale = attachment.clone();
+        stale.file.as_mut().unwrap().sha256 = "0".repeat(64);
+        let bad_connect = move |_| {
+            let (socket, _peer) = UnixStream::pair()?;
+            Ok((
+                socket,
+                Payload::Channels(ChannelResponse::AttachmentResolved {
+                    attachment: stale.clone(),
+                }),
+            ))
+        };
+        let bad = TransferClient::Relay {
+            connect: &bad_connect,
+        };
+        assert!(
+            bad.read_file_bytes(&channel, &attachment.id, usize::MAX, &cancel)
+                .is_err()
         );
     }
 }

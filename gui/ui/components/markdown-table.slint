@@ -7,18 +7,26 @@ export struct ChatTableRow { cells: [ChatTableCell] }
 component MarkdownTableCell inherits Rectangle {
     in property <ChatTableCell> cell;
     in property <bool> heading;
-    min-width: label.preferred-width + 20px;
-    min-height: label.preferred-height + 14px;
+    private property <length> column-cap: 252px;
+    min-width: 0px;
+    preferred-width: min(self.column-cap, label.preferred-width + 20px);
+    max-width: self.column-cap;
+    min-height: content.preferred-height;
+    preferred-height: content.preferred-height;
     background: root.heading ? Theme.ink.mix(Theme.card-face, Theme.dark ? 0.12 : 0.06) : Theme.card-face;
-    label := StyledText {
-        x: 10px; y: 7px;
-        width: max(0px, root.width - 20px); height: max(0px, root.height - 14px);
-        default-color: Theme.ink; default-font-size: 14px;
-        link-color: Theme.accent;
-        horizontal-alignment: root.cell.alignment == ChatTableAlignment.right ? right
-            : root.cell.alignment == ChatTableAlignment.center ? center : left;
-        vertical-alignment: center;
-        text: root.cell.text;
+    content := VerticalLayout {
+        padding-left: 10px; padding-right: 10px;
+        padding-top: 7px; padding-bottom: 7px;
+        alignment: start;
+        label := StyledText {
+            min-width: 0px;
+            default-color: Theme.ink; default-font-size: 14px;
+            link-color: Theme.accent;
+            horizontal-alignment: root.cell.alignment == ChatTableAlignment.right ? right
+                : root.cell.alignment == ChatTableAlignment.center ? center : left;
+            vertical-alignment: top;
+            text: root.cell.text;
+        }
     }
 }
 

@@ -73,7 +73,7 @@ tree = ET.parse("AndroidManifest.xml")
 tree.getroot().find("application").set(f"{{{ns}}}debuggable", str(sys.argv[2] == "debug").lower())
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
 PY
-java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads,AttachmentPicker,ClipboardBridge}.java)
+java_sources=(java/dev/bkpr/android/{BkprActivity,AttachmentDownloads,AttachmentPicker,AttachmentOpenActivity,ClipboardBridge}.java)
 java_deps=()
 extra_link=()
 if [[ $flavor == foreground ]]; then
@@ -137,6 +137,10 @@ intent = ET.SubElement(service, "intent-filter")
 ET.SubElement(intent, "action", {android + "name": "org.unifiedpush.android.connector.PUSH_EVENT"})
 ET.SubElement(app, "activity", {
     android + "name": "dev.bkpr.android.PushTapActivity", android + "exported": "false",
+    android + "excludeFromRecents": "true", android + "theme": "@android:style/Theme.NoDisplay",
+})
+ET.SubElement(app, "activity", {
+    android + "name": "dev.bkpr.android.AttachmentOpenActivity", android + "exported": "false",
     android + "excludeFromRecents": "true", android + "theme": "@android:style/Theme.NoDisplay",
 })
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)

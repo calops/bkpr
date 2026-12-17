@@ -1,4 +1,4 @@
-pub use crate::prepared_png::PreparedTransport;
+pub use crate::prepared_png::{PreparedTransport, decode_png_rgba};
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bkpr_protocol::*;
@@ -48,6 +48,8 @@ struct TextState {
 
 const MAX_CACHED_PROJECTIONS: usize = 512;
 const MAX_CACHED_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum canonical image bytes admitted by one composed graphics frame surface.
+pub const MAX_IMAGE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 struct ProjectionResource {
     id: u32,
