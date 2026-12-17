@@ -720,7 +720,11 @@ impl PaneBrowser {
         let weak = Rc::downgrade(owner);
         owner.view.on_edit_chat_draft(
             move |id, text, old_anchor, old_caret, new_anchor, new_caret| {
-                let Some(owner) = weak.upgrade().filter(|owner| owner.is_channel(&id)) else {
+                // Android may commit preedit after foreground I/O has stopped.
+                let Some(owner) = weak
+                    .upgrade()
+                    .filter(|owner| owner.is_presented_channel(&id))
+                else {
                     return DraftEdit {
                         text,
                         accepted: false,
@@ -829,7 +833,7 @@ impl PaneBrowser {
 
     /// Apply queued marker removals only once the original native edit settles.
     pub(super) fn apply_composer_removals(&self, channel: &str) {
-        if !self.is_channel(channel) || self.view.get_chat_draft_edit_unsettled() {
+        if !self.is_presented_channel(channel) || self.view.get_chat_draft_edit_unsettled() {
             return;
         }
         let mut remotes = self.remotes.borrow_mut();

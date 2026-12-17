@@ -606,12 +606,11 @@ export component WorkspaceChat inherits Rectangle {
     callback image-visible(string, string, bool, int, int, bool);
     public function focus-back() { if (root.input-enabled) { back-button.focus-action(); } }
     public function focus-content() { if (root.input-enabled && root.active) { scroll-keys.focus(); } }
-    public function flush-draft-edit() {
-        if (root.connected) { composer.flush-native-edit(); }
-    }
     public function prepare-to-leave() {
-        if (root.connected && root.input-enabled && composer.editor-has-focus) { scroll-keys.focus(); }
-        root.flush-draft-edit();
+        if (root.connected) {
+            if (root.input-enabled && composer.editor-has-focus) { scroll-keys.focus(); }
+            composer.flush-native-edit();
+        }
     }
     public function restore-anchor(offset: length, following: bool) {
         root.pending-image-anchor = 0px;

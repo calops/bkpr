@@ -1885,9 +1885,11 @@ impl PaneBrowser {
     }
 
     fn is_channel(&self, id: &str) -> bool {
-        self.page.get() == Page::History
-            && self.view.get_can_connect()
-            && self.view.get_chat_channel_id().as_str() == id
+        self.view.get_can_connect() && self.is_presented_channel(id)
+    }
+
+    fn is_presented_channel(&self, id: &str) -> bool {
+        self.page.get() == Page::History && self.view.get_chat_channel_id().as_str() == id
     }
 
     fn complete_channel_watch(self: &Rc<Self>, id: &ChannelId, result: anyhow::Result<()>) {
@@ -2288,6 +2290,33 @@ mod tests {
         }
         owner.publish_channels();
         (owner, host)
+    }
+
+    #[test]
+    fn paused_chat_keeps_the_native_draft_commit_but_cannot_submit_it() {
+        let (owner, _) = selected_chat();
+        owner.view.set_chat_live(true);
+        owner.view.set_can_connect(false);
+        let committed =
+            owner
+                .view
+                .invoke_edit_chat_draft("desk".into(), "新 candidate".into(), 0, 0, 13, 13);
+        assert!(committed.accepted);
+        assert_eq!(committed.text, "新 candidate");
+        assert!(
+            !owner
+                .view
+                .invoke_edit_chat_draft("team".into(), "late".into(), 0, 0, 4, 4)
+                .accepted
+        );
+
+        owner.view.invoke_submit_chat_post("desk".into());
+        let retained =
+            owner
+                .view
+                .invoke_edit_chat_draft("desk".into(), "new text".into(), 13, 13, 8, 8);
+        assert_eq!(retained.text, "new text");
+        assert!(retained.accepted);
     }
 
     fn history_page(
