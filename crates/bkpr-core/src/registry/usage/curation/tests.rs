@@ -218,12 +218,13 @@ fn provider_only_focus_does_not_guess_one_of_multiple_verified_accounts() {
 }
 
 #[test]
-fn measured_open_code_members_and_unattributed_omp_credentials_do_not_fold() {
+fn measured_open_code_members_and_unattributed_non_go_omp_credentials_do_not_fold() {
     for (harness, provider, id) in [
         (HarnessKind::Opencode, "opencode", Some("workspace")),
         (HarnessKind::Opencode, "opencode-go", Some("workspace")),
-        (HarnessKind::Omp, "opencode-go", Some("7")),
-        (HarnessKind::Omp, "opencode-go", None),
+        (HarnessKind::Omp, "opencode", Some("7")),
+        (HarnessKind::Omp, "anthropic", Some("7")),
+        (HarnessKind::Omp, "anthropic", None),
     ] {
         let make = |launch| {
             source(
@@ -240,6 +241,175 @@ fn measured_open_code_members_and_unattributed_omp_credentials_do_not_fold() {
         assert_eq!(section.details.len(), 2, "{harness:?}/{provider}");
         assert_eq!(projection.focus, [vec![0], vec![1]]);
     }
+}
+
+#[test]
+fn unattributed_omp_opencode_go_reports_fold_to_one_assumed_account() {
+    let make = |launch, local_id, used, sample| {
+        source(
+            launch,
+            HarnessKind::Omp,
+            "opencode-go",
+            (None, Some(local_id)),
+            vec![
+                window("rolling-5h", Some(used), Some(sample)),
+                window("weekly", Some(used), Some(sample)),
+            ],
+        )
+    };
+    let mut projection = view([
+        make("launch-1", "snapshot:1", 0.12, 100),
+        make("launch-2", "snapshot:1", 0.13, 200),
+        make("launch-3", "snapshot:1", 0.11, 300),
+        make("launch-4", "17", 0.14, 400),
+        make("launch-5", "snapshot:1", 0.10, 250),
+    ]);
+    let section = &projection.providers[0];
+    assert_eq!(section.summary.len(), 1);
+    assert_eq!(section.summary[0].kind, UsageGroupKind::Unverified);
+    assert_eq!(section.summary[0].agents, 5);
+    assert_eq!(section.summary[0].accounts, [0]);
+    assert_eq!(section.summary[0].reports.len(), 5);
+    assert_eq!(
+        projection.report(section.summary[0].selected).0.launch_id,
+        "launch-4"
+    );
+    let selected: Vec<_> = section.summary[0]
+        .windows
+        .iter()
+        .map(|&reference| {
+            let (source, _, window) = projection.window(reference);
+            (source.launch_id.as_str(), window.used)
+        })
+        .collect();
+    assert_eq!(
+        selected,
+        [("launch-4", Some(0.14)), ("launch-4", Some(0.14))]
+    );
+    assert_eq!(projection.focus, vec![vec![0]; 5]);
+
+    let verified = source(
+        "launch-6",
+        HarnessKind::Omp,
+        "opencode-go",
+        (Some("account-A"), Some("17")),
+        vec![window("weekly", Some(0.5), Some(500))],
+    );
+    let other_verified = source(
+        "launch-7",
+        HarnessKind::Omp,
+        "opencode-go",
+        (Some("account-B"), Some("18")),
+        vec![window("weekly", Some(0.7), Some(500))],
+    );
+    let mut sources = projection
+        .sources
+        .iter()
+        .map(|source| (**source).clone())
+        .collect::<Vec<_>>();
+    sources.extend([verified, other_verified]);
+    projection = view(sources);
+    assert_eq!(projection.providers[0].summary.len(), 3);
+    assert_eq!(
+        projection.providers[0]
+            .summary
+            .iter()
+            .filter(|summary| summary.kind == UsageGroupKind::Account)
+            .count(),
+        2
+    );
+    assert_eq!(
+        projection.providers[0]
+            .summary
+            .iter()
+            .filter(|summary| summary.kind == UsageGroupKind::Unverified)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn omp_opencode_go_assumed_account_focus_maps_provider_and_local_selection() {
+    let mut provider_only = source(
+        "a",
+        HarnessKind::Omp,
+        "opencode-go",
+        (None, Some("snapshot:1")),
+        vec![window("weekly", Some(0.1), Some(200))],
+    );
+    provider_only.report.active = vec![UsageSelection {
+        provider_id: "opencode-go".into(),
+        account_id: None,
+        local_id: None,
+    }];
+    let mut local = source(
+        "b",
+        HarnessKind::Omp,
+        "opencode-go",
+        (None, Some("snapshot:1")),
+        vec![window("weekly", Some(0.2), Some(300))],
+    );
+    local.report.active = vec![UsageSelection {
+        provider_id: "opencode-go".into(),
+        account_id: None,
+        local_id: Some("snapshot:1".into()),
+    }];
+    let projection = view([provider_only, local]);
+    assert_eq!(projection.providers[0].summary.len(), 1);
+    assert_eq!(projection.focus, [vec![0], vec![0]]);
+}
+
+#[test]
+fn omp_opencode_go_fallback_keeps_newest_sample_without_stale_resurrection() {
+    let service = super::super::Service::default();
+    let make = |launch, local_id, used, sample, receipt| {
+        let mut report = source(
+            launch,
+            HarnessKind::Omp,
+            "opencode-go",
+            (None, Some(local_id)),
+            vec![window("weekly", Some(used), Some(sample))],
+        );
+        report.observed_at_ms = receipt;
+        report
+    };
+    let publish = |report: UsageSource| {
+        service
+            .publish(super::super::Service::prepare(report).unwrap())
+            .unwrap();
+    };
+    let summary = |projection: &UsageView| {
+        let section = &projection.providers[0];
+        assert_eq!(section.summary.len(), 1);
+        let selected = section.summary[0].selected;
+        let (origin, _, window) = projection.window(section.summary[0].windows[0]);
+        assert_eq!(projection.report(selected).0.launch_id, origin.launch_id);
+        (origin.launch_id.clone(), window.used)
+    };
+    publish(make("a", "snapshot:1", 0.2, 200, 1000));
+    publish(make("b", "snapshot:1", 0.13, 400, 1000));
+    let before = service.snapshot(None, 0, &|| true).unwrap();
+    assert_eq!(summary(&before), ("b".into(), Some(0.13)));
+
+    let mut stale = make("a", "snapshot:1", 0.99, 100, 2000);
+    stale.report.sequence = 2;
+    publish(stale);
+    let after_stale = service.snapshot(None, 0, &|| true).unwrap();
+    assert!(after_stale.revision > before.revision);
+    assert_eq!(summary(&after_stale), ("b".into(), Some(0.13)));
+
+    let mut newest = make("b", "snapshot:1", 0.05, 500, 3000);
+    newest.report.sequence = 2;
+    publish(newest);
+    let after_newest = service.snapshot(None, 0, &|| true).unwrap();
+    assert!(after_newest.revision > after_stale.revision);
+    assert_eq!(summary(&after_newest), ("b".into(), Some(0.05)));
+
+    for launch in ["a", "b"] {
+        service.retire(launch);
+    }
+    let empty = service.snapshot(None, 0, &|| true).unwrap();
+    assert!(empty.sources.is_empty() && empty.providers.is_empty());
 }
 
 #[test]

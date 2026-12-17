@@ -112,6 +112,54 @@ fn separate_unverified(source: &UsageSource, usage: &AccountUsage) -> bool {
             || source.harness == HarnessKind::Opencode && usage.account.local_id.is_none())
 }
 
+/// Explicit product fallback: Omp's unattributed OpenCode Go reports lack a
+/// cross-launch credential identity, so all such reports are assumed to belong
+/// to one account. Separate keys in one Omp profile will merge.
+fn assumed_single_omp_opencode_go(
+    source: &UsageSource,
+    provider_id: &str,
+    account_id: Option<&str>,
+) -> bool {
+    source.harness == HarnessKind::Omp && provider_id == "opencode-go" && account_id.is_none()
+}
+
+fn account_group_key<'a>(source: &'a UsageSource, usage: &'a AccountUsage) -> UsageAccountKey<'a> {
+    if assumed_single_omp_opencode_go(
+        source,
+        &usage.account.provider_id,
+        usage.account.account_id.as_deref(),
+    ) {
+        UsageAccountKey {
+            provider_id: &usage.account.provider_id,
+            account_id: None,
+            launch_id: None,
+            local_id: None,
+        }
+    } else {
+        usage.account.key(&source.launch_id)
+    }
+}
+
+fn selection_group_key<'a>(
+    source: &'a UsageSource,
+    selection: &'a UsageSelection,
+) -> UsageAccountKey<'a> {
+    if assumed_single_omp_opencode_go(
+        source,
+        &selection.provider_id,
+        selection.account_id.as_deref(),
+    ) {
+        UsageAccountKey {
+            provider_id: &selection.provider_id,
+            account_id: None,
+            launch_id: None,
+            local_id: None,
+        }
+    } else {
+        selection.key(&source.launch_id)
+    }
+}
+
 fn unavailable(usage: &AccountUsage) -> Option<&str> {
     match &usage.observation {
         UsageObservation::Available { windows, .. } => {
@@ -250,7 +298,7 @@ pub(super) fn project(
     for (index, source) in sources.iter().enumerate() {
         for (account, usage) in source.report.accounts.iter().enumerate() {
             orders
-                .entry(usage.account.key(&source.launch_id))
+                .entry(account_group_key(source, usage))
                 .or_default()
                 .push(UsageReportRef(index as u16, account as u8));
         }
@@ -287,12 +335,14 @@ pub(super) fn project(
                         .report
                         .accounts
                         .iter()
-                        .map(|usage| positions[&usage.account.key(&source.launch_id)]),
+                        .map(|usage| positions[&account_group_key(source, usage)]),
                 );
             } else {
                 for selection in &source.report.active {
                     if selection.account_id.is_some() || selection.local_id.is_some() {
-                        if let Some(&account) = positions.get(&selection.key(&source.launch_id)) {
+                        if let Some(&account) =
+                            positions.get(&selection_group_key(source, selection))
+                        {
                             selected.push(account);
                         }
                     } else {
@@ -306,7 +356,7 @@ pub(super) fn project(
                             && (usage.account.account_id.is_none()
                                 || provider_counts[selection.provider_id.as_str()] == 1)
                         {
-                            selected.push(positions[&usage.account.key(&source.launch_id)]);
+                            selected.push(positions[&account_group_key(source, usage)]);
                         }
                     }
                 }
