@@ -1833,14 +1833,14 @@ impl Chat {
                     .map_or(ColorSource::Default, |&(_, _, accent)| {
                         if accent.is_some() { composer } else { neutral }
                     });
-                window::PopupRim::between(theme.background(Role::Panel, false), backdrop)
+                window::PopupRim::between(theme.background(Role::Base, false), backdrop)
             };
             if paint.picker_feedback != Some((rim, hover)) {
                 if let Some(choices) = picker
                     .choices(active, &self.candidates)
                     .filter(|choices| !choices.is_empty())
                 {
-                    Dropdown::new(choices).paint_popup(
+                    Dropdown::new(choices).on_base_surface().paint_popup(
                         popup,
                         layout,
                         usize::MAX,
@@ -1855,7 +1855,7 @@ impl Chat {
                     } else {
                         usize::MAX
                     };
-                    Dropdown::new(&[(0, label)]).paint_popup(
+                    Dropdown::new(&[(0, label)]).on_base_surface().paint_popup(
                         popup,
                         layout,
                         usize::MAX,
@@ -1869,8 +1869,14 @@ impl Chat {
         }
     }
 
-    pub(in crate::app) fn row_highlights(&self) -> [Option<Rect>; 2] {
-        self.paint.row_highlights
+    /// Chat cells own the message body, including code fills and history selections.
+    pub(in crate::app) fn decoration_cutouts(&self) -> impl Iterator<Item = Rect> {
+        let (body, _) = history_body(self.paint.history);
+        self.paint
+            .row_highlights
+            .into_iter()
+            .flatten()
+            .chain((body.width != 0 && body.height != 0).then_some(body))
     }
 
     pub(in crate::app) fn geometry(&self) -> Rect {
@@ -3634,9 +3640,9 @@ fn paint_history(
     let background = paint.surface.frame.rows[usize::from(area.y)].cells[usize::from(area.x)]
         .style
         .background_source;
-    let (nick, gutter) = history_columns(area.width);
-    let compact = gutter == 0;
-    let width = area.width - gutter;
+    let (body, nick) = history_body(area);
+    let compact = nick == 0;
+    let width = body.width;
     let cells = (paint.images.size.cell_width, paint.images.size.cell_height);
     let revision = images.inline_revision();
     let mut total = 0;
@@ -3764,7 +3770,7 @@ fn paint_history(
         };
         let minute = (meta.posted_at_ms / 60_000) % 1_440;
         let role = sender_role(&meta.author);
-        let x = area.x + gutter;
+        let x = body.x;
         if upper == at {
             let y = area.y + (at - start) as u16;
             let time = format!("{:02}:{:02}", minute / 60, minute % 60);
@@ -4021,6 +4027,18 @@ fn paint_history(
     anchor
 }
 
+fn history_body(area: Rect) -> (Rect, u16) {
+    let (nick, gutter) = history_columns(area.width);
+    (
+        Rect {
+            x: area.x + gutter,
+            width: area.width - gutter,
+            ..area
+        },
+        nick,
+    )
+}
+
 fn history_columns(width: u16) -> (u16, u16) {
     if width < 34 {
         (0, 0)
@@ -4093,7 +4111,7 @@ fn role_style(theme: &Theme, role: Role, selected: bool) -> &Style {
 }
 
 fn card_style(theme: &Theme, role: Role, background: ColorSource) -> Style {
-    let mut style = theme.panel_style(role).clone();
+    let mut style = theme.style(role).clone();
     style.background = match background {
         ColorSource::Rgb(color) => color,
         _ => theme.defaults().1,
@@ -4324,8 +4342,7 @@ mod tests {
                 rect,
                 chat.inlays(),
                 1,
-                chat.history_selection_spans(),
-                chat.row_highlights(),
+                chat.decoration_cutouts(),
             );
             chat.set_graphical_inlays(ready, &self.theme);
             chat.paint_buttons(&mut self.effects, &self.theme, &self.graphics);
@@ -5202,6 +5219,18 @@ mod tests {
         assert_eq!(frame.rows[0].cells[0].text, " ");
         assert!(frame.placements.is_empty());
 
+        let [list, _, _] = crate::appearance::chat_backgrounds(&frontend.host).unwrap();
+        crate::appearance::update_chat_theme(&mut frontend.theme, &frontend.host, Some(list));
+        frontend.paint(&mut chat);
+        let (chat_outline, frame) = chat.picker_surface().unwrap();
+        assert_eq!(frame.rows[0].cells[0].text, "╭");
+        assert_eq!(
+            frame.rows[0].cells[0].style.background_source,
+            frontend.backgrounds[0]
+        );
+        assert_eq!(chat_outline, outer);
+        assert_eq!(option(&chat), hit);
+
         frontend.theme = Theme::default();
         frontend.paint(&mut chat);
         let (outline, frame) = chat.picker_surface().unwrap();
@@ -5254,8 +5283,10 @@ mod tests {
         paint_thread(&mut chat, short, &theme);
         chat.key(&key("ArrowDown"), false);
         paint_thread(&mut chat, short, &theme);
-        let chosen = chat.row_highlights()[1].unwrap();
-        assert_eq!(chat.paint.hit(chosen.x, chosen.y), Some(Hit::Mention(1)));
+        assert!(
+            chat.decoration_cutouts()
+                .any(|rect| chat.paint.hit(rect.x, rect.y) == Some(Hit::Mention(1)))
+        );
         chat.key(&key("Enter"), false);
         assert_eq!(chat.drafts[&channel].input.value, "@Second ");
     }
@@ -7476,6 +7507,77 @@ mod tests {
     }
 
     #[test]
+    fn dense_code_keeps_its_full_fill_and_fancy_chrome_during_history_paging() {
+        let screen = Size {
+            cols: 100,
+            rows: 116,
+            ..size()
+        };
+        let mut frontend = AttachmentPaint::new(screen);
+        let [list, _, _] = crate::appearance::chat_backgrounds(&frontend.host).unwrap();
+        crate::appearance::update_chat_theme(&mut frontend.theme, &frontend.host, Some(list));
+        frontend.load_materials();
+        let mut message = attachment_post(1, &[]).message;
+        message.text = "```\nshort();\n```\n\n".repeat(90);
+        message.text.push_str(&format!(
+            "```rust\nshort_last();\n\n{}WRAP-END\n```\n\nProse after code.",
+            "x".repeat(100)
+        ));
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        frontend.paint(&mut chat);
+
+        let (body, _) = history_body(chat.paint.history);
+        let frame = &chat.paint.surface.frame;
+        let line = |text| {
+            (body.y..body.y + body.height)
+                .find(|&y| rect_text(frame, row(body.x, y, body.width)).contains(text))
+                .unwrap()
+        };
+        let short = line("short_last();");
+        let wrapped = line("WRAP-END");
+        let prose = line("Prose after code.");
+        let right = body.x + body.width - 1;
+        let edge = |y: u16| {
+            frame.rows[usize::from(y)].cells[usize::from(right)]
+                .style
+                .background_source
+        };
+        assert_eq!(edge(prose), frontend.backgrounds[0]);
+        assert_ne!(edge(short), edge(prose));
+        for y in short - 1..=wrapped {
+            assert_eq!(edge(y), edge(short));
+        }
+
+        let outer = chat
+            .inlays()
+            .iter()
+            .find_map(|&(outer, _, _)| outer.contains(body.x, short).then_some(outer))
+            .unwrap();
+        let rim = outer.x + outer.width - 1;
+        assert_eq!(
+            frame.rows[usize::from(short)].cells[usize::from(rim)].text,
+            " "
+        );
+        let [cw, ch] = [screen.cell_width, screen.cell_height];
+        assert!(frontend.inlays.placements.iter().all(|p| {
+            let x = p.col as u32 * cw + p.offset_x;
+            let y = p.row as u32 * ch + p.offset_y;
+            x + p.width <= u32::from(body.x) * cw
+                || x >= u32::from(body.x + body.width) * cw
+                || y + p.height <= u32::from(body.y) * ch
+                || y >= u32::from(body.y + body.height) * ch
+        }));
+        chat.key(&key("PageUp"), false);
+        frontend.paint(&mut chat);
+        let anchored = chat.paint.start;
+        let placements = frontend.inlays.placements.clone();
+        chat.key(&key("PageUp"), false);
+        frontend.paint(&mut chat);
+        assert!(chat.paint.start < anchored);
+        assert_eq!(frontend.inlays.placements, placements);
+    }
+
+    #[test]
     fn copied_code_excludes_language_header_and_preserves_wrapped_indentation() {
         let body = "fn main() {\n    let label = \"Cafe\u{301} 界 with  two spaces and enough words to wrap across the channel\";\n\n    report(label);\n}";
         for cols in [56, 96] {
@@ -7495,16 +7597,11 @@ mod tests {
             host.feed(b"10;rgb:ffff/ffff/ffff");
             host.feed(b"11;rgb:0000/0000/0000");
             let mut theme = Theme::default();
-            crate::appearance::update_theme(&mut theme, &host);
+            let [list, _, _] = crate::appearance::chat_backgrounds(&host).unwrap();
+            crate::appearance::update_chat_theme(&mut theme, &host, Some(list));
             paint_thread(&mut chat, screen, &theme);
             let first = *chat.paint.rows.first().unwrap();
             let last = *chat.paint.rows.last().unwrap();
-            assert_eq!(
-                chat.paint.surface.frame.rows[usize::from(first.y)].cells[usize::from(first.x)]
-                    .style
-                    .background_source,
-                theme.panel_style(Role::Base).background_source,
-            );
             let outer = chat.paint.outer;
             assert!(chat.begin_history_selection(
                 outer,
