@@ -92,9 +92,22 @@ component AttachmentCard inherits Rectangle {
     in property <bool> available;
     in property <bool> export-supported;
     in property <bool> transfer-active;
+    in property <bool> reveal-preview;
     private property <bool> preview-open: root.preview.attachment != "" && !root.preview.saving;
+    private property <length> reveal-extent: root.reveal-preview && root.preview-open
+        ? max(root.height, reveal.y + reveal.content-height + 8px) : 0px;
+    private property <bool> reveal-settled: root.reveal-preview && root.preview-open
+        && !root.preview.busy && reveal.height >= reveal.content-height - 1px;
     callback save();
     callback toggle();
+    callback reveal-into-view(length, length, bool);
+    function report-preview-geometry() {
+        if (root.reveal-extent > 0px) {
+            root.reveal-into-view(root.absolute-position.y, root.reveal-extent, root.reveal-settled);
+        }
+    }
+    changed reveal-extent => { root.report-preview-geometry(); }
+    changed reveal-settled => { root.report-preview-geometry(); }
     border-width: 1px; border-color: Theme.rule; border-radius: Theme.tile-radius;
     background: Theme.pill-tint;
     min-height: details.preferred-height;
@@ -131,8 +144,9 @@ component AttachmentCard inherits Rectangle {
                 activated => { root.save(); }
             }
         }
-        CardReveal {
+        reveal := CardReveal {
             expanded: root.preview.attachment != "";
+            changed height => { root.report-preview-geometry(); }
             content-height: preview-content.preferred-height;
             preview-content := VerticalLayout {
                 if root.preview.busy: HorizontalLayout {
@@ -172,8 +186,10 @@ component Post inherits VerticalLayout {
     in property <bool> attachments-available;
     in property <bool> export-supported;
     in property <bool> transfer-active;
+    in property <string> preview-reveal-key;
     callback save-attachment(string);
     callback preview-attachment(string);
+    callback reveal-attachment(length, length, bool);
     spacing: 5px;
     HorizontalLayout {
         spacing: 8px;
@@ -207,6 +223,8 @@ component Post inherits VerticalLayout {
     }
     for attachment in root.attachments: AttachmentCard {
         action-key: root.post-id + ":" + attachment.id;
+        reveal-preview: root.preview-reveal-key == self.action-key;
+        reveal-into-view(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
         attachment: attachment; available: root.attachments-available;
         export-supported: root.export-supported; transfer-active: root.transfer-active;
         save => { root.save-attachment(attachment.id); }
@@ -220,8 +238,10 @@ component HistoryPosts inherits VerticalLayout {
     in property <ChatPreview> preview;
     in property <bool> attachments-available;
     in property <bool> export-supported;
+    in property <string> preview-reveal-key;
     callback save-attachment(string, string);
     callback preview-attachment(string, string);
+    callback reveal-attachment(length, length, bool);
     spacing: 19px;
     for row in root.rows: Post {
         post-id: row.id;
@@ -229,6 +249,8 @@ component HistoryPosts inherits VerticalLayout {
         timestamp: row.timestamp;
         reply: row.reply; source: row.source; coordinator: row.coordinator;
         preview: root.preview.post == row.id ? root.preview : {};
+        preview-reveal-key: root.preview-reveal-key;
+        reveal-attachment(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
         attachments-available: root.attachments-available;
         export-supported: root.export-supported; transfer-active: root.preview.saving && root.preview.busy;
         save-attachment(id) => { root.save-attachment(row.id, id); }
@@ -340,7 +362,9 @@ export component WorkspaceChat inherits Rectangle {
     callback select-channel(int);
     out property <int> caret-byte-offset: composer.caret-byte-offset;
     out property <int> anchor-byte-offset: composer.anchor-byte-offset;
+    out property <bool> draft-edit-unsettled: composer.native-edit-unsettled;
     callback edit-draft(string, int, int, int, int) -> DraftEdit;
+    callback draft-edit-settled();
     callback post(string);
     callback attach();
     callback clear-attachment();
@@ -395,6 +419,29 @@ export component WorkspaceChat inherits Rectangle {
     private property <length> applied-insertion;
     private property <int> applied-history-revision;
     private property <length> insertion-height: root.inserted.length > 0 ? prefix.height + rows.spacing : 0px;
+    private property <string> preview-reveal-key;
+    changed channels-open => { if (root.channels-open) { root.preview-reveal-key = ""; } }
+    public function reveal-preview(post: string, attachment: string) {
+        if (root.active && root.preview.post == post && root.preview.attachment == attachment) {
+            root.preview-reveal-key = post + ":" + attachment;
+        }
+    }
+    changed preview => {
+        if (root.preview.saving || root.preview-reveal-key != root.preview.post + ":" + root.preview.attachment) {
+            root.preview-reveal-key = "";
+        }
+    }
+    function reveal-attachment(y: length, extent: length, settled: bool) {
+        if (!root.active || root.channels-open || root.preview-reveal-key == "") { return; }
+        let top = rail.absolute-position.y + rail.height;
+        let bottom = root.absolute-position.y + root.footer-top;
+        if (y < top || y + extent > bottom) {
+            root.anchor-pending = false;
+            root.follow-latest = false;
+            root.set-scroll-position(thread.content-y + top - y);
+        }
+        if (settled) { root.preview-reveal-key = ""; }
+    }
     in-out property <bool> channels-open;
     out property <float> normal-menu-openness: root.channels-open ? 1 : 0;
     private property <float> menu-progress: root.back-openness >= 0 ? root.back-openness : root.normal-menu-openness;
@@ -423,6 +470,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     function request-newer() {
         if (root.can-page && root.has-newer) {
+            root.preview-reveal-key = "";
             root.anchor-pending = false;
             root.loading-direction = 1;
             scroll-keys.focus();
@@ -445,6 +493,7 @@ export component WorkspaceChat inherits Rectangle {
         root.set-scroll-position(thread.bottom);
     }
     function jump-to-bottom() {
+        root.preview-reveal-key = "";
         root.show-latest();
         if (root.has-newer) { root.request-newer(); }
     }
@@ -454,6 +503,7 @@ export component WorkspaceChat inherits Rectangle {
         root.applied-insertion = root.insertion-height;
     }
     function scroll-by(delta: length) {
+        root.preview-reveal-key = "";
         root.anchor-pending = false;
         root.set-scroll-position(thread.content-y - delta);
         root.follow-latest = root.at-bottom;
@@ -463,6 +513,7 @@ export component WorkspaceChat inherits Rectangle {
     // The restored repeater's bounds may not exist when Rust publishes the model.
     changed anchor-pending => { root.apply-restored-anchor(); }
     changed active => {
+        root.preview-reveal-key = "";
         root.channels-open = false;
         root.user-scrolling = false;
         if (root.active) {
@@ -475,6 +526,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     changed channel => { if (root.active && !root.connected) { root.show-latest(); } }
     changed channel-id => {
+        root.preview-reveal-key = "";
         if (root.scroll-channel != root.channel-id) {
             root.scroll-channel = root.channel-id;
             root.show-latest();
@@ -565,6 +617,7 @@ export component WorkspaceChat inherits Rectangle {
             }
             changed content-y => { root.observe-scroll(); }
             flicked => {
+                root.preview-reveal-key = "";
                 root.anchor-pending = false;
                 root.user-scrolling = true;
                 root.observe-scroll();
@@ -579,6 +632,8 @@ export component WorkspaceChat inherits Rectangle {
                     visible: root.inserted.length > 0;
                     rows: root.inserted;
                     preview: root.preview; attachments-available: root.active && root.live;
+                    preview-reveal-key: root.preview-reveal-key;
+                    reveal-attachment(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
                     export-supported: root.export-supported;
                     save-attachment(post, id) => { root.save-attachment(post, id); }
                     preview-attachment(post, id) => { root.preview-attachment(post, id); }
@@ -589,6 +644,8 @@ export component WorkspaceChat inherits Rectangle {
                     spacing: 19px;
                     for page in root.history: HistoryPosts {
                         rows: page.rows; preview: root.preview; attachments-available: root.active && root.live;
+                        preview-reveal-key: root.preview-reveal-key;
+                        reveal-attachment(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
                         export-supported: root.export-supported;
                         save-attachment(post, id) => { root.save-attachment(post, id); }
                         preview-attachment(post, id) => { root.preview-attachment(post, id); }
@@ -812,6 +869,7 @@ export component WorkspaceChat inherits Rectangle {
         edit-with-selection(text, old-anchor, old-caret, anchor, caret) => {
             return root.edit-draft(text, old-anchor, old-caret, anchor, caret);
         }
+        native-edit-settled => { root.draft-edit-settled(); }
         relinquish-focus => { scroll-keys.focus(); }
         submit => { root.post(self.text); }
     }

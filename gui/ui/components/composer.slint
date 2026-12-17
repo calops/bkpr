@@ -71,6 +71,8 @@ export component Composer inherits GlassSurface {
     out property <int> anchor-byte-offset: entry.anchor-position-byte-offset;
     out property <int> caret-byte-offset: entry.cursor-position-byte-offset;
     out property <bool> composing: entry.preedit-text != "";
+    out property <bool> native-edit-unsettled: root.composing || root.native-edit-pending
+        || entry.text != root.committed-text;
     out property <bool> actions-stacked: root.stack-target || root.stack-align > 0;
     out property <bool> overflowing: root.overflow-height > 0px;
     out property <length> scroll-y: scroll.content-y;
@@ -90,6 +92,7 @@ export component Composer inherits GlassSurface {
     callback submit();
     callback attach();
     callback remove-file(string);
+    callback native-edit-settled();
 
     function submit-if-ready() {
         if (!root.can-submit) { return; }
@@ -97,6 +100,7 @@ export component Composer inherits GlassSurface {
         // Android commits the native composing span synchronously on focus-out.
         if (root.commit-by-blurring && root.editor-has-focus) { root.relinquish-focus(); }
         if (root.settle-native-edits) { root.flush-native-edit(); }
+        if (root.settle-native-edits && !root.native-edit-unsettled) { root.native-edit-settled(); }
         if (!root.edit-rejected && !root.composing && root.can-submit) { root.submit(); }
     }
 
@@ -107,6 +111,7 @@ export component Composer inherits GlassSurface {
             root.relinquish-focus();
         }
         if (root.settle-native-edits) { root.flush-native-edit(); }
+        if (root.settle-native-edits && !root.native-edit-unsettled) { root.native-edit-settled(); }
         if (!root.edit-rejected && !root.composing && root.can-attach) { root.attach(); }
     }
 
@@ -125,6 +130,9 @@ export component Composer inherits GlassSurface {
     changed anchor-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
     changed caret-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
     changed native-edit-pending => { if (root.native-edit-pending) { root.flush-native-edit(); } }
+    changed native-edit-unsettled => {
+        if (root.settle-native-edits && !root.native-edit-unsettled) { root.native-edit-settled(); }
+    }
 
     public function flush-native-edit() {
         if (root.composing) { return; }
@@ -301,7 +309,11 @@ export component Composer inherits GlassSurface {
                 label: "Remove attachment " + file.name;
                 activation-key: file.key;
                 enabled: root.editor-enabled && !root.editor-read-only;
-                activated => { root.remove-file(file.key); }
+                activated => {
+                    let key = file.key;
+                    if (root.settle-native-edits) { root.flush-native-edit(); }
+                    root.remove-file(key);
+                }
                 Text {
                     width: parent.width; height: parent.height;
                     text: "×";

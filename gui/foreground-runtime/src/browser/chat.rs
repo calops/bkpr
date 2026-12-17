@@ -685,7 +685,7 @@ impl PaneBrowser {
                 if let Some(action) = id.strip_prefix(":styled:") {
                     owner.activate_inline_attachment(&post, action);
                 } else {
-                    owner.preview_attachment(&post, &id);
+                    owner.preview_attachment(&post, &id, false);
                 }
             }
         });
@@ -1057,6 +1057,14 @@ impl PaneBrowser {
             return;
         };
         let draft = composer::Target::new(&target.panes, &target.channel);
+        if visible
+            && !authority_changed
+            && self.view.get_chat_draft_edit_unsettled()
+            && let Some(error) = error
+        {
+            catalog.composer.defer_upload_failure(draft, upload_id, error);
+            return;
+        }
         let completion = catalog.composer.finish_upload(
             draft,
             upload_id,
@@ -1128,8 +1136,10 @@ impl PaneBrowser {
                 .panes
                 .as_deref()
                 .zip(catalog.chat.selected.as_ref())
+                .filter(|(_, channel)| self.view.get_chat_channel_id().as_str() == channel.id.as_ref())
                 .map(|(panes, channel)| composer::Target::new(panes, channel));
-            if let Some(range) = catalog.composer.cancel_uploading(selected) {
+            let defer = selected.is_some() && self.view.get_chat_draft_edit_unsettled();
+            if let Some(range) = catalog.composer.cancel_uploading(selected, defer) {
                 self.restore_composer_after_marker_removal(catalog, range);
             }
             self.publish_composer(catalog);
@@ -1173,7 +1183,7 @@ impl PaneBrowser {
         });
         if let Some(attachment) = attachment {
             if attachment.previewable {
-                self.preview_attachment(post, &attachment.id);
+                self.preview_attachment(post, &attachment.id, true);
             } else {
                 self.save_attachment(post, &attachment.id);
             }
@@ -1300,7 +1310,7 @@ impl PaneBrowser {
             && current.saving == pending.saving
     }
 
-    fn preview_attachment(self: &Rc<Self>, post: &str, id: &str) {
+    fn preview_attachment(self: &Rc<Self>, post: &str, id: &str, reveal: bool) {
         let current = self.view.get_chat_preview();
         if current.saving && current.busy {
             return;
@@ -1319,6 +1329,10 @@ impl PaneBrowser {
             ..Default::default()
         };
         self.view.set_chat_preview(pending.clone());
+        if reveal {
+            self.view
+                .invoke_reveal_chat_preview(pending.post.clone(), pending.attachment.clone());
+        }
         let attachment = AttachmentId(id.to_owned());
         let weak = Rc::downgrade(self);
         let started = self.runtime.borrow_mut().lookup_chat_attachment(
@@ -1735,7 +1749,7 @@ impl PaneBrowser {
     }
 
     fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
-        {
+        let channel_id = {
             let borrowed = self.remotes.borrow();
             let Some(catalog) = borrowed.selected() else {
                 return;
@@ -1748,7 +1762,9 @@ impl PaneBrowser {
             self.publish_history(&chat.history, false);
             self.publish_history_controls(&chat.history);
             self.restore_composer_text(catalog);
-        }
+            channel.id.clone()
+        };
+        self.apply_composer_removals(channel_id.as_ref());
         if let Some(anchor) = anchor {
             self.view
                 .invoke_restore_chat_anchor(anchor.y, anchor.follows);

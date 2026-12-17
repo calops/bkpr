@@ -1005,6 +1005,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <[DraftFileRow]> chat-draft-files;
     out property <int> chat-caret-byte-offset: connected-chat.caret-byte-offset;
     out property <int> chat-anchor-byte-offset: connected-chat.anchor-byte-offset;
+    out property <bool> chat-draft-edit-unsettled: connected-chat.draft-edit-unsettled;
     callback attach-chat();
     callback attachment-picked(string, string, string, string, int);
     in property <bool> native-focus-commits-preedit;
@@ -1015,12 +1016,15 @@ export component ForegroundPane inherits PhoneWindow {
     in property <string> chat-error;
     in property <ChatPreview> chat-preview;
     callback preview-attachment(string, string, string);
+    callback reveal-chat-preview(string, string);
+    reveal-chat-preview(post, attachment) => { connected-chat.reveal-preview(post, attachment); }
     in property <bool> attachment-export-supported;
     callback save-attachment(string, string, string);
     callback read-page(int);
     callback retry-chat();
     callback edit-chat-draft(string, string, int, int, int, int) -> DraftEdit;
     callback remove-chat-draft-file(string, string);
+    callback chat-draft-edit-settled(string);
     callback restore-chat-draft(string, int, int);
     restore-chat-draft(text, anchor, caret) => { connected-chat.replace-draft(text, anchor, caret); }
     callback submit-chat-post(string);
@@ -1335,6 +1339,7 @@ export component ForegroundPane inherits PhoneWindow {
             draft-files: root.chat-draft-files;
             attach => { root.attach-chat(); }
             remove-draft-file(key) => { root.remove-chat-draft-file(root.chat-channel-id, key); }
+            draft-edit-settled => { root.chat-draft-edit-settled(root.chat-channel-id); }
             can-discard: root.chat-can-discard; post-status: root.chat-post-status;
             session-name: root.chat-session; workspace-name: root.chat-workspace;
             channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;

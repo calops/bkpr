@@ -60,6 +60,12 @@ struct DraftAttachment {
     row: DraftFileRow,
     range: Range<usize>,
     stage: Stage,
+    removal: Option<Removal>,
+}
+
+enum Removal {
+    Requested,
+    Failed(String),
 }
 
 enum Stage {
@@ -99,6 +105,15 @@ impl Selection {
         let caret = usize::try_from(self.caret).ok()?;
         (text.is_char_boundary(anchor) && text.is_char_boundary(caret))
             .then(|| anchor.min(caret)..anchor.max(caret))
+    }
+
+    fn remove(&mut self, range: &Range<usize>) {
+        let translate = |offset: i32| {
+            let offset = offset.max(0) as usize;
+            (offset - offset.saturating_sub(range.start).min(range.len())) as i32
+        };
+        self.anchor = translate(self.anchor);
+        self.caret = translate(self.caret);
     }
 }
 
@@ -455,6 +470,7 @@ impl Composer {
             },
             range: caret..end,
             stage: Stage::Uploading,
+            removal: None,
         });
         self.draft_revision += 1;
         Ok((id, end as i32))
@@ -485,10 +501,29 @@ impl Composer {
         }
     }
 
+    /// Mark a failed upload for removal after the visible native editor settles.
+    pub(in crate::browser) fn defer_upload_failure(
+        &mut self,
+        target: Target<'_>,
+        upload: u64,
+        error: String,
+    ) {
+        if let Some(index) = self.index(target)
+            && let Some(file) = self.drafts[index]
+                .files
+                .iter_mut()
+                .find(|file| file.id == upload && matches!(file.stage, Stage::Uploading))
+        {
+            file.removal = Some(Removal::Failed(error));
+        }
+    }
+
     /// Remove cancelled upload markers, returning the selected draft's old range.
+    /// The visible draft can defer its removal until native input settles.
     pub(in crate::browser) fn cancel_uploading(
         &mut self,
         selected: Option<Target<'_>>,
+        defer_selected: bool,
     ) -> Option<Range<usize>> {
         let mut selected_range = None;
         let mut index = 0;
@@ -500,6 +535,13 @@ impl Composer {
                 .position(|file| matches!(file.stage, Stage::Uploading))
             {
                 let is_selected = Some(draft.target()) == selected;
+                if is_selected && defer_selected {
+                    self.drafts[index].files[slot]
+                        .removal
+                        .get_or_insert(Removal::Requested);
+                    index += 1;
+                    continue;
+                }
                 let (file, pruned) = self.remove_file(index, slot);
                 if is_selected {
                     selected_range = Some(file.range);
@@ -524,14 +566,44 @@ impl Composer {
         (file, pruned)
     }
 
-    fn remove(&mut self, target: Target<'_>, key: &str) -> Option<DraftAttachment> {
-        let index = self.index(target)?;
-        let draft = &self.drafts[index];
-        if !draft.editable() {
-            return None;
+    fn request_removal(&mut self, target: Target<'_>, key: &str) {
+        if let Some(index) = self.index(target) {
+            let draft = &mut self.drafts[index];
+            if draft.editable()
+                && let Some(file) = draft.files.iter_mut().find(|file| file.row.key == key)
+            {
+                file.removal.get_or_insert(Removal::Requested);
+            }
         }
-        let slot = draft.files.iter().position(|file| file.row.key == key)?;
-        Some(self.remove_file(index, slot).0)
+    }
+
+    fn apply_removals(
+        &mut self,
+        target: Target<'_>,
+        selection: &mut Selection,
+    ) -> Option<(Option<u64>, Option<String>)> {
+        let index = self.index(target)?;
+        let mut outcome = None;
+        while let Some(slot) = self.drafts[index]
+            .files
+            .iter()
+            .position(|file| file.removal.is_some())
+        {
+            let (file, pruned) = self.remove_file(index, slot);
+            selection.remove(&file.range);
+            let (cancel, error) = outcome.get_or_insert((None, None));
+            match file.removal.expect("pending removal") {
+                Removal::Requested if matches!(file.stage, Stage::Uploading) => {
+                    *cancel = Some(file.id);
+                }
+                Removal::Failed(reason) => *error = Some(reason),
+                Removal::Requested => {}
+            }
+            if pruned {
+                break;
+            }
+        }
+        outcome
     }
 
     fn text(&self, target: Target<'_>) -> Option<SharedString> {
@@ -704,26 +776,25 @@ impl PaneBrowser {
             let Some(owner) = weak.upgrade().filter(|owner| owner.is_channel(&channel)) else {
                 return;
             };
-            let mut remotes = owner.remotes.borrow_mut();
-            let Some(catalog) = remotes.selected_mut() else {
-                return;
-            };
-            let Some(target) =
-                writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
-                    .filter(|target| target.channel == channel.as_str())
-            else {
-                return;
-            };
-            let Some(file) = catalog.composer.remove(target, &file) else {
-                return;
-            };
-            owner.restore_composer_after_marker_removal(catalog, file.range);
-            owner.publish_composer(catalog);
-            let cancellation = matches!(file.stage, Stage::Uploading)
-                .then(|| (catalog.row.id.clone(), catalog.endpoint.clone(), file.id));
-            drop(remotes);
-            if let Some((host, endpoint, id)) = cancellation {
-                owner.cancel_composer_upload(&host, &endpoint, id);
+            {
+                let mut remotes = owner.remotes.borrow_mut();
+                let Some(catalog) = remotes.selected_mut() else {
+                    return;
+                };
+                let Some(target) =
+                    writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
+                        .filter(|target| target.channel == channel.as_str())
+                else {
+                    return;
+                };
+                catalog.composer.request_removal(target, &file);
+            }
+            owner.apply_composer_removals(&channel);
+        });
+        let weak = Rc::downgrade(owner);
+        owner.view.on_chat_draft_edit_settled(move |channel| {
+            if let Some(owner) = weak.upgrade() {
+                owner.apply_composer_removals(&channel);
             }
         });
         let weak = Rc::downgrade(owner);
@@ -756,6 +827,44 @@ impl PaneBrowser {
         });
     }
 
+    /// Apply queued marker removals only once the original native edit settles.
+    pub(super) fn apply_composer_removals(&self, channel: &str) {
+        if !self.is_channel(channel) || self.view.get_chat_draft_edit_unsettled() {
+            return;
+        }
+        let mut remotes = self.remotes.borrow_mut();
+        let Some(catalog) = remotes.selected_mut() else {
+            return;
+        };
+        let Some(target) = writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
+            .filter(|target| target.channel == channel)
+        else {
+            return;
+        };
+        let mut selection = self.composer_selection();
+        let Some((cancel, error)) = catalog.composer.apply_removals(target, &mut selection) else {
+            return;
+        };
+        self.restore_composer_text_at(catalog, selection.anchor, selection.caret);
+        self.publish_composer(catalog);
+        let cancellation = cancel.map(|id| (catalog.row.id.clone(), catalog.endpoint.clone(), id));
+        drop(remotes);
+        if let Some((host, endpoint, id)) = cancellation {
+            self.cancel_composer_upload(&host, &endpoint, id);
+        }
+        if let Some(error) = error {
+            self.view
+                .set_chat_post_status(slint::format!("Attachment upload failed: {error}"));
+        }
+    }
+
+    fn composer_selection(&self) -> Selection {
+        Selection {
+            anchor: self.view.get_chat_anchor_byte_offset(),
+            caret: self.view.get_chat_caret_byte_offset(),
+        }
+    }
+
     fn composer_text(catalog: &Catalog) -> SharedString {
         writable_target(catalog.panes.as_deref(), catalog.chat.selected.as_ref())
             .and_then(|target| catalog.composer.text(target))
@@ -780,15 +889,9 @@ impl PaneBrowser {
         catalog: &Catalog,
         removed: Range<usize>,
     ) {
-        let translate = |offset: i32| {
-            let offset = offset.max(0) as usize;
-            (offset - offset.saturating_sub(removed.start).min(removed.len())) as i32
-        };
-        self.restore_composer_text_at(
-            catalog,
-            translate(self.view.get_chat_anchor_byte_offset()),
-            translate(self.view.get_chat_caret_byte_offset()),
-        );
+        let mut selection = self.composer_selection();
+        selection.remove(&removed);
+        self.restore_composer_text_at(catalog, selection.anchor, selection.caret);
     }
 
     pub(super) fn publish_composer(&self, catalog: &Catalog) {
@@ -1398,11 +1501,9 @@ mod tests {
 
         let first_key = format!("instance:{pdf}");
         let second_key = format!("instance:{image}");
-        assert_eq!(
-            composer.remove(desk, &first_key).unwrap().row.name.as_str(),
-            "notes.pdf"
-        );
-        assert!(composer.remove(desk, &first_key).is_none());
+        composer.request_removal(desk, &first_key);
+        composer.apply_removals(desk, &mut Selection::default());
+        composer.request_removal(desk, &first_key);
         let index = composer.index(desk).unwrap();
         assert_eq!(composer.drafts[index].files[0].row.key, second_key.as_str());
         let post = composer.begin(desk).unwrap();
@@ -1417,7 +1518,52 @@ mod tests {
             }]
         );
         composer.finish(Phase::Unknown);
-        assert!(composer.remove(desk, &second_key).is_none());
+        composer.request_removal(desk, &second_key);
+        assert!(composer.apply_removals(desk, &mut Selection::default()).is_none());
+        assert_eq!(composer.text(desk).unwrap().as_str(), "[Image 1]猫 [File 1]");
+    }
+
+    #[test]
+    fn native_replacement_settles_before_manual_or_failed_upload_removal() {
+        for failure in [false, true] {
+            let mut composer = Composer::default();
+            let desk = target("desk");
+            composer.edit(desk, "漢字 hello".into()).unwrap();
+            let (survivor, next) = composer
+                .begin_upload(desk, "kept.txt".into(), 7, "text/plain")
+                .unwrap();
+            let kept = descriptor("kept.txt", 18);
+            composer.finish_upload(desk, survivor, Ok(kept.clone()));
+            let (removed, start) = composer
+                .begin_upload(desk, "gone.txt".into(), next, "text/plain")
+                .unwrap();
+            if failure {
+                composer.defer_upload_failure(desk, removed, "disconnected".into());
+            } else {
+                composer.finish_upload(desk, removed, Ok(descriptor("gone.txt", 20)));
+                composer.request_removal(desk, &format!("instance:{removed}"));
+            }
+            assert_eq!(composer.text(desk).unwrap().as_str(), "漢字 [File 1][File 2]hello");
+            assert!(composer.apply_removals(target("other"), &mut Selection::default()).is_none());
+            let mut after = selection(start + 9, start + 9);
+            composer
+                .edit_at(
+                    desk,
+                    "漢字 [File 1][File 2]candidate".into(),
+                    selection(start, start + 5),
+                    after,
+                )
+                .unwrap();
+            let (_, error) = composer.apply_removals(desk, &mut after).unwrap();
+            assert_eq!(error.as_deref(), failure.then_some("disconnected"));
+            let post = composer.begin(desk).unwrap();
+            assert_eq!(post.text.as_str(), "漢字 [File 1]candidate");
+            assert_eq!(after.range(&post.text), Some(24..24));
+            assert_eq!(post.attachments, [kept.clone()]);
+            assert_eq!(post.attachment_spans, [ChannelAttachmentSpan {
+                start: 7, end: 15, attachment_id: kept.id
+            }]);
+        }
     }
 
     #[test]
@@ -1509,7 +1655,7 @@ mod tests {
         composer
             .begin_upload(desk, "notes.txt".into(), 1, "text/plain")
             .unwrap();
-        assert_eq!(composer.cancel_uploading(Some(desk)), Some(1..9));
+        assert_eq!(composer.cancel_uploading(Some(desk), false), Some(1..9));
         let post = composer.begin(desk).unwrap();
         assert_eq!(post.text.as_str(), "h[File 1]ello");
         assert!(post.attachment_spans.is_empty());
