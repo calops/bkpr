@@ -685,10 +685,14 @@ impl Registry {
             (info.home.clone(), info.isolated_environment)
         };
         let data_root = harness::integration_data_root(&home, isolated_environment);
-        let Some(sender) = super::integration_pool()
-            .ok()
-            .map(|pool| pool.sender.clone())
-        else {
+        let sender = {
+            let mut slot = self.inner.integration_sender.lock().unwrap();
+            if slot.is_none() {
+                *slot = super::integration_sender();
+            }
+            slot.clone()
+        };
+        let Some(sender) = sender else {
             return (selector, None, true);
         };
         let mut observations = self.inner.integration_observations.lock().unwrap();
@@ -696,10 +700,16 @@ impl Registry {
             observation.last_used = now;
             return observation_resolved(observation);
         }
-        if observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS
-            && !super::evict_resolved_observation(&mut observations)
-        {
-            return (selector, None, true);
+        let full = observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS;
+        let mut resolved = self.inner.integration_overflowed.load(Ordering::Acquire);
+        if full {
+            self.inner
+                .integration_overflowed
+                .store(true, Ordering::Release);
+            if !super::evict_resolved_observation(&mut observations) {
+                return (selector, None, true);
+            }
+            resolved = true;
         }
         observations.insert(
             key.clone(),
@@ -707,7 +717,7 @@ impl Registry {
                 launch_selector: selector.clone(),
                 durable: None,
                 pending: true,
-                resolved: false,
+                resolved,
                 last_used: now,
                 started_at: std::time::Instant::now(),
             },
@@ -734,7 +744,7 @@ impl Registry {
             }
             return (selector, None, true);
         }
-        (selector, None, false)
+        (selector, None, resolved)
     }
     fn publish_facts(
         &self,

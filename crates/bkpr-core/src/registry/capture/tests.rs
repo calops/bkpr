@@ -1526,7 +1526,16 @@ fn integration_probe_queue_capacity_falls_back_without_blocking_hints() {
     };
     let fixture = Fixture::new();
     let registry = &fixture.registry;
+    struct Gate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            let (lock, ready) = &*self.0;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+    }
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let _gate_guard = Gate(Arc::clone(&gate));
     let calls = Arc::new(AtomicUsize::new(0));
     let hook: super::super::IntegrationProbeHook = {
         let gate = Arc::clone(&gate);
@@ -1541,6 +1550,8 @@ fn integration_probe_queue_capacity_falls_back_without_blocking_hints() {
             Some(true)
         })
     };
+    let sender = super::super::start_integration_workers().unwrap();
+    *registry.inner.integration_sender.lock().unwrap() = Some(sender);
     *registry.inner.integration_probe_hook.lock().unwrap() = Some(hook);
     let total = super::super::INTEGRATION_WORKERS + super::super::INTEGRATION_QUEUE + 8;
     {
@@ -1621,7 +1632,7 @@ fn integration_probe_queue_capacity_falls_back_without_blocking_hints() {
 
 #[test]
 fn stalled_probe_publication_is_monotonic_and_applies_late_result() {
-    use std::sync::{Arc, Mutex, atomic::Ordering};
+    use std::sync::{Arc, Mutex};
     let fixture = Fixture::new();
     let registry = &fixture.registry;
     registry
@@ -1743,4 +1754,206 @@ fn stalled_probe_publication_is_monotonic_and_applies_late_result() {
     assert!(late.integration_resolved);
     assert_eq!(late.durable_integration, Some(false));
     assert_eq!(late.launch_selector.as_deref(), Some("claude"));
+}
+
+#[test]
+fn observation_cache_overflow_keeps_launches_resolved_run_only() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let (sender, _receiver): (
+        crossbeam_channel::Sender<super::super::IntegrationTask>,
+        crossbeam_channel::Receiver<super::super::IntegrationTask>,
+    ) = crossbeam_channel::bounded(super::super::INTEGRATION_QUEUE);
+    *registry.inner.integration_sender.lock().unwrap() = Some(sender);
+    {
+        let mut state = registry.inner.state.lock().unwrap();
+        for id in ["overflow-old", "overflow-new"] {
+            state.record.registry.panes.push(PaneInfo {
+                id: id.into(),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: None,
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: fixture.home.clone(),
+                isolated_environment: true,
+            });
+        }
+    }
+    {
+        let mut observations = registry.inner.integration_observations.lock().unwrap();
+        for index in 0..super::super::MAX_INTEGRATION_OBSERVATIONS {
+            let id = if index == 0 {
+                "overflow-old".to_owned()
+            } else {
+                format!("resident-{index}")
+            };
+            observations.insert(
+                IntegrationKey {
+                    pane_id: id.clone(),
+                    kind: "omp",
+                    pid: 20_000 + index as u32,
+                    birth: format!("resident-birth-{index}"),
+                },
+                IntegrationObservation {
+                    launch_selector: Some("omp".into()),
+                    durable: Some(true),
+                    pending: false,
+                    resolved: true,
+                    last_used: index as u64,
+                    started_at: Instant::now(),
+                },
+            );
+        }
+    }
+    let (_, durable, resolved) = registry.observe_launch(
+        "overflow-new",
+        HarnessKind::Omp,
+        21_000,
+        "overflow-new-birth",
+        Some(Path::new("/work")),
+        true,
+    );
+    assert_eq!(
+        (durable, resolved),
+        (None, true),
+        "cache overflow must not publish a pending hint after pressure"
+    );
+    let overflowed_old = registry.observe_launch(
+        "overflow-old",
+        HarnessKind::Omp,
+        20_000,
+        "resident-birth-0",
+        Some(Path::new("/work")),
+        true,
+    );
+    assert_eq!(
+        (overflowed_old.1, overflowed_old.2),
+        (None, true),
+        "an evicted live launch must stay resolved run-only when re-observed"
+    );
+}
+
+#[test]
+fn integration_probe_results_stay_with_their_owning_registry_after_retirement() {
+    use std::sync::{Arc, Mutex};
+    fn add_pane(registry: &Registry, home: &Path) {
+        let mut state = registry.inner.state.lock().unwrap();
+        state.record.registry.panes.push(PaneInfo {
+            id: "shared-pane".into(),
+            workspace_id: None,
+            window_id: None,
+            title: "shell".into(),
+            status: PaneStatus::Running,
+            exit_code: None,
+            cwd: "/work".into(),
+            foreground_cwd: Some("/work".into()),
+            harness: None,
+            harness_status: None,
+            harness_status_changed_at_ms: None,
+            project: None,
+            home: home.to_owned(),
+            isolated_environment: true,
+        });
+    }
+    let owner_a = Fixture::new();
+    let owner_b = Fixture::new();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::unbounded::<()>();
+    let hook_a: super::super::IntegrationProbeHook = {
+        let release_rx = Mutex::new(release_rx);
+        Arc::new(move |_probe: &IntegrationProbe| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            done_tx.send(()).unwrap();
+            Some(false)
+        })
+    };
+    let hook_b: super::super::IntegrationProbeHook =
+        Arc::new(|_probe: &IntegrationProbe| Some(true));
+    let sender_a = super::super::start_integration_workers().unwrap();
+    let sender_b = super::super::start_integration_workers().unwrap();
+    *owner_a.registry.inner.integration_sender.lock().unwrap() = Some(sender_a);
+    *owner_b.registry.inner.integration_sender.lock().unwrap() = Some(sender_b);
+    *owner_a
+        .registry
+        .inner
+        .integration_probe_hook
+        .lock()
+        .unwrap() = Some(hook_a);
+    *owner_b
+        .registry
+        .inner
+        .integration_probe_hook
+        .lock()
+        .unwrap() = Some(hook_b);
+    add_pane(&owner_a.registry, &owner_a.home);
+    add_pane(&owner_b.registry, &owner_b.home);
+    let probe = |registry: &Registry| {
+        registry.observe_launch(
+            "shared-pane",
+            HarnessKind::Omp,
+            22_000,
+            "shared-birth",
+            Some(Path::new("/work")),
+            true,
+        )
+    };
+    assert!(!probe(&owner_a.registry).2);
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!probe(&owner_b.registry).2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = owner_b
+            .registry
+            .inner
+            .integration_observations
+            .lock()
+            .unwrap();
+        if state.values().any(|entry| !entry.pending) {
+            break;
+        }
+        drop(state);
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let (_, durable, resolved) = probe(&owner_b.registry);
+    assert_eq!((durable, resolved), (Some(true), true));
+    drop(owner_a);
+    release_tx.send(()).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = owner_b
+            .registry
+            .inner
+            .integration_observations
+            .lock()
+            .unwrap();
+        if state
+            .values()
+            .all(|entry| !entry.pending && entry.durable == Some(true))
+        {
+            break;
+        }
+        drop(state);
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let (_, durable, resolved) = probe(&owner_b.registry);
+    assert_eq!(
+        (durable, resolved),
+        (Some(true), true),
+        "retired owner result must not overwrite another registry's verdict"
+    );
 }

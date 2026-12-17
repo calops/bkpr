@@ -240,10 +240,8 @@ struct IntegrationTask {
     #[cfg(test)]
     hook: Option<IntegrationProbeHook>,
 }
-struct IntegrationPool {
-    sender: crossbeam_channel::Sender<IntegrationTask>,
-}
-static INTEGRATION_POOL: OnceLock<std::result::Result<IntegrationPool, String>> = OnceLock::new();
+static INTEGRATION_POOL: OnceLock<Mutex<Option<crossbeam_channel::Sender<IntegrationTask>>>> =
+    OnceLock::new();
 
 struct Inner {
     root: PathBuf,
@@ -270,6 +268,8 @@ struct Inner {
     status_wake: crossbeam_channel::Sender<()>,
     status_events: crossbeam_channel::Receiver<()>,
     integration_observations: Mutex<BTreeMap<IntegrationKey, IntegrationObservation>>,
+    integration_overflowed: std::sync::atomic::AtomicBool,
+    integration_sender: Mutex<Option<crossbeam_channel::Sender<IntegrationTask>>>,
     integration_tick: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     integration_probe_hook: Arc<Mutex<Option<IntegrationProbeHook>>>,
@@ -712,44 +712,47 @@ fn record_integration_result(
         },
     );
 }
-fn integration_pool() -> Result<&'static IntegrationPool> {
-    let pool = INTEGRATION_POOL.get_or_init(|| {
-        let (sender, receiver): (
-            crossbeam_channel::Sender<IntegrationTask>,
-            crossbeam_channel::Receiver<IntegrationTask>,
-        ) = crossbeam_channel::bounded(INTEGRATION_QUEUE);
-        for index in 0..INTEGRATION_WORKERS {
-            let receiver = receiver.clone();
-            std::thread::Builder::new()
-                .name(format!("bkpr-integration-{index}"))
-                .spawn(move || {
-                    while let Ok(task) = receiver.recv() {
-                        if task.owner.upgrade().is_none() {
-                            continue;
-                        }
-                        #[cfg(test)]
-                        let result = match task.hook.clone() {
-                            Some(callback) => callback(&task.probe),
-                            None => integration_present(&task.probe),
-                        };
-                        #[cfg(not(test))]
-                        let result = integration_present(&task.probe);
-                        let Some(inner) = task.owner.upgrade() else {
-                            continue;
-                        };
-                        let tick = inner
-                            .integration_tick
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            .wrapping_add(1);
-                        record_integration_result(&inner, &task.probe, result, tick);
+fn start_integration_workers() -> std::io::Result<crossbeam_channel::Sender<IntegrationTask>> {
+    let (sender, receiver): (
+        crossbeam_channel::Sender<IntegrationTask>,
+        crossbeam_channel::Receiver<IntegrationTask>,
+    ) = crossbeam_channel::bounded(INTEGRATION_QUEUE);
+    for index in 0..INTEGRATION_WORKERS {
+        let receiver = receiver.clone();
+        std::thread::Builder::new()
+            .name(format!("bkpr-integration-{index}"))
+            .spawn(move || {
+                while let Ok(task) = receiver.recv() {
+                    if task.owner.upgrade().is_none() {
+                        continue;
                     }
-                })
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(IntegrationPool { sender })
-    });
-    pool.as_ref()
-        .map_err(|message| anyhow::anyhow!(message.clone()))
+                    #[cfg(test)]
+                    let result = match task.hook.clone() {
+                        Some(callback) => callback(&task.probe),
+                        None => integration_present(&task.probe),
+                    };
+                    #[cfg(not(test))]
+                    let result = integration_present(&task.probe);
+                    let Some(inner) = task.owner.upgrade() else {
+                        continue;
+                    };
+                    let tick = inner
+                        .integration_tick
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    record_integration_result(&inner, &task.probe, result, tick);
+                }
+            })?;
+    }
+    Ok(sender)
+}
+fn integration_sender() -> Option<crossbeam_channel::Sender<IntegrationTask>> {
+    let slot = INTEGRATION_POOL.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap();
+    if guard.is_none() {
+        *guard = start_integration_workers().ok();
+    }
+    guard.clone()
 }
 
 impl Drop for Registry {
@@ -937,6 +940,8 @@ impl Registry {
                 status_wake,
                 status_events,
                 integration_observations: Mutex::new(BTreeMap::new()),
+                integration_overflowed: std::sync::atomic::AtomicBool::new(false),
+                integration_sender: Mutex::new(None),
                 integration_tick: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 integration_probe_hook: Arc::new(Mutex::new(None)),
@@ -993,7 +998,6 @@ impl Registry {
         registry.inner.roles.start(&registry)?;
         registry.start_projects(project_events)?;
         registry.start_ci(ci_events)?;
-        integration_pool()?;
         Ok(registry)
     }
     /// Whether no persisted registry record existed when this handle was opened.

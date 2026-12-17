@@ -65,12 +65,17 @@ pub struct ToastCard {
     deadline: Instant,
     rows: Vec<String>,
     complete: bool,
+    revision: u64,
     spans: [RoleSpan; 6],
     painted: Option<(Size, window::PopupRim)>,
     painted_buttons: Option<[State; 2]>,
 }
 
 impl ToastCard {
+    /// Monotonic content revision, incremented whenever retained wording or layout changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     fn button_rect(&self, target: ButtonTarget) -> Option<Rect> {
         match target {
             ButtonTarget::Dismiss => Some(self.dismiss).filter(|rect| rect.width != 0),
@@ -246,6 +251,7 @@ impl ToastStack {
             deadline: now.checked_add(lifetime).unwrap_or(now),
             rows: Vec::new(),
             complete: true,
+            revision: 1,
             spans: [RoleSpan {
                 rect: Rect::default(),
                 role: Role::Panel,
@@ -336,6 +342,7 @@ impl ToastStack {
         if card.message != message || card.fallback != fallback {
             card.message = message;
             card.fallback = fallback;
+            card.revision = card.revision.wrapping_add(1);
             self.layout = None;
         }
         true
@@ -510,6 +517,7 @@ impl ToastStack {
             card.complete = false;
             card.rows.clear();
             card.painted = None;
+            card.revision = card.revision.wrapping_add(1);
             let Some(placement) = placement else {
                 continue;
             };
@@ -1334,6 +1342,7 @@ mod fit_tests {
             window::PopupRim::Outline,
             |_, _, _| false,
         );
+        let before = stack.cards().next().unwrap().revision();
         assert!(stack.update_text(id, "updated guidance", Some("short")));
         stack.paint(
             size(40, 8),
@@ -1344,6 +1353,7 @@ mod fit_tests {
         );
         let card = stack.cards().next().unwrap();
         assert_eq!(card.id, id);
+        assert!(card.revision() > before);
         assert!(text(card).contains("updated guidance"));
         assert_eq!(stack.next_deadline(), Some(now + Duration::from_secs(5)));
         assert!(!stack.update_text(id + 100, "missing", None));

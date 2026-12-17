@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 
-/// Visible lifetime of a launch hint; dismissal or expiry never re-enables it.
+/// Visible lifetime of a hint card; dismissal suppresses the launch, while expiry
+/// only suppresses launches that reached complete presentation.
 pub(crate) const HINT_LIFETIME: Duration = Duration::from_secs(12);
 const MAX_RETIRED_LAUNCHES: usize = 256;
 
@@ -27,7 +28,8 @@ pub(crate) struct Hint {
 }
 
 impl Hint {
-    /// Format bounded, control-safe guidance naming the applicable commands.
+    /// Format guidance naming the applicable commands; the shared toast boundary
+    /// bounds and sanitizes it before presentation.
     pub(crate) fn message(&self) -> String {
         let command = self
             .launch_selector
@@ -46,7 +48,8 @@ impl Hint {
         }
     }
 
-    /// Format minimal control-safe wording for viewports where full guidance cannot fit.
+    /// Format minimal wording for viewports where full guidance cannot fit; the
+    /// shared toast boundary bounds and sanitizes it before presentation.
     pub(crate) fn compact_message(&self) -> String {
         let command = self
             .launch_selector
@@ -124,7 +127,8 @@ impl Seen {
         }
     }
 
-    /// Record one launch when its hint is admitted to the shared toast stack.
+    /// Record one launch once its hint reached complete presentation or was explicitly
+    /// dismissed, including dismissal before presentation.
     pub(crate) fn mark_presented(&mut self, key: LaunchKey) {
         if let Some(index) = self.retired.iter().position(|existing| existing == &key) {
             self.retired.remove(index);

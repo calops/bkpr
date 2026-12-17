@@ -2390,10 +2390,13 @@ impl App {
                 true
             });
             for hint in &hints {
+                let Some(card) = self.hint_cards.iter_mut().find(|card| card.key == hint.key)
+                else {
+                    continue;
+                };
                 let message = hint.message();
                 let compact = hint.compact_message();
-                if let Some(card) = self.hint_cards.iter_mut().find(|card| card.key == hint.key)
-                    && (card.message != message || card.compact != compact)
+                if (card.message != message || card.compact != compact)
                     && toasts.update_text(card.id, &message, Some(&compact))
                 {
                     card.message = message;
@@ -7912,6 +7915,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
     let shared_toasts = std::sync::Arc::clone(&sessions.toasts);
     struct ToastPresentation {
         id: toast::ToastId,
+        revision: u64,
         style_revision: u64,
         graphical: bool,
         button_states: [bkpr_tui_framework::button::State; 2],
@@ -9041,6 +9045,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 let button_states = toasts.button_states(card);
                 let unchanged = retained.as_ref().is_some_and(|cached| {
                     cached.id == card.id
+                        && cached.revision == card.revision()
                         && cached.frame.size == card.surface.frame.size
                         && cached.graphical == card.graphical
                         && cached.style_revision == toast_theme.revision()
@@ -9059,6 +9064,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     }
                     *retained = Some(ToastPresentation {
                         id: card.id,
+                        revision: card.revision(),
                         style_revision: toast_theme.revision(),
                         graphical: card.graphical,
                         button_states,
