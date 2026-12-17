@@ -485,7 +485,7 @@ impl Document {
                 };
                 let line = &self.lines[range.line];
                 let first = range.start == line.text.start;
-                let mut prefix = self.prefix(&line.prefix, layout.columns);
+                let mut prefix = self.prefix(line, layout.columns);
                 if !first || !line.prefix.show_marker {
                     prefix[2] = &SPACES[..prefix[2].len()];
                 }
@@ -554,7 +554,7 @@ impl Document {
 
     fn reflow_line(&self, line_index: usize, columns: usize, mut emit: impl FnMut(RowRange)) {
         let line = &self.lines[line_index];
-        let prefix = self.prefix(&line.prefix, columns);
+        let prefix = self.prefix(line, columns);
         let body_columns = columns - prefix.iter().map(|text| text.len()).sum::<usize>();
         let mut start = line.text.start;
         loop {
@@ -588,9 +588,24 @@ impl Document {
         )
     }
 
-    fn prefix<'a>(&'a self, prefix: &Prefix, columns: usize) -> [&'a str; 3] {
-        // Leave room for an ordinary double-width glyph even in nested blocks.
-        let budget = columns.saturating_sub(2);
+    fn atom_width(&self, text: &Range<usize>, columns: usize) -> usize {
+        let first = self.atoms.partition_point(|atom| atom.end <= text.start);
+        self.atoms[first..]
+            .iter()
+            .take_while(|atom| atom.start < text.end)
+            .map(|atom| crate::text_width(&self.text[atom.clone()]))
+            .filter(|&width| width <= columns)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn prefix<'a>(&'a self, line: &Line, columns: usize) -> [&'a str; 3] {
+        let prefix = &line.prefix;
+        if !prefix.quote && prefix.indent == 0 && prefix.item.is_none() {
+            return [""; 3];
+        }
+        let atom_width = self.atom_width(&line.text, columns);
+        let budget = columns.saturating_sub(atom_width.max(2));
         let marker = prefix.item.as_ref().map_or("", |item| {
             let marker = match item {
                 Marker::Bullet => "- ",
@@ -604,10 +619,10 @@ impl Document {
                 ""
             }
         });
-        let quote = if prefix.quote && budget - marker.len() >= 2 {
-            "> "
-        } else {
-            ""
+        let quote = match (prefix.quote, budget - marker.len()) {
+            (true, 2..) => "> ",
+            (true, 1) if atom_width > 2 => ">",
+            _ => "",
         };
         let indent = prefix.indent.min(budget - marker.len() - quote.len());
         [quote, &SPACES[..indent], marker]
@@ -1670,6 +1685,31 @@ mod tests {
             assert!(rows[0].runs.iter().any(|run| {
                 run.source.as_ref() == Some(&range) && run.text == &source[range.clone()]
             }));
+        }
+    }
+
+    #[test]
+    fn quoted_and_list_captions_keep_their_action_at_narrow_widths() {
+        for source in ["> [Image 1]\n", "> - [Image 1]\n"] {
+            let start = source.find("[Image 1]").unwrap();
+            let atom = start..start + "[Image 1]".len();
+            let document =
+                Document::parse_highlighted_with_atoms(source, std::slice::from_ref(&atom));
+            for columns in 9..=14 {
+                let rows = document.wrap(columns);
+                assert!(
+                    rows.iter()
+                        .all(|row| crate::text_width(&text(row)) <= columns)
+                );
+                assert_eq!(
+                    rows.iter()
+                        .flat_map(|row| &row.runs)
+                        .filter(|run| run.source.as_ref() == Some(&atom))
+                        .map(|run| run.text)
+                        .collect::<Vec<_>>(),
+                    ["[Image 1]"]
+                );
+            }
         }
     }
 

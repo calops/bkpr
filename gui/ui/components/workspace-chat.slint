@@ -26,6 +26,9 @@ export struct ChatPage { rows: [ChatRow] }
 export struct ChatPreview {
     post: string, attachment: string, busy: bool, saving: bool, status: string, raster: image,
 }
+struct PreviewBounds {
+    card-top: length, card-height: length, content-top: length, content-height: length, settled: bool,
+}
 export struct ChatImageState {
     image: image, available: bool, busy: bool, failed: bool, status: string, aspect: float,
 }
@@ -235,10 +238,14 @@ component AttachmentCard inherits Rectangle {
     callback toggle();
     callback open-image();
     callback image-visible(int, int, bool);
-    callback reveal-into-view(length, length, bool);
+    callback reveal-into-view(PreviewBounds);
     function report-preview-geometry() {
         if (root.reveal-extent > 0px) {
-            root.reveal-into-view(root.absolute-position.y, root.reveal-extent, root.reveal-settled);
+            root.reveal-into-view({
+                card-top: root.absolute-position.y, card-height: root.reveal-extent,
+                content-top: reveal.absolute-position.y, content-height: reveal.content-height,
+                settled: root.reveal-settled,
+            });
         }
     }
     changed reveal-extent => { root.report-preview-geometry(); }
@@ -375,7 +382,7 @@ component Post inherits VerticalLayout {
     in property <string> preview-reveal-key;
     callback save-attachment(string);
     callback preview-attachment(string);
-    callback reveal-attachment(length, length, bool);
+    callback reveal-attachment(PreviewBounds);
     callback open-image(string);
     callback image-visible(string, bool, int, int, bool);
     callback image-height-changed(length);
@@ -421,7 +428,7 @@ component Post inherits VerticalLayout {
     for attachment[index] in root.attachments: AttachmentCard {
         action-key: root.post-id + ":" + attachment.id;
         reveal-preview: root.preview-reveal-key == self.action-key;
-        reveal-into-view(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
+        reveal-into-view(bounds) => { root.reveal-attachment(bounds); }
         attachment: attachment; preview: root.preview.attachment == attachment.id ? root.preview : {};
         post-id: root.post-id; occurrence: 100000 + index; available: root.attachments-available;
         images-available: root.images-available;
@@ -448,7 +455,7 @@ component HistoryPosts inherits VerticalLayout {
     in property <string> preview-reveal-key;
     callback save-attachment(string, string);
     callback preview-attachment(string, string);
-    callback reveal-attachment(length, length, bool);
+    callback reveal-attachment(PreviewBounds);
     callback open-image(string, string);
     callback image-visible(string, string, bool, int, int, bool);
     callback image-height-changed(length);
@@ -460,7 +467,7 @@ component HistoryPosts inherits VerticalLayout {
         reply: row.reply; source: row.source; coordinator: row.coordinator;
         preview: root.preview.post == row.id ? root.preview : {};
         preview-reveal-key: root.preview-reveal-key;
-        reveal-attachment(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
+        reveal-attachment(bounds) => { root.reveal-attachment(bounds); }
         attachments-available: root.attachments-available;
         images-available: root.images-available; scroll-enabled: root.scroll-enabled;
         viewport-top: root.viewport-top; viewport-height: root.viewport-height;
@@ -661,18 +668,23 @@ export component WorkspaceChat inherits Rectangle {
             root.preview-reveal-key = "";
         }
     }
-    function reveal-attachment(y: length, extent: length, settled: bool) {
+    function reveal-attachment(bounds: PreviewBounds) {
         if (!root.thread-interactive || root.preview-reveal-key == "") { return; }
         let top = rail.absolute-position.y + rail.height;
         let bottom = root.absolute-position.y + root.footer-top;
+        let room = bottom - top;
+        if (room <= 0px) { return; }
+        let fits = bounds.card-height <= room;
+        let y = fits ? bounds.card-top : bounds.content-top;
+        let extent = min(room, fits ? bounds.card-height : bounds.content-height);
         if (y < top || y + extent > bottom) {
-            // The card's live position already includes any image growth above it.
+            // The preview's live position already includes any image growth above it.
             root.pending-image-anchor = 0px;
             root.anchor-pending = false;
             root.follow-latest = false;
             root.set-scroll-position(thread.content-y + top - y);
         }
-        if (settled) { root.preview-reveal-key = ""; }
+        if (bounds.settled) { root.preview-reveal-key = ""; }
     }
     in-out property <bool> channels-open;
     out property <float> normal-menu-openness: root.channels-open ? 1 : 0;
@@ -887,7 +899,7 @@ export component WorkspaceChat inherits Rectangle {
                     scroll-enabled: root.thread-interactive;
                     viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                     preview-reveal-key: root.preview-reveal-key;
-                    reveal-attachment(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
+                    reveal-attachment(bounds) => { root.reveal-attachment(bounds); }
                     export-supported: root.export-supported;
                     save-attachment(post, id) => { root.save-attachment(post, id); }
                     preview-attachment(post, id) => { root.preview-attachment(post, id); }
@@ -907,7 +919,7 @@ export component WorkspaceChat inherits Rectangle {
                         scroll-enabled: root.thread-interactive;
                         viewport-top: thread.absolute-position.y; viewport-height: thread.height;
                         preview-reveal-key: root.preview-reveal-key;
-                        reveal-attachment(y, extent, settled) => { root.reveal-attachment(y, extent, settled); }
+                        reveal-attachment(bounds) => { root.reveal-attachment(bounds); }
                         export-supported: root.export-supported;
                         save-attachment(post, id) => { root.save-attachment(post, id); }
                         preview-attachment(post, id) => { root.preview-attachment(post, id); }

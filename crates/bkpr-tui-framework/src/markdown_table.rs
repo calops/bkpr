@@ -111,7 +111,7 @@ impl Table {
                 natural[col] = natural[col].max(width);
                 widths[col] = widths[col]
                     .max(width.min(8))
-                    .max(atom_width(document, text));
+                    .max(document.atom_width(text, usize::MAX));
             }
         }
         let separators = count * 3 + 1;
@@ -253,8 +253,10 @@ impl Table {
                         layout.rows.push(LayoutRow::Text(range))
                     });
                 }
-                let indent = (usize::from(columns >= 4) * 2)
-                    .min(columns.saturating_sub(atom_width(document, &document.lines[value].text)));
+                let indent = (usize::from(columns >= 4) * 2).min(
+                    columns
+                        .saturating_sub(document.atom_width(&document.lines[value].text, columns)),
+                );
                 document.reflow_line(value, columns - indent, |range| {
                     let start = layout.cells.len();
                     layout.cells.push(Cell {
@@ -268,18 +270,6 @@ impl Table {
             }
         }
     }
-}
-
-fn atom_width(document: &Document, text: &Range<usize>) -> usize {
-    let first = document
-        .atoms
-        .partition_point(|atom| atom.end <= text.start);
-    document.atoms[first..]
-        .iter()
-        .take_while(|atom| atom.start < text.end)
-        .map(Range::len)
-        .max()
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

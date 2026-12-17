@@ -1591,7 +1591,8 @@ Shift-Enter adds a line only if the terminal reports it separately from Enter.
 Multiline paste never sends by itself. Right-click a message to reply. Pending
 and rejected sends are not shown as committed messages. Ctrl-r after an uncertain send retries
 only the exact original post and key. The composer grows up to ten lines, then
-scrolls with a visible scrollbar while keeping the caret visible. The double-width
+scrolls while keeping the caret visible. At narrow widths it may hide the
+scrollbar and shorten attachment captions without changing the saved text. The double-width
 chevron stays on the first line. Icon Attach and Send buttons sit side by side at
 the right on one line and stack with aligned widths as the box grows.
 

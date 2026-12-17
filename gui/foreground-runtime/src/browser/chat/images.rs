@@ -2062,6 +2062,11 @@ impl PaneBrowser {
             return;
         }
         if !current.saving && current.post == post && current.attachment == attachment {
+            if reveal {
+                self.view
+                    .invoke_reveal_chat_preview(post.into(), attachment.into());
+                return;
+            }
             self.clear_attachment_preview();
             let requests = {
                 let Ok(remotes) = self.remotes.try_borrow() else {
@@ -2614,6 +2619,23 @@ mod tests {
         let requests = store.set_viewer(Some(key.clone()));
         assert_eq!(requests.len(), 1);
         assert!(store.state(&key).busy);
+    }
+
+    #[test]
+    fn caption_keeps_an_open_preview_but_its_card_button_closes_it() {
+        let (owner, _, _, _) = live_image_request();
+        owner.view.set_chat_preview(ChatPreview {
+            post: "post".into(),
+            attachment: "img".into(),
+            raster: image(3, 5),
+            ..Default::default()
+        });
+        owner.preview_attachment("post", "img", true);
+        let still_open = owner.view.get_chat_preview();
+        assert_eq!(still_open.attachment.as_str(), "img");
+        assert_eq!(still_open.raster.size().height, 5);
+        owner.preview_attachment("post", "img", false);
+        assert!(owner.view.get_chat_preview().attachment.is_empty());
     }
 
     #[test]

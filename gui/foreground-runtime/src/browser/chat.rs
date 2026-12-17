@@ -1333,6 +1333,8 @@ impl PaneBrowser {
             .as_ref()
             .map(|export| (export.directory.clone(), export.observer.clone()))
         else {
+            self.view
+                .set_chat_post_status("Saving files is not available on this device.".into());
             return;
         };
         let Some((endpoint, panes, channel)) = self.attachment_target(post, id, false) else {
@@ -2930,6 +2932,59 @@ mod tests {
         fn ended(&self, transfer: u64) {
             self.0.lock().unwrap().push(format!("ended:{transfer}"));
         }
+    }
+
+    #[test]
+    fn file_caption_reports_an_unavailable_export_without_retiring_chat() {
+        use bkpr_foreground_transport::{ChannelAttachmentSpan, MessageAttachment};
+        use bkpr_protocol::channels::{AttachmentMediaType, MessageId};
+
+        let (owner, _) = selected_chat();
+        let id = AttachmentId("report".into());
+        let descriptor = AttachmentDescriptor {
+            id: id.clone(),
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            byte_len: 4,
+            file: None,
+        };
+        let mut post = messages(1..=1).pop().unwrap();
+        post.text = "[File 1]".into();
+        post.presentation.id = Some(MessageId("export-post".into()));
+        post.attachments.push(MessageAttachment {
+            id: id.clone(),
+            reference: descriptor.reference(0),
+            name: "report.txt".into(),
+            description: None,
+            mime_type: "text/plain".into(),
+            byte_len: 4,
+            previewable: false,
+        });
+        post.attachment_spans.push(ChannelAttachmentSpan {
+            start: 0,
+            end: 8,
+            attachment_id: id,
+        });
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            remotes
+                .selected_mut()
+                .unwrap()
+                .chat
+                .history
+                .latest(vec![post], None);
+        }
+        owner.view.set_chat_live(true);
+        owner.view.invoke_preview_attachment(
+            "desk".into(),
+            "export-post".into(),
+            ":styled:bkpr-inline:export-post:0".into(),
+        );
+        assert_eq!(
+            owner.view.get_chat_post_status().as_str(),
+            "Saving files is not available on this device."
+        );
+        assert!(owner.view.get_chat_live());
     }
 
     #[test]

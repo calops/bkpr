@@ -284,13 +284,22 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     def history():
         return call('channel_history', channel_id=channel)['messages']
 
-    def read_post(count, expected):
+    def read_post(count, expected, body):
         rows = history()
         require(len(rows) == count, 'Unexpected post count')
         post = max(rows, key=lambda row: row['sequence'])
         page = call('channel_read', channel_id=channel, message_id=post['id'])
-        require(page['text'] == '' and page['message']['author']['kind'] == 'user', 'Expected file-only user post')
+        require(page['text'] == body and page['message']['author']['kind'] == 'user',
+                f'Expected exact file-only user post {body!r}, got {page["text"]!r}')
         require(len(page['attachments']) == len(expected), 'Unexpected file count')
+        labels = [f'[{"Image" if artifact.mime.startswith("image/") else "File"} {slot}]'
+                  for slot, (_, artifact) in enumerate(expected, 1)]
+        require(page['attachment_labels'] == labels, 'Wrong numbered attachment labels')
+        spans = []
+        for label, desc in zip(labels, page['attachments'], strict=True):
+            start = body.encode().index(label.encode())
+            spans.append({'start': start, 'end': start + len(label.encode()), 'attachment_id': desc['id']})
+        require(page['attachment_spans'] == spans, 'Wrong durable attachment positions')
         for (name, artifact), desc in zip(expected, page['attachments'], strict=True):
             file = desc['file']
             require(file['display_name'] == name and file['sha256'] == artifact.sha256, 'Wrong descriptor')
@@ -313,7 +322,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     ui.key('Return')
     content = ui.screen(lambda t: '1/1 ·' not in t and 'You' in t and 'clipboard.png' in t,
                         'Posted PNG in history, composer cleared')
-    results['png_post'] = read_post(1, [('clipboard.png', png)])['message']['id']
+    results['png_post'] = read_post(1, [('clipboard.png', png)], '[Image 1]')['message']['id']
     if png_preview:
         results['pasted_preview'] = pasted_preview(ui, content)
         return
@@ -402,7 +411,8 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
               and 'Attach local file' not in t, 'Fresh client selection staged after retained files')
     ui.key('Return')
     ui.screen(lambda t: '1/3 ·' not in t and blocked.name in t, 'Posted all files, composer cleared')
-    files_post = read_post(2, list(zip((p.name for p in files), items, strict=True)))
+    files_post = read_post(2, list(zip((p.name for p in files), items, strict=True)),
+                           '[File 1]  [File 2][File 3]')
     first_desc = files_post['attachments'][0]
     final_inventory = artifact_inventory(artifact_root)
     remaining = {Path(desc['file']['host_path']).name for desc in files_post['attachments'][1:]}
@@ -431,7 +441,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     ui.screen(lambda t: '1/1 ·' not in t and 'clipboard.bin' in t, 'Opaque file posted')
     visible = time.monotonic_ns()
     visible_bytes = ui.output.stat().st_size
-    binary_post = read_post(3, [('clipboard.bin', binary)])['message']
+    binary_post = read_post(3, [('clipboard.bin', binary)], '[File 1]')['message']
     results['binary_post'] = binary_post['id']
     results['binary_workload'] = {
         'clipboard_bytes': len(binary.data), 'paste_signal_to_staging_ms': (staged - signaled) / 1e6,
