@@ -217,6 +217,12 @@ impl Agents {
         }
     }
 
+    /// Authenticated agent display title set by its live native launch.
+    pub(super) fn title(&self, launch_id: &str) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        state.agents.get(launch_id)?.title.clone()
+    }
+
     fn register(&self, launch: &Launch) -> Result<()> {
         let _writer = self.callback_guard()?;
         let mut state = self.state.lock().unwrap();
@@ -559,25 +565,17 @@ fn channel_actor(
     state: &State,
     pane: &PaneInfo,
 ) -> channels::Participant {
-    let explicit_pane =
-        (!state.record.automatic_titles.contains(&pane.id)).then_some(pane.title.as_str());
-    let display_name = explicit_pane
-        .into_iter()
-        .chain(agent.title.as_deref())
-        .map(str::trim)
-        .find(|title| {
-            !title.is_empty()
-                && title.len() <= channels::MAX_NAME_BYTES
-                && !title.chars().any(char::is_control)
-        })
-        .map_or_else(
-            || {
-                let id = id.as_ref();
-                let end = id.char_indices().nth(6).map_or(id.len(), |(at, _)| at);
-                format!("{}·{}", agent.harness.display_name(), &id[..end])
-            },
-            str::to_owned,
-        );
+    let explicit_pane = super::notification_capture::explicit_pane_label(state, pane);
+    let display_name =
+        super::notification_capture::trusted_pane_label(explicit_pane, agent.title.as_deref())
+            .map_or_else(
+                || {
+                    let id = id.as_ref();
+                    let end = id.char_indices().nth(6).map_or(id.len(), |(at, _)| at);
+                    format!("{}·{}", agent.harness.display_name(), &id[..end])
+                },
+                str::to_owned,
+            );
     channels::Participant {
         id,
         kind: channels::ParticipantKind::Agent,
@@ -640,7 +638,14 @@ impl Registry {
 
         let state = self.inner.state.lock().unwrap();
         self.channel_registry_admission(&state, connected)?;
-        let workspace_open = workspace_exists(&state, workspace);
+        let workspace_entry = state
+            .record
+            .registry
+            .workspaces
+            .iter()
+            .find(|entry| entry.id == workspace);
+        let workspace_open = workspace_entry.is_some();
+        let workspace_name = workspace_entry.map(|entry| entry.name.clone());
         let writable = workspace_open && !state.closing_workspaces.contains(workspace);
         if caller.is_none()
             && (!with_roster
@@ -652,6 +657,7 @@ impl Registry {
                 actor: self.channel_user(),
                 writable,
                 workspace_open,
+                workspace_name,
                 participants: Vec::new(),
                 launch_id: None,
             });
@@ -736,6 +742,7 @@ impl Registry {
             actor,
             writable,
             workspace_open,
+            workspace_name,
             participants,
             launch_id: caller.map(|launch| launch.grant.launch_id.clone()),
         })

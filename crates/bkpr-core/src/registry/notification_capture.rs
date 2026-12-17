@@ -1,6 +1,6 @@
 use super::*;
 use crate::channels::{AttentionWaker, deliver_channel_attention};
-use crate::notifications::{NotificationObservation, NotificationService};
+use crate::notifications::{NotificationContent, NotificationObservation, NotificationService};
 use bkpr_protocol::PaneNotificationSource;
 use bkpr_terminal_engine::ProgramStatusView;
 use crossbeam_channel::{Sender, TryRecvError, bounded, select_biased};
@@ -377,8 +377,6 @@ impl Registry {
                 let mut capture = shared.notification_capture.lock().unwrap();
                 let observation = {
                     let state = inner.state.lock().unwrap();
-                    let captures = inner.captures.lock().unwrap();
-                    let published = shared.published.lock().unwrap();
                     if state.closing
                         || shared.finished.load(std::sync::atomic::Ordering::Acquire)
                         || !state
@@ -393,26 +391,39 @@ impl Registry {
                                 .load(std::sync::atomic::Ordering::Acquire)
                     {
                         return;
-                    } else {
-                        state
-                            .record
-                            .registry
-                            .panes
-                            .iter()
-                            .find(|info| {
-                                info.id == shared.pane_id && info.status == PaneStatus::Running
-                            })
-                            .and_then(|info| {
-                                osc_observation(
-                                    &inner.session,
-                                    info,
-                                    &published,
-                                    &captures,
-                                    records,
-                                    explicit,
-                                )
-                            })
                     }
+                    let info = state.record.registry.panes.iter().find(|info| {
+                        info.id == shared.pane_id && info.status == PaneStatus::Running
+                    });
+                    // Agent titles follow the established state -> agent state -> captures order.
+                    // Resolve before taking captures so authenticated agent requests cannot invert it.
+                    let agent_title = info
+                        .and_then(|info| {
+                            info.harness
+                                .as_ref()
+                                .and_then(|harness| harness.managed.as_ref())
+                        })
+                        .and_then(|managed| inner.agents.title(&managed.launch_id));
+                    let captures = inner.captures.lock().unwrap();
+                    let published = shared.published.lock().unwrap();
+                    info.and_then(|info| {
+                        let source = source(&inner.session, info, &published, &captures)?;
+                        osc_observation(source, info, &captures, records, explicit, || {
+                            let (workspace_name, window_name) = pane_label_names(
+                                &state,
+                                info.workspace_id.as_deref(),
+                                info.window_id.as_deref(),
+                            );
+                            let explicit_label = explicit_pane_label(&state, info);
+                            pane_content(
+                                info,
+                                explicit_label,
+                                agent_title.as_deref(),
+                                workspace_name.as_deref(),
+                                window_name.as_deref(),
+                            )
+                        })
+                    })
                 };
                 if let Some(observation) = observation {
                     capture.publish(service, observation);
@@ -486,6 +497,7 @@ pub(super) fn observation(
     source: PaneNotificationSource,
     status: Option<&ProgramStatus>,
     observed_at_ms: u64,
+    content: NotificationContent,
 ) -> NotificationObservation {
     NotificationObservation {
         source,
@@ -495,18 +507,106 @@ pub(super) fn observation(
             .filter(|kind| matches!(*kind, "permission" | "question" | "auth"))
             .map(str::to_owned),
         observed_at_ms,
+        content,
+    }
+}
+
+pub(super) fn pane_label_names(
+    state: &State,
+    workspace_id: Option<&str>,
+    window_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let workspace = workspace_id.and_then(|id| {
+        state
+            .record
+            .registry
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == id)
+    });
+    let window = window_id.and_then(|id| {
+        workspace.and_then(|workspace| {
+            workspace
+                .windows
+                .iter()
+                .find(|window| window.id == id)
+                .map(|window| window.name.clone())
+        })
+    });
+    (workspace.map(|workspace| workspace.name.clone()), window)
+}
+
+/// Resolve a bounded pane label without trusting arbitrary terminal titles.
+///
+/// Only an explicit pane label or the authenticated native launch title may
+/// supply the agent name; otherwise the harness name is the honest fallback.
+fn valid_label(title: &str, max_bytes: usize) -> Option<&str> {
+    let title = title.trim();
+    (!title.is_empty() && title.len() <= max_bytes && !title.chars().any(char::is_control))
+        .then_some(title)
+}
+
+fn trusted_label<'a>(
+    explicit_label: Option<&'a str>,
+    authenticated_title: Option<&'a str>,
+    max_bytes: usize,
+) -> Option<&'a str> {
+    explicit_label
+        .and_then(|label| valid_label(label, max_bytes))
+        .or_else(|| authenticated_title.and_then(|title| valid_label(title, max_bytes)))
+}
+
+pub(super) fn trusted_pane_label<'a>(
+    explicit_label: Option<&'a str>,
+    authenticated_title: Option<&'a str>,
+) -> Option<&'a str> {
+    trusted_label(
+        explicit_label,
+        authenticated_title,
+        bkpr_protocol::channels::MAX_NAME_BYTES,
+    )
+}
+
+pub(super) fn explicit_pane_title(automatic: bool, info: &PaneInfo) -> Option<&str> {
+    (!automatic).then_some(info.title.as_str())
+}
+
+pub(super) fn explicit_pane_label<'a>(state: &State, info: &'a PaneInfo) -> Option<&'a str> {
+    explicit_pane_title(state.record.automatic_titles.contains(&info.id), info)
+}
+
+pub(super) fn pane_content(
+    info: &PaneInfo,
+    explicit_label: Option<&str>,
+    authenticated_title: Option<&str>,
+    workspace_name: Option<&str>,
+    window_name: Option<&str>,
+) -> NotificationContent {
+    let agent_name = trusted_label(explicit_label, authenticated_title, 256)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            info.harness
+                .as_ref()
+                .map(|harness| harness.kind.display_name().to_owned())
+                .unwrap_or_else(|| "Terminal".into())
+        });
+    NotificationContent {
+        workspace_name: workspace_name.map(str::to_owned),
+        window_name: window_name.map(str::to_owned),
+        agent_name: Some(agent_name),
+        channel_name: None,
+        message_text: None,
     }
 }
 
 fn osc_observation(
-    session: &SessionInfo,
+    source: PaneNotificationSource,
     info: &PaneInfo,
-    published: &crate::Published,
     captures: &crate::harness::Captures,
     records: ProgramStatusView<'_>,
     explicit: bool,
+    content: impl FnOnce() -> NotificationContent,
 ) -> Option<NotificationObservation> {
-    let source = source(session, info, published, captures)?;
     if let Some(launch_id) = &source.launch_id
         && let Some(channel) = captures.native_status.get(launch_id)
         && info
@@ -521,14 +621,114 @@ fn osc_observation(
         && channel.launch.is_valid()
         && channel.observation.is_some()
     {
-        return Some(observation(
-            source,
-            channel.observation.as_ref().map(|report| &report.status),
-            now_ms(),
-        ));
+        let status = channel.observation.as_ref().map(|report| &report.status);
+        let content = if status.is_some_and(|status| status.state != "working") {
+            content()
+        } else {
+            NotificationContent::default()
+        };
+        return Some(observation(source, status, now_ms(), content));
     }
     let status = explicit
         .then(|| super::capture::status_summary(source.harness, records.iter()))
         .flatten();
-    Some(observation(source, status, now_ms()))
+    let content = if status
+        .as_ref()
+        .is_some_and(|status| status.state != "working")
+    {
+        content()
+    } else {
+        NotificationContent::default()
+    };
+    Some(observation(source, status, now_ms(), content))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bkpr_protocol::{HarnessInfo, ManagedHarness, PaneInfo, PaneStatus};
+
+    fn pane() -> PaneInfo {
+        PaneInfo {
+            id: "pane".into(),
+            workspace_id: Some("workspace".into()),
+            window_id: Some("window".into()),
+            title: "Explicit agent".into(),
+            status: PaneStatus::Running,
+            exit_code: None,
+            cwd: "/".into(),
+            foreground_cwd: None,
+            harness: Some(HarnessInfo {
+                kind: bkpr_protocol::HarnessKind::Omp,
+                pid: 1,
+                birth: "birth".into(),
+                cwd: "/".into(),
+                launch_selector: None,
+                durable_integration: None,
+                integration_resolved: true,
+                managed: None::<ManagedHarness>,
+            }),
+            harness_status: None,
+            harness_status_changed_at_ms: None,
+            project: None,
+            home: "/".into(),
+            isolated_environment: true,
+        }
+    }
+
+    #[test]
+    fn pane_content_uses_explicit_or_authenticated_title_never_automatic_terminal_text() {
+        let info = pane();
+        let content = pane_content(
+            &info,
+            Some("Explicit agent"),
+            Some("Authenticated agent"),
+            Some("Workspace"),
+            Some("Window"),
+        );
+        assert_eq!(content.workspace_name.as_deref(), Some("Workspace"));
+        assert_eq!(content.window_name.as_deref(), Some("Window"));
+        assert_eq!(content.agent_name.as_deref(), Some("Explicit agent"));
+        assert!(content.channel_name.is_none() && content.message_text.is_none());
+
+        let content = pane_content(&info, None, Some("Authenticated agent"), None, None);
+        assert_eq!(content.agent_name.as_deref(), Some("Authenticated agent"));
+        assert!(content.workspace_name.is_none());
+
+        let mut automatic = info.clone();
+        automatic.title = "PRIVATE_PROMPT_MUST_NEVER_PUSH".into();
+        let content = pane_content(
+            &automatic,
+            explicit_pane_title(true, &automatic),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            content.agent_name.as_deref(),
+            Some(bkpr_protocol::HarnessKind::Omp.display_name())
+        );
+        assert!(
+            !content
+                .agent_name
+                .as_deref()
+                .unwrap()
+                .contains("PRIVATE_PROMPT")
+        );
+        let content = pane_content(
+            &automatic,
+            explicit_pane_title(false, &automatic),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            content.agent_name.as_deref(),
+            Some("PRIVATE_PROMPT_MUST_NEVER_PUSH")
+        );
+
+        let long = "x".repeat(bkpr_protocol::channels::MAX_NAME_BYTES + 1);
+        let content = pane_content(&info, Some(&long), None, None, None);
+        assert_eq!(content.agent_name.as_deref(), Some(long.as_str()));
+    }
 }

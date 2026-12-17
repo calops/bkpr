@@ -126,6 +126,7 @@ impl Fixture {
             },
             writable: true,
             workspace_open: true,
+            workspace_name: Some(workspace.to_owned()),
             participants,
         })
     }
@@ -2048,6 +2049,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
                     launch_id: None,
                     writable: true,
                     workspace_open: true,
+                    workspace_name: None,
                     participants: Vec::new(),
                 })
             },
@@ -2117,6 +2119,7 @@ fn recovery_preserves_explicit_membership_and_author_snapshot_not_display_name_a
                     launch_id: None,
                     writable,
                     workspace_open: true,
+                    workspace_name: None,
                     participants: Vec::new(),
                 })
             },
@@ -2365,6 +2368,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
                     launch_id: None,
                     writable: true,
                     workspace_open: false,
+                    workspace_name: None,
                     participants: Vec::new(),
                 })
             },
@@ -3003,6 +3007,7 @@ fn archive_scan_is_bounded_and_continues_after_empty_pages_without_agent_disclos
                         launch_id: None,
                         writable: false,
                         workspace_open: open(workspace),
+                        workspace_name: None,
                         participants: Vec::new(),
                     })
                 },
@@ -4850,11 +4855,26 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             store.connection.execute_batch(
                 "DROP INDEX attention_posts;
                  DROP TABLE post_attachment_spans;
+                 ALTER TABLE notification_work DROP COLUMN attention_workspace_name;
+                 ALTER TABLE notification_work DROP COLUMN attention_channel_name;
                  PRAGMA user_version=20;",
             )?;
             Ok(())
         })
         .unwrap();
+    let reader = super::store::AttentionStore::open(f.root.path())
+        .unwrap()
+        .unwrap();
+    let mut settled = 0;
+    while let Some(event) = reader.next().unwrap() {
+        assert!(event.message_id == first.id || event.message_id == second.id);
+        assert!(event.workspace_name.is_none() && event.channel_name.is_none());
+        reader
+            .finish(&event.message_id, event.origin.is_some())
+            .unwrap();
+        settled += 1;
+    }
+    assert_eq!(settled, 2);
     let f = f.reopen();
     let (version, index) = f
         .engine
@@ -4871,8 +4891,63 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             Ok((version, index))
         })
         .unwrap();
-    assert_eq!((version, index), (22, true));
+    assert_eq!((version, index), (23, true));
     assert_eq!(f.reply_ack_receipt_count(), 1);
+    let snapshot_columns: i64 = f
+        .engine
+        .with_store(|store| {
+            Ok(store.connection.query_row(
+                "SELECT count(*) FROM pragma_table_info('notification_work')
+                 WHERE name IN ('attention_workspace_name','attention_channel_name')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(snapshot_columns, 2);
+    let third = posted(
+        f.engine
+            .request(
+                send(
+                    &id,
+                    ChannelPost {
+                        intent: PostIntent::Question,
+                        ..post("third question")
+                    },
+                ),
+                |workspace| {
+                    let mut authority = f.authority(&f.a, workspace)?;
+                    authority.workspace_name = Some("Workspace Display".into());
+                    Ok(authority)
+                },
+                |_| true,
+                || false,
+            )
+            .unwrap(),
+    );
+    let labels: (Option<String>, Option<String>) = f
+        .engine
+        .with_store(|store| {
+            Ok(store.connection.query_row(
+                "SELECT attention_workspace_name,attention_channel_name
+                 FROM notification_work WHERE message_id=?1 AND launch_id IS NULL",
+                [third.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        labels,
+        (
+            Some("Workspace Display".to_owned()),
+            Some("ordinary".to_owned())
+        )
+    );
+    let seen = reader.next().unwrap().unwrap();
+    assert_eq!(seen.message_id, third.id);
+    assert_eq!(seen.workspace_name.as_deref(), Some("Workspace Display"));
+    assert_eq!(seen.channel_name.as_deref(), Some("ordinary"));
+    assert_eq!(seen.author_name.as_deref(), Some("Coordinator"));
     let workspaces = || Ok([WORKSPACE.into()].into_iter().collect());
     let ChannelResponse::CatalogSnapshot { channels, .. } = f
         .engine
@@ -4896,7 +4971,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             channel.unread_attention,
             channel.unread_attention_count
         ),
-        (second.sequence, first.sequence, true, 1)
+        (third.sequence, first.sequence, true, 2)
     );
 }
 
@@ -4995,8 +5070,13 @@ fn attention_survives_last_workspace_closure_and_waits_for_host_ack() {
 
     let host = NotificationService::open(&notifications).unwrap();
     // Simulate host commit followed by loss of the ACK before clearing the outbox.
-    host.record_channel_attention(source.clone(), committed.posted_at_ms, &|| true)
-        .unwrap();
+    host.record_channel_attention_with_content(
+        source.clone(),
+        crate::notifications::NotificationContent::default(),
+        committed.posted_at_ms,
+        &|| true,
+    )
+    .unwrap();
     assert!(outbox.next().unwrap().is_some());
     let worker = ChannelAttentionWorker::host(sessions, host.clone()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -5105,6 +5185,62 @@ fn blocked_host_rechecks_at_the_oldest_post_expiry() {
     let outbox = AttentionStore::open(f.root.path()).unwrap().unwrap();
     assert_eq!(outbox.next().unwrap().unwrap().message_id, younger);
     service.shutdown().unwrap();
+}
+
+#[test]
+fn channel_attention_event_carries_message_content_and_labels_without_attachments() {
+    let f = Fixture::new();
+    let channel = f.wide(ChannelSettings {
+        attention_questions: true,
+        ..quiet()
+    });
+    let attachment = uploaded(f.as_actor(&f.a, upload(&channel, png())).unwrap());
+    let mut body = post("attention-content");
+    body.intent = PostIntent::Question;
+    body.text = "Please review [Image 1]".into();
+    body.attachments.push(attachment.id.clone());
+    body.attachment_spans.push(ChannelAttachmentSpan {
+        start: 14,
+        end: 23,
+        attachment_id: attachment.id,
+    });
+    let committed = posted(
+        f.engine
+            .request(
+                send(&channel, body),
+                |workspace| {
+                    let mut authority = f.authority(&f.a, workspace)?;
+                    authority.workspace_name = Some("Workspace Display".into());
+                    Ok(authority)
+                },
+                |_| true,
+                || false,
+            )
+            .unwrap(),
+    );
+    let outbox = super::store::AttentionStore::open(f.root.path())
+        .unwrap()
+        .unwrap();
+    let event = outbox.next().unwrap().unwrap();
+    assert_eq!(event.message_id, committed.id);
+    assert_eq!(event.body.as_deref(), Some("Please review [Image 1]"));
+    assert!(!event.body.as_deref().unwrap().contains("Example"));
+    assert_eq!(event.author_name.as_deref(), Some("Coordinator"));
+    assert_eq!(event.channel_name.as_deref(), Some("ordinary"));
+    assert_eq!(event.workspace_name.as_deref(), Some("Workspace Display"));
+    outbox.finish(&committed.id, false).unwrap();
+    let cleared: (Option<String>, Option<String>) = f
+        .engine
+        .with_store(|store| {
+            Ok(store.connection.query_row(
+                "SELECT attention_workspace_name,attention_channel_name
+                 FROM notification_work WHERE message_id=?1 AND launch_id IS NULL",
+                [committed.id.as_ref()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(cleared, (None, None));
 }
 
 #[test]

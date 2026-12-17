@@ -3040,6 +3040,16 @@ an ambiguous mutation after that horizon. Confirmation/revocation are
 revision-idempotent. A queued receipt requires a successful durable commit.
 Revocation cannot retract an already admitted network attempt.
 
+Notification push payloads carry structured source identities, bounded/sanitized
+display labels (session, workspace, agent/author, channel) and a `destination`
+of `chat` or `workspace` with the verified channel/message identities for chat
+attention. Chat-attention payloads include the committed message text by default
+through `NotificationContentPolicy.include_channel_message_text`; dedicated
+attachment fields, contents, bytes and lists are never included, while committed
+text and labels can contain sensitive author-supplied content. The encrypted
+plaintext remains at most 3,000 bytes with UTF-8-safe truncation/ellipsis and
+control/Unicode-format-character removal.
+
 Provider acceptance, retryable rejection, expiry and ambiguous outcomes are
 distinct. Interrupted/ambiguous dispatch is not blindly replayed after restart.
 HTTP success does not prove that a distributor delivered, or a phone displayed,

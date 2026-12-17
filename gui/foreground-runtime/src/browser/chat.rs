@@ -6,8 +6,8 @@ use crate::EndpointRequest;
 use bkpr_foreground_transport::{
     AttachmentDescriptor, AttachmentId, ChannelEntry, ChannelId, ChannelPage, ChannelUpdate,
     DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES, MessageEntry,
-    PostIntent, download_attachment_with_progress, list_workspace_channels, new_post_key,
-    read_channel_history, upload_channel_file, watch_channel,
+    PostIntent, download_attachment_with_progress, find_workspace_channel, list_workspace_channels,
+    new_post_key, read_channel_history, upload_channel_file, watch_channel,
 };
 use bkpr_mobile_preview::{
     AttachmentCaption, ChannelChoice, ChatAttachment, ChatIntent, ChatPage, ChatPreview, ChatRow,
@@ -152,6 +152,7 @@ fn discard_temp(path: &Path) {
 enum CatalogLookup {
     Initial,
     Page,
+    Target,
 }
 
 enum Retry {
@@ -198,9 +199,17 @@ impl WatchState {
 }
 
 /// Foreground work to restart after a lifecycle pause, independent of manual retries.
+#[derive(Clone, Copy)]
 pub(super) enum ResumeChat {
     Channels,
     Watch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChatTarget {
+    pub channel_id: String,
+    pub message_id: String,
+    pub sequence: u64,
 }
 
 #[derive(Default)]
@@ -213,6 +222,9 @@ pub(super) struct Chat {
     catalog_lookup: LookupState<CatalogLookup>,
     history_lookup: LookupState<HistoryBound>,
     images: images::Images,
+    target: Option<ChatTarget>,
+    message_target: Option<ChatTarget>,
+    notice: Option<slint::SharedString>,
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +266,21 @@ impl Catalog {
         let mut chat = std::mem::take(&mut self.chat);
         chat.watch = WatchState::Stopped;
         chat.cancel_pending_lookups();
+        chat.target = None;
+        chat.message_target = None;
+        chat.notice = None;
+        if matches!(
+            chat.catalog_lookup,
+            LookupState::Failed(CatalogLookup::Target, _)
+        ) {
+            chat.catalog_lookup = LookupState::Idle;
+        }
+        if matches!(
+            chat.history_lookup,
+            LookupState::Failed(HistoryBound::After(_), _)
+        ) {
+            chat.history_lookup = LookupState::Idle;
+        }
         self.retained_chat = Some(RetainedChat {
             workspace: workspace.workspace_id.clone(),
             chat,
@@ -298,6 +325,17 @@ impl Channels {
         self.choices().find(|channel| channel.id.as_ref() == id)
     }
 
+    fn insert(&mut self, channel: ChannelEntry) {
+        for channels in std::iter::once(&mut self.first.channels)
+            .chain(self.page.as_mut().map(|page| &mut page.channels))
+        {
+            if !channels.iter().any(|entry| entry.id == channel.id) {
+                channels.push(channel.clone());
+                channels.sort_unstable_by(|a, b| channel_order(a).cmp(&channel_order(b)));
+            }
+        }
+    }
+
     fn visit(&mut self, channel: ChannelEntry) {
         if self.choices().take(3).any(|entry| entry.id == channel.id) {
             let count = self.choices().take(3).count();
@@ -326,6 +364,16 @@ impl Channels {
 }
 
 impl Chat {
+    #[cfg(test)]
+    pub(super) fn target(&self) -> Option<&ChatTarget> {
+        self.target.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn message_target(&self) -> Option<&ChatTarget> {
+        self.message_target.as_ref()
+    }
+
     fn cancel_pending_lookups(&mut self) {
         self.catalog_lookup.cancel_pending();
         self.history_lookup.cancel_pending();
@@ -343,14 +391,42 @@ impl Chat {
         }
     }
 
+    fn targets_after(&self, sequence: u64) -> bool {
+        self.message_target
+            .as_ref()
+            .is_some_and(|target| target.sequence == sequence.saturating_add(1))
+    }
+
+    fn targets_bound(&self, bound: HistoryBound) -> bool {
+        matches!(bound, HistoryBound::After(sequence) if self.targets_after(sequence))
+    }
+
     fn clear_obsolete_history_failure(&mut self) -> bool {
-        if let LookupState::Failed(bound, _) = self.history_lookup
-            && !self.history.has_bound(bound)
-        {
-            self.history_lookup = LookupState::Idle;
-            return true;
+        if let LookupState::Failed(bound, _) = self.history_lookup {
+            let obsolete = match bound {
+                HistoryBound::After(sequence) => !self.targets_after(sequence),
+                _ => !self.history.has_bound(bound),
+            };
+            if obsolete {
+                self.history_lookup = LookupState::Idle;
+                return true;
+            }
         }
         false
+    }
+
+    pub(super) fn apply_target(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|channel| channel.id.as_ref() == target.channel_id)
+        {
+            self.message_target = Some(target);
+            self.target = None;
+        }
     }
 
     fn switch_to(&mut self, selected: ChannelEntry, anchor: Anchor) -> Option<Anchor> {
@@ -496,6 +572,10 @@ impl Rows {
         ChatPage {
             rows: self.model.clone().into(),
         }
+    }
+
+    fn contains_id(&self, id: &str) -> bool {
+        !id.is_empty() && self.model.iter().any(|row| row.id.as_str() == id)
     }
 }
 
@@ -654,6 +734,15 @@ impl History {
         self.newer = self.last() < self.live_tail;
     }
 
+    fn jump(&mut self, messages: Vec<MessageEntry>, older: Option<u64>, next_after: bool) {
+        self.loaded = true;
+        self.pages.clear();
+        self.older = older;
+        self.observe_live(&messages);
+        self.pages.extend(Rows::new(messages));
+        self.newer = next_after || self.last() < self.live_tail;
+    }
+
     fn complete_latest(
         &mut self,
         messages: Vec<MessageEntry>,
@@ -668,6 +757,10 @@ impl History {
             return;
         }
         self.latest(messages, older);
+    }
+
+    fn contains_message(&self, id: &str) -> bool {
+        self.pages.iter().any(|rows| rows.contains_id(id))
     }
 
     fn append(&mut self, rows: Option<Rows>) {
@@ -699,7 +792,7 @@ impl PaneBrowser {
                 && owner.view.get_can_connect()
                 && owner.page.get() == Page::History
             {
-                owner.open_channel(&id);
+                owner.open_channel_user(&id);
             }
         });
         let weak = Rc::downgrade(owner);
@@ -1466,13 +1559,16 @@ impl PaneBrowser {
         let Some(catalog) = borrowed.selected_mut() else {
             return false;
         };
-        let resume = catalog.chat.watch.active();
-        if resume {
+        let watch_active = catalog.chat.watch.active();
+        let target_search = catalog.chat.target.is_some()
+            && catalog.chat.selected.is_none()
+            && catalog.chat.catalog_lookup.pending();
+        if watch_active {
             catalog.chat.watch = WatchState::Stopped;
         }
         catalog.chat.cancel_pending_lookups();
         self.publish_watch_state(catalog);
-        resume
+        watch_active || target_search
     }
 
     pub(super) fn pause_channel_catalog(&self) {
@@ -1492,6 +1588,7 @@ impl PaneBrowser {
             .and_then(|catalog| catalog.chat.retry().map(|(retry, _)| retry));
         match retry {
             Some(Retry::Watch) => self.watch_history(),
+            Some(Retry::Catalog(CatalogLookup::Target)) => self.resolve_target_channel(),
             Some(Retry::Catalog(lookup)) => self.load_channels(lookup),
             Some(Retry::History(bound)) => self.load_history(bound),
             None => (),
@@ -1501,7 +1598,21 @@ impl PaneBrowser {
     pub(super) fn resume_reader(self: &Rc<Self>, resume: ResumeChat) {
         match resume {
             ResumeChat::Channels => self.load_channels(CatalogLookup::Initial),
-            ResumeChat::Watch => self.watch_history(),
+            ResumeChat::Watch => {
+                let state = self.remotes.borrow().selected().map(|catalog| {
+                    (
+                        catalog.chat.channels.is_some(),
+                        catalog.chat.watch.active() || catalog.chat.selected.is_some(),
+                        catalog.chat.target.is_some(),
+                    )
+                });
+                match state {
+                    Some((false, _, _)) => self.load_channels(CatalogLookup::Initial),
+                    Some((true, true, _)) => self.watch_history(),
+                    Some((true, false, true)) => self.resolve_target_channel(),
+                    _ => (),
+                }
+            }
         }
         self.resume_chat_images();
     }
@@ -1550,6 +1661,7 @@ impl PaneBrowser {
         self.set_chat_error("".into(), false);
         self.view.set_chat_channel_id("".into());
         self.view.set_chat_channel(-1);
+        self.view.set_chat_target_post("".into());
         self.view.set_chat_session("".into());
         self.view.set_chat_workspace("".into());
         self.view.set_chat_older(false);
@@ -1559,6 +1671,10 @@ impl PaneBrowser {
     }
 
     fn open_workspace_chat(self: &Rc<Self>) {
+        self.open_workspace_chat_target(None);
+    }
+
+    pub(super) fn open_workspace_chat_target(self: &Rc<Self>, target: Option<ChatTarget>) {
         let names = self.remotes.borrow().selected().and_then(|c| {
             let panes = c.panes.as_ref()?;
             let workspace = panes.workspaces.get(c.workspace?)?;
@@ -1571,7 +1687,19 @@ impl PaneBrowser {
         let Some((session, workspace, workspace_id)) = names else {
             return;
         };
+        if target.is_some()
+            && let Some(catalog) = self.remotes.borrow_mut().selected_mut()
+            && catalog
+                .retained_chat
+                .as_ref()
+                .is_some_and(|chat| chat.workspace() == workspace_id)
+        {
+            catalog.retained_chat = None;
+        }
         self.clear_reader();
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+            catalog.chat.target = target;
+        }
         self.view.set_chat_session(session);
         self.view.set_chat_workspace(workspace);
         let restored = self.remotes.borrow_mut().selected_mut().and_then(|c| {
@@ -1672,7 +1800,12 @@ impl PaneBrowser {
             Ok(mut page) => {
                 page.channels
                     .sort_unstable_by(|a, b| channel_order(a).cmp(&channel_order(b)));
-                let preferred = {
+                enum ChannelsNext {
+                    Open(ChannelId),
+                    TargetLookup,
+                    None,
+                }
+                let next = {
                     let mut borrowed = self.remotes.borrow_mut();
                     let Some(c) = borrowed.selected_mut() else {
                         return;
@@ -1680,7 +1813,7 @@ impl PaneBrowser {
                     if let WatchState::Closed(id) = &c.chat.watch {
                         page.channels.retain(|channel| channel.id != *id);
                     }
-                    let preferred = if initial {
+                    let default = if initial && c.chat.target.is_none() {
                         page.channels.first().map(|channel| channel.id.clone())
                     } else {
                         None
@@ -1703,16 +1836,34 @@ impl PaneBrowser {
                     if let Some(channels) = &mut c.chat.channels {
                         channels.reconcile_recent();
                     }
+                    let next = if let Some(target) = &c.chat.target {
+                        if let Some(found) = c
+                            .chat
+                            .channels
+                            .as_ref()
+                            .and_then(|channels| channels.find(&target.channel_id))
+                        {
+                            ChannelsNext::Open(found.id.clone())
+                        } else {
+                            ChannelsNext::TargetLookup
+                        }
+                    } else if let Some(id) = default {
+                        ChannelsNext::Open(id)
+                    } else {
+                        ChannelsNext::None
+                    };
                     c.chat.catalog_lookup = LookupState::Idle;
                     self.publish_chat_activity(&c.chat);
-                    preferred
+                    next
                 };
                 if initial {
                     self.view.set_chat_cached(false);
                 }
                 self.publish_channels();
-                if let Some(id) = preferred {
-                    self.open_channel(id.as_ref());
+                match next {
+                    ChannelsNext::Open(id) => self.open_channel(id.as_ref()),
+                    ChannelsNext::TargetLookup => self.resolve_target_channel(),
+                    ChannelsNext::None => (),
                 }
             }
             Err(error) => {
@@ -1725,6 +1876,130 @@ impl PaneBrowser {
                     );
                     self.publish_chat_activity(&catalog.chat);
                 }
+            }
+        }
+    }
+
+    fn resolve_target_channel(self: &Rc<Self>) {
+        let selected = self.remotes.borrow().selected().and_then(|catalog| {
+            if catalog.chat.catalog_lookup.pending() {
+                return None;
+            }
+            let target = catalog.chat.target.clone()?;
+            Some((
+                catalog.row.id.clone(),
+                catalog.endpoint.clone(),
+                catalog.panes.clone()?,
+                catalog.workspace?,
+                target,
+                catalog.chat.channels.is_some(),
+                catalog
+                    .chat
+                    .channels
+                    .as_ref()
+                    .and_then(|channels| channels.current().next_after.clone()),
+            ))
+        });
+        let Some((host, endpoint, panes, workspace, target, has_catalog, after)) = selected else {
+            return;
+        };
+        if !has_catalog {
+            self.load_channels(CatalogLookup::Initial);
+            return;
+        }
+        let Some(after) = after else {
+            self.complete_target_channel(&target.channel_id, Ok(None));
+            return;
+        };
+        let Some(workspace_id) = panes
+            .workspaces
+            .get(workspace)
+            .map(|workspace| workspace.workspace_id.clone())
+        else {
+            return;
+        };
+        self.begin_catalog_lookup();
+        let expected = target.channel_id.clone();
+        let lookup_channel = bkpr_protocol::channels::ChannelId(expected.clone());
+        let weak = Rc::downgrade(self);
+        let completion = expected.clone();
+        let result = self.runtime.borrow_mut().lookup_chat_catalog(
+            move || async move {
+                find_workspace_channel(
+                    &endpoint.config,
+                    &endpoint.pin,
+                    &endpoint.identity,
+                    &panes.session,
+                    &workspace_id,
+                    &lookup_channel,
+                    Some(after.clone()),
+                    LOOKUP_DEADLINE,
+                )
+                .await
+            },
+            move |result| {
+                if let Some(owner) = weak.upgrade()
+                    && owner.is_selected_remote(&host)
+                {
+                    owner.complete_target_channel(&completion, result);
+                }
+            },
+        );
+        if let Err(error) = result {
+            self.complete_target_channel(&expected, Err(error));
+        }
+    }
+
+    fn complete_target_channel(
+        self: &Rc<Self>,
+        expected: &str,
+        result: anyhow::Result<Option<ChannelEntry>>,
+    ) {
+        if result
+            .as_ref()
+            .is_err_and(|error| self.retire_changed_chat_authority(error))
+        {
+            return;
+        }
+        let mut borrowed = self.remotes.borrow_mut();
+        let Some(c) = borrowed.selected_mut() else {
+            return;
+        };
+        if c.chat
+            .target
+            .as_ref()
+            .is_none_or(|target| target.channel_id != expected)
+        {
+            return;
+        }
+        match result {
+            Ok(Some(channel)) => {
+                if let Some(channels) = &mut c.chat.channels {
+                    channels.insert(channel);
+                    c.chat.catalog_lookup = LookupState::Idle;
+                    self.publish_chat_activity(&c.chat);
+                    drop(borrowed);
+                    self.publish_channels();
+                    self.open_channel(expected);
+                } else {
+                    c.chat.catalog_lookup = LookupState::Idle;
+                    self.publish_chat_activity(&c.chat);
+                    drop(borrowed);
+                    self.load_channels(CatalogLookup::Initial);
+                }
+            }
+            Ok(None) => {
+                c.chat.target = None;
+                c.chat.catalog_lookup = LookupState::Idle;
+                c.chat.notice = Some("Notification channel is no longer available.".into());
+                self.publish_chat_activity(&c.chat);
+            }
+            Err(error) => {
+                c.chat.catalog_lookup = LookupState::Failed(
+                    CatalogLookup::Target,
+                    slint::format!("Channel lookup failed: {error:#}"),
+                );
+                self.publish_chat_activity(&c.chat);
             }
         }
     }
@@ -1774,6 +2049,20 @@ impl PaneBrowser {
         );
     }
 
+    fn open_channel_user(self: &Rc<Self>, id: &str) {
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut()
+            && catalog
+                .chat
+                .target
+                .as_ref()
+                .is_some_and(|target| target.channel_id != id)
+        {
+            catalog.chat.target = None;
+            catalog.chat.catalog_lookup = LookupState::Idle;
+        }
+        self.open_channel(id);
+    }
+
     fn open_channel(self: &Rc<Self>, id: &str) {
         let anchor = self.reader_anchor();
         let restored_anchor = {
@@ -1787,6 +2076,10 @@ impl PaneBrowser {
                 .as_ref()
                 .is_some_and(|channel| channel.id.as_ref() == id)
             {
+                if chat.target.is_some() {
+                    chat.notice = None;
+                }
+                chat.apply_target();
                 return;
             }
             let Some(channels) = &mut chat.channels else {
@@ -1799,8 +2092,13 @@ impl PaneBrowser {
             chat.catalog_lookup = LookupState::Idle;
             chat.history_lookup = LookupState::Idle;
             chat.watch = WatchState::Stopped;
-            chat.switch_to(selected, anchor)
+            chat.message_target = None;
+            chat.notice = None;
+            let restored = chat.switch_to(selected, anchor);
+            chat.apply_target();
+            restored
         };
+        self.view.set_chat_target_post("".into());
         self.runtime.borrow_mut().cancel_chat_lookups();
         self.cancel_attachment_work(true);
         self.clear_attachment_preview();
@@ -1960,6 +2258,8 @@ impl PaneBrowser {
             .set_chat_history_failed(matches!(chat.history_lookup, LookupState::Failed(..)));
         let (error, retry) = if let Some((_, error)) = chat.retry() {
             (error.clone(), true)
+        } else if let Some(notice) = &chat.notice {
+            (notice.clone(), false)
         } else if matches!(chat.watch, WatchState::Closed(_)) {
             ("Channel is no longer available.".into(), false)
         } else {
@@ -1977,7 +2277,7 @@ impl PaneBrowser {
         self.publish_composer(catalog);
     }
 
-    fn apply_channel_update(&self, update: ChannelUpdate) {
+    fn apply_channel_update(self: &Rc<Self>, update: ChannelUpdate) {
         let mut borrowed = self.remotes.borrow_mut();
         let Some(catalog) = borrowed.selected_mut() else {
             return;
@@ -2022,6 +2322,8 @@ impl PaneBrowser {
                 chat.watch = WatchState::Closed(closed.id);
                 chat.history_lookup = LookupState::Idle;
                 chat.history = History::default();
+                chat.message_target = None;
+                chat.notice = None;
                 self.publish_history(&chat.history, false);
                 self.publish_history_controls(&chat.history);
                 self.restore_composer_text(catalog);
@@ -2031,6 +2333,7 @@ impl PaneBrowser {
                 self.clear_chat_images();
                 self.cancel_attachment_work(true);
                 self.view.set_chat_channel_id("".into());
+                self.view.set_chat_target_post("".into());
                 self.publish_channels();
                 return;
             }
@@ -2084,6 +2387,69 @@ impl PaneBrowser {
         } else {
             self.publish_chat_image_visit();
         }
+        self.advance_message_target();
+    }
+
+    fn advance_message_target(self: &Rc<Self>) {
+        let state = {
+            let borrowed = self.remotes.borrow();
+            let Some(catalog) = borrowed.selected() else {
+                return;
+            };
+            let Some(target) = catalog.chat.message_target.clone() else {
+                return;
+            };
+            let history = &catalog.chat.history;
+            let found = history.contains_message(&target.message_id);
+            Some((
+                target,
+                found,
+                history.pages.front().map(|rows| rows.first),
+                history.pages.back().map(|rows| rows.last),
+                history.older,
+                matches!(catalog.chat.history_lookup, LookupState::Idle),
+                catalog.chat.history_lookup.pending(),
+            ))
+        };
+        let Some((target, found, first, last, older, lookup_idle, lookup_pending)) = state else {
+            return;
+        };
+        if found {
+            self.view
+                .set_chat_target_post(target.message_id.clone().into());
+            if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+                catalog.chat.message_target = None;
+                catalog.chat.notice = None;
+                self.publish_chat_activity(&catalog.chat);
+            }
+            return;
+        }
+        let Some(first) = first else {
+            return;
+        };
+        if target.sequence < first {
+            if older.is_none() {
+                self.fail_message_target();
+                return;
+            }
+            if lookup_pending || !lookup_idle {
+                return;
+            }
+            self.load_history(HistoryBound::After(target.sequence.saturating_sub(1)));
+            return;
+        }
+        if target.sequence > last.unwrap_or(0) {
+            return;
+        }
+        self.fail_message_target();
+    }
+
+    fn fail_message_target(&self) {
+        if let Some(catalog) = self.remotes.borrow_mut().selected_mut() {
+            catalog.chat.message_target = None;
+            catalog.chat.notice = Some("Notification message is no longer available.".into());
+            self.publish_chat_activity(&catalog.chat);
+        }
     }
 
     fn publish_history_controls(&self, history: &History) {
@@ -2093,7 +2459,14 @@ impl PaneBrowser {
 
     fn load_history(self: &Rc<Self>, bound: HistoryBound) {
         let selected = self.remotes.borrow().selected().and_then(|c| {
-            if c.chat.history_lookup.pending() || !c.chat.history.has_bound(bound) {
+            if c.chat.history_lookup.pending() {
+                return None;
+            }
+            if matches!(bound, HistoryBound::After(_)) {
+                if !c.chat.targets_bound(bound) {
+                    return None;
+                }
+            } else if !c.chat.history.has_bound(bound) {
                 return None;
             }
             Some((
@@ -2167,9 +2540,32 @@ impl PaneBrowser {
                         );
                         Some(false)
                     }
-                    HistoryBound::After(_) => {
-                        unreachable!("mobile paging jumps straight to latest")
-                    }
+                    HistoryBound::After(sequence) => match chat.message_target.clone() {
+                        Some(target) if target.sequence == sequence.saturating_add(1) => {
+                            let found = page.messages.first().is_some_and(|message| {
+                                message.sequence == target.sequence
+                                    && message
+                                        .presentation
+                                        .id
+                                        .as_ref()
+                                        .is_some_and(|id| id.as_ref() == target.message_id)
+                            });
+                            if found {
+                                chat.history.jump(
+                                    page.messages,
+                                    page.next_before,
+                                    page.next_after.is_some(),
+                                );
+                                Some(false)
+                            } else {
+                                chat.message_target = None;
+                                chat.notice =
+                                    Some("Notification message is no longer available.".into());
+                                None
+                            }
+                        }
+                        _ => None,
+                    },
                 };
                 let present = inserted.map(|inserted| {
                     self.publish_history(&chat.history, inserted);
@@ -2178,7 +2574,7 @@ impl PaneBrowser {
                 self.publish_history_controls(&chat.history);
                 present
             }
-            Err(error) if chat.history.has_bound(bound) => {
+            Err(error) if chat.history.has_bound(bound) || chat.targets_bound(bound) => {
                 chat.history_lookup =
                     LookupState::Failed(bound, slint::format!("History unavailable: {error:#}"));
                 None
@@ -2191,6 +2587,7 @@ impl PaneBrowser {
             self.reconcile_chat_images(&present);
             self.rebuild_chat_image_projection();
         }
+        self.advance_message_target();
     }
 
     fn publish_history(&self, history: &History, inserted: bool) {
@@ -2245,6 +2642,21 @@ mod tests {
                 attachment_spans: Vec::new(),
             })
             .collect()
+    }
+
+    fn identified_history_page(
+        sequences: std::ops::RangeInclusive<u64>,
+        next_before: Option<u64>,
+    ) -> HistoryPage {
+        let mut page = history_page(sequences.clone(), next_before);
+        for (offset, message) in sequences.enumerate() {
+            let sequence = message;
+            let entry = &mut page.messages[offset];
+            entry.presentation.id = Some(bkpr_protocol::channels::MessageId(format!(
+                "message-{sequence}"
+            )));
+        }
+        page
     }
 
     fn body(row: ChatRow) -> slint::StyledText {
@@ -3071,5 +3483,456 @@ mod tests {
         let transfer = ExportTransfer::new(8, observer.clone());
         transfer.hand_off();
         assert_eq!(*observer.0.lock().unwrap(), ["ended:7"]);
+    }
+
+    #[test]
+    fn applied_chat_target_keeps_message_identity_after_channel_selection() {
+        let mut chat = Chat::default();
+        let target = ChatTarget {
+            channel_id: "channel".into(),
+            message_id: "message".into(),
+            sequence: 3,
+        };
+        chat.target = Some(target.clone());
+        chat.selected = Some(ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId("channel".into()),
+            name: "#desk".into(),
+            direct: false,
+            can_post: true,
+        });
+        chat.apply_target();
+        assert!(chat.target.is_none());
+        assert_eq!(chat.message_target(), Some(&target));
+    }
+
+    #[test]
+    fn notification_target_selects_its_channel() {
+        let owner = super::super::reconnect::tests::browser();
+        let (_host, _endpoint, _panes) = super::super::reconnect::tests::workspace_visit(&owner);
+        assert!(owner.select_workspace("workspace"));
+        owner.page.set(Page::LoadingChannels);
+        let other = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId("other".into()),
+            name: "#other".into(),
+            direct: false,
+            can_post: true,
+        };
+        let target = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId("target".into()),
+            name: "#zebra".into(),
+            direct: false,
+            can_post: true,
+        };
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.target = Some(ChatTarget {
+                channel_id: "target".into(),
+                message_id: "message".into(),
+                sequence: 9,
+            });
+        }
+        owner.complete_channels(
+            Ok(ChannelPage {
+                channels: vec![other.clone(), target],
+                next_after: None,
+            }),
+            true,
+            CatalogLookup::Initial,
+        );
+        assert_eq!(owner.view.get_chat_channel_id().as_str(), "target");
+        {
+            let remotes = owner.remotes.borrow();
+            let chat = &remotes.selected().unwrap().chat;
+            assert!(chat.target().is_none());
+            assert_eq!(
+                chat.message_target()
+                    .map(|target| target.message_id.as_str()),
+                Some("message")
+            );
+        }
+        owner.suspend();
+    }
+
+    #[test]
+    fn notification_message_target_reveals_present_and_reports_missing_messages() {
+        let (owner, _host) = selected_chat();
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.message_target = Some(ChatTarget {
+                channel_id: "desk".into(),
+                message_id: "message-2".into(),
+                sequence: 2,
+            });
+        }
+        owner.apply_channel_update(ChannelUpdate::Snapshot(identified_history_page(
+            1..=3,
+            None,
+        )));
+        assert_eq!(owner.view.get_chat_target_post().as_str(), "message-2");
+        {
+            let remotes = owner.remotes.borrow();
+            assert!(remotes.selected().unwrap().chat.message_target().is_none());
+        }
+
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.message_target = Some(ChatTarget {
+                channel_id: "desk".into(),
+                message_id: "message-missing".into(),
+                sequence: 2,
+            });
+        }
+        owner.apply_channel_update(ChannelUpdate::Snapshot(identified_history_page(
+            1..=3,
+            None,
+        )));
+        owner.apply_channel_update(ChannelUpdate::Current);
+        assert!(
+            owner
+                .view
+                .get_chat_error()
+                .as_str()
+                .contains("no longer available")
+        );
+        assert!(!owner.view.get_chat_can_retry());
+        {
+            let remotes = owner.remotes.borrow();
+            assert!(remotes.selected().unwrap().chat.message_target().is_none());
+        }
+        owner.suspend();
+    }
+
+    #[test]
+    fn notification_message_target_jumps_directly_to_the_anchored_history_window() {
+        let (owner, _host) = selected_chat();
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.message_target = Some(ChatTarget {
+                channel_id: "desk".into(),
+                message_id: "message-2".into(),
+                sequence: 2,
+            });
+        }
+        owner.apply_channel_update(ChannelUpdate::Snapshot(identified_history_page(
+            5..=6,
+            Some(5),
+        )));
+        // The headless fixture cannot schedule the anchored read; its refused
+        // completion must be the exact After(target - 1) lookup, not a walk
+        // through every older page.
+        {
+            let remotes = owner.remotes.borrow();
+            let chat = &remotes.selected().unwrap().chat;
+            assert!(matches!(
+                chat.history_lookup,
+                LookupState::Failed(HistoryBound::After(1), _)
+            ));
+        }
+        let page = identified_history_page(2..=4, Some(2));
+        owner.complete_history(Ok(page), HistoryBound::After(1), 6);
+        assert_eq!(owner.view.get_chat_target_post().as_str(), "message-2");
+        {
+            let remotes = owner.remotes.borrow();
+            let chat = &remotes.selected().unwrap().chat;
+            assert!(chat.message_target().is_none());
+            assert_eq!(bodies(&chat.history), expected(["2", "3", "4"]));
+            assert_eq!(chat.history.older, Some(2));
+        }
+        owner.suspend();
+    }
+
+    #[test]
+    fn back_clears_notification_targeting_before_retaining_the_chat() {
+        let (owner, _) = selected_chat();
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.target = Some(ChatTarget {
+                channel_id: "target".into(),
+                message_id: "message".into(),
+                sequence: 9,
+            });
+            catalog.chat.message_target = Some(ChatTarget {
+                channel_id: "desk".into(),
+                message_id: "message-2".into(),
+                sequence: 2,
+            });
+            catalog.chat.catalog_lookup =
+                LookupState::Failed(CatalogLookup::Target, "paused".into());
+            catalog.chat.history_lookup =
+                LookupState::Failed(HistoryBound::After(1), "history unavailable".into());
+        }
+        owner.retain_reader();
+        owner.open_workspace_chat_target(None);
+        let remotes = owner.remotes.borrow();
+        let chat = &remotes.selected().unwrap().chat;
+        assert!(chat.target().is_none());
+        assert!(chat.message_target().is_none());
+        assert!(matches!(chat.catalog_lookup, LookupState::Idle));
+        assert!(matches!(chat.history_lookup, LookupState::Idle));
+        assert_eq!(chat.selected.as_ref().map(|c| c.id.as_ref()), Some("desk"));
+    }
+
+    #[test]
+    fn notification_target_authority_loss_retires_the_visit() {
+        let (owner, host) = selected_chat();
+        owner.complete_target_channel(
+            "target",
+            Err(bkpr_foreground_transport::AuthorityChanged("session changed").into()),
+        );
+        assert!(owner.remotes.borrow().get(host.as_str()).is_none());
+        assert_eq!(owner.view.get_connected_hosts().row_count(), 0);
+        assert!(!owner.view.get_chat_busy());
+    }
+
+    #[test]
+    fn repeated_pauses_during_initial_channel_loading_preserve_the_catalog_resume() {
+        let owner = super::super::reconnect::tests::browser();
+        let (_host, _endpoint, _panes) = super::super::reconnect::tests::workspace_visit(&owner);
+        assert!(owner.select_workspace("workspace"));
+        owner.page.set(Page::LoadingChannels);
+        let target = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId("target".into()),
+            name: "#target".into(),
+            direct: false,
+            can_post: true,
+        };
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.catalog_lookup = LookupState::Pending;
+            catalog.chat.target = Some(ChatTarget {
+                channel_id: "target".into(),
+                message_id: "message".into(),
+                sequence: 9,
+            });
+        }
+        owner.pause_focus();
+        assert!(matches!(
+            owner.resume_chat.get(),
+            Some(ResumeChat::Channels)
+        ));
+        owner.pause_focus();
+        assert!(matches!(
+            owner.resume_chat.get(),
+            Some(ResumeChat::Channels)
+        ));
+        assert!(owner.page.get() == Page::History);
+
+        owner.resume_focus();
+        assert!(
+            matches!(
+                owner
+                    .remotes
+                    .borrow()
+                    .selected()
+                    .unwrap()
+                    .chat
+                    .catalog_lookup,
+                LookupState::Failed(CatalogLookup::Initial, _)
+            ),
+            "resume must restart the initial catalog lookup while no catalog exists"
+        );
+        owner.complete_channels(
+            Ok(ChannelPage {
+                channels: vec![target],
+                next_after: None,
+            }),
+            true,
+            CatalogLookup::Initial,
+        );
+        assert_eq!(owner.view.get_chat_channel_id().as_str(), "target");
+        {
+            let remotes = owner.remotes.borrow();
+            let chat = &remotes.selected().unwrap().chat;
+            assert!(chat.target().is_none());
+            assert_eq!(
+                chat.message_target()
+                    .map(|target| target.message_id.as_str()),
+                Some("message")
+            );
+        }
+        owner.suspend();
+    }
+
+    #[test]
+    fn notification_target_resolves_off_page_channels_and_clears_on_user_choice() {
+        let owner = super::super::reconnect::tests::browser();
+        let (_host, _endpoint, _panes) = super::super::reconnect::tests::workspace_visit(&owner);
+        assert!(owner.select_workspace("workspace"));
+        owner.page.set(Page::LoadingChannels);
+        let other = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId("other".into()),
+            name: "#other".into(),
+            direct: false,
+            can_post: true,
+        };
+        let target = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId("target".into()),
+            name: "#desk".into(),
+            direct: false,
+            can_post: true,
+        };
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.target = Some(ChatTarget {
+                channel_id: "target".into(),
+                message_id: "message".into(),
+                sequence: 9,
+            });
+        }
+        // First page omits the target; the headless lookup fails synchronously
+        // and leaves the target armed for the exact completion.
+        owner.complete_channels(
+            Ok(ChannelPage {
+                channels: vec![other.clone()],
+                next_after: Some(other.id.clone()),
+            }),
+            true,
+            CatalogLookup::Initial,
+        );
+        assert!(matches!(
+            owner
+                .remotes
+                .borrow()
+                .selected()
+                .unwrap()
+                .chat
+                .catalog_lookup,
+            LookupState::Failed(CatalogLookup::Target, _)
+        ));
+        owner.complete_target_channel("target", Ok(Some(target.clone())));
+        assert_eq!(owner.view.get_chat_channel_id().as_str(), "target");
+        assert!(
+            owner
+                .remotes
+                .borrow()
+                .selected()
+                .unwrap()
+                .chat
+                .target()
+                .is_none()
+        );
+        owner.open_channel_user("other");
+        assert_eq!(owner.view.get_chat_channel_id().as_str(), "other");
+
+        // An explicit user choice during a pending target cancels that target.
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.target = Some(ChatTarget {
+                channel_id: "target".into(),
+                message_id: "message".into(),
+                sequence: 9,
+            });
+        }
+        owner.open_channel_user("other");
+        assert!(
+            owner
+                .remotes
+                .borrow()
+                .selected()
+                .unwrap()
+                .chat
+                .target()
+                .is_none()
+        );
+        owner.suspend();
+    }
+
+    #[test]
+    fn notification_target_lookup_resumes_after_focus_loss() {
+        let owner = super::super::reconnect::tests::browser();
+        let (_host, _endpoint, _panes) = super::super::reconnect::tests::workspace_visit(&owner);
+        assert!(owner.select_workspace("workspace"));
+        owner.page.set(Page::History);
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.channels = Some(Channels {
+                first: ChannelPage {
+                    channels: Vec::new(),
+                    next_after: Some(ChannelId("after".into())),
+                },
+                page: None,
+                recent: VecDeque::new(),
+            });
+            catalog.chat.target = Some(ChatTarget {
+                channel_id: "target".into(),
+                message_id: "message".into(),
+                sequence: 9,
+            });
+            catalog.chat.catalog_lookup = LookupState::Pending;
+        }
+        owner.pause_focus();
+        assert!(
+            owner
+                .remotes
+                .borrow()
+                .selected()
+                .unwrap()
+                .chat
+                .target()
+                .is_some()
+        );
+        owner.resume_focus();
+        assert!(matches!(
+            owner
+                .remotes
+                .borrow()
+                .selected()
+                .unwrap()
+                .chat
+                .catalog_lookup,
+            LookupState::Failed(CatalogLookup::Target, _)
+        ));
+        owner.suspend();
+    }
+
+    #[test]
+    fn notification_target_missing_exact_channel_reports_error() {
+        let owner = super::super::reconnect::tests::browser();
+        let (_host, _endpoint, _panes) = super::super::reconnect::tests::workspace_visit(&owner);
+        assert!(owner.select_workspace("workspace"));
+        owner.page.set(Page::History);
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.selected_mut().unwrap();
+            catalog.chat.target = Some(ChatTarget {
+                channel_id: "missing".into(),
+                message_id: "message".into(),
+                sequence: 9,
+            });
+        }
+        owner.complete_target_channel("missing", Ok(None));
+        assert!(
+            owner
+                .view
+                .get_chat_error()
+                .as_str()
+                .contains("channel is no longer available")
+        );
+        assert!(
+            owner
+                .remotes
+                .borrow()
+                .selected()
+                .unwrap()
+                .chat
+                .target()
+                .is_none()
+        );
+        owner.suspend();
     }
 }

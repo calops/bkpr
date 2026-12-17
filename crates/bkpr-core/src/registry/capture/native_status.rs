@@ -162,6 +162,10 @@ impl Registry {
         let mut state = self.inner.state.lock().unwrap();
         healthy(&state)?;
         ensure!(!state.closing, "native status daemon is closing");
+        // Agent titles follow the established state -> agent state -> captures order.
+        let agent_title = (status.state != NativeStatusState::Clear)
+            .then(|| self.inner.agents.title(&launch_id))
+            .flatten();
         let mut captures = self.inner.captures.lock().unwrap();
         let launch = captures
             .launches
@@ -219,6 +223,21 @@ impl Registry {
         ensure!(is_connected(), "native status caller disconnected");
         let revision = next_revision(state.record.registry.revision)?;
         let app = launch.grant.kind.as_str();
+        let (workspace_name, window_name, explicit_label) = {
+            let registry = &state.record.registry;
+            let pane = registry.panes.iter().find(|info| &info.id == pane_id);
+            let (workspace, window) = super::super::notification_capture::pane_label_names(
+                &state,
+                pane.and_then(|info| info.workspace_id.as_deref()),
+                pane.and_then(|info| info.window_id.as_deref()),
+            );
+            let explicit = pane
+                .and_then(|info| {
+                    super::super::notification_capture::explicit_pane_label(&state, info)
+                })
+                .map(str::to_owned);
+            (workspace, window, explicit)
+        };
         let info = state
             .record
             .registry
@@ -262,18 +281,31 @@ impl Registry {
                 && source.binding_generation == Some(generation)
         })
         .map(|source| {
-            super::super::notification_capture::observation(
-                source,
-                if status.state == NativeStatusState::Clear {
-                    None
-                } else {
+            let status = (status.state != NativeStatusState::Clear)
+                .then(|| {
                     captures
                         .native_status
                         .get(&launch_id)
                         .and_then(|channel| channel.observation.as_ref())
                         .map(|report| &report.status)
-                },
+                })
+                .flatten();
+            let content = if status.is_some_and(|status| status.state != "working") {
+                super::super::notification_capture::pane_content(
+                    info,
+                    explicit_label.as_deref(),
+                    agent_title.as_deref(),
+                    workspace_name.as_deref(),
+                    window_name.as_deref(),
+                )
+            } else {
+                crate::notifications::NotificationContent::default()
+            };
+            super::super::notification_capture::observation(
+                source,
+                status,
                 super::super::notification_capture::now_ms(),
+                content,
             )
         });
         let (summary, changed_at_ms) = visible_status(info.harness.as_ref(), &published, &captures);

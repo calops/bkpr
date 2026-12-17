@@ -363,6 +363,17 @@ component AttachmentCard inherits Rectangle {
 
 component Post inherits VerticalLayout {
     in property <string> post-id;
+    in property <string> target-post;
+    callback target-bounds(string, length, length);
+    function report-target() {
+        if (root.target-post != "" && root.post-id == root.target-post) {
+            root.target-bounds(root.post-id, root.absolute-position.y, root.height);
+        }
+    }
+    init => { root.report-target(); }
+    changed target-post => { root.report-target(); }
+    changed height => { root.report-target(); }
+    changed y => { root.report-target(); }
     in property <string> author;
     in property <string> timestamp;
     in property <[ChatBlock]> body;
@@ -453,6 +464,8 @@ component Post inherits VerticalLayout {
 
 component HistoryPosts inherits VerticalLayout {
     in property <[ChatRow]> rows;
+    in property <string> target-post;
+    callback target-bounds(string, length, length);
     in property <ChatPreview> preview;
     in property <bool> attachments-available;
     in property <bool> images-available;
@@ -471,6 +484,8 @@ component HistoryPosts inherits VerticalLayout {
     spacing: 19px;
     for row in root.rows: Post {
         post-id: row.id;
+        target-post: root.target-post;
+        target-bounds(id, top, height) => { root.target-bounds(id, top, height); }
         author: row.author; body: row.body; attachments: row.attachments; intent: row.intent;
         timestamp: row.timestamp;
         reply: row.reply; source: row.source; coordinator: row.coordinator;
@@ -577,6 +592,7 @@ export component WorkspaceChat inherits Rectangle {
     in property <bool> can-discard;
     in property <string> post-status;
     in property <string> channel-id;
+    in property <string> target-post;
     in property <[ChatPage]> history;
     in property <[ChatRow]> inserted;
     in property <ChatPreview> preview;
@@ -664,6 +680,23 @@ export component WorkspaceChat inherits Rectangle {
     private property <length> pending-image-anchor: 0px;
     private property <length> insertion-height: root.inserted.length > 0 ? prefix.height + rows.spacing : 0px;
     private property <string> preview-reveal-key;
+    private property <string> revealed-target-post;
+    changed target-post => {
+        if (root.target-post == "") { root.revealed-target-post = ""; }
+    }
+    function reveal-target-bounds(id: string, top: length, height: length) {
+        if (root.target-post == "" || id != root.target-post) { return; }
+        if (root.revealed-target-post == root.target-post) { return; }
+        let viewport-top = rail.absolute-position.y + rail.height;
+        let viewport-bottom = root.absolute-position.y + root.footer-top;
+        root.revealed-target-post = root.target-post;
+        if (top < viewport-top || top + height > viewport-bottom) {
+            root.anchor-pending = false;
+            root.pending-image-anchor = 0px;
+            root.follow-latest = false;
+            root.set-scroll-position(thread.content-y + viewport-top + 12px - top);
+        }
+    }
     changed thread-interactive => {
         if (!root.thread-interactive) {
             root.preview-reveal-key = "";
@@ -906,6 +939,8 @@ export component WorkspaceChat inherits Rectangle {
                     width: max(0px, parent.width - 2 * ChatFormatting.gutter); height: self.preferred-height;
                     visible: root.inserted.length > 0;
                     rows: root.inserted;
+                    target-post: root.target-post;
+                    target-bounds(id, top, height) => { root.reveal-target-bounds(id, top, height); }
                     preview: root.preview; attachments-available: root.thread-interactive && root.live;
                     images-available: root.active && root.live && root.images-enabled;
                     scroll-enabled: root.thread-interactive;
@@ -927,7 +962,10 @@ export component WorkspaceChat inherits Rectangle {
                     padding: ChatFormatting.gutter; padding-bottom: root.height - root.footer-top + 16px;
                     spacing: 19px;
                     for page in root.history: HistoryPosts {
-                        rows: page.rows; preview: root.preview; attachments-available: root.thread-interactive && root.live;
+                        rows: page.rows;
+                        target-post: root.target-post;
+                        target-bounds(id, top, height) => { root.reveal-target-bounds(id, top, height); }
+                        preview: root.preview; attachments-available: root.thread-interactive && root.live;
                         images-available: root.active && root.live && root.images-enabled;
                         scroll-enabled: root.thread-interactive;
                         viewport-top: thread.absolute-position.y; viewport-height: thread.height;

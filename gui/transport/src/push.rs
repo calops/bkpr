@@ -5,10 +5,12 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use bkpr_protocol::{
-    NotificationPage, NotificationQuery, NotificationRequest, NotificationScope, Operation,
-    PROTOCOL_VERSION, Payload, PushDestinationInfo, PushDestinationPage, PushDiagnostics,
-    PushEndpointPolicy, PushEnrollmentReceipt, PushMutationReceipt, PushPublicKey, PushRequest,
-    PushRevision, PushSubscription, Request, Response,
+    NotificationPage, NotificationQuery, NotificationRequest, NotificationScope,
+    NotificationSource, Operation, PROTOCOL_VERSION, Payload, PushDestinationInfo,
+    PushDestinationPage, PushDiagnostics, PushEndpointPolicy, PushEnrollmentReceipt,
+    PushMutationReceipt, PushPublicKey, PushRequest, PushRevision, PushSubscription, Request,
+    Response,
+    channels::{ChannelId, MessageId},
 };
 use serde::de::DeserializeOwned;
 use std::{cell::Cell, fmt, time::Duration};
@@ -328,6 +330,37 @@ fn enrollment_kinds(supports_all_idle: bool) -> Vec<bkpr_protocol::NotificationK
     kinds
 }
 
+/// Verified destination for an explicit notification tap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationDestination {
+    /// Chat-message notification: open workspace chat on the owning channel/message.
+    Chat {
+        /// Owning workspace identity.
+        workspace_id: String,
+        /// Owning channel identity.
+        channel_id: ChannelId,
+        /// Original committed message identity.
+        message_id: MessageId,
+        /// Committed message sequence in its channel.
+        sequence: u64,
+    },
+    /// Pane notification: open the owning workspace view.
+    Workspace {
+        /// Authoritative workspace identity when known.
+        workspace_id: Option<String>,
+    },
+}
+
+impl NotificationDestination {
+    /// Workspace identity carried by either destination.
+    pub fn workspace_id(&self) -> Option<&str> {
+        match self {
+            Self::Chat { workspace_id, .. } => Some(workspace_id),
+            Self::Workspace { workspace_id } => workspace_id.as_deref(),
+        }
+    }
+}
+
 /// Resolve an explicit notification tap only to its original still-running session instance.
 /// No terminal scene, pane view, input grant or background work is admitted by this lookup.
 pub async fn notification_catalog(
@@ -337,7 +370,7 @@ pub async fn notification_catalog(
     store_id: &str,
     session_id: &str,
     notification_id: &str,
-) -> Result<(Vec<SessionEntry>, PaneCatalog, Option<String>)> {
+) -> Result<(Vec<SessionEntry>, PaneCatalog, NotificationDestination)> {
     validate_identity(store_id, "notification store ID")?;
     validate_identity(session_id, "notification session ID")?;
     validate_identity(notification_id, "notification ID")?;
@@ -365,6 +398,7 @@ pub async fn notification_catalog(
             )
             .await?;
         let notification = tap_record(&page, store_id, session_id, notification_id)?;
+        let destination = notification_destination(notification);
         let session = notification.source.session();
         let sessions =
             list_existing_sessions(host.config, host.pin, host.identity, DEADLINE).await?;
@@ -390,13 +424,24 @@ pub async fn notification_catalog(
             &panes.session == session,
             "notification session was replaced"
         );
-        Ok((
-            sessions,
-            panes,
-            notification.source.workspace_id().map(str::to_owned),
-        ))
+        Ok((sessions, panes, destination))
     })
     .await?
+}
+
+fn notification_destination(notification: &bkpr_protocol::Notification) -> NotificationDestination {
+    match &notification.source {
+        NotificationSource::Channel(source) => NotificationDestination::Chat {
+            workspace_id: source.workspace_id.clone(),
+            channel_id: source.channel_id.clone(),
+            message_id: source.message_id.clone(),
+            sequence: source.sequence,
+        },
+        NotificationSource::Pane(source) => NotificationDestination::Workspace {
+            workspace_id: source.workspace_id.clone(),
+        },
+        NotificationSource::Session(_) => NotificationDestination::Workspace { workspace_id: None },
+    }
 }
 
 fn matches_confirmed_destination(
@@ -517,6 +562,75 @@ mod tests {
     }
 
     #[test]
+    fn notification_destination_routes_chat_attention_versus_pane_workspace() {
+        let channel = bkpr_protocol::Notification {
+            sequence: 2,
+            id: "channel-notification".into(),
+            source: NotificationSource::Channel(bkpr_protocol::ChannelNotificationSource {
+                session: SessionInfo {
+                    name: "fixture".into(),
+                    session_id: "session".into(),
+                    daemon_id: "daemon".into(),
+                    session_instance_id: "instance".into(),
+                },
+                workspace_id: "workspace".into(),
+                channel_id: ChannelId("channel".into()),
+                message_id: MessageId("message".into()),
+                sequence: 9,
+                intent: bkpr_protocol::ChannelAttentionKind::Question,
+            }),
+            kind: bkpr_protocol::NotificationKind::Attention,
+            attention_kind: None,
+            observed_at_ms: 1,
+            expires_at_ms: 2,
+        };
+        assert_eq!(
+            notification_destination(&channel),
+            NotificationDestination::Chat {
+                workspace_id: "workspace".into(),
+                channel_id: ChannelId("channel".into()),
+                message_id: MessageId("message".into()),
+                sequence: 9,
+            }
+        );
+        assert_eq!(
+            notification_destination(&channel).workspace_id(),
+            Some("workspace")
+        );
+        let pane = Notification {
+            sequence: 1,
+            id: "pane-notification".into(),
+            source: NotificationSource::Pane(PaneNotificationSource {
+                session: SessionInfo {
+                    name: "fixture".into(),
+                    session_id: "session".into(),
+                    daemon_id: "daemon".into(),
+                    session_instance_id: "instance".into(),
+                },
+                workspace_id: None,
+                window_id: None,
+                pane_id: "pane".into(),
+                harness: HarnessKind::Omp,
+                process: ProcessIdentity {
+                    pid: 7,
+                    birth: "birth".into(),
+                },
+                launch_id: None,
+                binding_generation: None,
+            }),
+            kind: NotificationKind::Done,
+            attention_kind: None,
+            observed_at_ms: 1,
+            expires_at_ms: 2,
+        };
+        assert_eq!(
+            notification_destination(&pane),
+            NotificationDestination::Workspace { workspace_id: None }
+        );
+        assert_eq!(notification_destination(&pane).workspace_id(), None);
+    }
+
+    #[test]
     fn tap_requires_one_record_in_its_original_host_store_and_session() {
         let record = Notification {
             sequence: 1,
@@ -591,6 +705,10 @@ mod tests {
         assert_eq!(
             tap_record(&page, "original-store", "session-a", "aggregate-2").unwrap(),
             &aggregate
+        );
+        assert_eq!(
+            notification_destination(&aggregate),
+            NotificationDestination::Workspace { workspace_id: None }
         );
     }
 }

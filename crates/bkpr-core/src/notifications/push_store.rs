@@ -1,4 +1,6 @@
 use super::{
+    NotificationContent, NotificationContentPolicy,
+    content::notification_payload,
     push_transport::{Publisher, PushSendOutcome, validate_subscription},
     storage::Store,
 };
@@ -204,7 +206,7 @@ fn enqueue(
         return Ok(None);
     }
     ensure!(
-        payload.len() <= 3000,
+        payload.len() <= super::MAX_PUSH_PAYLOAD_BYTES,
         "push payload exceeds encrypted transport bound"
     );
     let id = Uuid::new_v4().to_string();
@@ -218,13 +220,12 @@ fn enqueue(
 pub(super) fn enqueue_notification(
     tx: &Transaction<'_>,
     notification: &Notification,
+    content: &NotificationContent,
+    content_policy: NotificationContentPolicy,
     store_id: &str,
     now: u64,
 ) -> Result<bool> {
-    let session = notification.source.session();
-    let payload = serde_json::to_vec(
-        &json!({"type":"notification","notification_id":notification.id,"store_id":store_id,"session_id":session.session_id,"session_name":session.name,"kind":notification.kind,"attention_kind":notification.attention_kind}),
-    )?;
+    let mut payload: Option<Vec<u8>> = None;
     let mut statement = tx.prepare(
         "SELECT id,generation,descriptor FROM push_destinations WHERE state='active' ORDER BY id",
     )?;
@@ -242,12 +243,22 @@ pub(super) fn enqueue_notification(
         if super::storage::matches_scope(&destination.scope, &notification.source)
             && destination.kinds.contains(&notification.kind)
         {
+            if payload.is_none() {
+                payload = Some(notification_payload(
+                    notification,
+                    content,
+                    content_policy,
+                    store_id,
+                )?);
+            }
             created |= enqueue(
                 tx,
                 &id,
                 generation,
                 "notification",
-                &payload,
+                payload
+                    .as_deref()
+                    .expect("payload built for matching destination"),
                 now,
                 now.saturating_add(DELIVERY_MS),
             )?

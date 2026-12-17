@@ -49,7 +49,7 @@ mod wakes;
 
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
-const STORE_VERSION: i64 = 22;
+const STORE_VERSION: i64 = 23;
 const REPLY_ACK_VERSION: i64 = 20;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
@@ -387,6 +387,18 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS attention_posts
                     ON posts(channel_id,sequence) WHERE attention=1;",
             )?;
+            let attention_snapshot: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notification_work')
+                 WHERE name='attention_workspace_name')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !attention_snapshot {
+                tx.execute_batch(
+                    "ALTER TABLE notification_work ADD COLUMN attention_workspace_name TEXT;
+                     ALTER TABLE notification_work ADD COLUMN attention_channel_name TEXT;",
+                )?;
+            }
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
         if version != 0 {
@@ -1880,9 +1892,14 @@ impl Store {
         if !wakes.is_empty() || attention {
             // `posts` is the last rowid table inserted into by this transaction.
             let enqueue_ordinal = tx.last_insert_rowid();
+            let attention_channel = if channel.direct {
+                "Direct message"
+            } else {
+                channel.name.as_str()
+            };
             let mut insert = tx.prepare(
-                "INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed,pending,binding_revision,enqueue_ordinal,channel_sequence,attention_posted_ms,attention_origin)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                "INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed,pending,binding_revision,enqueue_ordinal,channel_sequence,attention_posted_ms,attention_origin,attention_workspace_name,attention_channel_name)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             )?;
             for wake in &wakes {
                 insert.execute(params![
@@ -1896,6 +1913,8 @@ impl Store {
                     enqueue_ordinal,
                     sequence,
                     None::<u64>,
+                    None::<&str>,
+                    None::<&str>,
                     None::<&str>,
                 ])?;
             }
@@ -1912,6 +1931,8 @@ impl Store {
                     sequence,
                     message.posted_at_ms,
                     attention_origin,
+                    authority.workspace_name.as_deref(),
+                    Some(attention_channel),
                 ])?;
             }
         }
@@ -2212,7 +2233,8 @@ impl Store {
             posted_at_ms.checked_sub(crate::notifications::CHANNEL_ATTENTION_RETRY_MS)
         {
             self.connection.execute(
-                "UPDATE notification_work SET pending=0,attention_origin=NULL
+                "UPDATE notification_work SET pending=0,attention_origin=NULL,
+                        attention_workspace_name=NULL,attention_channel_name=NULL
                  WHERE pending=1 AND launch_id IS NULL AND attention_posted_ms<=?1",
                 [cutoff],
             )?;
@@ -3302,7 +3324,6 @@ fn open_channel_database(root: &Path, create: bool) -> Result<Option<(File, Conn
 /// Attention-only connection: no workspace authority, runtime migration, or wake retirement.
 pub(super) struct AttentionStore {
     connection: Connection,
-    ordered: bool,
 }
 
 pub(super) struct AttentionEvent {
@@ -3313,6 +3334,10 @@ pub(super) struct AttentionEvent {
     pub(super) posted_at_ms: u64,
     pub(super) intent: ChannelAttentionKind,
     pub(super) origin: Option<bkpr_protocol::SessionInfo>,
+    pub(super) workspace_name: Option<String>,
+    pub(super) channel_name: Option<String>,
+    pub(super) author_name: Option<String>,
+    pub(super) body: Option<String>,
 }
 
 impl AttentionStore {
@@ -3325,22 +3350,18 @@ impl AttentionStore {
             return Ok(None);
         }
         connection.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=EXTRA;")?;
-        Ok(Some(Self {
-            connection,
-            ordered: version >= ATTENTION_ORIGIN_VERSION,
-        }))
+        Ok(Some(Self { connection }))
     }
 
     pub(super) fn next(&self) -> Result<Option<AttentionEvent>> {
-        if self.ordered {
-            return Self::query(&self.connection, true);
-        }
-        // Check the schema in the same snapshot as the event. A concurrent first
-        // session open must not turn a newly committed origin into a legacy one.
+        // Check schema capabilities in the same snapshot as the event. A
+        // concurrent session upgrade must not let an older reader settle a
+        // newly labeled row with NULL label columns.
         let tx = self.connection.unchecked_transaction()?;
         let version = store_version(&tx, false)?;
         let event = if version >= ATTENTION_ORIGIN_VERSION {
-            Self::query(&tx, true)?
+            let workspace_columns = Self::workspace_columns(&tx)?;
+            Self::query(&tx, true, workspace_columns)?
         } else {
             let durable: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pending_channel_attention')",
@@ -3348,7 +3369,7 @@ impl AttentionStore {
                 |row| row.get(0),
             )?;
             if durable {
-                Self::query(&tx, false)?
+                Self::query(&tx, false, false)?
             } else {
                 None
             }
@@ -3357,23 +3378,48 @@ impl AttentionStore {
         Ok(event)
     }
 
-    fn query(connection: &Connection, ordered: bool) -> Result<Option<AttentionEvent>> {
-        let sql = if ordered {
-            "SELECT w.channel_id,c.workspace_id,w.message_id,p.sequence,w.attention_posted_ms,
-                    json_extract(p.summary,'$.intent'),w.attention_origin FROM notification_work w
-             JOIN posts p ON p.id=w.message_id JOIN channels c ON c.id=w.channel_id
-             WHERE w.pending=1 AND w.launch_id IS NULL
-             ORDER BY w.attention_posted_ms,w.message_id LIMIT 1"
+    fn workspace_columns(connection: &Connection) -> Result<bool> {
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('notification_work')
+             WHERE name='attention_workspace_name')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn query(
+        connection: &Connection,
+        ordered: bool,
+        workspace_columns: bool,
+    ) -> Result<Option<AttentionEvent>> {
+        let columns = if workspace_columns {
+            "w.attention_workspace_name,w.attention_channel_name"
         } else {
-            "SELECT w.channel_id,c.workspace_id,w.message_id,p.sequence,
-                    json_extract(p.summary,'$.posted_at_ms'),json_extract(p.summary,'$.intent'),NULL
-             FROM notification_work w
-             JOIN posts p ON p.id=w.message_id JOIN channels c ON c.id=w.channel_id
-             WHERE w.pending=1 AND w.launch_id IS NULL
-             ORDER BY json_extract(p.summary,'$.posted_at_ms'),w.message_id LIMIT 1"
+            "NULL,NULL"
+        };
+        let sql = if ordered {
+            format!(
+                "SELECT w.channel_id,c.workspace_id,w.message_id,p.sequence,w.attention_posted_ms,
+                        json_extract(p.summary,'$.intent'),w.attention_origin,{columns},
+                        json_extract(p.summary,'$.author.display_name'),p.body
+                 FROM notification_work w
+                 JOIN posts p ON p.id=w.message_id JOIN channels c ON c.id=w.channel_id
+                 WHERE w.pending=1 AND w.launch_id IS NULL
+                 ORDER BY w.attention_posted_ms,w.message_id LIMIT 1"
+            )
+        } else {
+            format!(
+                "SELECT w.channel_id,c.workspace_id,w.message_id,p.sequence,
+                        json_extract(p.summary,'$.posted_at_ms'),json_extract(p.summary,'$.intent'),NULL,
+                        {columns},json_extract(p.summary,'$.author.display_name'),p.body
+                 FROM notification_work w
+                 JOIN posts p ON p.id=w.message_id JOIN channels c ON c.id=w.channel_id
+                 WHERE w.pending=1 AND w.launch_id IS NULL
+                 ORDER BY json_extract(p.summary,'$.posted_at_ms'),w.message_id LIMIT 1"
+            )
         };
         Ok(connection
-            .query_row(sql, [], |row| {
+            .query_row(&sql, [], |row| {
                 Ok(AttentionEvent {
                     channel_id: ChannelId(row.get(0)?),
                     workspace_id: row.get(1)?,
@@ -3390,20 +3436,31 @@ impl AttentionStore {
                     } else {
                         Some(json(row, 6)?)
                     },
+                    workspace_name: row.get(7)?,
+                    channel_name: row.get(8)?,
+                    author_name: row.get(9)?,
+                    body: row.get(10)?,
                 })
             })
             .optional()?)
     }
 
     pub(super) fn finish(&self, id: &MessageId, has_origin: bool) -> Result<()> {
-        let sql = if has_origin {
-            "UPDATE notification_work SET pending=0,attention_origin=NULL
-             WHERE message_id=?1 AND participant_id='' AND launch_id IS NULL AND pending=1"
+        let origin = if has_origin {
+            ",attention_origin=NULL"
         } else {
-            "UPDATE notification_work SET pending=0
-             WHERE message_id=?1 AND participant_id='' AND launch_id IS NULL AND pending=1"
+            ""
         };
-        self.connection.execute(sql, [id.as_ref()])?;
+        let labels = if Self::workspace_columns(&self.connection)? {
+            ",attention_workspace_name=NULL,attention_channel_name=NULL"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "UPDATE notification_work SET pending=0{origin}{labels}
+             WHERE message_id=?1 AND participant_id='' AND launch_id IS NULL AND pending=1"
+        );
+        self.connection.execute(&sql, [id.as_ref()])?;
         Ok(())
     }
 }

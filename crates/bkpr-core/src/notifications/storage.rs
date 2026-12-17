@@ -1,5 +1,6 @@
 use super::{
-    CHANNEL_ATTENTION_RETRY_MS, ChannelAttentionCapacity, NotificationObservation, now_ms,
+    CHANNEL_ATTENTION_RETRY_MS, ChannelAttentionCapacity, NotificationContent,
+    NotificationContentPolicy, NotificationObservation, now_ms,
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
@@ -163,9 +164,18 @@ pub(super) struct Store {
     pub(super) push_dirty: bool,
     pub(super) push_deadline_cache: Option<(bool, Option<u64>)>,
     pub(super) push_key: Option<Arc<str>>,
+    content_policy: NotificationContentPolicy,
 }
 impl Store {
+    #[cfg(test)]
     pub(super) fn open(root: &Path) -> Result<Opened> {
+        Self::open_with_content_policy(root, NotificationContentPolicy::default())
+    }
+
+    pub(super) fn open_with_content_policy(
+        root: &Path,
+        content_policy: NotificationContentPolicy,
+    ) -> Result<Opened> {
         // Reuse registry ownership/mode policy, then reject symlink traversal and
         // retain directory/file authority for the entire SQLite connection lifetime.
         let parent = root
@@ -198,7 +208,13 @@ impl Store {
             }
             let db_path = root.join("notifications.sqlite3");
             let file = open_private(&db_path, true)?;
-            Self::initialize(directory, lease, &db_path, file.metadata()?.len() == 0)
+            Self::initialize(
+                directory,
+                lease,
+                &db_path,
+                file.metadata()?.len() == 0,
+                content_policy,
+            )
         })();
         match initialized {
             Ok(store) => Ok(Opened::Ready(store)),
@@ -206,7 +222,13 @@ impl Store {
             Err(_) => Ok(Opened::Unavailable(authority)),
         }
     }
-    fn initialize(directory: File, lease: Arc<Lease>, db_path: &Path, empty: bool) -> Result<Self> {
+    fn initialize(
+        directory: File,
+        lease: Arc<Lease>,
+        db_path: &Path,
+        empty: bool,
+        content_policy: NotificationContentPolicy,
+    ) -> Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::from_bits_retain(rusqlite::ffi::SQLITE_OPEN_NOFOLLOW);
@@ -344,6 +366,7 @@ impl Store {
             push_dirty: true,
             push_deadline_cache: None,
             push_key: None,
+            content_policy,
         };
         let (latest, pruned, retained, bytes): (i64, i64, i64, i64) = store.connection.query_row(
             "SELECT sequence,pruned,retained,bytes FROM metadata WHERE singleton=1",
@@ -500,9 +523,10 @@ impl Store {
             .is_some_and(|policy| policy.kinds.contains(&kind))
     }
 
-    pub(super) fn record_channel_attention(
+    pub(super) fn record_channel_attention_with_content(
         &mut self,
         source: ChannelNotificationSource,
+        content: NotificationContent,
         observed_at_ms: u64,
         now: u64,
     ) -> Result<bool> {
@@ -513,7 +537,8 @@ impl Store {
             now < expires,
             "channel attention timestamp is outside the retry horizon"
         );
-        let result = self.record_channel_attention_inner(source, observed_at_ms, now, expires);
+        let result =
+            self.record_channel_attention_inner(source, content, observed_at_ms, now, expires);
         if result
             .as_ref()
             .is_err_and(|error| error.downcast_ref::<ChannelAttentionCapacity>().is_none())
@@ -526,6 +551,7 @@ impl Store {
     fn record_channel_attention_inner(
         &mut self,
         source: ChannelNotificationSource,
+        content: NotificationContent,
         observed_at_ms: u64,
         now: u64,
         expires: u64,
@@ -573,12 +599,16 @@ impl Store {
         let push_created = if enabled {
             insert_notification(
                 &transaction,
-                &self.store_id,
                 NotificationSource::Channel(source),
                 NotificationKind::Attention,
                 None,
-                observed_at_ms,
-                now,
+                Insertion {
+                    store_id: &self.store_id,
+                    content: &content,
+                    content_policy: self.content_policy,
+                    observed_at_ms,
+                    now,
+                },
             )?
         } else {
             false
@@ -769,7 +799,6 @@ impl Store {
             if let Some(kind) = pane_kind {
                 push_created |= insert_notification(
                     &transaction,
-                    &self.store_id,
                     NotificationSource::Pane(observation.source.clone()),
                     kind,
                     if kind == NotificationKind::Attention {
@@ -777,21 +806,31 @@ impl Store {
                     } else {
                         None
                     },
-                    observation.observed_at_ms,
-                    now,
+                    Insertion {
+                        store_id: &self.store_id,
+                        content: &observation.content,
+                        content_policy: self.content_policy,
+                        observed_at_ms: observation.observed_at_ms,
+                        now,
+                    },
                 )?;
             }
             if aggregate_enabled {
+                let content = NotificationContent::default();
                 push_created |= insert_notification(
                     &transaction,
-                    &self.store_id,
                     NotificationSource::Session(SessionNotificationSource {
                         session: observation.source.session.clone(),
                     }),
                     NotificationKind::AllIdle,
                     None,
-                    observation.observed_at_ms,
-                    now,
+                    Insertion {
+                        store_id: &self.store_id,
+                        content: &content,
+                        content_policy: self.content_policy,
+                        observed_at_ms: observation.observed_at_ms,
+                        now,
+                    },
                 )?;
             }
             transaction.commit()?;
@@ -1031,15 +1070,28 @@ impl Store {
     }
 }
 
+struct Insertion<'a> {
+    store_id: &'a str,
+    content: &'a NotificationContent,
+    content_policy: NotificationContentPolicy,
+    observed_at_ms: u64,
+    now: u64,
+}
+
 fn insert_notification(
     transaction: &Transaction<'_>,
-    store_id: &str,
     source: NotificationSource,
     kind: NotificationKind,
     attention_kind: Option<String>,
-    observed_at_ms: u64,
-    now: u64,
+    insertion: Insertion<'_>,
 ) -> Result<bool> {
+    let Insertion {
+        store_id,
+        content,
+        content_policy,
+        observed_at_ms,
+        now,
+    } = insertion;
     let sequence: i64 = transaction.query_row(
         "SELECT sequence FROM metadata WHERE singleton=1",
         [],
@@ -1076,8 +1128,14 @@ fn insert_notification(
         "UPDATE metadata SET sequence=?1 WHERE singleton=1",
         [sequence],
     )?;
-    let push_created =
-        super::push_store::enqueue_notification(transaction, &notification, store_id, now)?;
+    let push_created = super::push_store::enqueue_notification(
+        transaction,
+        &notification,
+        content,
+        content_policy,
+        store_id,
+        now,
+    )?;
     prune_transaction(transaction, now)?;
     Ok(push_created)
 }

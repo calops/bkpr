@@ -8,13 +8,19 @@ use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 
 fn fixture() -> (tempfile::TempDir, storage::Store) {
+    fixture_with_policy(NotificationContentPolicy::default())
+}
+
+fn fixture_with_policy(policy: NotificationContentPolicy) -> (tempfile::TempDir, storage::Store) {
     let root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .unwrap();
-    let storage::Opened::Ready(store) =
-        storage::Store::open(&root.path().canonicalize().unwrap().join("notifications")).unwrap()
-    else {
+    let storage::Opened::Ready(store) = storage::Store::open_with_content_policy(
+        &root.path().canonicalize().unwrap().join("notifications"),
+        policy,
+    )
+    .unwrap() else {
         panic!("private fixture store unavailable")
     };
     (root, store)
@@ -89,6 +95,7 @@ fn observation() -> NotificationObservation {
         state: Some("blocked".into()),
         kind: Some("question".into()),
         observed_at_ms: 1,
+        content: NotificationContent::default(),
     }
 }
 
@@ -1014,7 +1021,16 @@ fn channel_attention_receipt_record_and_scoped_push_commit_together() {
              WHEN NEW.kind='notification' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
         )
         .unwrap();
-    assert!(store.record_channel_attention(event.clone(), 3, 3).is_err());
+    assert!(
+        store
+            .record_channel_attention_with_content(
+                event.clone(),
+                NotificationContent::default(),
+                3,
+                3
+            )
+            .is_err()
+    );
     assert_eq!(store.retained().unwrap(), 0);
     assert_eq!(
         store
@@ -1029,8 +1045,21 @@ fn channel_attention_receipt_record_and_scoped_push_commit_together() {
         .connection
         .execute_batch("DROP TRIGGER fail_channel_job")
         .unwrap();
-    assert!(store.record_channel_attention(event.clone(), 3, 4).unwrap());
-    assert!(!store.record_channel_attention(event, 3, 5).unwrap());
+    assert!(
+        store
+            .record_channel_attention_with_content(
+                event.clone(),
+                NotificationContent::default(),
+                3,
+                4
+            )
+            .unwrap()
+    );
+    assert!(
+        !store
+            .record_channel_attention_with_content(event, NotificationContent::default(), 3, 5)
+            .unwrap()
+    );
     assert_eq!(store.retained().unwrap(), 1);
     let mut statement = store
         .connection
@@ -1050,7 +1079,168 @@ fn channel_attention_receipt_record_and_scoped_push_commit_together() {
     assert_eq!(payload["session_id"], "session-a");
     assert_eq!(payload["kind"], "attention");
     assert_eq!(payload["attention_kind"], Value::Null);
-    assert!(!payload.to_string().contains("push-message"));
+    assert_eq!(payload["destination"], "chat");
+    assert_eq!(payload["message_id"], "push-message");
+    assert!(payload.get("message_text").is_none());
+}
+
+#[test]
+fn channel_push_payload_includes_labels_content_and_destination() {
+    let (_root, mut store) = fixture();
+    let receipt = store.push_request(enrollment("first", None), 1).unwrap();
+    confirm(&mut store, &receipt, 2);
+    let source = tests::channel_source("message-id", ChannelAttentionKind::Question);
+    let content = NotificationContent {
+        workspace_name: Some("Workspace".into()),
+        window_name: None,
+        agent_name: Some("Agent".into()),
+        channel_name: Some("#desk".into()),
+        message_text: Some("Please review [File 1]".into()),
+    };
+    assert!(
+        store
+            .record_channel_attention_with_content(source, content, 3, 4)
+            .unwrap()
+    );
+    let payload: Vec<u8> = store
+        .connection
+        .query_row(
+            "SELECT payload FROM push_jobs WHERE kind='notification'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(payload.len() <= 3000);
+    let value: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(value["destination"], "chat");
+    assert_eq!(value["session_name"], "test");
+    assert_eq!(value["workspace_id"], "workspace-a");
+    assert_eq!(value["workspace_name"], "Workspace");
+    assert_eq!(value["agent_name"], "Agent");
+    assert_eq!(value["channel_name"], "#desk");
+    assert_eq!(value["channel_id"], "channel-a");
+    assert_eq!(value["message_id"], "message-id");
+    assert_eq!(value["message_sequence"], 1);
+    assert_eq!(value["message_text"], "Please review [File 1]");
+    for key in [
+        "attachments",
+        "attachment",
+        "files",
+        "file_name",
+        "mime_type",
+    ] {
+        assert!(
+            value.get(key).is_none(),
+            "unexpected attachment field {key}"
+        );
+    }
+}
+
+#[test]
+fn content_policy_disables_chat_text_but_keeps_labels_and_destination() {
+    let (_root, mut store) = fixture_with_policy(NotificationContentPolicy {
+        include_channel_message_text: false,
+    });
+    let receipt = store.push_request(enrollment("first", None), 1).unwrap();
+    confirm(&mut store, &receipt, 2);
+    let source = tests::channel_source("message-id", ChannelAttentionKind::Report);
+    let content = NotificationContent {
+        workspace_name: Some("Workspace".into()),
+        window_name: None,
+        agent_name: Some("Agent".into()),
+        channel_name: Some("#desk".into()),
+        message_text: Some("private message".into()),
+    };
+    assert!(
+        store
+            .record_channel_attention_with_content(source, content, 3, 4)
+            .unwrap()
+    );
+    let payload: Vec<u8> = store
+        .connection
+        .query_row(
+            "SELECT payload FROM push_jobs WHERE kind='notification'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let value: Value = serde_json::from_slice(&payload).unwrap();
+    assert!(value.get("message_text").is_none());
+    assert_eq!(value["agent_name"], "Agent");
+    assert_eq!(value["workspace_name"], "Workspace");
+    assert_eq!(value["destination"], "chat");
+}
+
+#[test]
+fn pane_push_payload_includes_agent_workspace_and_window_labels() {
+    let (_root, mut store) = fixture();
+    let receipt = store.push_request(enrollment("first", None), 1).unwrap();
+    confirm(&mut store, &receipt, 2);
+    let mut source = observation();
+    source.source.workspace_id = Some("workspace-a".into());
+    source.source.window_id = Some("window-a".into());
+    source.content = NotificationContent {
+        workspace_name: Some("Workspace".into()),
+        window_name: Some("Window".into()),
+        agent_name: Some("Agent".into()),
+        channel_name: None,
+        message_text: Some("must not appear".into()),
+    };
+    assert!(store.observe(source, 3).unwrap());
+    let payload: Vec<u8> = store
+        .connection
+        .query_row(
+            "SELECT payload FROM push_jobs WHERE kind='notification'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let value: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(value["destination"], "workspace");
+    assert_eq!(value["workspace_id"], "workspace-a");
+    assert_eq!(value["workspace_name"], "Workspace");
+    assert_eq!(value["window_name"], "Window");
+    assert_eq!(value["agent_name"], "Agent");
+    assert_eq!(value["session_name"], "test");
+    assert!(value.get("message_text").is_none());
+    assert!(value.get("channel_id").is_none());
+}
+
+#[test]
+fn oversized_channel_payload_truncates_with_ellipsis_and_sanitizes_controls() {
+    let (_root, mut store) = fixture();
+    let receipt = store.push_request(enrollment("first", None), 1).unwrap();
+    confirm(&mut store, &receipt, 2);
+    let source = tests::channel_source("message-id", ChannelAttentionKind::Question);
+    let content = NotificationContent {
+        workspace_name: Some("Work\nspace".into()),
+        window_name: None,
+        agent_name: Some("Ag\u{1b}ent".into()),
+        channel_name: Some("#de\u{202e}sk".into()),
+        message_text: Some(format!("\u{1b}[31m{}\u{202e}", "界".repeat(4000))),
+    };
+    assert!(
+        store
+            .record_channel_attention_with_content(source, content, 3, 4)
+            .unwrap()
+    );
+    let payload: Vec<u8> = store
+        .connection
+        .query_row(
+            "SELECT payload FROM push_jobs WHERE kind='notification'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(payload.len() <= 3000);
+    let value: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(value["workspace_name"], "Work space");
+    assert_eq!(value["agent_name"], "Agent");
+    assert_eq!(value["channel_name"], "#desk");
+    let message = value["message_text"].as_str().unwrap();
+    assert!(message.ends_with('…'));
+    assert!(!message.chars().any(char::is_control));
+    assert!(!message.contains('\u{202e}'));
 }
 
 #[test]
@@ -1066,6 +1256,13 @@ fn aggregate_idle_notification_is_delivered_without_per_agent_idle_or_done_spam(
     let state = |state: &str| NotificationObservation {
         state: Some(state.into()),
         kind: None,
+        content: NotificationContent {
+            workspace_name: Some("Pane workspace".into()),
+            window_name: Some("Pane window".into()),
+            agent_name: Some("Pane agent".into()),
+            channel_name: Some("#pane".into()),
+            message_text: Some("pane text".into()),
+        },
         ..observation()
     };
     assert!(!store.observe(state("working"), 3).unwrap());
@@ -1075,6 +1272,17 @@ fn aggregate_idle_notification_is_delivered_without_per_agent_idle_or_done_spam(
     let payload: Value = serde_json::from_slice(&job.payload).unwrap();
     assert_eq!(payload["kind"], "all_idle");
     assert_eq!(payload["attention_kind"], Value::Null);
+    assert_eq!(payload["destination"], "workspace");
+    for key in [
+        "workspace_id",
+        "workspace_name",
+        "window_name",
+        "agent_name",
+        "channel_name",
+        "message_text",
+    ] {
+        assert!(payload.get(key).is_none(), "aggregate carried {key}");
+    }
     assert!(!store.observe(state("idle"), 6).unwrap());
     assert!(!store.observe(state("done"), 7).unwrap());
     assert!(!store.observe(state("working"), 8).unwrap());

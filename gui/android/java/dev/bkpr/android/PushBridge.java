@@ -286,9 +286,11 @@ final class PushBridge {
         if (tap == null) return null;
         store.put(TAP, null);
         if (tap.optLong("valid_until") <= System.currentTimeMillis()) return null;
-        return object("instance", tap.optString("instance"), "store_id", tap.optString("store_id"),
-                "session_id", tap.optString("session_id"),
-                "notification_id", tap.optString("notification_id")).toString();
+        try {
+            return PushPayload.tap(tap).toString();
+        } catch (JSONException malformed) {
+            return null;
+        }
     }
 
     static synchronized void newEndpoint(Context context, String connector, PushEndpoint endpoint) {
@@ -377,7 +379,7 @@ final class PushBridge {
                     if (payload.length() == 5) saveChallenge(store, row, payload, now);
                     break;
                 case "notification":
-                    if (payload.length() == 7 && row.has("confirmed")) {
+                    if (row.has("confirmed")) {
                         showNotification(context, store, row, payload, now);
                     }
                     break;
@@ -413,22 +415,25 @@ final class PushBridge {
 
     private static void showNotification(Context context, Store store, JSONObject row,
             JSONObject payload, long now) throws JSONException {
+        PushPayload.NotificationData data = PushPayload.notification(payload);
         JSONObject alert = object("connector", row.optString("connector"), "instance", row.optString("instance"),
                 "store_id", PushPayload.identity(payload, "store_id"),
                 "notification_id", PushPayload.identity(payload, "notification_id"),
                 "session_id", PushPayload.identity(payload, "session_id"), "valid_until", now + ALERT_LIFETIME);
-        show(context, store, alert, PushPayload.sessionTitle(payload), PushPayload.status(payload), now);
+        PushPayload.addAlertDestination(alert, data);
+        show(context, store, alert, data.title, data.text, data.subText, data.bigText, data.chat, now);
     }
 
     private static void showTest(Context context, Store store, JSONObject row, JSONObject payload,
             long now) throws JSONException {
         JSONObject alert = object("connector", row.optString("connector"), "request_id",
                 PushPayload.identity(payload, "request_id"), "valid_until", now + ALERT_LIFETIME);
-        show(context, store, alert, "Bkpr notifications", "Test notification", now);
+        show(context, store, alert, "Bkpr notifications", "Test notification", "", "Test notification",
+                false, now);
     }
 
     private static void show(Context context, Store store, JSONObject alert, String title,
-            String status, long now) {
+            String status, String subText, String bigText, boolean chat, long now) {
         if (!notificationsAllowed(context)) return;
         Map<String, JSONObject> alerts = store.records(ALERT);
         for (JSONObject old : alerts.values()) {
@@ -453,7 +458,16 @@ final class PushBridge {
         Notification.Builder builder = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(dev.bkpr.R.drawable.notification_bee)
                 .setContentTitle(title).setContentText(status).setAutoCancel(true)
-                .setVisibility(Notification.VISIBILITY_PRIVATE).setTimeoutAfter(ALERT_LIFETIME);
+                .setVisibility(Notification.VISIBILITY_PRIVATE).setTimeoutAfter(ALERT_LIFETIME)
+                .setCategory(chat ? Notification.CATEGORY_MESSAGE : Notification.CATEGORY_STATUS)
+                .setGroup(alert.has("instance")
+                        ? "bkpr-notification:" + alert.optString("instance")
+                        : "bkpr-notifications")
+                .setShowWhen(true).setWhen(now);
+        if (subText != null && !subText.isEmpty()) builder.setSubText(subText);
+        if (bigText != null && !bigText.isEmpty()) {
+            builder.setStyle(new Notification.BigTextStyle().bigText(bigText));
+        }
         if (alert.has("session_id")) {
             Intent tap = new Intent(context, PushTapActivity.class)
                     .setData(Uri.fromParts("bkpr-notification", token, null));
