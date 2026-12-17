@@ -228,6 +228,13 @@ impl ChromeGraphics {
     pub(crate) fn wake_fd(&self) -> RawFd {
         self.0.wake_fd()
     }
+    pub(crate) fn decorations_ready(&self) -> bool {
+        let Some(styles) = self.1 else {
+            return false;
+        };
+        self.0.decoration_key(styles[NATIVE_PANE]).is_some()
+            || self.0.decoration_key(styles[SIDEBAR_EDGE_PANE]).is_some()
+    }
     pub(crate) fn drain(&mut self) -> io::Result<bool> {
         self.0.drain()
     }
@@ -825,6 +832,49 @@ impl ChromeGraphics {
         )
     }
 
+    /// Blank existing decorative marker cells after a retained tree repaint.
+    pub(crate) fn suppress_marker_cells(
+        frame: &mut Frame,
+        artwork: Artwork,
+        position: [u16; 2],
+    ) -> bool {
+        let [col, row] = position;
+        let marker = match artwork {
+            Artwork::Bee | Artwork::Hive => ["●", " "],
+            Artwork::BeeHidden => ["◌", " "],
+        };
+        let range = usize::from(col)..usize::from(col) + marker.len();
+        if range.end > usize::from(frame.size.cols)
+            || row >= frame.size.rows
+            || (artwork == Artwork::Hive && col == 0)
+        {
+            return false;
+        }
+        let Some(cells) = frame
+            .rows
+            .get_mut(usize::from(row))
+            .and_then(|r| r.cells.get_mut(range))
+        else {
+            return false;
+        };
+        if cells.iter().any(|cell| cell.width != 1) {
+            return false;
+        }
+        if !cells
+            .iter()
+            .zip(marker)
+            .all(|(cell, marker)| cell.text == marker)
+            && !cells.iter().all(|cell| cell.text == " ")
+        {
+            return false;
+        }
+        for cell in cells {
+            cell.text.clear();
+            cell.text.push(' ');
+        }
+        true
+    }
+
     /// Replace only an existing decorative marker, never a label or pane
     /// activity glyph. Unready/unsupported restores its text fallback.
     /// The root-sized resource-only `artwork_frame` must be composed after
@@ -895,10 +945,7 @@ impl ChromeGraphics {
         ) {
             return false;
         }
-        for cell in &mut frame.rows[usize::from(row)].cells[range] {
-            cell.text.clear();
-            cell.text.push(' ');
-        }
+        Self::suppress_marker_cells(frame, artwork, position);
         true
     }
 }
@@ -1100,7 +1147,8 @@ mod tests {
             focused.mark,
             Some(crate::appearance::focus_ring_ink(
                 &host,
-                normal.background,
+                normal.surface,
+                Some(normal.background),
                 theme.style(bkpr_tui_framework::Role::Border).foreground
             ))
         );

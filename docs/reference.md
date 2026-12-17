@@ -1413,14 +1413,16 @@ corner brackets and a one-cell hover-ink link bar on the sidebar row. This
 highlight is passive: it never changes focus, input routing, pointer capture,
 hit regions or the logical cursor, and it never attaches hidden views or
 queries the backend. The focused pane keeps its full rounded outline or accent
-rim, using its accent hue blended toward the actual frame background, and wins
-when it is also hovered; hover only colors the four corners of a secondary
-pane. Rows for hidden terminal panes or terminal panes in other
-workspaces open their metadata card without a pane highlight; graphical pane
-rows have no metadata card. Hovering a pane row keeps that pane highlighted
-while the pointer remains on the row or inside its open metadata popup; moving
-to another row or overlay, keyboard navigation, or leaving the sidebar updates
-or clears the highlight.
+rim and wins when it is also hovered; with confirmed RGB evidence its accent
+hue is blended toward the actual frame background while retaining the focus
+visibility floor, and without RGB evidence the native ANSI palette ink is used.
+Hover only colors the four corners of a secondary pane. Rows for hidden terminal
+panes or terminal panes in other workspaces open their metadata card without a
+pane highlight; graphical pane rows have no metadata card. Hovering a pane row
+keeps that pane highlighted while the pointer remains on the row or inside its
+open metadata popup; moving to another row or overlay, keyboard tree navigation
+(including session-root and fold jumps), or leaving the sidebar updates or
+clears the highlight.
 Clicking an item keeps its popup open, and you can move the pointer into the
 popup without closing it. Leaving the sidebar with Escape or Ctrl-Space closes
 the popup. Rows preserve status, repository and worktree details, semantic colors,
@@ -1484,7 +1486,8 @@ in the sidebar rather than on the frame. Fancy panes reserve one extra column on
 each side of terminal content where there's room. Switching to plain chrome
 gives those columns back to the pane. Unzoomed fancy pane frames carry the same
 focus and hover hierarchy: focused panes show an opaque accent rim blended
-toward the pane background, hovered secondary panes show opaque hover-ink
+toward the painted frame exterior when confirmed RGB evidence is available
+(native palette ink otherwise), hovered secondary panes show opaque hover-ink
 corner brackets, and both marks sit in the frame band outside native content so
 application backgrounds cannot hide them. A zoomed pane keeps its raised material instead. This preference does not
 disable application-owned graphics.

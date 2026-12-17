@@ -1216,7 +1216,7 @@ pub struct ChromeContext<'a> {
 }
 
 impl ChromeContext<'_> {
-    fn pane_frames(
+    pub(crate) fn pane_frames(
         &self,
     ) -> impl Iterator<Item = (Option<&str>, Rect, bkpr_tui_framework::window::PaneChrome)> + Clone + '_
     {

@@ -57,6 +57,18 @@ pub const MAX_SCENE_PLACEMENTS: usize = geometry::MAX_PLACEMENTS;
 /// Error text reported when a composed scene exceeds the resource limit.
 pub const SCENE_RESOURCE_LIMIT_ERROR: &str = "composed scene resource limit";
 
+/// Recoverable composed-scene image or placement exhaustion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneResourceLimit;
+
+impl std::fmt::Display for SceneResourceLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(SCENE_RESOURCE_LIMIT_ERROR)
+    }
+}
+
+impl std::error::Error for SceneResourceLimit {}
+
 /// Estimate the pre-occlusion placements a frame projects into `viewport`.
 ///
 /// Follows the renderer's host cell scaling and tile splitting. Later opaque
@@ -662,6 +674,27 @@ fn row_glyphs(row: Option<&Row>, cols: u16) -> impl Iterator<Item = (u16, u16, &
         .flatten()
 }
 
+type DamageSpan = (u16, u16);
+const DAMAGE_GAP_MERGE_COLUMNS: u16 = 4;
+
+fn compact_spans(spans: &mut Vec<DamageSpan>, gap: u16) {
+    if spans.is_empty() {
+        return;
+    }
+    spans.sort_unstable();
+    let mut write = 0;
+    for read in 0..spans.len() {
+        let (left, right) = spans[read];
+        if write > 0 && left <= spans[write - 1].1.saturating_add(gap) {
+            spans[write - 1].1 = spans[write - 1].1.max(right);
+        } else {
+            spans[write] = (left, right);
+            write += 1;
+        }
+    }
+    spans.truncate(write);
+}
+
 fn row_damage_spans(
     row: Option<&Row>,
     previous: Option<&Row>,
@@ -691,25 +724,8 @@ fn row_damage_spans(
             old.next();
         }
     }
-    if out.is_empty() {
-        return;
-    }
-    out.sort_unstable();
-    let mut write = 0;
-    for read in 0..out.len() {
-        let (left, right) = out[read];
-        if write > 0 && left <= out[write - 1].1 {
-            out[write - 1].1 = out[write - 1].1.max(right);
-        } else {
-            out[write] = (left, right);
-            write += 1;
-        }
-    }
-    out.truncate(write);
+    compact_spans(out, 0);
 }
-
-type DamageSpan = (u16, u16);
-const DAMAGE_GAP_MERGE_COLUMNS: u16 = 1;
 
 #[derive(Default)]
 struct ScaledDamage {
@@ -732,52 +748,30 @@ impl ScaledDamage {
             .map(|index| other[index])
             != Ok(glyph)
     }
+}
 
-    fn spans(&mut self, y: u16, normal: &[DamageSpan]) -> impl Iterator<Item = DamageSpan> + '_ {
-        self.spans.clear();
-        if !self.retired.is_empty() {
-            let first = y.saturating_sub(ScaledGlyph::MAX_SCALE - 1);
-            let start = self.retired.partition_point(|glyph| glyph.y < first);
-            self.spans.extend(
-                self.retired[start..]
-                    .iter()
-                    .copied()
-                    .take_while(|glyph| glyph.y <= y)
-                    .filter(|glyph| glyph.rows().contains(&y))
-                    .map(ScaledGlyph::columns),
-            );
-        }
-        self.spans.extend_from_slice(normal);
-        self.spans.sort_unstable();
-        let mut write = 0;
-        for read in 0..self.spans.len() {
-            let (left, right) = self.spans[read];
-            if write > 0 && left <= self.spans[write - 1].1 {
-                self.spans[write - 1].1 = self.spans[write - 1].1.max(right);
-            } else {
-                self.spans[write] = (left, right);
-                write += 1;
-            }
-        }
-        self.spans.truncate(write);
-        let mut merged = 0;
-        for read in 0..write {
-            let (left, right) = self.spans[read];
-            if merged > 0
-                && left
-                    <= self.spans[merged - 1]
-                        .1
-                        .saturating_add(DAMAGE_GAP_MERGE_COLUMNS)
-            {
-                self.spans[merged - 1].1 = self.spans[merged - 1].1.max(right);
-            } else {
-                self.spans[merged] = (left, right);
-                merged += 1;
-            }
-        }
-        self.spans.truncate(merged);
-        self.spans.iter().copied()
+fn merge_damage_spans(
+    out: &mut Vec<DamageSpan>,
+    retired: &[ScaledGlyph],
+    y: u16,
+    normal: &[DamageSpan],
+) -> usize {
+    out.clear();
+    if !retired.is_empty() {
+        let first = y.saturating_sub(ScaledGlyph::MAX_SCALE - 1);
+        let start = retired.partition_point(|glyph| glyph.y < first);
+        out.extend(
+            retired[start..]
+                .iter()
+                .copied()
+                .take_while(|glyph| glyph.y <= y)
+                .filter(|glyph| glyph.rows().contains(&y))
+                .map(ScaledGlyph::columns),
+        );
     }
+    out.extend_from_slice(normal);
+    compact_spans(out, DAMAGE_GAP_MERGE_COLUMNS);
+    out.len()
 }
 
 #[derive(Default)]
@@ -994,22 +988,22 @@ fn draw_prepared(
     }
     let retained = &graphics.text.scaled;
     let scale_damage = &mut graphics.text.scaled_damage;
-    scale_damage.rows.clear();
     scale_damage.retired.clear();
-    if !full && text_changed && (!retained.is_empty() || !scaled.is_empty()) {
-        let mut spans = Vec::new();
-        scale_damage
-            .rows
-            .extend((0..usize::from(viewport.rows)).map(|y| {
-                let row = frame.rows.get(y);
-                let old = graphics.text.rows.get(y);
-                let changed = row != old;
-                spans.clear();
-                if changed {
-                    row_damage_spans(row, old, viewport.cols, &mut spans);
-                }
-                (changed, spans.clone())
-            }));
+    let row_count = usize::from(viewport.rows);
+    scale_damage.rows.truncate(row_count);
+    scale_damage
+        .rows
+        .resize_with(row_count, || (false, Vec::new()));
+    let cache_rows = !full && text_changed;
+    for y in 0..row_count {
+        let row = frame.rows.get(y);
+        let old = graphics.text.rows.get(y);
+        let (changed, spans) = &mut scale_damage.rows[y];
+        *changed = row != old;
+        spans.clear();
+        if cache_rows && *changed {
+            row_damage_spans(row, old, viewport.cols, spans);
+        }
     }
     if clear_uncertain {
         // A resize can reflow the old anchors. Erase the current grid before
@@ -1031,7 +1025,8 @@ fn draw_prepared(
     }
     let visible_rows = frame.rows.len().min(viewport.rows as usize);
     let mut previous_style: Option<&Style> = None;
-    let mut normal_spans = Vec::new();
+    let mut fallback_spans = Vec::new();
+    let full_span = [(0_u16, viewport.cols)];
     for y in 0..viewport.rows as usize {
         let row = frame.rows.get(y);
         let old = graphics.text.rows.get(y);
@@ -1040,16 +1035,26 @@ fn draw_prepared(
         if !full && !row_changed && scale_damage.retired.is_empty() {
             continue;
         }
-        if full {
-            normal_spans.clear();
-            normal_spans.push((0, viewport.cols));
+        let normal: &[DamageSpan] = if full {
+            &full_span
         } else if row_changed {
-            row_damage_spans(row, old, viewport.cols, &mut normal_spans);
+            if cache_rows && let Some((_, spans)) = cached {
+                spans
+            } else {
+                row_damage_spans(row, old, viewport.cols, &mut fallback_spans);
+                &fallback_spans
+            }
         } else {
-            normal_spans.clear();
-        }
+            &[]
+        };
+        let span_count = merge_damage_spans(
+            &mut scale_damage.spans,
+            &scale_damage.retired,
+            y as u16,
+            normal,
+        );
         let mut glyphs = row_glyphs(row, viewport.cols).peekable();
-        for (start, end) in scale_damage.spans(y as u16, &normal_spans) {
+        for &(start, end) in &scale_damage.spans[..span_count] {
             write!(out, "\x1b[{};{}H", y + 1, start + 1)?;
             let mut x = start;
             let mut hyperlink = None;

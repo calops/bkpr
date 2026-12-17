@@ -549,11 +549,11 @@ fn append_title(rows: &mut Vec<TextLine>, size: Size, title: &str) {
     }
 }
 
-/// Append pane borders for tiled windows whose perimeters share cells.
-/// Ordinary and focused borders use rounded corners, while focused panes
-/// color the full perimeter and own shared cells; hovered panes add passive
-/// heavy corner brackets. Rectangles must lie within `size`; bodies must not
-/// overlap.
+/// Append pane border glyph rows for tiled windows whose perimeters share cells.
+/// Ordinary and focused borders use rounded corners; focused panes own shared
+/// cells and hovered panes add passive heavy corner brackets. This function
+/// emits glyphs only; pair it with [`pane_theme_spans`] for semantic coloring.
+/// Rectangles must lie within `size`; bodies must not overlap.
 pub fn pane_border_rows(size: Size, panes: &[(Rect, PaneChrome)], out: &mut Vec<TextLine>) {
     let fits = |rect: &Rect| {
         rect.width >= 3

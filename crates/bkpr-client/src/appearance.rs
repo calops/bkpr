@@ -67,7 +67,7 @@ fn derive_inks(
         }
     }
     let inactive = styles[Role::Border as usize].foreground;
-    let ink = focus_ring_ink(evidence, background, inactive);
+    let ink = focus_ring_ink(evidence, background, None, inactive);
     let focused = &mut styles[Role::FocusedBorder as usize];
     focused.foreground = ink;
     focused.foreground_source = ColorSource::Rgb(ink);
@@ -83,12 +83,20 @@ const FOCUS_RING_ACCENT_PERCENT: u16 = 60;
 pub(crate) fn focus_ring_ink(
     evidence: &ColorProbe,
     background: [u8; 3],
+    exterior: Option<[u8; 3]>,
     inactive: [u8; 3],
 ) -> [u8; 3] {
     let fallback = evidence.foreground.unwrap_or(background);
     let accent = evidence.palette.get(&4).copied().unwrap_or(fallback);
     let subtle = blend(accent, background, FOCUS_RING_ACCENT_PERCENT);
-    inferred_face(subtle, &[background, inactive], Intent::FocusedInk)
+    let plain = [background, inactive];
+    let with_exterior = [background, exterior.unwrap_or(background), inactive];
+    let references: &[[u8; 3]] = if exterior.is_some() {
+        &with_exterior
+    } else {
+        &plain
+    };
+    inferred_face(subtle, references, Intent::FocusedInk)
 }
 
 fn markdown_ink(foreground: [u8; 3], background: [u8; 3], accent: [u8; 3]) -> [u8; 3] {
@@ -187,7 +195,7 @@ pub(crate) fn pane_emphasis_styles(
     use bkpr_tui_framework::decoration::DecorationKind;
     let styles = theme_styles(host);
     let inactive = styles.base[Role::Border as usize].foreground;
-    let focused = focus_ring_ink(host, pane.background, inactive);
+    let focused = focus_ring_ink(host, pane.surface, Some(pane.background), inactive);
     let hovered = styles.base[Role::HoverBorder as usize].foreground;
     let max = size.cell_width.saturating_mul(900).max(900);
     let focus_width = (size.cell_width.saturating_mul(360))
@@ -834,15 +842,56 @@ mod tests {
         let [focus_mark, hover_mark] = pane_emphasis_styles(&host, size, pane);
         let mark = focus_mark.mark.unwrap();
         assert_ne!(mark, accent);
+        let inactive = theme.style(Role::Border).foreground;
         assert_eq!(
             mark,
-            focus_ring_ink(&host, pane.background, theme.style(Role::Border).foreground)
+            focus_ring_ink(&host, pane.surface, Some(pane.background), inactive)
         );
+        let floor = Intent::FocusedInk.bounds().0;
+        for reference in [pane.surface, pane.background, inactive] {
+            assert!(Metric::OkLab.measure(mark, reference) >= floor);
+        }
         assert!(
-            Metric::OkLab.measure(mark, pane.background)
-                < Metric::OkLab.measure(accent, pane.background)
+            Metric::OkLab.measure(mark, pane.surface) < Metric::OkLab.measure(accent, pane.surface)
         );
         assert_ne!(mark, hover_mark.mark.unwrap());
+    }
+
+    #[test]
+    fn focused_ring_keeps_visibility_floor_for_missing_and_coincident_accents() {
+        let size = Size {
+            cols: 40,
+            rows: 10,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        let (floor, ceiling) = Intent::FocusedInk.bounds();
+        for accent in [None, Some([30, 30, 46]), Some([32, 31, 47])] {
+            let mut host = palette_probe([205, 214, 244], [30, 30, 46]);
+            if let Some(color) = accent {
+                host.palette.insert(4, color);
+            } else {
+                host.palette.remove(&4);
+            }
+            let mut theme = Theme::default();
+            update_theme(&mut theme, &host);
+            let inactive = theme.style(Role::Border).foreground;
+            let focused = theme.style(Role::FocusedBorder);
+            assert!(Metric::OkLab.measure(focused.foreground, focused.background) >= floor);
+            assert!(Metric::OkLab.measure(focused.foreground, focused.background) <= ceiling);
+            assert!(Metric::OkLab.measure(focused.foreground, inactive) >= floor);
+            let pane = decoration_styles(&host, size).unwrap()[0];
+            let [focus, hover] = pane_emphasis_styles(&host, size, pane);
+            let mark = focus.mark.unwrap();
+            for reference in [pane.surface, pane.background, inactive] {
+                assert!(
+                    Metric::OkLab.measure(mark, reference) >= floor,
+                    "{accent:?}"
+                );
+            }
+            assert!(Metric::OkLab.measure(mark, pane.surface) <= ceiling);
+            assert_ne!(mark, hover.mark.unwrap());
+        }
     }
 
     #[test]
@@ -1444,7 +1493,8 @@ mod tests {
                 focus.mark,
                 Some(focus_ring_ink(
                     &host,
-                    pane.background,
+                    pane.surface,
+                    Some(pane.background),
                     theme.style(Role::Border).foreground
                 ))
             );

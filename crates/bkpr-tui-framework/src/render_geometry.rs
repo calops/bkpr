@@ -3,7 +3,7 @@ use super::*;
 const MAX_RASTER_WORKING_BYTES: usize = 128 * 1024 * 1024;
 // Tagged Kitty 0.49.2 rejects uploaded image dimensions above 10000. Larger
 // visible projections are represented by bounded, phase-preserving tiles.
-pub(super) const MAX_TILE_DIMENSION: u32 = 10000;
+const MAX_TILE_DIMENSION: u32 = 10000;
 pub(crate) const MAX_IMAGES: usize = 1024;
 pub(crate) const MAX_PLACEMENTS: usize = 4096;
 
@@ -58,6 +58,15 @@ pub(super) struct Projection {
     pub placement_id: usize,
 }
 impl Projection {
+    pub(super) fn tile_grid(&self) -> (u32, u32) {
+        self.derived.map_or((1, 1), |key| {
+            (
+                key.visible.width.div_ceil(MAX_TILE_DIMENSION),
+                key.visible.height.div_ceil(MAX_TILE_DIMENSION),
+            )
+        })
+    }
+
     pub(super) fn pixel_bounds(&self, size: Size) -> Rect {
         let (width, height) = if let Some(key) = self.derived {
             (key.visible.width, key.visible.height)
@@ -296,12 +305,7 @@ pub(super) fn projected_placement_count(frame: &Frame, viewport: Size) -> usize 
             Ok(None) => continue,
             Err(_) => return usize::MAX,
         };
-        let (columns, rows) = projected.derived.map_or((1, 1), |key| {
-            (
-                key.visible.width.div_ceil(MAX_TILE_DIMENSION),
-                key.visible.height.div_ceil(MAX_TILE_DIMENSION),
-            )
-        });
+        let (columns, rows) = projected.tile_grid();
         let tiles = usize::try_from(columns)
             .unwrap_or(usize::MAX)
             .saturating_mul(usize::try_from(rows).unwrap_or(usize::MAX));
@@ -371,12 +375,7 @@ pub(super) fn prepare<'a>(frame: &'a Frame, viewport: Size) -> Result<Prepared<'
         let Some(projected) = project(p, frame.size, viewport, index + 1)? else {
             continue;
         };
-        let (columns, rows) = projected.derived.map_or((1, 1), |key| {
-            (
-                key.visible.width.div_ceil(MAX_TILE_DIMENSION),
-                key.visible.height.div_ceil(MAX_TILE_DIMENSION),
-            )
-        });
+        let (columns, rows) = projected.tile_grid();
         for tile_y in 0..rows {
             for tile_x in 0..columns {
                 let mut tile = projected;

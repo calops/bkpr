@@ -181,6 +181,10 @@ pub enum SurfaceContent<'a> {
     ),
     /// Image placements only; cells, cursor ownership and hit testing are ignored.
     Graphics,
+    /// Optional image placements whose loss may trigger a caller fallback
+    /// before displacing live pixel views or exceeding the composed resource
+    /// limit. Cells, cursor ownership and hit testing are ignored like `Graphics`.
+    OptionalGraphics,
 }
 /// View-local default and indexed colors, leaving explicit RGB colors unchanged.
 /// Missing palette entries fall back to the canonical frame palette.
@@ -255,7 +259,7 @@ impl<'a> Surface<'a> {
 
     fn cell_rect(&self) -> Option<Rect> {
         match self.content {
-            SurfaceContent::Graphics => None,
+            SurfaceContent::Graphics | SurfaceContent::OptionalGraphics => None,
             SurfaceContent::All
             | SurfaceContent::LivePixels(_)
             | SurfaceContent::AdaptivePopup { .. }
@@ -282,7 +286,9 @@ impl<'a> Surface<'a> {
     fn interactive(&self) -> bool {
         !matches!(
             self.content,
-            SurfaceContent::Graphics | SurfaceContent::Annotation(_)
+            SurfaceContent::Graphics
+                | SurfaceContent::OptionalGraphics
+                | SurfaceContent::Annotation(_)
         )
     }
 
@@ -638,7 +644,7 @@ fn clip_projections(
     for p in placements.drain(..) {
         clip_projection(p, cover, size, underlay, |fragment| output.push(fragment));
         if output.len() > geometry::MAX_PLACEMENTS {
-            bail!("composed projection limit");
+            return Err(super::SceneResourceLimit.into());
         }
     }
     *placements = output;
@@ -1541,6 +1547,8 @@ impl Renderer {
     /// offer falls back to double-size, then ordinary, when cells in the block
     /// are clipped, covered, selected, or have incompatible content or colors.
     /// A composed-placement overflow reports [`SCENE_RESOURCE_LIMIT_ERROR`] before output.
+    /// Optional graphics surfaces report [`SceneResourceLimit`] instead of
+    /// exceeding that budget or displacing live pixel views.
     pub fn render_with_cell_artwork(
         &mut self,
         out: &mut impl Write,
@@ -1639,6 +1647,7 @@ impl Renderer {
             derived: HashSet::new(),
             placements: Vec::new(),
         };
+        let mut optional_placements = false;
         let mut retained = HashSet::new();
         let mut alias = |id: &str, key| {
             let namespace = if self.scoped_surfaces.contains(id) {
@@ -1729,6 +1738,11 @@ impl Renderer {
                 continue;
             }
             let mut local = geometry::prepare(surface.frame, r.size(scene.size))?;
+            if matches!(surface.content, SurfaceContent::OptionalGraphics)
+                && !local.placements.is_empty()
+            {
+                optional_placements = true;
+            }
             if !local.placements.is_sorted_by_key(|p| p.z) {
                 local.placements.sort_by_key(|p| p.z);
             }
@@ -1769,6 +1783,13 @@ impl Renderer {
             offers.iter().map(|offer| offer.view.previous()).collect()
         };
         let choices = live_pixel_admission::select(&mut offers, &prior, available)?;
+        if optional_placements
+            && choices.iter().any(|(choice, _)| {
+                matches!(choice, Choice::Limit | Choice::Pending)
+            })
+        {
+            return Err(super::SceneResourceLimit.into());
+        }
         let mut publications = Vec::new();
         for (offer, (choice, pressure)) in offers.iter().zip(choices) {
             let index = offer.index;
@@ -1834,7 +1855,7 @@ impl Renderer {
         if prepared.images.len() > geometry::MAX_IMAGES
             || prepared.placements.len() > geometry::MAX_PLACEMENTS
         {
-            bail!("{}", super::SCENE_RESOURCE_LIMIT_ERROR);
+            return Err(super::SceneResourceLimit.into());
         }
         self.scaled.clear();
         if let Some(offer) = scaled.filter(|(_, glyphs)| !glyphs.is_empty())
@@ -2278,6 +2299,242 @@ mod scene_tests {
         assert!(!output.contains("MIDDLE"));
         assert!(output.contains('X'));
         assert!(output.contains('Y'));
+    }
+
+    #[test]
+    fn clipping_overflow_reports_resource_limit_before_output_and_plain_retry_succeeds() {
+        let size = Size {
+            cols: 10,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let image = Arc::new(Image {
+            id: 1,
+            generation: 1,
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba,
+            pixels: vec![8; 4 * 4 * 4],
+            source: None,
+        });
+        let placement = |id: u32| Placement {
+            image_id: 1,
+            generation: 1,
+            placement_id: id,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: u32::from(size.cols) * size.cell_width,
+            height: u32::from(size.rows) * size.cell_height,
+            source_x: 0,
+            source_y: 0,
+            source_width: 4,
+            source_height: 4,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        };
+        let mut base = blank(size);
+        base.images.push(Arc::clone(&image));
+        base.placements.extend((1..=1020).map(placement));
+        let mut optional = graphics_frame(size);
+        optional.images.push(Arc::clone(&image));
+        optional.placements.extend((2001..=2020).map(placement));
+        let popup_rect = Rect {
+            x: 2,
+            y: 1,
+            width: 6,
+            height: 2,
+        };
+        let popup = blank(popup_rect.size(size));
+        let surface = |id, frame, rect, content| Surface {
+            id,
+            frame,
+            rect,
+            palette: None,
+            content,
+            selection: &[],
+            search: &[],
+            focused: false,
+            faint: false,
+        };
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let mut out = Vec::new();
+        let overflowing = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, full, SurfaceContent::All),
+                surface("optional", &optional, full, SurfaceContent::OptionalGraphics),
+                surface("popup", &popup, popup_rect, SurfaceContent::Cells),
+            ],
+        };
+        let error = renderer
+            .render(&mut out, &overflowing, &host, &mut terminal)
+            .unwrap_err();
+        assert!(error.is::<SceneResourceLimit>(), "{error:?}");
+        assert!(out.is_empty());
+
+        let plain = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, full, SurfaceContent::All),
+                surface("popup", &popup, popup_rect, SurfaceContent::Cells),
+            ],
+        };
+        renderer
+            .render(&mut out, &plain, &host, &mut terminal)
+            .unwrap();
+    }
+
+    #[test]
+    fn optional_graphics_yield_to_live_pixels_before_the_scene_limit() {
+        let size = Size {
+            cols: 62,
+            rows: 2,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let base_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 5,
+            height: 2,
+        };
+        let live_rect = Rect {
+            x: 5,
+            y: 0,
+            width: 16,
+            height: 2,
+        };
+        let source = (
+            u32::from(live_rect.width) * size.cell_width,
+            u32::from(live_rect.height) * size.cell_height,
+        );
+        let fit = crate::pixel_view::Fit::new(source, live_rect.size(size)).unwrap();
+        let mut view = crate::pixel_view::View::new(fit);
+        let baseline = crate::pixel_view::TileDamage::new(fit)
+            .rasterize(
+                &vec![255; (source.0 * source.1 * 4) as usize],
+                PixelFormat::Rgba,
+                1,
+            )
+            .unwrap()
+            .expect("baseline pixels");
+        view.apply(baseline, &mut Vec::new());
+        let live_cost = view.retained_budget().1;
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let id = std::str::from_utf8(&query)
+            .unwrap()
+            .split("i=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        let live_surface = || view.surface("live", live_rect, size, &host).unwrap();
+        let image = Arc::new(Image {
+            id: 1,
+            generation: 1,
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgba,
+            pixels: vec![8, 24, 48, 255],
+            source: None,
+        });
+        let mut base = blank(base_rect.size(size));
+        base.images.push(Arc::clone(&image));
+        let count = geometry::MAX_PLACEMENTS - live_cost;
+        base.placements.extend((1..=count as u32).map(|id| Placement {
+            image_id: 1,
+            generation: 1,
+            placement_id: id,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 1,
+            height: 1,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        }));
+        let mut optional = graphics_frame(size);
+        optional.images.push(Arc::clone(&image));
+        optional.placements.extend((3001..=3002).map(|id| Placement {
+            image_id: 1,
+            generation: 1,
+            placement_id: id,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 1,
+            height: 1,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        }));
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let surface = |id, frame, rect, content| Surface {
+            id,
+            frame,
+            rect,
+            palette: None,
+            content,
+            selection: &[],
+            search: &[],
+            focused: false,
+            faint: false,
+        };
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let mut out = Vec::new();
+        let blocked = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, base_rect, SurfaceContent::All),
+                live_surface(),
+                surface("optional", &optional, full, SurfaceContent::OptionalGraphics),
+            ],
+        };
+        let error = renderer
+            .render(&mut out, &blocked, &host, &mut terminal)
+            .unwrap_err();
+        assert!(error.is::<SceneResourceLimit>(), "{error:?}");
+        assert!(out.is_empty());
+        let plain = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, base_rect, SurfaceContent::All),
+                live_surface(),
+            ],
+        };
+        renderer
+            .render(&mut out, &plain, &host, &mut terminal)
+            .unwrap();
+        assert!(renderer.pixel_view_presented(1));
     }
 
     #[test]
