@@ -57,12 +57,12 @@ fn derive_inks(
         }
     }
     if evidence.truecolor && evidence.background.is_some() {
-        for (role, index, tint) in [
-            (Role::MarkdownHeading, 4, 50),
-            (Role::MarkdownStrong, 5, 35),
+        for (role, index, tints) in [
+            (Role::MarkdownHeading, 4, &[50, 25][..]),
+            (Role::MarkdownStrong, 5, &[60, 45, 35, 25, 17][..]),
         ] {
             if let Some(&accent) = evidence.palette.get(&index) {
-                let color = markdown_ink(foreground, background, accent, tint);
+                let color = markdown_ink(foreground, background, accent, tints);
                 let style = &mut styles[role as usize];
                 style.foreground = color;
                 style.foreground_source = ColorSource::Rgb(color);
@@ -77,10 +77,17 @@ fn derive_inks(
     focused.foreground_source = ColorSource::Rgb(ink);
 }
 
-fn markdown_ink(foreground: [u8; 3], background: [u8; 3], accent: [u8; 3], tint: u16) -> [u8; 3] {
+fn markdown_ink(
+    foreground: [u8; 3],
+    background: [u8; 3],
+    accent: [u8; 3],
+    tints: &[u16],
+) -> [u8; 3] {
     let contrast = |color| Metric::Contrast.measure(color, background);
-    [tint, tint / 2, 0]
-        .into_iter()
+    tints
+        .iter()
+        .copied()
+        .chain([0])
         .map(|amount| blend(accent, foreground, amount))
         .find(|&color| contrast(color) >= 4.5)
         .unwrap_or_else(|| {
@@ -1244,7 +1251,8 @@ mod tests {
             });
             if expect_tint {
                 assert_ne!(inks[0], inks[1]);
-                assert!(!inks.contains(&foreground));
+                assert_ne!(inks[0], foreground);
+                assert!(Metric::OkLab.measure(inks[1], foreground) > 0.04);
             }
 
             probe.truecolor = false;
