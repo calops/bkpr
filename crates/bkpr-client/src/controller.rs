@@ -1139,6 +1139,41 @@ fn line(
         selected,
     )
 }
+/// Resolve the shared focus and hover precedence for one pane.
+pub(crate) fn pane_chrome(
+    pane_id: Option<&str>,
+    focused: Option<&str>,
+    hovered: Option<&str>,
+) -> bkpr_tui_framework::window::PaneChrome {
+    use bkpr_tui_framework::window::PaneChrome;
+    if pane_id.is_none_or(|id| focused == Some(id)) {
+        PaneChrome::Focused
+    } else if pane_id.is_some_and(|id| hovered == Some(id)) {
+        PaneChrome::Hovered
+    } else {
+        PaneChrome::Normal
+    }
+}
+
+/// Resolve a pointer-hovered sidebar target to a visible pane of the active owner.
+pub(crate) fn hovered_visible_pane<'a>(
+    target: Option<&'a crate::tree::Target>,
+    active: crate::tree::Owner,
+    rects: &[(String, Rect)],
+) -> Option<&'a str> {
+    let target = target?;
+    if target.owner != active {
+        return None;
+    }
+    let crate::tree::Node::Native(SidebarTarget::Pane { pane, .. }) = &target.node else {
+        return None;
+    };
+    rects
+        .iter()
+        .any(|(id, _)| id == pane)
+        .then_some(pane.as_str())
+}
+
 pub(crate) fn tree_popup_target(
     tree: &crate::tree::Tree,
     blocked: bool,
@@ -1176,14 +1211,32 @@ pub struct ChromeContext<'a> {
     pub pane_graphics: &'a [Rect],
     /// Rows from the passive guide's top through the sidebar's bottom.
     pub guide_rows: u16,
+    /// Pointer-hovered visible pane identity, if any.
+    pub hovered_pane: Option<&'a str>,
 }
 
 impl ChromeContext<'_> {
-    fn pane_frames(&self) -> impl Iterator<Item = (Rect, bool)> + Clone {
+    pub(crate) fn pane_frames(
+        &self,
+    ) -> impl Iterator<Item = (Option<&str>, Rect, bkpr_tui_framework::window::PaneChrome)> + Clone + '_
+    {
         self.rects
             .iter()
-            .map(|(id, rect)| (*rect, self.state.focused.as_ref() == Some(id)))
-            .chain(self.chat_frame.map(|rect| (rect, true)))
+            .map(|(id, rect)| {
+                let chrome = pane_chrome(
+                    Some(id.as_str()),
+                    self.state.focused.as_deref(),
+                    self.hovered_pane,
+                );
+                (Some(id.as_str()), *rect, chrome)
+            })
+            .chain(self.chat_frame.map(|rect| {
+                (
+                    None,
+                    rect,
+                    pane_chrome(None, self.state.focused.as_deref(), self.hovered_pane),
+                )
+            }))
     }
 }
 
@@ -1748,19 +1801,12 @@ fn render_chrome(
             hit(target.node.clone(), target.owner, row);
         }
     }
-    let mut inactive = Vec::new();
-    let mut active = None;
-    for (rect, focused) in context.pane_frames() {
-        if pane_graphics.contains(&rect) {
-            continue;
-        }
-        if focused {
-            active = Some(rect);
-        } else {
-            inactive.push(rect);
-        }
-    }
-    bkpr_tui_framework::window::tiled_border_rows(size, &inactive, active, &mut lines);
+    let borders: Vec<_> = context
+        .pane_frames()
+        .filter(|(_, rect, _)| !pane_graphics.contains(rect))
+        .map(|(_, rect, chrome)| (rect, chrome))
+        .collect();
+    bkpr_tui_framework::window::pane_border_rows(size, &borders, &mut lines);
     if let Some((rect, label)) = zoom_label(state, rects, pane_graphics) {
         lines.push((rect, label.to_owned(), false));
     }
@@ -1788,6 +1834,7 @@ pub(crate) fn theme_tree_chrome(
         rects,
         pane_graphics,
         guide_rows,
+        hovered_pane,
         ..
     } = context;
     fn activity_role(status: &ProgramStatus) -> Role {
@@ -2134,40 +2181,40 @@ pub(crate) fn theme_tree_chrome(
         }
     }
     let sidebar = rows.area;
-    let frames = context.pane_frames();
-    for (rect, focused) in frames
-        .clone()
-        .filter(|(_, focused)| !focused)
-        .chain(frames.filter(|(_, focused)| *focused))
-    {
-        if pane_graphics.contains(&rect) {
-            // Main's decorate_characters fills rich frame cells with the
-            // original pane background. The atlas paints the opaque matte
-            // outside its opening; its transparent interior must see normal
-            // pane color, including the opened half of horizontal gutters.
-            spans.push(RoleSpan {
-                rect,
-                role: Role::Panel,
-            });
-            continue;
-        }
-        if rect.width >= 3 && rect.height >= 3 {
-            spans.extend(
-                bkpr_tui_framework::window::theme_spans(rect.size(size))
-                    .into_iter()
-                    .map(|span| RoleSpan {
-                        rect: Rect {
-                            x: rect.x + span.rect.x,
-                            y: rect.y + span.rect.y,
-                            ..span.rect
-                        },
-                        role: if span.role == Role::Border && focused {
-                            Role::FocusedBorder
-                        } else {
-                            span.role
-                        },
-                    }),
-            );
+    for pane_chrome in [
+        bkpr_tui_framework::window::PaneChrome::Normal,
+        bkpr_tui_framework::window::PaneChrome::Hovered,
+        bkpr_tui_framework::window::PaneChrome::Focused,
+    ] {
+        for (_, rect, chrome) in context
+            .pane_frames()
+            .filter(|(_, _, chrome)| *chrome == pane_chrome)
+        {
+            if pane_graphics.contains(&rect) {
+                // Main's decorate_characters fills rich frame cells with the
+                // original pane background. The atlas paints the opaque matte
+                // outside its opening; its transparent interior must see normal
+                // pane color, including the opened half of horizontal gutters.
+                spans.push(RoleSpan {
+                    rect,
+                    role: Role::Panel,
+                });
+                continue;
+            }
+            if rect.width >= 3 && rect.height >= 3 {
+                spans.extend(
+                    bkpr_tui_framework::window::pane_theme_spans(rect.size(size), chrome)
+                        .into_iter()
+                        .map(|span| RoleSpan {
+                            rect: Rect {
+                                x: rect.x + span.rect.x,
+                                y: rect.y + span.rect.y,
+                                ..span.rect
+                            },
+                            role: span.role,
+                        }),
+                );
+            }
         }
     }
     if let Some((rect, _)) = zoom_label(state, rects, pane_graphics) {
@@ -2204,31 +2251,44 @@ pub(crate) fn theme_tree_chrome(
         let Some(session) = tree.session(entry.owner) else {
             continue;
         };
+        let hover_bar =
+            hovered_pane.is_some() && entry.target.is_some() && entry.target == tree.hover;
         // A rich attached popup owns its rounded item outline. Do not
         // extend its flat plate into the sidebar's exterior padding.
-        if !pane_graphics.is_empty() && highlighted {
-            continue;
+        let rich_popup = !pane_graphics.is_empty() && highlighted;
+        if !rich_popup {
+            let background = if highlighted {
+                tree_popup.map(|(_, background)| background)
+            } else if selected_tree_row(entry, tree, session, active) {
+                Some(theme.background(Role::Base, true))
+            } else if entry.target.is_some() && entry.target == tree.hover {
+                Some(theme.background(Role::Hover, false))
+            } else {
+                None
+            };
+            if let Some(background) = background {
+                backgrounds.push(BackgroundSpan {
+                    rect: Rect {
+                        x: sidebar.x,
+                        y: bounds.y,
+                        width: sidebar
+                            .width
+                            .saturating_add(u16::from(sidebar.width < size.cols)),
+                        height: 1,
+                    },
+                    background,
+                });
+            }
         }
-        let background = if highlighted {
-            tree_popup.map(|(_, background)| background)
-        } else if selected_tree_row(entry, tree, session, active) {
-            Some(theme.background(Role::Base, true))
-        } else if entry.target.is_some() && entry.target == tree.hover {
-            Some(theme.background(Role::Hover, false))
-        } else {
-            None
-        };
-        if let Some(background) = background {
+        if hover_bar {
             backgrounds.push(BackgroundSpan {
                 rect: Rect {
                     x: sidebar.x,
                     y: bounds.y,
-                    width: sidebar
-                        .width
-                        .saturating_add(u16::from(sidebar.width < size.cols)),
+                    width: 1,
                     height: 1,
                 },
-                background,
+                background: theme.ink(Role::HoverBorder, false),
             });
         }
     }
@@ -2274,7 +2334,13 @@ mod tests {
                 chat_frame: None,
                 pane_graphics: self.pane_graphics,
                 guide_rows: self.guide_rows,
+                hovered_pane: None,
             }
+        }
+        fn native_with_hovered(self, hovered_pane: Option<&'a str>) -> ChromeContext<'a> {
+            let mut context = self.native();
+            context.hovered_pane = hovered_pane;
+            context
         }
     }
     const FIXTURE_OWNER: crate::tree::Owner = crate::tree::Owner {
@@ -2482,6 +2548,7 @@ mod tests {
                     chat_frame,
                     pane_graphics,
                     guide_rows: 0,
+                    hovered_pane: None,
                 },
                 tree: &tree,
                 active: FIXTURE_OWNER,
@@ -2541,6 +2608,7 @@ mod tests {
                     chat_frame: None,
                     pane_graphics: &[],
                     guide_rows: 0,
+                    hovered_pane: None,
                 },
                 tree: &tree,
                 active,
@@ -2601,6 +2669,7 @@ mod tests {
                     chat_frame: None,
                     pane_graphics: &[],
                     guide_rows: 0,
+                    hovered_pane: None,
                 },
                 tree: &tree,
                 active: first,
@@ -2648,6 +2717,7 @@ mod tests {
                     chat_frame: None,
                     pane_graphics: &[],
                     guide_rows: 0,
+                    hovered_pane: None,
                 },
                 tree: &tree,
                 active: first,
@@ -2738,6 +2808,7 @@ mod tests {
                         chat_frame: None,
                         pane_graphics: &[],
                         guide_rows,
+                        hovered_pane: None,
                     },
                     tree: &tree,
                     active: FIXTURE_OWNER,
@@ -5361,5 +5432,386 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!(label_row(&unzoomed), "──────");
+    }
+
+    type HoverFixture = (
+        Controller,
+        RegistrySnapshot,
+        Vec<(String, Rect)>,
+        std::collections::HashMap<String, PaneSnapshot>,
+    );
+
+    fn hover_fixture() -> HoverFixture {
+        let (mut pane_a, snapshot_a) = capture_fixture();
+        pane_a.id = "pane-a".into();
+        pane_a.title = "pane-a".into();
+        pane_a.workspace_id = Some("work".into());
+        pane_a.window_id = Some("work-window".into());
+        let mut pane_b = pane_a.clone();
+        pane_b.id = "pane-b".into();
+        pane_b.title = "pane-b".into();
+        let mut snapshot_b = snapshot_a.clone();
+        snapshot_b.pane_id = "pane-b".into();
+        let mut registry = capture_registry(&pane_a);
+        registry.revision = 2;
+        registry.panes.push(pane_b.clone());
+        registry.workspaces[0].windows[0].layout = Some(LayoutNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(leaf("pane-a")),
+            second: Box::new(leaf("pane-b")),
+        });
+        let mut state = Controller::new(&registry);
+        state.focused = Some("pane-a".into());
+        state.workspace = Some("work".into());
+        state.window = Some("work-window".into());
+        let size = capture_surface().frame.size;
+        let (_, body) = screen_geometry(size, None);
+        let rects = vec![
+            (
+                "pane-a".into(),
+                Rect {
+                    x: body.x,
+                    y: body.y,
+                    width: 30,
+                    height: 8,
+                },
+            ),
+            (
+                "pane-b".into(),
+                Rect {
+                    x: body.x + 29,
+                    y: body.y,
+                    width: 30,
+                    height: 8,
+                },
+            ),
+        ];
+        let snapshots = std::collections::HashMap::from([
+            ("pane-a".into(), snapshot_a),
+            ("pane-b".into(), snapshot_b),
+        ]);
+        (state, registry, rects, snapshots)
+    }
+
+    #[test]
+    fn hovered_visible_pane_requires_active_owner_pane_target_and_visible_rect() {
+        let active = FIXTURE_OWNER;
+        let rects = vec![(
+            "pane-b".to_owned(),
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        )];
+        let pane_target = crate::tree::Target {
+            owner: active,
+            node: crate::tree::Node::Native(SidebarTarget::Pane {
+                workspace: "work".into(),
+                pane: "pane-b".into(),
+            }),
+        };
+        assert_eq!(
+            hovered_visible_pane(Some(&pane_target), active, &rects),
+            Some("pane-b")
+        );
+        let hidden = crate::tree::Target {
+            owner: active,
+            node: crate::tree::Node::Native(SidebarTarget::Pane {
+                workspace: "work".into(),
+                pane: "pane-c".into(),
+            }),
+        };
+        assert_eq!(hovered_visible_pane(Some(&hidden), active, &rects), None);
+        let other_workspace = crate::tree::Target {
+            owner: active,
+            node: crate::tree::Node::Native(SidebarTarget::Pane {
+                workspace: "other".into(),
+                pane: "pane-c".into(),
+            }),
+        };
+        assert_eq!(
+            hovered_visible_pane(Some(&other_workspace), active, &rects),
+            None
+        );
+        let workspace = crate::tree::Target {
+            owner: active,
+            node: crate::tree::Node::Native(SidebarTarget::Workspace("work".into())),
+        };
+        assert_eq!(hovered_visible_pane(Some(&workspace), active, &rects), None);
+        let window = crate::tree::Target {
+            owner: active,
+            node: crate::tree::Node::Native(SidebarTarget::Window {
+                workspace: "work".into(),
+                window: "work-window".into(),
+            }),
+        };
+        assert_eq!(hovered_visible_pane(Some(&window), active, &rects), None);
+        let foreign = crate::tree::Target {
+            owner: crate::tree::Owner {
+                slot: 1,
+                generation: active.generation,
+            },
+            node: pane_target.node.clone(),
+        };
+        assert_eq!(hovered_visible_pane(Some(&foreign), active, &rects), None);
+        assert_eq!(hovered_visible_pane(None, active, &rects), None);
+    }
+
+    #[test]
+    fn pane_frame_state_prefers_focus_over_hover() {
+        use bkpr_tui_framework::window::PaneChrome;
+        let (mut state, registry, rects, _) = hover_fixture();
+        let size = capture_surface().frame.size;
+        let states = |state: &Controller, hovered: Option<&str>| {
+            let fixture = FixtureChrome {
+                size,
+                state,
+                registry: &registry,
+                rects: &rects,
+                pane_graphics: &[],
+                guide_rows: 0,
+                sidebar_popup: None,
+            };
+            let context = fixture.native_with_hovered(hovered);
+            context
+                .pane_frames()
+                .map(|(_, _, chrome)| chrome)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            states(&state, Some("pane-b")),
+            vec![PaneChrome::Focused, PaneChrome::Hovered]
+        );
+        assert_eq!(
+            states(&state, Some("pane-a")),
+            vec![PaneChrome::Focused, PaneChrome::Normal]
+        );
+        state.focused = Some("pane-b".into());
+        assert_eq!(
+            states(&state, Some("pane-b")),
+            vec![PaneChrome::Normal, PaneChrome::Focused]
+        );
+    }
+
+    #[test]
+    fn plain_pane_hover_marks_corners_links_sidebar_row_and_coexists_with_popup() {
+        let (mut state, registry, rects, snapshots) = hover_fixture();
+        let size = capture_surface().frame.size;
+        let target_b = SidebarTarget::Pane {
+            workspace: "work".into(),
+            pane: "pane-b".into(),
+        };
+        state.sidebar.hover = Some(target_b.clone());
+        let fixture = FixtureChrome {
+            size,
+            state: &state,
+            registry: &registry,
+            rects: &rects,
+            pane_graphics: &[],
+            guide_rows: 0,
+            sidebar_popup: None,
+        };
+        let tree = fixture_tree(&fixture, |_| None, |id| snapshots.get(id), |_| None);
+        let mut host = bkpr_tui_framework::ColorProbe {
+            truecolor: true,
+            foreground: Some([220; 3]),
+            background: Some([20; 3]),
+            ..Default::default()
+        };
+        host.palette.insert(4, [70, 120, 220]);
+        host.palette.insert(6, [65, 190, 195]);
+        let mut theme = Theme::default();
+        crate::appearance::update_theme(&mut theme, &host);
+        let hover_ink = theme.ink(Role::HoverBorder, false);
+        let focus_ink = theme.ink(Role::FocusedBorder, false);
+        let border_ink = theme.ink(Role::Border, false);
+        let (&a, &b) = (&rects[0].1, &rects[1].1);
+        let cell = |surface: &UiSurface, x: u16, y: u16| {
+            let cell = &surface.frame.rows[usize::from(y)].cells[usize::from(x)];
+            (cell.text.to_string(), cell.style.foreground_source)
+        };
+        let mut surface = capture_surface();
+        let mut projects = Vec::new();
+        let mut titles = Vec::new();
+        let idle_hits = tree_chrome(
+            &mut surface,
+            TreeChromeContext {
+                native: fixture.native_with_hovered(None),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: None,
+            },
+            &mut projects,
+            &mut titles,
+        );
+        let idle_cursor = surface.frame.cursor.clone();
+        let hovered_hits = tree_chrome(
+            &mut surface,
+            TreeChromeContext {
+                native: fixture.native_with_hovered(Some("pane-b")),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: None,
+            },
+            &mut projects,
+            &mut titles,
+        );
+        assert_eq!(hovered_hits, idle_hits, "hover must not change hit rows");
+        assert_eq!(
+            surface.frame.cursor, idle_cursor,
+            "hover must not move the logical cursor"
+        );
+        let mut foregrounds = Vec::new();
+        let mut guides = GuideProjection::default();
+        theme_tree_chrome(
+            &mut surface,
+            &theme,
+            TreeChromeContext {
+                native: fixture.native_with_hovered(Some("pane-b")),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: None,
+            },
+            &ProjectPalette::default(),
+            &projects,
+            (&mut foregrounds, &mut guides),
+        );
+        assert_eq!(
+            cell(&surface, b.x + b.width - 1, b.y),
+            ("┓".into(), hover_ink)
+        );
+        assert_eq!(cell(&surface, b.x + 5, b.y), ("─".into(), border_ink));
+        assert_eq!(cell(&surface, a.x, a.y), ("╭".into(), focus_ink));
+        let row = hovered_hits
+            .iter()
+            .find(|(target, _)| {
+                matches!(
+                    &target.node,
+                    crate::tree::Node::Native(SidebarTarget::Pane { pane, .. }) if pane == "pane-b"
+                )
+            })
+            .expect("pane-b sidebar row")
+            .1;
+        assert_eq!(
+            surface.frame.rows[usize::from(row)].cells[0]
+                .style
+                .background_source,
+            hover_ink
+        );
+        let popup_target = crate::tree::Target {
+            owner: FIXTURE_OWNER,
+            node: crate::tree::Node::Native(target_b.clone()),
+        };
+        let mut surface = capture_surface();
+        tree_chrome(
+            &mut surface,
+            TreeChromeContext {
+                native: fixture.native_with_hovered(Some("pane-b")),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: Some((&popup_target, ColorSource::Rgb([3, 4, 5]))),
+            },
+            &mut projects,
+            &mut titles,
+        );
+        theme_tree_chrome(
+            &mut surface,
+            &theme,
+            TreeChromeContext {
+                native: fixture.native_with_hovered(Some("pane-b")),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: Some((&popup_target, ColorSource::Rgb([3, 4, 5]))),
+            },
+            &ProjectPalette::default(),
+            &projects,
+            (&mut foregrounds, &mut guides),
+        );
+        assert_eq!(cell(&surface, b.x + b.width - 1, b.y).1, hover_ink);
+        assert_eq!(
+            surface.frame.rows[usize::from(row)].cells[0]
+                .style
+                .background_source,
+            hover_ink
+        );
+        let pane_graphics = [b];
+        let rich_fixture = FixtureChrome {
+            size,
+            state: &state,
+            registry: &registry,
+            rects: &rects,
+            pane_graphics: &pane_graphics,
+            guide_rows: 0,
+            sidebar_popup: None,
+        };
+        let mut rich_surface = capture_surface();
+        tree_chrome(
+            &mut rich_surface,
+            TreeChromeContext {
+                native: rich_fixture.native_with_hovered(Some("pane-b")),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: Some((&popup_target, ColorSource::Rgb([3, 4, 5]))),
+            },
+            &mut projects,
+            &mut titles,
+        );
+        theme_tree_chrome(
+            &mut rich_surface,
+            &theme,
+            TreeChromeContext {
+                native: rich_fixture.native_with_hovered(Some("pane-b")),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: Some((&popup_target, ColorSource::Rgb([3, 4, 5]))),
+            },
+            &ProjectPalette::default(),
+            &projects,
+            (&mut foregrounds, &mut guides),
+        );
+        assert_eq!(
+            rich_surface.frame.rows[usize::from(row)].cells[0]
+                .style
+                .background_source,
+            hover_ink
+        );
+        let mut surface = capture_surface();
+        tree_chrome(
+            &mut surface,
+            TreeChromeContext {
+                native: fixture.native_with_hovered(None),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: None,
+            },
+            &mut projects,
+            &mut titles,
+        );
+        theme_tree_chrome(
+            &mut surface,
+            &theme,
+            TreeChromeContext {
+                native: fixture.native_with_hovered(None),
+                tree: &tree,
+                active: FIXTURE_OWNER,
+                popup: None,
+            },
+            &ProjectPalette::default(),
+            &projects,
+            (&mut foregrounds, &mut guides),
+        );
+        assert_eq!(
+            cell(&surface, b.x + b.width - 1, b.y),
+            ("╮".into(), border_ink)
+        );
+        assert_ne!(
+            surface.frame.rows[usize::from(row)].cells[0]
+                .style
+                .background_source,
+            hover_ink
+        );
     }
 }

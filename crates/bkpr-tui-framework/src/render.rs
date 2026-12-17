@@ -50,11 +50,37 @@ const MAX_CACHED_PROJECTIONS: usize = 512;
 const MAX_CACHED_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum canonical image bytes admitted by one composed graphics frame surface.
 pub const MAX_IMAGE_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum distinct images admitted across one composed scene.
+pub const MAX_SCENE_IMAGES: usize = geometry::MAX_IMAGES;
+/// Maximum image placements admitted across one composed scene.
+pub const MAX_SCENE_PLACEMENTS: usize = geometry::MAX_PLACEMENTS;
+/// Error text reported when a composed scene exceeds the resource limit.
+pub const SCENE_RESOURCE_LIMIT_ERROR: &str = "composed scene resource limit";
+
+/// Recoverable composed-scene image or placement exhaustion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneResourceLimit;
+
+impl std::fmt::Display for SceneResourceLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(SCENE_RESOURCE_LIMIT_ERROR)
+    }
+}
+
+impl std::error::Error for SceneResourceLimit {}
+
+/// Estimate the pre-occlusion placements a frame projects into `viewport`.
+///
+/// Follows the renderer's host cell scaling and tile splitting. Later opaque
+/// UI surfaces may clip projections into additional fragments after this
+/// estimate; composition fallback handles that final limit.
+pub fn placement_budget(frame: &Frame, viewport: Size) -> usize {
+    geometry::projected_placement_count(frame, viewport)
+}
 
 struct ProjectionResource {
     id: u32,
     rgba_bytes: usize,
-    placed: bool,
 }
 
 struct GraphicsState {
@@ -648,10 +674,36 @@ fn row_glyphs(row: Option<&Row>, cols: u16) -> impl Iterator<Item = (u16, u16, &
         .flatten()
 }
 
-fn row_damage(row: Option<&Row>, previous: Option<&Row>, cols: u16) -> Option<(u16, u16)> {
+type DamageSpan = (u16, u16);
+const DAMAGE_GAP_MERGE_COLUMNS: u16 = 4;
+
+fn compact_spans(spans: &mut Vec<DamageSpan>, gap: u16) {
+    if spans.is_empty() {
+        return;
+    }
+    spans.sort_unstable();
+    let mut write = 0;
+    for read in 0..spans.len() {
+        let (left, right) = spans[read];
+        if write > 0 && left <= spans[write - 1].1.saturating_add(gap) {
+            spans[write - 1].1 = spans[write - 1].1.max(right);
+        } else {
+            spans[write] = (left, right);
+            write += 1;
+        }
+    }
+    spans.truncate(write);
+}
+
+fn row_damage_spans(
+    row: Option<&Row>,
+    previous: Option<&Row>,
+    cols: u16,
+    out: &mut Vec<DamageSpan>,
+) {
+    out.clear();
     let mut current = row_glyphs(row, cols).peekable();
     let mut old = row_glyphs(previous, cols).peekable();
-    let (mut start, mut end) = (cols, 0);
     loop {
         let a = current.peek().copied();
         let b = old.peek().copied();
@@ -660,12 +712,11 @@ fn row_damage(row: Option<&Row>, previous: Option<&Row>, cols: u16) -> Option<(u
         }
         if a != b {
             for (left, right, _) in a.into_iter().chain(b) {
-                start = start.min(left);
-                end = end.max(right);
+                if left < right {
+                    out.push((left, right));
+                }
             }
         }
-        // Walk both rows in physical-column order. Comparing complete glyph
-        // extents expands damage across either side of a wide/narrow change.
         if a.is_some_and(|(_, right, _)| b.is_none_or(|(_, old_right, _)| right <= old_right)) {
             current.next();
         }
@@ -673,14 +724,12 @@ fn row_damage(row: Option<&Row>, previous: Option<&Row>, cols: u16) -> Option<(u
             old.next();
         }
     }
-    (start < end).then_some((start, end))
+    compact_spans(out, 0);
 }
-
-type DamageSpan = (u16, u16);
 
 #[derive(Default)]
 struct ScaledDamage {
-    rows: Vec<(bool, Option<DamageSpan>)>,
+    rows: Vec<(bool, Vec<DamageSpan>)>,
     retired: Vec<ScaledGlyph>,
     spans: Vec<DamageSpan>,
 }
@@ -689,52 +738,89 @@ impl ScaledDamage {
     fn needs_paint(&self, glyph: ScaledGlyph, other: &[ScaledGlyph]) -> bool {
         let (left, right) = glyph.columns();
         glyph.rows().any(|y| {
-            self.rows
-                .get(usize::from(y))
-                .and_then(|&(_, span)| span)
-                .is_some_and(|(start, end)| left < end && right > start)
+            self.rows.get(usize::from(y)).is_some_and(|(_, spans)| {
+                spans
+                    .iter()
+                    .any(|&(start, end)| left < end && right > start)
+            })
         }) || other
             .binary_search_by_key(&glyph.position(), |other| other.position())
             .map(|index| other[index])
             != Ok(glyph)
     }
+}
 
-    fn spans(
-        &mut self,
-        y: u16,
-        mut normal: Option<DamageSpan>,
-    ) -> impl Iterator<Item = DamageSpan> + '_ {
-        self.spans.clear();
-        if !self.retired.is_empty() {
-            let first = y.saturating_sub(ScaledGlyph::MAX_SCALE - 1);
-            let start = self.retired.partition_point(|glyph| glyph.y < first);
-            self.spans.extend(
-                self.retired[start..]
-                    .iter()
-                    .copied()
-                    .take_while(|glyph| glyph.y <= y)
-                    .filter(|glyph| glyph.rows().contains(&y))
-                    .map(ScaledGlyph::columns),
-            );
+fn merge_damage_spans(
+    out: &mut Vec<DamageSpan>,
+    retired: &[ScaledGlyph],
+    y: u16,
+    normal: &[DamageSpan],
+) -> usize {
+    out.clear();
+    if !retired.is_empty() {
+        let first = y.saturating_sub(ScaledGlyph::MAX_SCALE - 1);
+        let start = retired.partition_point(|glyph| glyph.y < first);
+        out.extend(
+            retired[start..]
+                .iter()
+                .copied()
+                .take_while(|glyph| glyph.y <= y)
+                .filter(|glyph| glyph.rows().contains(&y))
+                .map(ScaledGlyph::columns),
+        );
+    }
+    out.extend_from_slice(normal);
+    compact_spans(out, DAMAGE_GAP_MERGE_COLUMNS);
+    out.len()
+}
+
+#[derive(Default)]
+enum KeptIds {
+    #[default]
+    None,
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl KeptIds {
+    fn push(&mut self, id: usize) {
+        match self {
+            Self::None => *self = Self::One(id),
+            Self::One(first) => *self = Self::Many(vec![*first, id]),
+            Self::Many(ids) => ids.push(id),
         }
-        if !self.spans.is_empty() {
-            // A wide glyph newly crossing a retired edge is already part of
-            // normal damage: the previous complete fallback had no such glyph.
-            self.spans.extend(normal.take());
-            self.spans.sort_unstable();
-        }
-        let mut spans = self.spans.iter().copied().peekable();
-        normal.into_iter().chain(std::iter::from_fn(move || {
-            let (left, mut right) = spans.next()?;
-            while let Some(&(start, end)) = spans.peek() {
-                if start > right {
-                    break;
-                }
-                right = right.max(end);
-                spans.next();
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        match self {
+            Self::One(id) => {
+                let id = *id;
+                *self = Self::None;
+                Some(id)
             }
-            Some((left, right))
-        }))
+            Self::Many(ids) => {
+                let id = ids.pop();
+                if ids.is_empty() {
+                    *self = Self::None;
+                }
+                id
+            }
+            Self::None => None,
+        }
+    }
+}
+
+fn placement_key(projection: &geometry::Projection) -> geometry::Projection {
+    let mut key = *projection;
+    key.placement_id = 0;
+    key
+}
+
+fn projection_resource(graphics: &GraphicsState, projection: &geometry::Projection) -> Option<u32> {
+    if let Some(key) = projection.derived {
+        graphics.derived_ids.get(&key).map(|resource| resource.id)
+    } else {
+        graphics.image_ids.get(&projection.image).copied()
     }
 }
 
@@ -745,7 +831,7 @@ fn draw_prepared(
     chrome: &str,
     host: &ColorProbe,
     target: PhysicalTarget<'_>,
-    prepared: geometry::Prepared<'_>,
+    mut prepared: geometry::Prepared<'_>,
 ) -> Result<()> {
     let PhysicalTarget {
         graphics,
@@ -793,7 +879,12 @@ fn draw_prepared(
         full || (0..viewport.rows as usize).any(|y| frame.rows.get(y) != graphics.text.rows.get(y));
     let scaled_changed = graphics.text.scaled.as_slice() != scaled;
     let chrome_changed = full || graphics.text.chrome != chrome;
-    let placements_changed = graphics.projections != prepared.placements;
+    let placements_changed = graphics.projections.len() != prepared.placements.len()
+        || graphics
+            .projections
+            .iter()
+            .zip(&prepared.placements)
+            .any(|(old, new)| placement_key(old) != placement_key(new));
     let resources_changed = graphics
         .image_ids
         .keys()
@@ -810,6 +901,7 @@ fn draw_prepared(
             .derived
             .iter()
             .any(|key| !graphics.derived_ids.contains_key(key));
+    let update_placements = placements_changed || resources_changed;
     if !text_changed
         && !scaled_changed
         && !chrome_changed
@@ -826,6 +918,7 @@ fn draw_prepared(
     // Placement/source retirement belongs to the same physical update as its
     // replacement. Deleting before this boundary exposes an empty-image frame
     // when the write spans flushes, even if every raster remains GPU-resident.
+    let previous_projections = std::mem::take(&mut graphics.projections);
     write!(out, "\x1b[?2026h\x1b[?25l\x1b[0m")?;
     for (_, id) in graphics
         .image_ids
@@ -833,40 +926,84 @@ fn draw_prepared(
     {
         write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
     }
-    if placements_changed || resources_changed {
+    if update_placements {
         graphics.prepare_projection_cache(&prepared, out)?;
     }
-    if placements_changed {
-        for id in graphics.image_ids.values() {
-            write!(out, "\x1b_Ga=d,d=i,i={id},q=2\x1b\\")?;
+    let mut to_place = Vec::new();
+    if update_placements {
+        #[derive(Default)]
+        struct Match {
+            remaining: usize,
+            kept: KeptIds,
         }
-        for resource in graphics
-            .derived_ids
-            .values_mut()
-            .filter(|resource| resource.placed)
-        {
-            write!(out, "\x1b_Ga=d,d=i,i={},q=2\x1b\\", resource.id)?;
-            resource.placed = false;
+        let mut matches: HashMap<geometry::Projection, Match> =
+            HashMap::with_capacity(prepared.placements.len());
+        for projection in &prepared.placements {
+            matches
+                .entry(placement_key(projection))
+                .or_default()
+                .remaining += 1;
+        }
+        for old in &previous_projections {
+            let resource = projection_resource(graphics, old);
+            let content = placement_key(old);
+            if resource.is_some()
+                && let Some(pending) = matches.get_mut(&content)
+                && pending.remaining > 0
+            {
+                pending.remaining -= 1;
+                pending.kept.push(old.placement_id);
+            } else if let Some(id) = resource {
+                write!(out, "\x1b_Ga=d,d=i,i={id},p={},q=2\x1b\\", old.placement_id)?;
+            }
+        }
+        let mut used = HashSet::new();
+        for pending in matches.values() {
+            match &pending.kept {
+                KeptIds::One(id) => {
+                    used.insert(*id);
+                }
+                KeptIds::Many(ids) => used.extend(ids.iter().copied()),
+                KeptIds::None => {}
+            }
+        }
+        let mut next_free = 1_usize;
+        for (index, projection) in prepared.placements.iter_mut().enumerate() {
+            let content = placement_key(projection);
+            if let Some(pending) = matches.get_mut(&content)
+                && let Some(id) = pending.kept.pop()
+            {
+                projection.placement_id = id;
+                continue;
+            }
+            while used.contains(&next_free) {
+                next_free += 1;
+            }
+            let id = next_free;
+            used.insert(id);
+            next_free += 1;
+            projection.placement_id = id;
+            to_place.push(index);
         }
     }
     let retained = &graphics.text.scaled;
     let scale_damage = &mut graphics.text.scaled_damage;
-    scale_damage.rows.clear();
     scale_damage.retired.clear();
-    if !full && text_changed && (!retained.is_empty() || !scaled.is_empty()) {
-        scale_damage
-            .rows
-            .extend((0..usize::from(viewport.rows)).map(|y| {
-                let row = frame.rows.get(y);
-                let old = graphics.text.rows.get(y);
-                let changed = row != old;
-                (
-                    changed,
-                    changed
-                        .then(|| row_damage(row, old, viewport.cols))
-                        .flatten(),
-                )
-            }));
+    let row_count = usize::from(viewport.rows);
+    scale_damage.rows.truncate(row_count);
+    scale_damage
+        .rows
+        .resize_with(row_count, || (false, Vec::new()));
+    let cache_rows = !full && text_changed;
+    for y in 0..row_count {
+        let row = frame.rows.get(y);
+        let old = graphics.text.rows.get(y);
+        let (changed, spans) = &mut scale_damage.rows[y];
+        *changed = row != old;
+        spans.clear();
+        if cache_rows && *changed {
+            row_damage_spans(row, old, viewport.cols, spans);
+        }
     }
     if clear_uncertain {
         // A resize can reflow the old anchors. Erase the current grid before
@@ -888,25 +1025,36 @@ fn draw_prepared(
     }
     let visible_rows = frame.rows.len().min(viewport.rows as usize);
     let mut previous_style: Option<&Style> = None;
+    let mut fallback_spans = Vec::new();
+    let full_span = [(0_u16, viewport.cols)];
     for y in 0..viewport.rows as usize {
         let row = frame.rows.get(y);
         let old = graphics.text.rows.get(y);
-        let cached = scale_damage.rows.get(y).copied();
-        let row_changed = cached.map_or_else(|| row != old, |(changed, _)| changed);
+        let cached = scale_damage.rows.get(y);
+        let row_changed = cached.map_or_else(|| row != old, |(changed, _)| *changed);
         if !full && !row_changed && scale_damage.retired.is_empty() {
             continue;
         }
-        let damage = if full {
-            Some((0, viewport.cols))
-        } else if let Some((_, span)) = cached {
-            span
+        let normal: &[DamageSpan] = if full {
+            &full_span
         } else if row_changed {
-            row_damage(row, old, viewport.cols)
+            if cache_rows && let Some((_, spans)) = cached {
+                spans
+            } else {
+                row_damage_spans(row, old, viewport.cols, &mut fallback_spans);
+                &fallback_spans
+            }
         } else {
-            None
+            &[]
         };
+        let span_count = merge_damage_spans(
+            &mut scale_damage.spans,
+            &scale_damage.retired,
+            y as u16,
+            normal,
+        );
         let mut glyphs = row_glyphs(row, viewport.cols).peekable();
-        for (start, end) in scale_damage.spans(y as u16, damage) {
+        for &(start, end) in &scale_damage.spans[..span_count] {
             write!(out, "\x1b[{};{}H", y + 1, start + 1)?;
             let mut x = start;
             let mut hyperlink = None;
@@ -1012,10 +1160,10 @@ fn draw_prepared(
             )?;
         }
     }
-    for p in prepared.placements.iter().filter(|_| placements_changed) {
+    for &index in &to_place {
+        let p = &prepared.placements[index];
         let id = if let Some(key) = p.derived {
             if let Some(resource) = graphics.derived_ids.get_mut(&key) {
-                resource.placed = true;
                 resource.id
             } else {
                 let image = prepared.images[&key.image];
@@ -1026,14 +1174,9 @@ fn draw_prepared(
                     .and_then(|pixels| pixels.checked_mul(4))
                     .context("projected image cache byte capacity exceeded")?;
                 graphics.derived_bytes += rgba_bytes;
-                graphics.derived_ids.insert(
-                    key,
-                    ProjectionResource {
-                        id,
-                        rgba_bytes,
-                        placed: true,
-                    },
-                );
+                graphics
+                    .derived_ids
+                    .insert(key, ProjectionResource { id, rgba_bytes });
                 transmit_image(
                     out,
                     id,
@@ -1082,7 +1225,11 @@ fn draw_prepared(
     graphics.text.viewport = Some(viewport);
     graphics.text.colors = Some(colors);
     graphics.text.palette.clone_from(&frame.palette);
-    graphics.projections = prepared.placements;
+    graphics.projections = if update_placements {
+        prepared.placements
+    } else {
+        previous_projections
+    };
     if frame.cursor.x < viewport.cols && frame.cursor.y < viewport.rows {
         if frame.cursor.visible {
             let shape = match frame.cursor.shape {
@@ -3049,6 +3196,10 @@ mod material_cache_tests {
             background: [30; 3],
             surface: [20; 3],
             foreground: [200; 3],
+            mark: None,
+            mark_width_milli: 0,
+            mark_frame_px: None,
+            transparent_left_gutter: false,
             inset_px: [5; 2],
             outset_px: [0; 2],
             radius_px: 10,

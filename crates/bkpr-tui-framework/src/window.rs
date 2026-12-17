@@ -18,6 +18,17 @@ pub enum Border {
     Rounded,
 }
 
+/// Semantic pane frame emphasis shared by plain and graphics-backed chrome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneChrome {
+    /// Ordinary pane.
+    Normal,
+    /// Passive pointer-hovered pane: corner cue only.
+    Hovered,
+    /// Focused pane: owns the strongest outline, including shared cells.
+    Focused,
+}
+
 impl Border {
     pub(crate) fn corners(self) -> (char, char, char, char) {
         match self {
@@ -403,16 +414,88 @@ pub fn theme_spans(size: Size) -> [RoleSpan; 5] {
     ]
 }
 
-/// Bounded local-coordinate rows suitable for retained UiSurface painting.
-pub fn border_rows(size: Size, title: &str, border: Border) -> Vec<TextLine> {
+/// Shared pane-frame roles for plain presentation. Focused panes color the full
+/// outline; hovered panes color only their four corners.
+pub fn pane_theme_spans(size: Size, chrome: PaneChrome) -> [RoleSpan; 9] {
+    let [panel, top, bottom, left, right] = theme_spans(size);
+    let empty = RoleSpan {
+        rect: Rect::default(),
+        role: Role::Border,
+    };
     if size.cols < 3 || size.rows < 3 {
-        return Vec::new();
+        return [panel, top, bottom, left, right, empty, empty, empty, empty];
     }
-    let (tl, tr, bl, br) = border.corners();
-    let middle = "─".repeat(usize::from(size.cols - 2));
-    let mut rows = Vec::with_capacity(usize::from(size.rows) + 1);
+    let edge = if chrome == PaneChrome::Focused {
+        Role::FocusedBorder
+    } else {
+        Role::Border
+    };
+    let corner = match chrome {
+        PaneChrome::Normal => Role::Border,
+        PaneChrome::Hovered => Role::HoverBorder,
+        PaneChrome::Focused => Role::FocusedBorder,
+    };
+    let [top, bottom, left, right] = [top, bottom, left, right].map(|mut span| {
+        span.role = edge;
+        span
+    });
+    let right_edge = size.cols - 1;
+    let bottom_edge = size.rows - 1;
+    [
+        panel,
+        top,
+        bottom,
+        left,
+        right,
+        RoleSpan {
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            role: corner,
+        },
+        RoleSpan {
+            rect: Rect {
+                x: right_edge,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            role: corner,
+        },
+        RoleSpan {
+            rect: Rect {
+                x: 0,
+                y: bottom_edge,
+                width: 1,
+                height: 1,
+            },
+            role: corner,
+        },
+        RoleSpan {
+            rect: Rect {
+                x: right_edge,
+                y: bottom_edge,
+                width: 1,
+                height: 1,
+            },
+            role: corner,
+        },
+    ]
+}
+
+fn append_perimeter_rows(rect: Rect, corners: (char, char, char, char), out: &mut Vec<TextLine>) {
+    if rect.width < 3 || rect.height < 3 {
+        return;
+    }
+    let (tl, tr, bl, br) = corners;
+    let middle = "─".repeat(usize::from(rect.width - 2));
+    let right = rect.x + rect.width - 1;
+    let bottom = rect.y + rect.height - 1;
     let mut add = |x, y, width, label| {
-        rows.push((
+        out.push((
             Rect {
                 x,
                 y,
@@ -423,12 +506,30 @@ pub fn border_rows(size: Size, title: &str, border: Border) -> Vec<TextLine> {
             false,
         ))
     };
-    add(0, 0, size.cols, format!("{tl}{middle}{tr}"));
-    add(0, size.rows - 1, size.cols, format!("{bl}{middle}{br}"));
-    for y in 1..size.rows - 1 {
-        add(0, y, 1, "│".into());
-        add(size.cols - 1, y, 1, "│".into());
+    add(rect.x, rect.y, rect.width, format!("{tl}{middle}{tr}"));
+    add(rect.x, bottom, rect.width, format!("{bl}{middle}{br}"));
+    for y in rect.y + 1..bottom {
+        add(rect.x, y, 1, "│".into());
+        add(right, y, 1, "│".into());
     }
+}
+
+/// Bounded local-coordinate rows suitable for retained UiSurface painting.
+pub fn border_rows(size: Size, title: &str, border: Border) -> Vec<TextLine> {
+    if size.cols < 3 || size.rows < 3 {
+        return Vec::new();
+    }
+    let mut rows = Vec::with_capacity(usize::from(size.rows) + 1);
+    append_perimeter_rows(
+        Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        },
+        border.corners(),
+        &mut rows,
+    );
     append_title(&mut rows, size, title);
     rows
 }
@@ -448,38 +549,57 @@ fn append_title(rows: &mut Vec<TextLine>, size: Size, title: &str) {
     }
 }
 
-/// Append rounded borders for tiled windows whose perimeters share cells.
-/// Inactive borders join at split intersections. The active window owns its
-/// entire outline, including shared cells.
+/// Append pane border glyph rows for tiled windows whose perimeters share cells.
+/// Ordinary and focused borders use rounded corners; focused panes own shared
+/// cells and hovered panes add passive heavy corner brackets. This function
+/// emits glyphs only; pair it with [`pane_theme_spans`] for semantic coloring.
 /// Rectangles must lie within `size`; bodies must not overlap.
-pub fn tiled_border_rows(
-    size: Size,
-    inactive: &[Rect],
-    active: Option<Rect>,
-    out: &mut Vec<TextLine>,
-) {
-    let inactive = || {
-        inactive
-            .iter()
-            .filter(|rect| rect.width >= 3 && rect.height >= 3)
+pub fn pane_border_rows(size: Size, panes: &[(Rect, PaneChrome)], out: &mut Vec<TextLine>) {
+    let fits = |rect: &Rect| {
+        rect.width >= 3
+            && rect.height >= 3
+            && u32::from(rect.x) + u32::from(rect.width) <= u32::from(size.cols)
+            && u32::from(rect.y) + u32::from(rect.height) <= u32::from(size.rows)
     };
-    for rect in inactive().chain(active.iter()) {
-        out.extend(
-            border_rows(rect.size(size), "", Border::Rounded)
-                .into_iter()
-                .map(|(local, text, selected)| {
-                    (
-                        Rect {
-                            x: rect.x + local.x,
-                            y: rect.y + local.y,
-                            ..local
-                        },
-                        text,
-                        selected,
-                    )
-                }),
-        );
+    let valid = |chrome: PaneChrome| {
+        panes
+            .iter()
+            .copied()
+            .filter(move |(rect, state)| *state == chrome && fits(rect))
+    };
+    for (rect, chrome) in valid(PaneChrome::Normal)
+        .chain(valid(PaneChrome::Hovered))
+        .chain(valid(PaneChrome::Focused))
+    {
+        let corners = match chrome {
+            PaneChrome::Normal | PaneChrome::Focused => Border::Rounded.corners(),
+            PaneChrome::Hovered => ('┏', '┓', '┗', '┛'),
+        };
+        append_perimeter_rows(rect, corners, out);
     }
+    let inactive = || {
+        panes
+            .iter()
+            .filter(|(rect, state)| *state == PaneChrome::Normal && fits(rect))
+            .map(|(rect, _)| *rect)
+    };
+    let focused: Vec<Rect> = panes
+        .iter()
+        .filter(|(rect, state)| *state == PaneChrome::Focused && fits(rect))
+        .map(|(rect, _)| *rect)
+        .collect();
+    let hovered_corners: Vec<(u16, u16)> = panes
+        .iter()
+        .filter(|(rect, state)| *state == PaneChrome::Hovered && fits(rect))
+        .flat_map(|(rect, _)| {
+            [
+                (rect.y, rect.x),
+                (rect.y, rect.x + rect.width - 1),
+                (rect.y + rect.height - 1, rect.x),
+                (rect.y + rect.height - 1, rect.x + rect.width - 1),
+            ]
+        })
+        .collect();
     let mut junctions: Vec<_> = inactive()
         .flat_map(|rect| {
             let right = rect.x + rect.width - 1;
@@ -495,22 +615,25 @@ pub fn tiled_border_rows(
     junctions.sort_unstable();
     junctions.dedup();
     for (y, x) in junctions {
-        if active.is_some_and(|rect| rect.contains(x, y)) {
+        if focused.iter().any(|rect| rect.contains(x, y)) || hovered_corners.contains(&(y, x)) {
             continue;
         }
-        let mask = inactive().fold(0, |mask, rect| {
-            let right = rect.x + rect.width - 1;
-            let bottom = rect.y + rect.height - 1;
-            if x < rect.x || x > right || y < rect.y || y > bottom {
-                return mask;
-            }
-            let vertical = x == rect.x || x == right;
-            let horizontal = y == rect.y || y == bottom;
-            mask | u8::from(vertical && y > rect.y)
-                | (u8::from(vertical && y < bottom) << 1)
-                | (u8::from(horizontal && x > rect.x) << 2)
-                | (u8::from(horizontal && x < right) << 3)
-        });
+        let mask = panes
+            .iter()
+            .filter(|(rect, state)| *state != PaneChrome::Focused && fits(rect))
+            .fold(0, |mask, (rect, _)| {
+                let right = rect.x + rect.width - 1;
+                let bottom = rect.y + rect.height - 1;
+                if x < rect.x || x > right || y < rect.y || y > bottom {
+                    return mask;
+                }
+                let vertical = x == rect.x || x == right;
+                let horizontal = y == rect.y || y == bottom;
+                mask | u8::from(vertical && y > rect.y)
+                    | (u8::from(vertical && y < bottom) << 1)
+                    | (u8::from(horizontal && x > rect.x) << 2)
+                    | (u8::from(horizontal && x < right) << 3)
+            });
         if mask.count_ones() >= 3 {
             out.push((
                 Rect {
@@ -711,7 +834,8 @@ mod tests {
     }
 
     #[test]
-    fn tiled_borders_join_in_all_directions_without_overwriting_focus() {
+    fn pane_borders_join_and_emphasized_panes_own_shared_cells() {
+        use PaneChrome::{Focused, Hovered, Normal};
         let size = Size {
             cols: 9,
             rows: 9,
@@ -726,9 +850,9 @@ mod tests {
         };
         let panes = [tile(0, 0), tile(4, 0), tile(0, 4), tile(4, 4)];
         let mut surface = crate::UiSurface::new(size);
-        let mut paint = |inactive: &[Rect], active, expected: &[(usize, usize, &str)]| {
+        let mut paint = |states: &[(Rect, PaneChrome)], expected: &[(usize, usize, &str)]| {
             let mut rows = Vec::new();
-            tiled_border_rows(size, inactive, active, &mut rows);
+            pane_border_rows(size, states, &mut rows);
             surface.paint(size, rows, None);
             for &(x, y, glyph) in expected {
                 assert_eq!(
@@ -738,9 +862,9 @@ mod tests {
                 );
             }
         };
+        let normal: Vec<_> = panes.iter().map(|&rect| (rect, Normal)).collect();
         paint(
-            &panes,
-            None,
+            &normal,
             &[
                 (4, 0, "┬"),
                 (0, 4, "├"),
@@ -749,21 +873,72 @@ mod tests {
                 (4, 4, "┼"),
             ],
         );
+        let focused: Vec<_> = std::iter::once((panes[0], Focused))
+            .chain(panes[1..].iter().map(|&rect| (rect, Normal)))
+            .collect();
         paint(
-            &panes[1..],
-            Some(panes[0]),
+            &focused,
             &[
-                (8, 0, "╮"),
-                (0, 8, "╰"),
-                (8, 8, "╯"),
                 (0, 0, "╭"),
                 (4, 0, "╮"),
                 (0, 4, "╰"),
                 (4, 4, "╯"),
-                (2, 4, "─"),
-                (4, 2, "│"),
+                (2, 0, "─"),
+                (0, 2, "│"),
+                (8, 0, "╮"),
+                (0, 8, "╰"),
+                (8, 8, "╯"),
                 (8, 4, "┤"),
                 (4, 8, "┴"),
+            ],
+        );
+        let hovered: Vec<_> = std::iter::once((panes[1], Hovered))
+            .chain(
+                panes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != 1)
+                    .map(|(_, &rect)| (rect, Normal)),
+            )
+            .collect();
+        paint(
+            &hovered,
+            &[
+                (4, 0, "┏"),
+                (8, 0, "┓"),
+                (4, 4, "┗"),
+                (8, 4, "┛"),
+                (6, 0, "─"),
+                (8, 2, "│"),
+                (4, 2, "│"),
+                (4, 8, "┴"),
+            ],
+        );
+        let hovered_focus: Vec<_> = panes
+            .iter()
+            .enumerate()
+            .map(|(index, &rect)| {
+                (
+                    rect,
+                    if index == 0 {
+                        Focused
+                    } else if index == 1 {
+                        Hovered
+                    } else {
+                        Normal
+                    },
+                )
+            })
+            .collect();
+        paint(
+            &hovered_focus,
+            &[
+                (0, 0, "╭"),
+                (4, 0, "╮"),
+                (0, 4, "╰"),
+                (4, 4, "╯"),
+                (8, 0, "┓"),
+                (8, 4, "┛"),
             ],
         );
         for (single, split, glyph) in [
@@ -800,8 +975,65 @@ mod tests {
                 "┤",
             ),
         ] {
-            paint(&[single, split[0], split[1]], None, &[(4, 4, glyph)]);
+            let states = [(single, Normal), (split[0], Normal), (split[1], Normal)];
+            paint(&states, &[(4, 4, glyph)]);
+            let hovered_states = [(single, Hovered), (split[0], Normal), (split[1], Normal)];
+            paint(&hovered_states, &[(4, 4, glyph)]);
         }
+    }
+
+    #[test]
+    fn pane_theme_spans_color_full_focus_and_corner_only_hover() {
+        let size = Size {
+            cols: 12,
+            rows: 8,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let normal = pane_theme_spans(size, PaneChrome::Normal);
+        assert_eq!(normal[0].role, Role::Panel);
+        assert!(normal[1..].iter().all(|span| span.role == Role::Border));
+        let hovered = pane_theme_spans(size, PaneChrome::Hovered);
+        assert!(hovered[1..5].iter().all(|span| span.role == Role::Border));
+        assert!(
+            hovered[5..]
+                .iter()
+                .all(|span| span.role == Role::HoverBorder)
+        );
+        assert_eq!(
+            hovered[5].rect,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1
+            }
+        );
+        assert_eq!(
+            hovered[8].rect,
+            Rect {
+                x: 11,
+                y: 7,
+                width: 1,
+                height: 1
+            }
+        );
+        let focused = pane_theme_spans(size, PaneChrome::Focused);
+        assert!(
+            focused[1..]
+                .iter()
+                .all(|span| span.role == Role::FocusedBorder)
+        );
+        let tiny = pane_theme_spans(
+            Size {
+                cols: 2,
+                rows: 2,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            PaneChrome::Hovered,
+        );
+        assert!(tiny[1..].iter().all(|span| span.rect == Rect::default()));
     }
 
     #[test]

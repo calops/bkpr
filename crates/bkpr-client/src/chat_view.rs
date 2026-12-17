@@ -1497,7 +1497,11 @@ impl Chat {
             paint.fill_card(theme, rect, parent);
         }
         let mut lines = Vec::new();
-        window::tiled_border_rows(paint.surface.frame.size, &plain[..count], None, &mut lines);
+        let panes: Vec<_> = plain[..count]
+            .iter()
+            .map(|&rect| (rect, window::PaneChrome::Normal))
+            .collect();
+        window::pane_border_rows(paint.surface.frame.size, &panes, &mut lines);
         for (rect, label, _) in lines {
             paint.card_line(theme, rect, &label, Role::Border, false, parent);
         }

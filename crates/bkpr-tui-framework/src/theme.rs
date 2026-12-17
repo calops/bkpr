@@ -48,6 +48,8 @@ pub enum Role {
     BrightInfo,
     /// Outline of the surface that owns focus.
     FocusedBorder,
+    /// Passive corner cue for the pointer-hovered pane.
+    HoverBorder,
     /// Authored Markdown heading ink.
     MarkdownHeading,
     /// Authored Markdown strong emphasis ink.

@@ -157,6 +157,35 @@ const SIDEBAR_EDGE_PANE: usize = 11;
 const CHAT_PANE: usize = 12;
 const CYAN_PANE: usize = 13;
 const CHAT_CARD: usize = 23;
+const FOCUS_PANE: usize = 24;
+const HOVER_PANE: usize = 25;
+const PANE_STYLES: usize = 26;
+const PANE_MATERIAL_INDICES: [usize; 4] = [NATIVE_PANE, SIDEBAR_EDGE_PANE, FOCUS_PANE, HOVER_PANE];
+
+/// Shared scene resource ceilings available to pane chrome.
+#[derive(Clone, Copy)]
+pub(crate) struct PaneLimits {
+    /// Maximum distinct images the chrome frame may hold in this scene.
+    pub(crate) images: usize,
+    /// Maximum placements the chrome frame may hold in this scene.
+    pub(crate) placements: usize,
+}
+
+/// Base pane frame placement request.
+#[derive(Clone, Copy)]
+pub(crate) struct PaneBase<'a> {
+    pub(crate) transparent_left_gutter: bool,
+    pub(crate) exclusions: &'a [Rect],
+    pub(crate) limits: PaneLimits,
+}
+
+/// Focus or hover overlay placement request.
+#[derive(Clone, Copy)]
+pub(crate) struct PaneOverlay<'a> {
+    pub(crate) chrome: bkpr_tui_framework::window::PaneChrome,
+    pub(crate) exclusions: &'a [Rect],
+    pub(crate) limits: PaneLimits,
+}
 
 pub(crate) enum FormControlFace {
     Action,
@@ -181,7 +210,7 @@ struct SplitGeometry {
 }
 pub(crate) struct ChromeGraphics(
     SvgGraphics,
-    Option<[DecorationStyle; 24]>,
+    Option<[DecorationStyle; PANE_STYLES]>,
     Option<DecorationEvidence>,
     SplitGeometry,
     Option<[bkpr_tui_framework::button::Materials; 2]>,
@@ -198,6 +227,13 @@ impl ChromeGraphics {
     }
     pub(crate) fn wake_fd(&self) -> RawFd {
         self.0.wake_fd()
+    }
+    pub(crate) fn decorations_ready(&self) -> bool {
+        let Some(styles) = self.1 else {
+            return false;
+        };
+        self.0.decoration_key(styles[NATIVE_PANE]).is_some()
+            || self.0.decoration_key(styles[SIDEBAR_EDGE_PANE]).is_some()
     }
     pub(crate) fn drain(&mut self) -> io::Result<bool> {
         self.0.drain()
@@ -247,8 +283,7 @@ impl ChromeGraphics {
                     ..popup
                 };
                 let region = |region: Region| DecorationStyle {
-                    background: region.background(host)
-                        .unwrap_or(popup.background),
+                    background: region.background(host).unwrap_or(popup.background),
                     ..popup
                 };
                 let [neutral, cyan, parent] =
@@ -260,11 +295,13 @@ impl ChromeGraphics {
                     ..pane
                 };
                 let sidebar_edge = DecorationStyle {
-                    kind: bkpr_tui_framework::decoration::DecorationKind::RecessedTransparentLeftGutter,
+                    transparent_left_gutter: true,
                     ..pane
                 };
+                let [focus, hovered] = crate::appearance::pane_emphasis_styles(host, size, pane);
                 let muted_face = crate::appearance::blend(pane.foreground, pane.background, 8);
-                let buttons = crate::appearance::button_materials(host, size).with_disabled(muted_face);
+                let buttons =
+                    crate::appearance::button_materials(host, size).with_disabled(muted_face);
                 let fields = crate::appearance::field_materials(pane.background, size);
                 self.4 = Some([buttons, fields]);
                 let tile = bkpr_tui_framework::tile::Materials::from_palette(
@@ -299,20 +336,37 @@ impl ChromeGraphics {
                     field,
                     field_hover,
                     field_pressed,
-                    buttons.disabled_style().expect("disabled button face configured"),
+                    buttons
+                        .disabled_style()
+                        .expect("disabled button face configured"),
                     recessed,
                     recessed_focus,
                     tile.style(),
+                    focus,
+                    hovered,
                 ]
             });
             self.2 = Some(evidence);
         }
-        self.0.prepare_with_decorations(
-            host,
-            size,
-            sources,
-            self.1.as_ref().map_or(&[], |styles| styles.as_slice()),
-        );
+        if let Some(styles) = self.1 {
+            let mut ordered = [styles[NATIVE_PANE]; PANE_STYLES];
+            let mut count = 0;
+            for index in PANE_MATERIAL_INDICES {
+                ordered[count] = styles[index];
+                count += 1;
+            }
+            for (index, style) in styles.iter().enumerate() {
+                if PANE_MATERIAL_INDICES.contains(&index) {
+                    continue;
+                }
+                ordered[count] = *style;
+                count += 1;
+            }
+            self.0
+                .prepare_with_decorations(host, size, sources, &ordered[..count]);
+        } else {
+            self.0.prepare_with_decorations(host, size, sources, &[]);
+        }
     }
 
     pub(crate) fn render_context<'a>(
@@ -416,9 +470,11 @@ impl ChromeGraphics {
                     return false;
                 }
                 if !retained[index] {
-                    self.0.retain_decoration_sources(frame, material.styles());
+                    self.0
+                        .retain_decoration_sources(frame, material.styles(), usize::MAX);
                     if let Some(disabled) = material.disabled_style() {
-                        self.0.retain_decoration_sources(frame, &[disabled]);
+                        self.0
+                            .retain_decoration_sources(frame, &[disabled], usize::MAX);
                     }
                     retained[index] = true;
                 }
@@ -469,29 +525,126 @@ impl ChromeGraphics {
         self.0.decorate_joined(frame, base, exclusions)
     }
 
-    /// Paint the cached workspace pane with its native perimeter and split clip.
-    pub(crate) fn decorate_pane(
+    #[allow(clippy::too_many_arguments)]
+    fn place_pane_material(
         &self,
         frame: &mut Frame,
         rect: Rect,
         index: usize,
-        base: u32,
-        transparent_left_gutter: bool,
+        placement_base: u32,
+        style: DecorationStyle,
         exclusions: &[Rect],
+        limits: PaneLimits,
+    ) -> bool {
+        if self.3.workspace.rects.get(index) != Some(&rect) {
+            return false;
+        }
+        let Some(key) = self.0.decoration_key(style) else {
+            return false;
+        };
+        if !frame.images.iter().any(|image| image.key() == key)
+            && frame.images.len() >= limits.images
+        {
+            return false;
+        }
+        let saved_images = frame.images.len();
+        let saved_placements = frame.placements.len();
+        let placed =
+            self.3
+                .workspace
+                .place(&self.0, frame, index, placement_base, style, exclusions);
+        if !placed
+            || frame.images.len() > limits.images
+            || frame.placements.len() > limits.placements
+            || frame.placements.len() == saved_placements
+        {
+            frame.images.truncate(saved_images);
+            frame.placements.truncate(saved_placements);
+            return false;
+        }
+        true
+    }
+
+    /// Paint the cached workspace pane's base frame and split clip.
+    pub(crate) fn place_pane_base(
+        &self,
+        frame: &mut Frame,
+        rect: Rect,
+        index: usize,
+        placement_base: u32,
+        base: PaneBase<'_>,
     ) -> bool {
         let Some(styles) = self.1.as_ref() else {
             return false;
         };
-        let style = if transparent_left_gutter {
+        let style = if base.transparent_left_gutter {
             styles[SIDEBAR_EDGE_PANE]
         } else {
             styles[NATIVE_PANE]
         };
-        self.3.workspace.rects.get(index) == Some(&rect)
-            && self
-                .3
-                .workspace
-                .place(&self.0, frame, index, base, style, exclusions)
+        self.place_pane_material(
+            frame,
+            rect,
+            index,
+            placement_base,
+            style,
+            base.exclusions,
+            base.limits,
+        )
+    }
+
+    /// Paint the focused or hovered mark overlay above the base pane frame.
+    pub(crate) fn place_pane_overlay(
+        &self,
+        frame: &mut Frame,
+        rect: Rect,
+        index: usize,
+        placement_base: u32,
+        overlay: PaneOverlay<'_>,
+    ) -> bool {
+        use bkpr_tui_framework::window::PaneChrome;
+        let Some(styles) = self.1.as_ref() else {
+            return false;
+        };
+        let style = match overlay.chrome {
+            PaneChrome::Normal => return true,
+            PaneChrome::Focused => styles[FOCUS_PANE],
+            PaneChrome::Hovered => styles[HOVER_PANE],
+        };
+        self.place_pane_material(
+            frame,
+            rect,
+            index,
+            placement_base,
+            style,
+            overlay.exclusions,
+            overlay.limits,
+        )
+    }
+
+    /// Retain inactive pane variants within the remaining image budget.
+    pub(crate) fn retain_pane_materials(
+        &self,
+        frame: &mut Frame,
+        image_limit: usize,
+        prefer_edge: bool,
+    ) {
+        let Some(styles) = self.1.as_ref() else {
+            return;
+        };
+        let (base, other) = if prefer_edge {
+            (SIDEBAR_EDGE_PANE, NATIVE_PANE)
+        } else {
+            (NATIVE_PANE, SIDEBAR_EDGE_PANE)
+        };
+        let styles = [
+            styles[base],
+            styles[FOCUS_PANE],
+            styles[HOVER_PANE],
+            styles[other],
+        ];
+        self.0
+            .retain_decoration_sources(frame, &styles, image_limit);
     }
 
     /// Paint a pane with the shared raised popup material, inset to the same
@@ -679,6 +832,49 @@ impl ChromeGraphics {
         )
     }
 
+    /// Blank existing decorative marker cells after a retained tree repaint.
+    pub(crate) fn suppress_marker_cells(
+        frame: &mut Frame,
+        artwork: Artwork,
+        position: [u16; 2],
+    ) -> bool {
+        let [col, row] = position;
+        let marker = match artwork {
+            Artwork::Bee | Artwork::Hive => ["●", " "],
+            Artwork::BeeHidden => ["◌", " "],
+        };
+        let range = usize::from(col)..usize::from(col) + marker.len();
+        if range.end > usize::from(frame.size.cols)
+            || row >= frame.size.rows
+            || (artwork == Artwork::Hive && col == 0)
+        {
+            return false;
+        }
+        let Some(cells) = frame
+            .rows
+            .get_mut(usize::from(row))
+            .and_then(|r| r.cells.get_mut(range))
+        else {
+            return false;
+        };
+        if cells.iter().any(|cell| cell.width != 1) {
+            return false;
+        }
+        if !cells
+            .iter()
+            .zip(marker)
+            .all(|(cell, marker)| cell.text == marker)
+            && !cells.iter().all(|cell| cell.text == " ")
+        {
+            return false;
+        }
+        for cell in cells {
+            cell.text.clear();
+            cell.text.push(' ');
+        }
+        true
+    }
+
     /// Replace only an existing decorative marker, never a label or pane
     /// activity glyph. Unready/unsupported restores its text fallback.
     /// The root-sized resource-only `artwork_frame` must be composed after
@@ -749,10 +945,7 @@ impl ChromeGraphics {
         ) {
             return false;
         }
-        for cell in &mut frame.rows[usize::from(row)].cells[range] {
-            cell.text.clear();
-            cell.text.push(' ');
-        }
+        Self::suppress_marker_cells(frame, artwork, position);
         true
     }
 }
@@ -760,6 +953,32 @@ impl ChromeGraphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn limits() -> PaneLimits {
+        PaneLimits {
+            images: usize::MAX,
+            placements: usize::MAX,
+        }
+    }
+
+    fn pane_base(transparent_left_gutter: bool, exclusions: &[Rect]) -> PaneBase<'_> {
+        PaneBase {
+            transparent_left_gutter,
+            exclusions,
+            limits: limits(),
+        }
+    }
+
+    fn pane_overlay(
+        chrome: bkpr_tui_framework::window::PaneChrome,
+        exclusions: &[Rect],
+    ) -> PaneOverlay<'_> {
+        PaneOverlay {
+            chrome,
+            exclusions,
+            limits: limits(),
+        }
+    }
 
     #[test]
     fn raised_pane_reuses_shared_material_without_moving_cells_or_content() {
@@ -867,7 +1086,7 @@ mod tests {
         assert_eq!(raised.placements, reference.placements);
 
         let mut recessed = bkpr_tui_framework::blank(size);
-        assert!(chrome.decorate_pane(&mut recessed, rect, 0, 64, false, &[body]));
+        assert!(chrome.place_pane_base(&mut recessed, rect, 0, 64, pane_base(false, &[body])));
         assert!(!std::sync::Arc::ptr_eq(
             &raised.images[0],
             &recessed.images[0]
@@ -879,6 +1098,418 @@ mod tests {
         let plain_original = plain.clone();
         assert!(!chrome.decorate_raised_pane(&mut plain, rect, 0, 64, &[body]));
         assert_eq!(plain, plain_original);
+    }
+
+    #[test]
+    fn pane_emphasis_materials_follow_semantic_state_and_preserve_frame_fields() {
+        use bkpr_tui_framework::decoration::DecorationKind;
+        use bkpr_tui_framework::window::PaneChrome;
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        host.palette.insert(4, [137, 180, 250]);
+        host.palette.insert(6, [148, 226, 213]);
+        let size = Size {
+            cols: 48,
+            rows: 14,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let rect = Rect {
+            x: 5,
+            y: 2,
+            width: 32,
+            height: 9,
+        };
+        let mut theme = bkpr_tui_framework::Theme::default();
+        crate::appearance::update_theme(&mut theme, &host);
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        chrome.prepare_panes(size, std::iter::once(rect));
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(chrome.drain().unwrap());
+        let styles = chrome.1.as_ref().unwrap();
+        let normal = styles[NATIVE_PANE];
+        let focused = styles[FOCUS_PANE];
+        let hovered = styles[HOVER_PANE];
+        assert_eq!(focused.kind, DecorationKind::RecessedRim);
+        assert_eq!(
+            focused.mark,
+            Some(crate::appearance::focus_ring_ink(
+                &host,
+                normal.surface,
+                Some(normal.background),
+                theme.style(bkpr_tui_framework::Role::Border).foreground
+            ))
+        );
+        assert_eq!(hovered.kind, DecorationKind::CornerBrackets);
+        assert_eq!(
+            hovered.mark,
+            Some(
+                theme
+                    .style(bkpr_tui_framework::Role::HoverBorder)
+                    .foreground
+            )
+        );
+        assert_ne!(focused.mark, hovered.mark);
+        let mark_frame = Some([20, 20]);
+        for style in [focused, hovered] {
+            assert!(!style.transparent_left_gutter);
+            assert_eq!(style.mark_frame_px, mark_frame);
+            assert_eq!(style.background, normal.background);
+            assert_eq!(style.surface, normal.surface);
+            assert_eq!(style.foreground, normal.foreground);
+            assert_eq!(style.inset_px, normal.inset_px);
+            assert_eq!(style.outset_px, normal.outset_px);
+            assert_eq!(style.radius_px, normal.radius_px);
+            assert_eq!(style.sigma_milli, normal.sigma_milli);
+            assert_eq!(style.offset_milli, normal.offset_milli);
+            assert_eq!(style.shadow_opacity_milli, normal.shadow_opacity_milli);
+            assert_eq!(style.lip_width_milli, normal.lip_width_milli);
+            assert_eq!(style.lip_highlight_milli, normal.lip_highlight_milli);
+            assert_eq!(style.lip_shade_milli, normal.lip_shade_milli);
+        }
+        let decorate = |state, edge| {
+            let mut frame = bkpr_tui_framework::blank(size);
+            bkpr_tui_framework::text(&mut frame, 9, 5, "native terminal content", false);
+            let rows = frame.rows.clone();
+            let cursor = frame.cursor.clone();
+            assert!(chrome.place_pane_base(&mut frame, rect, 0, 64, pane_base(edge, &[])));
+            if state != PaneChrome::Normal {
+                assert!(chrome.place_pane_overlay(
+                    &mut frame,
+                    rect,
+                    0,
+                    128,
+                    pane_overlay(state, &[])
+                ));
+            }
+            chrome.retain_pane_materials(&mut frame, usize::MAX, edge);
+            assert_eq!(frame.rows, rows);
+            assert_eq!(frame.cursor, cursor);
+            frame
+        };
+        let normal_frame = decorate(PaneChrome::Normal, false);
+        let focus_frame = decorate(PaneChrome::Focused, false);
+        let hover_frame = decorate(PaneChrome::Hovered, false);
+        let focus_edge_frame = decorate(PaneChrome::Focused, true);
+        let hover_edge_frame = decorate(PaneChrome::Hovered, true);
+        let image = |frame: &Frame, style| {
+            let key = chrome.0.decoration_key(style).unwrap();
+            frame
+                .images
+                .iter()
+                .find(|image| image.key() == key)
+                .cloned()
+                .unwrap()
+        };
+        for frame in [&focus_frame, &hover_frame] {
+            let focus = std::ptr::eq(frame, &focus_frame);
+            let style = if focus { focused } else { hovered };
+            let image = image(frame, style);
+            let [r, g, b] = style.mark.unwrap();
+            assert!(
+                image
+                    .pixels
+                    .chunks_exact(4)
+                    .any(|pixel| pixel == [r, g, b, 255]),
+                "prepared pane overlay must contain its opaque theme mark"
+            );
+            assert_eq!(
+                frame
+                    .placements
+                    .iter()
+                    .filter(|placement| placement.image_id == image.id)
+                    .count(),
+                if focus { 8 } else { 4 }
+            );
+        }
+        for style in [styles[SIDEBAR_EDGE_PANE], focused, hovered] {
+            let key = chrome.0.decoration_key(style).unwrap();
+            assert!(
+                normal_frame.images.iter().any(|image| image.key() == key),
+                "inactive pane variants must stay resident for hover transitions"
+            );
+        }
+        let normal_image = image(&normal_frame, normal);
+        let focus_image = image(&focus_frame, focused);
+        let hover_image = image(&hover_frame, hovered);
+        assert_ne!(normal_image.key(), focus_image.key());
+        assert_ne!(focus_image.key(), hover_image.key());
+        assert!(
+            normal_frame
+                .placements
+                .iter()
+                .all(|placement| placement.image_id != focus_image.id
+                    && placement.image_id != hover_image.id)
+        );
+        for (frame, base) in [
+            (&focus_edge_frame, styles[SIDEBAR_EDGE_PANE]),
+            (&hover_edge_frame, styles[SIDEBAR_EDGE_PANE]),
+        ] {
+            let base = image(frame, base);
+            assert!(
+                frame
+                    .placements
+                    .iter()
+                    .any(|placement| placement.image_id == base.id)
+            );
+        }
+    }
+
+    #[test]
+    fn pane_decoration_falls_back_before_exceeding_its_image_limit() {
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        host.palette.insert(4, [137, 180, 250]);
+        host.palette.insert(6, [148, 226, 213]);
+        let size = Size {
+            cols: 48,
+            rows: 14,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let rect = Rect {
+            x: 5,
+            y: 2,
+            width: 32,
+            height: 9,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        chrome.prepare_panes(size, std::iter::once(rect));
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(chrome.drain().unwrap());
+        let decorate = |chrome: &ChromeGraphics, state, limits| {
+            let mut frame = bkpr_tui_framework::blank(size);
+            let base = chrome.place_pane_base(
+                &mut frame,
+                rect,
+                0,
+                64,
+                PaneBase {
+                    transparent_left_gutter: false,
+                    exclusions: &[],
+                    limits,
+                },
+            );
+            let overlay = base
+                && match state {
+                    bkpr_tui_framework::window::PaneChrome::Normal => true,
+                    state => chrome.place_pane_overlay(
+                        &mut frame,
+                        rect,
+                        0,
+                        128,
+                        PaneOverlay {
+                            chrome: state,
+                            exclusions: &[],
+                            limits,
+                        },
+                    ),
+                };
+            if base {
+                chrome.retain_pane_materials(&mut frame, limits.images, false);
+            }
+            (base && overlay, frame)
+        };
+        let empty_limits = PaneLimits {
+            images: 0,
+            placements: 0,
+        };
+        let (placed, empty) = decorate(
+            &chrome,
+            bkpr_tui_framework::window::PaneChrome::Focused,
+            empty_limits,
+        );
+        assert!(!placed);
+        assert!(empty.images.is_empty());
+        assert!(empty.placements.is_empty());
+        let one_image = PaneLimits {
+            images: 1,
+            placements: 4096,
+        };
+        let (placed, normal) = decorate(
+            &chrome,
+            bkpr_tui_framework::window::PaneChrome::Normal,
+            one_image,
+        );
+        assert!(placed);
+        assert_eq!(normal.images.len(), 1);
+        let focused_limits = PaneLimits {
+            images: 2,
+            placements: 16,
+        };
+        let (placed, focused) = decorate(
+            &chrome,
+            bkpr_tui_framework::window::PaneChrome::Focused,
+            focused_limits,
+        );
+        assert!(placed);
+        assert_eq!(focused.images.len(), 2);
+        assert_eq!(focused.placements.len(), 16);
+        let mut partial = bkpr_tui_framework::blank(size);
+        assert!(chrome.place_pane_base(
+            &mut partial,
+            rect,
+            0,
+            64,
+            PaneBase {
+                transparent_left_gutter: false,
+                exclusions: &[],
+                limits: PaneLimits {
+                    images: 2,
+                    placements: 12,
+                },
+            }
+        ));
+        let snapshot = partial.clone();
+        assert!(!chrome.place_pane_overlay(
+            &mut partial,
+            rect,
+            0,
+            128,
+            PaneOverlay {
+                chrome: bkpr_tui_framework::window::PaneChrome::Focused,
+                exclusions: &[],
+                limits: PaneLimits {
+                    images: 2,
+                    placements: 12,
+                },
+            }
+        ));
+        assert_eq!(partial, snapshot);
+    }
+
+    #[test]
+    fn pane_overlay_excludes_actual_content_cells() {
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        host.palette.insert(4, [137, 180, 250]);
+        host.palette.insert(6, [148, 226, 213]);
+        let size = Size {
+            cols: 20,
+            rows: 10,
+            cell_width: 16,
+            cell_height: 8,
+        };
+        let rect = Rect {
+            x: 1,
+            y: 1,
+            width: 4,
+            height: 6,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        chrome.prepare_panes(size, std::iter::once(rect));
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(chrome.drain().unwrap());
+        let mut frame = bkpr_tui_framework::blank(size);
+        assert!(chrome.place_pane_base(&mut frame, rect, 0, 64, pane_base(false, &[])));
+        let content = Rect {
+            x: rect.x + 1,
+            y: rect.y + 1,
+            width: rect.width - 2,
+            height: rect.height - 2,
+        };
+        let base_placements = frame.placements.len();
+        assert!(chrome.place_pane_overlay(
+            &mut frame,
+            rect,
+            0,
+            128,
+            PaneOverlay {
+                chrome: bkpr_tui_framework::window::PaneChrome::Focused,
+                exclusions: std::slice::from_ref(&content),
+                limits: limits(),
+            }
+        ));
+        let overlay = &frame.placements[base_placements..];
+        assert!(!overlay.is_empty());
+        let left = i64::from(content.x) * i64::from(size.cell_width);
+        let top = i64::from(content.y) * i64::from(size.cell_height);
+        let right = left + i64::from(content.width) * i64::from(size.cell_width);
+        let bottom = top + i64::from(content.height) * i64::from(size.cell_height);
+        for placement in overlay {
+            let x = i64::from(placement.col) * i64::from(size.cell_width)
+                + i64::from(placement.offset_x);
+            let y = i64::from(placement.row) * i64::from(size.cell_height)
+                + i64::from(placement.offset_y);
+            let placement_right = x + i64::from(placement.width);
+            let placement_bottom = y + i64::from(placement.height);
+            assert!(
+                placement_right <= left || x >= right || placement_bottom <= top || y >= bottom,
+                "overlay marks entered native content: {placement:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_materials_are_admitted_as_a_group_at_large_cells() {
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let query = std::str::from_utf8(&query).unwrap();
+        let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        host.foreground = Some([205, 214, 244]);
+        host.background = Some([30, 30, 46]);
+        host.truecolor = true;
+        host.palette.insert(4, [137, 180, 250]);
+        host.palette.insert(6, [148, 226, 213]);
+        let size = Size {
+            cols: 90,
+            rows: 20,
+            cell_width: 36,
+            cell_height: 72,
+        };
+        let mut chrome = ChromeGraphics::new(None).unwrap();
+        chrome.prepare(&host, size, &[]);
+        let mut poll = libc::pollfd {
+            fd: chrome.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 10000) }, 1);
+        assert!(chrome.drain().unwrap());
+        let styles = chrome.1.unwrap();
+        for index in [NATIVE_PANE, SIDEBAR_EDGE_PANE, FOCUS_PANE, HOVER_PANE] {
+            assert!(
+                chrome.0.decoration_key(styles[index]).is_some(),
+                "pane material {index} was displaced by lower-priority materials"
+            );
+        }
     }
 
     #[test]
@@ -1140,7 +1771,7 @@ mod tests {
             markers.push((artwork, frame, effects, original, image));
         }
         let mut rich = bkpr_tui_framework::blank(size);
-        assert!(chrome.decorate_pane(&mut rich, rect, 0, 64, false, &[]));
+        assert!(chrome.place_pane_base(&mut rich, rect, 0, 64, pane_base(false, &[])));
         for raised in [false, true] {
             assert!(chrome.decorate_window_in_clipped(&mut rich, rect, raised, 128, &[]));
             assert!(chrome.decorate_window_with_geometry(
@@ -1204,13 +1835,12 @@ mod tests {
         let mut native = bkpr_tui_framework::graphics_frame(size);
         chrome.prepare_panes(size, absolute.into_iter());
         for (index, rect) in absolute.into_iter().enumerate() {
-            assert!(chrome.decorate_pane(
+            assert!(chrome.place_pane_base(
                 &mut native,
                 rect,
                 index,
                 1 + index as u32 * 64,
-                false,
-                &[]
+                pane_base(false, &[])
             ));
         }
         assert_eq!(chat.images.len(), 1);
@@ -1252,7 +1882,7 @@ mod tests {
         let mut plain = bkpr_tui_framework::blank(size);
         bkpr_tui_framework::text(&mut plain, 1, 1, "retained title and content", false);
         let original = plain.clone();
-        assert!(!chrome.decorate_pane(&mut plain, rect, 0, 64, false, &[]));
+        assert!(!chrome.place_pane_base(&mut plain, rect, 0, 64, pane_base(false, &[])));
         assert_eq!(
             chrome.decorate_chat_panes(&mut plain, origin, &sections, 1, std::iter::empty()),
             0
@@ -1297,7 +1927,7 @@ mod tests {
             ));
             assert!(std::sync::Arc::ptr_eq(image, &effects.images[0]));
         }
-        assert!(chrome.decorate_pane(&mut plain, rect, 0, 64, false, &[]));
+        assert!(chrome.place_pane_base(&mut plain, rect, 0, 64, pane_base(false, &[])));
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub(super) struct DerivedKey {
     pub visible: Rect,
 }
 /// A viewport-clipped image placement ready for physical terminal encoding.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Projection {
     /// Canonical or compositor-aliased image generation.
     pub image: ImageKey,
@@ -58,6 +58,15 @@ pub(super) struct Projection {
     pub placement_id: usize,
 }
 impl Projection {
+    pub(super) fn tile_grid(&self) -> (u32, u32) {
+        self.derived.map_or((1, 1), |key| {
+            (
+                key.visible.width.div_ceil(MAX_TILE_DIMENSION),
+                key.visible.height.div_ceil(MAX_TILE_DIMENSION),
+            )
+        })
+    }
+
     pub(super) fn pixel_bounds(&self, size: Size) -> Rect {
         let (width, height) = if let Some(key) = self.derived {
             (key.visible.width, key.visible.height)
@@ -280,6 +289,34 @@ fn project(
     reuse_constant_axes(&mut projection, viewport);
     Ok(Some(projection))
 }
+/// Count the pre-occlusion placement tiles a frame projects into `viewport`.
+pub(super) fn projected_placement_count(frame: &Frame, viewport: Size) -> usize {
+    if frame.size.cell_width == 0
+        || frame.size.cell_height == 0
+        || viewport.cell_width == 0
+        || viewport.cell_height == 0
+    {
+        return usize::MAX;
+    }
+    let mut total = 0_usize;
+    for (index, placement) in frame.placements.iter().enumerate() {
+        let projected = match project(placement, frame.size, viewport, index + 1) {
+            Ok(Some(projected)) => projected,
+            Ok(None) => continue,
+            Err(_) => return usize::MAX,
+        };
+        let (columns, rows) = projected.tile_grid();
+        let tiles = usize::try_from(columns)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(usize::try_from(rows).unwrap_or(usize::MAX));
+        total = total.saturating_add(tiles);
+        if total == usize::MAX {
+            return total;
+        }
+    }
+    total
+}
+
 /// Validate image resources and project placements into the viewport, borrowing pixels.
 /// Every referenced image generation must be resident in the frame.
 /// Rejects invalid resources/crops, zero cell metrics, overflow and excessive working sets.
@@ -338,12 +375,7 @@ pub(super) fn prepare<'a>(frame: &'a Frame, viewport: Size) -> Result<Prepared<'
         let Some(projected) = project(p, frame.size, viewport, index + 1)? else {
             continue;
         };
-        let (columns, rows) = projected.derived.map_or((1, 1), |key| {
-            (
-                key.visible.width.div_ceil(MAX_TILE_DIMENSION),
-                key.visible.height.div_ceil(MAX_TILE_DIMENSION),
-            )
-        });
+        let (columns, rows) = projected.tile_grid();
         for tile_y in 0..rows {
             for tile_x in 0..columns {
                 let mut tile = projected;

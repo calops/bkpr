@@ -296,8 +296,13 @@ shows the keys for the current mode. Run `bkpr keys` for the full list.
 | `Ctrl-b Ctrl-b` | Send literal Ctrl-b to the live application |
 
 Mouse users can activate sidebar items, drag dividers and select terminal text.
-Double-click a divider to balance its two sides. Mouse-aware applications retain
-their own gestures; host terminals may reserve selection shortcuts.
+Hovering a sidebar pane row highlights the matching visible pane with a sidebar
+link bar and corner brackets on a secondary pane, without changing focus or
+input; a focused or zoomed pane keeps its own indicator, and a visible terminal
+pane's metadata popover still opens. Double-click a divider to balance its two
+sides.
+Mouse-aware applications retain their own gestures; host terminals may reserve
+selection shortcuts.
 See [copy and selection](docs/reference.md#selection-and-copy).
 
 ### Decorative graphics cache

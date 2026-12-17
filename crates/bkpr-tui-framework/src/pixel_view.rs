@@ -567,6 +567,17 @@ impl View {
         self.fit
     }
 
+    /// Pre-occlusion image and placement estimate for this view's retained tiles.
+    pub fn retained_budget(&self) -> (usize, usize) {
+        let (columns, rows) = self.fit.tile_grid();
+        let stock = usize::try_from(u64::from(columns).saturating_mul(u64::from(rows)))
+            .unwrap_or(usize::MAX);
+        (
+            self.frame.images.len().max(stock),
+            self.frame.placements.len().max(stock),
+        )
+    }
+
     /// Mount as an opaque scene surface, using the observed host background for
     /// letterboxing. A missing baseline or changed metrics do not paint old pixels.
     pub fn surface<'a>(

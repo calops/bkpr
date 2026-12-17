@@ -181,6 +181,10 @@ pub enum SurfaceContent<'a> {
     ),
     /// Image placements only; cells, cursor ownership and hit testing are ignored.
     Graphics,
+    /// Optional image placements whose loss may trigger a caller fallback
+    /// before displacing live pixel views or exceeding the composed resource
+    /// limit. Cells, cursor ownership and hit testing are ignored like `Graphics`.
+    OptionalGraphics,
 }
 /// View-local default and indexed colors, leaving explicit RGB colors unchanged.
 /// Missing palette entries fall back to the canonical frame palette.
@@ -255,7 +259,7 @@ impl<'a> Surface<'a> {
 
     fn cell_rect(&self) -> Option<Rect> {
         match self.content {
-            SurfaceContent::Graphics => None,
+            SurfaceContent::Graphics | SurfaceContent::OptionalGraphics => None,
             SurfaceContent::All
             | SurfaceContent::LivePixels(_)
             | SurfaceContent::AdaptivePopup { .. }
@@ -282,7 +286,9 @@ impl<'a> Surface<'a> {
     fn interactive(&self) -> bool {
         !matches!(
             self.content,
-            SurfaceContent::Graphics | SurfaceContent::Annotation(_)
+            SurfaceContent::Graphics
+                | SurfaceContent::OptionalGraphics
+                | SurfaceContent::Annotation(_)
         )
     }
 
@@ -638,7 +644,7 @@ fn clip_projections(
     for p in placements.drain(..) {
         clip_projection(p, cover, size, underlay, |fragment| output.push(fragment));
         if output.len() > geometry::MAX_PLACEMENTS {
-            bail!("composed projection limit");
+            return Err(super::SceneResourceLimit.into());
         }
     }
     *placements = output;
@@ -1540,6 +1546,9 @@ impl Renderer {
     /// the ordinary glyph at the same anchor. On verified hosts a three-times
     /// offer falls back to double-size, then ordinary, when cells in the block
     /// are clipped, covered, selected, or have incompatible content or colors.
+    /// A composed-placement overflow reports [`SCENE_RESOURCE_LIMIT_ERROR`] before output.
+    /// Optional graphics surfaces report [`SceneResourceLimit`] instead of
+    /// exceeding that budget or displacing live pixel views.
     pub fn render_with_cell_artwork(
         &mut self,
         out: &mut impl Write,
@@ -1638,6 +1647,7 @@ impl Renderer {
             derived: HashSet::new(),
             placements: Vec::new(),
         };
+        let mut optional_placements = false;
         let mut retained = HashSet::new();
         let mut alias = |id: &str, key| {
             let namespace = if self.scoped_surfaces.contains(id) {
@@ -1653,14 +1663,19 @@ impl Renderer {
         // Native image depth is pane-local. Preserve each Kitty text/background
         // band, but rank images by scene layer before their local depth so a
         // pane cannot paint over a later transparent effect with an extreme z.
-        // A common ordinal also preserves scene ordering when an above-text
-        // fragment is moved into the below-text band by a later cell underlay.
-        let mut depth = 0_i32;
+        // Each surface owns a fixed depth slot, so adding placements within one
+        // surface never shifts unrelated later surfaces; local order still
+        // preserves scene ordering when an above-text fragment is demoted.
+        const SURFACE_DEPTH_STRIDE: i32 = 8192;
         for (index, surface) in scene.surfaces.iter().enumerate() {
             let r = surface.rect;
             if r.width == 0 || r.height == 0 {
                 continue;
             }
+            let base_depth = i32::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_mul(SURFACE_DEPTH_STRIDE))
+                .context("scene image depth capacity exhausted")?;
             if let Some(art) = artwork {
                 if surface.id == art.text && surface.content == SurfaceContent::Cells
                     && r == (Rect { x: 0, y: 0, width: scene.size.cols, height: scene.size.rows })
@@ -1668,8 +1683,7 @@ impl Renderer {
                     artwork_cells = Some(index);
                 }
                 if surface.id == art.before && artwork_cells.is_some() && artwork_depth.is_none() {
-                    artwork_depth = Some(depth + 1);
-                    depth += 2;
+                    artwork_depth = Some(base_depth.saturating_sub(1));
                 }
             }
             if let Some(cover) = surface.cell_rect() {
@@ -1720,21 +1734,29 @@ impl Renderer {
                 continue;
             }
             if matches!(surface.content, SurfaceContent::LivePixels(_)) {
-                live_pixels.push((index, depth));
-                depth = depth
-                    .checked_add(1)
-                    .context("scene image depth capacity exhausted")?;
+                live_pixels.push((index, base_depth));
                 continue;
             }
             let mut local = geometry::prepare(surface.frame, r.size(scene.size))?;
+            if matches!(surface.content, SurfaceContent::OptionalGraphics)
+                && !local.placements.is_empty()
+            {
+                optional_placements = true;
+            }
             if !local.placements.is_sorted_by_key(|p| p.z) {
                 local.placements.sort_by_key(|p| p.z);
             }
+            let mut local_depth = 0_i32;
             append_layer(
                 &mut prepared,
                 local,
                 |p| {
-                    depth = depth.checked_add(1).context("scene image depth capacity exhausted")?;
+                    local_depth = local_depth
+                        .checked_add(1)
+                        .context("scene image depth capacity exhausted")?;
+                    let depth = base_depth
+                        .checked_add(local_depth)
+                        .context("scene image depth capacity exhausted")?;
                     position_projection(p, r, depth)
                 },
                 |key| alias(surface.id, key),
@@ -1761,6 +1783,13 @@ impl Renderer {
             offers.iter().map(|offer| offer.view.previous()).collect()
         };
         let choices = live_pixel_admission::select(&mut offers, &prior, available)?;
+        if optional_placements
+            && choices.iter().any(|(choice, _)| {
+                matches!(choice, Choice::Limit | Choice::Pending)
+            })
+        {
+            return Err(super::SceneResourceLimit.into());
+        }
         let mut publications = Vec::new();
         for (offer, (choice, pressure)) in offers.iter().zip(choices) {
             let index = offer.index;
@@ -1826,7 +1855,7 @@ impl Renderer {
         if prepared.images.len() > geometry::MAX_IMAGES
             || prepared.placements.len() > geometry::MAX_PLACEMENTS
         {
-            bail!("composed scene resource limit");
+            return Err(super::SceneResourceLimit.into());
         }
         self.scaled.clear();
         if let Some(offer) = scaled.filter(|(_, glyphs)| !glyphs.is_empty())
@@ -1955,6 +1984,557 @@ mod scene_tests {
                 assert!(small.source_at("right", &renderer.hit_map(&scene), right.x, 0).is_some());
             }
         }
+    }
+
+    #[test]
+    fn appended_overlay_placements_keep_unrelated_surfaces_stable() {
+        let size = Size {
+            cols: 20,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let image = |id, color| {
+            Arc::new(Image {
+                id,
+                generation: 1,
+                width: 1,
+                height: 1,
+                format: PixelFormat::Rgba,
+                pixels: vec![color, color, color, 255],
+                source: None,
+            })
+        };
+        let placement = |image_id, col, row, placement_id| Placement {
+            image_id,
+            generation: 1,
+            placement_id,
+            col,
+            row,
+            offset_x: 0,
+            offset_y: 0,
+            width: 8,
+            height: 16,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::AboveText,
+            z: 0,
+        };
+        let mut chrome = graphics_frame(size);
+        let mut later = graphics_frame(size);
+        chrome.images.push(image(1, 20));
+        chrome.placements.push(placement(1, 0, 0, 1));
+        later.images.push(image(2, 40));
+        later.placements.push(placement(2, 0, 1, 1));
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let surface = |id, frame| Surface {
+            id,
+            frame,
+            rect: full,
+            palette: None,
+            selection: &[],
+            search: &[],
+            focused: false,
+            faint: false,
+            content: SurfaceContent::Graphics,
+        };
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let first_chrome = chrome.clone();
+        let mut first = Vec::new();
+        {
+            let scene = Scene {
+                size,
+                surfaces: vec![
+                    surface("chrome", &first_chrome),
+                    surface("later", &later),
+                ],
+            };
+            renderer.render(&mut first, &scene, &host, &mut terminal).unwrap();
+        }
+        let first_text = String::from_utf8_lossy(&first);
+        let physical_id = |pid: &str| -> u32 {
+            first_text
+                .split("\x1b_Ga=p,i=")
+                .skip(1)
+                .find_map(|chunk| {
+                    let (id, rest) = chunk.split_once(",p=")?;
+                    let (found, _) = rest.split_once(',')?;
+                    (found == pid).then(|| id.parse().unwrap())
+                })
+                .unwrap()
+        };
+        let chrome_id = physical_id("1");
+        let later_id = physical_id("2");
+        chrome.images.push(image(3, 60));
+        chrome.placements.push(placement(3, 1, 0, 2));
+        let mut second = Vec::new();
+        {
+            let scene = Scene {
+                size,
+                surfaces: vec![surface("chrome", &chrome), surface("later", &later)],
+            };
+            renderer.render(&mut second, &scene, &host, &mut terminal).unwrap();
+        }
+        let text = String::from_utf8_lossy(&second);
+        assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={chrome_id}")));
+        assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={later_id}")));
+        assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={chrome_id},p=1")));
+        assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={later_id},p=2")));
+        assert!(!text.contains(&format!("\x1b_Ga=p,i={chrome_id},p=1,")));
+        assert!(!text.contains(&format!("\x1b_Ga=p,i={later_id},p=2,")));
+        assert!(text.contains(",p=3,"));
+        assert_eq!(terminal.graphics.projections.len(), 3);
+        let mut third = Vec::new();
+        {
+            let scene = Scene {
+                size,
+                surfaces: vec![
+                    surface("chrome", &first_chrome),
+                    surface("later", &later),
+                ],
+            };
+            renderer.render(&mut third, &scene, &host, &mut terminal).unwrap();
+        }
+        let text = String::from_utf8_lossy(&third);
+        assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={chrome_id}")));
+        assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={later_id}")));
+        assert!(!text.contains(&format!("\x1b_Ga=p,i={chrome_id},p=1,")));
+        assert!(!text.contains(&format!("\x1b_Ga=p,i={later_id},p=2,")));
+        assert_eq!(terminal.graphics.projections.len(), 2);
+    }
+
+    #[test]
+    fn text_only_redraw_preserves_physical_ids_for_later_removal() {
+        let size = Size {
+            cols: 20,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let image = |id, color| {
+            Arc::new(Image {
+                id,
+                generation: 1,
+                width: 1,
+                height: 1,
+                format: PixelFormat::Rgba,
+                pixels: vec![color, color, color, 255],
+                source: None,
+            })
+        };
+        let placement = |image_id, col, row, placement_id| Placement {
+            image_id,
+            generation: 1,
+            placement_id,
+            col,
+            row,
+            offset_x: 0,
+            offset_y: 0,
+            width: 8,
+            height: 16,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::AboveText,
+            z: 0,
+        };
+        let mut chrome = graphics_frame(size);
+        chrome.images.push(image(1, 20));
+        chrome.images.push(image(3, 60));
+        chrome.placements.push(placement(3, 1, 0, 1));
+        chrome.placements.push(placement(1, 0, 0, 2));
+        let mut later = graphics_frame(size);
+        later.images.push(image(2, 40));
+        later.placements.push(placement(2, 0, 1, 1));
+        let mut text_a = blank(size);
+        let mut text_b = blank(size);
+        let mut text_c = blank(size);
+        text(&mut text_a, 0, 0, "A", false);
+        text(&mut text_b, 0, 0, "B", false);
+        text(&mut text_c, 0, 0, "C", false);
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let render = |renderer: &mut Renderer,
+                      terminal: &mut TerminalGuard,
+                      chrome: &Frame,
+                      later: &Frame,
+                      text: &Frame|
+         -> Vec<u8> {
+            let scene = Scene {
+                size,
+                surfaces: vec![
+                    Surface {
+                        id: "text",
+                        frame: text,
+                        rect: full,
+                        palette: None,
+                        selection: &[],
+                        search: &[],
+                        focused: false,
+                        faint: false,
+                        content: SurfaceContent::Cells,
+                    },
+                    Surface {
+                        id: "chrome",
+                        frame: chrome,
+                        rect: full,
+                        palette: None,
+                        selection: &[],
+                        search: &[],
+                        focused: false,
+                        faint: false,
+                        content: SurfaceContent::Graphics,
+                    },
+                    Surface {
+                        id: "later",
+                        frame: later,
+                        rect: full,
+                        palette: None,
+                        selection: &[],
+                        search: &[],
+                        focused: false,
+                        faint: false,
+                        content: SurfaceContent::Graphics,
+                    },
+                ],
+            };
+            let mut out = Vec::new();
+            renderer.render(&mut out, &scene, &host, terminal).unwrap();
+            out
+        };
+        let first = render(&mut renderer, &mut terminal, &chrome, &later, &text_a);
+        let first_text = String::from_utf8_lossy(&first);
+        let later_id = first_text
+            .split("\x1b_Ga=p,i=")
+            .skip(1)
+            .find_map(|chunk| {
+                let (id, rest) = chunk.split_once(",p=")?;
+                let (found, _) = rest.split_once(',')?;
+                (found == "3").then(|| id.parse::<u32>().unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing placement 3 in {first_text}"));
+        let mut chrome_b = chrome.clone();
+        chrome_b.placements.remove(1);
+        let second = render(&mut renderer, &mut terminal, &chrome_b, &later, &text_b);
+        let second_text = String::from_utf8_lossy(&second);
+        assert!(!second_text.contains(&format!("\x1b_Ga=d,d=i,i={later_id}")));
+        assert!(!second_text.contains(&format!("\x1b_Ga=p,i={later_id},")));
+        let third = render(&mut renderer, &mut terminal, &chrome_b, &later, &text_c);
+        let third_text = String::from_utf8_lossy(&third);
+        assert!(!third_text.contains("\x1b_Ga="));
+        let mut later_d = later.clone();
+        later_d.placements.clear();
+        let fourth = render(&mut renderer, &mut terminal, &chrome_b, &later_d, &text_c);
+        let fourth_text = String::from_utf8_lossy(&fourth);
+        assert!(fourth_text.contains(&format!(
+            "\x1b_Ga=d,d=i,i={later_id},p=3,q=2\x1b\\"
+        )));
+        assert_eq!(terminal.graphics.projections.len(), 1);
+    }
+
+    #[test]
+    fn disjoint_row_damage_does_not_rewrite_unchanged_middle_text() {
+        let size = Size {
+            cols: 40,
+            rows: 2,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let scene = |frame| Scene {
+            size,
+            surfaces: vec![Surface {
+                id: "proof",
+                rect: full,
+                frame,
+                palette: None,
+                selection: &[],
+                search: &[],
+                focused: false,
+                faint: false,
+                content: SurfaceContent::Cells,
+            }],
+        };
+        let mut before = blank(size);
+        text(&mut before, 0, 0, "L", false);
+        text(&mut before, 15, 0, "MIDDLE", false);
+        text(&mut before, 35, 0, "R", false);
+        let mut first = Vec::new();
+        renderer
+            .render(&mut first, &scene(&before), &host, &mut terminal)
+            .unwrap();
+        let mut after = before.clone();
+        text(&mut after, 0, 0, "X", false);
+        text(&mut after, 35, 0, "Y", false);
+        let mut second = Vec::new();
+        renderer
+            .render(&mut second, &scene(&after), &host, &mut terminal)
+            .unwrap();
+        let output = String::from_utf8_lossy(&second);
+        assert!(!output.contains("MIDDLE"));
+        assert!(output.contains('X'));
+        assert!(output.contains('Y'));
+    }
+
+    #[test]
+    fn clipping_overflow_reports_resource_limit_before_output_and_plain_retry_succeeds() {
+        let size = Size {
+            cols: 10,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let image = Arc::new(Image {
+            id: 1,
+            generation: 1,
+            width: 4,
+            height: 4,
+            format: PixelFormat::Rgba,
+            pixels: vec![8; 4 * 4 * 4],
+            source: None,
+        });
+        let placement = |id: u32| Placement {
+            image_id: 1,
+            generation: 1,
+            placement_id: id,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: u32::from(size.cols) * size.cell_width,
+            height: u32::from(size.rows) * size.cell_height,
+            source_x: 0,
+            source_y: 0,
+            source_width: 4,
+            source_height: 4,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        };
+        let mut base = blank(size);
+        base.images.push(Arc::clone(&image));
+        base.placements.extend((1..=1020).map(placement));
+        let mut optional = graphics_frame(size);
+        optional.images.push(Arc::clone(&image));
+        optional.placements.extend((2001..=2020).map(placement));
+        let popup_rect = Rect {
+            x: 2,
+            y: 1,
+            width: 6,
+            height: 2,
+        };
+        let popup = blank(popup_rect.size(size));
+        let surface = |id, frame, rect, content| Surface {
+            id,
+            frame,
+            rect,
+            palette: None,
+            content,
+            selection: &[],
+            search: &[],
+            focused: false,
+            faint: false,
+        };
+        let host = ColorProbe::default();
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let mut out = Vec::new();
+        let overflowing = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, full, SurfaceContent::All),
+                surface("optional", &optional, full, SurfaceContent::OptionalGraphics),
+                surface("popup", &popup, popup_rect, SurfaceContent::Cells),
+            ],
+        };
+        let error = renderer
+            .render(&mut out, &overflowing, &host, &mut terminal)
+            .unwrap_err();
+        assert!(error.is::<SceneResourceLimit>(), "{error:?}");
+        assert!(out.is_empty());
+
+        let plain = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, full, SurfaceContent::All),
+                surface("popup", &popup, popup_rect, SurfaceContent::Cells),
+            ],
+        };
+        renderer
+            .render(&mut out, &plain, &host, &mut terminal)
+            .unwrap();
+    }
+
+    #[test]
+    fn optional_graphics_yield_to_live_pixels_before_the_scene_limit() {
+        let size = Size {
+            cols: 62,
+            rows: 2,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let base_rect = Rect {
+            x: 0,
+            y: 0,
+            width: 5,
+            height: 2,
+        };
+        let live_rect = Rect {
+            x: 5,
+            y: 0,
+            width: 16,
+            height: 2,
+        };
+        let source = (
+            u32::from(live_rect.width) * size.cell_width,
+            u32::from(live_rect.height) * size.cell_height,
+        );
+        let fit = crate::pixel_view::Fit::new(source, live_rect.size(size)).unwrap();
+        let mut view = crate::pixel_view::View::new(fit);
+        let baseline = crate::pixel_view::TileDamage::new(fit)
+            .rasterize(
+                &vec![255; (source.0 * source.1 * 4) as usize],
+                PixelFormat::Rgba,
+                1,
+            )
+            .unwrap()
+            .expect("baseline pixels");
+        view.apply(baseline, &mut Vec::new());
+        let live_cost = view.retained_budget().1;
+        let mut host = ColorProbe::default();
+        let query = host.graphics.begin();
+        let id = std::str::from_utf8(&query)
+            .unwrap()
+            .split("i=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
+        host.feed(format!("graphics;Gi={id};OK").as_bytes());
+        let live_surface = || view.surface("live", live_rect, size, &host).unwrap();
+        let image = Arc::new(Image {
+            id: 1,
+            generation: 1,
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgba,
+            pixels: vec![8, 24, 48, 255],
+            source: None,
+        });
+        let mut base = blank(base_rect.size(size));
+        base.images.push(Arc::clone(&image));
+        let count = geometry::MAX_PLACEMENTS - live_cost;
+        base.placements.extend((1..=count as u32).map(|id| Placement {
+            image_id: 1,
+            generation: 1,
+            placement_id: id,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 1,
+            height: 1,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        }));
+        let mut optional = graphics_frame(size);
+        optional.images.push(Arc::clone(&image));
+        optional.placements.extend((3001..=3002).map(|id| Placement {
+            image_id: 1,
+            generation: 1,
+            placement_id: id,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 1,
+            height: 1,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        }));
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let surface = |id, frame, rect, content| Surface {
+            id,
+            frame,
+            rect,
+            palette: None,
+            content,
+            selection: &[],
+            search: &[],
+            focused: false,
+            faint: false,
+        };
+        let mut renderer = Renderer::default();
+        let mut terminal = terminal();
+        let mut out = Vec::new();
+        let blocked = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, base_rect, SurfaceContent::All),
+                live_surface(),
+                surface("optional", &optional, full, SurfaceContent::OptionalGraphics),
+            ],
+        };
+        let error = renderer
+            .render(&mut out, &blocked, &host, &mut terminal)
+            .unwrap_err();
+        assert!(error.is::<SceneResourceLimit>(), "{error:?}");
+        assert!(out.is_empty());
+        let plain = Scene {
+            size,
+            surfaces: vec![
+                surface("base", &base, base_rect, SurfaceContent::All),
+                live_surface(),
+            ],
+        };
+        renderer
+            .render(&mut out, &plain, &host, &mut terminal)
+            .unwrap();
+        assert!(renderer.pixel_view_presented(1));
     }
 
     #[test]
@@ -3208,13 +3788,14 @@ mod scene_tests {
         let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers);
         assert!(out.contains(scaled_wide) && out.contains(scaled_narrow));
 
-        // Different glyphs on each side make ordinary row damage span the
-        // retained lower half, even though its own canonical cells did not change.
+        // Disjoint ordinary damage on either side does not retire the retained
+        // lower half, even though those glyph cells changed on the same row.
         text(&mut fallback, 0, 1, "北", false);
         text(&mut fallback, 7, 1, "南", false);
         let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers);
-        assert!(out.find(retire_wide).unwrap() < out.find("北").unwrap());
-        assert!(out.find("南").unwrap() < out.find(scaled_wide).unwrap());
+        assert!(out.find("北").unwrap() < out.find("南").unwrap());
+        assert!(!out.contains(retire_wide));
+        assert!(!out.contains(scaled_wide));
         assert!(!out.contains("\x1b[1;10H"));
 
         let out = draw(&mut renderer, &mut terminal, size, &fallback, &markers[..1]);
@@ -4588,6 +5169,10 @@ mod scene_tests {
             background: [30; 3],
             surface: [20; 3],
             foreground: [200; 3],
+            mark: None,
+            mark_width_milli: 0,
+            mark_frame_px: None,
+            transparent_left_gutter: false,
             inset_px: [8, 16],
             outset_px: [0, 0],
             radius_px: 12,
