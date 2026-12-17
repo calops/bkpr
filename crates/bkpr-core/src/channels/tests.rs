@@ -382,6 +382,7 @@ fn waking() -> ChannelSettings {
 
 fn post(key: &str) -> ChannelPost {
     ChannelPost {
+        attachment_spans: Vec::new(),
         idempotency_key: key.into(),
         text: "a post quoting @Coordinator".into(),
         intent: PostIntent::Note,
@@ -422,11 +423,158 @@ fn posted(response: ChannelResponse) -> MessageSummary {
 
 fn messages(channel: &ChannelId, before: Option<u64>, limit: u16) -> ChannelRequest {
     ChannelRequest::History {
+        supports_attachment_spans: false,
         supports_file_attachments: true,
         channel_id: channel.clone(),
         before,
         after: None,
         limit,
+    }
+}
+
+#[test]
+fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let old_text = "retained plain 東京";
+    let old_request = send(
+        &channel,
+        ChannelPost {
+            text: old_text.into(),
+            ..post("before-spans")
+        },
+    );
+    let old_receipt = f.as_actor(&f.a, old_request.clone()).unwrap();
+    let old = posted(old_receipt.clone());
+    f.engine
+        .with_store(|store| {
+            store
+                .connection
+                .execute_batch("DROP TABLE post_attachment_spans; PRAGMA user_version=21;")?;
+            Ok(())
+        })
+        .unwrap();
+    let f = f.reopen();
+    assert_eq!(f.as_actor(&f.a, old_request).unwrap(), old_receipt);
+    let ChannelResponse::Message { message } = f
+        .request(ChannelRequest::Read {
+            channel_id: channel.clone(),
+            message_id: old.id,
+            supports_file_attachments: true,
+            supports_attachment_spans: false,
+        })
+        .unwrap()
+    else {
+        panic!("legacy exact read")
+    };
+    assert_eq!(message.text, old_text);
+    assert!(message.attachment_spans.is_empty());
+
+    let attachment = uploaded(f.as_actor(&f.a, upload(&channel, png())).unwrap());
+    let mut body = post("positioned");
+    body.text = "東京 [Image 1] explicitly, [Image 1] plain".into();
+    body.attachments.push(attachment.id.clone());
+    let start = "東京 ".len() as u32;
+    body.attachment_spans.push(ChannelAttachmentSpan {
+        start,
+        end: start + "[Image 1]".len() as u32,
+        attachment_id: attachment.id,
+    });
+    let mut wrong_kind = body.clone();
+    wrong_kind.text = body.text.replacen("[Image 1]", "[File 1]", 1);
+    wrong_kind.attachment_spans[0].end -= 1;
+    let error = f.as_actor(&f.a, send(&channel, wrong_kind)).unwrap_err();
+    assert!(error.to_string().contains("stored file kind"));
+    let receipt = f.as_actor(&f.a, send(&channel, body.clone())).unwrap();
+    let message_id = posted(receipt.clone()).id;
+    let f = f.reopen();
+    assert_eq!(
+        f.as_actor(&f.a, send(&channel, body.clone())).unwrap(),
+        receipt
+    );
+
+    let mut offset = 0;
+    let mut reassembled = String::new();
+    let mut found = false;
+    loop {
+        let page = f
+            .engine
+            .with_store(|store| {
+                store.compact_message(
+                    ChannelRequest::Read {
+                        channel_id: channel.clone(),
+                        message_id: message_id.clone(),
+                        supports_file_attachments: true,
+                        supports_attachment_spans: false,
+                    },
+                    &|workspace| f.authority(&f.a, workspace),
+                    offset,
+                    4,
+                    Some(WORKSPACE),
+                )
+            })
+            .unwrap();
+        let text = page["text"].as_str().unwrap();
+        if (offset..offset + text.len()).contains(&(start as usize)) {
+            let spans: Vec<ChannelAttachmentSpan> =
+                serde_json::from_value(page["attachment_spans"].clone()).unwrap();
+            assert_eq!(spans, body.attachment_spans);
+            assert!(
+                offset + text.len() < spans[0].end as usize,
+                "test must cross a page boundary"
+            );
+            found = true;
+        } else {
+            assert!(page.get("attachment_spans").is_none());
+        }
+        assert_eq!(page.get("attachment_labels").is_some(), offset == 0);
+        reassembled.push_str(text);
+        if let Some(next) = page["next_offset"].as_u64() {
+            assert_eq!(next as usize, reassembled.len());
+            offset = next as usize;
+        } else {
+            break;
+        }
+    }
+    assert!(found);
+    assert_eq!(reassembled.as_bytes(), body.text.as_bytes());
+    let mut altered = body.clone();
+    let last = altered.text.rfind("[Image 1]").unwrap() as u32;
+    altered.attachment_spans[0].start = last;
+    altered.attachment_spans[0].end = last + "[Image 1]".len() as u32;
+    assert!(f.as_actor(&f.a, send(&channel, altered)).is_err());
+
+    for supports_attachment_spans in [false, true] {
+        let request = ChannelRequest::History {
+            channel_id: channel.clone(),
+            before: None,
+            after: None,
+            limit: 1,
+            supports_file_attachments: true,
+            supports_attachment_spans,
+        };
+        let ChannelResponse::History {
+            messages,
+            supports_attachment_spans: advertised,
+            ..
+        } = f.request(request).unwrap()
+        else {
+            panic!("expected history")
+        };
+        assert_eq!(advertised, supports_attachment_spans);
+        let [message] = messages.as_slice() else {
+            panic!("expected one message")
+        };
+        assert_eq!(message.text, body.text);
+        assert_eq!(message.attachments[0].id, body.attachments[0]);
+        assert_eq!(
+            message.attachment_spans.as_slice(),
+            if supports_attachment_spans {
+                &body.attachment_spans
+            } else {
+                &[][..]
+            }
+        );
     }
 }
 
@@ -547,6 +695,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
             &f.b,
             ChannelRequest::Read {
                 supports_file_attachments: true,
+                supports_attachment_spans: false,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -584,6 +733,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
             &f.b,
             ChannelRequest::Read {
                 supports_file_attachments: true,
+                supports_attachment_spans: false,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -1600,6 +1750,7 @@ fn wake_claim_uses_oldest_channel_and_caps_each_batch_in_sequence_order() {
         .with_store(|store| {
             store.compact_message(
                 ChannelRequest::Read {
+                    supports_attachment_spans: false,
                     supports_file_attachments: true,
                     channel_id: ChannelId("#desk".into()),
                     message_id: between.id.clone(),
@@ -1858,6 +2009,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
     assert_eq!(
         f.request(messages(&id, None, 1)).unwrap(),
         ChannelResponse::History {
+            supports_attachment_spans: false,
             messages: Vec::new(),
             next_before: None,
             next_after: None,
@@ -1908,6 +2060,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
     changed.source.as_mut().unwrap().message_id = MessageId("different-source-post".into());
     assert!(run(send(&id, changed)).is_err());
     let ChannelResponse::Message { message: actual } = run(ChannelRequest::Read {
+        supports_attachment_spans: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         message_id: message.id.clone(),
@@ -2233,6 +2386,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
             if messages.len() == 1 && messages[0].message == message && messages[0].attachments == [attachment.clone()])
     );
     let response = run(ChannelRequest::Read {
+        supports_attachment_spans: false,
         supports_file_attachments: true,
         channel_id: id,
         message_id: message.id.clone(),
@@ -2958,6 +3112,7 @@ fn body_budget_and_cursor_allow_contiguous_forward_catch_up() {
     }
     f.as_actor(&f.a, mark(&id, count)).unwrap();
     let after = |after| ChannelRequest::History {
+        supports_attachment_spans: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -2971,6 +3126,7 @@ fn body_budget_and_cursor_allow_contiguous_forward_catch_up() {
             next_before,
             next_after,
             cursor,
+            ..
         } = f.request(after(bound)).unwrap()
         else {
             panic!("history reply")
@@ -3051,6 +3207,7 @@ fn compact_history_pages_bound_serialized_mention_metadata() {
             .with_store(|store| {
                 store.compact_history(
                     ChannelRequest::History {
+                        supports_attachment_spans: false,
                         supports_file_attachments: true,
                         channel_id: id.clone(),
                         before: None,
@@ -4692,6 +4849,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             )?;
             store.connection.execute_batch(
                 "DROP INDEX attention_posts;
+                 DROP TABLE post_attachment_spans;
                  PRAGMA user_version=20;",
             )?;
             Ok(())
@@ -4713,7 +4871,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             Ok((version, index))
         })
         .unwrap();
-    assert_eq!((version, index), (21, true));
+    assert_eq!((version, index), (22, true));
     assert_eq!(f.reply_ack_receipt_count(), 1);
     let workspaces = || Ok([WORKSPACE.into()].into_iter().collect());
     let ChannelResponse::CatalogSnapshot { channels, .. } = f

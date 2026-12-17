@@ -225,6 +225,7 @@ pub struct Document {
     tables: Vec<table::Table>,
     images: Vec<ImageLink>,
     hyperlinks: Vec<String>,
+    atoms: Vec<Range<usize>>,
 }
 
 /// An inert Markdown image destination; clients resolve only authorized resources.
@@ -241,24 +242,49 @@ impl Document {
     /// Raw HTML is omitted; images and link destinations remain visible as text.
     /// Escape terminal controls and directional formatting before reflow.
     pub fn parse(source: &str) -> Self {
-        Self::parse_with_syntax(source, false)
+        Self::parse_with_syntax(source, &[], false)
     }
 
     /// Parse and highlight code on a worker; grammar initialization and lexing can block.
     /// Unknown languages retain their literal code and supplied language label.
     pub fn parse_highlighted(source: &str) -> Self {
-        Self::parse_with_syntax(source, true)
+        Self::parse_with_syntax(source, &[], true)
     }
 
-    fn parse_with_syntax(source: &str, highlight: bool) -> Self {
+    /// Parse Markdown with atomic ASCII captions at exact, sorted source byte ranges.
+    /// Captions do not change Markdown metadata. Captions whose source would be
+    /// hidden are displayed separately without exposing the surrounding syntax.
+    pub fn parse_highlighted_with_atoms(source: &str, ranges: &[Range<usize>]) -> Self {
+        let mut previous = 0;
+        for range in ranges {
+            if range.start < previous
+                || !source.get(range.clone()).is_some_and(|text| {
+                    !text.is_empty() && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
+                })
+            {
+                return Self::parse_highlighted(source);
+            }
+            previous = range.end;
+        }
+        Self::parse_with_syntax(source, ranges, true)
+    }
+
+    fn parse_with_syntax(source: &str, atoms: &[Range<usize>], highlight: bool) -> Self {
         let mut builder = Builder {
+            source,
+            atom_sources: atoms,
+            emitted_atoms: vec![false; atoms.len()],
             highlight,
             ..Builder::default()
         };
         for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
+            builder.omitted_captions(range.start);
             match event {
                 Event::Start(tag) => builder.start(tag, range),
-                Event::End(tag) => builder.end(tag, source),
+                Event::End(tag) => {
+                    builder.end(tag);
+                    builder.omitted_captions(range.end);
+                }
                 Event::Text(text) => {
                     let offset = source_offset(source, &text, range);
                     if builder.code_block {
@@ -276,10 +302,7 @@ impl Document {
                         builder.safe(&text, offset, false);
                     }
                 }
-                Event::Code(text) => {
-                    let offset = source_offset(source, &text, range);
-                    builder.safe(&text, offset, true);
-                }
+                Event::Code(text) => builder.inline_code(&text, range),
                 Event::SoftBreak | Event::HardBreak => builder.finish_line(true),
                 Event::Rule => {
                     builder.literal("─");
@@ -288,6 +311,7 @@ impl Document {
                 _ => (),
             }
         }
+        builder.omitted_captions(source.len());
         builder.finish_line(false);
         builder.doc
     }
@@ -461,7 +485,7 @@ impl Document {
                 };
                 let line = &self.lines[range.line];
                 let first = range.start == line.text.start;
-                let mut prefix = self.prefix(&line.prefix, layout.columns);
+                let mut prefix = self.prefix(line, layout.columns);
                 if !first || !line.prefix.show_marker {
                     prefix[2] = &SPACES[..prefix[2].len()];
                 }
@@ -530,7 +554,7 @@ impl Document {
 
     fn reflow_line(&self, line_index: usize, columns: usize, mut emit: impl FnMut(RowRange)) {
         let line = &self.lines[line_index];
-        let prefix = self.prefix(&line.prefix, columns);
+        let prefix = self.prefix(line, columns);
         let body_columns = columns - prefix.iter().map(|text| text.len()).sum::<usize>();
         let mut start = line.text.start;
         loop {
@@ -552,6 +576,7 @@ impl Document {
             logical.verbatim,
             start,
             spans,
+            &self.atoms,
         );
         (
             RowRange {
@@ -563,9 +588,24 @@ impl Document {
         )
     }
 
-    fn prefix<'a>(&'a self, prefix: &Prefix, columns: usize) -> [&'a str; 3] {
-        // Leave room for an ordinary double-width glyph even in nested blocks.
-        let budget = columns.saturating_sub(2);
+    fn atom_width(&self, text: &Range<usize>, columns: usize) -> usize {
+        let first = self.atoms.partition_point(|atom| atom.end <= text.start);
+        self.atoms[first..]
+            .iter()
+            .take_while(|atom| atom.start < text.end)
+            .map(|atom| crate::text_width(&self.text[atom.clone()]))
+            .filter(|&width| width <= columns)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn prefix<'a>(&'a self, line: &Line, columns: usize) -> [&'a str; 3] {
+        let prefix = &line.prefix;
+        if !prefix.quote && prefix.indent == 0 && prefix.item.is_none() {
+            return [""; 3];
+        }
+        let atom_width = self.atom_width(&line.text, columns);
+        let budget = columns.saturating_sub(atom_width.max(2));
         let marker = prefix.item.as_ref().map_or("", |item| {
             let marker = match item {
                 Marker::Bullet => "- ",
@@ -579,16 +619,45 @@ impl Document {
                 ""
             }
         });
-        let quote = if prefix.quote && budget - marker.len() >= 2 {
-            "> "
-        } else {
-            ""
+        let quote = match (prefix.quote, budget - marker.len()) {
+            (true, 2..) => "> ",
+            (true, 1) if atom_width > 2 => ">",
+            _ => "",
         };
         let indent = prefix.indent.min(budget - marker.len() - quote.len());
         [quote, &SPACES[..indent], marker]
     }
 
     fn row_runs<'a>(
+        &'a self,
+        range: Range<usize>,
+        mut spans: &'a [Span],
+    ) -> impl Iterator<Item = Run<'a>> {
+        let mut start = range.start;
+        let mut atoms = &self.atoms[self.atoms.partition_point(|atom| atom.end <= start)..];
+        std::iter::from_fn(move || {
+            if start == range.end {
+                return None;
+            }
+            // Use the same boundaries as reflow, even next to combining marks.
+            let boundary = match atoms.first() {
+                Some(atom) if start < atom.start => atom.start,
+                Some(atom) => {
+                    atoms = &atoms[1..];
+                    atom.end
+                }
+                None => range.end,
+            }
+            .min(range.end);
+            span_at(&mut spans, start);
+            let fragment = self.row_fragment(start..boundary, spans);
+            start = boundary;
+            Some(fragment)
+        })
+        .flatten()
+    }
+
+    fn row_fragment<'a>(
         &'a self,
         range: Range<usize>,
         mut spans: &'a [Span],
@@ -698,7 +767,14 @@ struct Cut {
     replace: bool,
 }
 
-fn row_cut(rest: &str, columns: usize, verbatim: bool, start: usize, mut spans: &[Span]) -> Cut {
+fn row_cut(
+    rest: &str,
+    columns: usize,
+    verbatim: bool,
+    start: usize,
+    mut spans: &[Span],
+    atoms: &[Range<usize>],
+) -> Cut {
     let breakable = |offset, glyph: &str, spans: &mut &[Span]| {
         !verbatim && glyph == " " && !span_at(spans, start + offset).style.inline_code
     };
@@ -706,7 +782,37 @@ fn row_cut(rest: &str, columns: usize, verbatim: bool, start: usize, mut spans: 
     let mut cell_bytes = 0;
     let mut word_break: Option<(usize, usize)> = None;
     let mut in_space = false;
-    let mut glyphs = rest.grapheme_indices(true);
+    let mut offset = 0;
+    let mut atoms = &atoms[atoms.partition_point(|atom| atom.start < start)..];
+    let mut chunk = "".grapheme_indices(true);
+    let mut chunk_start = 0;
+    let mut glyphs = std::iter::from_fn(|| {
+        loop {
+            if let Some((byte, glyph)) = chunk.next() {
+                return Some((chunk_start + byte, glyph));
+            }
+            if offset == rest.len() {
+                return None;
+            }
+            let atom = atoms.first().filter(|atom| atom.end - start <= rest.len());
+            if let Some(atom) = atom.filter(|atom| atom.start - start == offset) {
+                let from = offset;
+                offset = atom.end - start;
+                atoms = &atoms[1..];
+                let text = &rest[from..offset];
+                if text.width() <= columns {
+                    return Some((from, text));
+                }
+                // A caption wider than the viewport must remain readable as text.
+                chunk_start = from;
+                chunk = text.grapheme_indices(true);
+            } else {
+                chunk_start = offset;
+                offset = atom.map_or(rest.len(), |atom| atom.start - start);
+                chunk = rest[chunk_start..offset].grapheme_indices(true);
+            }
+        }
+    });
     while let Some((offset, glyph)) = glyphs.next() {
         let cells = glyph.width();
         // A canonical cell accepts at most 8192 text bytes, including any
@@ -758,6 +864,10 @@ fn row_cut(rest: &str, columns: usize, verbatim: bool, start: usize, mut spans: 
 #[derive(Default)]
 struct Builder<'a> {
     doc: Document,
+    source: &'a str,
+    atom_sources: &'a [Range<usize>],
+    emitted_atoms: Vec<bool>,
+    next_omitted: usize,
     open: Option<Line>,
     block_gap: bool,
     bold: usize,
@@ -800,6 +910,20 @@ enum Marker {
 }
 
 impl<'a> Builder<'a> {
+    fn omitted_captions(&mut self, before: usize) {
+        if self.image_start.is_some() || self.table.is_some() {
+            return;
+        }
+        while self
+            .atom_sources
+            .get(self.next_omitted)
+            .is_some_and(|range| range.end <= before)
+        {
+            self.emit_atom(self.next_omitted, self.style(false));
+            self.next_omitted += 1;
+        }
+    }
+
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         match tag {
             Tag::Strong => self.bold += 1,
@@ -900,7 +1024,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn end(&mut self, tag: TagEnd, source: &str) {
+    fn end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Heading(_) => {
                 self.bold -= 1;
@@ -932,7 +1056,7 @@ impl<'a> Builder<'a> {
                 if let Some((dest, range)) =
                     self.links.last_mut().and_then(|link| link.suffix.take())
                 {
-                    let offset = source_offset(source, &dest, range);
+                    let offset = source_offset(self.source, &dest, range);
                     self.literal(" (");
                     self.safe(&dest, offset, false);
                     self.literal(")");
@@ -1056,6 +1180,79 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn inline_code(&mut self, value: &CowStr<'_>, range: Range<usize>) {
+        let offset = source_offset(self.source, value, range.clone());
+        let first = self
+            .atom_sources
+            .partition_point(|atom| atom.end <= range.start);
+        if offset.is_some()
+            || self
+                .atom_sources
+                .get(first)
+                .is_none_or(|atom| atom.start >= range.end)
+        {
+            self.safe(value, offset, true);
+            return;
+        }
+
+        // The parser supplies the normalized text, not an offset map. Align
+        // unchanged text on either side of normalized whitespace/container
+        // prefixes and GFM's escaped table pipe, without reparsing the span.
+        let raw = &self.source[range.clone()];
+        let delimiter = raw.len() - raw.trim_end_matches('`').len();
+        let body_start = range.start + delimiter;
+        let mut raw = &self.source[body_start..range.end - delimiter];
+        let mut rendered = value.as_ref();
+        let mut source = body_start;
+        let table = self.table.is_some();
+        let trivia = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '>');
+        while !rendered.is_empty() {
+            let mut matched = 0;
+            loop {
+                let input = &raw[matched..];
+                let output = &rendered[matched..];
+                let Some(c) = input.chars().next() else {
+                    break;
+                };
+                if trivia(c) {
+                    let from = input.trim_start_matches(trivia);
+                    let to = output.trim_start_matches(trivia);
+                    let input_prefix = &input[..input.len() - from.len()];
+                    let output_prefix = &output[..output.len() - to.len()];
+                    if input_prefix != output_prefix {
+                        break;
+                    }
+                    matched += input_prefix.len();
+                } else if output.starts_with(c) && !(table && input.starts_with("\\|")) {
+                    matched += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            self.safe(&rendered[..matched], Some(source), true);
+            raw = &raw[matched..];
+            rendered = &rendered[matched..];
+            source += matched;
+            if table && raw.starts_with("\\|") {
+                raw = &raw[1..];
+                source += 1;
+            } else {
+                let input = raw.trim_start_matches(trivia);
+                let output = rendered.trim_start_matches(trivia);
+                let skipped = raw.len() - input.len();
+                let normalized = rendered.len() - output.len();
+                if skipped == 0 && normalized == 0 {
+                    self.safe(rendered, None, true);
+                    break;
+                }
+                self.safe(&rendered[..normalized], None, true);
+                source += skipped;
+                raw = input;
+                rendered = output;
+            }
+        }
+    }
+
     fn code_text(&mut self, value: &str, source: Option<usize>) {
         if let Some(mut highlighter) = self.highlighter.take() {
             let valid = highlighter.line(value, |range, token| {
@@ -1109,6 +1306,45 @@ impl<'a> Builder<'a> {
     }
 
     fn append(&mut self, value: &str, style: Style, source: Option<usize>) {
+        if value.is_empty() {
+            return;
+        }
+        let Some(source) = source.filter(|_| !self.atom_sources.is_empty()) else {
+            self.append_text(value, style, source);
+            return;
+        };
+        let mut plain = 0;
+        let first = self.atom_sources.partition_point(|atom| atom.end <= source);
+        for (index, atom) in self.atom_sources.iter().enumerate().skip(first) {
+            if atom.start >= source + value.len() {
+                break;
+            }
+            let start = atom.start.saturating_sub(source);
+            let end = (atom.end - source).min(value.len());
+            self.append_text(&value[plain..start], style, Some(source + plain));
+            if self.image_start.is_some() {
+                // A replaceable alt-text row can't own an annotation. Keep the
+                // original alt text and project the caption after the image.
+                self.append_text(&value[start..end], style, None);
+            } else {
+                self.emit_atom(index, style);
+            }
+            plain = end;
+        }
+        self.append_text(&value[plain..], style, Some(source + plain));
+    }
+
+    fn emit_atom(&mut self, index: usize, style: Style) {
+        if std::mem::replace(&mut self.emitted_atoms[index], true) {
+            return;
+        }
+        let source = &self.atom_sources[index];
+        let start = self.doc.text.len();
+        self.append_text(&self.source[source.clone()], style, Some(source.start));
+        self.doc.atoms.push(start..self.doc.text.len());
+    }
+
+    fn append_text(&mut self, value: &str, style: Style, source: Option<usize>) {
         if value.is_empty() {
             return;
         }
@@ -1372,6 +1608,142 @@ mod tests {
     }
 
     #[test]
+    fn positioned_captions_survive_hidden_markup_without_exposing_it() {
+        let source = "Before <!-- hidden [File 1] secret --> [external](https://example.test \"title [File 2]\") after [File 3].";
+        let ranges = ["[File 1]", "[File 2]", "[File 3]"].map(|caption| {
+            let from = source.find(caption).unwrap();
+            from..from + caption.len()
+        });
+        let document = Document::parse_highlighted_with_atoms(source, &ranges);
+        let rows = document.wrap(80);
+        let visible = rows.iter().map(text).collect::<Vec<_>>().join("\n");
+        assert!(
+            !visible.contains("secret") && !visible.contains("title") && !visible.contains("<!--")
+        );
+        let runs = rows
+            .iter()
+            .flat_map(|row| row.runs.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            runs.iter()
+                .filter_map(|run| run.source.as_ref().filter(|source| ranges.contains(source)))
+                .collect::<Vec<_>>(),
+            ranges.iter().collect::<Vec<_>>(),
+        );
+        assert!(
+            runs.iter().any(|run| run.text == "external"
+                && run.hyperlink == Some("https://example.test/")),
+            "{runs:?}"
+        );
+    }
+
+    #[test]
+    fn positioned_caption_in_link_destination_preserves_the_uri() {
+        let caption = "[File 1]";
+        let source = "[site](<https://example.test/a[File 1]>) then typed [File 1]";
+        let start = source.find(caption).unwrap();
+        let range = start..start + caption.len();
+        let document = Document::parse_highlighted_with_atoms(source, std::slice::from_ref(&range));
+        let rows = document.wrap(80);
+        assert_eq!(
+            text(&rows[0]),
+            "site (https://example.test/a[File 1]) then typed [File 1]"
+        );
+        let mut frame = crate::blank(bkpr_protocol::Size {
+            cols: 80,
+            rows: 1,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        let theme = crate::Theme::default();
+        let mut x = 0;
+        let mut annotated = Vec::new();
+        for run in rows.into_iter().flat_map(|row| row.runs) {
+            if run.source.as_ref() == Some(&range) {
+                annotated.push(run.text);
+            }
+            x += paint_run(&mut frame, &theme, x, 0, run, None);
+        }
+        assert_eq!(annotated, [caption]);
+        assert_eq!(
+            frame.rows[0].cells[0].hyperlink.as_deref(),
+            Some("https://example.test/a[File%201]")
+        );
+    }
+
+    #[test]
+    fn literal_caption_survives_parsed_brackets_and_combining_marks() {
+        let source = "[File 1] then [File 2]\u{301}.\n\n[File 1]: /real";
+        let ranges = ["[File 1]", "[File 2]"].map(|caption| {
+            let from = source.find(caption).unwrap();
+            from..from + caption.len()
+        });
+        let document = Document::parse_highlighted_with_atoms(source, &ranges);
+        let rows = document.wrap(80);
+        assert_eq!(text(&rows[0]), "[File 1] (/real) then [File 2]\u{301}.");
+        for range in ranges {
+            assert!(rows[0].runs.iter().any(|run| {
+                run.source.as_ref() == Some(&range) && run.text == &source[range.clone()]
+            }));
+        }
+    }
+
+    #[test]
+    fn quoted_and_list_captions_keep_their_action_at_narrow_widths() {
+        for source in ["> [Image 1]\n", "> - [Image 1]\n"] {
+            let start = source.find("[Image 1]").unwrap();
+            let atom = start..start + "[Image 1]".len();
+            let document =
+                Document::parse_highlighted_with_atoms(source, std::slice::from_ref(&atom));
+            for columns in 9..=14 {
+                let rows = document.wrap(columns);
+                assert!(
+                    rows.iter()
+                        .all(|row| crate::text_width(&text(row)) <= columns)
+                );
+                assert_eq!(
+                    rows.iter()
+                        .flat_map(|row| &row.runs)
+                        .filter(|run| run.source.as_ref() == Some(&atom))
+                        .map(|run| run.text)
+                        .collect::<Vec<_>>(),
+                    ["[Image 1]"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_inline_code_keeps_exact_caption_in_place() {
+        for source in [
+            "`first\n[File 1] end`",
+            "`[File 1] first\n[File 1] end`",
+            "> - `` first\r\n>   [File 1] end ``",
+            "| Code |\n| --- |\n| `first\\|[File 1] end` |",
+        ] {
+            let start = source.rfind("[File 1]").unwrap();
+            let caption = start..start + "[File 1]".len();
+            let baseline = Document::parse(source);
+            let document =
+                Document::parse_highlighted_with_atoms(source, std::slice::from_ref(&caption));
+            let rows = document.wrap(80);
+            assert_eq!(
+                rows.iter().map(text).collect::<Vec<_>>(),
+                baseline.wrap(80).iter().map(text).collect::<Vec<_>>(),
+                "{source:?}",
+            );
+            let mut references = rows
+                .iter()
+                .flat_map(|row| &row.runs)
+                .filter(|run| run.source.as_ref() == Some(&caption));
+            let run = references.next().expect("exact source range");
+            assert_eq!(run.text, "[File 1]");
+            assert!(run.style.inline_code);
+            assert!(references.next().is_none());
+        }
+    }
+
+    #[test]
     fn markdown_keeps_host_controls_and_remote_images_inert() {
         let doc = Document::parse(
             "<img src=\"bad\">\n\nA &#27;\u{10eeee}\u{202e} ![alt](https://hidden.test) [link](<javascript:&#7;hi>)",
@@ -1582,6 +1954,79 @@ mod tests {
         assert!(lines.iter().any(|line| line == "[image: missing]"));
         assert!(lines.iter().any(|line| line == "[image: remote]"));
         assert_eq!(document.images()[0].alt_text, "[image: diagram 界]");
+    }
+
+    #[test]
+    fn mounted_illustration_preserves_alt_metadata_and_the_source_caption() {
+        use bkpr_protocol::{Image, PixelFormat, Size};
+        use std::sync::Arc;
+
+        let caption = "[File 2]";
+        let destination = "attachment:194a6846-c404-4d05-b732-1767715127b0";
+        let source = format!("Before ![diagram {caption}]({destination}) then typed {caption}.");
+        let start = source.find(caption).unwrap();
+        let range = start..start + caption.len();
+        let document =
+            Document::parse_highlighted_with_atoms(&source, std::slice::from_ref(&range));
+        let [link] = document.images() else {
+            panic!("expected one illustration");
+        };
+        assert_eq!(link.alt_text, "[image: diagram [File 2]]");
+
+        let size = Size {
+            cols: 36,
+            rows: 20,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut layout = Layout::default();
+        document.layout_illustrations(
+            size.cols.into(),
+            (size.cell_width, size.cell_height),
+            true,
+            &mut layout,
+            |image| {
+                (document.images()[image].destination == destination).then_some(
+                    IllustrationImage::Sized {
+                        width: 2,
+                        height: 2,
+                    },
+                )
+            },
+        );
+        let [block] = layout.illustrations() else {
+            panic!("expected one resolved illustration");
+        };
+        let image = Arc::new(Image {
+            id: 1,
+            generation: 1,
+            width: 2,
+            height: 2,
+            format: PixelFormat::Rgba,
+            pixels: vec![255; 2 * 2 * 4],
+            source: None,
+        });
+        let mut frame = crate::blank(size);
+        assert!(block.mount(&mut frame, &image, (0, block.rows.start as i32)));
+        assert_eq!(frame.placements.len(), 1);
+        assert!(Arc::ptr_eq(&frame.images[0], &image));
+
+        let mut annotated = Vec::new();
+        let mut visible = String::new();
+        let theme = crate::Theme::default();
+        for y in 0..layout.len() {
+            let mut x = 0;
+            for run in document.row(&layout, y).unwrap().runs() {
+                if run.source.as_ref() == Some(&range) {
+                    assert_eq!(run.text, caption);
+                    annotated.push(y);
+                }
+                visible.push_str(run.text);
+                x += paint_run(&mut frame, &theme, x, y as u16, run, None);
+            }
+        }
+        assert_eq!(annotated, [block.rows.end]);
+        assert_eq!(visible, "Before [File 2] then typed [File 2].");
     }
 
     #[test]

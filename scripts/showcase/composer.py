@@ -284,13 +284,22 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     def history():
         return call('channel_history', channel_id=channel)['messages']
 
-    def read_post(count, expected):
+    def read_post(count, expected, body):
         rows = history()
         require(len(rows) == count, 'Unexpected post count')
         post = max(rows, key=lambda row: row['sequence'])
         page = call('channel_read', channel_id=channel, message_id=post['id'])
-        require(page['text'] == '' and page['message']['author']['kind'] == 'user', 'Expected file-only user post')
+        require(page['text'] == body and page['message']['author']['kind'] == 'user',
+                f'Expected exact user post {body!r}, got {page["text"]!r}')
         require(len(page['attachments']) == len(expected), 'Unexpected file count')
+        labels = [f'[{"Image" if artifact.mime.startswith("image/") else "File"} {slot}]'
+                  for slot, (_, artifact) in enumerate(expected, 1)]
+        require(page.get('attachment_labels', []) == labels, 'Wrong numbered attachment labels')
+        spans = []
+        for label, desc in zip(labels, page['attachments'], strict=True):
+            start = body.encode().index(label.encode())
+            spans.append({'start': start, 'end': start + len(label.encode()), 'attachment_id': desc['id']})
+        require(page.get('attachment_spans', []) == spans, 'Wrong durable attachment positions')
         for (name, artifact), desc in zip(expected, page['attachments'], strict=True):
             file = desc['file']
             require(file['display_name'] == name and file['sha256'] == artifact.sha256, 'Wrong descriptor')
@@ -313,7 +322,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     ui.key('Return')
     content = ui.screen(lambda t: '1/1 ·' not in t and 'You' in t and 'clipboard.png' in t,
                         'Posted PNG in history, composer cleared')
-    results['png_post'] = read_post(1, [('clipboard.png', png)])['message']['id']
+    results['png_post'] = read_post(1, [('clipboard.png', png)], '[Image 1]')['message']['id']
     if png_preview:
         results['pasted_preview'] = pasted_preview(ui, content)
         return
@@ -350,7 +359,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
         results['uri_confirmation_required'] = True
         require(history() == after_png and artifact_inventory(artifact_root) == persisted_before_files,
                 'Unconfirmed URI list created a post or changed managed files')
-        ui.key('Return')
+        ui.key('y')
     ui.screen(all_staged, 'All explicit file URIs staged in paste order')
     require(history() == after_png and artifact_inventory(artifact_root) == persisted_before_files,
             'URI paste created a post or changed managed files before Send')
@@ -402,7 +411,8 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
               and 'Attach local file' not in t, 'Fresh client selection staged after retained files')
     ui.key('Return')
     ui.screen(lambda t: '1/3 ·' not in t and blocked.name in t, 'Posted all files, composer cleared')
-    files_post = read_post(2, list(zip((p.name for p in files), items, strict=True)))
+    files_post = read_post(2, list(zip((p.name for p in files), items, strict=True)),
+                           '[File 1]  [File 2][File 3]')
     first_desc = files_post['attachments'][0]
     final_inventory = artifact_inventory(artifact_root)
     remaining = {Path(desc['file']['host_path']).name for desc in files_post['attachments'][1:]}
@@ -431,7 +441,7 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     ui.screen(lambda t: '1/1 ·' not in t and 'clipboard.bin' in t, 'Opaque file posted')
     visible = time.monotonic_ns()
     visible_bytes = ui.output.stat().st_size
-    binary_post = read_post(3, [('clipboard.bin', binary)])['message']
+    binary_post = read_post(3, [('clipboard.bin', binary)], '[File 1]')['message']
     results['binary_post'] = binary_post['id']
     results['binary_workload'] = {
         'clipboard_bytes': len(binary.data), 'paste_signal_to_staging_ms': (staged - signaled) / 1e6,
@@ -442,8 +452,11 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
     literal = str(files[1])
 
     def literal_draft(t):
-        return any(line.partition('› ')[2].rstrip().removesuffix('Attach').rstrip() == literal
-                   for line in t.splitlines())
+        for line in t.splitlines():
+            text = line.partition('〉 ')[2].split()
+            if len(text) >= 5 and text[-3] == 'Attach' and text[-1] == 'Send' and text[:-4] == [literal]:
+                return True
+        return False
 
     marker = f'peer-live-{uuid.uuid4().hex[:12]}'
     literal_inventory = artifact_inventory(artifact_root)
@@ -463,8 +476,14 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
             'History did not gain exactly the authenticated peer post')
     peer_page = call('channel_read', channel_id=channel, message_id=peer['id'])
     require(peer_page['message'] == peer and peer_page['text'] == marker, 'Peer did not post the exact marker')
+    ui.key('Return')
+    ui.screen(lambda t: not literal_draft(t) and any(line.rstrip().endswith(literal)
+                                                    for line in t.splitlines()),
+              'Former literal draft is now visible in the transcript')
+    literal_post = read_post(5, [], literal)['message']
     require(artifact_inventory(artifact_root) == literal_inventory, 'Literal draft changed stored artifacts')
-    results['live_literal_draft'] = {'path': literal, 'peer_marker': marker, 'peer_message_id': peer['id']}
+    results['live_literal_draft'] = {'path': literal, 'peer_marker': marker, 'peer_message_id': peer['id'],
+                                     'literal_post_id': literal_post['id']}
     results['device'] = {'offer_packets': ui.input.read_bytes().count(b'5522;type=read'),
                          'read_requests': ui.output.read_bytes().count(b'5522;type=read')}
     require(all(results['device'].values()), 'No actual Kitty MIME offer/read on wire')

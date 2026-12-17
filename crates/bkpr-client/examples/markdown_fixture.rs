@@ -84,6 +84,7 @@ fn seed(endpoint: &Endpoint, workspace: String, images: &[String]) -> Result<ser
         ChannelRequest::Post {
             channel_id: channel,
             post: ChannelPost {
+                attachment_spans: Vec::new(),
                 idempotency_key: "markdown-inline-image".into(),
                 text: text.clone(),
                 intent: Default::default(),

@@ -154,13 +154,13 @@ impl ComposerDrop {
                 let Some(transfer) = self.transfer.take() else {
                     continue;
                 };
-                app.chat.end_stage(&transfer.target);
                 changed = true;
                 let staged = files.and_then(|files| {
                     app.chat
                         .stage_files(&transfer.target, files)
                         .map_err(anyhow::Error::msg)
                 });
+                app.chat.end_stage(&transfer.target);
                 if let Err(error) = &staged {
                     app.chat.draft_failure(&transfer.target, error.to_string());
                 }

@@ -349,6 +349,7 @@ name = "bkpr-client"
 version = "0.17.0"
 dependencies = [
  "anyhow",
+ "bkpr-file-icons",
  "bkpr-protocol",
  "bkpr-rfb",
  "bkpr-tui-framework",
@@ -419,6 +420,13 @@ dependencies = [
  "uuid",
  "web-push",
  "x11rb",
+]
+
+[[package]]
+name = "bkpr-file-icons"
+version = "0.17.0"
+dependencies = [
+ "devicons",
 ]
 
 [[package]]

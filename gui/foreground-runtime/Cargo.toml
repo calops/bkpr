@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+bkpr-file-icons = { path = "../../crates/bkpr-file-icons" }
 bkpr-foreground-transport = { path = "../transport" }
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
 bkpr-mobile-preview = { path = "../preview", features = ["foreground"] }

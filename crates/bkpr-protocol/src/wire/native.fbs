@@ -381,6 +381,11 @@ table ChannelSource {
   channel_id:string (required);
   message_id:string (required);
 }
+table ChannelAttachmentSpan {
+  start:uint;
+  end:uint;
+  attachment_id:string (required);
+}
 table ChannelPost {
   idempotency_key:string (required);
   text:string (required);
@@ -391,6 +396,7 @@ table ChannelPost {
   mention_spans:[ChannelMentionSpan];
   source:ChannelSource;
   acknowledge_reply:bool;
+  attachment_spans:[ChannelAttachmentSpan];
 }
 table ChannelCursor { channel_id:string (required); sequence:ulong; }
 table ChannelRequestList {
@@ -429,11 +435,13 @@ table ChannelRequestHistory {
   limit:ushort;
   after:OptionalU64;
   supports_file_attachments:bool;
+  supports_attachment_spans:bool;
 }
 table ChannelRequestRead {
   channel_id:string (required);
   message_id:string (required);
   supports_file_attachments:bool;
+  supports_attachment_spans:bool;
 }
 table ChannelRequestMarkRead { channel_id:string (required); through:ulong; }
 table ChannelRequestSubscribe {
@@ -1158,6 +1166,7 @@ table ChannelMessage {
   text:string (required);
   attachments:[AttachmentDescriptor] (required);
   current_delegation:string;
+  attachment_spans:[ChannelAttachmentSpan];
 }
 table ChannelResponseListed {
   channels:[ChannelSummary] (required);
@@ -1184,6 +1193,7 @@ table ChannelResponseHistory {
   next_before:OptionalU64;
   next_after:OptionalU64;
   cursor:ChannelCursor (required);
+  supports_attachment_spans:bool;
 }
 table ChannelResponseMessage {
   message:ChannelMessage (required);

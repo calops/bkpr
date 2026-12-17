@@ -4,7 +4,7 @@ use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdent
 use bkpr_foreground_runtime::{
     PushChallenge, PushDistributor, PushPlatform as RuntimePush, PushSubscription, PushTap,
 };
-use bkpr_mobile_preview::ForegroundPane;
+use bkpr_mobile_preview::{ForegroundPane, TerminalFont};
 use bkpr_protocol::PushRevision;
 use slint::ComponentHandle as _;
 use slint::android::{
@@ -297,6 +297,19 @@ impl Host {
     }
 }
 
+fn install_file_glyph_fallback(view: &ForegroundPane) {
+    use slint::fontique_012::{fontique::GenericFamily, shared_collection};
+
+    let mut fonts = shared_collection();
+    if let Some(icons) = fonts.family_id(&view.global::<TerminalFont>().get_family()) {
+        let family = GenericFamily::SansSerif;
+        let native: Vec<_> = fonts.generic_families(family).collect();
+        if !native.contains(&icons) {
+            fonts.set_generic_families(family, native.into_iter().chain([icons]));
+        }
+    }
+}
+
 pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     let files = app
         .internal_data_path()
@@ -318,6 +331,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     })
     .map_err(|error| error.to_string())?;
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
+    install_file_glyph_fallback(&view);
     view.set_hardware_keyboard(initial_keyboard);
     let browser = PaneBrowser::bind(&view, bkpr_foreground_runtime::UsageThresholds::default())
         .map_err(|error| error.to_string())?;

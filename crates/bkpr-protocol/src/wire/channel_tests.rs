@@ -133,8 +133,55 @@ fn native_descriptor(
     )
 }
 
+#[test]
+fn positioned_attachment_writes_require_explicit_native_support() {
+    let mut post = post();
+    post.text = "前 [Image 1]".into();
+    let attachment = post.attachments[0].clone();
+    let start = "前 ".len() as u32;
+    post.attachment_spans.push(ChannelAttachmentSpan {
+        start,
+        end: post.text.len() as u32,
+        attachment_id: attachment,
+    });
+    let request = Request::new(Operation::Channels {
+        request: ChannelRequest::Post {
+            channel_id: channel(),
+            post: post.clone(),
+        },
+    });
+    let mut codec = Codec::new();
+    let payload = codec.encode_request(&request).unwrap();
+    let frame = encode_frame(Kind::Request, payload).unwrap();
+    assert!(
+        framing::frame_payload_len_with_capabilities(
+            &frame[..HEADER_LEN],
+            Kind::Request,
+            MAX_REQUEST,
+            framing::SUPPORTED_CAPABILITIES,
+        )
+        .is_err()
+    );
+    let Operation::Channels {
+        request: ChannelRequest::Post { post: decoded, .. },
+    } = decode_request(payload).unwrap().operation
+    else {
+        panic!("expected post")
+    };
+    assert_eq!(decoded, post);
+    let mut wrong = post.clone();
+    wrong.attachment_spans[0].start = 1;
+    assert!(wrong.validate().is_err());
+    let mut wrong = post.clone();
+    wrong.attachment_spans[0].attachment_id = AttachmentId("not-part-of-post".into());
+    assert!(wrong.validate().is_err());
+    post.attachment_spans.push(post.attachment_spans[0].clone());
+    assert!(post.validate().is_err());
+}
+
 fn renderable_message() -> ChannelMessage {
     ChannelMessage {
+        attachment_spans: Vec::new(),
         message: message(),
         text: "private body\nwith Unicode \u{1f9ea}".into(),
         attachments: vec![descriptor()],
@@ -166,6 +213,7 @@ fn catalog_page() -> ChannelCatalogPage {
 
 fn post() -> ChannelPost {
     ChannelPost {
+        attachment_spans: Vec::new(),
         idempotency_key: "same-request".into(),
         text: "private @literal\nbody".into(),
         intent: PostIntent::Report,
@@ -406,6 +454,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             coordinator_grant_id: crate::roles::RoleGrantId("tenure".into()),
         },
         ChannelRequest::History {
+            supports_attachment_spans: false,
             channel_id: channel(),
             before: Some(8),
             after: None,
@@ -413,6 +462,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             supports_file_attachments: false,
         },
         ChannelRequest::History {
+            supports_attachment_spans: false,
             channel_id: channel(),
             before: None,
             after: Some(0),
@@ -420,6 +470,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
             supports_file_attachments: true,
         },
         ChannelRequest::Read {
+            supports_attachment_spans: false,
             channel_id: channel(),
             message_id: message_id(),
             supports_file_attachments: true,
@@ -841,13 +892,14 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
             }),
         },
         ChannelResponse::History {
+            supports_attachment_spans: false,
             messages: vec![annotated_message.clone()],
             next_before: Some(9),
             next_after: Some(9),
             cursor: cursor(11),
         },
         ChannelResponse::Message {
-            message: annotated_message,
+            message: Box::new(annotated_message),
         },
         ChannelResponse::ReadPosition { through: 4 },
         ChannelResponse::Changes {
@@ -1055,7 +1107,7 @@ fn native_retained_body_preserves_direct_size_and_text_without_widening_post_req
     message.text = "x".repeat(MAX_DIRECT_MESSAGE_BYTES - 1);
     message.text.push('\r');
     let retained = reply(ChannelResponse::Message {
-        message: message.clone(),
+        message: Box::new(message.clone()),
     });
     let mut codec = Codec::new();
     let decoded = decode_response(codec.encode_response(&retained).unwrap()).unwrap();
@@ -1063,7 +1115,7 @@ fn native_retained_body_preserves_direct_size_and_text_without_widening_post_req
     else {
         panic!("expected native channel message")
     };
-    assert_eq!(actual, message);
+    assert_eq!(*actual, message);
 
     let mut post = post();
     post.text = "x".repeat(MAX_POST_BYTES + 1);
@@ -1077,7 +1129,9 @@ fn native_retained_body_preserves_direct_size_and_text_without_widening_post_req
     );
 
     message.text.push('x');
-    let oversized = reply(ChannelResponse::Message { message });
+    let oversized = reply(ChannelResponse::Message {
+        message: Box::new(message),
+    });
     let error = codec.encode_response(&oversized).unwrap_err().to_string();
     assert!(error.contains("retained channel message exceeds byte limit"));
 }
@@ -1194,6 +1248,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
             wait_ms: MAX_WAIT_MS + 1,
         },
         ChannelRequest::History {
+            supports_attachment_spans: false,
             channel_id: channel(),
             before: None,
             after: None,
@@ -1201,6 +1256,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
             supports_file_attachments: false,
         },
         ChannelRequest::History {
+            supports_attachment_spans: false,
             channel_id: channel(),
             before: Some(9),
             after: Some(0),
@@ -1208,6 +1264,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
             supports_file_attachments: false,
         },
         ChannelRequest::History {
+            supports_attachment_spans: false,
             channel_id: channel(),
             before: Some(0),
             after: None,
@@ -1305,6 +1362,7 @@ fn channel_source_requires_only_two_exact_bounded_ids() {
             None::<Offset<[Offset<g::ChannelMentionSpan>]>>,
             Some(source),
             false,
+            None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
         );
         let post = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, post);
@@ -1367,6 +1425,7 @@ fn native_fenced_user_post_rejects_missing_generation_without_becoming_legacy_po
         None::<Offset<[Offset<g::ChannelMentionSpan>]>>,
         None::<Offset<g::ChannelSource>>,
         false,
+        None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
     );
     let binding = g::ChannelMentionBinding::create(&mut b, participant, launch, 0);
     let bindings = b.create_vector([binding]);
@@ -1670,6 +1729,7 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
         (
             json!({ "method": "history", "channel_id": channel(), "limit": 1 }),
             ChannelRequest::History {
+                supports_attachment_spans: false,
                 channel_id: channel(),
                 before: None,
                 after: None,
@@ -1680,6 +1740,7 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
         (
             json!({ "method": "read", "channel_id": channel(), "message_id": message_id() }),
             ChannelRequest::Read {
+                supports_attachment_spans: false,
                 channel_id: channel(),
                 message_id: message_id(),
                 supports_file_attachments: false,
@@ -1805,6 +1866,7 @@ fn native_history_budgets_each_expanded_file_descriptor() {
     row.text = "x".repeat(MAX_HISTORY_BYTES / count - row.content_bytes());
     let history = |row: &ChannelMessage| {
         reply(ChannelResponse::History {
+            supports_attachment_spans: false,
             messages: vec![row.clone(); count],
             next_before: None,
             next_after: None,
@@ -1854,7 +1916,14 @@ fn native_history_budgets_each_expanded_file_descriptor() {
     let descriptor = native_descriptor(&mut b, &row.attachments[0]);
     let attachments = b.create_vector([descriptor]);
     let text = b.create_string(&row.text);
-    let alias = g::ChannelMessage::create(&mut b, summary, text, attachments, None::<Offset<str>>);
+    let alias = g::ChannelMessage::create(
+        &mut b,
+        summary,
+        text,
+        attachments,
+        None::<Offset<str>>,
+        None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+    );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let channel = b.create_string("channel");
     let cursor = g::ChannelCursor::create(&mut b, channel, count as u64);
@@ -1864,6 +1933,7 @@ fn native_history_budgets_each_expanded_file_descriptor() {
         None::<Offset<g::OptionalU64>>,
         None::<Offset<g::OptionalU64>>,
         cursor,
+        false,
     );
     let response = g::ChannelResponse::create_channel_response_history(&mut b, response);
     let error = decode_native_channel_response(&mut b, response).unwrap_err();
@@ -1908,6 +1978,7 @@ fn decode_native_channel_response(
 fn native_history_budgets_source_ids_even_for_aliased_rows() {
     let count = MAX_HISTORY_BYTES / MAX_POST_BYTES;
     let mut message = ChannelMessage {
+        attachment_spans: Vec::new(),
         message: MessageSummary {
             id: MessageId("test".into()),
             author: Participant {
@@ -1927,6 +1998,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
     message.text = "x".repeat(MAX_HISTORY_BYTES / count - message.content_bytes());
     let history = |message: &ChannelMessage| {
         reply(ChannelResponse::History {
+            supports_attachment_spans: false,
             messages: (1..=count)
                 .map(|sequence| {
                     let mut message = message.clone();
@@ -1971,7 +2043,14 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
     );
     let text = b.create_string(&message.text);
     let attachments = b.create_vector([] as [Offset<g::AttachmentDescriptor>; 0]);
-    let alias = g::ChannelMessage::create(&mut b, metadata, text, attachments, None::<Offset<str>>);
+    let alias = g::ChannelMessage::create(
+        &mut b,
+        metadata,
+        text,
+        attachments,
+        None::<Offset<str>>,
+        None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+    );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let cursor = g::ChannelCursor::create(&mut b, id, count as u64);
     let response = g::ChannelResponseHistory::create(
@@ -1980,6 +2059,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         None::<Offset<g::OptionalU64>>,
         None::<Offset<g::OptionalU64>>,
         cursor,
+        false,
     );
     let response = g::ChannelResponse::create_channel_response_history(&mut b, response);
     let error = decode_native_channel_response(&mut b, response).unwrap_err();
@@ -2189,16 +2269,18 @@ fn coordinator_addressee_round_trips_as_bounded_display_metadata() {
 
     let mut codec = Codec::new();
     let response = reply(ChannelResponse::Message {
-        message: message.clone(),
+        message: Box::new(message.clone()),
     });
     let encoded = codec.encode_response(&response).unwrap();
     let decoded = decode_response(encoded).unwrap();
     assert!(
-        matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message { message: actual })) if actual == message)
+        matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message { message: actual })) if *actual == message)
     );
 
     message.message.mentions.clear();
-    let invalid = reply(ChannelResponse::Message { message });
+    let invalid = reply(ChannelResponse::Message {
+        message: Box::new(message),
+    });
     assert!(
         codec
             .encode_response(&invalid)
@@ -2300,6 +2382,7 @@ fn native_post_rejects_malformed_mention_spans() {
             Some(spans),
             None::<Offset<g::ChannelSource>>,
             false,
+            None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
         );
         let request = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, request);
@@ -2364,8 +2447,14 @@ fn native_summary_checks_spans_against_body_only_when_present() {
         let response = if let Some(text) = text {
             let text = b.create_string(text);
             let attachments = b.create_vector([] as [Offset<g::AttachmentDescriptor>; 0]);
-            let message =
-                g::ChannelMessage::create(&mut b, metadata, text, attachments, None::<Offset<str>>);
+            let message = g::ChannelMessage::create(
+                &mut b,
+                metadata,
+                text,
+                attachments,
+                None::<Offset<str>>,
+                None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+            );
             let response = g::ChannelResponseMessage::create(&mut b, message);
             g::ChannelResponse::create_channel_response_message(&mut b, response)
         } else {
@@ -2396,6 +2485,7 @@ fn native_history_validates_and_charges_resolved_spans_on_encode() {
     let mut codec = Codec::new();
     message.message.mention_spans.push(resolved_span(1, 2));
     let response = reply(ChannelResponse::History {
+        supports_attachment_spans: false,
         messages: vec![message.clone()],
         next_before: None,
         next_after: None,
@@ -2422,6 +2512,7 @@ fn native_history_validates_and_charges_resolved_spans_on_encode() {
     let count = MAX_HISTORY_BYTES / message.content_bytes() + 1;
     assert!(count <= usize::from(MAX_PAGE_LIMIT));
     let response = reply(ChannelResponse::History {
+        supports_attachment_spans: false,
         messages: vec![message; count],
         next_before: None,
         next_after: None,

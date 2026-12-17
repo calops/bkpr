@@ -2056,12 +2056,17 @@ impl PaneBrowser {
         self.launch_image_requests(requests);
     }
 
-    pub(super) fn preview_attachment(self: &Rc<Self>, post: &str, attachment: &str) {
+    pub(super) fn preview_attachment(self: &Rc<Self>, post: &str, attachment: &str, reveal: bool) {
         let current = self.view.get_chat_preview();
         if current.saving && current.busy {
             return;
         }
         if !current.saving && current.post == post && current.attachment == attachment {
+            if reveal {
+                self.view
+                    .invoke_reveal_chat_preview(post.into(), attachment.into());
+                return;
+            }
             self.clear_attachment_preview();
             let requests = {
                 let Ok(remotes) = self.remotes.try_borrow() else {
@@ -2108,6 +2113,10 @@ impl PaneBrowser {
             next.busy = true;
         }
         self.view.set_chat_preview(next);
+        if reveal {
+            self.view
+                .invoke_reveal_chat_preview(post.into(), attachment.into());
+        }
         self.launch_image_requests(requests);
     }
 
@@ -2228,9 +2237,11 @@ mod tests {
                 id: AttachmentId("img".into()),
                 name: "image.png".into(),
                 description: None,
+                mime_type: "image/png".into(),
                 byte_len: 1024,
                 previewable: true,
             }],
+            attachment_spans: Vec::new(),
         };
         let row = super::super::Rows::new([message]).expect("one history row");
         let key = Key::full("post", "img");
@@ -2598,6 +2609,23 @@ mod tests {
         let requests = store.set_viewer(Some(key.clone()));
         assert_eq!(requests.len(), 1);
         assert!(store.state(&key).busy);
+    }
+
+    #[test]
+    fn caption_keeps_an_open_preview_but_its_card_button_closes_it() {
+        let (owner, _, _, _) = live_image_request();
+        owner.view.set_chat_preview(ChatPreview {
+            post: "post".into(),
+            attachment: "img".into(),
+            raster: image(3, 5),
+            ..Default::default()
+        });
+        owner.preview_attachment("post", "img", true);
+        let still_open = owner.view.get_chat_preview();
+        assert_eq!(still_open.attachment.as_str(), "img");
+        assert_eq!(still_open.raster.size().height, 5);
+        owner.preview_attachment("post", "img", false);
+        assert!(owner.view.get_chat_preview().attachment.is_empty());
     }
 
     #[test]

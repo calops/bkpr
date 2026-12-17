@@ -7,6 +7,7 @@ export struct ChatTableRow { cells: [ChatTableCell] }
 component MarkdownTableCell inherits Rectangle {
     in property <ChatTableCell> cell;
     in property <bool> heading;
+    callback follow-link(string);
     private property <length> column-cap: 252px;
     min-width: 0px;
     preferred-width: min(self.column-cap, label.preferred-width + 20px);
@@ -22,6 +23,7 @@ component MarkdownTableCell inherits Rectangle {
             min-width: 0px;
             default-color: Theme.ink; default-font-size: 14px;
             link-color: Theme.accent;
+            link-clicked(key) => { root.follow-link(key); }
             horizontal-alignment: root.cell.alignment == ChatTableAlignment.right ? right
                 : root.cell.alignment == ChatTableAlignment.center ? center : left;
             vertical-alignment: top;
@@ -33,6 +35,8 @@ component MarkdownTableCell inherits Rectangle {
 export component MarkdownTable inherits Rectangle {
     in property <[ChatTableRow]> rows;
     in property <length> gutter;
+    in property <bool> scroll-enabled: true;
+    callback follow-link(string);
     min-width: 0px;
     min-height: self.preferred-height;
     preferred-height: viewport.height + (viewport.overflow > 0px ? 7px : 0px);
@@ -44,7 +48,7 @@ export component MarkdownTable inherits Rectangle {
         content-width: max(self.width, table.width + 2 * root.gutter);
         content-height: self.height;
         property <length> overflow: self.content-width - self.width;
-        interactive: self.overflow > 0px;
+        interactive: root.scroll-enabled && self.overflow > 0px;
         accessible-role: region;
         accessible-label: self.overflow > 0px ? "Horizontally scrollable table" : "Table";
         table := Rectangle {
@@ -55,7 +59,10 @@ export component MarkdownTable inherits Rectangle {
             grid := GridLayout {
                 padding: 1px; spacing: 1px;
                 for row[index] in root.rows: Row {
-                    for cell in row.cells: MarkdownTableCell { cell: cell; heading: index == 0; }
+                    for cell in row.cells: MarkdownTableCell {
+                        cell: cell; heading: index == 0;
+                        follow-link(key) => { root.follow-link(key); }
+                    }
                 }
             }
         }

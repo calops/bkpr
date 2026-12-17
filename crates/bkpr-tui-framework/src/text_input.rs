@@ -40,7 +40,7 @@ pub enum EditAction {
 pub struct TextInput {
     /// Edited content; direct writes bypass sanitization and the byte bound.
     pub value: String,
-    /// UTF-8 byte offset at a grapheme boundary, not a display column.
+    /// UTF-8 byte offset at a grapheme or declared atom boundary, not a column.
     pub cursor: usize,
     limit: usize,
     multiline: bool,
@@ -108,6 +108,23 @@ impl TextInput {
     ///
     /// Panics if an accepted replacement uses an invalid UTF-8 byte range.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str) -> Option<Range<usize>> {
+        self.replace_range_with_atomic_ranges(range, text, std::iter::empty())
+    }
+
+    /// Replaces bytes as in [`Self::replace_range`], keeping the resulting caret out of
+    /// unchanged atomic ranges, even when Unicode would join a grapheme across their edges.
+    /// The caller supplies disjoint, nonempty UTF-8 ranges in the old value. The edit
+    /// may replace whole atoms but must not split them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an accepted replacement uses an invalid UTF-8 byte range.
+    pub fn replace_range_with_atomic_ranges(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        atoms: impl Iterator<Item = Range<usize>>,
+    ) -> Option<Range<usize>> {
         let remaining = self
             .limit
             .saturating_sub(self.value.len().saturating_sub(range.len()));
@@ -121,7 +138,7 @@ impl TextInput {
         if range.is_empty() && text.is_empty() {
             return None;
         }
-        Some(self.replace_bytes(range, &text))
+        Some(self.replace_bytes(range, &text, atoms))
     }
 
     /// Returns content change only; navigation can move the cursor while false.
@@ -132,25 +149,68 @@ impl TextInput {
     /// Applies an action and returns the exact removed byte range in the old
     /// value. Navigation and empty deletions return `None`.
     pub fn edit_with_range(&mut self, action: EditAction) -> Option<Range<usize>> {
-        self.cursor = self.normalized_cursor();
+        self.edit_with_atomic_ranges(action, std::iter::empty())
+    }
+
+    /// Edit without splitting caller-owned tokens. Ranges must be disjoint, nonempty
+    /// UTF-8 ranges in the current value. Navigation skips token interiors;
+    /// deleting any part deletes the whole token.
+    pub fn edit_with_atomic_ranges(
+        &mut self,
+        action: EditAction,
+        atoms: impl Iterator<Item = Range<usize>> + Clone,
+    ) -> Option<Range<usize>> {
+        self.cursor = self.aligned_cursor(self.cursor, atoms.clone(), false);
         let at = self.cursor;
+        let left = atoms
+            .clone()
+            .filter(|atom| atom.end <= at)
+            .max_by_key(|atom| atom.end);
+        let right = atoms
+            .clone()
+            .filter(|atom| atom.start >= at)
+            .min_by_key(|atom| atom.start);
+        let previous = || {
+            let atom = left.as_ref();
+            if let Some(atom) = atom.filter(|atom| atom.end == at) {
+                return atom.start;
+            }
+            let start = atom.map_or(0, |atom| atom.end);
+            self.value[start..at]
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(start, |(i, _)| start + i)
+        };
+        let next = || {
+            let atom = right.as_ref();
+            if let Some(atom) = atom.filter(|atom| atom.start == at) {
+                return atom.end;
+            }
+            let end = atom.map_or(self.value.len(), |atom| atom.start);
+            self.value[at..end]
+                .graphemes(true)
+                .next()
+                .map_or(end, |glyph| at + glyph.len())
+        };
         let mut removed = None;
         match action {
             EditAction::Home => self.cursor = self.line_start(),
             EditAction::End => self.cursor = self.line_end(),
-            EditAction::Left => self.cursor = self.previous_boundary(),
-            EditAction::Right => self.cursor = self.next_boundary(),
-            EditAction::WordLeft => self.cursor = self.word_start(0),
+            EditAction::Left => self.cursor = previous(),
+            EditAction::Right => self.cursor = next(),
+            EditAction::WordLeft => self.cursor = self.word_start(0, left.as_ref()),
             EditAction::WordRight => {
+                let end = right.as_ref().map_or(self.value.len(), |atom| atom.start);
                 self.cursor = word_edge(
-                    self.value[at..]
+                    self.value[at..end]
                         .grapheme_indices(true)
                         .map(|(i, g)| (at + i, g)),
-                    self.value.len(),
+                    end,
+                    right.as_ref().map_or(end, |atom| atom.end),
                 );
             }
-            EditAction::Backspace => removed = Some(self.previous_boundary()..at),
-            EditAction::Delete => removed = Some(at..self.next_boundary()),
+            EditAction::Backspace => removed = Some(previous()..at),
+            EditAction::Delete => removed = Some(at..next()),
             EditAction::DeletePreviousWord => {
                 let line = self.line_start();
                 let first = if at == line && line > 0 {
@@ -161,7 +221,7 @@ impl TextInput {
                 } else {
                     line
                 };
-                removed = Some(self.word_start(first)..at);
+                removed = Some(self.word_start(first, left.as_ref())..at);
             }
             EditAction::DeleteToLineStart => removed = Some(self.line_start()..at),
             EditAction::DeleteToLineEnd => removed = Some(at..self.line_end()),
@@ -170,16 +230,53 @@ impl TextInput {
                 removed = Some(0..self.value.len());
             }
         }
-        let removed = removed.filter(|range| !range.is_empty())?;
-        self.replace_bytes(removed.clone(), "");
-        Some(removed)
+        if let Some(mut range) = removed.filter(|range| !range.is_empty()) {
+            for atom in atoms.clone() {
+                if atom.start < range.end && atom.end > range.start {
+                    range.start = range.start.min(atom.start);
+                    range.end = range.end.max(atom.end);
+                }
+            }
+            self.replace_bytes(range.clone(), "", atoms);
+            Some(range)
+        } else {
+            for atom in atoms {
+                if atom.start < self.cursor && self.cursor < atom.end {
+                    self.cursor = if self.cursor < at {
+                        atom.start
+                    } else {
+                        atom.end
+                    };
+                    break;
+                }
+            }
+            None
+        }
     }
 
-    fn replace_bytes(&mut self, range: Range<usize>, text: &str) -> Range<usize> {
+    fn replace_bytes(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        atoms: impl Iterator<Item = Range<usize>>,
+    ) -> Range<usize> {
         let inserted = range.start..range.start + text.len();
-        self.value.replace_range(range, text);
-        self.cursor = inserted.end;
-        self.joined_cursor();
+        self.value.replace_range(range.clone(), text);
+        self.set_cursor_with_atomic_ranges(
+            inserted.end,
+            atoms.filter_map(|atom| {
+                if atom.end <= range.start {
+                    Some(atom)
+                } else if atom.start >= range.end {
+                    Some(
+                        inserted.end + (atom.start - range.end)
+                            ..inserted.end + (atom.end - range.end),
+                    )
+                } else {
+                    None
+                }
+            }),
+        );
         self.error = None;
         inserted
     }
@@ -194,49 +291,69 @@ impl TextInput {
             .map_or(self.value.len(), |i| self.cursor + i)
     }
 
-    fn word_start(&self, first: usize) -> usize {
+    fn word_start(&self, first: usize, atom: Option<&Range<usize>>) -> usize {
+        let atom = atom.filter(|atom| atom.start >= first);
+        let start = atom.map_or(first, |atom| atom.end);
         word_edge(
-            self.value[first..self.cursor]
+            self.value[start..self.cursor]
                 .grapheme_indices(true)
                 .rev()
-                .map(|(i, g)| (first + i + g.len(), g)),
-            first,
+                .map(|(i, g)| (start + i + g.len(), g)),
+            start,
+            atom.map_or(start, |atom| atom.start),
         )
     }
 
-    fn previous_boundary(&self) -> usize {
-        self.value[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(i, _)| i)
-    }
-    fn next_boundary(&self) -> usize {
-        self.value[self.cursor..]
-            .graphemes(true)
-            .next()
-            .map_or(self.value.len(), |g| self.cursor + g.len())
-    }
     fn normalized_cursor(&self) -> usize {
-        if self.cursor >= self.value.len() {
-            return self.value.len();
-        }
-        self.value
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .take_while(|&i| i <= self.cursor)
-            .last()
-            .unwrap_or(0)
+        self.aligned_cursor(self.cursor, std::iter::empty(), false)
     }
-    fn joined_cursor(&mut self) {
-        if self.cursor == self.value.len() {
-            return;
+
+    /// Moves to the first grapheme or atom boundary at or after `cursor`,
+    /// clamping to the value's length. Atoms are disjoint, nonempty UTF-8
+    /// ranges in the current value and define independent grapheme boundaries.
+    pub fn set_cursor_with_atomic_ranges(
+        &mut self,
+        cursor: usize,
+        atoms: impl Iterator<Item = Range<usize>>,
+    ) {
+        self.cursor = self.aligned_cursor(cursor, atoms, true);
+    }
+
+    fn aligned_cursor(
+        &self,
+        cursor: usize,
+        atoms: impl Iterator<Item = Range<usize>>,
+        forward: bool,
+    ) -> usize {
+        if cursor == 0 || cursor >= self.value.len() {
+            return cursor.min(self.value.len());
         }
-        self.cursor = self
-            .value
+        let mut start = 0;
+        let mut end = self.value.len();
+        for atom in atoms {
+            if cursor == atom.start || cursor == atom.end {
+                return cursor;
+            }
+            if atom.start < cursor && cursor < atom.end {
+                return if forward { atom.end } else { atom.start };
+            }
+            if atom.end < cursor {
+                start = start.max(atom.end);
+            } else {
+                end = end.min(atom.start);
+            }
+        }
+        let mut boundaries = self.value[start..end]
             .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .find(|&i| i >= self.cursor)
-            .unwrap_or(self.value.len());
+            .map(|(index, _)| start + index);
+        if forward {
+            boundaries.find(|&index| index >= cursor).unwrap_or(end)
+        } else {
+            boundaries
+                .take_while(|&index| index <= cursor)
+                .last()
+                .unwrap_or(start)
+        }
     }
     /// Returns a single-line grapheme-aligned horizontal viewport and caret cell column.
     /// Reserves a cell for the caret, including at the end of a full-width value.
@@ -269,7 +386,11 @@ impl TextInput {
     }
 }
 
-fn word_edge<'a>(graphemes: impl Iterator<Item = (usize, &'a str)>, fallback: usize) -> usize {
+fn word_edge<'a>(
+    graphemes: impl Iterator<Item = (usize, &'a str)>,
+    fallback: usize,
+    empty: usize,
+) -> usize {
     let mut seen_word = false;
     for (boundary, grapheme) in graphemes {
         if grapheme.starts_with(char::is_whitespace) {
@@ -280,7 +401,7 @@ fn word_edge<'a>(graphemes: impl Iterator<Item = (usize, &'a str)>, fallback: us
             seen_word = true;
         }
     }
-    fallback
+    if seen_word { fallback } else { empty }
 }
 
 fn printable(text: &str, limit: usize, multiline: bool) -> Option<Cow<'_, str>> {
@@ -308,6 +429,43 @@ fn printable(text: &str, limit: usize, multiline: bool) -> Option<Cow<'_, str>> 
 mod tests {
     use super::*;
     const LIMIT: usize = 64;
+
+    #[test]
+    fn adjacent_words_and_attachments_remain_separate_edit_units() {
+        let token = |start: usize| std::iter::once(start..start + "[File 1]".len());
+        let mut input = TextInput::multiline(LIMIT);
+        input.insert("[File 1]draft");
+        assert_eq!(
+            input.edit_with_atomic_ranges(EditAction::DeletePreviousWord, token(0)),
+            Some(8..13)
+        );
+        assert_eq!(input.value, "[File 1]");
+        assert_eq!(
+            input.edit_with_atomic_ranges(EditAction::DeletePreviousWord, token(0)),
+            Some(0..8)
+        );
+        assert!(input.value.is_empty());
+
+        input.insert("éword[File 1]tail");
+        let before = "éword".len();
+        let after = before + 8;
+        input.cursor = 0;
+        for expected in [before, after, input.value.len()] {
+            input.edit_with_atomic_ranges(EditAction::WordRight, token(before));
+            assert_eq!(input.cursor, expected);
+        }
+        for expected in [after, before, 0] {
+            input.edit_with_atomic_ranges(EditAction::WordLeft, token(before));
+            assert_eq!(input.cursor, expected);
+        }
+        input.cursor = after;
+        assert_eq!(
+            input.edit_with_atomic_ranges(EditAction::DeletePreviousWord, token(before)),
+            Some(before..after)
+        );
+        assert_eq!(input.value, "éwordtail");
+    }
+
     #[test]
     fn oversized_insert_preserves_content_and_cursor_atomically() {
         let mut input = TextInput::new("existing界".into(), LIMIT);

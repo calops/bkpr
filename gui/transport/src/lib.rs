@@ -52,7 +52,9 @@ mod push;
 mod usage;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
-pub use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentId, ChannelId, PostIntent};
+pub use bkpr_protocol::channels::{
+    AttachmentDescriptor, AttachmentId, AttachmentKind, ChannelId, MAX_ATTACHMENTS, PostIntent,
+};
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
 pub use bkpr_protocol::usage::{UsageThresholds, UsageView};
 pub use bkpr_protocol::{
@@ -68,12 +70,12 @@ pub use catalog::{
     create_shell, list_existing_panes, list_existing_sessions,
 };
 pub use chat::{
-    AttachmentBytes, AttachmentPreview, ChannelEntry, ChannelPage, ChannelUpdate,
-    DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES, MAX_POST_BYTES,
-    MessageAttachment, MessageEntry, MessagePresentation, PostOutcome, download_attachment,
-    download_attachment_with_progress, list_workspace_channels, new_post_key, post_channel,
-    read_attachment, read_attachment_preview, read_channel_history, upload_channel_file,
-    watch_channel,
+    AttachmentBytes, AttachmentPreview, ChannelAttachmentSpan, ChannelEntry, ChannelPage,
+    ChannelUpdate, DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES,
+    MAX_POST_BYTES, MessageAttachment, MessageEntry, MessagePresentation, PostOutcome,
+    download_attachment, download_attachment_with_progress, list_workspace_channels, new_post_key,
+    post_channel, read_attachment, read_attachment_preview, read_channel_history,
+    upload_channel_file, watch_channel,
 };
 pub use clipboard::{ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel};
 pub use consent::ConsentAccess;
@@ -2012,6 +2014,7 @@ mod tests {
                     after: None,
                     limit: 1,
                     supports_file_attachments: true,
+                    supports_attachment_spans: true,
                 }),
                 true,
             ),

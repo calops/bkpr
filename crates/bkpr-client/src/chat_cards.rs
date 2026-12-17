@@ -4,8 +4,7 @@ use super::{Chat, CopyAction, Hit, Paint, chat_images};
 use crate::attachment_desktop;
 use bkpr_protocol::channels::*;
 use bkpr_tui_framework::{Rect, Theme, tile};
-use devicons::{File, FileIcon, icon_for_file};
-use std::{path::Path, sync::LazyLock};
+use std::sync::LazyLock;
 
 impl CopyAction {
     pub(in crate::app::chat) const fn button(self) -> tile::Action {
@@ -38,10 +37,11 @@ const OPEN: tile::Action = tile::Action {
     enabled: true,
 };
 
+/// Prepare the card and the matching glyph for inline references.
 pub(super) fn file_label(
     copy: CopyAction,
     attachment: &AttachmentDescriptor,
-) -> tile::Content<'static> {
+) -> (tile::Content<'static>, char) {
     let file = attachment.file.as_ref();
     let (name, mime) = file.map_or_else(
         || {
@@ -62,7 +62,7 @@ pub(super) fn file_label(
         display_label(mime.as_bytes()),
         FileSize(attachment.byte_len).to_string(),
     ];
-    tile::Content::new(lines, copy.actions(), icon)
+    (tile::Content::new(lines, copy.actions(), icon), icon.glyph)
 }
 
 struct FileSize(u32);
@@ -84,79 +84,12 @@ impl std::fmt::Display for FileSize {
     }
 }
 
-fn file_icon(name: &str, mime: &str) -> tile::Icon {
-    if let Some(icon) = catalog_icon(name) {
-        let color = icon
-            .color
-            .strip_prefix('#')
-            .filter(|hex| hex.len() == 6)
-            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .map(|rgb| {
-                let [_, r, g, b] = rgb.to_be_bytes();
-                [r, g, b]
-            });
-        return tile::Icon {
-            glyph: icon.icon,
-            color,
-        };
-    }
+/// Resolve the catalog or MIME icon for both cards and captions.
+pub(super) fn file_icon(name: &str, mime: &str) -> tile::Icon {
+    let icon = bkpr_file_icons::resolve(name, mime);
     tile::Icon {
-        glyph: mime_icon(mime),
-        color: None,
-    }
-}
-
-fn catalog_icon(name: &str) -> Option<FileIcon> {
-    fn lookup(key: &str) -> Option<FileIcon> {
-        static MISS: LazyLock<FileIcon> = LazyLock::new(|| icon_for_file(File::new("/"), &None));
-        // devicons 0.6.13 looks up the public name first. On a miss, the fixed
-        // trailing slash short-circuits its directory check before any I/O.
-        let mut file = File::new("/");
-        file.name = key;
-        let icon = icon_for_file(file, &None);
-        (icon != *MISS).then_some(icon)
-    }
-
-    let basename = Path::new(name).file_name()?.to_str()?;
-    lookup(basename).or_else(|| {
-        let (_, ext) = basename.rsplit_once('.')?;
-        if ext.is_empty() {
-            return None;
-        }
-        lookup(ext).or_else(|| {
-            if !ext.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                return None;
-            }
-            let mut lowercase = [0; MAX_ALT_TEXT_BYTES];
-            let lowercase = lowercase.get_mut(..ext.len())?;
-            lowercase.copy_from_slice(ext.as_bytes());
-            lowercase.make_ascii_lowercase();
-            lookup(std::str::from_utf8(lowercase).ok()?)
-        })
-    })
-}
-
-fn mime_icon(mime: &str) -> char {
-    let essence = mime.split(';').next().unwrap_or(mime).trim();
-    let family = essence.split_once('/').map_or("", |(family, _)| family);
-    match essence {
-        "application/pdf" => '\u{f0226}', // file-pdf-box
-        "application/zip"
-        | "application/gzip"
-        | "application/x-tar"
-        | "application/x-bzip2"
-        | "application/x-xz"
-        | "application/x-7z-compressed"
-        | "application/vnd.rar"
-        | "application/x-rar-compressed"
-        | "application/zstd" => '\u{f06eb}', // folder-zip
-        "text/markdown" | "text/x-markdown" => '\u{f0354}', // language-markdown
-        "application/json" | "application/xml" | "text/html" => '\u{f022e}', // file-code
-        _ if family.eq_ignore_ascii_case("image") => '\u{f021f}', // file-image
-        _ if family.eq_ignore_ascii_case("audio") => '\u{f0223}', // file-music
-        _ if family.eq_ignore_ascii_case("video") => '\u{f022b}', // file-video
-        _ if family.eq_ignore_ascii_case("text") => '\u{f0219}', // file-document
-        _ => '\u{f0214}',                 // file
+        glyph: icon.glyph,
+        color: icon.color,
     }
 }
 
@@ -171,10 +104,13 @@ pub(super) struct PaintedCard {
     tile: tile::Card,
 }
 
+pub(super) const REFERENCE_ACTION: usize = 2;
+
 #[derive(Default)]
 pub(super) struct Cards {
     pub(super) visible: Vec<PaintedCard>,
     scaled: Vec<bkpr_tui_framework::ScaledGlyph>,
+    targets: Vec<(CardKey, usize)>,
     pub(super) focus: Option<(CardKey, usize)>,
 }
 
@@ -187,15 +123,21 @@ impl Cards {
     pub(super) fn clear_visible(&mut self) {
         self.scaled.clear();
         self.visible.clear();
+        self.targets.clear();
+    }
+
+    pub(super) fn add_reference(&mut self, key: CardKey) {
+        let target = (key, REFERENCE_ACTION);
+        if !self.targets.contains(&target) {
+            self.targets.push(target);
+        }
     }
 
     pub(super) fn discard_hidden_focus(&mut self) -> bool {
-        if self.focus.is_some_and(|(key, i)| {
-            !self
-                .visible
-                .iter()
-                .any(|card| card.key == key && card.tile.layout.action(i).is_some())
-        }) {
+        if self
+            .focus
+            .is_some_and(|target| !self.targets.contains(&target))
+        {
             self.set_focus(None);
             true
         } else {
@@ -216,29 +158,17 @@ impl Cards {
     }
 
     fn next(&self, forward: bool) -> Option<(CardKey, usize)> {
-        let start = self
+        let last = self.targets.len().checked_sub(1)?;
+        let current = self
             .focus
-            .and_then(|(key, _)| self.visible.iter().position(|c| c.key == key));
-        let count = self.visible.len();
-        for step in 0..=count {
-            if count == 0 {
-                break;
-            }
-            let index = if forward {
-                (start.unwrap_or(0) + step) % count
-            } else {
-                (start.unwrap_or(count - 1) + count - step) % count
-            };
-            let card = &self.visible[index];
-            let current = self
-                .focus
-                .filter(|_| step == 0 && start.is_some())
-                .map(|(_, i)| i);
-            if let Some(i) = card.tile.layout.navigate(current, forward) {
-                return Some((card.key, i));
-            }
-        }
-        None
+            .and_then(|target| self.targets.iter().position(|&entry| entry == target));
+        let next = match (forward, current) {
+            (true, Some(index)) if index < last => index + 1,
+            (false, Some(index)) if index > 0 => index - 1,
+            (true, _) => 0,
+            (false, _) => last,
+        };
+        Some(self.targets[next])
     }
 
     fn interaction(
@@ -251,7 +181,7 @@ impl Cards {
             pointer,
             focused: self
                 .focus
-                .filter(|(target, _)| *target == key)
+                .filter(|(target, index)| *target == key && *index != REFERENCE_ACTION)
                 .map(|(_, i)| i),
             pressed: press.and_then(|(_, hit)| match hit {
                 Hit::FileAction(target, i) if target == key => Some(i),
@@ -310,9 +240,10 @@ pub(super) fn paint_content(
     } else {
         false
     };
-    if interaction.revealed(layout) {
-        for index in 0..2 {
-            if let Some(rect) = layout.action(index) {
+    for index in 0..REFERENCE_ACTION {
+        if let Some(rect) = layout.action(index) {
+            paint.cards.targets.push((key, index));
+            if interaction.revealed(layout) {
                 paint.target(rect, Hit::FileAction(key, index));
             }
         }
@@ -347,6 +278,12 @@ impl Chat {
 
     pub(in crate::app::chat) fn focused_file_action(&self) -> Option<&'static str> {
         let (key, index) = self.paint.cards.focus?;
+        if index == REFERENCE_ACTION {
+            return self
+                .paint
+                .has_hit(Hit::FileReference(key))
+                .then_some(OPEN.name);
+        }
         let card = self.paint.cards.visible.iter().find(|c| c.key == key)?;
         card.tile.layout.action(index)?;
         Some(if index == 0 {
@@ -378,16 +315,31 @@ impl Chat {
             .cards
             .focus
             .map_or(super::super::Effect::None, |(key, i)| {
-                self.activate_file(key, i)
+                if i == REFERENCE_ACTION {
+                    self.open_file_reference(key)
+                } else {
+                    self.activate_file(key, i)
+                }
             })
     }
     pub(super) fn activate_file(&mut self, key: CardKey, action: usize) -> super::super::Effect {
-        let Some(active) = &self.active else {
-            return super::super::Effect::None;
-        };
         if !self.paint.has_hit(Hit::FileAction(key, action)) {
             return super::super::Effect::None;
         }
+        self.dispatch_file(key, action)
+    }
+
+    pub(super) fn open_file_reference(&mut self, key: CardKey) -> super::super::Effect {
+        if !self.paint.has_hit(Hit::FileReference(key)) {
+            return super::super::Effect::None;
+        }
+        self.dispatch_file(key, 1)
+    }
+
+    fn dispatch_file(&mut self, key: CardKey, action: usize) -> super::super::Effect {
+        let Some(active) = &self.active else {
+            return super::super::Effect::None;
+        };
         let Some(entry) = active
             .history
             .entries
@@ -533,7 +485,7 @@ mod tests {
     #[test]
     fn catalog_prefers_named_files_and_extensions_to_mime() {
         for (name, key) in [("tmux.conf", "tmux.conf"), ("notes.TXT", "txt")] {
-            let expected = icon_for_file(Path::new(key), &None);
+            let expected = devicons::icon_for_file(std::path::Path::new(key), &None);
             let icon = file_icon(name, "audio/mpeg");
             let [r, g, b] = icon.color.expect("catalog match");
             assert_eq!(format!("#{r:02x}{g:02x}{b:02x}"), expected.color);
@@ -569,7 +521,7 @@ mod tests {
         let mut fixture = Fixture::new(30);
         let top = 2;
         let file = attachment("résumé.pdf", "/private/temp/snapshot");
-        let label = file_label(CopyAction::Save, &file);
+        let (label, _) = file_label(CopyAction::Save, &file);
         let area = fixture.paint.history;
         fixture.draw(KEY, top, &file, &label);
         let idle = fixture.paint.cards.visible[0].tile.layout;
@@ -580,6 +532,7 @@ mod tests {
         assert!(!fixture.paint.has_hit(Hit::FileAction(KEY, 0)));
 
         fixture.reset_frame();
+        fixture.paint.cards.set_focus(Some((KEY, REFERENCE_ACTION)));
         fixture.paint.button_pointer = Some((idle.outer().x, idle.outer().y));
         let next = top as u16 + tile::Dimensions::HEIGHT;
         use bkpr_tui_framework::text;
@@ -642,7 +595,7 @@ mod tests {
                 &mut wanted,
                 &channel,
                 &file,
-                &file_label(CopyAction::Save, &file),
+                &file_label(CopyAction::Save, &file).0,
                 CardKey { slot, ..KEY },
                 tile::Dimensions {
                     width: 29,
@@ -671,13 +624,37 @@ mod tests {
     }
 
     #[test]
+    fn repeated_header_references_keep_mouse_hits_without_trapping_tab() {
+        let mut fixture = Fixture::new(32);
+        let other = CardKey { slot: 1, ..KEY };
+        for (y, key) in [(2, KEY), (4, KEY), (6, other)] {
+            let rect = Rect {
+                x: 2,
+                y,
+                width: 8,
+                height: 1,
+            };
+            fixture.paint.cards.add_reference(key);
+            fixture.paint.target(rect, Hit::FileReference(key));
+        }
+        for y in [2, 4] {
+            assert_eq!(fixture.paint.hit(2, y), Some(Hit::FileReference(KEY)));
+        }
+        for (forward, expected) in [(true, KEY), (true, other), (false, KEY), (false, other)] {
+            let next = fixture.paint.cards.next(forward);
+            assert_eq!(next, Some((expected, REFERENCE_ACTION)));
+            fixture.paint.cards.set_focus(next);
+        }
+    }
+
+    #[test]
     fn keyboard_traversal_preserves_card_identity_in_a_shared_row() {
         let mut fixture = Fixture::new(64);
         let mut file = attachment("README", "/private/snapshot");
         let metadata = file.file.as_mut().unwrap();
         metadata.mime_type = "application/octet-stream".into();
         metadata.download_only = true;
-        let label = file_label(CopyAction::Save, &file);
+        let (label, _) = file_label(CopyAction::Save, &file);
         let other = CardKey { slot: 1, ..KEY };
         let draw = |f: &mut Fixture| {
             f.draw(KEY, 2, &file, &label);

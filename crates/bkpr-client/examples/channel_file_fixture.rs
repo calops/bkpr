@@ -150,6 +150,7 @@ fn seed(
                 mentions: Vec::new(),
                 reply_to: None,
                 attachments: vec![attachment.id.clone()],
+                attachment_spans: Vec::new(),
                 mention_spans: Vec::new(),
                 source: None,
                 acknowledge_reply: false,

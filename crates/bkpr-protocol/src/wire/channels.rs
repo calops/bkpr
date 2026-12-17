@@ -227,6 +227,7 @@ pub(super) fn write_request(
             after,
             limit,
             supports_file_attachments,
+            supports_attachment_spans,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let before = write_optional_sequence(b, *before, budget, depth)?;
@@ -238,6 +239,7 @@ pub(super) fn write_request(
                 *limit,
                 after,
                 *supports_file_attachments,
+                *supports_attachment_spans,
             );
             G::create_channel_request_history(b, offset)
         }
@@ -245,11 +247,17 @@ pub(super) fn write_request(
             channel_id,
             message_id,
             supports_file_attachments,
+            supports_attachment_spans,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let message = write_text(b, message_id.as_ref(), budget)?;
-            let offset =
-                g::ChannelRequestRead::create(b, channel, message, *supports_file_attachments);
+            let offset = g::ChannelRequestRead::create(
+                b,
+                channel,
+                message,
+                *supports_file_attachments,
+                *supports_attachment_spans,
+            );
             G::create_channel_request_read(b, offset)
         }
         ChannelRequest::MarkRead {
@@ -454,11 +462,13 @@ pub(super) fn read_request(
             after: read_optional_sequence(v.after()?, budget, depth)?,
             limit: v.limit()?,
             supports_file_attachments: v.supports_file_attachments()?,
+            supports_attachment_spans: v.supports_attachment_spans()?,
         },
         R::ChannelRequestRead(v) => ChannelRequest::Read {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
             message_id: MessageId(read_id(v.message_id()?, budget)?),
             supports_file_attachments: v.supports_file_attachments()?,
+            supports_attachment_spans: v.supports_attachment_spans()?,
         },
         R::ChannelRequestMarkRead(v) => ChannelRequest::MarkRead {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
@@ -639,6 +649,7 @@ pub(super) fn write_response(
             next_before,
             next_after,
             cursor,
+            supports_attachment_spans,
         } => {
             let mut remaining = MAX_HISTORY_BYTES;
             let messages = write_page(b, messages, budget, |b, message, budget, depth| {
@@ -649,8 +660,14 @@ pub(super) fn write_response(
             let next_before = write_optional_sequence(b, *next_before, budget, 1)?;
             let next_after = write_optional_sequence(b, *next_after, budget, 1)?;
             let cursor = write_cursor(b, cursor, budget, 1)?;
-            let offset =
-                g::ChannelResponseHistory::create(b, messages, next_before, next_after, cursor);
+            let offset = g::ChannelResponseHistory::create(
+                b,
+                messages,
+                next_before,
+                next_after,
+                cursor,
+                *supports_attachment_spans,
+            );
             G::create_channel_response_history(b, offset)
         }
         ChannelResponse::Message { message } => {
@@ -830,10 +847,11 @@ pub(super) fn read_response(
                 next_before,
                 next_after,
                 cursor: read_cursor(v.cursor()?, budget, 1)?,
+                supports_attachment_spans: v.supports_attachment_spans()?,
             }
         }
         R::ChannelResponseMessage(v) => ChannelResponse::Message {
-            message: read_renderable_message(v.message()?, budget, 1)?,
+            message: Box::new(read_renderable_message(v.message()?, budget, 1)?),
         },
         R::ChannelResponseReadPosition(v) => ChannelResponse::ReadPosition {
             through: v.through()?,
@@ -946,6 +964,7 @@ pub(super) fn write_post(
             })
         })
         .transpose()?;
+    let attachment_spans = write_attachment_spans(b, &value.attachment_spans, budget, depth)?;
     Ok(g::ChannelPost::create(
         b,
         key,
@@ -957,6 +976,7 @@ pub(super) fn write_post(
         mention_spans,
         source,
         value.acknowledge_reply,
+        attachment_spans,
     ))
 }
 
@@ -975,6 +995,7 @@ pub(super) fn read_post(
         attachments: read_ids(v.attachments()?, MAX_ATTACHMENTS, AttachmentId, budget)?,
         source: read_source(v.source()?, budget, depth + 1)?,
         acknowledge_reply: v.acknowledge_reply()?,
+        attachment_spans: read_attachment_spans(v.attachment_spans()?, budget, depth)?,
         mention_spans: v
             .mention_spans()?
             .map(|spans| {
@@ -990,6 +1011,45 @@ pub(super) fn read_post(
             .transpose()?
             .unwrap_or_default(),
     })
+}
+
+fn write_attachment_spans(
+    b: &mut Builder,
+    spans: &[ChannelAttachmentSpan],
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Option<Offset<[Offset<g::ChannelAttachmentSpan>]>>> {
+    (!spans.is_empty())
+        .then(|| {
+            write_vector(b, spans, budget, |b, span, budget| {
+                budget.node(depth + 1)?;
+                let id = write_text(b, span.attachment_id.as_ref(), budget)?;
+                Ok(g::ChannelAttachmentSpan::create(
+                    b, span.start, span.end, id,
+                ))
+            })
+        })
+        .transpose()
+}
+
+fn read_attachment_spans<'a>(
+    spans: Option<Vector<'a, planus::Result<g::ChannelAttachmentSpanRef<'a>>>>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Vec<ChannelAttachmentSpan>> {
+    Ok(spans
+        .map(|spans| {
+            read_vector(spans, MAX_ATTACHMENTS, budget, |span, budget| {
+                budget.node(depth + 1)?;
+                Ok(ChannelAttachmentSpan {
+                    start: span.start()?,
+                    end: span.end()?,
+                    attachment_id: AttachmentId(read_id(span.attachment_id()?, budget)?),
+                })
+            })
+        })
+        .transpose()?
+        .unwrap_or_default())
 }
 
 fn write_source(
@@ -1280,12 +1340,14 @@ fn write_renderable_message(
         .as_ref()
         .map(|id| write_text(b, &id.0, budget))
         .transpose()?;
+    let spans = write_attachment_spans(b, &value.attachment_spans, budget, depth)?;
     Ok(g::ChannelMessage::create(
         b,
         message,
         text,
         attachments,
         delegation,
+        spans,
     ))
 }
 
@@ -1303,6 +1365,7 @@ fn read_renderable_message(
         attachments: read_vector(v.attachments()?, MAX_ATTACHMENTS, budget, |v, b| {
             read_descriptor(v, b, depth + 1)
         })?,
+        attachment_spans: read_attachment_spans(v.attachment_spans()?, budget, depth)?,
         current_delegation: v
             .current_delegation()?
             .map(|id| read_id(id, budget).map(crate::roles::RoleGrantId))

@@ -7,12 +7,12 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::ChannelAttentionKind;
 use bkpr_protocol::channels::{
-    AttachmentDescriptor, AttachmentId, AttachmentUpload, ChannelChange, ChannelChangeKind,
-    ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage, ChannelPost, ChannelReplyAck,
-    ChannelRequest, ChannelResolvedMentionSpan, ChannelResponse, ChannelRosterEntry,
-    ChannelSettings, ChannelSummary, MAX_ATTACHMENT_BYTES, MAX_HISTORY_BYTES, MAX_MEMBERS,
-    MAX_MENTIONS, MembershipMode, MessageId, MessageSummary, Participant, ParticipantId,
-    ParticipantKind, PostIntent, WakePolicy,
+    AttachmentDescriptor, AttachmentId, AttachmentUpload, ChannelAttachmentSpan, ChannelChange,
+    ChannelChangeKind, ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage,
+    ChannelPost, ChannelReplyAck, ChannelRequest, ChannelResolvedMentionSpan, ChannelResponse,
+    ChannelRosterEntry, ChannelSettings, ChannelSummary, MAX_ATTACHMENT_BYTES, MAX_HISTORY_BYTES,
+    MAX_MEMBERS, MAX_MENTIONS, MembershipMode, MessageId, MessageSummary, Participant,
+    ParticipantId, ParticipantKind, PostIntent, WakePolicy,
 };
 use bkpr_protocol::roles::{RoleGrant, RoleGrantId, RoleThread, WorkspaceRole};
 use rusqlite::{
@@ -49,14 +49,16 @@ mod wakes;
 
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
-const STORE_VERSION: i64 = 21;
+const STORE_VERSION: i64 = 22;
 const REPLY_ACK_VERSION: i64 = 20;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
 const FIRST_FILE_VERSION: i64 = 19;
 const STORE_NAME: &str = "channels.sqlite3";
 const MAX_PENDING: usize = 4096;
-const READ_POST: &str = "SELECT summary,body FROM posts WHERE channel_id=?1 AND id=?2";
+const READ_POST: &str = "SELECT summary,body,
+    CASE WHEN ?3 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
+    FROM posts WHERE channel_id=?1 AND id=?2";
 pub(super) const CURRENT_UNREAD_ATTENTION_COUNT_SQL: &str = "(SELECT count(*) FROM posts a WHERE a.channel_id=c.id AND a.attention=1 AND a.sequence>COALESCE(p.through,0))";
 static LIST_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -221,6 +223,10 @@ struct MessagePage<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     current_delegation: Option<&'a RoleGrantId>,
     text: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachment_labels: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachment_spans: Vec<ChannelAttachmentSpan>,
     body_bytes: usize,
     next_offset: Option<usize>,
     reply_target: ReplyTarget<'a>,
@@ -374,7 +380,11 @@ impl Store {
         }
         if version < STORE_VERSION {
             tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS attention_posts
+                "CREATE TABLE IF NOT EXISTS post_attachment_spans (
+                    message_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+                    spans TEXT NOT NULL
+                 ) WITHOUT ROWID, STRICT;
+                 CREATE INDEX IF NOT EXISTS attention_posts
                     ON posts(channel_id,sequence) WHERE attention=1;",
             )?;
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
@@ -845,15 +855,16 @@ impl Store {
                 after,
                 limit,
                 supports_file_attachments,
+                supports_attachment_spans,
             } => Ok((
                 files::compatible_read(
                     self.history(
                         &channel_id,
                         &channel,
                         channel.delegation_workspace(&authority, routes.workspace),
-                        before,
-                        after,
+                        (before, after),
                         limit,
+                        supports_attachment_spans,
                     )?,
                     supports_file_attachments,
                 )?,
@@ -863,12 +874,14 @@ impl Store {
                 channel_id,
                 message_id,
                 supports_file_attachments,
+                supports_attachment_spans,
             } => Ok((
                 files::compatible_read(
                     self.read(
                         &channel_id,
                         &message_id,
                         channel.delegation_workspace(&authority, routes.workspace),
+                        supports_attachment_spans,
                     )?,
                     supports_file_attachments,
                 )?,
@@ -1810,6 +1823,23 @@ impl Store {
         } else {
             None
         };
+        if !post.attachment_spans.is_empty() {
+            let mut lookup = tx.prepare(
+                "SELECT descriptor FROM channel_attachment_descriptors WHERE channel_id=?1 AND id=?2",
+            )?;
+            for span in &post.attachment_spans {
+                let descriptor: AttachmentDescriptor = lookup
+                    .query_row(params![id.as_ref(), span.attachment_id.as_ref()], |row| {
+                        json(row, 0)
+                    })?;
+                let caption = &post.text[span.start as usize..span.end as usize];
+                ensure!(
+                    caption.starts_with("[Image ")
+                        == (descriptor.kind() == bkpr_protocol::channels::AttachmentKind::Image),
+                    "inline attachment caption does not match the stored file kind"
+                );
+            }
+        }
         let message = MessageSummary {
             id: MessageId(new_id()),
             sequence,
@@ -1838,6 +1868,15 @@ impl Store {
                 reply_ack.as_ref().map(|ack| ack.acknowledged),
             ),
         )?;
+        if !post.attachment_spans.is_empty() {
+            tx.execute(
+                "INSERT INTO post_attachment_spans(message_id,spans) VALUES(?1,?2)",
+                params![
+                    message.id.as_ref(),
+                    serde_json::to_string(&post.attachment_spans)?
+                ],
+            )?;
+        }
         if !wakes.is_empty() || attention {
             // `posts` is the last rowid table inserted into by this transaction.
             let enqueue_ordinal = tx.last_insert_rowid();
@@ -2300,25 +2339,35 @@ impl Store {
         id: &ChannelId,
         channel: &StoredChannel,
         workspace: Option<&str>,
-        before: Option<u64>,
-        after: Option<u64>,
+        (before, after): (Option<u64>, Option<u64>),
         limit: u16,
+        supports_attachment_spans: bool,
     ) -> Result<ChannelResponse> {
         let sql = if after.is_some() {
-            "SELECT summary,body FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
+            "SELECT summary,body,
+                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
+             FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence LIMIT ?4"
         } else {
-            "SELECT summary,body FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
+            "SELECT summary,body,
+                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
+             FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence DESC LIMIT ?4"
         };
         let (lower, upper) = history_bounds(channel, before, after);
         let mut statement = self.connection.prepare(sql)?;
-        let mut rows = statement.query(params![id.as_ref(), lower, upper, limit])?;
+        let mut rows = statement.query(params![
+            id.as_ref(),
+            lower,
+            upper,
+            limit,
+            supports_attachment_spans
+        ])?;
         let mut messages = Vec::new();
         let mut content_bytes = 0;
         let grant = workspace.and_then(|workspace| self.active_role_grant(workspace));
         while let Some(row) = rows.next()? {
-            let message = self.message(id, row, grant)?;
+            let message = self.message(id, row, grant, supports_attachment_spans)?;
             content_bytes += message.content_bytes();
             ensure!(
                 !messages.is_empty() || content_bytes <= MAX_HISTORY_BYTES,
@@ -2344,6 +2393,7 @@ impl Store {
             messages,
             next_before,
             next_after,
+            supports_attachment_spans,
             cursor: ChannelCursor {
                 channel_id: id.clone(),
                 sequence: channel.change_sequence,
@@ -2356,15 +2406,23 @@ impl Store {
         id: &ChannelId,
         message_id: &MessageId,
         workspace: Option<&str>,
+        supports_attachment_spans: bool,
     ) -> Result<ChannelResponse> {
         let mut statement = self.connection.prepare(READ_POST)?;
-        let mut rows = statement.query(params![id.as_ref(), message_id.as_ref()])?;
+        let mut rows = statement.query(params![
+            id.as_ref(),
+            message_id.as_ref(),
+            supports_attachment_spans
+        ])?;
         let message = self.message(
             id,
             rows.next()?.context("channel message unavailable")?,
             workspace.and_then(|workspace| self.active_role_grant(workspace)),
+            supports_attachment_spans,
         )?;
-        Ok(ChannelResponse::Message { message })
+        Ok(ChannelResponse::Message {
+            message: Box::new(message),
+        })
     }
 
     pub(crate) fn compact_message(
@@ -2432,7 +2490,7 @@ impl Store {
         project: impl FnOnce(MessagePage<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
         let mut statement = self.connection.prepare(READ_POST)?;
-        let mut rows = statement.query(params![channel_id.as_ref(), message_id.as_ref()])?;
+        let mut rows = statement.query(params![channel_id.as_ref(), message_id.as_ref(), true])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
         };
@@ -2445,11 +2503,25 @@ impl Store {
         let message = json(row, 0)?;
         let grant = workspace.and_then(|workspace| self.active_role_grant(workspace));
         let current_delegation = role_threads::delegation(grant, &message);
+        let attachments = self.message_attachments(channel_id, &message)?;
+        let attachment_labels = if offset == 0 {
+            attachments
+                .iter()
+                .enumerate()
+                .map(|(slot, attachment)| format!("[{}]", attachment.reference(slot)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut attachment_spans = read_attachment_spans(row)?;
+        attachment_spans.retain(|span| (offset..end).contains(&(span.start as usize)));
         project(MessagePage {
-            attachments: self.message_attachments(channel_id, &message)?,
+            attachments,
+            attachment_spans,
             message,
             current_delegation,
             text: &text[offset..end],
+            attachment_labels,
             body_bytes: text.len(),
             next_offset: (end < text.len()).then_some(end),
             reply_target: ReplyTarget {
@@ -2465,6 +2537,7 @@ impl Store {
         id: &ChannelId,
         row: &Row<'_>,
         grant: Option<&RoleGrant>,
+        supports_attachment_spans: bool,
     ) -> Result<ChannelMessage> {
         let message: MessageSummary = json(row, 0)?;
         let attachments = self.message_attachments(id, &message)?;
@@ -2474,6 +2547,11 @@ impl Store {
             text: row.get(1)?,
             attachments,
             current_delegation,
+            attachment_spans: if supports_attachment_spans {
+                read_attachment_spans(row)?
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -2808,6 +2886,13 @@ fn migrate_attachment_staging(tx: &Transaction<'_>) -> Result<()> {
         staged -= reclaimed;
     }
     set_staged_bytes(tx, staged)
+}
+
+fn read_attachment_spans(row: &Row<'_>) -> Result<Vec<ChannelAttachmentSpan>> {
+    match row.get_ref(2)? {
+        rusqlite::types::ValueRef::Null => Ok(Vec::new()),
+        value => Ok(serde_json::from_str(value.as_str()?)?),
+    }
 }
 
 fn store_version(connection: &Connection, empty: bool) -> Result<i64> {

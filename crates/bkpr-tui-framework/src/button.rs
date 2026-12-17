@@ -40,7 +40,11 @@ pub struct Button<'a>(Content<'a>);
 enum Content<'a> {
     Caption(&'a str),
     WideIcon(&'a str),
-    IconCaption { icon: &'a str, caption: &'a str },
+    IconCaption {
+        icon: &'a str,
+        caption: &'a str,
+        graphical_only: bool,
+    },
 }
 
 const ICON_CAPTION_INSET: u16 = 2;
@@ -57,15 +61,34 @@ impl<'a> Button<'a> {
     }
 
     /// Create a button with a sanitized icon (at most two cells) and text caption.
-    /// The caption starts immediately after the two-cell icon slot.
-    /// Narrow controls keep as much of the caption as fits without the icon.
+    /// Reserve two cells for the icon in the preferred width. If both cannot fit,
+    /// prioritize as much of the caption as fits without the icon.
     pub fn icon_caption(icon: &'a str, caption: &'a str) -> Self {
-        Self(Content::IconCaption { icon, caption })
+        Self(Content::IconCaption {
+            icon,
+            caption,
+            graphical_only: false,
+        })
+    }
+
+    /// Use the two bracket cells for a graphical icon and keep the full plain caption.
+    /// The sanitized icon must fit in two cells. Preferred width matches `Button::new`.
+    pub fn graphical_icon_caption(icon: &'a str, caption: &'a str) -> Self {
+        Self(Content::IconCaption {
+            icon,
+            caption,
+            graphical_only: true,
+        })
     }
 
     fn label_width(&self) -> usize {
         match self.0 {
-            Content::Caption(caption) => text_width(caption),
+            Content::Caption(caption)
+            | Content::IconCaption {
+                caption,
+                graphical_only: true,
+                ..
+            } => text_width(caption),
             Content::WideIcon(icon) => text_width(icon).max(2),
             Content::IconCaption { caption, .. } => {
                 text_width(caption).saturating_add(usize::from(ICON_CAPTION_INSET))
@@ -73,7 +96,7 @@ impl<'a> Button<'a> {
         }
     }
 
-    fn fitted(&self, budget: u16) -> (Option<&str>, &str, u16) {
+    fn fitted(&self, budget: u16, graphical: bool) -> (Option<&str>, &str, u16) {
         match self.0 {
             Content::WideIcon(icon) => {
                 let width = text_width(icon).max(2);
@@ -83,8 +106,13 @@ impl<'a> Button<'a> {
                     (None, "", 0)
                 }
             }
-            Content::IconCaption { icon, caption }
-                if budget >= ICON_CAPTION_INSET && !caption.is_empty() =>
+            Content::IconCaption {
+                icon,
+                caption,
+                graphical_only,
+            } if (graphical || !graphical_only)
+                && budget >= ICON_CAPTION_INSET
+                && !caption.is_empty() =>
             {
                 let (label, used) = caption_prefix(caption, budget);
                 if label.len() == caption.len() && used <= budget - ICON_CAPTION_INSET {
@@ -150,12 +178,33 @@ impl<'a> Button<'a> {
         let background_source = cell.style.background_source;
         clear(frame, rect);
         let framed = rect.width >= 3;
-        let budget = rect.width - if framed { 2 } else { 0 };
-        let (icon, label, used) = self.fitted(budget);
+        let inline_icon = graphical
+            && matches!(
+                self.0,
+                Content::IconCaption {
+                    graphical_only: true,
+                    ..
+                }
+            )
+            && rect.width >= self.width();
+        let budget = rect.width - if framed && !inline_icon { 2 } else { 0 };
+        let (icon, label, used) = self.fitted(budget, inline_icon);
         let start = rect.x + (rect.width - used) / 2;
         if framed && !graphical {
-            text(frame, rect.x, rect.y, "[", false);
-            text(frame, rect.x + rect.width - 1, rect.y, "]", false);
+            let (left, right) = if matches!(
+                self.0,
+                Content::IconCaption {
+                    graphical_only: true,
+                    ..
+                }
+            ) && used > 0
+            {
+                (start - 1, start + used)
+            } else {
+                (rect.x, rect.x + rect.width - 1)
+            };
+            text(frame, left, rect.y, "[", false);
+            text(frame, right, rect.y, "]", false);
         }
         let caption_start = if let Some(icon) = icon {
             text(frame, start, rect.y, icon, false);
@@ -586,6 +635,37 @@ mod tests {
             assert_eq!(cells[1].text, "A");
             assert_eq!(cells[2].text, " ");
             assert_eq!(cells[4].text, " ");
+        }
+    }
+
+    #[test]
+    fn compact_graphical_icon_uses_only_the_bracket_budget() {
+        let icon = "\u{f021f}";
+        let button = Button::graphical_icon_caption(icon, "Image 1");
+        let rect = Rect {
+            x: 1,
+            y: 0,
+            width: button.width(),
+            height: 1,
+        };
+        let size = bkpr_protocol::Size {
+            cols: rect.width + 2,
+            rows: 1,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut frame = crate::blank(size);
+        text(&mut frame, 0, 0, "A", false);
+        text(&mut frame, rect.x + rect.width, 0, "B", false);
+        let ink = crate::default_style();
+        for (graphical, expected) in [(true, "\u{f021f} Image 1"), (false, "[Image 1]")] {
+            button.paint(&mut frame, rect, &ink, State::Idle, graphical);
+            let line: String = frame.rows[0]
+                .cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect();
+            assert_eq!(line, format!("A{expected}B"));
         }
     }
 

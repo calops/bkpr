@@ -282,6 +282,17 @@ fn decode_png(
     Ok(Loaded { image, transport })
 }
 
+#[cfg(test)]
+pub(super) fn ready_png() -> Loaded {
+    let source: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 2,
+        0, 0, 0, 253, 212, 154, 115, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 144, 208, 114, 255,
+        255, 255, 63, 3, 132, 2, 0, 41, 168, 7, 13, 247, 187, 55, 75, 0, 0, 0, 0, 73, 69, 78, 68,
+        174, 66, 96, 130,
+    ];
+    decode_png(source.into(), source.len(), 2, 16).unwrap()
+}
+
 fn image_bytes(image: &Image) -> usize {
     image
         .pixels

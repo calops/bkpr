@@ -581,6 +581,7 @@ fn channel(
 
 fn history(id: &ChannelId) -> ChannelRequest {
     ChannelRequest::History {
+        supports_attachment_spans: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -593,6 +594,7 @@ fn post(id: &ChannelId, text: &str, intent: PostIntent) -> ChannelRequest {
     ChannelRequest::Post {
         channel_id: id.clone(),
         post: ChannelPost {
+            attachment_spans: Vec::new(),
             idempotency_key: text.into(),
             text: text.into(),
             intent,
@@ -1663,6 +1665,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
             &registry,
             None,
             ChannelRequest::Read {
+                supports_attachment_spans: false,
                 supports_file_attachments: true,
                 channel_id: exact_id,
                 message_id: message_id.clone(),
@@ -1681,6 +1684,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
                 None,
                 ChannelRequest::Read {
                     supports_file_attachments: true,
+                    supports_attachment_spans: false,
                     channel_id: selector,
                     message_id,
                 },
@@ -1807,9 +1811,23 @@ fn channel_labels_ignore_native_titles_and_snapshot_explicit_names() {
     assert_eq!(receipt("original"), original);
 }
 
+fn channel_test_png() -> Vec<u8> {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 1, 1);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[24, 42, 71])
+        .unwrap();
+    png
+}
+
 #[test]
 fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fences() {
-    use bkpr_protocol::channels::{ChannelSettings, WakePolicy};
+    use bkpr_protocol::channels::{
+        AttachmentMediaType, AttachmentUpload, ChannelSettings, WakePolicy,
+    };
 
     let root = private_root();
     let root = root.path();
@@ -1915,6 +1933,24 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
     else {
         unreachable!()
     };
+    let Payload::Channels(ChannelResponse::AttachmentUploaded { attachment }) = agent_payload(
+        &registry,
+        &sender,
+        AgentRequest::Channels {
+            request: Box::new(ChannelRequest::UploadAttachment {
+                channel_id: desk.clone(),
+                upload: AttachmentUpload {
+                    media_type: AttachmentMediaType::Png,
+                    alt_text: Some("not a reference label".into()),
+                    bytes: channel_test_png(),
+                },
+            }),
+        },
+    )
+    .unwrap() else {
+        panic!("expected uploaded attachment");
+    };
+    passive_post.attachments.push(attachment.id.clone());
     let source_body = "東京".repeat(400);
     passive_post.text.clone_from(&source_body);
     passive_post.source = Some(Box::new(ChannelSource {
@@ -1982,6 +2018,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         unreachable!()
     };
     desk_post.mentions.push(b_mention.clone());
+    desk_post.attachments.push(attachment.id.clone());
     desk_post.mention_spans = text
         .match_indices("@東京")
         .map(|(start, label)| ChannelMentionSpan {
@@ -2025,6 +2062,21 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
     );
     assert_eq!(desk_lookup["post"]["message"], addressed["message"]);
     assert_eq!(desk_lookup["post"]["text"], text);
+    assert_eq!(
+        desk_lookup["post"]["attachment_labels"],
+        json!(["[Image 1]"])
+    );
+    for span in desk_lookup["post"]["message"]["mention_spans"]
+        .as_array()
+        .unwrap()
+    {
+        let start = span["start"].as_u64().unwrap() as usize;
+        let end = span["end"].as_u64().unwrap() as usize;
+        assert_eq!(
+            &desk_lookup["post"]["text"].as_str().unwrap()[start..end],
+            "@東京"
+        );
+    }
     assert!(desk_lookup["messages"][0].get("mention_spans").is_none());
     assert_eq!(
         settle_wake(&registry, &b, &b_receiver, &targeted)["recorded"],
@@ -2183,6 +2235,8 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         .remove("source")
         .unwrap();
     assert_eq!(source_page["message"], source_message);
+    assert_eq!(source_page["attachments"][0]["id"], json!(attachment.id));
+    assert_eq!(source_page["attachment_labels"], json!(["[Image 1]"]));
     assert_eq!(source_page["text"], "東");
     assert_eq!(source_page["body_bytes"], source_body.len());
     assert_eq!(source_page["next_offset"], 3);
@@ -2195,13 +2249,16 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         &registry,
         &a,
         AgentRequest::ChannelRead {
-            channel_id: source.channel_id.clone(),
-            message_id: source.message_id,
-            offset: Some(3),
+            channel_id: serde_json::from_value(source_page["reply_target"]["channel_id"].clone())
+                .unwrap(),
+            message_id: serde_json::from_value(source_page["reply_target"]["reply_to"].clone())
+                .unwrap(),
+            offset: serde_json::from_value(source_page["next_offset"].clone()).unwrap(),
             max_bytes: Some(4),
         },
     );
     assert_eq!(next_page["text"], "京");
+    assert!(next_page.get("attachment_labels").is_none());
     assert_eq!(next_page["next_offset"], 6);
     let default = agent(&registry, &a, lookup_source(a_pointer, None));
     assert_eq!(default["post"]["text"], "newest callout");
@@ -2411,6 +2468,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
             channel_id: serde_json::from_value(user["post"]["reply_target"]["channel_id"].clone())
                 .unwrap(),
             post: ChannelPost {
+                attachment_spans: Vec::new(),
                 text: "reply sent in one call".into(),
                 idempotency_key: "singleton-reply".into(),
                 intent: PostIntent::Report,
@@ -2455,6 +2513,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         &registry,
         &b,
         ChannelRequest::History {
+            supports_attachment_spans: false,
             supports_file_attachments: true,
             channel_id: desk.clone(),
             before: None,
@@ -3065,14 +3124,7 @@ fn authenticated_channel_attachments_require_live_member() {
         panic!("expected created channel");
     };
 
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, 1, 1);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder
-        .write_header()
-        .unwrap()
-        .write_image_data(&[24, 42, 71])
-        .unwrap();
+    let png = channel_test_png();
     let upload = || ChannelRequest::UploadAttachment {
         channel_id: restricted.id.clone(),
         upload: AttachmentUpload {
@@ -3107,6 +3159,7 @@ fn authenticated_channel_attachments_require_live_member() {
         unreachable!()
     };
     post.attachments.push(attachment.id.clone());
+    post.text.clear();
     let posted = agent_channel(
         &registry,
         &member,
@@ -3115,6 +3168,18 @@ fn authenticated_channel_attachments_require_live_member() {
     .unwrap();
     assert_eq!(posted["message"]["author"]["id"], json!(actor));
     assert_eq!(posted["message"]["attachments"], json!([attachment.id]));
+    let read = || AgentRequest::ChannelRead {
+        channel_id: restricted.id.clone(),
+        message_id: serde_json::from_value(posted["message"]["id"].clone()).unwrap(),
+        offset: None,
+        max_bytes: Some(4),
+    };
+    let page = agent_result(&registry, &member, read()).unwrap();
+    assert_eq!(page["text"], "");
+    assert_eq!(page["attachment_labels"], json!(["[Image 1]"]));
+    assert_eq!(page["body_bytes"], 0);
+    assert!(page["next_offset"].is_null());
+    assert!(agent_result(&registry, &nonmember, read()).is_err());
 
     let fetch = || ChannelRequest::GetAttachment {
         channel_id: restricted.id.clone(),
@@ -3986,6 +4051,7 @@ fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {
     AgentRequest::ChannelDirectPost {
         launch_id: launch_id.into(),
         post: Box::new(ChannelPost {
+            attachment_spans: Vec::new(),
             idempotency_key: key.into(),
             text: text.into(),
             intent: PostIntent::Note,
