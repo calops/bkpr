@@ -14,8 +14,8 @@ use p256::{
     pkcs8::DecodePublicKey as _,
 };
 use russh::{
-    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind, Sig, client, keys,
-    keys::ssh_encoding::Encode as _,
+    Channel, ChannelId as SshChannelId, ChannelMsg, ChannelOpenFailure, Disconnect, MethodKind,
+    Sig, client, keys, keys::ssh_encoding::Encode as _,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -52,7 +52,7 @@ mod push;
 mod usage;
 pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 
-pub use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentId, PostIntent};
+pub use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentId, ChannelId, PostIntent};
 pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
 pub use bkpr_protocol::usage::{UsageThresholds, UsageView};
 pub use bkpr_protocol::{
@@ -1164,7 +1164,7 @@ impl client::Handler for PinnedHost {
 
     async fn exit_status(
         &mut self,
-        _: ChannelId,
+        _: SshChannelId,
         status: u32,
         _: &mut client::Session,
     ) -> Result<()> {
@@ -1180,7 +1180,7 @@ impl client::Handler for PinnedHost {
 
     async fn exit_signal(
         &mut self,
-        _: ChannelId,
+        _: SshChannelId,
         _: Sig,
         _: bool,
         _: &str,
@@ -1193,7 +1193,7 @@ impl client::Handler for PinnedHost {
         Ok(())
     }
 
-    async fn channel_close(&mut self, _: ChannelId, _: &mut client::Session) -> Result<()> {
+    async fn channel_close(&mut self, _: SshChannelId, _: &mut client::Session) -> Result<()> {
         if let Some(exit) = self.exit.take() {
             let _ = exit.send(Err(anyhow::anyhow!(
                 "SSH channel closed before helper exit status"
@@ -1315,7 +1315,7 @@ async fn with_registration<T>(
     }
     let result = under_lease(&mut control, &welcome, async {
         let mut lifetime = open_stream(opens).await?.compat();
-        let mut codec = wire::Codec::new();
+        let mut codec = wire::Codec::new().with_authority_failures();
         let mut framed = Vec::new();
         let register = Request::new(Operation::ClientRegister {
             session_id: session.session_id.clone(),
@@ -1475,6 +1475,7 @@ impl<'a> NativeClient<'a> {
         limit: usize,
     ) -> Result<(NativeStream, Response)> {
         let mut stream = open_stream(self.opens).await?.compat();
+        self.codec.set_authority_failure_support(false);
         let payload = self
             .codec
             .encode_client_request(self.authority, operation)?;
@@ -1502,24 +1503,42 @@ impl<'a> NativeClient<'a> {
         limit: usize,
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<Response> {
-        let mut stream = open_stream(self.opens).await?.compat();
-        self.request_on(&mut stream, operation, limit, before_write)
-            .await
+        let mut stream = self.start_request(operation, before_write).await?;
+        read_native_response(&mut stream, limit).await
     }
 
-    async fn request_on(
+    async fn start_request(
         &mut self,
-        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
         operation: &Operation,
-        limit: usize,
         before_write: impl FnOnce() -> Result<()>,
-    ) -> Result<Response> {
-        native_response(
+    ) -> Result<NativeStream> {
+        let mut stream = open_stream(self.opens).await?.compat();
+        self.write_request_on(&mut stream, operation, before_write)
+            .await?;
+        Ok(stream)
+    }
+
+    async fn write_request_on(
+        &mut self,
+        stream: &mut (impl AsyncWrite + Unpin),
+        operation: &Operation,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        use bkpr_protocol::channels::ChannelRequest;
+
+        self.codec.set_authority_failure_support(matches!(
+            operation,
+            Operation::Channels {
+                request: ChannelRequest::List { .. }
+                    | ChannelRequest::History { .. }
+                    | ChannelRequest::Subscribe { .. }
+            }
+        ));
+        write_native_request(
             stream,
             self.codec
                 .encode_client_request(self.authority, operation)?,
             &mut self.framed,
-            limit,
             before_write,
         )
         .await
@@ -1553,14 +1572,23 @@ async fn native_response(
     limit: usize,
     before_write: impl FnOnce() -> Result<()>,
 ) -> Result<Response> {
+    write_native_request(stream, payload, framed, before_write).await?;
+    read_native_response(stream, limit).await
+}
+
+async fn write_native_request(
+    stream: &mut (impl AsyncWrite + Unpin),
+    payload: &[u8],
+    framed: &mut Vec<u8>,
+    before_write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     framed.clear();
     framed.try_reserve_exact(wire::HEADER_LEN + payload.len())?;
     wire::write_frame(framed, Kind::Request, payload)?;
     before_write()?;
     stream.write_all(framed).await?;
-    stream.flush().await?;
     // Do not half-close a native request: the helper interprets request EOF as cancellation.
-    read_native_response(stream, limit).await
+    stream.flush().await.map_err(Into::into)
 }
 
 async fn read_native_response(
@@ -1575,22 +1603,67 @@ async fn read_native_response(
     wire::decode_response_owned(payload)
 }
 
+#[derive(Debug)]
+struct NativeRejection {
+    failure: Option<bkpr_protocol::RequestFailure>,
+    diagnostic: Option<String>,
+}
+
+impl fmt::Display for NativeRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "native request failed: {:?}",
+            self.diagnostic.as_deref().unwrap_or("no diagnostic")
+        )
+    }
+}
+
+impl std::error::Error for NativeRejection {}
+
+impl NativeRejection {
+    fn is_busy(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some_and(|rejection| {
+            matches!(
+                rejection.failure,
+                Some(bkpr_protocol::RequestFailure::Busy { .. })
+            )
+        })
+    }
+}
+
+fn rejected_native_authority(
+    failure: Option<&bkpr_protocol::RequestFailure>,
+) -> Option<AuthorityChanged> {
+    use bkpr_protocol::{RequestAuthorityLoss, RequestFailure};
+    Some(AuthorityChanged(match failure? {
+        RequestFailure::SessionClosing { .. } => "native session is closing",
+        RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::AttachmentRetired,
+        } => "native attachment was revoked",
+        RequestFailure::AuthorityChanged {
+            reason: RequestAuthorityLoss::SessionIdentityMismatch,
+        } => "native session changed during registration",
+        RequestFailure::Busy { .. } => return None,
+    }))
+}
+
 fn native_payload(response: Response) -> Result<Payload> {
     if !response.ok {
-        let error = anyhow::anyhow!(
-            "native request failed: {:?}",
-            response.error.as_deref().unwrap_or("no diagnostic")
+        ensure!(
+            response.result.is_none(),
+            "contradictory native failure receipt"
         );
-        return Err(
-            if matches!(
-                response.failure,
-                Some(bkpr_protocol::RequestFailure::Busy { .. })
-            ) {
-                error
-            } else {
-                error.context(AuthorityChanged("native request was rejected"))
-            },
-        );
+        let authority = rejected_native_authority(response.failure.as_ref());
+        let error = anyhow::Error::new(NativeRejection {
+            failure: response.failure,
+            diagnostic: response.error,
+        });
+        return Err(if let Some(authority) = authority {
+            error.context(authority)
+        } else {
+            error
+        });
     }
     ensure!(
         response.error.is_none() && response.failure.is_none(),
@@ -1893,6 +1966,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_authority_reply_opt_in_stays_off_pane_writes() {
+        use bkpr_protocol::{
+            ClipboardResponse,
+            channels::{ChannelId, ChannelRequest},
+        };
+
+        let (opens, _requests) = mpsc::channel(1);
+        let authority = ClientAuthority {
+            client_id: "client".into(),
+            token: "fixture".into(),
+        };
+        let mut client = NativeClient {
+            opens: &opens,
+            codec: wire::Codec::new().with_authority_failures(),
+            framed: Vec::new(),
+            authority: &authority,
+        };
+
+        let read = |request| Operation::Channels { request };
+        let pane = |request| Operation::Pane {
+            pane_id: "pane".into(),
+            request,
+        };
+        for (operation, opt_in) in [
+            (
+                read(ChannelRequest::List {
+                    workspace_id: "workspace".into(),
+                    after: None,
+                    limit: 1,
+                }),
+                true,
+            ),
+            (
+                pane(PaneRequest::Input {
+                    view_id: "view".into(),
+                    data: b"exact".to_vec(),
+                }),
+                false,
+            ),
+            (
+                read(ChannelRequest::History {
+                    channel_id: ChannelId("desk".into()),
+                    before: None,
+                    after: None,
+                    limit: 1,
+                    supports_file_attachments: true,
+                }),
+                true,
+            ),
+            (
+                pane(PaneRequest::Clipboard {
+                    view_id: "view".into(),
+                    request_id: "clipboard".into(),
+                    response: ClipboardResponse::denied(),
+                }),
+                false,
+            ),
+            (
+                read(ChannelRequest::Subscribe {
+                    channel_id: ChannelId("desk".into()),
+                    after: None,
+                    limit: 1,
+                    wait_ms: 0,
+                }),
+                true,
+            ),
+        ] {
+            let (mut client_io, mut peer) = tokio::io::duplex(MAX_ACK);
+            let (response, support) = tokio::join!(
+                async {
+                    client
+                        .write_request_on(&mut client_io, &operation, || Ok(()))
+                        .await
+                        .unwrap();
+                    read_native_response(&mut client_io, MAX_ACK).await
+                },
+                async {
+                    let mut header = [0; wire::HEADER_LEN];
+                    peer.read_exact(&mut header).await.unwrap();
+                    let size = wire::frame_payload_len(&header, Kind::Request, MAX_ACK).unwrap();
+                    let mut body = vec![0; size];
+                    peer.read_exact(&mut body).await.unwrap();
+                    let (_, support) =
+                        wire::decode_request_with_reply_support(&body, &mut |_| Ok(())).unwrap();
+                    let mut codec = wire::Codec::new();
+                    let body = codec
+                        .encode_response(&Response {
+                            version: PROTOCOL_VERSION,
+                            ok: true,
+                            result: Some(Payload::Control(serde_json::json!({}))),
+                            error: None,
+                            failure: None,
+                        })
+                        .unwrap();
+                    peer.write_all(&wire::encode_frame(Kind::Response, body).unwrap())
+                        .await
+                        .unwrap();
+                    support
+                },
+            );
+            assert!(response.unwrap().ok);
+            assert_eq!(support.authority_failure, opt_in);
+        }
+    }
+
+    #[tokio::test]
     async fn stale_catalog_selections_stop_before_native_registration() {
         for (fence, diagnostic) in [
             (
@@ -1940,7 +2119,7 @@ mod tests {
                         panic!("stale selection reached native work")
                     }) => result,
                     result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
-                    () = send_replacement_welcome(server_io) => unreachable!(),
+                    () = serve_native_registration(server_io, None) => unreachable!(),
                 }
             })
             .await
@@ -2037,7 +2216,73 @@ mod tests {
         }
     }
 
-    async fn send_replacement_welcome(server_io: tokio::io::DuplexStream) {
+    #[tokio::test]
+    async fn registration_refusal_needs_typed_authority_after_a_matching_welcome() {
+        use bkpr_protocol::{RequestAuthorityLoss, RequestFailure, RequestOutcome};
+
+        for (failure, authority) in [
+            (None, None),
+            (
+                Some(RequestFailure::AuthorityChanged {
+                    reason: RequestAuthorityLoss::SessionIdentityMismatch,
+                }),
+                Some("native session changed during registration"),
+            ),
+            (
+                Some(RequestFailure::SessionClosing {
+                    outcome: RequestOutcome::NotDispatched,
+                }),
+                Some("native session is closing"),
+            ),
+        ] {
+            let response = Response {
+                version: PROTOCOL_VERSION,
+                ok: false,
+                result: None,
+                error: Some("session, daemon or session instance identity changed".into()),
+                failure,
+            };
+            let hello = Hello {
+                session_name: "selected".into(),
+                native_family: PROTOCOL_VERSION,
+                required_capabilities: wire::SUPPORTED_CAPABILITIES,
+                connection_nonce: [3; remote_wire::NONCE_LEN],
+                forward_agent: false,
+            };
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (opens, requests) = mpsc::channel(1);
+            let client_mux =
+                yamux::Connection::new(client_io.compat(), Default::default(), yamux::Mode::Client);
+            let result = timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    result = with_registration(&opens, hello, Some(SessionFence {
+                        session_id: "session",
+                        daemon_id: "daemon",
+                        session_instance_id: Some("current-instance"),
+                    }), None, async |_, _| -> Result<()> {
+                        panic!("refused registration reached native work")
+                    }) => result,
+                    result = drive_mux(client_mux, requests) => panic!("client transport ended: {result:?}"),
+                    () = serve_native_registration(server_io, Some(response)) => unreachable!(),
+                }
+            }).await.expect("registration refusal stalled");
+            let Err(error) = result else {
+                panic!("native registration was not refused")
+            };
+            assert_eq!(
+                error
+                    .downcast_ref::<AuthorityChanged>()
+                    .map(|error| error.0),
+                authority
+            );
+            assert!(!NativeRejection::is_busy(&error));
+        }
+    }
+
+    async fn serve_native_registration(
+        server_io: tokio::io::DuplexStream,
+        response: Option<Response>,
+    ) {
         let mut mux = yamux::Connection::new(
             server_io.compat(),
             yamux::Config::default(),
@@ -2074,7 +2319,31 @@ mod tests {
         };
         tokio::select! {
             () = reply => unreachable!(),
-            _ = poll_fn(|cx| mux.poll_next_inbound(cx)) => panic!("unexpected native registration stream"),
+            stream = poll_fn(|cx| mux.poll_next_inbound(cx)) => {
+                let Some(response) = response else {
+                    panic!("unexpected native registration stream");
+                };
+                let mut registration = stream.unwrap().unwrap().compat();
+                let reply = async {
+                    let mut header = [0; wire::HEADER_LEN];
+                    registration.read_exact(&mut header).await.unwrap();
+                    let size = wire::frame_payload_len(&header, Kind::Request, MAX_ACK).unwrap();
+                    let mut body = vec![0; size];
+                    registration.read_exact(&mut body).await.unwrap();
+                    let (request, support) = wire::decode_request_with_reply_support(&body, &mut |_| Ok(())).unwrap();
+                    assert!(support.authority_failure);
+                    assert!(matches!(request.operation, Operation::ClientRegister { session_instance_id, .. } if session_instance_id == "current-instance"));
+                    let mut codec = wire::Codec::new();
+                    let frame = wire::encode_frame(Kind::Response, codec.encode_response(&response).unwrap()).unwrap();
+                    registration.write_all(&frame).await.unwrap();
+                    registration.flush().await.unwrap();
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    () = reply => unreachable!(),
+                    _ = poll_fn(|cx| mux.poll_next_inbound(cx)) => std::future::pending::<()>().await,
+                }
+            },
         }
     }
 

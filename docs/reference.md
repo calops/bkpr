@@ -1333,13 +1333,27 @@ Small or unsupported views retain a complete rounded text frame and a
 keyboard-reachable preview. `Ctrl-b g` also works while the finder or a form is open,
 without losing its query, cursor, selection or draft.
 
-Creation has name and directory fields; Tab changes fields and a blank directory
-keeps the exact inherited native path. Blank workspace/window names are chosen
-atomically by the backend together with their first terminal.
-Name fields support cursor movement, Home/End, Backspace/Delete, Ctrl-u and paste.
-Enter submits editable fields; Esc cancels. Confirmation dialogs offer clickable
-buttons. Tab or Left/Right moves between them; Enter activates the selected button,
-which defaults to the non-affirmative choice. `y`/`n` remain direct shortcuts.
+Creation has name and directory fields and opens with the working directory
+focused; Tab changes fields and a blank directory keeps the exact inherited
+native path. Blank workspace/window names are chosen atomically by the backend
+together with their first terminal. Name fields support cursor movement,
+Home/End, Backspace/Delete, Ctrl-u and paste. Enter submits editable fields;
+Esc cancels. Confirmation dialogs offer clickable buttons. Tab or Left/Right
+moves between them; Enter activates the selected button, which defaults to the
+non-affirmative choice. `y`/`n` remain direct shortcuts. Modal forms size to
+their content within terminal margins; editable fields use the shared recessed
+input face in graphical presentation and bracketed input in plain presentation,
+with titles, labels, status and action buttons.
+
+On local sessions, directory editing shows bounded, cancellable background
+completion for existing directories. Plain path fragments use fuzzy matching;
+glob components support `*`, `?`, `[...]`, `{...}` alternation and recursive
+`**`. Session-local recent working directories appear in the blank field until
+durable configuration storage (issue #9) exists. Up/Down/PageUp/PageDown choose
+a suggestion; Right at the end of the field or clicking a row accepts the
+selected suggestion, and Enter accepts an explicitly chosen suggestion before
+later submitting the field. Remote sessions resolve paths on the remote host
+and show completion as unavailable instead of offering client-local paths.
 Failed submissions retain their fields and diagnostics; an unknown outcome blocks blind
 resubmission. Modal targets stay bound to their original identities through
 background focus or registry changes.

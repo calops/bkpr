@@ -93,6 +93,30 @@ pub(super) fn open_session(root: &Path, name: &str, daemon_id: &str) -> Result<S
     })
 }
 
+/// Native registration or attachment authority was lost, independently of dispatch.
+#[derive(Debug)]
+pub(crate) struct NativeAuthorityFailure(
+    pub(crate) bkpr_protocol::RequestAuthorityLoss,
+    &'static str,
+);
+
+impl NativeAuthorityFailure {
+    fn retired(message: &'static str) -> Self {
+        Self(
+            bkpr_protocol::RequestAuthorityLoss::AttachmentRetired,
+            message,
+        )
+    }
+}
+
+impl std::fmt::Display for NativeAuthorityFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+impl std::error::Error for NativeAuthorityFailure {}
+
 /// A managed view and its queued native work retain this revocable capability.
 /// No Debug/Serialize: the token and process observer are strictly ephemeral.
 pub(crate) struct ClientLease {
@@ -293,7 +317,10 @@ impl Registry {
             session_id == self.inner.session.session_id
                 && daemon_id == self.inner.session.daemon_id
                 && session_instance_id == self.inner.session.session_instance_id,
-            "session, daemon or session instance identity changed"
+            NativeAuthorityFailure(
+                bkpr_protocol::RequestAuthorityLoss::SessionIdentityMismatch,
+                "session, daemon or session instance identity changed"
+            )
         );
         let owner = crate::transport::ClientOwner::authenticate(stream)?;
         let client = Arc::new(ClientLease {
@@ -337,13 +364,18 @@ impl Registry {
         }
         let client = clients
             .get(&authority.client_id)
-            .context("unknown or detached client")?;
+            .ok_or(NativeAuthorityFailure::retired(
+                "unknown or detached client",
+            ))?;
         ensure!(
-            crate::harness::constant_equal(client.token.as_bytes(), authority.token.as_bytes())
-                && !client.detached(),
+            crate::harness::constant_equal(client.token.as_bytes(), authority.token.as_bytes()),
             "invalid client authority"
         );
         client.owner.validate(stream)?;
+        ensure!(
+            !client.detached(),
+            NativeAuthorityFailure::retired("unknown or detached client")
+        );
         if matches!(operation, Operation::SessionInfo) {
             ensure!(
                 crate::transport::lifetime_connected(&client.lifetime),
@@ -366,7 +398,13 @@ impl Registry {
     }
 
     fn admit_user_client(client: &ClientLease) -> Result<()> {
-        client.ensure_active()?;
+        client.ensure_active().map_err(|error| {
+            if client.detached() && !error.is::<SessionClosing>() {
+                NativeAuthorityFailure::retired("client attachment is inactive or detached").into()
+            } else {
+                error
+            }
+        })?;
         client.owner.ensure_external_to_daemon()
     }
 
@@ -375,7 +413,7 @@ impl Registry {
         authority: ClientAuthority,
         operation: Operation,
         stream: &UnixStream,
-        supports_graphical: bool,
+        reply_support: bkpr_protocol::wire::ReplySupport,
     ) -> Result<Payload> {
         let client = self.client_lease(&authority, &operation, stream)?;
         match operation {
@@ -404,10 +442,34 @@ impl Registry {
                     && crate::transport::lifetime_connected(&client.lifetime)
             }),
             Operation::Channels { request } => {
+                use bkpr_protocol::channels::{
+                    ChannelRequest, ChannelResponse, ChannelSubscriptionStatus,
+                };
+
                 Self::admit_user_client(&client)?;
-                self.request_channels(request, &|| {
+                let subscribe = matches!(&request, ChannelRequest::Subscribe { .. });
+                let reply = self.request_channels(request, &|| {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))
-                })
+                })?;
+                if reply_support.authority_failure
+                    && subscribe
+                    && client.detached()
+                    && matches!(
+                        &reply,
+                        Payload::Channels(ChannelResponse::Changes {
+                            status: ChannelSubscriptionStatus::Closed,
+                            ..
+                        })
+                    )
+                {
+                    // Subscribe also returns Closed when its cancellation predicate
+                    // fires. A retired lease says nothing about the channel itself.
+                    return Err(NativeAuthorityFailure::retired(
+                        "client attachment retired during channel subscription",
+                    )
+                    .into());
+                }
+                Ok(reply)
             }
             Operation::Roles { request } => {
                 Self::admit_user_client(&client)?;
@@ -417,7 +479,11 @@ impl Registry {
             }
             operation @ (Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }) => {
                 Self::admit_user_client(&client)?;
-                self.request_for_client(Request::new(operation), Some(client), supports_graphical)
+                self.request_for_client(
+                    Request::new(operation),
+                    Some(client),
+                    reply_support.graphical_panes,
+                )
             }
             Operation::Client { .. }
             | Operation::ClientRegister { .. }
@@ -432,9 +498,11 @@ impl Registry {
             | Operation::Agent { .. } => {
                 bail!("operation is not available through a managed client")
             }
-            operation => {
-                self.request_for_client(Request::new(operation), Some(client), supports_graphical)
-            }
+            operation => self.request_for_client(
+                Request::new(operation),
+                Some(client),
+                reply_support.graphical_panes,
+            ),
         }
     }
     fn activate_client(
@@ -463,8 +531,11 @@ impl Registry {
                 clients
                     .get(&client.id)
                     .is_some_and(|current| Arc::ptr_eq(current, client))
-                    && !client.detached()
-                    && client.owner.is_alive(),
+                    && !client.detached(),
+                NativeAuthorityFailure::retired("client attachment ended before activation")
+            );
+            ensure!(
+                client.owner.is_alive(),
                 "client attachment ended before activation"
             );
             ensure!(

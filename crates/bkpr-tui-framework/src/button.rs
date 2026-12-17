@@ -278,6 +278,31 @@ impl ChoiceRow {
         self.pointer = None;
     }
 
+    /// Retire the painted hit geometry and any captured pointer gesture.
+    pub fn clear_layout(&mut self) {
+        self.cancel_press();
+        self.layout = None;
+    }
+
+    /// Erase previously painted button glyphs from a content-local frame.
+    /// Retained hit geometry and pointer capture stay live until the next paint
+    /// confirms whether the button layout still matches.
+    pub fn clear_painted(&mut self, frame: &mut Frame) {
+        if let Some((body, bounds)) = self.layout {
+            for rect in bounds {
+                let local = Rect {
+                    x: rect.x.saturating_sub(body.x),
+                    y: rect.y.saturating_sub(body.y),
+                    width: rect.width.min(body.width),
+                    height: rect.height.min(body.height),
+                };
+                if local.width > 0 && local.height > 0 {
+                    clear(frame, local);
+                }
+            }
+        }
+    }
+
     /// Select another painted choice. Disabled buttons can be selected but not activated.
     pub fn cycle(&mut self) {
         if self.layout.is_some() {

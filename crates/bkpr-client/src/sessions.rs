@@ -466,17 +466,26 @@ fn refresh_presentation(index: usize, session: &mut Session, empty: &EmptyMetada
                 .map(|previous| Arc::clone(&previous.rows))
                 .unwrap_or_else(|| Arc::from(state.sidebar.rows.clone()));
             let old_snapshots = previous.map_or(&empty.snapshots, |previous| &previous.snapshots);
-            let snapshots_changed = old_snapshots.len() != app.views.len()
+            let live_count = app
+                .views
+                .values()
+                .filter(|view| view.live_metadata().is_some())
+                .count();
+            let snapshots_changed = old_snapshots.len() != live_count
                 || app.views.iter().any(|(id, view)| {
-                    old_snapshots.get(id).is_none_or(|snapshot| {
-                        snapshot.snapshot_revision != view.metadata.snapshot_revision
-                    })
+                    view.live_metadata().is_some()
+                        && old_snapshots.get(id).is_none_or(|snapshot| {
+                            snapshot.snapshot_revision != view.metadata.snapshot_revision
+                        })
                 });
             let snapshots = if snapshots_changed {
                 Arc::new(
                     app.views
                         .iter()
-                        .map(|(id, view)| (id.clone(), view.metadata.clone()))
+                        .filter_map(|(id, view)| {
+                            view.live_metadata()
+                                .map(|metadata| (id.clone(), metadata.clone()))
+                        })
                         .collect(),
                 )
             } else {
@@ -1367,7 +1376,8 @@ impl Coordinator {
             app.retire_resize();
             app.selection_focus_lost();
             app.close_search();
-            let retired = app.sync_views(size, &[], false);
+            app.state.clear_zoom();
+            let retired = app.sync_views(size, &[], &[], false);
             app.scope_input_result(retired)?;
             transfer_terminal(app, &mut self.offline);
             self.offline.host_focused = host_focused;
@@ -1616,6 +1626,7 @@ impl Coordinator {
                     }
                     app.reap_retiring()?;
                     app.reap_responses();
+                    app.poll_path_completion();
                     let pointer = app.flush_pointer_releases();
                     app.scope_input_result(pointer)?;
                     let selection = app.flush_selection_release();
@@ -1633,7 +1644,7 @@ impl Coordinator {
                     if index != self.selected {
                         // Complete late attaches directly into retirement, never
                         // poll their frames or acquire hidden size/device leases.
-                        let retired = app.sync_views(size, &[], false);
+                        let retired = app.sync_views(size, &[], &[], false);
                         app.scope_input_result(retired)?;
                     }
                     Ok(())
@@ -1821,6 +1832,10 @@ impl Coordinator {
                     .as_ref()
                     .filter(|_| index != self.selected)
                     .map(|app| app.input.wake.as_raw_fd()),
+                session
+                    .app
+                    .as_ref()
+                    .and_then(|app| app.path_completion_fd()),
             ]
             .into_iter()
             .flatten()
@@ -2860,6 +2875,56 @@ mod tests {
             session.app = Some(app);
         }
         (coordinator, [first_input, second_input])
+    }
+
+    #[test]
+    fn switching_sessions_clears_the_backgrounded_controller_zoom() {
+        let (mut coordinator, _input) = coordinator_fixture();
+        let app = coordinator.sessions[0].app.as_mut().unwrap();
+        let leaf = |pane_id: &str| LayoutNode::Leaf {
+            pane_id: pane_id.into(),
+        };
+        app.registry.workspaces = vec![Workspace {
+            id: "workspace".into(),
+            name: "Workspace".into(),
+            revision: 1,
+            windows: vec![Window {
+                id: "window".into(),
+                name: "Window".into(),
+                revision: 1,
+                layout: Some(LayoutNode::Split {
+                    axis: Axis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(leaf("focused-pane")),
+                    second: Box::new(leaf("other")),
+                }),
+            }],
+        }];
+        app.registry.panes[0].workspace_id = Some("workspace".into());
+        app.registry.panes[0].window_id = Some("window".into());
+        app.state = Controller::new(&app.registry);
+        app.toggle_zoom().unwrap();
+        assert!(app.state.zoomed());
+        coordinator.select(1, size()).unwrap();
+        assert_eq!(
+            coordinator.sessions[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .state
+                .zoom_pane(),
+            None
+        );
+        coordinator.select(0, size()).unwrap();
+        assert_eq!(
+            coordinator.sessions[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .state
+                .zoom_pane(),
+            None
+        );
     }
 
     #[test]
@@ -4046,6 +4111,60 @@ mod tests {
         let group = &session.presentation.as_ref().unwrap().group;
         assert_eq!(group.name, "authoritative session");
         assert_eq!(group.host.as_deref(), Some("user@[2001:db8::1]"));
+    }
+
+    #[test]
+    fn suspended_view_metadata_is_excluded_until_live_again() {
+        let (mut app, _) = fixture();
+        attach_fixture(&mut app);
+        let mut session = pending_session(Instant::now());
+        session.generation = 1;
+        session.phase = Phase::Online;
+        session.app = Some(app);
+        let empty = EmptyMetadata::new();
+        assert!(refresh_presentation(0, &mut session, &empty));
+        assert!(
+            session
+                .presentation
+                .as_ref()
+                .unwrap()
+                .snapshots
+                .contains_key("focused-pane")
+        );
+        session
+            .app
+            .as_mut()
+            .unwrap()
+            .views
+            .get_mut("focused-pane")
+            .unwrap()
+            .restore = RestorePhase::Suspended;
+        assert!(refresh_presentation(0, &mut session, &empty));
+        assert!(
+            !session
+                .presentation
+                .as_ref()
+                .unwrap()
+                .snapshots
+                .contains_key("focused-pane")
+        );
+        session
+            .app
+            .as_mut()
+            .unwrap()
+            .views
+            .get_mut("focused-pane")
+            .unwrap()
+            .restore = RestorePhase::Active;
+        assert!(refresh_presentation(0, &mut session, &empty));
+        assert!(
+            session
+                .presentation
+                .as_ref()
+                .unwrap()
+                .snapshots
+                .contains_key("focused-pane")
+        );
     }
 
     #[test]

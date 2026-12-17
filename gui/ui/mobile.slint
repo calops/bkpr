@@ -1006,6 +1006,9 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> chat-older;
     in property <bool> chat-newer;
     in property <bool> chat-busy;
+    in property <bool> chat-channels-busy;
+    in property <bool> chat-history-busy;
+    in property <bool> chat-history-failed;
     in property <bool> chat-live;
     in property <bool> chat-cached;
     in property <bool> chat-can-retry;
@@ -1387,6 +1390,8 @@ export component ForegroundPane inherits PhoneWindow {
             history: root.chat-history; inserted: root.chat-inserted; history-revision: root.chat-history-revision;
             has-older: root.chat-older; has-newer: root.chat-newer;
             busy: root.chat-busy; live: root.chat-live; error-message: root.chat-error;
+            channels-busy: root.chat-channels-busy; history-busy: root.chat-history-busy;
+            history-failed: root.chat-history-failed;
             cached: root.chat-cached; can-retry: root.chat-can-retry;
             preview: root.chat-preview;
             export-supported: root.attachment-export-supported;

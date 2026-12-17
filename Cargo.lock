@@ -356,6 +356,7 @@ dependencies = [
  "dirs",
  "flate2",
  "futures",
+ "globset",
  "libc",
  "mime_guess",
  "nucleo-matcher",

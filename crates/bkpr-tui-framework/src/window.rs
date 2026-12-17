@@ -85,6 +85,37 @@ pub fn fit(value: &str, width: u16) -> String {
     result
 }
 
+/// Fit sanitized text by preserving the trailing whole graphemes and prefixing
+/// an ellipsis when the full value exceeds `width` cells.
+pub fn fit_end(value: &str, width: u16) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let value = if value.chars().all(printable) {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(clean(value))
+    };
+    if crate::text_width(value.as_ref()) <= usize::from(width) {
+        return value.into_owned();
+    }
+    let budget = usize::from(width).saturating_sub(1);
+    let mut used = 0;
+    let mut start = value.len();
+    for (index, grapheme) in value.grapheme_indices(true).rev() {
+        let cells = unicode_width::UnicodeWidthStr::width(grapheme);
+        if used + cells > budget {
+            break;
+        }
+        used += cells;
+        start = index;
+    }
+    let mut fitted = String::with_capacity(value.len() - start + '…'.len_utf8());
+    fitted.push('…');
+    fitted.push_str(&value[start..]);
+    fitted
+}
+
 /// Append at most `width` cells without joining leading marks to the preceding text.
 pub(crate) fn push_fit(result: &mut String, value: &str, width: u16) -> usize {
     let value = if value.chars().all(printable) {
@@ -493,6 +524,35 @@ pub fn tiled_border_rows(
             ));
         }
     }
+}
+
+/// Single-row badge identifying a zoomed pane on its top border.
+///
+/// `pane` is the pane's outer rectangle in screen cells. Returns the absolute
+/// label rectangle and label text, or `None` when the frame has no top rim or
+/// is narrower than six cells (four interior cells).
+pub fn zoom_label(pane: Rect) -> Option<(Rect, &'static str)> {
+    if pane.width < 3 || pane.height < 3 {
+        return None;
+    }
+    let interior = pane.width - 2;
+    let label = if interior >= 6 {
+        " ZOOM "
+    } else if interior >= 4 {
+        "ZOOM"
+    } else {
+        return None;
+    };
+    let width = u16::try_from(crate::text_width(label)).ok()?;
+    Some((
+        Rect {
+            x: pane.x + 1,
+            y: pane.y,
+            width,
+            height: 1,
+        },
+        label,
+    ))
 }
 
 /// Decorate an existing local frame, preserving its content and cursor state.
@@ -1071,6 +1131,31 @@ mod tests {
         assert_eq!(beside(size(1, 1), 1, 0, 10, 10), None);
     }
     #[test]
+    fn zoom_label_uses_the_top_rim_and_omits_tiny_frames() {
+        let pane = Rect {
+            x: 4,
+            y: 2,
+            width: 20,
+            height: 8,
+        };
+        assert_eq!(
+            zoom_label(pane),
+            Some((
+                Rect {
+                    x: 5,
+                    y: 2,
+                    width: 6,
+                    height: 1
+                },
+                " ZOOM "
+            ))
+        );
+        assert_eq!(zoom_label(Rect { width: 6, ..pane }).unwrap().1, "ZOOM");
+        assert!(zoom_label(Rect { width: 5, ..pane }).is_none());
+        assert!(zoom_label(Rect { height: 2, ..pane }).is_none());
+    }
+
+    #[test]
     fn minimal_frames_have_no_border_or_lost_content() {
         assert!(border_rows(size(2, 8), "title", Border::Rounded).is_empty());
         assert_eq!(
@@ -1082,5 +1167,15 @@ mod tests {
                 height: 8
             }
         );
+    }
+    #[test]
+    fn suffix_fit_keeps_grapheme_summed_output_within_requested_cells() {
+        for (value, width) in [("لا", 1), ("aلا", 2), ("abcلا", 3)] {
+            let fitted = fit_end(value, width);
+            assert!(
+                crate::text_width(&fitted) <= usize::from(width),
+                "{value:?} -> {fitted:?} exceeds {width}"
+            );
+        }
     }
 }

@@ -134,16 +134,24 @@ impl App {
             finder.paste(&text);
             return Ok(());
         }
-        if let Some(form) = &mut self.state.form {
-            if form.pending.is_none()
+        let reschedule = if let Some(form) = &mut self.state.form {
+            let changed = if form.pending.is_none()
                 && !form.ambiguous
-                && matches!(
-                    form.kind,
-                    FormKind::CreateWorkspace | FormKind::RenameWorkspace | FormKind::RenamePane
-                )
+                && (form.kind.has_directory()
+                    || matches!(form.kind, FormKind::RenameWorkspace | FormKind::RenamePane))
             {
-                form.fields.paste(&text);
-            }
+                form.fields.paste(&text)
+            } else {
+                false
+            };
+            changed && form.kind.has_directory()
+        } else {
+            false
+        };
+        if reschedule {
+            self.schedule_path_completion()?;
+        }
+        if self.state.form.is_some() {
             return Ok(());
         }
         if self.state.sidebar.active {

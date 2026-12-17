@@ -334,6 +334,14 @@ pub(super) struct DisplayedWindow {
     focused: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Zoom {
+    workspace: String,
+    window: String,
+    pane: String,
+    layout: LayoutNode,
+}
+
 pub struct Controller {
     pub workspace: Option<String>,
     pub window: Option<String>,
@@ -347,6 +355,7 @@ pub struct Controller {
     /// Provenance of this controller's owner; never used to route another group.
     pub remote: Option<(String, String)>,
     pub(crate) session_spinner: char,
+    zoom: Option<Zoom>,
 }
 impl Controller {
     pub fn new(registry: &RegistrySnapshot) -> Self {
@@ -377,6 +386,7 @@ impl Controller {
             sidebar: Sidebar::default(),
             remote: None,
             session_spinner: ' ',
+            zoom: None,
         };
         state.reconcile(registry);
         state
@@ -466,6 +476,18 @@ impl Controller {
         if let (Some(window), Some(pane)) = (&self.window, &self.focused) {
             self.remembered.insert(window.clone(), pane.clone());
         }
+        let keep_zoom = self.zoom.as_ref().is_some_and(|zoom| {
+            self.workspace.as_deref() == Some(zoom.workspace.as_str())
+                && self.window.as_deref() == Some(zoom.window.as_str())
+                && self.focused.as_deref() == Some(zoom.pane.as_str())
+                && self
+                    .current_window(registry)
+                    .and_then(|window| window.layout.as_ref())
+                    == Some(&zoom.layout)
+        });
+        if !keep_zoom {
+            self.zoom = None;
+        }
         self.sidebar.reconcile(
             registry,
             self.workspace.as_deref(),
@@ -474,10 +496,68 @@ impl Controller {
         );
     }
     pub fn focus(&mut self, pane: String) {
+        if self.focused.as_deref() != Some(pane.as_str()) {
+            self.zoom = None;
+        }
         self.focused = Some(pane.clone());
         if let Some(window) = &self.window {
             self.remembered.insert(window.clone(), pane);
         }
+    }
+
+    /// Focused pane displayed over the whole window, if any.
+    pub(crate) fn zoom_pane(&self) -> Option<&str> {
+        self.zoom.as_ref().map(|zoom| zoom.pane.as_str())
+    }
+
+    /// Whether the zoomed presentation is currently active.
+    pub(crate) fn zoomed(&self) -> bool {
+        self.zoom.is_some()
+    }
+
+    /// Drop the local zoom presentation without changing the authoritative layout.
+    pub(crate) fn clear_zoom(&mut self) {
+        self.zoom = None;
+    }
+
+    /// Whether the focused pane can toggle zoom, including unzooming an active pane.
+    pub(crate) fn can_toggle_zoom(&self, registry: &RegistrySnapshot) -> bool {
+        if self.zoom.is_some() {
+            return true;
+        }
+        let Some(window) = self.current_window(registry) else {
+            return false;
+        };
+        let Some(pane) = self.focused.as_deref() else {
+            return false;
+        };
+        zoomable_layout(window.layout.as_ref(), pane)
+    }
+
+    /// Toggle the focused pane between full-window presentation and the backend layout.
+    /// Returns `false` when a single pane already fills the window.
+    pub(crate) fn toggle_zoom(&mut self, registry: &RegistrySnapshot) -> bool {
+        if self.zoom.take().is_some() {
+            return true;
+        }
+        let Some(window) = self.current_window(registry) else {
+            return false;
+        };
+        let (Some(workspace), Some(pane)) = (self.workspace.as_ref(), self.focused.as_ref()) else {
+            return false;
+        };
+        let Some(layout) = window.layout.as_ref().filter(|layout| {
+            matches!(layout, LayoutNode::Split { .. }) && contains_leaf(Some(layout), pane)
+        }) else {
+            return false;
+        };
+        self.zoom = Some(Zoom {
+            workspace: workspace.clone(),
+            window: window.id.clone(),
+            pane: pane.clone(),
+            layout: layout.clone(),
+        });
+        true
     }
     pub fn switch(&mut self, id: String, registry: &RegistrySnapshot) {
         if self.workspace.as_ref() != Some(&id) {
@@ -533,6 +613,9 @@ impl Controller {
     }
     pub fn cancel(&mut self) {
         if let Some(form) = self.form.take() {
+            if self.focused.as_deref() != form.restore.as_deref() {
+                self.zoom = None;
+            }
             self.focused = form.restore;
         }
     }
@@ -556,6 +639,13 @@ fn initial_window<'a>(workspace: &'a Workspace, registry: &RegistrySnapshot) -> 
         .iter()
         .find(|window| has_running_projection(window.layout.as_ref(), registry))
         .or_else(|| workspace.windows.first())
+}
+
+/// Whether this layout has another pane to hide while zooming `pane`.
+pub(crate) fn zoomable_layout(layout: Option<&LayoutNode>, pane: &str) -> bool {
+    layout.is_some_and(|layout| {
+        matches!(layout, LayoutNode::Split { .. }) && contains_leaf(Some(layout), pane)
+    })
 }
 
 pub(super) fn contains_leaf(layout: Option<&LayoutNode>, pane: &str) -> bool {
@@ -1026,6 +1116,7 @@ pub(crate) fn project_details(project: Option<&ProjectSnapshot>) -> Vec<String> 
     lines
 }
 
+#[cfg(test)]
 fn wrapped(value: &str, width: usize) -> impl Iterator<Item = String> + '_ {
     bkpr_tui_framework::window::wrap_cells(value, width.min(usize::from(u16::MAX)) as u16)
 }
@@ -1059,6 +1150,20 @@ pub(crate) fn tree_popup_target(
             .as_ref()
             .or_else(|| tree.active.then_some(tree.cursor.as_ref()).flatten())
     }
+}
+
+fn zoom_label(
+    state: &Controller,
+    rects: &[(String, Rect)],
+    pane_graphics: &[Rect],
+) -> Option<(Rect, &'static str)> {
+    let pane = state.zoom_pane()?;
+    let (_, rect) = rects.iter().find(|(id, _)| id == pane)?;
+    // Ready raised material is the fancy zoom cue; plain/fallback borders keep
+    // the text badge instead of reserving a title band over the material.
+    (!pane_graphics.contains(rect))
+        .then(|| bkpr_tui_framework::window::zoom_label(*rect))
+        .flatten()
 }
 
 pub struct ChromeContext<'a> {
@@ -1499,6 +1604,7 @@ fn render_chrome(
     let ChromeContext {
         size,
         state,
+        rects,
         pane_graphics,
         guide_rows,
         ..
@@ -1655,6 +1761,9 @@ fn render_chrome(
         }
     }
     bkpr_tui_framework::window::tiled_border_rows(size, &inactive, active, &mut lines);
+    if let Some((rect, label)) = zoom_label(state, rects, pane_graphics) {
+        lines.push((rect, label.to_owned(), false));
+    }
     surface.paint(size, lines, Some(cursor));
 }
 
@@ -1675,6 +1784,7 @@ pub(crate) fn theme_tree_chrome(
         active,
     } = context;
     let ChromeContext {
+        state,
         rects,
         pane_graphics,
         guide_rows,
@@ -2060,6 +2170,12 @@ pub(crate) fn theme_tree_chrome(
             );
         }
     }
+    if let Some((rect, _)) = zoom_label(state, rects, pane_graphics) {
+        spans.push(RoleSpan {
+            rect,
+            role: Role::Warning,
+        });
+    }
     for project in projects {
         let (role, foreground) = palette.ink(project.slot, muted);
         spans.push(RoleSpan {
@@ -2118,12 +2234,13 @@ pub(crate) fn theme_tree_chrome(
     }
     surface.apply_theme_with_colors(theme, Role::Base, &spans, foregrounds, &backgrounds);
 }
+#[cfg(test)]
 pub(crate) fn project_detail_lines(
     size: Size,
     form: &Form,
     registry: &RegistrySnapshot,
 ) -> Vec<String> {
-    let width = size.cols;
+    let width = bkpr_tui_framework::dialog::body_width(size.cols).max(1);
     let details = form
         .restore
         .as_ref()
@@ -2134,294 +2251,6 @@ pub(crate) fn project_detail_lines(
         .iter()
         .flat_map(|detail| wrapped(detail, width as usize))
         .collect()
-}
-
-pub(crate) fn clipboard_paths_visible(size: Size, paths: &[(std::path::PathBuf, String)]) -> bool {
-    size.cols >= bkpr_tui_framework::text_width("Attach these paths from this computer?") as u16
-        && paths
-            .iter()
-            .flat_map(|(_, path)| wrapped(path, usize::from(size.cols)))
-            .take(usize::from(size.rows.saturating_sub(4)) + 1)
-            .count()
-            <= usize::from(size.rows.saturating_sub(4))
-}
-
-pub fn modal(surface: &mut UiSurface, size: Size, form: &Form, registry: &RegistrySnapshot) {
-    let x = 0;
-    let y = 0;
-    let width = size.cols;
-    let title = match &form.kind {
-        FormKind::CreateWorkspace => "Create workspace",
-        FormKind::CreateWindow => "Create terminal window",
-        FormKind::CreateDisplay { managed: true, .. } => "Launch graphical app",
-        FormKind::CreateDisplay { managed: false, .. } => "Attach external display",
-        FormKind::CloseDisplay { .. } => {
-            "Close display? Managed apps stop; external sources stay running."
-        }
-        FormKind::DisplayControl { .. } => "Grant exclusive control to an agent",
-        FormKind::RenameWorkspace => "Rename workspace",
-        FormKind::RenameWindow => "Rename window",
-        FormKind::RenamePane => "Rename pane",
-        FormKind::TerminatePane => "Close terminal and its owned processes?",
-        FormKind::ReopenPane { .. } => "Open a new shell here",
-        FormKind::CloseWorkspace => "Close workspace, all its windows and owned terminals?",
-        FormKind::CloseWindow => "Close window and all its owned terminals?",
-        FormKind::StopSession(_) => "Stop session, keep recovery?",
-        FormKind::ConfirmClipboardPaths(_) => "Attach these paths from this computer?",
-        FormKind::ProjectDetails => "Focused project",
-    };
-    if matches!(
-        form.kind,
-        FormKind::CreateWorkspace
-            | FormKind::CreateWindow
-            | FormKind::CreateDisplay { .. }
-            | FormKind::RenameWorkspace
-            | FormKind::RenameWindow
-            | FormKind::RenamePane
-    ) {
-        form.fields.paint(
-            surface,
-            size,
-            title,
-            form.kind.has_directory(),
-            form.error.as_deref(),
-            form.pending.is_some() || form.ambiguous,
-        );
-        return;
-    }
-    let mut lines = vec![line(x, y, width, title, false)];
-    if form.kind == FormKind::ProjectDetails {
-        let details = project_detail_lines(size, form, registry);
-        let available = size.rows.saturating_sub(y.saturating_add(4)) as usize;
-        let offset = form.selection.min(details.len().saturating_sub(1));
-        for (index, detail) in details.iter().skip(offset).take(available).enumerate() {
-            lines.push(line(
-                x,
-                y.saturating_add(2).saturating_add(index as u16),
-                width,
-                detail,
-                false,
-            ));
-        }
-    } else if let FormKind::ReopenPane { cwd, .. } = &form.kind {
-        lines.push(line(
-            x,
-            y.saturating_add(2),
-            width,
-            "A fresh shell replaces this layout leaf; the old record remains.",
-            false,
-        ));
-        lines.push(line(
-            x,
-            y.saturating_add(3),
-            width,
-            format!(
-                "{} Retained directory: {}",
-                if form.selection == 0 { "▸" } else { " " },
-                cwd.display()
-            ),
-            form.selection == 0,
-        ));
-        lines.push(line(
-            x,
-            y.saturating_add(4),
-            width,
-            format!(
-                "{} Default launch directory: {}",
-                if form.selection == 1 { "▸" } else { " " },
-                form.fields.primary.value
-            ),
-            form.selection == 1,
-        ));
-        lines.push(line(
-            x,
-            y.saturating_add(5),
-            width,
-            "No old program or conversation is resumed",
-            false,
-        ));
-    } else if let FormKind::DisplayControl {
-        control, agents, ..
-    } = &form.kind
-    {
-        let holder = match &control.holder {
-            Some(bkpr_protocol::display::DisplayController::Agent { agent }) => {
-                agent.launch_id.as_str()
-            }
-            Some(bkpr_protocol::display::DisplayController::Attachment { .. }) => "user attachment",
-            None => "none",
-        };
-        lines.push(line(
-            x,
-            1,
-            width,
-            format!("Current controller: {holder}"),
-            false,
-        ));
-        let rows = usize::from(size.rows.saturating_sub(4));
-        let start = form.selection.saturating_sub(rows.saturating_sub(1));
-        for (index, (label, _)) in agents.iter().enumerate().skip(start).take(rows) {
-            lines.push(line(
-                x,
-                2 + (index - start) as u16,
-                width,
-                label,
-                index == form.selection,
-            ));
-        }
-    } else if let FormKind::ConfirmClipboardPaths(paths) = &form.kind {
-        lines.push(line(
-            x,
-            1,
-            width,
-            format!("{} offered files", paths.len()),
-            false,
-        ));
-        for (index, path) in paths
-            .iter()
-            .flat_map(|(_, path)| wrapped(path, usize::from(width)))
-            .take(usize::from(size.rows.saturating_sub(4)))
-            .enumerate()
-        {
-            lines.push(line(x, 2 + index as u16, width, path, false));
-        }
-        if !clipboard_paths_visible(size, paths) {
-            lines.push(line(
-                x,
-                size.rows.saturating_sub(2),
-                width,
-                "Make the terminal larger to review all paths",
-                false,
-            ));
-        }
-    } else if let FormKind::StopSession(target) = &form.kind {
-        let descriptions = [
-            format!("Session: {}", target.session.name),
-            format!("Host: {}", target.host.as_deref().unwrap_or("local")),
-            String::new(),
-            "All programs in this session stop.".into(),
-            "Every client attached to this session disconnects.".into(),
-            "Saved layout, directories and supported harness recovery intent remain.".into(),
-            "The host daemon and other sessions keep running.".into(),
-        ];
-        let mut row = 2;
-        for description in &descriptions {
-            for text in wrapped(description, usize::from(width).max(1)) {
-                if row < size.rows.saturating_sub(3) {
-                    lines.push(line(x, row, width, text, false));
-                }
-                row += 1;
-            }
-        }
-    } else {
-        let target = match form.target.as_ref().map(|(target, _)| target) {
-            Some(SidebarTarget::Workspace(id)) => registry
-                .workspaces
-                .iter()
-                .find(|workspace| &workspace.id == id)
-                .map(|workspace| workspace.name.as_str()),
-            Some(SidebarTarget::Window { workspace, window }) => registry
-                .workspaces
-                .iter()
-                .find(|entry| &entry.id == workspace)
-                .and_then(|workspace| workspace.windows.iter().find(|entry| &entry.id == window))
-                .map(|window| window.name.as_str()),
-            Some(SidebarTarget::Pane { pane, .. }) => registry
-                .panes
-                .iter()
-                .find(|entry| &entry.id == pane)
-                .map(|pane| pane.title.as_str()),
-            None => form
-                .restore
-                .as_ref()
-                .and_then(|id| registry.panes.iter().find(|pane| &pane.id == id))
-                .map(|pane| pane.title.as_str()),
-        };
-        if let Some(target) = target {
-            lines.push(line(
-                0,
-                2.min(size.rows.saturating_sub(1)),
-                width,
-                target,
-                false,
-            ));
-        }
-    }
-    if let Some(status) = form.error.as_deref().or_else(|| {
-        form.pending
-            .as_ref()
-            .map(|_| "Waiting for backend receipt; accepted work continues independently")
-    }) {
-        lines.push(line(x, size.rows.saturating_sub(2), width, status, false));
-    }
-    surface.paint(size, lines, None);
-}
-
-pub(crate) fn theme_modal(surface: &mut UiSurface, theme: &Theme, form: &Form) {
-    if matches!(
-        form.kind,
-        FormKind::CreateWorkspace
-            | FormKind::CreateWindow
-            | FormKind::CreateDisplay { .. }
-            | FormKind::RenameWorkspace
-            | FormKind::RenameWindow
-            | FormKind::RenamePane
-    ) {
-        form.fields.apply_theme(
-            surface,
-            theme,
-            form.kind.has_directory(),
-            form.error.as_deref(),
-            form.pending.is_some() || form.ambiguous,
-        );
-        return;
-    }
-    let size = surface.frame.size;
-    let mut spans = vec![
-        RoleSpan {
-            rect: Rect {
-                x: 0,
-                y: 0,
-                width: size.cols,
-                height: 1,
-            },
-            role: Role::Title,
-        },
-        RoleSpan {
-            rect: Rect {
-                x: 0,
-                y: size.rows.saturating_sub(2),
-                width: size.cols,
-                height: 1,
-            },
-            role: if form.error.is_some() {
-                Role::Error
-            } else if form.ambiguous {
-                Role::Warning
-            } else {
-                Role::Muted
-            },
-        },
-    ];
-    if matches!(
-        form.kind,
-        FormKind::TerminatePane
-            | FormKind::CloseDisplay { .. }
-            | FormKind::CloseWorkspace
-            | FormKind::CloseWindow
-            | FormKind::StopSession(_)
-    ) {
-        spans.push(RoleSpan {
-            rect: Rect {
-                x: 0,
-                y: 0,
-                width: size.cols,
-                height: 1,
-            },
-            role: Role::Warning,
-        });
-    }
-    surface.apply_theme(theme, Role::Panel, &spans);
 }
 
 #[cfg(test)]
@@ -4156,7 +3985,18 @@ mod tests {
         for (index, detail) in details.iter().enumerate() {
             assert!(unicode_width::UnicodeWidthStr::width(detail.as_str()) <= width as usize);
             form.selection = index;
-            modal(&mut surface, size, &form, &registry);
+            let mut place = |_: &mut Frame,
+                             _: bkpr_tui_framework::Rect,
+                             _: bkpr_tui_framework::dialog::Face| false;
+            crate::modal_form::paint(
+                &mut surface,
+                &Theme::default(),
+                size,
+                &mut form,
+                &registry,
+                true,
+                &mut place,
+            );
             assert!(painted_text(&surface).contains(detail));
             assert!(!surface.frame.cursor.visible);
         }
@@ -5352,5 +5192,174 @@ mod tests {
                 .any(|cell| cell.text != " " && cell.style.inverse)
         );
         assert_eq!(surface.frame.rows[row].cells[1].text, " ");
+    }
+
+    fn zoom_registry() -> (RegistrySnapshot, LayoutNode) {
+        let (pane, _) = capture_fixture();
+        let mut second = pane.clone();
+        second.id = "second".into();
+        let layout = LayoutNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(leaf(&pane.id)),
+            second: Box::new(leaf("second")),
+        };
+        let registry = RegistrySnapshot {
+            graphical_panes: Vec::new(),
+            revision: 1,
+            workspaces: vec![Workspace {
+                id: "work".into(),
+                name: "Work".into(),
+                revision: 1,
+                windows: vec![Window {
+                    id: "work-window".into(),
+                    name: "Window".into(),
+                    revision: 1,
+                    layout: Some(layout.clone()),
+                }],
+            }],
+            panes: vec![pane, second],
+        };
+        (registry, layout)
+    }
+
+    #[test]
+    fn zoom_is_local_and_ends_on_focus_close_or_external_layout_change() {
+        let (registry, layout) = zoom_registry();
+        let mut state = Controller::new(&registry);
+        assert_eq!(state.focused.as_deref(), Some("pane"));
+        assert!(state.can_toggle_zoom(&registry));
+        assert!(state.toggle_zoom(&registry));
+        assert_eq!(state.zoom_pane(), Some("pane"));
+        assert!(state.zoomed());
+        assert_eq!(
+            serde_json::to_value(&registry).unwrap()["workspaces"][0]["windows"][0]["layout"],
+            serde_json::to_value(&layout).unwrap()
+        );
+        assert!(state.toggle_zoom(&registry));
+        assert_eq!(state.zoom_pane(), None);
+
+        assert!(state.toggle_zoom(&registry));
+        state.focus("second".into());
+        assert_eq!(state.zoom_pane(), None);
+        state.focus("pane".into());
+        assert!(state.toggle_zoom(&registry));
+        state.cycle_pane(&registry);
+        assert_eq!(state.zoom_pane(), None);
+        state.focus("pane".into());
+        assert!(state.toggle_zoom(&registry));
+        state.switch_window("work-window".into(), &registry);
+        assert_eq!(state.zoom_pane(), Some("pane"));
+
+        let mut changed = registry.clone();
+        changed.workspaces[0].windows[0].revision += 1;
+        if let Some(LayoutNode::Split { ratio, .. }) = &mut changed.workspaces[0].windows[0].layout
+        {
+            *ratio = 700;
+        }
+        state.reconcile(&changed);
+        assert_eq!(state.zoom_pane(), None);
+
+        state.focus("pane".into());
+        assert!(state.toggle_zoom(&changed));
+        let mut closed = changed.clone();
+        closed.panes.retain(|pane| pane.id != "pane");
+        closed.workspaces[0].windows[0].revision += 1;
+        closed.workspaces[0].windows[0].layout = Some(leaf("second"));
+        state.reconcile(&closed);
+        assert_eq!(state.zoom_pane(), None);
+        assert_eq!(state.focused.as_deref(), Some("second"));
+        assert!(!state.can_toggle_zoom(&closed));
+        assert!(!state.toggle_zoom(&closed));
+    }
+
+    #[test]
+    fn zoom_badge_is_visible_in_plain_and_fallback_chrome_and_replaced_by_raised_material() {
+        let (registry, _) = zoom_registry();
+        let mut state = Controller::new(&registry);
+        assert!(state.toggle_zoom(&registry));
+        let size = capture_surface().frame.size;
+        let (_, area) = screen_geometry(size, state.sidebar.preferred_columns);
+        let rects = vec![("pane".into(), area)];
+        let label_row = |surface: &UiSurface| {
+            surface.frame.rows[usize::from(area.y)].cells
+                [usize::from(area.x + 1)..usize::from(area.x + 7)]
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        };
+        for (pane_graphics, material_ready) in
+            [(&[][..], false), (std::slice::from_ref(&area), true)]
+        {
+            let mut surface = capture_surface();
+            let context = || FixtureChrome {
+                size,
+                state: &state,
+                registry: &registry,
+                rects: &rects,
+                pane_graphics,
+                guide_rows: 0,
+                sidebar_popup: None,
+            };
+            paint_fixture(
+                &mut surface,
+                context(),
+                |_| None,
+                |_| None,
+                |_| None,
+                &mut Vec::new(),
+            );
+            let mut theme = Theme::default();
+            crate::appearance::update_theme(&mut theme, &Default::default());
+            style_fixture(
+                &mut surface,
+                &theme,
+                context(),
+                |_| None,
+                &ProjectPalette::default(),
+                &[],
+                &mut Vec::new(),
+            );
+            let row = &surface.frame.rows[usize::from(area.y)];
+            if material_ready {
+                assert!(
+                    label_row(&surface).trim().is_empty(),
+                    "raised fancy material replaces the border and ZOOM label"
+                );
+                assert_ne!(
+                    row.cells[usize::from(area.x + 2)].style.foreground_source,
+                    theme.ink(Role::Warning, false)
+                );
+                assert!(
+                    row.cells[usize::from(area.x)].text.trim().is_empty(),
+                    "fancy material replaces the border glyphs"
+                );
+            } else {
+                assert_eq!(label_row(&surface), " ZOOM ");
+                assert_eq!(
+                    row.cells[usize::from(area.x + 2)].style.foreground_source,
+                    theme.ink(Role::Warning, false)
+                );
+            }
+        }
+        assert!(state.toggle_zoom(&registry));
+        let mut unzoomed = capture_surface();
+        paint_fixture(
+            &mut unzoomed,
+            FixtureChrome {
+                size,
+                state: &state,
+                registry: &registry,
+                rects: &rects,
+                pane_graphics: &[],
+                guide_rows: 0,
+                sidebar_popup: None,
+            },
+            |_| None,
+            |_| None,
+            |_| None,
+            &mut Vec::new(),
+        );
+        assert_eq!(label_row(&unzoomed), "──────");
     }
 }

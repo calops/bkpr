@@ -793,6 +793,7 @@ impl App {
                             navigate.then_some(ManagementIntent {
                                 epoch: self.selection_epoch,
                                 selection: None,
+                                created_directory: None,
                             }),
                         );
                         if navigate {

@@ -46,8 +46,8 @@ impl FrameBuffers {
     }
 }
 impl BufferReservation<'_> {
-    pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<(Request, bool)> {
-        wire::decode_request_with_graphical_support(bytes, &mut |owned| {
+    pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<(Request, wire::ReplySupport)> {
+        wire::decode_request_with_reply_support(bytes, &mut |owned| {
             // Charge before each decoder reserve/copy. The lock covers only an
             // integer update, never parsing, allocation, network I/O or dispatch.
             let mut current = self.used.lock().unwrap();
@@ -141,7 +141,7 @@ pub(super) fn read_request<'a>(
         .map(|(request, _, reservation)| (request, reservation))
 }
 
-type NativeRequest<'a> = (Request, bool, BufferReservation<'a>);
+type NativeRequest<'a> = (Request, wire::ReplySupport, BufferReservation<'a>);
 pub(super) enum Incoming<'a> {
     Native(Result<NativeRequest<'a>>),
     Administration(
@@ -208,11 +208,11 @@ fn read_native<'a>(
     bytes.resize(length, 0);
     stream.read_exact(&mut bytes)?;
     let work = decode_work.enter_cancellable()?;
-    let (request, supports_graphical) = reservation.decode(&bytes)?;
+    let (request, reply_support) = reservation.decode(&bytes)?;
     drop(bytes);
     reservation.release_raw(length);
     drop(work);
-    Ok((request, supports_graphical, reservation))
+    Ok((request, reply_support, reservation))
 }
 
 #[cfg(test)]
