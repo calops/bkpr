@@ -4,12 +4,22 @@ use crate::{Rect, Role, RoleSpan, Theme, UiSurface, form, window};
 /// An ordered, borrowed set of choice values and sanitized, single-line labels.
 pub struct Dropdown<'a, T, L = &'a str> {
     choices: &'a [(T, L)],
+    popup_base: Role,
 }
 
 impl<'a, T: Copy + Eq, L: AsRef<str>> Dropdown<'a, T, L> {
     /// Borrow choices in display and quick-cycle order.
     pub const fn new(choices: &'a [(T, L)]) -> Self {
-        Self { choices }
+        Self {
+            choices,
+            popup_base: Role::Panel,
+        }
+    }
+
+    /// Use the ordinary surface palette instead of the panel palette for the popup.
+    pub const fn on_base_surface(mut self) -> Self {
+        self.popup_base = Role::Base;
+        self
     }
 
     /// Position of a value in the choice list, if present.
@@ -181,7 +191,7 @@ impl<'a, T: Copy + Eq, L: AsRef<str>> Dropdown<'a, T, L> {
         };
         surface.apply_theme(
             theme,
-            Role::Panel,
+            self.popup_base,
             if rim == window::PopupRim::Outline {
                 &spans
             } else {

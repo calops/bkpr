@@ -142,20 +142,20 @@ impl<'a, 'layout> RowView<'a, 'layout> {
         )
     }
 
-    /// Fill a code row's complete rectangle with the shared recessed panel style.
-    /// Returns whether this is a code row. No text or copyable markers are added.
+    /// Fill a code row's complete rectangle using the shared recessed panel style.
+    /// Non-code rows are unchanged. This adds no text, padding or copyable markers.
     pub fn paint_background(
         &self,
         frame: &mut bkpr_protocol::Frame,
         theme: &crate::Theme,
         bounds: crate::Rect,
-    ) -> bool {
+    ) {
         if self
             .line
             .as_ref()
             .is_none_or(|line| !self.document.lines[line.range.line].verbatim)
         {
-            return false;
+            return;
         }
         let style = theme.panel_style(crate::Role::Base);
         for row in frame
@@ -174,7 +174,6 @@ impl<'a, 'layout> RowView<'a, 'layout> {
                 cell.style.background_source = style.background_source;
             }
         }
-        true
     }
 }
 
