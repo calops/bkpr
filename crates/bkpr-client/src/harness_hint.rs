@@ -5,7 +5,8 @@ use std::{
     time::Duration,
 };
 
-/// Visible lifetime of a launch hint; dismissal or expiry never re-enables it.
+/// Visible lifetime of a hint card; dismissal suppresses the launch, while expiry
+/// only suppresses launches that reached complete presentation.
 pub(crate) const HINT_LIFETIME: Duration = Duration::from_secs(12);
 const MAX_RETIRED_LAUNCHES: usize = 256;
 
@@ -27,7 +28,8 @@ pub(crate) struct Hint {
 }
 
 impl Hint {
-    /// Format bounded, control-safe guidance naming the applicable commands.
+    /// Format guidance naming the applicable commands; the shared toast boundary
+    /// bounds and sanitizes it before presentation.
     pub(crate) fn message(&self) -> String {
         let command = self
             .launch_selector
@@ -44,6 +46,16 @@ impl Hint {
                 "{name} is running outside a managed launch. Run 'bkpr run {command}' to connect."
             )
         }
+    }
+
+    /// Format minimal wording for viewports where full guidance cannot fit; the
+    /// shared toast boundary bounds and sanitizes it before presentation.
+    pub(crate) fn compact_message(&self) -> String {
+        let command = self
+            .launch_selector
+            .as_deref()
+            .unwrap_or(self.kind.as_str());
+        format!("bkpr run {command}")
     }
 }
 
@@ -115,7 +127,8 @@ impl Seen {
         }
     }
 
-    /// Record one launch when its hint is admitted to the shared toast stack.
+    /// Record one launch once its hint reached complete presentation or was explicitly
+    /// dismissed, including dismissal before presentation.
     pub(crate) fn mark_presented(&mut self, key: LaunchKey) {
         if let Some(index) = self.retired.iter().position(|existing| existing == &key) {
             self.retired.remove(index);
@@ -168,7 +181,9 @@ mod tests {
         let mut installed = pane(HarnessKind::Omp, 42, "birth-b");
         installed.harness.as_mut().unwrap().durable_integration = Some(true);
         installed.harness.as_mut().unwrap().launch_selector = Some("omp".into());
-        let present = for_pane(&installed).unwrap().message();
+        let hint = for_pane(&installed).unwrap();
+        assert_eq!(hint.compact_message(), "bkpr run omp");
+        let present = hint.message();
         assert!(present.contains("bkpr run omp"));
         assert!(!present.contains("bkpr install"));
 

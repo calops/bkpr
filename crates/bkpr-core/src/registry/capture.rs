@@ -6,6 +6,22 @@ use crate::{
 use std::{collections::HashMap, sync::atomic::Ordering, thread};
 mod native_status;
 
+fn observation_resolved(
+    observation: &mut IntegrationObservation,
+) -> (Option<String>, Option<bool>, bool) {
+    if observation.pending
+        && !observation.resolved
+        && observation.started_at.elapsed() >= super::INTEGRATION_PROBE_TIMEOUT
+    {
+        observation.resolved = true;
+    }
+    (
+        observation.launch_selector.clone(),
+        observation.durable,
+        observation.resolved,
+    )
+}
+
 impl Registry {
     /// Resolves a launch credential and attaches its request-local binding guard.
     pub(super) fn lookup_agent_callback(
@@ -648,18 +664,13 @@ impl Registry {
             let mut observations = self.inner.integration_observations.lock().unwrap();
             if let Some(observation) = observations.get_mut(&key) {
                 observation.last_used = now;
-                return (
-                    observation.launch_selector.clone(),
-                    (!observation.pending)
-                        .then_some(observation.durable)
-                        .flatten(),
-                    !observation.pending,
-                );
+                return observation_resolved(observation);
             }
         }
         if !probe_integration {
             return (None, None, false);
         }
+        let selector = proc::launch_selector(pid as i32, kind);
         let (home, isolated_environment) = {
             let state = self.inner.state.lock().unwrap();
             let Some(info) = state
@@ -669,40 +680,36 @@ impl Registry {
                 .iter()
                 .find(|info| info.id == pane_id)
             else {
-                return (None, None, false);
+                return (selector, None, true);
             };
             (info.home.clone(), info.isolated_environment)
         };
         let data_root = harness::integration_data_root(&home, isolated_environment);
-        let selector = proc::launch_selector(pid as i32, kind);
-        let Some(sender) = self.inner.integration_wake.lock().unwrap().clone() else {
-            return (selector, None, false);
+        let sender = {
+            let mut slot = self.inner.integration_sender.lock().unwrap();
+            if slot.is_none() {
+                *slot = super::integration_sender();
+            }
+            slot.clone()
+        };
+        let Some(sender) = sender else {
+            return (selector, None, true);
         };
         let mut observations = self.inner.integration_observations.lock().unwrap();
         if let Some(observation) = observations.get_mut(&key) {
             observation.last_used = now;
-            return (
-                observation.launch_selector.clone(),
-                (!observation.pending)
-                    .then_some(observation.durable)
-                    .flatten(),
-                !observation.pending,
-            );
+            return observation_resolved(observation);
         }
-        if observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS {
-            let victim = observations
-                .iter()
-                .filter(|(_, observation)| !observation.pending)
-                .min_by_key(|(_, observation)| observation.last_used)
-                .or_else(|| {
-                    observations
-                        .iter()
-                        .min_by_key(|(_, observation)| observation.last_used)
-                })
-                .map(|(key, _)| key.clone());
-            if let Some(victim) = victim {
-                observations.remove(&victim);
+        let full = observations.len() >= super::MAX_INTEGRATION_OBSERVATIONS;
+        let mut resolved = self.inner.integration_overflowed.load(Ordering::Acquire);
+        if full {
+            self.inner
+                .integration_overflowed
+                .store(true, Ordering::Release);
+            if !super::evict_resolved_observation(&mut observations) {
+                return (selector, None, true);
             }
+            resolved = true;
         }
         observations.insert(
             key.clone(),
@@ -710,7 +717,9 @@ impl Registry {
                 launch_selector: selector.clone(),
                 durable: None,
                 pending: true,
+                resolved,
                 last_used: now,
+                started_at: std::time::Instant::now(),
             },
         );
         let probe = IntegrationProbe {
@@ -718,13 +727,24 @@ impl Registry {
             kind,
             pid: pid as i32,
             data_root,
-            home,
             cwd: cwd.map(Path::to_path_buf),
+            selector: selector.clone(),
         };
-        if sender.try_send(probe).is_err() {
-            observations.remove(&key);
+        let task = super::IntegrationTask {
+            probe,
+            owner: std::sync::Arc::downgrade(&self.inner),
+            #[cfg(test)]
+            hook: self.inner.integration_probe_hook.lock().unwrap().clone(),
+        };
+        if sender.try_send(task).is_err() {
+            if let Some(entry) = observations.get_mut(&key) {
+                entry.pending = false;
+                entry.resolved = true;
+                entry.durable = None;
+            }
+            return (selector, None, true);
         }
-        (selector, None, false)
+        (selector, None, resolved)
     }
     fn publish_facts(
         &self,

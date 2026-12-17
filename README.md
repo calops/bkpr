@@ -163,7 +163,8 @@ Install and authenticate your preferred harness, then launch it inside a Bkpr
 pane with `bkpr run`. Bare shell commands run natively without Bkpr capture;
 when Bkpr recognizes such a harness it shows a once-per-launch dismissible hint
 pointing at `bkpr run` (and at `bkpr install` when a durable integration is
-missing):
+missing for the observed scope; uncertain Omp profile scope stays run-only, and
+narrow screens keep minimal `bkpr run SELECTOR` wording):
 
 ```sh
 bkpr run claude

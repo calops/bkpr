@@ -611,9 +611,15 @@ installation does not adopt an unwrapped process: only `bkpr run HARNESS`
 establishes launch authority. A recognized bare harness from a managed-capable
 family running without a managed launch gets one dismissible TUI hint per
 launch for that TUI session, pointing at `bkpr run` and at `bkpr install` when
-no matching valid ownership record is found for the observed family (and the
-Omp profile when observable); incomplete or unreadable ownership state does
-not recommend installation, and the hint never changes the harness or its
+no matching valid ownership record is found for the observed family. Omp
+ownership uses the observed process environment and native profile rules
+(including an explicit `--profile`); uncertain or mismatched profile scope
+shows only `bkpr run`. Incomplete or unreadable ownership state does not
+recommend installation. Narrow or short viewports use minimal wording such as
+`bkpr run omp` instead of dropping the hint or blocking later cards. A late settled ownership result refreshes a retained card in place without
+repeating the hint. Dismissing a card suppresses that launch even when the card
+was clipped or never fully presented, and queued hints are withdrawn when the
+launch or binding is replaced or the attachment retires. The hint never changes the harness or its
 configuration. An ownership record confirms only durable installation
 evidence, not that the active native profile loaded its settings successfully.
 
@@ -710,7 +716,12 @@ When foreground recognition observes a managed-capable harness running without
 a managed launch, the TUI shows one dismissible hint per launch for that TUI
 session, pointing at `bkpr run` and, when no matching valid ownership record is
 found, at `bkpr install`. Unknown, interrupted or unreadable ownership state
-stays unknown rather than claiming installation is missing. The hint never
+stays unknown rather than claiming installation is missing; for Omp, ownership
+is checked only against the observed process environment, native profile rules
+and any explicit `--profile` scope, and uncertain scope stays run-only. Narrow
+or short viewports keep minimal `bkpr run SELECTOR` wording, dismissal
+persists even before complete presentation, and queued hints are withdrawn on
+launch or binding replacement and attachment retirement. The hint never
 changes the harness or its configuration. `bkpr run` remains
 available through the matching executable. Native first-run trust, account and
 terms prompts remain the user's responsibility; Bkpr does not approve them.

@@ -657,3 +657,245 @@ mod storage_tests;
 mod title_tests;
 #[path = "view_lifecycle_tests.rs"]
 mod view_lifecycle_tests;
+
+#[cfg(target_os = "linux")]
+mod integration_scope_tests {
+    use super::*;
+    use bkpr_protocol::integration::{manifest_path, omp_agent_directory};
+    use std::{
+        collections::BTreeMap,
+        ffi::OsString,
+        os::unix::fs::PermissionsExt,
+        path::Path,
+        process::{Child, Command, Stdio},
+    };
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    fn private_dir(root: &Path, path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        for directory in path.ancestors().take_while(|dir| dir.starts_with(root)) {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    fn install_omp(root: &Path, data_home: &Path, loader: &Path) -> PathBuf {
+        let data = data_home.join("bkpr/integrations");
+        let manifest_path = manifest_path(&data, HarnessKind::Omp, &[loader]);
+        private_dir(root, manifest_path.parent().unwrap());
+        let bundle = data.join("omp/versions/root");
+        private_dir(root, &bundle);
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "kind": "omp",
+            "program": "/bin/bkpr",
+            "version": "test",
+            "root": bundle,
+            "assets": [],
+            "entries": [],
+            "files": [{
+                "id": "extension",
+                "path": loader,
+                "digest": "00",
+                "executable": false,
+            }],
+            "removals": [],
+        });
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        manifest_path
+    }
+    fn spawn_sh(args: &[&str], environment: &[(&str, &OsString)]) -> Child {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "IFS= read -r hold", "omp"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin");
+        for (name, value) in environment {
+            command.env(name, value);
+        }
+        command.spawn().unwrap()
+    }
+    fn probe_for(child: &Child, cwd: &Path, data_root: PathBuf) -> IntegrationProbe {
+        let pid = child.id() as i32;
+        let process = crate::harness_process::process(pid).unwrap().unwrap();
+        IntegrationProbe {
+            key: IntegrationKey {
+                pane_id: "pane".into(),
+                kind: "omp",
+                pid: pid as u32,
+                birth: process.identity,
+            },
+            kind: HarnessKind::Omp,
+            pid,
+            data_root,
+            cwd: Some(cwd.to_owned()),
+            selector: Some("omp".into()),
+        }
+    }
+    fn environment(
+        home: &Path,
+        data_home: &Path,
+        profile: Option<&str>,
+    ) -> Vec<(String, OsString)> {
+        let mut environment = vec![
+            ("HOME".to_owned(), home.as_os_str().to_owned()),
+            ("XDG_DATA_HOME".to_owned(), data_home.as_os_str().to_owned()),
+        ];
+        if let Some(profile) = profile {
+            environment.push(("OMP_PROFILE".to_owned(), OsString::from(profile)));
+        }
+        environment
+    }
+    fn wait_ready(child: &Child, require_home: bool) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let process = crate::harness_process::process(child.id() as i32)
+                .ok()
+                .flatten()
+                .is_some();
+            let arguments = crate::harness_process::arguments(child.id() as i32)
+                .is_some_and(|arguments| !arguments.is_empty());
+            let environment =
+                crate::harness_process::environment(child.id() as i32).is_some_and(|environment| {
+                    !environment.is_empty()
+                        && (!require_home || environment.contains_key(std::ffi::OsStr::new("HOME")))
+                });
+            if process && arguments && environment {
+                return;
+            }
+            assert!(Instant::now() < deadline, "fixture process did not settle");
+            std::thread::yield_now();
+        }
+    }
+    fn spawn_omp(args: &[&str], home: &Path, data_home: &Path, profile: Option<&str>) -> Child {
+        let environment = environment(home, data_home, profile);
+        let borrowed = environment
+            .iter()
+            .map(|(name, value)| (name.as_str(), value))
+            .collect::<Vec<_>>();
+        let child = spawn_sh(args, &borrowed);
+        wait_ready(&child, true);
+        child
+    }
+    #[test]
+    fn omp_probe_checks_only_the_observed_profile_and_cli_override() {
+        let root = private_tempdir();
+        let home = root.path().join("home");
+        let cwd = root.path().join("work");
+        let data_home = root.path().join("data");
+        private_dir(root.path(), &home);
+        private_dir(root.path(), &cwd);
+        private_dir(root.path(), &data_home);
+        let loader = |profile: Option<&str>| {
+            let mut environment = BTreeMap::new();
+            if let Some(profile) = profile {
+                environment.insert(OsString::from("OMP_PROFILE"), OsString::from(profile));
+            }
+            omp_agent_directory(&home, &cwd, &environment)
+                .unwrap()
+                .join("extensions/bkpr.ts")
+        };
+        let default_loader = loader(None);
+        let review_loader = loader(Some("review"));
+        let work_loader = loader(Some("work"));
+        install_omp(root.path(), &data_home, &default_loader);
+        let data = data_home.join("bkpr/integrations");
+
+        let review = ChildGuard(spawn_omp(&[], &home, &data_home, Some("review")));
+        let review_probe = probe_for(&review.0, &cwd, data.clone());
+        assert_eq!(
+            integration_present(&review_probe),
+            Some(false),
+            "the default profile must not stand in for the observed review profile"
+        );
+        install_omp(root.path(), &data_home, &review_loader);
+        assert_eq!(
+            integration_present(&review_probe),
+            Some(true),
+            "matching observed profile ownership is confirmed"
+        );
+
+        let override_child = ChildGuard(spawn_omp(
+            &["--profile", "work"],
+            &home,
+            &data_home,
+            Some("review"),
+        ));
+        let override_probe = probe_for(&override_child.0, &cwd, data.clone());
+        assert_eq!(
+            integration_present(&override_probe),
+            Some(false),
+            "CLI --profile selects a different scope than OMP_PROFILE"
+        );
+        install_omp(root.path(), &data_home, &work_loader);
+        assert_eq!(
+            integration_present(&override_probe),
+            Some(true),
+            "CLI --profile scope ownership is confirmed"
+        );
+    }
+    #[test]
+    fn uncertain_omp_process_scope_stays_unknown_for_run_only_guidance() {
+        let root = private_tempdir();
+        let home = root.path().join("home");
+        let cwd = root.path().join("work");
+        let data_home = root.path().join("data");
+        private_dir(root.path(), &home);
+        private_dir(root.path(), &cwd);
+        private_dir(root.path(), &data_home);
+        let default_loader = omp_agent_directory(
+            &home,
+            &cwd,
+            &BTreeMap::from([(OsString::from("OMP_PROFILE"), OsString::from("review"))]),
+        )
+        .unwrap()
+        .join("extensions/bkpr.ts");
+        install_omp(root.path(), &data_home, &default_loader);
+        let data = data_home.join("bkpr/integrations");
+
+        // Missing observed HOME must not fall back to the pane launch home.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "IFS= read -r hold"])
+            .stdin(Stdio::piped())
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin")
+            .env("XDG_DATA_HOME", &data_home);
+        let child = command.spawn().unwrap();
+        wait_ready(&child, false);
+        let no_home = ChildGuard(child);
+        let probe = probe_for(&no_home.0, &cwd, data.clone());
+        assert_eq!(integration_present(&probe), None);
+
+        let invalid = ChildGuard(spawn_omp(&[], &home, &data_home, Some("../outside")));
+        let probe = probe_for(&invalid.0, &cwd, data.clone());
+        assert_eq!(integration_present(&probe), None);
+
+        let exited = spawn_omp(&[], &home, &data_home, Some("review"));
+        let pid = exited.id() as i32;
+        let process = crate::harness_process::process(pid).unwrap().unwrap();
+        let mut exited = ChildGuard(exited);
+        let _ = exited.0.kill();
+        let _ = exited.0.wait();
+        let probe = IntegrationProbe {
+            key: IntegrationKey {
+                pane_id: "pane".into(),
+                kind: "omp",
+                pid: pid as u32,
+                birth: process.identity,
+            },
+            kind: HarnessKind::Omp,
+            pid,
+            data_root: data,
+            cwd: Some(cwd),
+            selector: Some("omp".into()),
+        };
+        assert_eq!(integration_present(&probe), None);
+    }
+}

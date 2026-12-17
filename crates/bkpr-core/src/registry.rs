@@ -29,8 +29,8 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
-    time::Duration,
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 const STORAGE_VERSION: u32 = 4;
@@ -206,6 +206,9 @@ impl State {
     }
 }
 const MAX_INTEGRATION_OBSERVATIONS: usize = 256;
+const INTEGRATION_WORKERS: usize = 4;
+const INTEGRATION_QUEUE: usize = 64;
+const INTEGRATION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct IntegrationKey {
     pub(super) pane_id: String,
@@ -217,16 +220,28 @@ pub(super) struct IntegrationObservation {
     pub(super) launch_selector: Option<String>,
     pub(super) durable: Option<bool>,
     pub(super) pending: bool,
+    pub(super) resolved: bool,
     pub(super) last_used: u64,
+    pub(super) started_at: Instant,
 }
 pub(super) struct IntegrationProbe {
     pub(super) key: IntegrationKey,
     pub(super) kind: HarnessKind,
     pub(super) pid: i32,
     pub(super) data_root: PathBuf,
-    pub(super) home: PathBuf,
     pub(super) cwd: Option<PathBuf>,
+    pub(super) selector: Option<String>,
 }
+#[cfg(test)]
+type IntegrationProbeHook = Arc<dyn Fn(&IntegrationProbe) -> Option<bool> + Send + Sync>;
+struct IntegrationTask {
+    probe: IntegrationProbe,
+    owner: std::sync::Weak<Inner>,
+    #[cfg(test)]
+    hook: Option<IntegrationProbeHook>,
+}
+static INTEGRATION_POOL: OnceLock<Mutex<Option<crossbeam_channel::Sender<IntegrationTask>>>> =
+    OnceLock::new();
 
 struct Inner {
     root: PathBuf,
@@ -253,10 +268,11 @@ struct Inner {
     status_wake: crossbeam_channel::Sender<()>,
     status_events: crossbeam_channel::Receiver<()>,
     integration_observations: Mutex<BTreeMap<IntegrationKey, IntegrationObservation>>,
+    integration_overflowed: std::sync::atomic::AtomicBool,
+    integration_sender: Mutex<Option<crossbeam_channel::Sender<IntegrationTask>>>,
     integration_tick: std::sync::atomic::AtomicU64,
-    integration_wake: Mutex<Option<crossbeam_channel::Sender<IntegrationProbe>>>,
-    integration_cancel: Arc<std::sync::atomic::AtomicBool>,
-    integration_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    #[cfg(test)]
+    integration_probe_hook: Arc<Mutex<Option<IntegrationProbeHook>>>,
     project_wake: crossbeam_channel::Sender<()>,
     project_cancel: Arc<std::sync::atomic::AtomicBool>,
     project_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -590,9 +606,18 @@ impl Clone for Registry {
         }
     }
 }
+fn same_process(probe: &IntegrationProbe) -> bool {
+    crate::harness_process::process(probe.pid)
+        .ok()
+        .flatten()
+        .is_some_and(|process| process.identity == probe.key.birth)
+}
 fn integration_present(probe: &IntegrationProbe) -> Option<bool> {
+    if !same_process(probe) {
+        return None;
+    }
     let environment = crate::harness_process::environment(probe.pid);
-    if probe.kind == HarnessKind::Omp {
+    let result = if probe.kind == HarnessKind::Omp {
         let mut environment = environment?;
         let arguments = crate::harness_process::arguments(probe.pid)?;
         if let Some(profile) =
@@ -604,14 +629,13 @@ fn integration_present(probe: &IntegrationProbe) -> Option<bool> {
         let home = environment
             .get(OsStr::new("HOME"))
             .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| probe.home.clone());
-        let cwd = probe.cwd.clone().unwrap_or_else(|| home.clone());
-        let loader = bkpr_protocol::integration::omp_agent_directory(&home, &cwd, &environment)
+            .filter(|path| path.is_absolute())?;
+        let cwd = probe.cwd.as_deref()?;
+        let loader = bkpr_protocol::integration::omp_agent_directory(&home, cwd, &environment)
             .ok()?
             .join("extensions/bkpr.ts");
         let data_root = bkpr_protocol::integration::integration_data_root_from_environment(
-            &probe.home,
+            &home,
             &environment,
         )?;
         bkpr_protocol::integration::durable_integration_present(
@@ -622,15 +646,113 @@ fn integration_present(probe: &IntegrationProbe) -> Option<bool> {
     } else {
         let data_root = match &environment {
             Some(environment) => {
+                let home = environment
+                    .get(OsStr::new("HOME"))
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())?;
                 bkpr_protocol::integration::integration_data_root_from_environment(
-                    &probe.home,
+                    &home,
                     environment,
                 )?
             }
             None => probe.data_root.clone(),
         };
         bkpr_protocol::integration::durable_integration_present(&data_root, probe.kind, None)
+    };
+    same_process(probe).then_some(result).flatten()
+}
+
+fn evict_resolved_observation(
+    observations: &mut BTreeMap<IntegrationKey, IntegrationObservation>,
+) -> bool {
+    let victim = observations
+        .iter()
+        .filter(|(_, entry)| !entry.pending)
+        .min_by_key(|(_, entry)| entry.last_used)
+        .map(|(key, _)| key.clone());
+    if let Some(victim) = victim {
+        observations.remove(&victim);
+        true
+    } else {
+        false
     }
+}
+fn record_integration_result(
+    inner: &Inner,
+    probe: &IntegrationProbe,
+    result: Option<bool>,
+    tick: u64,
+) {
+    let mut observations = inner.integration_observations.lock().unwrap();
+    if let Some(entry) = observations.get_mut(&probe.key) {
+        if entry.pending {
+            entry.pending = false;
+            entry.durable = result;
+            entry.resolved = true;
+            entry.last_used = tick;
+        }
+        return;
+    }
+    // A late result whose observation entry was evicted is retained so the next
+    // observation can reuse it without re-probing.
+    if observations.len() >= MAX_INTEGRATION_OBSERVATIONS
+        && !evict_resolved_observation(&mut observations)
+    {
+        return;
+    }
+    observations.insert(
+        probe.key.clone(),
+        IntegrationObservation {
+            launch_selector: probe.selector.clone(),
+            durable: result,
+            pending: false,
+            resolved: true,
+            last_used: tick,
+            started_at: Instant::now(),
+        },
+    );
+}
+fn start_integration_workers() -> std::io::Result<crossbeam_channel::Sender<IntegrationTask>> {
+    let (sender, receiver): (
+        crossbeam_channel::Sender<IntegrationTask>,
+        crossbeam_channel::Receiver<IntegrationTask>,
+    ) = crossbeam_channel::bounded(INTEGRATION_QUEUE);
+    for index in 0..INTEGRATION_WORKERS {
+        let receiver = receiver.clone();
+        std::thread::Builder::new()
+            .name(format!("bkpr-integration-{index}"))
+            .spawn(move || {
+                while let Ok(task) = receiver.recv() {
+                    if task.owner.upgrade().is_none() {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    let result = match task.hook.clone() {
+                        Some(callback) => callback(&task.probe),
+                        None => integration_present(&task.probe),
+                    };
+                    #[cfg(not(test))]
+                    let result = integration_present(&task.probe);
+                    let Some(inner) = task.owner.upgrade() else {
+                        continue;
+                    };
+                    let tick = inner
+                        .integration_tick
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    record_integration_result(&inner, &task.probe, result, tick);
+                }
+            })?;
+    }
+    Ok(sender)
+}
+fn integration_sender() -> Option<crossbeam_channel::Sender<IntegrationTask>> {
+    let slot = INTEGRATION_POOL.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap();
+    if guard.is_none() {
+        *guard = start_integration_workers().ok();
+    }
+    guard.clone()
 }
 
 impl Drop for Registry {
@@ -650,52 +772,11 @@ impl Drop for Registry {
             }
             self.stop_projects();
             self.stop_ci();
-            self.stop_integration_worker();
         }
     }
 }
 
 impl Registry {
-    pub(super) fn start_integration_worker(&self) -> Result<()> {
-        let (sender, receiver) = crossbeam_channel::bounded(64);
-        *self.inner.integration_wake.lock().unwrap() = Some(sender);
-        let weak = Arc::downgrade(&self.inner);
-        let cancel = Arc::clone(&self.inner.integration_cancel);
-        let worker = std::thread::Builder::new()
-            .name("bkpr-integration".into())
-            .spawn(move || {
-                while !cancel.load(std::sync::atomic::Ordering::Acquire) {
-                    let Ok(probe) = receiver.recv() else {
-                        break;
-                    };
-                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    let result = integration_present(&probe);
-                    let Some(inner) = weak.upgrade() else {
-                        break;
-                    };
-                    let mut observations = inner.integration_observations.lock().unwrap();
-                    if let Some(entry) = observations.get_mut(&probe.key)
-                        && entry.pending
-                    {
-                        entry.pending = false;
-                        entry.durable = result;
-                    }
-                }
-            })?;
-        *self.inner.integration_worker.lock().unwrap() = Some(worker);
-        Ok(())
-    }
-    pub(super) fn stop_integration_worker(&self) {
-        self.inner
-            .integration_cancel
-            .store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.inner.integration_wake.lock().unwrap().take();
-        // Advisory filesystem probes do not own registry state or the state-root lease;
-        // detach so blocked I/O can never stall session teardown.
-        drop(self.inner.integration_worker.lock().unwrap().take());
-    }
     pub(crate) fn lease_released(&self) -> Arc<LeaseReleased> {
         self.inner._lease.released.clone()
     }
@@ -859,10 +940,11 @@ impl Registry {
                 status_wake,
                 status_events,
                 integration_observations: Mutex::new(BTreeMap::new()),
+                integration_overflowed: std::sync::atomic::AtomicBool::new(false),
+                integration_sender: Mutex::new(None),
                 integration_tick: std::sync::atomic::AtomicU64::new(0),
-                integration_wake: Mutex::new(None),
-                integration_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                integration_worker: Mutex::new(None),
+                #[cfg(test)]
+                integration_probe_hook: Arc::new(Mutex::new(None)),
                 project_wake,
                 project_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 project_worker: Mutex::new(None),
@@ -916,7 +998,6 @@ impl Registry {
         registry.inner.roles.start(&registry)?;
         registry.start_projects(project_events)?;
         registry.start_ci(ci_events)?;
-        registry.start_integration_worker()?;
         Ok(registry)
     }
     /// Whether no persisted registry record existed when this handle was opened.
@@ -2788,7 +2869,6 @@ impl Registry {
         let forwarding_shutdown = forwarding.map(|relay| relay.shutdown()).transpose();
         self.stop_projects();
         self.stop_ci();
-        self.stop_integration_worker();
         let (checkpoint, checkpoint_error) = match coordinator_checkpoint {
             Ok(checkpoint) => (checkpoint, None),
             Err(error) => (None, Some(error)),

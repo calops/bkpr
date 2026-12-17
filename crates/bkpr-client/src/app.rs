@@ -634,6 +634,15 @@ impl SidebarTitleAnimation {
     }
 }
 
+/// One retained hint card and whether it already reached a complete presentation.
+struct HintCard {
+    id: toast::ToastId,
+    key: harness_hint::LaunchKey,
+    message: String,
+    compact: String,
+    presented: bool,
+}
+
 struct App {
     socket: Endpoint,
     options: Options,
@@ -711,7 +720,7 @@ struct App {
     toasts: Arc<Mutex<toast::ToastStack>>,
     diagnostics: Arc<Mutex<diagnostics::Store>>,
     harness_hints: Arc<Mutex<harness_hint::Seen>>,
-    pending_hints: Vec<(toast::ToastId, harness_hint::LaunchKey)>,
+    hint_cards: Vec<HintCard>,
     pub(super) session_diagnostic: Option<diagnostics::DiagnosticId>,
     diagnostic_view: Option<diagnostics::Viewer>,
     guide: GuideCache,
@@ -2356,9 +2365,6 @@ impl App {
     }
 
     pub(super) fn present_harness_hints(&mut self, selected: bool) {
-        if !selected || self.backgrounded {
-            return;
-        }
         let hints = self
             .registry
             .panes
@@ -2369,63 +2375,112 @@ impl App {
             .iter()
             .map(|hint| hint.key.clone())
             .collect::<HashSet<_>>();
-        let now = Instant::now();
-        let mut seen = self.harness_hints.lock().unwrap();
-        seen.reconcile(&live);
-        let mut toasts = self.toasts.lock().unwrap();
-        self.pending_hints
-            .retain(|(id, _)| toasts.card_visibility(*id).is_some());
-        for hint in hints {
-            if seen.contains(&hint.key)
-                || self
-                    .pending_hints
-                    .iter()
-                    .any(|(_, pending)| pending == &hint.key)
-            {
-                continue;
+        {
+            let mut seen = self.harness_hints.lock().unwrap();
+            seen.reconcile(&live);
+            let mut toasts = self.toasts.lock().unwrap();
+            self.hint_cards.retain(|card| {
+                if toasts.card_visibility(card.id).is_none() {
+                    return false;
+                }
+                if !live.contains(&card.key) {
+                    toasts.dismiss(card.id);
+                    return false;
+                }
+                true
+            });
+            for hint in &hints {
+                let Some(card) = self.hint_cards.iter_mut().find(|card| card.key == hint.key)
+                else {
+                    continue;
+                };
+                let message = hint.message();
+                let compact = hint.compact_message();
+                if (card.message != message || card.compact != compact)
+                    && toasts.update_text(card.id, &message, Some(&compact))
+                {
+                    card.message = message;
+                    card.compact = compact;
+                }
             }
-            if !toasts.has_capacity() {
-                break;
+            if !selected || self.backgrounded {
+                return;
             }
-            let message = hint.message();
-            let id = toasts.push(&message, now, harness_hint::HINT_LIFETIME);
-            self.pending_hints.push((id, hint.key));
+            let now = Instant::now();
+            for hint in hints {
+                if seen.contains(&hint.key)
+                    || self.hint_cards.iter().any(|card| card.key == hint.key)
+                {
+                    continue;
+                }
+                if !toasts.has_capacity() {
+                    break;
+                }
+                let message = hint.message();
+                let compact = hint.compact_message();
+                let id =
+                    toasts.push_with_fallback(&message, &compact, now, harness_hint::HINT_LIFETIME);
+                self.hint_cards.push(HintCard {
+                    id,
+                    key: hint.key,
+                    message,
+                    compact,
+                    presented: false,
+                });
+            }
         }
     }
 
-    /// Promote queued hints only after the framework positions their card for submission.
+    /// Promote hint cards only after the framework positions them with complete guidance.
     pub(super) fn settle_harness_hints(&mut self) {
-        if self.pending_hints.is_empty() {
+        if self.hint_cards.is_empty() {
             return;
         }
-        let states = {
-            let toasts = self.toasts.lock().unwrap();
-            self.pending_hints
-                .iter()
-                .map(|(id, key)| (*id, key.clone(), toasts.card_visibility(*id)))
-                .collect::<Vec<_>>()
-        };
         let mut seen = self.harness_hints.lock().unwrap();
-        let mut remaining = Vec::new();
-        for (id, key, visibility) in states {
-            match visibility {
-                Some(true) => seen.mark_presented(key),
-                Some(false) => remaining.push((id, key)),
-                None => {}
-            }
+        let toasts = self.toasts.lock().unwrap();
+        self.hint_cards
+            .retain_mut(|card| match toasts.card_visibility(card.id) {
+                Some(true) => {
+                    if !card.presented {
+                        seen.mark_presented(card.key.clone());
+                        card.presented = true;
+                    }
+                    true
+                }
+                Some(false) => true,
+                None => false,
+            });
+    }
+
+    /// Record explicit dismissal even if the card was clipped, queued or never presented.
+    pub(super) fn dismiss_harness_hint(&mut self, id: toast::ToastId) {
+        if let Some(index) = self.hint_cards.iter().position(|card| card.id == id) {
+            let card = self.hint_cards.remove(index);
+            self.harness_hints.lock().unwrap().mark_presented(card.key);
         }
-        self.pending_hints = remaining;
     }
 
     /// Withdraw hints that never reached a complete visible presentation before backgrounding.
     pub(super) fn withdraw_pending_harness_hints(&mut self) {
         self.settle_harness_hints();
-        if self.pending_hints.is_empty() {
+        let mut toasts = self.toasts.lock().unwrap();
+        self.hint_cards.retain(|card| {
+            if card.presented {
+                return true;
+            }
+            toasts.dismiss(card.id);
+            false
+        });
+    }
+
+    /// Withdraw every hint card belonging to a retiring attachment, including presented cards.
+    pub(super) fn withdraw_all_harness_hints(&mut self) {
+        if self.hint_cards.is_empty() {
             return;
         }
         let mut toasts = self.toasts.lock().unwrap();
-        for (id, _) in self.pending_hints.drain(..) {
-            toasts.dismiss(id);
+        for card in self.hint_cards.drain(..) {
+            toasts.dismiss(card.id);
         }
     }
 
@@ -6577,6 +6632,9 @@ impl App {
             // do not leave a session-local UI capture behind on its old App.
             self.sidebar_resize_hover = false;
             self.update_resize_hover(size, None);
+            if let toast::PointerRoute::Dismissed(id) = toast_route {
+                self.dismiss_harness_hint(id);
+            }
             if matches!(
                 toast_route,
                 toast::PointerRoute::Dismissed(_) | toast::PointerRoute::Activated(_)
@@ -7728,7 +7786,7 @@ impl App {
             toasts,
             diagnostics,
             harness_hints,
-            pending_hints: Vec::new(),
+            hint_cards: Vec::new(),
             session_diagnostic: None,
             diagnostic_view: None,
             guide: GuideCache::default(),
@@ -7857,6 +7915,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
     let shared_toasts = std::sync::Arc::clone(&sessions.toasts);
     struct ToastPresentation {
         id: toast::ToastId,
+        revision: u64,
         style_revision: u64,
         graphical: bool,
         button_states: [bkpr_tui_framework::button::State; 2],
@@ -8986,6 +9045,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 let button_states = toasts.button_states(card);
                 let unchanged = retained.as_ref().is_some_and(|cached| {
                     cached.id == card.id
+                        && cached.revision == card.revision()
                         && cached.frame.size == card.surface.frame.size
                         && cached.graphical == card.graphical
                         && cached.style_revision == toast_theme.revision()
@@ -9004,6 +9064,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     }
                     *retained = Some(ToastPresentation {
                         id: card.id,
+                        revision: card.revision(),
                         style_revision: toast_theme.revision(),
                         graphical: card.graphical,
                         button_states,
@@ -10829,7 +10890,7 @@ pub(super) mod tests {
                 toasts: Arc::new(Mutex::new(toast::ToastStack::default())),
                 diagnostics: Arc::new(Mutex::new(diagnostics::Store::default())),
                 harness_hints: Arc::new(Mutex::new(harness_hint::Seen::default())),
-                pending_hints: Vec::new(),
+                hint_cards: Vec::new(),
                 session_diagnostic: None,
                 diagnostic_view: None,
                 guide: GuideCache::default(),
@@ -12803,6 +12864,82 @@ pub(super) mod tests {
             |_, _, _| false,
         );
         app.settle_harness_hints();
+    }
+    pub(super) fn hint_pane(
+        id: &str,
+        kind: HarnessKind,
+        pid: u32,
+        birth: &str,
+        durable_integration: Option<bool>,
+    ) -> PaneInfo {
+        PaneInfo {
+            id: id.into(),
+            workspace_id: None,
+            window_id: None,
+            title: "shell".into(),
+            status: PaneStatus::Running,
+            exit_code: None,
+            cwd: "/work".into(),
+            foreground_cwd: Some("/work".into()),
+            harness: Some(HarnessInfo {
+                kind,
+                pid,
+                birth: birth.into(),
+                cwd: "/work".into(),
+                managed: None,
+                launch_selector: None,
+                durable_integration,
+                integration_resolved: true,
+            }),
+            harness_status: None,
+            harness_status_changed_at_ms: None,
+            project: None,
+            home: "/work".into(),
+            isolated_environment: false,
+        }
+    }
+    fn toast_texts(app: &App) -> Vec<String> {
+        app.toasts
+            .lock()
+            .unwrap()
+            .cards()
+            .map(|card| {
+                card.surface
+                    .frame
+                    .rows
+                    .iter()
+                    .flat_map(|row| &row.cells)
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+    fn click_toast(app: &mut App, size: Size, x: u16, y: u16, release: bool) {
+        let packet = format!(
+            "\x1b[<0;{};{}{}",
+            x + 1,
+            y + 1,
+            if release { 'm' } else { 'M' }
+        );
+        let mut parser = InputParser::new();
+        let mut demux = ReplyDemux::default();
+        for event in decode_input(&mut parser, demux.feed(packet.as_bytes()), false) {
+            let ClientEvent::Mouse {
+                event,
+                button,
+                action,
+            } = event
+            else {
+                panic!("expected decoded SGR mouse event");
+            };
+            let hits = Scene {
+                size,
+                surfaces: Vec::new(),
+            }
+            .hit_map();
+            app.mouse(event, Some((button, action)), size, &[], &[], &hits)
+                .unwrap();
+        }
     }
 
     #[test]
@@ -16155,128 +16292,332 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn hidden_hint_cards_are_not_marked_presented_until_visible() {
-        let (mut app, _) = fixture();
+    fn narrow_and_short_hints_use_minimal_wording_without_blocking() {
+        for small in [
+            Size {
+                cols: 20,
+                rows: 20,
+                ..size()
+            },
+            Size {
+                cols: 80,
+                rows: 12,
+                ..size()
+            },
+        ] {
+            let (mut app, _) = fixture();
+            app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
+                .into_iter()
+                .enumerate()
+                .map(|(index, kind)| {
+                    hint_pane(
+                        &format!("small-pane-{index}"),
+                        kind,
+                        200 + index as u32,
+                        &format!("small-birth-{index}"),
+                        Some(false),
+                    )
+                })
+                .collect();
+            app.registry.revision += 1;
+            app.present_harness_hints(true);
+            paint_test_toasts(&mut app, small);
+            let texts = toast_texts(&app);
+            assert_eq!(texts.len(), 3, "{small:?}: {texts:?}");
+            assert!(
+                app.hint_cards.iter().all(|card| card.presented),
+                "{small:?}: minimal wording must complete every fitting card"
+            );
+            assert!(
+                texts.iter().all(|text| text.contains("bkpr run ")),
+                "{small:?}: {texts:?}"
+            );
+            if small.cols < 80 {
+                assert!(
+                    texts.iter().all(|text| !text.contains("install")),
+                    "narrow hints use only minimal run wording: {texts:?}"
+                );
+            } else {
+                let omp = texts
+                    .iter()
+                    .find(|text| text.contains("bkpr run omp"))
+                    .expect("short viewport keeps the Omp hint");
+                assert!(!omp.contains("install"), "{omp:?}");
+            }
+            // Re-presenting after visibility does not duplicate the now-visible launches.
+            app.present_harness_hints(true);
+            paint_test_toasts(&mut app, small);
+            assert_eq!(app.toasts.lock().unwrap().cards().count(), 3);
+        }
+    }
+
+    #[test]
+    fn clipped_or_unpresented_hint_dismissal_persists() {
         let small = Size {
-            cols: 80,
-            rows: 12,
+            cols: 5,
+            rows: 24,
             ..size()
         };
-        app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
-            .into_iter()
-            .enumerate()
-            .map(|(index, kind)| PaneInfo {
-                id: format!("small-pane-{index}"),
-                workspace_id: None,
-                window_id: None,
-                title: "shell".into(),
-                status: PaneStatus::Running,
-                exit_code: None,
-                cwd: "/work".into(),
-                foreground_cwd: Some("/work".into()),
-                harness: Some(HarnessInfo {
-                    kind,
-                    pid: 200 + index as u32,
-                    birth: format!("small-birth-{index}"),
-                    cwd: "/work".into(),
-                    managed: None,
-                    launch_selector: None,
-                    durable_integration: Some(false),
-                    integration_resolved: true,
-                }),
-                harness_status: None,
-                harness_status_changed_at_ms: None,
-                project: None,
-                home: "/work".into(),
-                isolated_environment: false,
-            })
-            .collect();
+        let (mut app, _) = fixture();
+        app.registry.panes = vec![hint_pane(
+            "clip-pane",
+            HarnessKind::Claude,
+            301,
+            "clip-birth",
+            Some(false),
+        )];
         app.registry.revision += 1;
         app.present_harness_hints(true);
         paint_test_toasts(&mut app, small);
-        let deadline = {
-            let toasts = app.toasts.lock().unwrap();
-            assert!(!toasts.is_empty());
-            toasts.next_deadline().unwrap()
-        };
+        assert_eq!(app.hint_cards.len(), 1);
         assert!(
-            !app.pending_hints.is_empty(),
-            "small viewport must retain incomplete guidance pending"
+            !app.hint_cards[0].presented,
+            "clipped guidance is not marked presented"
         );
-        {
-            let mut toasts = app.toasts.lock().unwrap();
-            assert!(toasts.expire(deadline));
-        }
-        app.present_harness_hints(true);
+        let dismiss = {
+            let toasts = app.toasts.lock().unwrap();
+            let card = toasts.cards().next().expect("clipped hint card");
+            card.dismiss
+        };
+        click_toast(&mut app, small, dismiss.x, dismiss.y, false);
+        click_toast(&mut app, small, dismiss.x, dismiss.y, true);
+        assert!(app.toasts.lock().unwrap().is_empty());
+        assert!(app.hint_cards.is_empty());
+        app.registry.revision += 1;
+        let registry = app.registry.clone();
+        app.apply_registry_update(
+            RegistryUpdate {
+                registry,
+                gui_selection: None,
+            },
+            true,
+        );
         paint_test_toasts(&mut app, small);
-        assert!(app.pending_hints.is_empty());
-        let texts = app
-            .toasts
-            .lock()
-            .unwrap()
-            .cards()
-            .map(|card| {
-                card.surface
-                    .frame
-                    .rows
-                    .iter()
-                    .flat_map(|row| &row.cells)
-                    .map(|cell| cell.text.as_str())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(texts.len(), 1);
-        assert!(texts[0].contains("Omp"), "{texts:?}");
-        // Re-presenting after visibility does not duplicate the now-visible launch.
+        assert!(
+            app.toasts.lock().unwrap().is_empty(),
+            "dismissed clipped hint must not reappear after a registry update"
+        );
+
+        // A queued card dismissed before any presentation also stays dismissed.
+        let (mut app, _) = fixture();
+        app.registry.panes = vec![hint_pane(
+            "queued-pane",
+            HarnessKind::Claude,
+            302,
+            "queued-birth",
+            Some(false),
+        )];
+        app.registry.revision += 1;
         app.present_harness_hints(true);
-        paint_test_toasts(&mut app, small);
+        assert_eq!(app.hint_cards.len(), 1);
+        assert!(!app.hint_cards[0].presented);
+        let id = app.hint_cards[0].id;
+        app.toasts.lock().unwrap().dismiss(id);
+        app.dismiss_harness_hint(id);
+        app.present_harness_hints(true);
+        assert!(app.toasts.lock().unwrap().is_empty());
+        assert!(app.hint_cards.is_empty());
+    }
+
+    #[test]
+    fn stale_hints_withdraw_on_exit_replacement_and_binding_replacement() {
+        let (mut app, _) = fixture();
+        let normal = size();
+        let publish = |app: &mut App, pane: PaneInfo| {
+            app.registry.panes = vec![pane];
+            app.registry.revision += 1;
+            let registry = app.registry.clone();
+            app.apply_registry_update(
+                RegistryUpdate {
+                    registry,
+                    gui_selection: None,
+                },
+                true,
+            );
+        };
+        let active = hint_pane(
+            "stale-pane",
+            HarnessKind::Claude,
+            501,
+            "birth-a",
+            Some(true),
+        );
+        publish(&mut app, active.clone());
+        paint_test_toasts(&mut app, normal);
         assert_eq!(app.toasts.lock().unwrap().cards().count(), 1);
+        assert!(app.hint_cards[0].presented);
+
+        // Exited launches never retain a visible hint.
+        let mut exited = active.clone();
+        exited.status = PaneStatus::Exited;
+        publish(&mut app, exited);
+        assert!(app.toasts.lock().unwrap().is_empty());
+        assert!(app.hint_cards.is_empty());
+
+        // A replacement launch gets its own card and withdraws the old identity.
+        let previous = hint_pane(
+            "stale-pane-2",
+            HarnessKind::Claude,
+            502,
+            "birth-prev",
+            Some(true),
+        );
+        publish(&mut app, previous);
+        paint_test_toasts(&mut app, normal);
+        let old_id = app.toasts.lock().unwrap().cards().next().unwrap().id;
+        let replacement = hint_pane(
+            "stale-pane-2",
+            HarnessKind::Claude,
+            503,
+            "birth-next",
+            Some(true),
+        );
+        publish(&mut app, replacement.clone());
+        paint_test_toasts(&mut app, normal);
+        let new_id = {
+            let toasts = app.toasts.lock().unwrap();
+            let cards = toasts.cards().collect::<Vec<_>>();
+            assert_eq!(cards.len(), 1);
+            cards[0].id
+        };
+        assert_ne!(new_id, old_id);
+
+        // Binding takeover withdraws unmanaged guidance for that launch.
+        let mut bound = replacement;
+        bound.harness.as_mut().unwrap().managed = Some(bkpr_protocol::ManagedHarness {
+            launch_id: "launch".into(),
+            conversation: None,
+            error: None,
+            first_prompt_submitted_at_ms: None,
+        });
+        publish(&mut app, bound);
+        assert!(app.toasts.lock().unwrap().is_empty());
+        assert!(app.hint_cards.is_empty());
+
+        // Queued clipped hints also disappear when their launch exits.
+        let small = Size {
+            cols: 5,
+            rows: 24,
+            ..size()
+        };
+        let queued = hint_pane("clip-pane", HarnessKind::Omp, 504, "birth-c", Some(false));
+        publish(&mut app, queued.clone());
+        paint_test_toasts(&mut app, small);
+        assert_eq!(app.hint_cards.len(), 1);
+        assert!(!app.hint_cards[0].presented);
+        let mut exited_queued = queued;
+        exited_queued.status = PaneStatus::Exited;
+        publish(&mut app, exited_queued);
+        assert!(app.toasts.lock().unwrap().is_empty());
+        assert!(app.hint_cards.is_empty());
+    }
+
+    #[test]
+    fn late_integration_result_refreshes_retained_hint_once() {
+        let (mut app, _) = fixture();
+        let normal = size();
+        let publish = |app: &mut App, pane: PaneInfo| {
+            app.registry.panes = vec![pane];
+            app.registry.revision += 1;
+            let registry = app.registry.clone();
+            app.apply_registry_update(
+                RegistryUpdate {
+                    registry,
+                    gui_selection: None,
+                },
+                true,
+            );
+        };
+        publish(
+            &mut app,
+            hint_pane("late-pane", HarnessKind::Claude, 701, "late-birth", None),
+        );
+        paint_test_toasts(&mut app, normal);
+        let (id, deadline) = {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            let card = toasts.cards().next().unwrap();
+            (card.id, toasts.next_deadline().unwrap())
+        };
+        assert!(!toast_texts(&app)[0].contains("bkpr install"));
+
+        publish(
+            &mut app,
+            hint_pane(
+                "late-pane",
+                HarnessKind::Claude,
+                701,
+                "late-birth",
+                Some(false),
+            ),
+        );
+        paint_test_toasts(&mut app, normal);
+        {
+            let toasts = app.toasts.lock().unwrap();
+            assert_eq!(toasts.cards().count(), 1);
+            let card = toasts.cards().next().unwrap();
+            assert_eq!(card.id, id, "late verdict refreshes the retained card");
+            assert_eq!(toasts.next_deadline(), Some(deadline));
+        }
+        assert!(
+            toast_texts(&app)[0].contains("bkpr install claude"),
+            "late missing-integration verdict updates guidance"
+        );
+        app.present_harness_hints(true);
+        paint_test_toasts(&mut app, normal);
+        assert_eq!(app.toasts.lock().unwrap().cards().count(), 1);
+
+        let dismiss = {
+            let toasts = app.toasts.lock().unwrap();
+            toasts.cards().next().unwrap().dismiss
+        };
+        click_toast(&mut app, normal, dismiss.x, dismiss.y, false);
+        click_toast(&mut app, normal, dismiss.x, dismiss.y, true);
+        publish(
+            &mut app,
+            hint_pane(
+                "late-pane",
+                HarnessKind::Claude,
+                701,
+                "late-birth",
+                Some(true),
+            ),
+        );
+        paint_test_toasts(&mut app, normal);
+        assert!(
+            app.toasts.lock().unwrap().is_empty(),
+            "late updates must not resurrect a dismissed launch"
+        );
     }
 
     #[test]
     fn backgrounding_withdraws_unpresented_hint_cards() {
         let (mut app, _) = fixture();
         let small = Size {
-            cols: 80,
-            rows: 12,
+            cols: 5,
+            rows: 24,
             ..size()
         };
         app.registry.panes = [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Omp]
             .into_iter()
             .enumerate()
-            .map(|(index, kind)| PaneInfo {
-                id: format!("withdraw-pane-{index}"),
-                workspace_id: None,
-                window_id: None,
-                title: "shell".into(),
-                status: PaneStatus::Running,
-                exit_code: None,
-                cwd: "/work".into(),
-                foreground_cwd: Some("/work".into()),
-                harness: Some(HarnessInfo {
+            .map(|(index, kind)| {
+                hint_pane(
+                    &format!("withdraw-pane-{index}"),
                     kind,
-                    pid: 300 + index as u32,
-                    birth: format!("withdraw-birth-{index}"),
-                    cwd: "/work".into(),
-                    managed: None,
-                    launch_selector: None,
-                    durable_integration: Some(false),
-                    integration_resolved: true,
-                }),
-                harness_status: None,
-                harness_status_changed_at_ms: None,
-                project: None,
-                home: "/work".into(),
-                isolated_environment: false,
+                    300 + index as u32,
+                    &format!("withdraw-birth-{index}"),
+                    Some(false),
+                )
             })
             .collect();
         app.registry.revision += 1;
         app.present_harness_hints(true);
         paint_test_toasts(&mut app, small);
-        assert!(!app.pending_hints.is_empty());
+        assert!(app.hint_cards.iter().any(|card| !card.presented));
         let before = app.toasts.lock().unwrap().cards().count();
         app.withdraw_pending_harness_hints();
-        assert!(app.pending_hints.is_empty());
+        assert!(app.hint_cards.iter().all(|card| card.presented));
         assert!(app.toasts.lock().unwrap().cards().count() < before);
     }
 

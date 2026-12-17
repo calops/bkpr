@@ -58,18 +58,24 @@ pub struct ToastCard {
     /// Whether the current paint uses caller-provided graphical decoration.
     pub graphical: bool,
     message: String,
+    fallback: Option<String>,
     message_role: Role,
     action_label: Option<String>,
     action_text: String,
     deadline: Instant,
     rows: Vec<String>,
     complete: bool,
+    revision: u64,
     spans: [RoleSpan; 6],
     painted: Option<(Size, window::PopupRim)>,
     painted_buttons: Option<[State; 2]>,
 }
 
 impl ToastCard {
+    /// Monotonic content revision, incremented whenever retained wording or layout changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
     fn button_rect(&self, target: ButtonTarget) -> Option<Rect> {
         match target {
             ButtonTarget::Dismiss => Some(self.dismiss).filter(|rect| rect.width != 0),
@@ -157,7 +163,20 @@ impl ToastStack {
         now: Instant,
         lifetime: Duration,
     ) -> ToastId {
-        self.insert(message, role, None, now, lifetime)
+        self.insert(message, role, None, None, now, lifetime)
+    }
+
+    /// Insert bounded text with a minimal alternative shown when the primary wording
+    /// cannot be displayed completely at the current viewport. The fallback keeps the
+    /// same card identity and deadline.
+    pub fn push_with_fallback(
+        &mut self,
+        message: &str,
+        fallback: &str,
+        now: Instant,
+        lifetime: Duration,
+    ) -> ToastId {
+        self.insert(message, Role::Panel, Some(fallback), None, now, lifetime)
     }
 
     /// Insert a notice with one caller-defined action. Labels are bounded and
@@ -170,13 +189,21 @@ impl ToastStack {
         now: Instant,
         lifetime: Duration,
     ) -> ToastId {
-        self.insert(message, Role::Panel, Some(action_label), now, lifetime)
+        self.insert(
+            message,
+            Role::Panel,
+            None,
+            Some(action_label),
+            now,
+            lifetime,
+        )
     }
 
     fn insert(
         &mut self,
         message: &str,
         message_role: Role,
+        fallback: Option<&str>,
         action_label: Option<&str>,
         now: Instant,
         lifetime: Duration,
@@ -215,6 +242,7 @@ impl ToastStack {
             }),
             graphical: false,
             message: bounded_text(message),
+            fallback: fallback.map(bounded_text),
             message_role,
             action_label: action_label.map(bounded_text),
             action_text: String::new(),
@@ -223,6 +251,7 @@ impl ToastStack {
             deadline: now.checked_add(lifetime).unwrap_or(now),
             rows: Vec::new(),
             complete: true,
+            revision: 1,
             spans: [RoleSpan {
                 rect: Rect::default(),
                 role: Role::Panel,
@@ -291,13 +320,32 @@ impl ToastStack {
             .filter(|card| card.outer.width != 0 && card.outer.height != 0)
     }
 
-    /// Whether a retained card is currently positioned for submission.
-    /// Returns `None` once the card was dismissed, expired or evicted.
+    /// Whether a retained card is positioned and shows complete wording for submission.
+    /// Returns `Some(false)` while unpositioned or clipped, and `None` once the card was
+    /// dismissed, expired or evicted.
     pub fn card_visibility(&self, id: ToastId) -> Option<bool> {
         self.cards
             .iter()
             .find(|card| card.id == id)
             .map(|card| card.outer.width != 0 && card.outer.height != 0 && card.complete)
+    }
+
+    /// Replace a retained card's primary wording and optional minimal fallback without
+    /// changing its identity, slot, pointer ownership or deadline. Returns whether the
+    /// card remains retained.
+    pub fn update_text(&mut self, id: ToastId, message: &str, fallback: Option<&str>) -> bool {
+        let Some(card) = self.cards.iter_mut().find(|card| card.id == id) else {
+            return false;
+        };
+        let message = bounded_text(message);
+        let fallback = fallback.map(bounded_text);
+        if card.message != message || card.fallback != fallback {
+            card.message = message;
+            card.fallback = fallback;
+            card.revision = card.revision.wrapping_add(1);
+            self.layout = None;
+        }
+        true
     }
 
     /// Current control styles in dismiss, then action order. Suitable as a
@@ -418,72 +466,68 @@ impl ToastStack {
             .clamp(1, MAX_WIDTH)
             .min(screen.cols - side * 2);
         let mut y = layout.top_margin.min(screen.rows.saturating_sub(1));
-        for card in &mut self.cards {
+        let mut placements: Vec<Option<Placement>> = (0..self.cards.len()).map(|_| None).collect();
+        let mut deferred = Vec::new();
+        // Place complete cards first so an oversized card cannot steal rows from a
+        // later card that fits.
+        for (index, card) in self.cards.iter().enumerate() {
+            let primary = fit_card(card, &card.message, width, screen, y, layout);
+            let mut chosen = primary.filter(|attempt| attempt.complete);
+            if chosen.is_none()
+                && let Some(fallback) = &card.fallback
+            {
+                chosen = fit_card(card, fallback, width, screen, y, layout)
+                    .filter(|attempt| attempt.complete);
+            }
+            if let Some(attempt) = chosen {
+                let placement = place_card(attempt, screen, width, y);
+                y = y
+                    .saturating_add(placement.height)
+                    .saturating_add(layout.gap);
+                placements[index] = Some(placement);
+            } else {
+                deferred.push(index);
+            }
+        }
+        for index in deferred {
+            let card = &self.cards[index];
+            if width == 0 || y >= screen.rows {
+                continue;
+            }
+            let attempt = if let Some(fallback) = &card.fallback {
+                fit_card(card, fallback, width, screen, y, layout)
+                    .or_else(|| fit_card(card, &card.message, width, screen, y, layout))
+            } else {
+                fit_card(card, &card.message, width, screen, y, layout)
+            };
+            if let Some(attempt) = attempt {
+                let placement = place_card(attempt, screen, width, y);
+                y = y
+                    .saturating_add(placement.height)
+                    .saturating_add(layout.gap);
+                placements[index] = Some(placement);
+            }
+        }
+        for (card, placement) in self.cards.iter_mut().zip(placements) {
             card.outer = Rect::default();
             card.body = Rect::default();
             card.dismiss = Rect::default();
             card.action = None;
             card.action_text.clear();
             card.complete = false;
-            if width == 0 || y >= screen.rows {
-                continue;
-            }
-            let remaining = screen.rows - y;
-            let framed = width >= 3 && remaining >= 3;
-            let inset = if framed { 2 } else { 0 };
-            let body_width = width - inset;
-            let available_rows = remaining - inset;
-            if body_width >= 3
-                && available_rows >= 2
-                && let Some(label) = &card.action_label
-                && let Some(label) = wrap(label, body_width - 2, 1).pop()
-            {
-                card.action_text = label;
-            }
-            let footer_rows = u16::from(!card.action_text.is_empty());
-            let max_rows = layout
-                .max_lines
-                .clamp(1, MAX_LINES)
-                .min(available_rows - footer_rows);
-            let dismiss_width = dismiss_width(body_width);
-            let (rows, complete) = wrap_complete(
-                &card.message,
-                text_width(body_width, dismiss_width),
-                max_rows,
-            );
-            card.rows = rows;
-            card.complete = complete;
-            let height = (card.rows.len() as u16).max(1) + inset + footer_rows;
-            card.outer = Rect {
-                x: (screen.cols - width) / 2,
-                y,
-                width,
-                height,
-            };
-            let body = window::content(card.outer.size(screen));
-            card.body = Rect {
-                x: card.outer.x + body.x,
-                y: y + body.y,
-                width: body.width,
-                height: body.height,
-            };
-            card.dismiss = Rect {
-                x: card.body.x + card.body.width - dismiss_width,
-                y: card.body.y,
-                width: dismiss_width,
-                height: 1,
-            };
-            if footer_rows != 0 {
-                let action_width = Button::new(&card.action_text).width();
-                card.action = Some(Rect {
-                    x: card.body.x + card.body.width - action_width,
-                    y: card.body.y + card.body.height - 1,
-                    width: action_width,
-                    height: 1,
-                });
-            }
+            card.rows.clear();
             card.painted = None;
-            y = y.saturating_add(height).saturating_add(layout.gap);
+            card.revision = card.revision.wrapping_add(1);
+            let Some(placement) = placement else {
+                continue;
+            };
+            card.rows = placement.rows;
+            card.complete = placement.complete;
+            card.action_text = placement.action_text;
+            card.outer = placement.outer;
+            card.body = placement.body;
+            card.dismiss = placement.dismiss;
+            card.action = placement.action;
         }
         if let Some(capture) = &mut self.capture
             && let Some((target, rect)) = capture.target
@@ -560,6 +604,114 @@ impl ToastStack {
             });
         }
         PointerRoute::Block
+    }
+}
+
+struct Attempt {
+    rows: Vec<String>,
+    complete: bool,
+    footer_rows: u16,
+    action_text: String,
+    height: u16,
+}
+
+struct Placement {
+    outer: Rect,
+    body: Rect,
+    dismiss: Rect,
+    action: Option<Rect>,
+    rows: Vec<String>,
+    complete: bool,
+    action_text: String,
+    height: u16,
+}
+
+fn fit_card(
+    card: &ToastCard,
+    text: &str,
+    width: u16,
+    screen: Size,
+    y: u16,
+    layout: ToastLayout,
+) -> Option<Attempt> {
+    if width == 0 || y >= screen.rows {
+        return None;
+    }
+    let remaining = screen.rows - y;
+    let framed = width >= 3 && remaining >= 3;
+    let inset = if framed { 2 } else { 0 };
+    let body_width = width.checked_sub(inset)?;
+    let available_rows = remaining.checked_sub(inset)?;
+    if body_width == 0 || available_rows == 0 {
+        return None;
+    }
+    let mut action_text = String::new();
+    if body_width >= 3
+        && available_rows >= 2
+        && let Some(label) = &card.action_label
+        && let Some(label) = wrap(label, body_width - 2, 1).pop()
+    {
+        action_text = label;
+    }
+    let footer_rows = u16::from(!action_text.is_empty());
+    let max_rows = layout
+        .max_lines
+        .clamp(1, MAX_LINES)
+        .min(available_rows.checked_sub(footer_rows)?);
+    let dismiss_width = dismiss_width(body_width);
+    let (rows, complete) = wrap_complete(text, text_width(body_width, dismiss_width), max_rows);
+    let height = (rows.len() as u16).max(1) + inset + footer_rows;
+    if height > remaining {
+        return None;
+    }
+    Some(Attempt {
+        rows,
+        complete,
+        footer_rows,
+        action_text,
+        height,
+    })
+}
+
+fn place_card(attempt: Attempt, screen: Size, width: u16, y: u16) -> Placement {
+    let outer = Rect {
+        x: (screen.cols - width) / 2,
+        y,
+        width,
+        height: attempt.height,
+    };
+    let content = window::content(outer.size(screen));
+    let body = Rect {
+        x: outer.x + content.x,
+        y: y + content.y,
+        width: content.width,
+        height: content.height,
+    };
+    let dismiss_width = dismiss_width(body.width);
+    let dismiss = Rect {
+        x: body.x + body.width - dismiss_width,
+        y: body.y,
+        width: dismiss_width,
+        height: 1,
+    };
+    let action = (attempt.footer_rows != 0).then(|| {
+        let action_width = Button::new(&attempt.action_text).width();
+        Rect {
+            x: body.x + body.width - action_width,
+            y: body.y + body.height - 1,
+            width: action_width,
+            height: 1,
+        }
+    });
+    Placement {
+        outer,
+        body,
+        dismiss,
+        action,
+        rows: attempt.rows,
+        complete: attempt.complete,
+        action_text: attempt.action_text,
+        height: attempt.height,
     }
 }
 
@@ -1089,6 +1241,155 @@ mod tests {
         assert!(!card.graphical);
         assert_eq!(card.surface.frame.rows[0].cells[0].text, "╭");
         assert_eq!(stack.next_deadline(), Some(now + Duration::from_secs(5)));
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn size(cols: u16, rows: u16) -> Size {
+        Size {
+            cols,
+            rows,
+            cell_width: 8,
+            cell_height: 16,
+        }
+    }
+    fn text(card: &ToastCard) -> String {
+        card.surface
+            .frame
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .map(|cell| cell.text.as_str())
+            .collect()
+    }
+    #[test]
+    fn adaptive_fallback_uses_minimal_wording_when_primary_cannot_fit() {
+        let now = Instant::now();
+        let mut stack = ToastStack::default();
+        let id = stack.push_with_fallback(
+            "Long primary guidance that cannot fit in two short rows",
+            "bkpr run omp",
+            now,
+            Duration::from_secs(5),
+        );
+        stack.paint(
+            size(20, 8),
+            ToastLayout {
+                max_width: 20,
+                top_margin: 0,
+                side_margin: 0,
+                gap: 1,
+                max_lines: 2,
+            },
+            &Theme::default(),
+            window::PopupRim::Outline,
+            |_, _, _| false,
+        );
+        let card = stack.cards().next().unwrap();
+        assert_eq!(card.id, id);
+        assert_eq!(stack.card_visibility(id), Some(true));
+        let rendered = text(card);
+        assert!(rendered.contains("bkpr run omp"), "{rendered:?}");
+        assert!(!rendered.contains("primary"), "{rendered:?}");
+        assert_eq!(stack.next_deadline(), Some(now + Duration::from_secs(5)));
+
+        let mut wide = ToastStack::default();
+        wide.push_with_fallback(
+            "Primary guidance shown in full",
+            "bkpr run omp",
+            now,
+            Duration::from_secs(5),
+        );
+        wide.paint(
+            size(80, 24),
+            ToastLayout {
+                max_width: 72,
+                top_margin: 1,
+                side_margin: 2,
+                gap: 1,
+                max_lines: 5,
+            },
+            &Theme::default(),
+            window::PopupRim::Outline,
+            |_, _, _| false,
+        );
+        let rendered = text(wide.cards().next().unwrap());
+        assert!(
+            rendered.contains("Primary guidance shown in full"),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn update_text_keeps_identity_deadline_and_reflows() {
+        let now = Instant::now();
+        let mut stack = ToastStack::default();
+        let id = stack.push("initial", now, Duration::from_secs(5));
+        let layout = ToastLayout {
+            max_width: 30,
+            top_margin: 0,
+            side_margin: 0,
+            gap: 0,
+            max_lines: 3,
+        };
+        stack.paint(
+            size(40, 8),
+            layout,
+            &Theme::default(),
+            window::PopupRim::Outline,
+            |_, _, _| false,
+        );
+        let before = stack.cards().next().unwrap().revision();
+        assert!(stack.update_text(id, "updated guidance", Some("short")));
+        stack.paint(
+            size(40, 8),
+            layout,
+            &Theme::default(),
+            window::PopupRim::Outline,
+            |_, _, _| false,
+        );
+        let card = stack.cards().next().unwrap();
+        assert_eq!(card.id, id);
+        assert!(card.revision() > before);
+        assert!(text(card).contains("updated guidance"));
+        assert_eq!(stack.next_deadline(), Some(now + Duration::from_secs(5)));
+        assert!(!stack.update_text(id + 100, "missing", None));
+    }
+
+    #[test]
+    fn cards_that_cannot_fit_do_not_block_later_cards() {
+        let now = Instant::now();
+        let mut stack = ToastStack::default();
+        let oversized = stack.push_with_fallback(
+            "Long primary message",
+            "Long fallback message",
+            now,
+            Duration::from_secs(5),
+        );
+        let fitting = stack.push("ok", now, Duration::from_secs(5));
+        stack.paint(
+            size(10, 1),
+            ToastLayout {
+                max_width: 30,
+                top_margin: 0,
+                side_margin: 0,
+                gap: 0,
+                max_lines: 1,
+            },
+            &Theme::default(),
+            window::PopupRim::Outline,
+            |_, _, _| false,
+        );
+        let cards = stack.cards().collect::<Vec<_>>();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, fitting);
+        assert_eq!(cards[0].outer.y, 0);
+        assert_eq!(stack.card_visibility(fitting), Some(true));
+        assert_eq!(stack.card_visibility(oversized), Some(false));
+        assert!(text(cards[0]).contains("ok"));
     }
 }
 
