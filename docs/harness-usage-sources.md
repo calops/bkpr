@@ -60,13 +60,11 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   same response without a per-report store identity and credential generation.
   Runtime, configuration and environment-only Go probes lack a row ID, and
   [Go's own report](https://github.com/can1357/oh-my-pi/blob/5ab17fa19e9128932c8cf8a923704e82870fd913/packages/ai/src/usage/opencode-go.ts#L169-L178)
-  identifies the plan and endpoint, not the credential. Bkpr keeps unverified
-  measurements separate across launches, except that unattributed Omp OpenCode
-  Go reports are explicitly assumed to be one account and merged
-  newest-sample-first (separate keys in one Omp profile therefore merge too).
-  Other unverified measurements stay separate across launches and Bkpr doesn't
-  inspect credential stores. An opaque native credential tag
-  is tracked in [Omp #22995](https://github.com/can1357/oh-my-pi/issues/22995).
+  identifies the plan and endpoint, not the credential. Unverified measurements
+  stay launch-separated except for the explicit Omp OpenCode Go fallback in
+  Publication requirements; Bkpr doesn't inspect credential stores. An opaque
+  native credential tag is tracked in
+  [Omp #22995](https://github.com/can1357/oh-my-pi/issues/22995).
   Native [banked-reset details in 19.2.1](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage.ts#L74-L144)
   provide `availableCount` and per-credit `expiresAt`; redemption cooldown and
   ordinary quota refill are separate facts. One typed reset inventory retains

@@ -361,6 +361,29 @@ impl UsageAccount {
             launch_id,
         )
     }
+
+    /// Comparable key for curated presentation identity and account icon slots.
+    /// Applies the explicit unattributed Omp OpenCode Go single-account fallback;
+    /// native report validation continues to use [`Self::key`].
+    pub fn curated_key<'a>(
+        &'a self,
+        harness: crate::HarnessKind,
+        launch_id: &'a str,
+    ) -> UsageAccountKey<'a> {
+        if harness == crate::HarnessKind::Omp
+            && self.provider_id == "opencode-go"
+            && self.account_id.is_none()
+        {
+            UsageAccountKey {
+                provider_id: &self.provider_id,
+                account_id: None,
+                launch_id: None,
+                local_id: None,
+            }
+        } else {
+            self.key(launch_id)
+        }
+    }
 }
 
 impl UsageSelection {
@@ -568,5 +591,45 @@ mod tests {
             report.validate().unwrap_err().to_string(),
             "duplicate usage selection"
         );
+    }
+
+    #[test]
+    fn curated_key_folds_only_unattributed_omp_opencode_go_across_launches() {
+        let account = UsageAccount {
+            provider_id: "opencode-go".into(),
+            provider_name: "opencode-go".into(),
+            account_id: None,
+            account_label: None,
+            local_id: Some("snapshot:1".into()),
+        };
+        let shared = account.curated_key(crate::HarnessKind::Omp, "launch-one");
+        assert_eq!(
+            shared,
+            account.curated_key(crate::HarnessKind::Omp, "launch-two")
+        );
+        assert_eq!(shared.launch_id, None);
+        assert_eq!(shared.local_id, None);
+        assert_eq!(
+            shared,
+            UsageAccountKey {
+                provider_id: "opencode-go",
+                account_id: None,
+                launch_id: None,
+                local_id: None,
+            }
+        );
+        for (harness, provider_id, account_id) in [
+            (crate::HarnessKind::Opencode, "opencode-go", None),
+            (crate::HarnessKind::Omp, "opencode", None),
+            (crate::HarnessKind::Omp, "opencode-go", Some("account")),
+        ] {
+            let mut candidate = account.clone();
+            candidate.provider_id = provider_id.into();
+            candidate.account_id = account_id.map(str::to_owned);
+            assert_eq!(
+                candidate.curated_key(harness, "launch-one"),
+                candidate.key("launch-one")
+            );
+        }
     }
 }

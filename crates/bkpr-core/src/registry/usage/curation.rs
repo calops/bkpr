@@ -22,7 +22,7 @@ impl Inputs<'_> {
         (source, &source.report.accounts[usize::from(account)])
     }
 
-    fn report_rank(&self, reference: UsageReportRef) -> (bool, bool, u64, &str) {
+    fn report_rank(&self, reference: UsageReportRef) -> (bool, bool, u64, &str, u8) {
         let (source, usage) = self.report(reference);
         let windows = windows(usage);
         let stamp = windows
@@ -35,6 +35,7 @@ impl Inputs<'_> {
             !windows.is_empty(),
             stamp.unwrap_or_else(|| rank_stamp(source, report_stamp(usage))),
             &source.launch_id,
+            reference.1,
         )
     }
 
@@ -47,6 +48,7 @@ impl Inputs<'_> {
                     has_quantity(window),
                     rank_stamp(source, usage.window_sample_at_ms(window)),
                     &source.launch_id,
+                    reference.1,
                 );
                 let entry = selected
                     .entry(window.id.as_str())
@@ -124,40 +126,31 @@ fn assumed_single_omp_opencode_go(
 }
 
 fn account_group_key<'a>(source: &'a UsageSource, usage: &'a AccountUsage) -> UsageAccountKey<'a> {
-    if assumed_single_omp_opencode_go(
-        source,
-        &usage.account.provider_id,
-        usage.account.account_id.as_deref(),
-    ) {
-        UsageAccountKey {
-            provider_id: &usage.account.provider_id,
-            account_id: None,
-            launch_id: None,
-            local_id: None,
-        }
-    } else {
-        usage.account.key(&source.launch_id)
-    }
+    usage.account.curated_key(source.harness, &source.launch_id)
 }
 
 fn selection_group_key<'a>(
     source: &'a UsageSource,
     selection: &'a UsageSelection,
-) -> UsageAccountKey<'a> {
+) -> Option<UsageAccountKey<'a>> {
     if assumed_single_omp_opencode_go(
         source,
         &selection.provider_id,
         selection.account_id.as_deref(),
-    ) {
-        UsageAccountKey {
-            provider_id: &selection.provider_id,
-            account_id: None,
-            launch_id: None,
-            local_id: None,
-        }
-    } else {
-        selection.key(&source.launch_id)
+    ) && let Some(local_id) = selection.local_id.as_deref()
+    {
+        return source
+            .report
+            .accounts
+            .iter()
+            .find(|usage| {
+                usage.account.provider_id == selection.provider_id
+                    && usage.account.account_id.is_none()
+                    && usage.account.local_id.as_deref() == Some(local_id)
+            })
+            .map(|usage| account_group_key(source, usage));
     }
+    Some(selection.key(&source.launch_id))
 }
 
 fn unavailable(usage: &AccountUsage) -> Option<&str> {
@@ -340,8 +333,8 @@ pub(super) fn project(
             } else {
                 for selection in &source.report.active {
                     if selection.account_id.is_some() || selection.local_id.is_some() {
-                        if let Some(&account) =
-                            positions.get(&selection_group_key(source, selection))
+                        if let Some(key) = selection_group_key(source, selection)
+                            && let Some(&account) = positions.get(&key)
                         {
                             selected.push(account);
                         }
@@ -352,11 +345,15 @@ pub(super) fn project(
                             .iter()
                             .filter(|usage| usage.account.provider_id == selection.provider_id);
                         if let Some(usage) = reported.next()
-                            && reported.next().is_none()
                             && (usage.account.account_id.is_none()
                                 || provider_counts[selection.provider_id.as_str()] == 1)
                         {
-                            selected.push(positions[&account_group_key(source, usage)]);
+                            let account = positions[&account_group_key(source, usage)];
+                            if reported.all(|other| {
+                                positions[&account_group_key(source, other)] == account
+                            }) {
+                                selected.push(account);
+                            }
                         }
                     }
                 }
