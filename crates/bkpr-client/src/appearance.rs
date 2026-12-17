@@ -2,7 +2,7 @@
 use bkpr_protocol::{ColorSource, Size, Style};
 use bkpr_tui_framework::{
     ColorProbe, Role, Theme, ThemeStyles,
-    color::{ColorTones, Intent, Tone},
+    color::{ColorTones, Intent, Metric, Tone},
     decoration::DecorationStyle,
     default_style,
 };
@@ -56,12 +56,40 @@ fn derive_inks(
             style.foreground_source = ColorSource::Rgb(color);
         }
     }
+    if evidence.truecolor && evidence.background.is_some() {
+        for (role, index, tint) in [
+            (Role::MarkdownHeading, 4, 50),
+            (Role::MarkdownStrong, 5, 35),
+        ] {
+            if let Some(&accent) = evidence.palette.get(&index) {
+                let color = markdown_ink(foreground, background, accent, tint);
+                let style = &mut styles[role as usize];
+                style.foreground = color;
+                style.foreground_source = ColorSource::Rgb(color);
+            }
+        }
+    }
     let accent = evidence.palette.get(&4).copied().unwrap_or(foreground);
     let inactive = styles[Role::Border as usize].foreground;
     let ink = inferred_face(accent, &[background, inactive], Intent::FocusedInk);
     let focused = &mut styles[Role::FocusedBorder as usize];
     focused.foreground = ink;
     focused.foreground_source = ColorSource::Rgb(ink);
+}
+
+fn markdown_ink(foreground: [u8; 3], background: [u8; 3], accent: [u8; 3], tint: u16) -> [u8; 3] {
+    let contrast = |color| Metric::Contrast.measure(color, background);
+    [tint, tint / 2, 0]
+        .into_iter()
+        .map(|amount| blend(accent, foreground, amount))
+        .find(|&color| contrast(color) >= 4.5)
+        .unwrap_or_else(|| {
+            if contrast([0; 3]) >= contrast([255; 3]) {
+                [0; 3]
+            } else {
+                [255; 3]
+            }
+        })
 }
 
 /// Native PTYs and pointer coordinates use the same gutter in rich and plain modes.
@@ -250,6 +278,8 @@ const ROLES: [Role; Role::COUNT] = [
     Role::Secondary,
     Role::BrightAccent,
     Role::BrightInfo,
+    Role::MarkdownHeading,
+    Role::MarkdownStrong,
 ];
 
 /// Apply the sidebar's hover contrast to a recessed list's own fill.
@@ -1169,9 +1199,59 @@ mod tests {
             Role::BrightAccent => "bright accent",
             Role::BrightInfo => "bright info",
             Role::FocusedBorder => "focused border",
+            Role::MarkdownHeading => "Markdown heading",
+            Role::MarkdownStrong => "Markdown strong emphasis",
             Role::Selected => "selected",
             Role::Hover => "hover",
             Role::Base | Role::Panel => "base",
+        }
+    }
+
+    #[test]
+    fn markdown_inks_use_different_theme_tints_with_readable_contrast() {
+        for (foreground, background, heading, strong, expect_tint) in [
+            (
+                [205, 214, 244],
+                [30, 30, 46],
+                [137, 180, 250],
+                [245, 194, 231],
+                true,
+            ),
+            (
+                [76, 79, 105],
+                [239, 241, 245],
+                [30, 102, 245],
+                [234, 118, 203],
+                true,
+            ),
+            ([85; 3], [230; 3], [225, 225, 240], [240, 225, 240], false),
+        ] {
+            let mut probe = ColorProbe {
+                truecolor: true,
+                foreground: Some(foreground),
+                background: Some(background),
+                palette: [(4, heading), (5, strong)].into(),
+                ..Default::default()
+            };
+            let mut theme = Theme::default();
+            let chat_fill = chat_backgrounds(&probe).unwrap()[0];
+            update_chat_theme(&mut theme, &probe, Some(chat_fill));
+            let inks = [Role::MarkdownHeading, Role::MarkdownStrong].map(|role| {
+                let style = theme.style(role);
+                assert!(matches!(style.foreground_source, ColorSource::Rgb(_)));
+                assert!(Metric::Contrast.measure(style.foreground, chat_fill) >= 4.5);
+                style.foreground
+            });
+            if expect_tint {
+                assert_ne!(inks[0], inks[1]);
+                assert!(!inks.contains(&foreground));
+            }
+
+            probe.truecolor = false;
+            update_chat_theme(&mut theme, &probe, None);
+            for role in [Role::MarkdownHeading, Role::MarkdownStrong] {
+                assert_eq!(theme.ink(role, false), ColorSource::Default);
+            }
         }
     }
 
