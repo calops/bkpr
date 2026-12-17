@@ -1,3 +1,17 @@
+## [0.19.0](https://github.com/calops/bkpr/compare/v0.18.0...v0.19.0) (2026-12-17)
+
+### Features
+
+* **harness:** tell managed agents they're running inside Bkpr ([#295](https://github.com/calops/bkpr/issues/295)) ([8531b55](https://github.com/calops/bkpr/commit/8531b55da6cf022ee1130dcbc358bcfe6b718a2d))
+* **tui:** color Markdown headings and bold text ([#293](https://github.com/calops/bkpr/issues/293)) ([9f42772](https://github.com/calops/bkpr/commit/9f42772ba401146f1b750f6a67a1b6423c7d6317)), closes [#291](https://github.com/calops/bkpr/issues/291)
+* **tui:** highlight the sidebar-hovered pane ([#297](https://github.com/calops/bkpr/issues/297)) ([b3655ed](https://github.com/calops/bkpr/commit/b3655edbc54a2dcf9796cf772808a491cb09b7ed)), closes [#30](https://github.com/calops/bkpr/issues/30)
+
+### Bug Fixes
+
+* **harness:** make unmanaged launch hints scope-aware and durable ([#296](https://github.com/calops/bkpr/issues/296)) ([edf0e17](https://github.com/calops/bkpr/commit/edf0e170055700f0497ef906ed79571ec32358f3))
+* **tui:** restore contrast for chat code blocks ([#292](https://github.com/calops/bkpr/issues/292)) ([303759d](https://github.com/calops/bkpr/commit/303759dbb84c8876987485c7e7f1f9001b8ef77e)), closes [#290](https://github.com/calops/bkpr/issues/290)
+* **usage:** fold unattributed Omp OpenCode Go allowances ([#298](https://github.com/calops/bkpr/issues/298)) ([568e67e](https://github.com/calops/bkpr/commit/568e67eea88c416db5976e07fc1a42bb4060b28b))
+
 ## [0.18.0](https://github.com/calops/bkpr/compare/v0.17.0...v0.18.0) (2026-12-17)
 
 ### Features
