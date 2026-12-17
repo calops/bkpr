@@ -127,7 +127,10 @@ impl Cards {
     }
 
     pub(super) fn add_reference(&mut self, key: CardKey) {
-        self.targets.push((key, REFERENCE_ACTION));
+        let target = (key, REFERENCE_ACTION);
+        if !self.targets.contains(&target) {
+            self.targets.push(target);
+        }
     }
 
     pub(super) fn discard_hidden_focus(&mut self) -> bool {
@@ -615,6 +618,30 @@ mod tests {
             fixture.paint.button_at((open.x, open.y)),
             Some((open, Hit::FileAction(KEY, 1)))
         );
+    }
+
+    #[test]
+    fn repeated_header_references_keep_mouse_hits_without_trapping_tab() {
+        let mut fixture = Fixture::new(32);
+        let other = CardKey { slot: 1, ..KEY };
+        for (y, key) in [(2, KEY), (4, KEY), (6, other)] {
+            let rect = Rect {
+                x: 2,
+                y,
+                width: 8,
+                height: 1,
+            };
+            fixture.paint.cards.add_reference(key);
+            fixture.paint.target(rect, Hit::FileReference(key));
+        }
+        for y in [2, 4] {
+            assert_eq!(fixture.paint.hit(2, y), Some(Hit::FileReference(KEY)));
+        }
+        for (forward, expected) in [(true, KEY), (true, other), (false, KEY), (false, other)] {
+            let next = fixture.paint.cards.next(forward);
+            assert_eq!(next, Some((expected, REFERENCE_ACTION)));
+            fixture.paint.cards.set_focus(next);
+        }
     }
 
     #[test]

@@ -302,10 +302,7 @@ impl Document {
                         builder.safe(&text, offset, false);
                     }
                 }
-                Event::Code(text) => {
-                    let offset = source_offset(source, &text, range);
-                    builder.safe(&text, offset, true);
-                }
+                Event::Code(text) => builder.inline_code(&text, range),
                 Event::SoftBreak | Event::HardBreak => builder.finish_line(true),
                 Event::Rule => {
                     builder.literal("─");
@@ -1072,6 +1069,79 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn inline_code(&mut self, value: &CowStr<'_>, range: Range<usize>) {
+        let offset = source_offset(self.source, value, range.clone());
+        let first = self
+            .atom_sources
+            .partition_point(|atom| atom.end <= range.start);
+        if offset.is_some()
+            || self
+                .atom_sources
+                .get(first)
+                .is_none_or(|atom| atom.start >= range.end)
+        {
+            self.safe(value, offset, true);
+            return;
+        }
+
+        // The parser supplies the normalized text, not an offset map. Align
+        // unchanged text on either side of normalized whitespace/container
+        // prefixes and GFM's escaped table pipe, without reparsing the span.
+        let raw = &self.source[range.clone()];
+        let delimiter = raw.len() - raw.trim_end_matches('`').len();
+        let body_start = range.start + delimiter;
+        let mut raw = &self.source[body_start..range.end - delimiter];
+        let mut rendered = value.as_ref();
+        let mut source = body_start;
+        let table = self.table.is_some();
+        let trivia = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '>');
+        while !rendered.is_empty() {
+            let mut matched = 0;
+            loop {
+                let input = &raw[matched..];
+                let output = &rendered[matched..];
+                let Some(c) = input.chars().next() else {
+                    break;
+                };
+                if trivia(c) {
+                    let from = input.trim_start_matches(trivia);
+                    let to = output.trim_start_matches(trivia);
+                    let input_prefix = &input[..input.len() - from.len()];
+                    let output_prefix = &output[..output.len() - to.len()];
+                    if input_prefix != output_prefix {
+                        break;
+                    }
+                    matched += input_prefix.len();
+                } else if output.starts_with(c) && !(table && input.starts_with("\\|")) {
+                    matched += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            self.safe(&rendered[..matched], Some(source), true);
+            raw = &raw[matched..];
+            rendered = &rendered[matched..];
+            source += matched;
+            if table && raw.starts_with("\\|") {
+                raw = &raw[1..];
+                source += 1;
+            } else {
+                let input = raw.trim_start_matches(trivia);
+                let output = rendered.trim_start_matches(trivia);
+                let skipped = raw.len() - input.len();
+                let normalized = rendered.len() - output.len();
+                if skipped == 0 && normalized == 0 {
+                    self.safe(rendered, None, true);
+                    break;
+                }
+                self.safe(&rendered[..normalized], None, true);
+                source += skipped;
+                raw = input;
+                rendered = output;
+            }
+        }
+    }
+
     fn code_text(&mut self, value: &str, source: Option<usize>) {
         if let Some(mut highlighter) = self.highlighter.take() {
             let valid = highlighter.line(value, |range, token| {
@@ -1504,6 +1574,36 @@ mod tests {
             assert!(rows[0].runs.iter().any(|run| {
                 run.source.as_ref() == Some(&range) && run.text == &source[range.clone()]
             }));
+        }
+    }
+
+    #[test]
+    fn normalized_inline_code_keeps_exact_caption_in_place() {
+        for source in [
+            "`first\n[File 1] end`",
+            "`[File 1] first\n[File 1] end`",
+            "> - `` first\r\n>   [File 1] end ``",
+            "| Code |\n| --- |\n| `first\\|[File 1] end` |",
+        ] {
+            let start = source.rfind("[File 1]").unwrap();
+            let caption = start..start + "[File 1]".len();
+            let baseline = Document::parse(source);
+            let document =
+                Document::parse_highlighted_with_atoms(source, std::slice::from_ref(&caption));
+            let rows = document.wrap(80);
+            assert_eq!(
+                rows.iter().map(text).collect::<Vec<_>>(),
+                baseline.wrap(80).iter().map(text).collect::<Vec<_>>(),
+                "{source:?}",
+            );
+            let mut references = rows
+                .iter()
+                .flat_map(|row| &row.runs)
+                .filter(|run| run.source.as_ref() == Some(&caption));
+            let run = references.next().expect("exact source range");
+            assert_eq!(run.text, "[File 1]");
+            assert!(run.style.inline_code);
+            assert!(references.next().is_none());
         }
     }
 

@@ -103,20 +103,23 @@ impl Table {
     pub(super) fn layout(&self, document: &Document, columns: usize, layout: &mut Layout) {
         let count = self.alignments.len();
         let mut natural = vec![1; count];
+        let mut widths = vec![1; count];
         for row in &self.rows {
             for (col, &line) in row.iter().enumerate() {
-                natural[col] = natural[col].max(crate::text_width(
-                    &document.text[document.lines[line].text.clone()],
-                ));
+                let text = &document.lines[line].text;
+                let width = crate::text_width(&document.text[text.clone()]);
+                natural[col] = natural[col].max(width);
+                widths[col] = widths[col]
+                    .max(width.min(8))
+                    .max(atom_width(document, text));
             }
         }
         let separators = count * 3 + 1;
-        let minimum = natural.iter().map(|width| (*width).min(8)).sum::<usize>();
+        let minimum = widths.iter().sum::<usize>();
         if separators + minimum > columns {
             self.stacked(document, columns, layout);
             return;
         }
-        let mut widths: Vec<_> = natural.iter().map(|width| (*width).min(8)).collect();
         let mut spare = columns - separators - minimum;
         while spare != 0 {
             let next = (0..count)
@@ -250,7 +253,9 @@ impl Table {
                         layout.rows.push(LayoutRow::Text(range))
                     });
                 }
-                let indent = usize::from(columns >= 4) * 2;
+                let indent = (usize::from(columns >= 4) * 2).min(
+                    columns.saturating_sub(atom_width(document, &document.lines[value].text)),
+                );
                 document.reflow_line(value, columns - indent, |range| {
                     let start = layout.cells.len();
                     layout.cells.push(Cell {
@@ -266,9 +271,49 @@ impl Table {
     }
 }
 
+fn atom_width(document: &Document, text: &Range<usize>) -> usize {
+    let first = document
+        .atoms
+        .partition_point(|atom| atom.end <= text.start);
+    document.atoms[first..]
+        .iter()
+        .take_while(|atom| atom.start < text.end)
+        .map(Range::len)
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_columns_reserve_caption_width_or_stack() {
+        let source = "| Image | Note |\n| --- | --- |\n| [Image 1] | 12345678 |\n";
+        let start = source.find("[Image 1]").unwrap();
+        let caption = start..start + "[Image 1]".len();
+        let document =
+            Document::parse_highlighted_with_atoms(source, std::slice::from_ref(&caption));
+        for (width, grid) in [(24, true), (23, false), (9, false)] {
+            let rows = document.wrap(width);
+            assert_eq!(rows[0].runs[0].text == "╭", grid);
+            assert!(rows.iter().all(|row| {
+                row.runs
+                    .iter()
+                    .map(|run| crate::text_width(run.text))
+                    .sum::<usize>()
+                    <= width
+            }));
+            assert_eq!(
+                rows.iter()
+                    .flat_map(|row| &row.runs)
+                    .filter(|run| run.source.as_ref() == Some(&caption))
+                    .map(|run| run.text)
+                    .collect::<Vec<_>>(),
+                ["[Image 1]"]
+            );
+        }
+    }
 
     #[test]
     fn narrow_records_show_long_headers_once_without_expanding_each_record() {
