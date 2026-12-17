@@ -982,6 +982,7 @@ impl Coordinator {
             }
             app.chat.cancel_file_action();
             app.backgrounded = true;
+            app.withdraw_all_harness_hints();
             app.cancel_composer_paste(None);
         }
         if let Some(app) = &mut app
@@ -2843,7 +2844,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{attach_fixture, fixture, key, size};
+    use super::super::tests::{attach_fixture, fixture, hint_pane, key, paint_test_toasts, size};
     use super::*;
 
     fn coordinator_fixture() -> (Coordinator, [updates::Capture; 2]) {
@@ -2876,6 +2877,26 @@ mod tests {
             session.app = Some(app);
         }
         (coordinator, [first_input, second_input])
+    }
+
+    #[test]
+    fn retiring_attachment_withdraws_all_hint_cards() {
+        let (mut coordinator, _input) = coordinator_fixture();
+        let app = coordinator.sessions[0].app.as_mut().unwrap();
+        app.registry.panes = vec![hint_pane(
+            "retire-hint-pane",
+            HarnessKind::Claude,
+            601,
+            "retire-birth",
+            Some(false),
+        )];
+        app.registry.revision += 1;
+        app.present_harness_hints(true);
+        paint_test_toasts(app, size());
+        let toasts = Arc::clone(&app.toasts);
+        assert!(!toasts.lock().unwrap().is_empty());
+        coordinator.retire_current(0, false).unwrap();
+        assert!(toasts.lock().unwrap().is_empty());
     }
 
     #[test]

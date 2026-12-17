@@ -45,6 +45,15 @@ impl Hint {
             )
         }
     }
+
+    /// Format minimal control-safe wording for viewports where full guidance cannot fit.
+    pub(crate) fn compact_message(&self) -> String {
+        let command = self
+            .launch_selector
+            .as_deref()
+            .unwrap_or(self.kind.as_str());
+        format!("bkpr run {command}")
+    }
 }
 
 /// Derive a hint for a managed harness recognized without an associated launch.
@@ -168,7 +177,9 @@ mod tests {
         let mut installed = pane(HarnessKind::Omp, 42, "birth-b");
         installed.harness.as_mut().unwrap().durable_integration = Some(true);
         installed.harness.as_mut().unwrap().launch_selector = Some("omp".into());
-        let present = for_pane(&installed).unwrap().message();
+        let hint = for_pane(&installed).unwrap();
+        assert_eq!(hint.compact_message(), "bkpr run omp");
+        let present = hint.message();
         assert!(present.contains("bkpr run omp"));
         assert!(!present.contains("bkpr install"));
 

@@ -1320,3 +1320,427 @@ fn unmanaged_launch_observation_publishes_selector_and_durable_integration_once(
 #[cfg(target_os = "linux")]
 #[path = "channel_tests.rs"]
 mod channel_tests;
+
+#[test]
+fn stalled_probe_does_not_block_later_hints_and_late_result_is_retained() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let panes = [("probe-a", 9001, "birth-a"), ("probe-b", 9002, "birth-b")];
+    {
+        let mut state = registry.inner.state.lock().unwrap();
+        for (id, pid, birth) in panes {
+            state.record.registry.panes.push(PaneInfo {
+                id: id.into(),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: Some(HarnessInfo {
+                    kind: HarnessKind::Omp,
+                    pid,
+                    birth: birth.into(),
+                    cwd: "/work".into(),
+                    managed: None,
+                    launch_selector: None,
+                    durable_integration: None,
+                    integration_resolved: false,
+                }),
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: fixture.home.clone(),
+                isolated_environment: true,
+            });
+        }
+    }
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(4);
+    let (release_tx, release_rx) = crossbeam_channel::unbounded::<()>();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: super::super::IntegrationProbeHook = {
+        let calls = Arc::clone(&calls);
+        let release_rx = Mutex::new(release_rx);
+        Arc::new(move |probe: &IntegrationProbe| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if probe.key.birth == "birth-a" {
+                entered_tx.send(probe.key.pid).unwrap();
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Some(false)
+            } else {
+                Some(true)
+            }
+        })
+    };
+    *registry.inner.integration_probe_hook.lock().unwrap() = Some(hook);
+
+    let a = || {
+        registry.observe_launch(
+            "probe-a",
+            HarnessKind::Omp,
+            9001,
+            "birth-a",
+            Some(Path::new("/work")),
+            true,
+        )
+    };
+    assert!(!a().2);
+    assert_eq!(
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        9001,
+        "stalled probe was not admitted to a worker"
+    );
+    // Repeated observations of the pending launch deduplicate probe work.
+    assert!(!a().2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let b = || {
+        registry.observe_launch(
+            "probe-b",
+            HarnessKind::Omp,
+            9002,
+            "birth-b",
+            Some(Path::new("/work")),
+            true,
+        )
+    };
+    assert!(!b().2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = registry.inner.integration_observations.lock().unwrap();
+        if state
+            .get(&IntegrationKey {
+                pane_id: "probe-b".into(),
+                kind: "omp",
+                pid: 9002,
+                birth: "birth-b".into(),
+            })
+            .is_some_and(|entry| !entry.pending)
+        {
+            break;
+        }
+        drop(state);
+        assert!(
+            Instant::now() < deadline,
+            "later probe was blocked by stalled lookup"
+        );
+        thread::yield_now();
+    }
+    let (_, durable, resolved) = b();
+    assert_eq!((durable, resolved), (Some(true), true));
+
+    // A probe that exceeds its publication wait falls back to unknown, then keeps its late result.
+    {
+        let mut state = registry.inner.integration_observations.lock().unwrap();
+        let entry = state
+            .get_mut(&IntegrationKey {
+                pane_id: "probe-a".into(),
+                kind: "omp",
+                pid: 9001,
+                birth: "birth-a".into(),
+            })
+            .unwrap();
+        entry.started_at = Instant::now()
+            .checked_sub(super::super::INTEGRATION_PROBE_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
+    }
+    assert!(a().2, "stalled probe must not suppress the hint forever");
+    assert_eq!(a().1, None);
+    // A replacement launch in the same pane owns a separate key and verdict.
+    let replacement = || {
+        registry.observe_launch(
+            "probe-a",
+            HarnessKind::Omp,
+            9003,
+            "birth-a-replacement",
+            Some(Path::new("/work")),
+            true,
+        )
+    };
+    assert!(!replacement().2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = registry.inner.integration_observations.lock().unwrap();
+        if state
+            .get(&IntegrationKey {
+                pane_id: "probe-a".into(),
+                kind: "omp",
+                pid: 9003,
+                birth: "birth-a-replacement".into(),
+            })
+            .is_some_and(|entry| !entry.pending)
+        {
+            break;
+        }
+        drop(state);
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let (_, replacement_durable, replacement_resolved) = replacement();
+    assert_eq!(
+        (replacement_durable, replacement_resolved),
+        (Some(true), true)
+    );
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = registry.inner.integration_observations.lock().unwrap();
+        if state
+            .get(&IntegrationKey {
+                pane_id: "probe-a".into(),
+                kind: "omp",
+                pid: 9001,
+                birth: "birth-a".into(),
+            })
+            .is_some_and(|entry| !entry.pending)
+        {
+            break;
+        }
+        drop(state);
+        assert!(Instant::now() < deadline, "late probe result was lost");
+        thread::yield_now();
+    }
+    let (_, durable, resolved) = a();
+    assert_eq!((durable, resolved), (Some(false), true));
+    let (_, durable, resolved) = replacement();
+    assert_eq!(
+        (durable, resolved),
+        (Some(true), true),
+        "retired launch result must not overwrite the replacement"
+    );
+}
+
+#[test]
+fn integration_probe_queue_capacity_falls_back_without_blocking_hints() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: super::super::IntegrationProbeHook = {
+        let gate = Arc::clone(&gate);
+        let calls = Arc::clone(&calls);
+        Arc::new(move |_probe: &IntegrationProbe| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, ready) = &*gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = ready.wait(open).unwrap();
+            }
+            Some(true)
+        })
+    };
+    *registry.inner.integration_probe_hook.lock().unwrap() = Some(hook);
+    let total = super::super::INTEGRATION_WORKERS + super::super::INTEGRATION_QUEUE + 8;
+    {
+        let mut state = registry.inner.state.lock().unwrap();
+        for index in 0..total {
+            state.record.registry.panes.push(PaneInfo {
+                id: format!("queued-{index}"),
+                workspace_id: None,
+                window_id: None,
+                title: "shell".into(),
+                status: PaneStatus::Running,
+                exit_code: None,
+                cwd: "/work".into(),
+                foreground_cwd: Some("/work".into()),
+                harness: None,
+                harness_status: None,
+                harness_status_changed_at_ms: None,
+                project: None,
+                home: fixture.home.clone(),
+                isolated_environment: true,
+            });
+        }
+    }
+    let mut accepted = 0;
+    let mut fallback = 0;
+    let mut rejected = None;
+    for index in 0..total {
+        let (_, _, resolved) = registry.observe_launch(
+            &format!("queued-{index}"),
+            HarnessKind::Claude,
+            10_000 + index as u32,
+            &format!("queued-birth-{index}"),
+            Some(Path::new("/work")),
+            true,
+        );
+        if resolved {
+            fallback += 1;
+            if rejected.is_none() {
+                rejected = Some(index);
+            }
+        } else {
+            accepted += 1;
+        }
+    }
+    assert!(
+        fallback > 0,
+        "saturating the bounded probe queue must fall back to run-only hints"
+    );
+    assert!(accepted <= super::super::INTEGRATION_WORKERS + super::super::INTEGRATION_QUEUE);
+    let (lock, ready) = &*gate;
+    *lock.lock().unwrap() = true;
+    ready.notify_all();
+    // Release blocked workers before the temporary fixture drops.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = registry.inner.integration_observations.lock().unwrap();
+        if state.values().all(|entry| !entry.pending) {
+            break;
+        }
+        drop(state);
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let index = rejected.expect("saturated queue must reject one probe");
+    let (_, durable, resolved) = registry.observe_launch(
+        &format!("queued-{index}"),
+        HarnessKind::Claude,
+        10_000 + index as u32,
+        &format!("queued-birth-{index}"),
+        Some(Path::new("/work")),
+        true,
+    );
+    assert!(
+        (durable, resolved) == (None, true),
+        "a saturated fallback must stay resolved run-only instead of reverting to pending"
+    );
+}
+
+#[test]
+fn stalled_probe_publication_is_monotonic_and_applies_late_result() {
+    use std::sync::{Arc, Mutex, atomic::Ordering};
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    registry
+        .configure_harnesses(&fixture.socket, &std::env::current_exe().unwrap())
+        .unwrap();
+    registry
+        .inner
+        .observer_started
+        .store(true, Ordering::Release);
+    let binary_dir = fixture.home.join("recognized-partial");
+    fs::create_dir_all(&binary_dir).unwrap();
+    fs::set_permissions(&binary_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = binary_dir.join("claude");
+    fs::copy("/bin/sh", &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::unbounded::<()>();
+    let hook: super::super::IntegrationProbeHook = {
+        let release_rx = Mutex::new(release_rx);
+        Arc::new(move |_probe: &IntegrationProbe| {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            Some(false)
+        })
+    };
+    *registry.inner.integration_probe_hook.lock().unwrap() = Some(hook);
+    let pane_id = registry
+        .request(Request::new(Operation::PaneSpawn {
+            workspace_id: None,
+            window_id: None,
+            expected_revision: None,
+            panes: vec![PaneSpawnEntry {
+                reference: "pane".into(),
+                spec: PaneSpawnSpec {
+                    argv: vec![
+                        binary.to_str().unwrap().into(),
+                        "-c".into(),
+                        "printf ready > \"$HOME/partial-ready\"; IFS= read -r hold".into(),
+                    ],
+                    cwd: fixture.home.clone(),
+                    home: fixture.home.clone(),
+                    title: None,
+                    isolated_environment: true,
+                    size: Size {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            }],
+            layout: None,
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap()["pane_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    await_file(&fixture.home.join("partial-ready"));
+    let harness = |registry: &Registry| {
+        registry
+            .snapshot()
+            .unwrap()
+            .panes
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .and_then(|pane| pane.harness)
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        registry.observe_processes();
+        if harness(registry).kind == HarnessKind::Claude {
+            break;
+        }
+        assert!(Instant::now() < deadline, "recognition was not published");
+        thread::yield_now();
+    }
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pending = harness(registry);
+    assert!(!pending.integration_resolved);
+    let key = IntegrationKey {
+        pane_id: pane_id.clone(),
+        kind: "claude",
+        pid: pending.pid,
+        birth: pending.birth.clone(),
+    };
+    {
+        let mut state = registry.inner.integration_observations.lock().unwrap();
+        let entry = state.get_mut(&key).unwrap();
+        entry.started_at = Instant::now()
+            .checked_sub(super::super::INTEGRATION_PROBE_TIMEOUT + Duration::from_secs(1))
+            .unwrap();
+    }
+    registry.observe_processes();
+    let fallback = harness(registry);
+    assert!(
+        fallback.integration_resolved,
+        "timed-out probe must publish run-only guidance"
+    );
+    assert_eq!(fallback.durable_integration, None);
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = registry.inner.integration_observations.lock().unwrap();
+        if state.get(&key).is_some_and(|entry| !entry.pending) {
+            break;
+        }
+        drop(state);
+        assert!(Instant::now() < deadline, "late result was not stored");
+        thread::yield_now();
+    }
+    registry.observe_processes();
+    let late = harness(registry);
+    assert!(late.integration_resolved);
+    assert_eq!(late.durable_integration, Some(false));
+    assert_eq!(late.launch_selector.as_deref(), Some("claude"));
+}
