@@ -241,6 +241,20 @@ and a Kotlin-compatible D8 compiler, before caching them under
 
 ### Emulator exercise
 
+Verify the standalone Android external-link policy on the host JDK with:
+
+```sh
+(
+  classes=$(mktemp -d)
+  trap 'rm -rf -- "$classes"' EXIT
+  nix develop .#mobile-android -c bash -eu -c '
+    javac --release 8 -d "$1" gui/android/java/dev/bkpr/android/ExternalLinkPolicy.java \
+      gui/android/tests/dev/bkpr/android/ExternalLinkPolicyTest.java
+    java -cp "$1" dev.bkpr.android.ExternalLinkPolicyTest
+  ' _ "$classes"
+)
+```
+
 The connected exercise in `../transport-smoke/run.py` owns its private daemon, OpenSSH and disposable emulator package. Use its local receipts to verify runtime behavior; a successful ARM64 CI build only verifies packaging.
 
 The connected emulator exercise seeds 65 posts in `#desk`, opens the latest history, loads older posts and checks the daemon’s unread position independently. It also checks that chat does not attach a terminal and that restoring an enabled remote does not reopen a backgrounded pane.

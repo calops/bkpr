@@ -154,6 +154,29 @@ public final class BkprActivity extends NativeActivity {
 
     native void attachmentPicked(long owner, long request, String path, String name, String mime, String error);
 
+    private void openExternalLink(String url) {
+        runOnUiThread(() -> {
+            String target = ExternalLinkPolicy.externalLink(url);
+            if (target == null) {
+                notice("Unsupported link.");
+                return;
+            }
+            if (!resumed || !hasWindowFocus() || isDestroyed()) {
+                notice("Links can only be opened while Bkpr is active.");
+                return;
+            }
+            Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(target))
+                    .addCategory(Intent.CATEGORY_BROWSABLE);
+            try {
+                startActivity(open);
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                notice("No browser can open this link.");
+            } catch (RuntimeException unavailable) {
+                notice("Could not open this link.");
+            }
+        });
+    }
+
     private void configureDownloads(boolean useDefault) {
         runOnUiThread(() -> {
             if (!resumed || !hasWindowFocus() || isDestroyed()) {

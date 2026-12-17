@@ -314,6 +314,7 @@ export component AppWindow inherits PhoneWindow {
     in property <bool> platform-back;
     native-back-enabled: root.platform-back;
     out property <bool> handle-back: root.can-handle-back;
+    callback open-link(string, string);
     callback back-availability-changed(bool);
     changed handle-back => { root.back-availability-changed(root.handle-back); }
     public function back-started(edge: int) { root.start-back-gesture(); }
@@ -428,7 +429,7 @@ export component AppWindow inherits PhoneWindow {
             projects: [root.mux-project, root.browser-project],
             desk: [
                 { author: "You", own: true, body: "What did the project scan find?" },
-                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The browser preview is in kittybrowser.\n\n| Worktree | Current branch | Verification evidence | Checks |\n| :--- | :--- | :--- | ---: |\n| `bkpr` | `feat/mobile-design` | Android foreground and channel history | 12 |\n| `bkpr-review` | `main` | Native workspace and pane lifecycle | 8 |" },
+                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The [browser preview](https://example.test/mobile-preview) is in kittybrowser.\n\n| Worktree | Current branch | Verification evidence | Checks |\n| :--- | :--- | :--- | ---: |\n| `bkpr` | `feat/mobile-design` | Android foreground and channel history | 12 |\n| `bkpr-review` | `main` | Native workspace and pane lifecycle | 8 |" },
             ],
             team: [{ author: "Native review", body: "I’ll check the pane lifecycle while you try the mobile layout." }],
             panes: [
@@ -763,6 +764,7 @@ export component AppWindow inherits PhoneWindow {
                     return { text: text, accepted: true };
                 }
                 post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
+                open-link(url) => { root.open-link("", url); }
                 attach => { root.attach-sample(root.selected-workspace, root.channel); }
                 clear-attachment => { root.clear-attachment(root.selected-workspace, root.channel); }
             }
@@ -880,6 +882,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> platform-back;
     native-back-enabled: root.platform-back;
     out property <bool> handle-back: root.can-handle-back;
+    callback open-link(string, string);
     callback back-availability-changed(bool);
     changed handle-back => { root.back-availability-changed(root.handle-back); }
     public function back-started(edge: int) { root.start-back-gesture(); }
@@ -1376,7 +1379,7 @@ export component ForegroundPane inherits PhoneWindow {
         connected-chat := WorkspaceChat {
             width: parent.width; height: parent.height;
             active: root.reading-chat && root.can-connect;
-            input-enabled: !root.viewer-blocking;
+            input-enabled: !root.viewer-blocking && !root.backend-prompt-open;
             images-enabled: !root.viewer-blocking;
             back-openness: root.back-openness(BackPage.channels);
             navigation-duration: root.back-duration(BackPage.channels);
@@ -1404,6 +1407,7 @@ export component ForegroundPane inherits PhoneWindow {
             export-supported: root.attachment-export-supported;
             save-attachment(post, id) => { root.save-attachment(root.chat-channel-id, post, id); }
             preview-attachment(post, id) => { root.preview-attachment(root.chat-channel-id, post, id); }
+            open-link(url) => { root.open-link(root.chat-channel-id, url); }
             open-image(post, id) => { root.open-chat-image(root.chat-channel-id, post, id); }
             image-visible(post, id, full, occurrence, visit, visible) => {
                 root.chat-image-visible(root.chat-channel-id, post, id, full, occurrence, visit, visible);

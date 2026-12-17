@@ -14,6 +14,7 @@ crate-type = ["rlib", "cdylib"]
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 web-time = "1"
+url = "2"
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "std"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

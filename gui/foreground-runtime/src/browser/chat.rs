@@ -754,6 +754,12 @@ impl PaneBrowser {
             }
         });
         let weak = Rc::downgrade(owner);
+        owner.view.on_open_link(move |channel, url| {
+            if let Some(owner) = weak.upgrade() {
+                owner.open_external_link(&channel, &url);
+            }
+        });
+        let weak = Rc::downgrade(owner);
         owner.view.on_save_attachment(move |channel, post, id| {
             if let Some(owner) = weak.upgrade()
                 && owner.is_channel(&channel)
@@ -1884,7 +1890,7 @@ impl PaneBrowser {
         }
     }
 
-    fn is_channel(&self, id: &str) -> bool {
+    pub(super) fn is_channel(&self, id: &str) -> bool {
         self.view.get_can_connect() && self.is_presented_channel(id)
     }
 
@@ -3008,6 +3014,51 @@ mod tests {
             "Saving files is not available on this device."
         );
         assert!(owner.view.get_chat_live());
+    }
+
+    #[test]
+    fn external_links_validate_and_open_only_from_the_presented_channel() {
+        let (owner, _) = selected_chat();
+        let opened = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let capture = opened.clone();
+        owner.configure_external_links(move |url| {
+            capture.borrow_mut().push(url.to_owned());
+            Ok(())
+        });
+        owner.view.invoke_open_link(
+            "desk".into(),
+            "https://example.test/checks/303?view=1".into(),
+        );
+        assert_eq!(
+            opened.borrow().as_slice(),
+            ["https://example.test/checks/303?view=1"]
+        );
+        owner
+            .view
+            .invoke_open_link("team".into(), "https://example.test/other".into());
+        for target in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "content://com.example/file",
+            "mailto:someone@example.test",
+            "bkpr-inline:export-post:0",
+            "https://example.test/a\nb",
+            "https:///missing-host",
+        ] {
+            owner.view.invoke_open_link("desk".into(), target.into());
+        }
+        assert_eq!(
+            opened.borrow().as_slice(),
+            ["https://example.test/checks/303?view=1"]
+        );
+        owner.view.set_backend_prompt_open(true);
+        owner
+            .view
+            .invoke_open_link("desk".into(), "https://example.test/prompt".into());
+        assert_eq!(
+            opened.borrow().as_slice(),
+            ["https://example.test/checks/303?view=1"]
+        );
     }
 
     #[test]

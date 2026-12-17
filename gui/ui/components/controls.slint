@@ -119,6 +119,7 @@ export component Panel inherits Rectangle {
 export component GlassSurface inherits Rectangle {
     in property <color> tint: Theme.canvas;
     in property <float> focus-rim-opacity: 0;
+    in property <bool> tap-barrier: true;
 
     border-radius: self.height / 2;
     backdrop-blur: 8px;
@@ -132,6 +133,7 @@ export component GlassSurface inherits Rectangle {
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 9px;
 
+    TouchArea { enabled: root.tap-barrier; width: parent.width; height: parent.height; }
     @children
 }
 

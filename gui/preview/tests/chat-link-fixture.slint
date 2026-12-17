@@ -1,0 +1,30 @@
+import { WorkspaceChat, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatAttachment, ChatPreview, ChannelChoice, ChatIntent } from "../../ui/components/workspace-chat.slint";
+import { ChatTableRow, ChatTableCell, ChatTableAlignment } from "../../ui/components/markdown-table.slint";
+export { ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatAttachment, ChatPreview, ChannelChoice, ChatIntent }
+export { ChatTableRow, ChatTableCell, ChatTableAlignment }
+
+export component ChatLinkFixture inherits Window {
+    in property <[ChatPage]> history;
+    in property <bool> active: true;
+    in-out property <bool> channels-open;
+    callback open-link(string);
+    callback preview-attachment(string, string);
+    callback back();
+    preferred-width: 420px;
+    preferred-height: 560px;
+    chat := WorkspaceChat {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        active: root.active;
+        input-enabled: true;
+        connected: true;
+        live: true;
+        channel: 0;
+        channels-open <=> root.channels-open;
+        channel-id: "desk";
+        channels: [{ id: "desk", label: "#desk" }];
+        history: root.history;
+        open-link(url) => { root.open-link(url); }
+        preview-attachment(post, id) => { root.preview-attachment(post, id); }
+        back => { root.back(); }
+    }
+}
