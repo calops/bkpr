@@ -27,7 +27,7 @@ const MAX_COLORS: usize = 32;
 const MAX_IMAGES: usize = 64;
 const MAX_ASSETS: usize = 8;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DECORATIONS: usize = 24;
+const MAX_DECORATIONS: usize = 28;
 const MAX_DECORATION_CACHE: usize = MAX_DECORATIONS;
 const MAX_DECORATION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RETAINED_DECORATION_BYTES: usize = 1024 * 1024;
@@ -501,8 +501,14 @@ impl SvgGraphics {
 
     /// Retain matching-cell material sources without adding placements.
     /// Inactive variants are admitted while total frame image bytes stay within
-    /// 1 MiB; the renderer uploads them only when placed.
-    pub fn retain_decoration_sources(&self, frame: &mut Frame, styles: &[DecorationStyle]) {
+    /// 1 MiB and total frame images stay at most `max_images`; the renderer
+    /// uploads them only when placed.
+    pub fn retain_decoration_sources(
+        &self,
+        frame: &mut Frame,
+        styles: &[DecorationStyle],
+        max_images: usize,
+    ) {
         let Some(config) = &self.config else {
             return;
         };
@@ -510,12 +516,21 @@ impl SvgGraphics {
             return;
         }
         let mut bytes: usize = frame.images.iter().map(|image| image.pixels.len()).sum();
-        for material in &self.decorations {
-            if styles.contains(&material.style)
-                && !frame
-                    .images
-                    .iter()
-                    .any(|image| image.key() == material.image.key())
+        for style in styles {
+            if frame.images.len() >= max_images {
+                break;
+            }
+            let Some(material) = self
+                .decorations
+                .iter()
+                .find(|material| material.style == *style)
+            else {
+                continue;
+            };
+            if !frame
+                .images
+                .iter()
+                .any(|image| image.key() == material.image.key())
                 && bytes.saturating_add(material.image.pixels.len())
                     <= MAX_RETAINED_DECORATION_BYTES
             {
@@ -1758,6 +1773,10 @@ mod tests {
             background: [30; 3],
             surface: [20; 3],
             foreground: [200; 3],
+            mark: None,
+            mark_width_milli: 0,
+            mark_frame_px: None,
+            transparent_left_gutter: false,
             inset_px: [5, 5],
             outset_px: [0, 0],
             radius_px: 10,
@@ -1769,6 +1788,30 @@ mod tests {
             lip_shade_milli: 240,
         }
     }
+    #[test]
+    fn retention_follows_requested_style_priority() {
+        let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
+        let host = host();
+        let size = size(10);
+        let first = DecorationStyle {
+            surface: [40; 3],
+            ..material()
+        };
+        let second = DecorationStyle {
+            surface: [50; 3],
+            ..material()
+        };
+        graphics.prepare_with_decorations(&host, size, &[], &[first, second]);
+        prepared(&mut graphics);
+        let first_key = graphics.decoration_key(first).unwrap();
+        let second_key = graphics.decoration_key(second).unwrap();
+        let mut frame = crate::blank(size);
+        graphics.retain_decoration_sources(&mut frame, &[second, first], 1);
+        assert_eq!(frame.images.len(), 1);
+        assert_eq!(frame.images[0].key(), second_key);
+        assert_ne!(second_key, first_key);
+    }
+
     #[test]
     fn changed_requests_keep_exact_published_icons_and_contours_until_missing_variants_are_ready() {
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();

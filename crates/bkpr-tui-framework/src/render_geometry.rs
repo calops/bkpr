@@ -3,7 +3,7 @@ use super::*;
 const MAX_RASTER_WORKING_BYTES: usize = 128 * 1024 * 1024;
 // Tagged Kitty 0.49.2 rejects uploaded image dimensions above 10000. Larger
 // visible projections are represented by bounded, phase-preserving tiles.
-const MAX_TILE_DIMENSION: u32 = 10000;
+pub(super) const MAX_TILE_DIMENSION: u32 = 10000;
 pub(crate) const MAX_IMAGES: usize = 1024;
 pub(crate) const MAX_PLACEMENTS: usize = 4096;
 
@@ -34,7 +34,7 @@ pub(super) struct DerivedKey {
     pub visible: Rect,
 }
 /// A viewport-clipped image placement ready for physical terminal encoding.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Projection {
     /// Canonical or compositor-aliased image generation.
     pub image: ImageKey,

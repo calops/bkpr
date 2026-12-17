@@ -258,6 +258,92 @@ fn virtual_image_rows_get_unique_physical_placement_ids_and_resources_are_cached
     assert!(cleared.placements.is_empty());
     assert!(cleared.images.is_empty());
 }
+#[test]
+fn changing_one_placement_only_retires_that_placement() {
+    let mut frame = frame();
+    for (id, pixels) in [
+        (1, [255, 0, 0, 255]),
+        (2, [0, 255, 0, 255]),
+        (3, [0, 0, 255, 255]),
+    ] {
+        frame.images.push(Arc::new(Image {
+            id,
+            generation: 1,
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgba,
+            pixels: pixels.to_vec(),
+            source: None,
+        }));
+    }
+    for (placement_id, image_id, col) in [(1, 1, 0), (2, 2, 1)] {
+        frame.placements.push(Placement {
+            image_id,
+            generation: 1,
+            placement_id,
+            col,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 8,
+            height: 16,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::BelowText,
+            z: 0,
+        });
+    }
+    let host = ColorProbe::default();
+    let mut graphics = GraphicsState::new(1000);
+    let mut terminal = Terminal::new(frame.size).unwrap();
+    let mut first = Vec::new();
+    draw(
+        &mut first,
+        &frame,
+        frame.size,
+        "proof",
+        &host,
+        &mut graphics,
+    )
+    .unwrap();
+    terminal.feed(&first).unwrap();
+    let text = String::from_utf8_lossy(&first);
+    let physical_id = |pid: &str| -> u32 {
+        text.split("\x1b_Ga=p,i=")
+            .skip(1)
+            .find_map(|chunk| {
+                let (id, rest) = chunk.split_once(",p=")?;
+                let (found, _) = rest.split_once(',')?;
+                (found == pid).then(|| id.parse().unwrap())
+            })
+            .unwrap()
+    };
+    let first_id = physical_id("1");
+    let second_id = physical_id("2");
+    frame.placements[1].image_id = 3;
+    let mut second = Vec::new();
+    draw(
+        &mut second,
+        &frame,
+        frame.size,
+        "proof",
+        &host,
+        &mut graphics,
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&second);
+    assert!(text.contains(&format!("\x1b_Ga=d,d=i,i={second_id},p=2,q=2\x1b\\")));
+    assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={first_id},p=1,q=2\x1b\\")));
+    assert!(!text.contains(&format!("\x1b_Ga=d,d=i,i={first_id},q=2\x1b\\")));
+    assert!(!text.contains(&format!("\x1b_Ga=p,i={first_id},p=1,")));
+    assert!(text.contains(",p=2,"));
+    terminal.feed(&second).unwrap();
+    let snapshot = terminal.snapshot().unwrap();
+    assert_eq!(snapshot.placements.len(), 2);
+}
+
 fn consent() -> Consent {
     Consent {
         id: "request-one".into(),

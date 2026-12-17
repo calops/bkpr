@@ -34,8 +34,10 @@ use std::sync::Arc;
 pub enum DecorationKind {
     /// Inward shadow with an opaque exterior and cell gutter.
     Recessed,
-    /// Recessed material with a transparent left gutter outside the bevel.
-    RecessedTransparentLeftGutter,
+    /// Transparent overlay with an opaque mark rim along the contour.
+    RecessedRim,
+    /// Transparent overlay with opaque corner brackets near the four corners.
+    CornerBrackets,
     /// Recess with a known opening fill, composited above backgrounds but below glyphs.
     RecessedOpaqueOpening,
     /// Exterior shadow with a transparent interior.
@@ -73,6 +75,17 @@ pub struct DecorationStyle {
     pub surface: [u8; 3],
     /// RGB highlight reference.
     pub foreground: [u8; 3],
+    /// RGB ink for `RecessedRim` and `CornerBrackets` mark overlays. Other
+    /// kinds and `None` leave the frame unchanged.
+    pub mark: Option<[u8; 3]>,
+    /// Mark stroke width in thousandths of a pixel.
+    pub mark_width_milli: u32,
+    /// When present, marks are painted only inside a frame band of
+    /// `[horizontal, vertical]` pixels from the relevant pane edges, keeping
+    /// native content pixels clear.
+    pub mark_frame_px: Option<[u32; 2]>,
+    /// Leave the outer left gutter transparent for sidebar-adjacent panes.
+    pub transparent_left_gutter: bool,
     /// Inward distance from each atlas tile's outer edge to the contour, in pixels.
     pub inset_px: [u32; 2],
     /// Output padding around the supplied logical rectangle, in physical pixels.
@@ -255,6 +268,11 @@ impl PreparedDecoration {
         let mut fragments = [[0_u32; 8]; 64];
         let mut count = 0;
         for (index, (x, y, sx, sy, width, height)) in parts.into_iter().enumerate() {
+            if matches!(self.style.kind, DecorationKind::CornerBrackets)
+                && matches!(index, 1 | 3 | 4 | 6)
+            {
+                continue;
+            }
             if index == 8 && !self.style.kind.fills_center() {
                 break;
             }
@@ -399,10 +417,17 @@ pub(crate) fn atlas_size(style: DecorationStyle, cell: [u32; 2]) -> Option<[u32;
         return None;
     }
     let sigma = f64::from(style.sigma_milli) / 1000.0;
-    let support = if matches!(
+    let marks = matches!(
         style.kind,
-        DecorationKind::ButtonRaised | DecorationKind::ButtonPressed | DecorationKind::FlatSurface
-    ) {
+        DecorationKind::RecessedRim | DecorationKind::CornerBrackets
+    );
+    let support = if marks
+        || matches!(
+            style.kind,
+            DecorationKind::ButtonRaised
+                | DecorationKind::ButtonPressed
+                | DecorationKind::FlatSurface
+        ) {
         0.0
     } else {
         5.0 * sigma
@@ -410,8 +435,11 @@ pub(crate) fn atlas_size(style: DecorationStyle, cell: [u32; 2]) -> Option<[u32;
     let axis = |index: usize| {
         let extent = f64::from(style.inset_px[index])
             + f64::from(style.radius_px)
-            + f64::from(style.offset_milli[index]).abs() / 1000.0
-            + support
+            + if marks {
+                0.0
+            } else {
+                f64::from(style.offset_milli[index]).abs() / 1000.0 + support
+            }
             + 1.0;
         if extent > f64::from(u32::MAX / 3) {
             return None;
@@ -546,18 +574,58 @@ impl Material {
         })
     }
 
+    fn mark(&self, tile: usize, lx: f64, ly: f64, distance: f64) -> Option<[f64; 4]> {
+        if distance >= 0.0 {
+            return None;
+        }
+        let mark = self.style.mark?;
+        let width = f64::from(self.style.mark_width_milli) / 1000.0;
+        if width <= 0.0 || distance <= -width {
+            return None;
+        }
+        let bracketed = match self.style.kind {
+            DecorationKind::RecessedRim => true,
+            DecorationKind::CornerBrackets => matches!(tile, 0 | 2 | 5 | 7),
+            _ => false,
+        };
+        if !bracketed || !self.in_mark_frame(tile, lx, ly) {
+            return None;
+        }
+        Some([
+            f64::from(mark[0]),
+            f64::from(mark[1]),
+            f64::from(mark[2]),
+            255.0,
+        ])
+    }
+    fn in_mark_frame(&self, tile: usize, lx: f64, ly: f64) -> bool {
+        let Some([band_x, band_y]) = self.style.mark_frame_px else {
+            return true;
+        };
+        let horizontal = matches!(tile, 0 | 1 | 2 | 5 | 6 | 7).then_some(ly);
+        let vertical = matches!(tile, 0 | 2 | 3 | 4 | 5 | 7).then_some(lx);
+        horizontal.is_some_and(|edge| edge < f64::from(band_y))
+            || vertical.is_some_and(|edge| edge < f64::from(band_x))
+    }
     fn sample(&self, tile: usize, x: f64, y: f64) -> [f64; 4] {
         let distance = self.distance(tile, x, y);
         let (lx, ly) = self.local(tile, x, y);
+        if matches!(
+            self.style.kind,
+            DecorationKind::RecessedRim | DecorationKind::CornerBrackets
+        ) {
+            return self.mark(tile, lx, ly, distance).unwrap_or([0.0; 4]);
+        }
         let gutter = match tile {
             1 | 6 => ly < f64::from(self.cell[1]),
             3 | 4 => lx < f64::from(self.cell[0]),
             _ => lx < f64::from(self.cell[0]) || ly < f64::from(self.cell[1]),
         };
         let opacity = f64::from(self.style.shadow_opacity_milli) / 1000.0;
-        if self.style.kind == DecorationKind::RecessedTransparentLeftGutter
+        let gutter_width = f64::from(self.style.lip_width_milli) / 1000.0;
+        if self.style.transparent_left_gutter
             && (tile == 3 || matches!(tile, 0 | 5) && lx < f64::from(self.cell[0]))
-            && distance < -f64::from(self.style.lip_width_milli) / 1000.0
+            && distance < -gutter_width
         {
             return [0.0; 4];
         }
@@ -594,7 +662,6 @@ impl Material {
                 }
             }
             DecorationKind::Recessed
-            | DecorationKind::RecessedTransparentLeftGutter
             | DecorationKind::RecessedOpaqueOpening
             | DecorationKind::RecessedField
                 if distance >= 0.0 =>
@@ -615,12 +682,13 @@ impl Material {
             // Rounded corners may reach into native content cells. Their
             // outside mask stays opaque, as in the source recessed material.
             DecorationKind::Recessed
-            | DecorationKind::RecessedTransparentLeftGutter
             | DecorationKind::RecessedOpaqueOpening
             | DecorationKind::RecessedField => {
                 let [r, g, b] = self.bevel(tile, x, y, distance);
                 [r, g, b, 255.0]
             }
+            // Mark overlays are handled above before any frame coverage.
+            DecorationKind::RecessedRim | DecorationKind::CornerBrackets => [0.0; 4],
         }
     }
 }
@@ -723,6 +791,10 @@ mod tests {
             background: [30; 3],
             surface: [20; 3],
             foreground: [200; 3],
+            mark: None,
+            mark_width_milli: 0,
+            mark_frame_px: None,
+            transparent_left_gutter: false,
             inset_px: [5, 5],
             radius_px: 10,
             sigma_milli: 3000,
@@ -739,7 +811,8 @@ mod tests {
     fn transparent_left_gutter_preserves_bevel_and_inner_shadow() {
         let normal = material();
         let transparent = DecorationStyle {
-            kind: DecorationKind::RecessedTransparentLeftGutter,
+            mark_width_milli: 4200,
+            transparent_left_gutter: true,
             ..normal
         };
         let cell = [10, 20];
@@ -790,6 +863,136 @@ mod tests {
     }
 
     #[test]
+    fn rim_and_corner_marks_paint_opaque_marks_in_the_frame_band() {
+        let base = material();
+        let mark = [12, 220, 44];
+        let cell = [10, 20];
+        let tile = |style: DecorationStyle| {
+            let [width, height] = atlas_size(style, cell).unwrap();
+            Material {
+                style,
+                cell,
+                tile: [width / 3, height / 3],
+            }
+        };
+        let rim = tile(DecorationStyle {
+            kind: DecorationKind::RecessedRim,
+            mark: Some(mark),
+            mark_width_milli: 1500,
+            ..base
+        });
+        assert_eq!(rim.sample(3, 4.5, 20.0), [12.0, 220.0, 44.0, 255.0]);
+        assert_eq!(rim.sample(3, 1.0, 20.0), [0.0; 4]);
+        assert_eq!(rim.sample(3, 8.0, 20.0), [0.0; 4]);
+        let brackets = tile(DecorationStyle {
+            kind: DecorationKind::CornerBrackets,
+            mark: Some(mark),
+            mark_width_milli: 1500,
+            ..base
+        });
+        assert_eq!(brackets.sample(0, 7.5, 7.5), [12.0, 220.0, 44.0, 255.0]);
+        let opposite = f64::from(brackets.tile[0]) - 7.5;
+        assert_eq!(
+            brackets.sample(2, opposite, 7.5),
+            [12.0, 220.0, 44.0, 255.0]
+        );
+        assert_eq!(brackets.sample(1, 4.5, 4.5), [0.0; 4]);
+        assert_eq!(brackets.sample(0, 8.0, 8.0), [0.0; 4]);
+        let unmarked = tile(DecorationStyle {
+            kind: DecorationKind::RecessedRim,
+            ..base
+        });
+        assert_eq!(unmarked.sample(3, 4.5, 20.0), [0.0; 4]);
+    }
+
+    #[test]
+    fn transparent_left_gutter_preserves_focus_and_hover_marks() {
+        let base = material();
+        let mark = [12, 220, 44];
+        for (kind, clear_tile, mark_tile) in [
+            (DecorationKind::RecessedRim, (3, 0.5, 20.0), (3, 4.5, 20.0)),
+            (
+                DecorationKind::CornerBrackets,
+                (0, 0.5, 20.0),
+                (0, 7.5, 7.5),
+            ),
+        ] {
+            let style = DecorationStyle {
+                kind,
+                mark: Some(mark),
+                mark_width_milli: 1500,
+                transparent_left_gutter: true,
+                ..base
+            };
+            let cell = [10, 20];
+            let [width, height] = atlas_size(style, cell).unwrap();
+            let material = Material {
+                style,
+                cell,
+                tile: [width / 3, height / 3],
+            };
+            let (tile, x, y) = clear_tile;
+            assert_eq!(material.sample(tile, x, y), [0.0; 4]);
+            let (tile, x, y) = mark_tile;
+            assert_eq!(material.sample(tile, x, y), [12.0, 220.0, 44.0, 255.0]);
+        }
+        let hover = DecorationStyle {
+            kind: DecorationKind::CornerBrackets,
+            mark: Some(mark),
+            mark_width_milli: 3000,
+            transparent_left_gutter: true,
+            inset_px: [9, 18],
+            ..base
+        };
+        let cell = [10, 20];
+        let [width, height] = atlas_size(hover, cell).unwrap();
+        let material = Material {
+            style: hover,
+            cell,
+            tile: [width / 3, height / 3],
+        };
+        assert_eq!(material.sample(3, 7.5, 20.0), [0.0; 4]);
+    }
+
+    #[test]
+    fn mark_overlays_stay_outside_the_native_content_band() {
+        let cell = [16, 16];
+        let style = DecorationStyle {
+            kind: DecorationKind::RecessedRim,
+            mark: Some([12, 220, 44]),
+            mark_width_milli: 4200,
+            mark_frame_px: Some([32, 16]),
+            inset_px: [16, 16],
+            radius_px: 24,
+            sigma_milli: 4800,
+            lip_width_milli: 2000,
+            ..material()
+        };
+        let [width, height] = atlas_size(style, cell).unwrap();
+        let tile = [width / 3, height / 3];
+        let material = Material { style, cell, tile };
+        let mut mark_pixels = 0;
+        let mut content_pixels = 0;
+        for y in 0..tile[1] {
+            for x in 0..tile[0] {
+                let pixel = material.sample(0, f64::from(x) + 0.5, f64::from(y) + 0.5);
+                if x < 32 && y < 16 && pixel[3] == 255.0 {
+                    mark_pixels += 1;
+                }
+                if x >= 32 && y >= 16 {
+                    content_pixels += 1;
+                    assert_eq!(
+                        pixel[3], 0.0,
+                        "mark overlay entered native content at {x},{y}"
+                    );
+                }
+            }
+        }
+        assert!(mark_pixels > 0);
+        assert!(content_pixels > 0);
+    }
+
+    #[test]
     fn opaque_opening_keeps_child_color_beyond_the_cell_gutter() {
         let style = DecorationStyle {
             kind: DecorationKind::RecessedOpaqueOpening,
@@ -811,7 +1014,7 @@ mod tests {
     #[test]
     fn stretched_edges_do_not_filter_neighboring_corner_tiles() {
         let transparent = DecorationStyle {
-            kind: DecorationKind::RecessedTransparentLeftGutter,
+            transparent_left_gutter: true,
             ..material()
         };
         let raised = DecorationStyle {

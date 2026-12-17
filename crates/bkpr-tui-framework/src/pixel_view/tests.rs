@@ -310,3 +310,52 @@ fn global_credits_keep_wide_damage_and_rebuild_before_publishing_over_budget() {
     transports.retain(PreparedTransport::is_live);
     assert!(charged(&view, &transports) <= 2 * pixels.len());
 }
+
+#[test]
+fn retained_budget_covers_stock_and_current_tiles() {
+    let fit = Fit::new(
+        (256, 128),
+        Size {
+            cols: 64,
+            rows: 16,
+            cell_width: 16,
+            cell_height: 16,
+        },
+    )
+    .unwrap();
+    let (columns, rows) = fit.tile_grid();
+    let tiles = usize::try_from(u64::from(columns) * u64::from(rows)).unwrap();
+    assert!(tiles > 0);
+    let mut view = View::new(fit);
+    assert_eq!(view.retained_budget(), (tiles, tiles));
+    let extra = tiles + 2;
+    for id in 1..=extra {
+        view.frame.images.push(Arc::new(Image {
+            id: id as u32,
+            generation: 1,
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgba,
+            pixels: vec![0, 0, 0, 255],
+            source: None,
+        }));
+        view.frame.placements.push(Placement {
+            image_id: id as u32,
+            generation: 1,
+            placement_id: id as u32,
+            col: 0,
+            row: 0,
+            offset_x: 0,
+            offset_y: 0,
+            width: 1,
+            height: 1,
+            source_x: 0,
+            source_y: 0,
+            source_width: 1,
+            source_height: 1,
+            layer: ImageLayer::BelowText,
+            z: -1,
+        });
+    }
+    assert_eq!(view.retained_budget(), (extra, extra));
+}
