@@ -326,7 +326,7 @@ mod tests {
                 run.source
                     .as_ref()
                     .is_some_and(|range| &source[range.clone()] == run.text)
-                    && !run.style.heading
+                    && !run.style.label
             })
             .map(|run| run.text)
             .collect();

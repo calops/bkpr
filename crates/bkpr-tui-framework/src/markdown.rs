@@ -15,10 +15,22 @@ pub use illustration::{Illustration, IllustrationBlock, IllustrationImage};
 mod code;
 pub use code::Token as CodeToken;
 
+/// Authored emphasis eligible for a dedicated Markdown ink.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Emphasis {
+    /// No authored strong emphasis or heading.
+    #[default]
+    None,
+    /// Authored strong emphasis outside a heading.
+    Strong,
+    /// An authored heading, including strong text nested in it.
+    Heading,
+}
+
 /// Semantic flags that a caller can project into its own theme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
-    /// Strong emphasis or a heading.
+    /// Bold typography, including generated labels.
     pub bold: bool,
     /// Inline emphasis.
     pub italic: bool,
@@ -28,8 +40,10 @@ pub struct Style {
     pub fenced_code: bool,
     /// Optional worker-parsed code token, independent of the current palette.
     pub code_token: Option<CodeToken>,
-    /// A heading or table column label.
-    pub heading: bool,
+    /// Authored emphasis, separate from bold typography on generated labels.
+    pub emphasis: Emphasis,
+    /// A code language label or table column label.
+    pub label: bool,
     /// A generated layout marker, including structural list/quote prefixes.
     pub marker: bool,
     /// A generated table edge or rule, using the shared border ink.
@@ -870,7 +884,7 @@ struct Builder<'a> {
     next_omitted: usize,
     open: Option<Line>,
     block_gap: bool,
-    bold: usize,
+    strong: usize,
     italic: usize,
     headings: usize,
     quotes: usize,
@@ -926,11 +940,8 @@ impl<'a> Builder<'a> {
 
     fn start(&mut self, tag: Tag<'a>, range: Range<usize>) {
         match tag {
-            Tag::Strong => self.bold += 1,
-            Tag::Heading { .. } => {
-                self.bold += 1;
-                self.headings += 1;
-            }
+            Tag::Strong => self.strong += 1,
+            Tag::Heading { .. } => self.headings += 1,
             Tag::Emphasis => self.italic += 1,
             Tag::BlockQuote(_) => {
                 self.finish_line(false);
@@ -1027,11 +1038,10 @@ impl<'a> Builder<'a> {
     fn end(&mut self, tag: TagEnd) {
         match tag {
             TagEnd::Heading(_) => {
-                self.bold -= 1;
                 self.headings -= 1;
                 self.end_block();
             }
-            TagEnd::Strong => self.bold -= 1,
+            TagEnd::Strong => self.strong -= 1,
             TagEnd::Emphasis => self.italic -= 1,
             TagEnd::BlockQuote(_) => {
                 self.end_block();
@@ -1162,14 +1172,19 @@ impl<'a> Builder<'a> {
     }
 
     fn style(&self, inline_code: bool) -> Style {
+        let emphasis = if self.headings != 0 {
+            Emphasis::Heading
+        } else if self.strong != 0 {
+            Emphasis::Strong
+        } else {
+            Emphasis::None
+        };
+        let label = self.code_header || self.table.as_ref().is_some_and(table::Builder::header);
         Style {
-            bold: self.code_header
-                || self.bold != 0
-                || self.table.as_ref().is_some_and(table::Builder::header),
+            bold: label || emphasis != Emphasis::None,
             italic: self.italic != 0,
-            heading: self.code_header
-                || self.headings != 0
-                || self.table.as_ref().is_some_and(table::Builder::header),
+            emphasis,
+            label,
             marker: false,
             border: false,
             inline_code,
@@ -1419,23 +1434,33 @@ pub fn paint_run(
     run: Run<'_>,
     ink: Option<crate::Role>,
 ) -> u16 {
+    use crate::Role;
+
     let style = run.style;
-    let role = ink.unwrap_or(if style.border {
-        crate::Role::Border
-    } else if style.marker {
-        crate::Role::Muted
-    } else if style.heading {
-        crate::Role::Accent
-    } else if style.link {
-        crate::Role::Info
-    } else if let Some(token) = style.code_token {
-        token.role()
-    } else if style.inline_code {
-        crate::Role::Secondary
-    } else if style.quote {
-        crate::Role::Muted
-    } else {
-        crate::Role::Base
+    let role = ink.unwrap_or_else(|| {
+        if style.border {
+            Role::Border
+        } else if style.marker {
+            Role::Muted
+        } else if (style.label || style.emphasis == Emphasis::Heading)
+            && (style.link || style.inline_code)
+        {
+            Role::Accent
+        } else if style.link {
+            Role::Info
+        } else if let Some(token) = style.code_token {
+            token.role()
+        } else if style.inline_code {
+            Role::Secondary
+        } else {
+            match style.emphasis {
+                Emphasis::Heading => Role::MarkdownHeading,
+                Emphasis::Strong => Role::MarkdownStrong,
+                Emphasis::None if style.label => Role::Accent,
+                Emphasis::None if style.quote => Role::Muted,
+                Emphasis::None => Role::Base,
+            }
+        }
     });
     let background = frame
         .rows
@@ -1515,6 +1540,7 @@ mod tests {
                 "équipe",
                 Style {
                     bold: true,
+                    emphasis: Emphasis::Strong,
                     italic: true,
                     quote: true,
                     ..Style::default()
@@ -1849,7 +1875,7 @@ mod tests {
                 assert!(
                     rows.iter()
                         .flat_map(|row| &row.runs)
-                        .any(|run| { run.text == "Count" && run.style.heading && run.style.bold })
+                        .any(|run| { run.text == "Count" && run.style.label && run.style.bold })
                 );
             } else if width == 24 {
                 let lines: Vec<_> = rows.iter().map(text).collect();
@@ -2281,6 +2307,94 @@ mod tests {
                 assert!(plain.hyperlink.is_none());
             }
         }
+    }
+
+    #[test]
+    fn authored_emphasis_keeps_other_ink_and_hyperlink_owners() {
+        use crate::{ColorProbe, Role, Theme, ThemeStyles};
+        use bkpr_protocol::{ColorSource, Size};
+
+        let mut theme = Theme::default();
+        theme.update(&ColorProbe::default(), 0, |_| {
+            let base = std::array::from_fn(|index| {
+                let mut style = crate::default_style();
+                style.foreground_source = ColorSource::Palette(index as u8);
+                style
+            });
+            ThemeStyles {
+                selected: base.clone(),
+                panel: base.clone(),
+                base,
+            }
+        });
+        let source = "# Title **Nested** [Title link](https://example.test/a)\n\n\
+            Plain **Bold [Bold link](https://example.test/b) `Inline` @peer**\n\n\
+            | Column | **Bold column** |\n| --- | --- |\n| Body | Value |\n\n\
+            ```rust\nfn main() {}\n```";
+        let document = Document::parse_highlighted(source);
+        let rows = document.wrap(80);
+        let mut frame = crate::blank(Size {
+            cols: 80,
+            rows: rows.len() as u16,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        let mut shown = Vec::new();
+        for (y, row) in rows.into_iter().enumerate() {
+            let mut x = 0;
+            for run in row.runs {
+                let range = run.source.clone();
+                let text = run.text.trim();
+                let leading = text_width(&run.text[..run.text.len() - run.text.trim_start().len()]);
+                let override_ink = (text == "@peer").then_some(Role::Secondary);
+                let width = paint_run(&mut frame, &theme, x, y as u16, run, override_ink);
+                shown.push((text, usize::from(x) + leading, y, range));
+                x += width;
+            }
+        }
+        for (text, role, bold, link) in [
+            ("Title", Role::MarkdownHeading, true, None),
+            ("Nested", Role::MarkdownHeading, true, None),
+            (
+                "Title link",
+                Role::Accent,
+                true,
+                Some("https://example.test/a"),
+            ),
+            ("Plain", Role::Base, false, None),
+            ("Bold", Role::MarkdownStrong, true, None),
+            (
+                "Bold link",
+                Role::Info,
+                true,
+                Some("https://example.test/b"),
+            ),
+            ("Inline", Role::Secondary, true, None),
+            ("@peer", Role::Secondary, true, None),
+            ("Column", Role::Accent, true, None),
+            ("Bold column", Role::MarkdownStrong, true, None),
+            ("fn", Role::Accent, false, None),
+        ] {
+            let (_, x, y, range) = shown.iter().find(|&(shown, ..)| *shown == text).unwrap();
+            let cell = &frame.rows[*y].cells[*x];
+            assert_eq!(
+                cell.style.foreground_source,
+                ColorSource::Palette(role as u8),
+                "{text}"
+            );
+            assert_eq!(cell.style.bold, bold, "{text}");
+            assert_eq!(cell.style.underline, u8::from(link.is_some()), "{text}");
+            assert_eq!(cell.hyperlink.as_deref(), link, "{text}");
+            assert_eq!(source[range.clone().unwrap()].trim(), text);
+        }
+        let (_, x, y, _) = shown
+            .iter()
+            .find(|(text, ..)| text.contains("Rust"))
+            .unwrap();
+        assert_eq!(
+            frame.rows[*y].cells[*x].style.foreground_source,
+            ColorSource::Palette(Role::Accent as u8)
+        );
     }
 
     #[test]

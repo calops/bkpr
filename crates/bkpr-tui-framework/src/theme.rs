@@ -48,11 +48,15 @@ pub enum Role {
     BrightInfo,
     /// Outline of the surface that owns focus.
     FocusedBorder,
+    /// Authored Markdown heading ink.
+    MarkdownHeading,
+    /// Authored Markdown strong emphasis ink.
+    MarkdownStrong,
 }
 
 impl Role {
     /// Number of semantic styles in each palette table.
-    pub const COUNT: usize = Self::FocusedBorder as usize + 1;
+    pub const COUNT: usize = Self::MarkdownStrong as usize + 1;
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

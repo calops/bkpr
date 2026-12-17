@@ -2,7 +2,7 @@
 use bkpr_protocol::{ColorSource, Size, Style};
 use bkpr_tui_framework::{
     ColorProbe, Role, Theme, ThemeStyles,
-    color::{ColorTones, Intent, Tone},
+    color::{ColorTones, Intent, Metric, Tone},
     decoration::DecorationStyle,
     default_style,
 };
@@ -56,12 +56,36 @@ fn derive_inks(
             style.foreground_source = ColorSource::Rgb(color);
         }
     }
+    if evidence.truecolor && evidence.background.is_some() {
+        for (role, index) in [(Role::MarkdownHeading, 4), (Role::MarkdownStrong, 5)] {
+            if let Some(&accent) = evidence.palette.get(&index) {
+                let color = markdown_ink(foreground, background, accent);
+                let style = &mut styles[role as usize];
+                style.foreground = color;
+                style.foreground_source = ColorSource::Rgb(color);
+            }
+        }
+    }
     let accent = evidence.palette.get(&4).copied().unwrap_or(foreground);
     let inactive = styles[Role::Border as usize].foreground;
     let ink = inferred_face(accent, &[background, inactive], Intent::FocusedInk);
     let focused = &mut styles[Role::FocusedBorder as usize];
     focused.foreground = ink;
     focused.foreground_source = ColorSource::Rgb(ink);
+}
+
+fn markdown_ink(foreground: [u8; 3], background: [u8; 3], accent: [u8; 3]) -> [u8; 3] {
+    let intent = Intent::ReadableInk;
+    let (minimum, _) = intent.bounds();
+    let tint = blend(accent, foreground, 60);
+    std::iter::once(tint)
+        .chain(
+            [45, 35, 25, 17]
+                .into_iter()
+                .map(|amount| blend(accent, foreground, amount)),
+        )
+        .find(|&color| Metric::Contrast.measure(color, background) >= minimum)
+        .unwrap_or_else(|| inferred_face(tint, &[background], intent))
 }
 
 /// Native PTYs and pointer coordinates use the same gutter in rich and plain modes.
@@ -250,6 +274,8 @@ const ROLES: [Role; Role::COUNT] = [
     Role::Secondary,
     Role::BrightAccent,
     Role::BrightInfo,
+    Role::MarkdownHeading,
+    Role::MarkdownStrong,
 ];
 
 /// Apply the sidebar's hover contrast to a recessed list's own fill.
@@ -946,7 +972,9 @@ mod tests {
                 | Intent::GuideInk
                 | Intent::HoverFace
                 | Intent::SelectedFace => Metric::OkLab,
-                Intent::MutedInk | Intent::TitleInk | Intent::AccentInk => Metric::Contrast,
+                Intent::MutedInk | Intent::TitleInk | Intent::AccentInk | Intent::ReadableInk => {
+                    Metric::Contrast
+                }
             }
         }
         fn assert_bounds(label: &str, color: [u8; 3], references: &[[u8; 3]], intent: Intent) {
@@ -1171,9 +1199,113 @@ mod tests {
             Role::BrightAccent => "bright accent",
             Role::BrightInfo => "bright info",
             Role::FocusedBorder => "focused border",
+            Role::MarkdownHeading => "Markdown heading",
+            Role::MarkdownStrong => "Markdown strong emphasis",
             Role::Selected => "selected",
             Role::Hover => "hover",
             Role::Base | Role::Panel => "base",
+        }
+    }
+
+    #[test]
+    fn markdown_inks_use_different_theme_tints_with_readable_contrast() {
+        for (foreground, background, heading, strong, expect_tint) in [
+            (
+                [205, 214, 244],
+                [30, 30, 46],
+                [137, 180, 250],
+                [245, 194, 231],
+                true,
+            ),
+            (
+                [76, 79, 105],
+                [239, 241, 245],
+                [30, 102, 245],
+                [234, 118, 203],
+                true,
+            ),
+            ([85; 3], [230; 3], [225, 225, 240], [240, 225, 240], false),
+        ] {
+            let mut probe = ColorProbe {
+                truecolor: true,
+                foreground: Some(foreground),
+                background: Some(background),
+                palette: [(4, heading), (5, strong)].into(),
+                ..Default::default()
+            };
+            let mut theme = Theme::default();
+            let chat_fill = chat_backgrounds(&probe).unwrap()[0];
+            update_chat_theme(&mut theme, &probe, Some(chat_fill));
+            let inks = [Role::MarkdownHeading, Role::MarkdownStrong].map(|role| {
+                let style = theme.style(role);
+                assert!(matches!(style.foreground_source, ColorSource::Rgb(_)));
+                assert!(Metric::Contrast.measure(style.foreground, chat_fill) >= 4.5);
+                style.foreground
+            });
+            assert_ne!(inks[0], inks[1]);
+            if expect_tint {
+                assert_ne!(inks[0], foreground);
+                assert!(Metric::OkLab.measure(inks[1], foreground) > 0.04);
+            }
+
+            // Swapping the theme colors must swap the inks, not their strength.
+            probe.palette.extend([(4, strong), (5, heading)]);
+            update_chat_theme(&mut theme, &probe, Some(chat_fill));
+            assert_eq!(
+                theme.ink(Role::MarkdownHeading, false),
+                ColorSource::Rgb(inks[1])
+            );
+            assert_eq!(
+                theme.ink(Role::MarkdownStrong, false),
+                ColorSource::Rgb(inks[0])
+            );
+
+            probe.palette.remove(&4);
+            update_chat_theme(&mut theme, &probe, Some(chat_fill));
+            assert_eq!(
+                theme.ink(Role::MarkdownHeading, false),
+                theme.ink(Role::Base, false)
+            );
+            assert_eq!(
+                theme.ink(Role::MarkdownStrong, false),
+                ColorSource::Rgb(inks[0])
+            );
+
+            probe.truecolor = false;
+            update_chat_theme(&mut theme, &probe, None);
+            for role in [Role::MarkdownHeading, Role::MarkdownStrong] {
+                assert_eq!(theme.ink(role, false), ColorSource::Default);
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_markdown_inks_retain_distinct_hues_on_low_contrast_chat_fills() {
+        for &(id, name) in crate::themes::THEMES {
+            let Some(preset) = id.supported_preset(true) else {
+                continue;
+            };
+            let probe = ColorProbe {
+                truecolor: true,
+                foreground: Some(preset.foreground),
+                background: Some(preset.background),
+                palette: preset.ansi.into_iter().enumerate().collect(),
+                ..Default::default()
+            };
+            let mut theme = Theme::default();
+            let fill = chat_backgrounds(&probe).unwrap()[0];
+            update_chat_theme(&mut theme, &probe, Some(fill));
+            let inks = [Role::MarkdownHeading, Role::MarkdownStrong].map(|role| {
+                let ColorSource::Rgb(ink) = theme.ink(role, false) else {
+                    panic!("{name}: {role:?} lost its tint");
+                };
+                assert!(
+                    Metric::Contrast.measure(ink, fill) >= 4.5,
+                    "{name}: {role:?}"
+                );
+                ink
+            });
+            assert!(Metric::OkLab.measure(inks[0], inks[1]) > 0.02, "{name}");
         }
     }
 
