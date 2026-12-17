@@ -104,15 +104,16 @@ pub(crate) fn luminance(rgb: [u8; 3]) -> Luminance {
     Srgb::from(rgb).into_format::<f64>().relative_luminance()
 }
 
+const TEXT_CONTRAST_FLOOR: f64 = 4.5;
+
 /// Keep readable raw ink; otherwise resolve its hue at 4.5:1 against this face.
 pub(crate) fn readable_ink(source: [u8; 3], background: [u8; 3]) -> [u8; 3] {
-    const MINIMUM_CONTRAST: f64 = 4.5;
     let background = luminance(background);
-    if luminance(source).relative_contrast(background) >= MINIMUM_CONTRAST {
+    if luminance(source).relative_contrast(background) >= TEXT_CONTRAST_FLOOR {
         return source;
     }
     let hue = Okhsl::from_color(Srgb::from(source).into_format::<f64>());
-    vivid(hue, is_achromatic(source), background, MINIMUM_CONTRAST)
+    vivid(hue, is_achromatic(source), background, TEXT_CONTRAST_FLOOR)
 }
 
 /// Preferred lightness direction for an inferred color shift.
@@ -230,6 +231,8 @@ pub enum Intent {
     TitleInk,
     /// Colored accent ink.
     AccentInk,
+    /// Adjust low-contrast text ink toward 4.5:1 without increasing its saturation.
+    ReadableInk,
     /// Focus outline ink.
     FocusedInk,
     /// Inactive tree-guide ink.
@@ -354,6 +357,14 @@ impl Intent {
                 Metric::Contrast,
                 1.6,
                 8.0,
+                false,
+                None,
+            ),
+            Self::ReadableInk => (
+                DirectionPolicy::AwayFromLast,
+                Metric::Contrast,
+                TEXT_CONTRAST_FLOOR,
+                21.0,
                 false,
                 None,
             ),
@@ -914,6 +925,7 @@ mod tests {
             Intent::BorderInk,
             Intent::TitleInk,
             Intent::AccentInk,
+            Intent::ReadableInk,
             Intent::FocusedInk,
             Intent::GuideInk,
             Intent::HoverFace,
