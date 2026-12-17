@@ -9,10 +9,10 @@ use bkpr_protocol::{
     Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
     channels::{
         AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
-        AttachmentReference, ChannelChangeKind, ChannelCursor, ChannelId, ChannelMessage,
-        ChannelPost, ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, ChannelSummary,
-        MAX_ATTACHMENTS, MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS,
-        MessageId, ParticipantKind, PostIntent,
+        ChannelChangeKind, ChannelCursor, ChannelId, ChannelMessage, ChannelPost, ChannelRequest,
+        ChannelResponse, ChannelSubscriptionStatus, ChannelSummary, MAX_ATTACHMENTS,
+        MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS, MessageId,
+        ParticipantKind, PostIntent,
     },
 };
 use futures::FutureExt as _;
@@ -112,8 +112,6 @@ pub struct MessagePresentation {
 pub struct MessageAttachment {
     /// Channel-scoped ID, not a local file path.
     pub id: AttachmentId,
-    /// Numbered reference at this attachment's committed slot.
-    pub reference: AttachmentReference,
     /// Original UTF-8 display name, or a label for a legacy image.
     pub name: String,
     /// Optional description from the sender.
@@ -632,10 +630,8 @@ fn post_outcome(
             },
             attachments: attachments
                 .iter()
-                .enumerate()
-                .map(|(slot, attachment)| MessageAttachment {
+                .map(|attachment| MessageAttachment {
                     id: attachment.id.clone(),
-                    reference: attachment.reference(slot),
                     name: attachment
                         .file
                         .as_ref()
@@ -1634,17 +1630,14 @@ fn project_history(
                 attachments: entry
                     .attachments
                     .into_iter()
-                    .enumerate()
-                    .map(|(slot, attachment)| {
+                    .map(|attachment| {
                         let previewable = attachment.may_have_thumbnail();
-                        let reference = attachment.reference(slot);
                         let (name, mime_type) = attachment.file.map_or_else(
                             || ("PNG image".to_owned(), "image/png".to_owned()),
                             |file| (file.display_name, file.mime_type),
                         );
                         MessageAttachment {
                             id: attachment.id,
-                            reference,
                             byte_len: attachment.byte_len,
                             description: attachment.alt_text,
                             previewable,

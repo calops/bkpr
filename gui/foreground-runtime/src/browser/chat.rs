@@ -974,7 +974,9 @@ impl PaneBrowser {
                 discard_temp(Path::new(&path));
                 return;
             };
-            if catalog.composer.draft_revision() != draft_revision {
+            if self.view.get_chat_draft_edit_unsettled()
+                || catalog.composer.draft_revision() != draft_revision
+            {
                 Err("Draft changed while choosing the attachment; choose it again.".into())
             } else {
                 let draft = composer::Target::new(&target.panes, &target.channel);
@@ -2937,23 +2939,15 @@ mod tests {
     #[test]
     fn file_caption_reports_an_unavailable_export_without_retiring_chat() {
         use bkpr_foreground_transport::{ChannelAttachmentSpan, MessageAttachment};
-        use bkpr_protocol::channels::{AttachmentMediaType, MessageId};
+        use bkpr_protocol::channels::MessageId;
 
         let (owner, _) = selected_chat();
         let id = AttachmentId("report".into());
-        let descriptor = AttachmentDescriptor {
-            id: id.clone(),
-            media_type: AttachmentMediaType::File,
-            alt_text: None,
-            byte_len: 4,
-            file: None,
-        };
         let mut post = messages(1..=1).pop().unwrap();
         post.text = "[File 1]".into();
         post.presentation.id = Some(MessageId("export-post".into()));
         post.attachments.push(MessageAttachment {
             id: id.clone(),
-            reference: descriptor.reference(0),
             name: "report.txt".into(),
             description: None,
             mime_type: "text/plain".into(),

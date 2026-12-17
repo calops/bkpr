@@ -1669,13 +1669,13 @@ glyph in the same slot. Known filenames and extensions use devicons glyphs
 and colors; unknown names fall back to their media type. On a confirmed
 truecolor terminal, icon colors adapt to the card for contrast. Otherwise
 they use the theme's text ink. A loaded PNG keeps its thumbnail and puts its
-icon beside the filename. Hover over the card or press Alt-j in the composer
-to replace the type and size with **Save**
-(local) or **Download** (SSH), and **Open**.
-The filename and preview stay visible; the buttons don't move neighboring cards.
-Open is available for every file.
-Tab and Shift-Tab move between actions, Enter activates the action
-named in the key guide, and Esc returns to the composer. Only PNGs request a
+icon beside the filename. Hover over a card to reveal **Save** (local) or
+**Download** (SSH), and **Open**. The filename and preview stay visible; the
+buttons don't move neighboring cards. Open is available for every file.
+Press Alt-j in the composer to focus the first visible attachment action,
+including **Open** on an inline reference. Tab and Shift-Tab move between
+references and card actions, Enter activates the action named in the key
+guide, and Esc returns to the composer. Only PNGs request a
 bounded thumbnail. The card itself doesn't fetch the original.
 Plain cards are solid rectangles without an outline. Fancy cards round the
 corners of the same theme-colored surface; both modes use the same action targets.

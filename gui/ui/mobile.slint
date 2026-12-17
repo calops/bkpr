@@ -1046,6 +1046,9 @@ export component ForegroundPane inherits PhoneWindow {
     callback edit-chat-draft(string, string, int, int, int, int) -> DraftEdit;
     callback remove-chat-draft-file(string, string);
     callback chat-draft-edit-settled(string);
+    public function flush-chat-draft() {
+        if (root.reading-chat) { connected-chat.flush-draft-edit(); }
+    }
     callback restore-chat-draft(string, int, int);
     restore-chat-draft(text, anchor, caret) => { connected-chat.replace-draft(text, anchor, caret); }
     callback submit-chat-post(string);

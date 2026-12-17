@@ -290,16 +290,16 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
         post = max(rows, key=lambda row: row['sequence'])
         page = call('channel_read', channel_id=channel, message_id=post['id'])
         require(page['text'] == body and page['message']['author']['kind'] == 'user',
-                f'Expected exact file-only user post {body!r}, got {page["text"]!r}')
+                f'Expected exact user post {body!r}, got {page["text"]!r}')
         require(len(page['attachments']) == len(expected), 'Unexpected file count')
         labels = [f'[{"Image" if artifact.mime.startswith("image/") else "File"} {slot}]'
                   for slot, (_, artifact) in enumerate(expected, 1)]
-        require(page['attachment_labels'] == labels, 'Wrong numbered attachment labels')
+        require(page.get('attachment_labels', []) == labels, 'Wrong numbered attachment labels')
         spans = []
         for label, desc in zip(labels, page['attachments'], strict=True):
             start = body.encode().index(label.encode())
             spans.append({'start': start, 'end': start + len(label.encode()), 'attachment_id': desc['id']})
-        require(page['attachment_spans'] == spans, 'Wrong durable attachment positions')
+        require(page.get('attachment_spans', []) == spans, 'Wrong durable attachment positions')
         for (name, artifact), desc in zip(expected, page['attachments'], strict=True):
             file = desc['file']
             require(file['display_name'] == name and file['sha256'] == artifact.sha256, 'Wrong descriptor')
@@ -453,9 +453,8 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
 
     def literal_draft(t):
         for line in t.splitlines():
-            text = line.partition('〉 ')[2]
-            before, match, controls = text.partition(literal)
-            if match and not before and controls.startswith('  '):
+            text = line.partition('〉 ')[2].split()
+            if len(text) >= 5 and text[-3] == 'Attach' and text[-1] == 'Send' and text[:-4] == [literal]:
                 return True
         return False
 
@@ -477,8 +476,14 @@ def exercise(ui, call, channel, session, provider, results, png_preview):
             'History did not gain exactly the authenticated peer post')
     peer_page = call('channel_read', channel_id=channel, message_id=peer['id'])
     require(peer_page['message'] == peer and peer_page['text'] == marker, 'Peer did not post the exact marker')
+    ui.key('Return')
+    ui.screen(lambda t: not literal_draft(t) and any(line.rstrip().endswith(literal)
+                                                    for line in t.splitlines()),
+              'Former literal draft is now visible in the transcript')
+    literal_post = read_post(5, [], literal)['message']
     require(artifact_inventory(artifact_root) == literal_inventory, 'Literal draft changed stored artifacts')
-    results['live_literal_draft'] = {'path': literal, 'peer_marker': marker, 'peer_message_id': peer['id']}
+    results['live_literal_draft'] = {'path': literal, 'peer_marker': marker, 'peer_message_id': peer['id'],
+                                     'literal_post_id': literal_post['id']}
     results['device'] = {'offer_packets': ui.input.read_bytes().count(b'5522;type=read'),
                          'read_requests': ui.output.read_bytes().count(b'5522;type=read')}
     require(all(results['device'].values()), 'No actual Kitty MIME offer/read on wire')

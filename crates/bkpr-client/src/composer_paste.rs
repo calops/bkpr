@@ -1257,6 +1257,36 @@ mod tests {
     }
 
     #[test]
+    fn compatible_queued_reselection_clears_the_previous_conflict() {
+        let (mut app, channel, _) = composer();
+        let screen = bkpr_protocol::Size {
+            cols: 120,
+            ..size()
+        };
+        let roster = twin_roster();
+        let first = roster[0].binding.clone().unwrap();
+        set_mention_members(&mut app.chat, roster);
+        type_key(&mut app, screen, "Digit2", "@");
+        paint_composer_frame(&mut app, screen);
+        start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        type_key(&mut app, screen, "Enter", "");
+        finish_read(&mut app, TEXT, "IQo=");
+        assert!(matches!(
+            app.chat.key(&key("Enter"), false),
+            chat::Effect::None
+        ));
+
+        type_key(&mut app, screen, "Digit2", "@");
+        paint_composer_frame(&mut app, screen);
+        start_offer(&mut app);
+        assert!(!finish_offer(&mut app, TEXT).is_empty());
+        type_key(&mut app, screen, "Enter", "");
+        finish_read(&mut app, TEXT, "VA==");
+        assert_eq!(posted_binding(&mut app, &channel, "@!\n@Twin "), first);
+    }
+
+    #[test]
     fn listing_rebase_keeps_the_focused_identity_even_if_the_roster_reorders() {
         for reorder in [false, true] {
             let (mut app, channel, _) = composer();
@@ -1313,6 +1343,34 @@ mod tests {
                 type_key(&mut app, screen, "Enter", "");
             }
             assert_eq!(posted_binding(&mut app, &channel, "prefix @Twin "), first);
+        }
+    }
+
+    #[test]
+    fn navigation_after_a_queued_choice_does_not_invalidate_it_or_send() {
+        for mime_known in [false, true] {
+            let (mut app, channel, _) = composer();
+            let screen = bkpr_protocol::Size {
+                cols: 120,
+                ..size()
+            };
+            let roster = twin_roster();
+            let second = roster[1].binding.clone().unwrap();
+            set_mention_members(&mut app.chat, roster);
+            start_offer(&mut app);
+            type_key(&mut app, screen, "Digit2", "@");
+            paint_composer_frame(&mut app, screen);
+            type_key(&mut app, screen, "ArrowDown", "");
+            if mime_known {
+                assert!(!finish_offer(&mut app, TEXT).is_empty());
+            }
+            type_key(&mut app, screen, "Enter", "");
+            type_key(&mut app, screen, "ArrowUp", "");
+            if !mime_known {
+                assert!(!finish_offer(&mut app, TEXT).is_empty());
+            }
+            finish_read(&mut app, TEXT, "cHJlZml4IA==");
+            assert_eq!(posted_binding(&mut app, &channel, "prefix @Twin "), second);
         }
     }
 

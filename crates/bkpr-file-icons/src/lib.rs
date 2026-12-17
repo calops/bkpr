@@ -69,25 +69,47 @@ fn catalog_icon(name: &str) -> Option<FileIcon> {
 }
 
 fn mime_icon(mime: &str) -> char {
+    const ARCHIVE: char = '\u{f06eb}';
+    const MARKDOWN: char = '\u{f0354}';
+    const CODE: char = '\u{f022e}';
+    const EXACT: &[(&str, char)] = &[
+        ("application/pdf", '\u{f0226}'),
+        ("application/zip", ARCHIVE),
+        ("application/gzip", ARCHIVE),
+        ("application/x-tar", ARCHIVE),
+        ("application/x-bzip2", ARCHIVE),
+        ("application/x-xz", ARCHIVE),
+        ("application/x-7z-compressed", ARCHIVE),
+        ("application/vnd.rar", ARCHIVE),
+        ("application/x-rar-compressed", ARCHIVE),
+        ("application/zstd", ARCHIVE),
+        ("text/markdown", MARKDOWN),
+        ("text/x-markdown", MARKDOWN),
+        ("application/json", CODE),
+        ("application/xml", CODE),
+        ("text/html", CODE),
+    ];
     let essence = mime.split(';').next().unwrap_or(mime).trim();
-    let family = essence.split_once('/').map_or("", |(family, _)| family);
-    match essence {
-        "application/pdf" => '\u{f0226}',
-        "application/zip"
-        | "application/gzip"
-        | "application/x-tar"
-        | "application/x-bzip2"
-        | "application/x-xz"
-        | "application/x-7z-compressed"
-        | "application/vnd.rar"
-        | "application/x-rar-compressed"
-        | "application/zstd" => '\u{f06eb}',
-        "text/markdown" | "text/x-markdown" => '\u{f0354}',
-        "application/json" | "application/xml" | "text/html" => '\u{f022e}',
-        _ if family.eq_ignore_ascii_case("image") => '\u{f021f}',
-        _ if family.eq_ignore_ascii_case("audio") => '\u{f0223}',
-        _ if family.eq_ignore_ascii_case("video") => '\u{f022b}',
-        _ if family.eq_ignore_ascii_case("text") => '\u{f0219}',
+    if let Some(&(_, glyph)) = EXACT
+        .iter()
+        .find(|(kind, _)| essence.eq_ignore_ascii_case(kind))
+    {
+        return glyph;
+    }
+    match essence.split_once('/').map_or("", |(family, _)| family) {
+        family if family.eq_ignore_ascii_case("image") => '\u{f021f}',
+        family if family.eq_ignore_ascii_case("audio") => '\u{f0223}',
+        family if family.eq_ignore_ascii_case("video") => '\u{f022b}',
+        family if family.eq_ignore_ascii_case("text") => '\u{f0219}',
         _ => '\u{f0214}',
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn picker_mime_case_and_parameters_keep_the_specific_file_icon() {
+        let icon = super::resolve("unknown.bkprfixture", "Application/PDF; version=1.7");
+        assert_eq!(icon.glyph, '\u{f0226}');
     }
 }

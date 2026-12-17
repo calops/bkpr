@@ -246,6 +246,10 @@ impl Host {
         };
         let available = self.available();
         self.browser.set_terminal_foreground(available);
+        if was_available && !available {
+            // Slint processes the focus-out commit before this host callback.
+            self.view.invoke_flush_chat_draft();
+        }
         self.view.set_can_connect(available);
         if suspend {
             self.browser.background();

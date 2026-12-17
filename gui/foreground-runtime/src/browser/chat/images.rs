@@ -2203,9 +2203,7 @@ impl PaneBrowser {
 mod tests {
     use super::*;
     use bkpr_foreground_transport::{MessageAttachment, MessageEntry, MessagePresentation};
-    use bkpr_protocol::channels::{
-        AttachmentDescriptor, AttachmentMediaType, ChannelId, MessageId,
-    };
+    use bkpr_protocol::channels::{ChannelId, MessageId};
 
     fn pixel_buffer(width: u32, height: u32) -> SharedPixelBuffer<Rgba8Pixel> {
         let rgba = vec![0u8; width as usize * height as usize * 4];
@@ -2227,13 +2225,6 @@ mod tests {
             direct: false,
             can_post: true,
         };
-        let attachment = AttachmentDescriptor {
-            id: AttachmentId("img".into()),
-            media_type: AttachmentMediaType::Png,
-            alt_text: None,
-            byte_len: 1024,
-            file: None,
-        };
         let message = MessageEntry {
             author: "Agent".into(),
             text: "![image](attachment:img)".into(),
@@ -2243,12 +2234,11 @@ mod tests {
                 ..Default::default()
             },
             attachments: vec![MessageAttachment {
-                reference: attachment.reference(0),
-                id: attachment.id,
+                id: AttachmentId("img".into()),
                 name: "image.png".into(),
                 description: None,
                 mime_type: "image/png".into(),
-                byte_len: attachment.byte_len,
+                byte_len: 1024,
                 previewable: true,
             }],
             attachment_spans: Vec::new(),

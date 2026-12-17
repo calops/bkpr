@@ -656,8 +656,6 @@ impl Draft {
     pub(super) fn focus_completion(&mut self, edit: &Arc<CompletionEdit<'static>>) {
         if let Some(completion) = &mut self.completion {
             completion.focus = CompletionFocus::Exact(Arc::clone(edit));
-        } else {
-            self.reject_completion();
         }
     }
 
@@ -732,10 +730,7 @@ impl Draft {
             return false;
         };
         match self.apply_completion(&edit) {
-            Ok(opened_mention) => {
-                self.completion_rejected = false;
-                opened_mention
-            }
+            Ok(opened_mention) => opened_mention,
             Err(error) => {
                 self.error = Some(error.into());
                 false
@@ -777,17 +772,15 @@ impl Draft {
     fn apply_completion(&mut self, edit: &CompletionEdit<'_>) -> Result<bool, &'static str> {
         let completion = self.completion.as_ref().ok_or(COMPLETION_REJECTED)?;
         let range = completion.start..self.input.cursor;
-        match edit {
+        let opened_mention = match edit {
+            CompletionEdit::Slash("@") if completion.slash => self.insert("@", true),
             CompletionEdit::Slash(command) if completion.slash => {
-                if *command == "@" {
-                    return Ok(self.insert("@", true));
-                }
                 let inserted = self
                     .replace_text(range.clone(), command)
                     .ok_or(COMPLETION_REJECTED)?;
                 self.splice(range, inserted.len());
                 self.completion = None;
-                Ok(self.insert(" ", true))
+                self.insert(" ", true)
             }
             CompletionEdit::Agent {
                 name,
@@ -811,10 +804,12 @@ impl Draft {
                 });
                 self.completion = None;
                 self.error = None;
-                Ok(false)
+                false
             }
-            _ => Err(COMPLETION_REJECTED),
-        }
+            _ => return Err(COMPLETION_REJECTED),
+        };
+        self.completion_rejected = false;
+        Ok(opened_mention)
     }
 
     pub(super) fn selection_label(entry: &ChannelRosterEntry, index: usize) -> (String, String) {
