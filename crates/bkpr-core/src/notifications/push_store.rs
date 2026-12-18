@@ -294,7 +294,7 @@ impl Store {
             PushRequest::PublicKey {} => Ok(serde_json::to_value(PushPublicKey {
                 public_key: Publisher::new(self.master_key()?)?.public_key(),
             })?),
-            PushRequest::List {} => {
+            PushRequest::List { supports_all_idle } => {
                 let mut statement=self.connection.prepare("SELECT id,generation,state,expires,lost,descriptor FROM push_destinations ORDER BY CASE WHEN state IN ('active','pending') THEN 0 ELSE 1 END,rowid DESC LIMIT 128")?;
                 let rows = statement.query_map([], |r| {
                     Ok((
@@ -325,6 +325,16 @@ impl Store {
                             )
                         });
                     let enabled = kinds.as_ref().map(|kinds| !kinds.is_empty());
+                    let kinds = kinds.map(|kinds| {
+                        if *supports_all_idle {
+                            kinds
+                        } else {
+                            kinds
+                                .into_iter()
+                                .filter(|kind| *kind != NotificationKind::AllIdle)
+                                .collect()
+                        }
+                    });
                     destinations.push(PushDestinationInfo {
                         destination_id: id,
                         generation,
@@ -341,6 +351,7 @@ impl Store {
                 Ok(serde_json::to_value(PushDestinationPage {
                     destinations,
                     retained_limit: 128,
+                    supports_all_idle: *supports_all_idle,
                 })?)
             }
             PushRequest::Update {

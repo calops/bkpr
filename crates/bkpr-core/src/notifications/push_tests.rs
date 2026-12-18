@@ -407,7 +407,9 @@ fn push_management_rejects_session_authority_before_key_or_destination_effects()
             .unwrap();
     for request in [
         PushRequest::PublicKey {},
-        PushRequest::List {},
+        PushRequest::List {
+            supports_all_idle: false,
+        },
         PushRequest::Diagnostics {},
         enrollment("denied", None),
     ] {
@@ -471,7 +473,14 @@ fn filter_update_is_idempotent_and_never_replays_history() {
     assert_eq!(updated["destination_id"], old.destination_id);
     assert!(updated["generation"].as_u64().unwrap() > old.generation);
     assert_eq!(updated, store.push_request(request, 6).unwrap());
-    let listing = store.push_request(PushRequest::List {}, 6).unwrap();
+    let listing = store
+        .push_request(
+            PushRequest::List {
+                supports_all_idle: false,
+            },
+            6,
+        )
+        .unwrap();
     let active = listing["destinations"]
         .as_array()
         .unwrap()
@@ -650,7 +659,14 @@ fn revoke_and_expiry_drop_retired_capabilities_but_keep_the_master_identity() {
     let public = store.push_request(PushRequest::PublicKey {}, 1).unwrap();
     let receipt = store.push_request(enrollment("enroll", None), 2).unwrap();
     let rev = revision_of(&receipt);
-    let listed = store.push_request(PushRequest::List {}, 3).unwrap();
+    let listed = store
+        .push_request(
+            PushRequest::List {
+                supports_all_idle: false,
+            },
+            3,
+        )
+        .unwrap();
     assert_eq!(listed["destinations"][0]["device_label"], "fixture phone");
     assert_eq!(
         listed["destinations"][0]["scope"],
@@ -834,7 +850,14 @@ fn expired_endpoint_renews_the_same_device_with_retained_nonsecret_settings() {
     store
         .push_complete(&job.id, push_transport::PushSendOutcome::Expired, 5)
         .unwrap();
-    let listed = store.push_request(PushRequest::List {}, 6).unwrap();
+    let listed = store
+        .push_request(
+            PushRequest::List {
+                supports_all_idle: false,
+            },
+            6,
+        )
+        .unwrap();
     assert_eq!(listed["destinations"][0]["state"], "expired");
     assert_eq!(listed["destinations"][0]["device_label"], "fixture phone");
     assert_eq!(
@@ -856,7 +879,14 @@ fn expired_endpoint_renews_the_same_device_with_retained_nonsecret_settings() {
     assert!(renewed["generation"].as_u64().unwrap() > original["generation"].as_u64().unwrap());
     confirm(&mut store, &renewed, 9);
     assert!(store.push_claim(10).unwrap().is_none());
-    let listed = store.push_request(PushRequest::List {}, 11).unwrap();
+    let listed = store
+        .push_request(
+            PushRequest::List {
+                supports_all_idle: false,
+            },
+            11,
+        )
+        .unwrap();
     assert_eq!(listed["destinations"][0]["device_label"], "fixture phone");
     let current = revision_of(&renewed);
     store
@@ -895,7 +925,14 @@ fn empty_filters_mute_automatic_events_without_losing_the_verified_test_route() 
         .unwrap();
     assert!(store.observe(observation(), 4).unwrap());
     assert!(store.push_claim(5).unwrap().is_none());
-    let listed = store.push_request(PushRequest::List {}, 6).unwrap();
+    let listed = store
+        .push_request(
+            PushRequest::List {
+                supports_all_idle: false,
+            },
+            6,
+        )
+        .unwrap();
     assert_eq!(listed["destinations"][0]["enabled"], false);
     let muted = revision_of(&muted);
     store
@@ -1014,4 +1051,57 @@ fn channel_attention_receipt_record_and_scoped_push_commit_together() {
     assert_eq!(payload["kind"], "attention");
     assert_eq!(payload["attention_kind"], Value::Null);
     assert!(!payload.to_string().contains("push-message"));
+}
+
+#[test]
+fn aggregate_idle_notification_is_delivered_without_per_agent_idle_or_done_spam() {
+    let (_root, mut store) = fixture();
+    let mut request = enrollment("aggregate", None);
+    let PushRequest::Enroll { kinds, .. } = &mut request else {
+        panic!("fixture enrollment");
+    };
+    *kinds = vec![NotificationKind::AllIdle];
+    let receipt = store.push_request(request, 1).unwrap();
+    confirm(&mut store, &receipt, 2);
+    let state = |state: &str| NotificationObservation {
+        state: Some(state.into()),
+        kind: None,
+        ..observation()
+    };
+    assert!(!store.observe(state("working"), 3).unwrap());
+    assert!(store.observe(state("idle"), 4).unwrap());
+    assert_eq!(store.retained().unwrap(), 1);
+    let job = store.push_claim(5).unwrap().unwrap();
+    let payload: Value = serde_json::from_slice(&job.payload).unwrap();
+    assert_eq!(payload["kind"], "all_idle");
+    assert_eq!(payload["attention_kind"], Value::Null);
+    assert!(!store.observe(state("idle"), 6).unwrap());
+    assert!(!store.observe(state("done"), 7).unwrap());
+    assert!(!store.observe(state("working"), 8).unwrap());
+    assert!(store.observe(state("idle"), 9).unwrap());
+    assert_eq!(store.retained().unwrap(), 2);
+    let legacy = store
+        .push_request(
+            PushRequest::List {
+                supports_all_idle: false,
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(legacy["destinations"][0]["kinds"], serde_json::json!([]));
+    assert_eq!(legacy["destinations"][0]["enabled"], true);
+    assert!(legacy.get("supports_all_idle").is_none());
+    let complete = store
+        .push_request(
+            PushRequest::List {
+                supports_all_idle: true,
+            },
+            11,
+        )
+        .unwrap();
+    assert_eq!(
+        complete["destinations"][0]["kinds"],
+        serde_json::json!(["all_idle"])
+    );
+    assert_eq!(complete["supports_all_idle"], true);
 }

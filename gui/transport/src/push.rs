@@ -78,7 +78,38 @@ impl<'a> HostPush<'a> {
 
     /// List current and retained generations without returning subscription capability material.
     pub async fn list(&self) -> Result<Vec<PushDestinationInfo>> {
-        let page: PushDestinationPage = self.push(PushRequest::List {}, false).await?;
+        Ok(self.list_with_capabilities().await?.0)
+    }
+
+    /// List destinations and whether the host understands aggregate-aware requests.
+    /// Older hosts or helpers reject the aggregate-kind request flag; retry the legacy read.
+    pub async fn list_with_capabilities(&self) -> Result<(Vec<PushDestinationInfo>, bool)> {
+        let page: PushDestinationPage = match self
+            .push(
+                PushRequest::List {
+                    supports_all_idle: true,
+                },
+                false,
+            )
+            .await
+        {
+            Ok(page) => page,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<PushHostError>(),
+                    Some(PushHostError::Unavailable | PushHostError::Unsupported)
+                ) =>
+            {
+                self.push(
+                    PushRequest::List {
+                        supports_all_idle: false,
+                    },
+                    false,
+                )
+                .await?
+            }
+            Err(error) => return Err(error),
+        };
         ensure!(
             page.retained_limit <= 128
                 && page.destinations.len() <= usize::from(page.retained_limit),
@@ -106,7 +137,7 @@ impl<'a> HostPush<'a> {
                 PushHostError::Unavailable
             );
         }
-        Ok(page.destinations)
+        Ok((page.destinations, page.supports_all_idle))
     }
 
     /// Read bounded provider outcomes without subscription secrets or implying device delivery.
@@ -130,6 +161,7 @@ impl<'a> HostPush<'a> {
         replaces: Option<PushRevision>,
         device_label: String,
     ) -> Result<PushEnrollmentReceipt> {
+        let (_, supports_all_idle) = self.list_with_capabilities().await?;
         let receipt: PushEnrollmentReceipt = self
             .push(
                 PushRequest::Enroll {
@@ -137,7 +169,7 @@ impl<'a> HostPush<'a> {
                     subscription,
                     policy,
                     scope: NotificationScope::default(),
-                    kinds: bkpr_protocol::NotificationPolicy::default().kinds,
+                    kinds: enrollment_kinds(supports_all_idle),
                     replaces,
                     device_label: Some(device_label),
                 },
@@ -288,6 +320,14 @@ pub fn new_push_request_id() -> Result<String> {
     Ok(format!("android-{:032x}", u128::from_ne_bytes(random)))
 }
 
+fn enrollment_kinds(supports_all_idle: bool) -> Vec<bkpr_protocol::NotificationKind> {
+    let mut kinds = bkpr_protocol::NotificationPolicy::default().kinds;
+    if !supports_all_idle {
+        kinds.retain(|kind| *kind != bkpr_protocol::NotificationKind::AllIdle);
+    }
+    kinds
+}
+
 /// Resolve an explicit notification tap only to its original still-running session instance.
 /// No terminal scene, pane view, input grant or background work is admitted by this lookup.
 pub async fn notification_catalog(
@@ -302,7 +342,7 @@ pub async fn notification_catalog(
     validate_identity(session_id, "notification session ID")?;
     validate_identity(notification_id, "notification ID")?;
     timeout(DEADLINE, async {
-        let destinations = host.list().await?;
+        let (destinations, supports_all_idle) = host.list_with_capabilities().await?;
         ensure!(
             matches_confirmed_destination(&destinations, device_label, confirmed),
             "notification pairing is not uniquely active"
@@ -316,6 +356,7 @@ pub async fn notification_catalog(
                             ..Default::default()
                         },
                         include_channel_attention: true,
+                        include_session_aggregates: supports_all_idle,
                         ..Default::default()
                     },
                     after: None,
@@ -407,6 +448,22 @@ mod tests {
         HarnessKind, Notification, NotificationCursor, NotificationHealth, NotificationKind,
         NotificationSource, PaneNotificationSource, ProcessIdentity, SessionInfo,
     };
+
+    #[test]
+    fn enrollment_filters_follow_negotiated_aggregate_support() {
+        assert_eq!(
+            enrollment_kinds(true),
+            [
+                NotificationKind::Attention,
+                NotificationKind::Error,
+                NotificationKind::AllIdle
+            ]
+        );
+        assert_eq!(
+            enrollment_kinds(false),
+            [NotificationKind::Attention, NotificationKind::Error]
+        );
+    }
 
     #[test]
     fn a_failed_exchange_never_discloses_diagnostics_or_proves_no_mutation() {
@@ -512,5 +569,28 @@ mod tests {
         assert!(tap_record(&page, "original-store", "session-a", "retired").is_err());
         page.notifications.push(record);
         assert!(tap_record(&page, "original-store", "session-a", "notification-1").is_err());
+
+        let aggregate = Notification {
+            sequence: 2,
+            id: "aggregate-2".into(),
+            source: NotificationSource::Session(bkpr_protocol::SessionNotificationSource {
+                session: SessionInfo {
+                    name: "same-label".into(),
+                    session_id: "session-a".into(),
+                    daemon_id: "host-incarnation".into(),
+                    session_instance_id: "original-session-runtime".into(),
+                },
+            }),
+            kind: NotificationKind::AllIdle,
+            attention_kind: None,
+            observed_at_ms: 1,
+            expires_at_ms: 2,
+        };
+        page.notifications = vec![aggregate.clone()];
+        page.cursor.sequence = 2;
+        assert_eq!(
+            tap_record(&page, "original-store", "session-a", "aggregate-2").unwrap(),
+            &aggregate
+        );
     }
 }

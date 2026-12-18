@@ -15,8 +15,8 @@ pub(super) fn write_push(
             let v = g::PushRequestPublicKey::create(builder);
             g::PushRequest::create_push_request_public_key(builder, v)
         }
-        PushRequest::List {} => {
-            let v = g::PushRequestList::create(builder);
+        PushRequest::List { supports_all_idle } => {
+            let v = g::PushRequestList::create(builder, *supports_all_idle);
             g::PushRequest::create_push_request_list(builder, v)
         }
         PushRequest::Diagnostics {} => {
@@ -127,7 +127,9 @@ pub(super) fn read_push(
     budget.node(depth)?;
     Ok(match value {
         g::PushRequestRef::PushRequestPublicKey(_) => PushRequest::PublicKey {},
-        g::PushRequestRef::PushRequestList(_) => PushRequest::List {},
+        g::PushRequestRef::PushRequestList(v) => PushRequest::List {
+            supports_all_idle: v.supports_all_idle()?,
+        },
         g::PushRequestRef::PushRequestDiagnostics(_) => PushRequest::Diagnostics {},
         g::PushRequestRef::PushRequestUpdate(v) => PushRequest::Update {
             request_id: read_text(v.request_id()?, budget)?,

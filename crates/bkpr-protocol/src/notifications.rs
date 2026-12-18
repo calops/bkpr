@@ -17,14 +17,26 @@ pub const MAX_NOTIFICATION_WAIT_MS: u32 = 5_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationKind {
-    /// The harness explicitly needs user action.
+    /// The harness explicitly needs user action, or a channel message requests attention.
     Attention,
     /// The harness explicitly reported failure.
     Error,
-    /// Validated working-to-idle transition.
+    /// Validated working-to-idle transition for one agent pane.
     Idle,
     /// Explicit completion reported by the harness.
     Done,
+    /// Aggregate session-wide notification when every observed live agent is idle.
+    AllIdle,
+}
+impl NotificationKind {
+    /// Every notification kind in appended wire order.
+    pub const ALL: [Self; 5] = [
+        Self::Attention,
+        Self::Error,
+        Self::Idle,
+        Self::Done,
+        Self::AllIdle,
+    ];
 }
 
 /// User-attention intent carried by a committed channel message.
@@ -48,6 +60,8 @@ pub enum NotificationSource {
     Pane(PaneNotificationSource),
     /// Attention intent from a committed channel message.
     Channel(ChannelNotificationSource),
+    /// A session-wide aggregate derived from authenticated pane observations.
+    Session(SessionNotificationSource),
 }
 
 impl NotificationSource {
@@ -56,6 +70,7 @@ impl NotificationSource {
         match self {
             Self::Pane(source) => &source.session,
             Self::Channel(source) => &source.session,
+            Self::Session(source) => &source.session,
         }
     }
 
@@ -64,6 +79,7 @@ impl NotificationSource {
         match self {
             Self::Pane(source) => source.workspace_id.as_deref(),
             Self::Channel(source) => Some(&source.workspace_id),
+            Self::Session(_) => None,
         }
     }
 
@@ -76,7 +92,7 @@ impl NotificationSource {
     pub fn as_pane(&self) -> Option<&PaneNotificationSource> {
         match self {
             Self::Pane(source) => Some(source),
-            Self::Channel(_) => None,
+            Self::Channel(_) | Self::Session(_) => None,
         }
     }
 
@@ -85,6 +101,7 @@ impl NotificationSource {
         match self {
             Self::Pane(source) => source.validate(),
             Self::Channel(source) => source.validate(),
+            Self::Session(source) => source.validate(),
         }
     }
 }
@@ -129,6 +146,20 @@ impl PaneNotificationSource {
             "notification process ID must be nonzero"
         );
         Ok(())
+    }
+}
+
+/// Session-wide aggregate origin without a pane, workspace, process or capability.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionNotificationSource {
+    /// Persistent session identity qualified by the observed runtime identities.
+    pub session: SessionInfo,
+}
+impl SessionNotificationSource {
+    /// Validate bounded session identities and names.
+    pub fn validate(&self) -> Result<()> {
+        validate_source_session(&self.session)
     }
 }
 
@@ -208,12 +239,21 @@ impl Notification {
         self.source.validate()?;
         valid_id(&self.id)?;
         ensure!(self.sequence > 0, "notification sequence must be nonzero");
-        if matches!(&self.source, NotificationSource::Channel(_)) {
-            ensure!(
+        match &self.source {
+            NotificationSource::Channel(_) => ensure!(
                 self.kind == NotificationKind::Attention && self.attention_kind.is_none(),
                 "channel notifications require attention kind without a pane attention category"
-            );
-        } else {
+            ),
+            NotificationSource::Session(_) => ensure!(
+                self.kind == NotificationKind::AllIdle && self.attention_kind.is_none(),
+                "session notifications require aggregate all-idle kind without an attention category"
+            ),
+            NotificationSource::Pane(_) => ensure!(
+                self.kind != NotificationKind::AllIdle,
+                "aggregate all-idle notification requires session source"
+            ),
+        }
+        if !matches!(&self.source, NotificationSource::Channel(_)) {
             ensure!(
                 self.expires_at_ms >= self.observed_at_ms,
                 "notification expiry precedes observation"
@@ -291,6 +331,10 @@ pub struct NotificationQuery {
     /// Defaults to false to preserve the pane-only response expected by older readers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_channel_attention: bool,
+    /// Include session-wide aggregate alerts alongside pane notifications, subject to the same filters.
+    /// Defaults to false to preserve the pane-only response expected by older readers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_session_aggregates: bool,
 }
 impl Default for NotificationQuery {
     fn default() -> Self {
@@ -299,6 +343,7 @@ impl Default for NotificationQuery {
             kinds: Vec::new(),
             limit: MAX_NOTIFICATION_LIMIT,
             include_channel_attention: false,
+            include_session_aggregates: false,
         }
     }
 }
@@ -331,8 +376,7 @@ impl Default for NotificationPolicy {
             kinds: vec![
                 NotificationKind::Attention,
                 NotificationKind::Error,
-                NotificationKind::Idle,
-                NotificationKind::Done,
+                NotificationKind::AllIdle,
             ],
         }
     }
@@ -508,6 +552,7 @@ pub struct PushDestinationInfo {
     /// Source selectors, retained independently of retired subscription secrets.
     pub scope: Option<NotificationScope>,
     /// Selected semantic kinds; an empty list mutes automatic delivery.
+    /// Legacy list projections may omit aggregate kinds while `enabled` still reflects the complete filter.
     pub kinds: Option<Vec<NotificationKind>>,
     /// Whether automatic event delivery is configured; independent of endpoint expiry.
     #[serde(default)]
@@ -521,6 +566,9 @@ pub struct PushDestinationPage {
     pub destinations: Vec<PushDestinationInfo>,
     /// Maximum retained projections returned by this request.
     pub retained_limit: u16,
+    /// Whether the host understood the aggregate-aware list request; omitted for legacy readers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_all_idle: bool,
 }
 /// A durable encrypted-challenge admission receipt, not proof of receipt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,7 +655,11 @@ pub enum PushRequest {
     /// Read the persistent host's public VAPID application-server key.
     PublicKey {},
     /// List secret-free pending and active destinations.
-    List {},
+    List {
+        /// Request complete semantic kinds; false preserves the legacy four-kind projection.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_all_idle: bool,
+    },
     /// Enroll a pending subscription and queue one encrypted nonce challenge.
     Enroll {
         /// Seven-day idempotency key; retries within the receipt horizon require identical arguments.
@@ -676,7 +728,7 @@ impl PushRequest {
     /// Reject unbounded secrets, malformed revisions and ambiguous semantic selectors.
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::PublicKey {} | Self::List {} | Self::Diagnostics {} => {}
+            Self::PublicKey {} | Self::List { .. } | Self::Diagnostics {} => {}
             Self::Enroll {
                 request_id,
                 subscription,
@@ -788,7 +840,10 @@ fn valid_id(value: &str) -> Result<()> {
 }
 
 fn valid_kinds(kinds: &[NotificationKind]) -> Result<()> {
-    ensure!(kinds.len() <= 4, "too many notification kinds");
+    ensure!(
+        kinds.len() <= NotificationKind::ALL.len(),
+        "too many notification kinds"
+    );
     for (index, kind) in kinds.iter().enumerate() {
         ensure!(
             !kinds[..index].contains(kind),
@@ -840,6 +895,10 @@ mod tests {
         notification.kind = NotificationKind::Error;
         assert!(notification.validate().is_err());
         notification.attention_kind = None;
+        assert!(notification.validate().is_ok());
+        notification.kind = NotificationKind::AllIdle;
+        assert!(notification.validate().is_err());
+        notification.kind = NotificationKind::Error;
         assert!(notification.validate().is_ok());
         let mut source = notification.source.as_pane().unwrap().clone();
         source.process.pid = 0;
@@ -979,6 +1038,70 @@ mod tests {
     }
 
     #[test]
+    fn session_aggregate_source_is_disjoint_and_requires_all_idle() {
+        let session = SessionInfo {
+            name: "session name".into(),
+            session_id: "session".into(),
+            daemon_id: "daemon".into(),
+            session_instance_id: "instance".into(),
+        };
+        let value = serde_json::json!({"session": session});
+        let source: NotificationSource = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            source,
+            NotificationSource::Session(SessionNotificationSource {
+                session: session.clone()
+            })
+        );
+        assert_eq!(source.session(), &session);
+        assert_eq!(source.workspace_id(), None);
+        assert_eq!(source.pane_id(), None);
+        assert!(source.as_pane().is_none());
+        assert_eq!(serde_json::to_value(&source).unwrap(), value);
+        for field in ["pane_id", "workspace_id", "channel_id", "process"] {
+            let mut mixed = value.clone();
+            mixed[field] = serde_json::json!("unexpected");
+            assert!(serde_json::from_value::<NotificationSource>(mixed).is_err());
+        }
+        let mut notification = Notification {
+            sequence: 1,
+            id: "notification".into(),
+            source,
+            kind: NotificationKind::AllIdle,
+            attention_kind: None,
+            observed_at_ms: 100,
+            expires_at_ms: 200,
+        };
+        assert!(notification.validate().is_ok());
+        notification.kind = NotificationKind::Idle;
+        assert!(notification.validate().is_err());
+        notification.kind = NotificationKind::AllIdle;
+        notification.attention_kind = Some("question".into());
+        assert!(notification.validate().is_err());
+        notification.attention_kind = None;
+        notification.expires_at_ms = 99;
+        assert!(notification.validate().is_err());
+    }
+
+    #[test]
+    fn default_policy_enables_attention_error_and_aggregate_idle_only() {
+        let policy = NotificationPolicy::default();
+        assert_eq!(policy.scope, NotificationScope::default());
+        assert_eq!(
+            policy.kinds,
+            vec![
+                NotificationKind::Attention,
+                NotificationKind::Error,
+                NotificationKind::AllIdle,
+            ]
+        );
+        assert!(!policy.kinds.contains(&NotificationKind::Idle));
+        assert!(!policy.kinds.contains(&NotificationKind::Done));
+        assert_eq!(NotificationKind::ALL.len(), 5);
+        assert_eq!(NotificationKind::ALL[4], NotificationKind::AllIdle);
+    }
+
+    #[test]
     fn selectors_and_policy_enforce_byte_bounds_and_qualification() {
         let mut scope = NotificationScope {
             session_id: Some("é".repeat(128)),
@@ -1003,6 +1126,10 @@ mod tests {
         assert!(policy.validate().is_ok());
         policy.kinds = vec![NotificationKind::Attention; 2];
         assert!(policy.validate().is_err());
+        policy.kinds = NotificationKind::ALL.to_vec();
+        assert!(policy.validate().is_ok());
+        policy.kinds.push(NotificationKind::Attention);
+        assert!(policy.validate().is_err());
     }
 
     #[test]
@@ -1020,6 +1147,13 @@ mod tests {
         json["include_channel_attention"] = serde_json::json!(true);
         let query = serde_json::from_value::<NotificationQuery>(json.clone()).unwrap();
         assert!(query.include_channel_attention);
+        assert!(!query.include_session_aggregates);
+        assert_eq!(serde_json::to_value(query).unwrap(), json);
+
+        json["include_session_aggregates"] = serde_json::json!(true);
+        let query = serde_json::from_value::<NotificationQuery>(json.clone()).unwrap();
+        assert!(query.include_channel_attention);
+        assert!(query.include_session_aggregates);
         assert_eq!(serde_json::to_value(query).unwrap(), json);
     }
 
@@ -1069,6 +1203,30 @@ mod tests {
     }
 
     #[test]
+    fn push_list_keeps_legacy_request_shape_and_opt_in_field() {
+        let legacy: PushRequest = serde_json::from_str(r#"{"method":"list"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            PushRequest::List {
+                supports_all_idle: false
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&legacy).unwrap(),
+            serde_json::json!({"method": "list"})
+        );
+        let complete = PushRequest::List {
+            supports_all_idle: true,
+        };
+        let value = serde_json::to_value(&complete).unwrap();
+        assert_eq!(value["supports_all_idle"], true);
+        assert_eq!(
+            serde_json::from_value::<PushRequest>(value).unwrap(),
+            complete
+        );
+    }
+
+    #[test]
     fn empty_requests_preserve_json_shape_and_reject_unrecognized_fields() {
         for (method, request) in [
             ("policy_get", NotificationRequest::PolicyGet {}),
@@ -1104,6 +1262,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(NotificationKind::Attention).unwrap(),
             "attention"
+        );
+        assert_eq!(
+            serde_json::to_value(NotificationKind::AllIdle).unwrap(),
+            "all_idle"
         );
         assert!(
             serde_json::from_value::<NotificationCursor>(

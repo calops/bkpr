@@ -1,7 +1,7 @@
 use super::*;
 use bkpr_protocol::{
     ChannelAttentionKind, HarnessKind, Notification, NotificationKind, NotificationScope,
-    NotificationSource, ProcessIdentity, SessionInfo,
+    NotificationSource, ProcessIdentity, SessionInfo, SessionNotificationSource,
     channels::{ChannelId, MessageId},
 };
 use std::{
@@ -96,6 +96,7 @@ fn inspect(service: &NotificationService) -> NotificationPage {
 fn channel_query() -> NotificationQuery {
     NotificationQuery {
         include_channel_attention: true,
+        include_session_aggregates: true,
         ..Default::default()
     }
 }
@@ -150,7 +151,9 @@ fn episodes_deduplicate_semantic_categories_and_require_working_to_rearm() {
     ] {
         store.observe(observation(Some(state)), now).unwrap();
     }
-    let page = page(&mut store, None);
+    let page = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
     assert_eq!(
         page.notifications
             .iter()
@@ -159,6 +162,7 @@ fn episodes_deduplicate_semantic_categories_and_require_working_to_rearm() {
         [
             NotificationKind::Attention,
             NotificationKind::Error,
+            NotificationKind::AllIdle,
             NotificationKind::Attention
         ]
     );
@@ -167,11 +171,16 @@ fn episodes_deduplicate_semantic_categories_and_require_working_to_rearm() {
         Some("question")
     );
     assert_eq!(page.notifications[1].attention_kind, None);
-    assert_eq!(page.cursor.sequence, 3);
+    assert_eq!(page.notifications[2].kind, NotificationKind::AllIdle);
+    assert_eq!(
+        page.notifications[3].attention_kind.as_deref(),
+        Some("question")
+    );
+    assert_eq!(page.cursor.sequence, 4);
 }
 
 #[test]
-fn default_policy_records_attention_idle_and_explicit_done_without_duplicates() {
+fn default_policy_records_attention_and_aggregate_idle_without_done_or_idle_spam() {
     let (_directory, root) = root();
     let mut store = store(&root);
     let now = now_ms();
@@ -190,16 +199,14 @@ fn default_policy_records_attention_idle_and_explicit_done_without_duplicates() 
         store.observe(observation(state), now).unwrap();
     }
     assert_eq!(
-        page(&mut store, None)
+        store
+            .page(&session_query(), None, false, now_ms(), health())
+            .unwrap()
             .notifications
             .iter()
             .map(|n| n.kind)
             .collect::<Vec<_>>(),
-        [
-            NotificationKind::Attention,
-            NotificationKind::Idle,
-            NotificationKind::Done
-        ]
+        [NotificationKind::Attention, NotificationKind::AllIdle]
     );
 }
 
@@ -1434,4 +1441,822 @@ fn channel_attention_receipt_capacity_preserves_existing_retry_guarantees() {
             .unwrap()
     );
     assert_eq!(storage.retained().unwrap(), 2);
+}
+
+fn session_query() -> NotificationQuery {
+    NotificationQuery {
+        include_session_aggregates: true,
+        ..Default::default()
+    }
+}
+
+fn observe_pane(store: &mut storage::Store, pane: &str, workspace: &str, state: Option<&str>) {
+    let mut event = observation(state);
+    event.source.pane_id = pane.into();
+    event.source.workspace_id = Some(workspace.into());
+    store.observe(event, now_ms()).unwrap();
+}
+
+#[test]
+fn default_policy_notifies_every_attention_category_and_channel_intent_but_not_done_or_per_agent_idle()
+ {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    for kind in ["question", "permission", "auth"] {
+        let mut event = observation(Some("blocked"));
+        event.kind = Some(kind.into());
+        store.observe(event, now_ms()).unwrap();
+    }
+    store.observe(observation(Some("error")), now_ms()).unwrap();
+    store
+        .observe(observation(Some("working")), now_ms())
+        .unwrap();
+    store.observe(observation(Some("idle")), now_ms()).unwrap();
+    store.observe(observation(Some("done")), now_ms()).unwrap();
+    let now = now_ms();
+    for (message, intent) in [
+        ("channel-question", ChannelAttentionKind::Question),
+        ("channel-report", ChannelAttentionKind::Report),
+    ] {
+        assert!(
+            store
+                .record_channel_attention(channel_source(message, intent), now, now)
+                .unwrap()
+        );
+    }
+    let records = store
+        .page(&channel_query(), None, false, now, health())
+        .unwrap()
+        .notifications;
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| (record.kind, record.attention_kind.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            (NotificationKind::Attention, Some("question")),
+            (NotificationKind::Attention, Some("permission")),
+            (NotificationKind::Attention, Some("auth")),
+            (NotificationKind::Error, None),
+            (NotificationKind::AllIdle, None),
+            (NotificationKind::Attention, None),
+            (NotificationKind::Attention, None),
+        ]
+    );
+    assert!(records[4].source.as_pane().is_none());
+    assert!(matches!(
+        &records[4].source,
+        NotificationSource::Session(source) if source.session.session_id == "session-a"
+    ));
+    assert!(records.iter().all(|record| {
+        record.kind != NotificationKind::Idle && record.kind != NotificationKind::Done
+    }));
+}
+
+#[test]
+fn aggregate_all_idle_spans_workspaces_and_rearms_only_after_explicit_work() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-b", "workspace-b", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let after_a = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert!(after_a.notifications.is_empty());
+    observe_pane(&mut store, "pane-b", "workspace-b", Some("idle"));
+    observe_pane(&mut store, "pane-b", "workspace-b", Some("idle"));
+    let first = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert_eq!(first.notifications.len(), 1);
+    assert_eq!(first.notifications[0].kind, NotificationKind::AllIdle);
+    assert_eq!(
+        first.notifications[0].source,
+        NotificationSource::Session(SessionNotificationSource {
+            session: source().session
+        })
+    );
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-b", Some("working"));
+    let working = store
+        .page(
+            &session_query(),
+            Some(&first.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(working.notifications.is_empty());
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let second = store
+        .page(
+            &session_query(),
+            Some(&working.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(second.notifications.len(), 1);
+    assert_eq!(second.notifications[0].kind, NotificationKind::AllIdle);
+    // A baseline idle agent does not fabricate another idle episode.
+    observe_pane(&mut store, "pane-c", "workspace-a", Some("idle"));
+    let baseline = store
+        .page(
+            &session_query(),
+            Some(&second.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(baseline.notifications.is_empty());
+    // Non-idle blocked/error agents keep the session out of the aggregate episode.
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-b", "workspace-b", Some("error"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let blocked_by_error = store
+        .page(
+            &session_query(),
+            Some(&baseline.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(
+        blocked_by_error
+            .notifications
+            .iter()
+            .all(|record| record.kind != NotificationKind::AllIdle)
+    );
+    observe_pane(&mut store, "pane-b", "workspace-b", Some("blocked"));
+    let blocked = store
+        .page(
+            &session_query(),
+            Some(&blocked_by_error.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(
+        blocked
+            .notifications
+            .iter()
+            .all(|record| record.kind != NotificationKind::AllIdle)
+    );
+    observe_pane(&mut store, "pane-b", "workspace-b", Some("idle"));
+    let resolved = store
+        .page(
+            &session_query(),
+            Some(&blocked.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        resolved
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::AllIdle]
+    );
+}
+
+#[test]
+fn aggregate_withdrawal_does_not_invent_idle_and_scope_overrides_reenable_per_agent_rules() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    let session = NotificationScope {
+        session_id: Some("session-a".into()),
+        ..Default::default()
+    };
+    store
+        .set_policy(NotificationPolicy {
+            scope: session.clone(),
+            kinds: vec![
+                NotificationKind::Attention,
+                NotificationKind::Error,
+                NotificationKind::Idle,
+                NotificationKind::Done,
+            ],
+        })
+        .unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-b", "workspace-b", Some("idle"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let overridden = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert_eq!(
+        overridden
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::Idle]
+    );
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("done"));
+    let done = store
+        .page(
+            &session_query(),
+            Some(&overridden.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        done.notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::Done]
+    );
+    store
+        .set_policy(NotificationPolicy {
+            scope: session,
+            ..Default::default()
+        })
+        .unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let reenabled = store
+        .page(
+            &session_query(),
+            Some(&done.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        reenabled
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::AllIdle]
+    );
+}
+
+#[test]
+fn suppressed_aggregate_and_done_states_are_tracked_without_later_replay() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    store
+        .set_policy(NotificationPolicy {
+            scope: NotificationScope::default(),
+            kinds: vec![NotificationKind::Attention],
+        })
+        .unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let baseline = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert!(baseline.notifications.is_empty());
+    store.set_policy(NotificationPolicy::default()).unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let replay = store
+        .page(
+            &session_query(),
+            Some(&baseline.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(
+        replay.notifications.is_empty(),
+        "enabling AllIdle must not replay an already-tracked idle episode"
+    );
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let aggregate = store
+        .page(
+            &session_query(),
+            Some(&replay.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        aggregate
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::AllIdle]
+    );
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("done"));
+    let suppressed_done = store
+        .page(
+            &session_query(),
+            Some(&aggregate.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(suppressed_done.notifications.is_empty());
+    store
+        .set_policy(NotificationPolicy {
+            scope: NotificationScope::default(),
+            kinds: vec![
+                NotificationKind::Attention,
+                NotificationKind::Error,
+                NotificationKind::AllIdle,
+                NotificationKind::Done,
+            ],
+        })
+        .unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("done"));
+    let duplicate_done = store
+        .page(
+            &session_query(),
+            Some(&suppressed_done.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(
+        duplicate_done.notifications.is_empty(),
+        "enabling Done must not replay a tracked completion episode"
+    );
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("done"));
+    let enabled = store
+        .page(
+            &session_query(),
+            Some(&duplicate_done.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        enabled
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::Done]
+    );
+    // Withdrawal from working does not fabricate all-idle.
+    observe_pane(&mut store, "pane-b", "workspace-a", Some("idle"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    let mut withdrawn = observation(None);
+    withdrawn.source.pane_id = "pane-a".into();
+    withdrawn.source.workspace_id = Some("workspace-a".into());
+    store.observe(withdrawn, now_ms()).unwrap();
+    let after_withdrawal = store
+        .page(
+            &session_query(),
+            Some(&enabled.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(after_withdrawal.notifications.is_empty());
+}
+#[test]
+fn legacy_queries_advance_past_session_aggregates() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    let baseline = page(&mut store, None).cursor;
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let legacy = page(&mut store, Some(&baseline));
+    assert!(legacy.notifications.is_empty());
+    assert_eq!(legacy.cursor.sequence, 1);
+    let channel_only = store
+        .page(
+            &NotificationQuery {
+                include_channel_attention: true,
+                ..Default::default()
+            },
+            Some(&baseline),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(channel_only.notifications.is_empty());
+    assert_eq!(channel_only.cursor.sequence, 1);
+    let aggregate = store
+        .page(&session_query(), Some(&baseline), false, now_ms(), health())
+        .unwrap();
+    assert_eq!(aggregate.notifications.len(), 1);
+    assert_eq!(aggregate.notifications[0].kind, NotificationKind::AllIdle);
+}
+
+#[test]
+fn legacy_implicit_default_policy_migrates_without_overwriting_explicit_policies() {
+    let (_first_directory, first_root) = root();
+    let legacy = NotificationPolicy {
+        scope: NotificationScope::default(),
+        kinds: vec![
+            NotificationKind::Attention,
+            NotificationKind::Error,
+            NotificationKind::Idle,
+            NotificationKind::Done,
+        ],
+    };
+    let scoped = NotificationPolicy {
+        scope: NotificationScope {
+            session_id: Some("session-a".into()),
+            workspace_id: Some("workspace-a".into()),
+            pane_id: None,
+        },
+        kinds: vec![NotificationKind::Done],
+    };
+    let mut first = store(&first_root);
+    first.set_policy(scoped.clone()).unwrap();
+    first
+        .connection_for_test()
+        .execute(
+            "UPDATE policies SET rule=?1 WHERE scope=?2",
+            rusqlite::params![
+                serde_json::to_string(&legacy).unwrap(),
+                serde_json::to_string(&legacy.scope).unwrap()
+            ],
+        )
+        .unwrap();
+    first
+        .connection_for_test()
+        .execute_batch("PRAGMA user_version=1;")
+        .unwrap();
+    drop(first);
+    let reopened = store(&first_root);
+    assert_eq!(reopened.policies().len(), 2);
+    assert!(reopened.policies().contains(&NotificationPolicy::default()));
+    assert!(reopened.policies().contains(&scoped));
+    assert_eq!(
+        reopened
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    drop(reopened);
+    let reopened_again = store(&first_root);
+    assert_eq!(reopened_again.policies().len(), 2);
+    assert!(
+        reopened_again
+            .policies()
+            .contains(&NotificationPolicy::default())
+    );
+    assert!(reopened_again.policies().contains(&scoped));
+    drop(reopened_again);
+
+    let (_reordered_directory, reordered_root) = root();
+    let reordered = NotificationPolicy {
+        scope: NotificationScope::default(),
+        kinds: vec![
+            NotificationKind::Done,
+            NotificationKind::Idle,
+            NotificationKind::Error,
+            NotificationKind::Attention,
+        ],
+    };
+    let mut first = store(&reordered_root);
+    first.set_policy(reordered.clone()).unwrap();
+    first
+        .connection_for_test()
+        .execute_batch("PRAGMA user_version=1;")
+        .unwrap();
+    drop(first);
+    let reopened = store(&reordered_root);
+    assert_eq!(
+        reopened.policies(),
+        [reordered],
+        "explicitly reordered legacy policies must be preserved"
+    );
+    drop(reopened);
+
+    let (_directory, explicit_root) = root();
+    let explicit = NotificationPolicy {
+        scope: NotificationScope::default(),
+        kinds: vec![NotificationKind::Attention, NotificationKind::Error],
+    };
+    let mut first = store(&explicit_root);
+    first.set_policy(explicit.clone()).unwrap();
+    first
+        .connection_for_test()
+        .execute_batch("PRAGMA user_version=1;")
+        .unwrap();
+    drop(first);
+    let reopened = store(&explicit_root);
+    assert_eq!(reopened.policies(), [explicit]);
+    drop(reopened);
+
+    let mut current = store(&explicit_root);
+    current.set_policy(legacy.clone()).unwrap();
+    drop(current);
+    let reopened = store(&explicit_root);
+    assert_eq!(
+        reopened.policies(),
+        [legacy],
+        "explicit legacy-shaped overrides on storage version 2 must be preserved"
+    );
+}
+
+#[test]
+fn aggregate_retires_previous_session_runtime_but_ignores_stale_withdrawal() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    let now = now_ms();
+    for index in 0..storage::MAX_EPISODES {
+        let mut old = observation(Some("working"));
+        old.source.pane_id = format!("old-pane-{index}");
+        store.observe(old, now).unwrap();
+    }
+    let mut replacement = observation(Some("working"));
+    replacement.source.session.session_instance_id = "opening-b".into();
+    replacement.source.pane_id = "pane-b".into();
+    store
+        .observe(replacement.clone(), now)
+        .expect("previous runtime capacity must be released");
+    let mut stale = observation(None);
+    stale.source.pane_id = "old-pane-0".into();
+    store.observe(stale, now).unwrap();
+    replacement.state = Some("idle".into());
+    store.observe(replacement, now).unwrap();
+    let records = store
+        .page(&session_query(), None, false, now, health())
+        .unwrap()
+        .notifications;
+    assert_eq!(
+        records.iter().map(|record| record.kind).collect::<Vec<_>>(),
+        [NotificationKind::AllIdle]
+    );
+}
+
+#[test]
+fn aggregate_clears_prior_work_credits_when_an_episode_is_consumed() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    store
+        .set_policy(NotificationPolicy {
+            scope: NotificationScope::default(),
+            kinds: vec![NotificationKind::AllIdle],
+        })
+        .unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-b", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    observe_pane(&mut store, "pane-b", "workspace-a", Some("idle"));
+    let first = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert_eq!(first.notifications.len(), 1);
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("blocked"));
+    observe_pane(&mut store, "pane-b", "workspace-a", Some("working"));
+    let mut withdrawn = observation(None);
+    withdrawn.source.pane_id = "pane-b".into();
+    withdrawn.source.workspace_id = Some("workspace-a".into());
+    store.observe(withdrawn, now_ms()).unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let stale_credit = store
+        .page(
+            &session_query(),
+            Some(&first.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(
+        stale_credit.notifications.is_empty(),
+        "work from the previous idle episode must not satisfy the next withdrawal path"
+    );
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let rearmed = store
+        .page(
+            &session_query(),
+            Some(&stale_credit.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        rearmed
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::AllIdle]
+    );
+}
+
+#[test]
+fn aggregate_withdrawal_latch_consumes_idle_without_notifying_then_rearms() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    store
+        .set_policy(NotificationPolicy {
+            scope: NotificationScope::default(),
+            kinds: vec![NotificationKind::AllIdle],
+        })
+        .unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-b", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let mut withdrawn = observation(None);
+    withdrawn.source.pane_id = "pane-b".into();
+    withdrawn.source.workspace_id = Some("workspace-a".into());
+    store.observe(withdrawn, now_ms()).unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("blocked"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let consumed = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert!(consumed.notifications.is_empty());
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let rearmed = store
+        .page(
+            &session_query(),
+            Some(&consumed.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        rearmed
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::AllIdle]
+    );
+}
+
+#[test]
+fn pane_idle_and_aggregate_idle_commit_or_roll_back_atomically() {
+    let (_directory, root) = root();
+    let policy = NotificationPolicy {
+        scope: NotificationScope::default(),
+        kinds: vec![NotificationKind::Idle, NotificationKind::AllIdle],
+    };
+    {
+        let mut first = store(&root);
+        first.set_policy(policy.clone()).unwrap();
+        observe_pane(&mut first, "pane-a", "workspace-a", Some("working"));
+        first
+            .connection
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_second_notification
+                 BEFORE INSERT ON notifications WHEN NEW.sequence=2
+                 BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+            )
+            .unwrap();
+        let mut idle = observation(Some("idle"));
+        idle.source.pane_id = "pane-a".into();
+        idle.source.workspace_id = Some("workspace-a".into());
+        assert!(first.observe(idle, now_ms()).is_err());
+        assert_eq!(first.retained().unwrap(), 0);
+        let sequence: i64 = first
+            .connection
+            .query_row(
+                "SELECT sequence FROM metadata WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sequence, 0);
+    }
+    let mut reopened = store(&root);
+    assert_eq!(reopened.policies(), [policy]);
+    observe_pane(&mut reopened, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut reopened, "pane-a", "workspace-a", Some("idle"));
+    let page = reopened
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert_eq!(
+        page.notifications
+            .iter()
+            .map(|record| (record.sequence, record.kind))
+            .collect::<Vec<_>>(),
+        [(1, NotificationKind::Idle), (2, NotificationKind::AllIdle)]
+    );
+}
+
+#[test]
+fn aggregate_consumes_credits_when_replacement_leaves_every_pane_idle() {
+    let (_directory, root) = root();
+    let mut store = store(&root);
+    store
+        .set_policy(NotificationPolicy {
+            scope: NotificationScope::default(),
+            kinds: vec![NotificationKind::AllIdle],
+        })
+        .unwrap();
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-b", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let mut replacement = observation(Some("idle"));
+    replacement.source.pane_id = "pane-b".into();
+    replacement.source.workspace_id = Some("workspace-a".into());
+    replacement.source.process.birth = "birth-b".into();
+    store.observe(replacement, now_ms()).unwrap();
+    let replaced = store
+        .page(&session_query(), None, false, now_ms(), health())
+        .unwrap();
+    assert!(replaced.notifications.is_empty());
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("blocked"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let no_stale_credit = store
+        .page(
+            &session_query(),
+            Some(&replaced.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert!(no_stale_credit.notifications.is_empty());
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("working"));
+    observe_pane(&mut store, "pane-a", "workspace-a", Some("idle"));
+    let rearmed = store
+        .page(
+            &session_query(),
+            Some(&no_stale_credit.cursor),
+            false,
+            now_ms(),
+            health(),
+        )
+        .unwrap();
+    assert_eq!(
+        rearmed
+            .notifications
+            .iter()
+            .map(|record| record.kind)
+            .collect::<Vec<_>>(),
+        [NotificationKind::AllIdle]
+    );
+}
+
+#[test]
+fn failed_retained_validation_does_not_commit_legacy_migration() {
+    let (_directory, root) = root();
+    let legacy = NotificationPolicy {
+        scope: NotificationScope::default(),
+        kinds: vec![
+            NotificationKind::Attention,
+            NotificationKind::Error,
+            NotificationKind::Idle,
+            NotificationKind::Done,
+        ],
+    };
+    {
+        let first = store(&root);
+        first
+            .connection
+            .execute(
+                "UPDATE policies SET rule=?1 WHERE scope=?2",
+                rusqlite::params![
+                    serde_json::to_string(&legacy).unwrap(),
+                    serde_json::to_string(&legacy.scope).unwrap()
+                ],
+            )
+            .unwrap();
+        first
+            .connection
+            .execute_batch(
+                "UPDATE metadata SET retained=1 WHERE singleton=1;
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        storage::Store::open(&root).unwrap(),
+        storage::Opened::Unavailable(_)
+    ));
+    let connection = rusqlite::Connection::open(root.join("notifications.sqlite3")).unwrap();
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    let stored: String = connection
+        .query_row("SELECT rule FROM policies", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<NotificationPolicy>(&stored).unwrap(),
+        legacy
+    );
 }

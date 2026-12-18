@@ -190,6 +190,7 @@ fn write_query(
         kinds,
         value.limit,
         value.include_channel_attention,
+        value.include_session_aggregates,
     ))
 }
 
@@ -204,6 +205,7 @@ fn read_query(
         kinds: read_kinds(value.kinds()?, budget)?,
         limit: value.limit()?,
         include_channel_attention: value.include_channel_attention()?,
+        include_session_aggregates: value.include_session_aggregates()?,
     })
 }
 
@@ -213,13 +215,14 @@ pub(super) fn write_kinds(
     budget: &mut Budget,
 ) -> Result<Offset<[g::NotificationKind]>> {
     budget.vector(values.len(), 1)?;
-    let mut kinds = [g::NotificationKind::Attention; 4];
+    let mut kinds = [g::NotificationKind::Attention; NotificationKind::ALL.len()];
     for (target, value) in kinds.iter_mut().zip(values) {
         *target = match value {
             NotificationKind::Attention => g::NotificationKind::Attention,
             NotificationKind::Error => g::NotificationKind::Error,
             NotificationKind::Idle => g::NotificationKind::Idle,
             NotificationKind::Done => g::NotificationKind::Done,
+            NotificationKind::AllIdle => g::NotificationKind::AllIdle,
         };
     }
     Ok(builder.create_vector(&kinds[..values.len()]))
@@ -232,7 +235,10 @@ pub(super) fn read_kinds(
     >,
     budget: &mut Budget,
 ) -> Result<Vec<NotificationKind>> {
-    ensure!(values.len() <= 4, "too many notification kinds");
+    ensure!(
+        values.len() <= NotificationKind::ALL.len(),
+        "too many notification kinds"
+    );
     budget.vector(values.len(), std::mem::size_of::<NotificationKind>())?;
     values
         .iter()
@@ -242,6 +248,7 @@ pub(super) fn read_kinds(
                 g::NotificationKind::Error => NotificationKind::Error,
                 g::NotificationKind::Idle => NotificationKind::Idle,
                 g::NotificationKind::Done => NotificationKind::Done,
+                g::NotificationKind::AllIdle => NotificationKind::AllIdle,
             })
         })
         .collect()

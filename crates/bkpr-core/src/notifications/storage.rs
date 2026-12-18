@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
     ChannelNotificationSource, Notification, NotificationCursor, NotificationHealth,
     NotificationKind, NotificationPage, NotificationPolicy, NotificationQuery, NotificationScope,
-    NotificationSource, PaneNotificationSource,
+    NotificationSource, PaneNotificationSource, SessionNotificationSource,
 };
 use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, Transaction, params};
@@ -28,6 +28,18 @@ pub(super) const MAX_EPISODES: usize = 4096;
 pub(super) const MAX_CHANNEL_ATTENTION_RECEIPTS: usize = 4096;
 pub(super) const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const APPLICATION_ID: i64 = 0x424b4e31;
+const STORAGE_VERSION: i64 = 2;
+/// The host policy inserted by schema version 1 when no explicit policy existed.
+const LEGACY_DEFAULT_KINDS: [NotificationKind; 4] = [
+    NotificationKind::Attention,
+    NotificationKind::Error,
+    NotificationKind::Idle,
+    NotificationKind::Done,
+];
+fn is_legacy_default_policy(policy: &NotificationPolicy) -> bool {
+    policy.scope == NotificationScope::default()
+        && policy.kinds.as_slice() == LEGACY_DEFAULT_KINDS.as_slice()
+}
 
 struct Lease(File);
 impl Drop for Lease {
@@ -101,6 +113,39 @@ struct Episode {
     identity: Identity,
     state: State,
     seen: u8,
+    worked: bool,
+}
+struct SessionRuntime {
+    daemon_id: String,
+    session_instance_id: String,
+}
+impl SessionRuntime {
+    fn new(session: &bkpr_protocol::SessionInfo) -> Self {
+        Self {
+            daemon_id: session.daemon_id.clone(),
+            session_instance_id: session.session_instance_id.clone(),
+        }
+    }
+    fn matches(&self, session: &bkpr_protocol::SessionInfo) -> bool {
+        self.daemon_id == session.daemon_id
+            && self.session_instance_id == session.session_instance_id
+    }
+}
+struct SessionEpisodes {
+    runtime: SessionRuntime,
+    panes: BTreeMap<String, Episode>,
+    idle: usize,
+    worked: usize,
+    idle_episode: bool,
+}
+struct EpisodeUpdate {
+    state: State,
+    seen: u8,
+    worked: bool,
+    idle: usize,
+    worked_count: usize,
+    idle_episode: bool,
+    clear_worked: bool,
 }
 
 pub(super) struct Store {
@@ -112,7 +157,7 @@ pub(super) struct Store {
     policies: Vec<NotificationPolicy>,
     dropped: u64,
     failed: bool,
-    episodes: BTreeMap<String, BTreeMap<String, Episode>>,
+    episodes: BTreeMap<String, SessionEpisodes>,
     episode_count: usize,
     next_expiry: Option<Option<u64>>,
     pub(super) push_dirty: bool,
@@ -175,7 +220,7 @@ impl Store {
         );
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
-            version == 0 || version == 1,
+            version == 0 || version == 1 || version == STORAGE_VERSION,
             "unsupported notification storage version"
         );
         let integrity: String =
@@ -204,7 +249,7 @@ impl Store {
                  CREATE TRIGGER notification_delete AFTER DELETE ON notifications BEGIN UPDATE metadata SET retained=retained-1,bytes=bytes-old.bytes; END;
                  CREATE TABLE policies (scope TEXT PRIMARY KEY, rule TEXT NOT NULL);
                  PRAGMA application_id=1112231473;
-                 PRAGMA user_version=1;"
+                 PRAGMA user_version=2;"
             )?;
             transaction.execute(
                 "INSERT INTO metadata VALUES (1, ?1, 0, 0, 0, 0, 0)",
@@ -267,6 +312,19 @@ impl Store {
                 "ambiguous persisted notification policy"
             );
         }
+        let upgrade_schema = !empty && version < STORAGE_VERSION;
+        let migrated_root = if upgrade_schema {
+            policies
+                .iter()
+                .position(is_legacy_default_policy)
+                .map(|index| {
+                    let policy = NotificationPolicy::default();
+                    policies[index] = policy.clone();
+                    policy
+                })
+        } else {
+            None
+        };
         let dropped: u64 = connection.query_row(
             "SELECT dropped FROM metadata WHERE singleton=1",
             [],
@@ -335,6 +393,20 @@ impl Store {
                 expected == latest,
                 "incomplete persisted notification sequence"
             );
+        }
+        if upgrade_schema {
+            let transaction = store.connection.unchecked_transaction()?;
+            if let Some(policy) = migrated_root {
+                transaction.execute(
+                    "INSERT INTO policies VALUES (?1,?2) ON CONFLICT(scope) DO UPDATE SET rule=excluded.rule",
+                    params![
+                        serde_json::to_string(&policy.scope)?,
+                        serde_json::to_string(&policy)?
+                    ],
+                )?;
+            }
+            transaction.pragma_update(None, "user_version", STORAGE_VERSION)?;
+            transaction.commit()?;
         }
         store.prune(now_ms())?;
         Ok(store)
@@ -508,7 +580,6 @@ impl Store {
                 observed_at_ms,
                 now,
             )?
-            .1
         } else {
             false
         };
@@ -541,22 +612,58 @@ impl Store {
     }
     fn observe_inner(&mut self, observation: NotificationObservation, now: u64) -> Result<bool> {
         let source = &observation.source;
-        let previous = self
-            .episodes
-            .get(&source.session.session_id)
-            .and_then(|panes| panes.get(&source.pane_id));
-        let prior = previous.filter(|episode| episode.identity.matches(source));
+        let session_id = source.session.session_id.as_str();
         let Some(state) = observation.state.as_deref() else {
-            if prior.is_some() {
-                let panes = self.episodes.get_mut(&source.session.session_id).unwrap();
-                panes.remove(&source.pane_id);
+            let session = self.episodes.get(session_id);
+            let previous = session.and_then(|session| session.panes.get(&source.pane_id));
+            let prior_matches = session
+                .is_some_and(|session| session.runtime.matches(&source.session))
+                && previous.is_some_and(|episode| episode.identity.matches(source));
+            if prior_matches {
+                let mut empty = false;
+                {
+                    let session = self.episodes.get_mut(session_id).unwrap();
+                    if let Some(removed) = session.panes.remove(&source.pane_id) {
+                        if removed.state == State::Idle {
+                            session.idle -= 1;
+                        }
+                        if removed.worked {
+                            session.worked -= 1;
+                        }
+                        if session.panes.is_empty() {
+                            empty = true;
+                        } else if session.idle == session.panes.len()
+                            && session.worked > 0
+                            && !session.idle_episode
+                        {
+                            // A withdrawn source is not an explicit idle transition.
+                            session.idle_episode = true;
+                            session.worked = 0;
+                            for episode in session.panes.values_mut() {
+                                episode.worked = false;
+                            }
+                        }
+                    }
+                }
                 self.episode_count -= 1;
-                if panes.is_empty() {
-                    self.episodes.remove(&source.session.session_id);
+                if empty {
+                    self.episodes.remove(session_id);
                 }
             }
             return Ok(false);
         };
+        if self
+            .episodes
+            .get(session_id)
+            .is_some_and(|session| !session.runtime.matches(&source.session))
+        {
+            let retired = self.episodes.remove(session_id).unwrap();
+            self.episode_count -= retired.panes.len();
+        }
+        let session = self.episodes.get(session_id);
+        let previous = session.and_then(|session| session.panes.get(&source.pane_id));
+        let prior_matches = previous.is_some_and(|episode| episode.identity.matches(source));
+        let prior = previous.filter(|_| prior_matches);
         let state = match state {
             "working" => State::Working,
             "blocked" => State::Blocked,
@@ -569,6 +676,7 @@ impl Store {
             previous.is_some() || self.episode_count < MAX_EPISODES,
             EpisodeCapacity
         );
+        let prior_state = prior.map(|episode| episode.state);
         let mut seen = prior.map_or(0, |episode| episode.seen);
         let attention = match observation.kind.as_deref() {
             None => 1,
@@ -594,70 +702,169 @@ impl Store {
                 seen |= 32;
                 Some(NotificationKind::Done)
             }
-            State::Idle if prior.is_some_and(|episode| episode.state == State::Working) => {
-                Some(NotificationKind::Idle)
-            }
+            State::Idle if prior_state == Some(State::Working) => Some(NotificationKind::Idle),
             _ => None,
         };
-        let enabled = candidate.filter(|kind| {
+        let pane_kind = candidate.filter(|kind| {
             self.policy_enables(
                 *kind,
-                &source.session.session_id,
+                session_id,
                 source.workspace_id.as_deref(),
                 Some(&source.pane_id),
             )
         });
-        if prior.is_some_and(|episode| episode.state == state && episode.seen == seen)
-            && enabled.is_none()
-        {
+
+        let old_state = previous.map(|episode| episode.state);
+        let old_worked = previous.is_some_and(|episode| episode.worked);
+        let (panes_len, idle, worked, idle_episode, prior_worked) =
+            session.map_or((0, 0, 0, false, false), |session| {
+                (
+                    session.panes.len(),
+                    session.idle,
+                    session.worked,
+                    session.idle_episode,
+                    prior.is_some_and(|episode| episode.worked),
+                )
+            });
+        let replaced = previous.is_some() && !prior_matches;
+        let new_worked = if replaced {
+            state == State::Working
+        } else {
+            prior_worked || state == State::Working
+        };
+        let idle_after =
+            idle - usize::from(old_state == Some(State::Idle)) + usize::from(state == State::Idle);
+        let mut worked_after = worked - usize::from(old_worked) + usize::from(new_worked);
+        let panes_len_after = panes_len + usize::from(previous.is_none());
+        let mut idle_episode_after = if state == State::Working {
+            false
+        } else {
+            idle_episode
+        };
+        let all_idle = panes_len_after > 0 && idle_after == panes_len_after;
+        let idle_episode_ready =
+            all_idle && worked_after > 0 && !idle_episode_after && prior_state != Some(State::Idle);
+        let aggregate_enabled = if idle_episode_ready {
+            idle_episode_after = true;
+            worked_after = 0;
+            prior_matches && self.policy_enables(NotificationKind::AllIdle, session_id, None, None)
+        } else {
+            false
+        };
+        let clear_worked = idle_episode_ready;
+
+        let episode_changed = !prior_matches
+            || prior_state != Some(state)
+            || seen != prior.map_or(0, |episode| episode.seen)
+            || old_worked != new_worked
+            || idle_episode != idle_episode_after;
+        if pane_kind.is_none() && !aggregate_enabled && !episode_changed {
             return Ok(false);
         }
-        if let Some(kind) = enabled {
+
+        let mut changed = false;
+        if pane_kind.is_some() || aggregate_enabled {
             let transaction = self.connection.transaction()?;
-            let (notification, push_created) = insert_notification(
-                &transaction,
-                &self.store_id,
-                NotificationSource::Pane(observation.source),
-                kind,
-                if kind == NotificationKind::Attention {
-                    observation.kind
-                } else {
-                    None
-                },
-                observation.observed_at_ms,
-                now,
-            )?;
+            let mut push_created = false;
+            if let Some(kind) = pane_kind {
+                push_created |= insert_notification(
+                    &transaction,
+                    &self.store_id,
+                    NotificationSource::Pane(observation.source.clone()),
+                    kind,
+                    if kind == NotificationKind::Attention {
+                        observation.kind.clone()
+                    } else {
+                        None
+                    },
+                    observation.observed_at_ms,
+                    now,
+                )?;
+            }
+            if aggregate_enabled {
+                push_created |= insert_notification(
+                    &transaction,
+                    &self.store_id,
+                    NotificationSource::Session(SessionNotificationSource {
+                        session: observation.source.session.clone(),
+                    }),
+                    NotificationKind::AllIdle,
+                    None,
+                    observation.observed_at_ms,
+                    now,
+                )?;
+            }
             transaction.commit()?;
             self.accepted_record_or_receipt(push_created);
-            self.update_episode(notification.source.as_pane().unwrap(), state, seen);
-            Ok(true)
-        } else {
-            self.update_episode(&observation.source, state, seen);
-            Ok(false)
+            changed = true;
         }
+        self.apply_episode(
+            &observation.source,
+            EpisodeUpdate {
+                state,
+                seen,
+                worked: new_worked,
+                idle: idle_after,
+                worked_count: worked_after,
+                idle_episode: idle_episode_after,
+                clear_worked,
+            },
+        );
+        Ok(changed)
     }
-    fn update_episode(&mut self, source: &PaneNotificationSource, state: State, seen: u8) {
+    fn apply_episode(&mut self, source: &PaneNotificationSource, update: EpisodeUpdate) {
         if !self.episodes.contains_key(&source.session.session_id) {
-            self.episodes
-                .insert(source.session.session_id.clone(), BTreeMap::new());
-        }
-        let panes = self.episodes.get_mut(&source.session.session_id).unwrap();
-        if let Some(episode) = panes.get_mut(&source.pane_id) {
-            if !episode.identity.matches(source) {
-                episode.identity = Identity::new(source);
-            }
-            episode.state = state;
-            episode.seen = seen;
-        } else {
+            let mut panes = BTreeMap::new();
             panes.insert(
                 source.pane_id.clone(),
                 Episode {
                     identity: Identity::new(source),
-                    state,
-                    seen,
+                    state: update.state,
+                    seen: update.seen,
+                    worked: update.worked,
                 },
             );
             self.episode_count += 1;
+            let session = SessionEpisodes {
+                runtime: SessionRuntime::new(&source.session),
+                panes,
+                idle: update.idle,
+                worked: update.worked_count,
+                idle_episode: update.idle_episode,
+            };
+            self.episodes
+                .insert(source.session.session_id.clone(), session);
+            return;
+        }
+        let session = self.episodes.get_mut(&source.session.session_id).unwrap();
+        if let Some(episode) = session.panes.get_mut(&source.pane_id) {
+            if !episode.identity.matches(source) {
+                episode.identity = Identity::new(source);
+            }
+            episode.state = update.state;
+            episode.seen = update.seen;
+            episode.worked = update.worked;
+        } else {
+            session.panes.insert(
+                source.pane_id.clone(),
+                Episode {
+                    identity: Identity::new(source),
+                    state: update.state,
+                    seen: update.seen,
+                    worked: update.worked,
+                },
+            );
+            self.episode_count += 1;
+        }
+        session.idle = update.idle;
+        session.idle_episode = update.idle_episode;
+        if update.clear_worked {
+            session.worked = 0;
+            for episode in session.panes.values_mut() {
+                episode.worked = false;
+            }
+        } else {
+            session.worked = update.worked_count;
         }
     }
     fn prune(&mut self, now: u64) -> Result<()> {
@@ -780,8 +987,12 @@ impl Store {
             for row in rows {
                 let (entry_sequence, record) = row?;
                 let notification: Notification = serde_json::from_str(&record)?;
-                let matches = (query.include_channel_attention
-                    || notification.source.as_pane().is_some())
+                let source_included = match &notification.source {
+                    NotificationSource::Pane(_) => true,
+                    NotificationSource::Channel(_) => query.include_channel_attention,
+                    NotificationSource::Session(_) => query.include_session_aggregates,
+                };
+                let matches = source_included
                     && matches_scope(&query.scope, &notification.source)
                     && (query.kinds.is_empty() || query.kinds.contains(&notification.kind));
                 if matches
@@ -828,7 +1039,7 @@ fn insert_notification(
     attention_kind: Option<String>,
     observed_at_ms: u64,
     now: u64,
-) -> Result<(Notification, bool)> {
+) -> Result<bool> {
     let sequence: i64 = transaction.query_row(
         "SELECT sequence FROM metadata WHERE singleton=1",
         [],
@@ -868,7 +1079,7 @@ fn insert_notification(
     let push_created =
         super::push_store::enqueue_notification(transaction, &notification, store_id, now)?;
     prune_transaction(transaction, now)?;
-    Ok((notification, push_created))
+    Ok(push_created)
 }
 
 fn as_i64(value: u64) -> Result<i64> {
