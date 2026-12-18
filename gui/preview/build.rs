@@ -20,7 +20,7 @@ fn slint_path(path: &Path) -> String {
 fn main() {
     let fonts: HashMap<String, PathBuf> = [
         ("fonts", "BKPR_GUI_FONTS"),
-        ("terminal-fonts", "BKPR_GUI_TERMINAL_FONTS"),
+        ("terminal_fonts", "BKPR_GUI_TERMINAL_FONTS"),
     ]
     .map(|(library, variable)| {
         println!("cargo:rerun-if-env-changed={variable}");
@@ -35,16 +35,32 @@ fn main() {
     slint_build::compile_with_config("../ui/mobile.slint", config)
         .expect("compile the shared mobile UI");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        let fixture = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
-            .join("tests/markdown-table-fixture.slint");
         let fonts = env::var_os("BKPR_GUI_FONTS").expect("BKPR_GUI_FONTS is set");
-        let output =
-            PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("markdown-table-fixture.rs");
-        let wrapper = format!(
-            "slint::slint! {{\n    #[edition = \"1.19\"]\n    #[library_path(fonts) = {}]\n    export {{ MarkdownTableFixture, ChatTableRow, ChatTableCell, ChatTableAlignment }} from {};\n}}\n",
-            slint_path(Path::new(&fonts)),
-            slint_path(&fixture),
-        );
-        fs::write(output, wrapper).expect("write the Markdown table regression wrapper");
+        let terminal_fonts =
+            env::var_os("BKPR_GUI_TERMINAL_FONTS").expect("BKPR_GUI_TERMINAL_FONTS is set");
+        for (fixture_name, output_name, exports) in [
+            (
+                "markdown-table-fixture.slint",
+                "markdown-table-fixture.rs",
+                "MarkdownTableFixture, ChatTableRow, ChatTableCell, ChatTableAlignment",
+            ),
+            (
+                "chat-link-fixture.slint",
+                "chat-link-fixture.rs",
+                "ChatLinkFixture, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatAttachment, ChatPreview, ChannelChoice, ChatIntent, ChatTableRow, ChatTableCell, ChatTableAlignment",
+            ),
+        ] {
+            let fixture = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+                .join("tests")
+                .join(fixture_name);
+            let output = PathBuf::from(env::var("OUT_DIR").unwrap()).join(output_name);
+            let wrapper = format!(
+                "slint::slint! {{\n    #[edition = \"1.19\"]\n    #[library_path(fonts) = {}]\n    #[library_path(terminal_fonts) = {}]\n    export {{ {exports} }} from {};\n}}\n",
+                slint_path(Path::new(&fonts)),
+                slint_path(Path::new(&terminal_fonts)),
+                slint_path(&fixture),
+            );
+            fs::write(output, wrapper).expect("write the Slint regression wrapper");
+        }
     }
 }

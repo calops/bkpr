@@ -7,12 +7,29 @@ A synthetic release first can activate a TouchArea on Android Back or IME cancel
 Two-finger transitions must also cancel single-touch ownership instead of
 synthesizing a clickable release or final release. A remaining finger may
 continue panning after a gesture, but its final lift cancels rather than
-clicking.
+clicking. A delayed press released after moving beyond tap tolerance also
+cancels rather than replaying as a click.
 
 ---
 --- a/input.rs
 +++ b/input.rs
-@@ -2377,6 +2377,9 @@
+@@ -1951,6 +1951,15 @@
+     let Some(DelayedPress { original_event, .. }) = mouse_input_state.delayed.take() else {
+         return mouse_input_state;
+     };
++    // A delayed press whose release moved beyond tap tolerance must not replay as a click.
++    if let (Some(press), Some(release)) = (original_event.position(), current_event.position()) {
++        let dx = release.x - press.x;
++        let dy = release.y - press.y;
++        if dx * dx + dy * dy > 64.0 {
++            mouse_input_state.send_delayed_exit_events(window_adapter);
++            return mouse_input_state;
++        }
++    }
+     let Some(((root, _), replay_path)) = mouse_input_state.item_stack.split_first() else {
+         return mouse_input_state;
+     };
+@@ -2377,6 +2386,9 @@
      active_touches: TouchMap,
      /// The finger forwarded as mouse events during single-touch.
      primary_touch_id: Option<i32>,
@@ -22,7 +39,7 @@ clicking.
      gesture_state: GestureRecognitionState,
  }
  
-@@ -2385,6 +2388,7 @@
+@@ -2385,6 +2397,7 @@
          Self {
              active_touches: TouchMap::default(),
              primary_touch_id: None,
@@ -30,7 +47,7 @@ clicking.
              gesture_state: GestureRecognitionState::Idle,
          }
      }
-@@ -2480,6 +2484,7 @@
+@@ -2480,6 +2493,7 @@
          if total == 1 {
              // First finger: become primary, forward as mouse press.
              self.primary_touch_id = Some(id);
@@ -38,7 +55,7 @@ clicking.
              self.gesture_state = GestureRecognitionState::Idle;
              events.push(MouseEvent::Pressed {
                  position,
-@@ -2492,13 +2497,11 @@
+@@ -2492,13 +2506,11 @@
              // Second finger: transition Idle → TwoFingersDown.
              let finger_ids = self.active_touches.first_two_ids().unwrap_or((0, 0));
  
@@ -57,7 +74,7 @@ clicking.
  
              // Compute initial geometry for threshold detection.
              let (initial_distance, last_angle) =
-@@ -2509,13 +2512,7 @@
+@@ -2509,13 +2521,7 @@
                  last_angle,
              };
  
@@ -72,7 +89,7 @@ clicking.
          }
          // 3+ fingers: tracked in active_touches but ignored for gesture.
      }
-@@ -2638,13 +2635,16 @@
+@@ -2638,13 +2644,16 @@
              GestureRecognitionState::Idle => {
                  if self.primary_touch_id == Some(id) {
                      self.primary_touch_id = None;
@@ -96,7 +113,7 @@ clicking.
                      events.push(MouseEvent::Exit);
                  }
              }
-@@ -2654,6 +2654,7 @@
+@@ -2654,6 +2663,7 @@
                      if let Some(remaining) = self.active_touches.first() {
                          let remaining_pos = remaining.position;
                          self.primary_touch_id = Some(remaining.id);
@@ -104,7 +121,7 @@ clicking.
                          events.push(MouseEvent::Pressed {
                              position: remaining_pos,
                              button: PointerEventButton::Left,
-@@ -2663,10 +2664,12 @@
+@@ -2663,10 +2673,12 @@
                          });
                      } else {
                          self.primary_touch_id = None;
@@ -117,7 +134,7 @@ clicking.
                      events.push(MouseEvent::Exit);
                  }
              }
-@@ -2683,8 +2686,10 @@
+@@ -2683,8 +2695,10 @@
                  };
                  if let Some((rid, _)) = remaining {
                      self.primary_touch_id = Some(rid);
@@ -128,7 +145,7 @@ clicking.
                  }
  
                  events.push(MouseEvent::PinchGesture {
-@@ -2921,7 +2926,7 @@
+@@ -2921,7 +2935,7 @@
  
          let evs =
              state.process(1, pt(100.0, 200.0), TouchPhase::Cancelled, None, Default::default());
@@ -137,7 +154,7 @@ clicking.
      }
  
      #[test]
-@@ -2940,16 +2945,16 @@
+@@ -2940,16 +2954,16 @@
      // -----------------------------------------------------------------------
  
      #[test]
@@ -157,7 +174,7 @@ clicking.
          assert!(matches!(state.gesture_state, GestureRecognitionState::TwoFingersDown { .. }));
  
          // Move finger 2 far enough to trigger pinch (> 8px threshold).
-@@ -3072,6 +3077,11 @@
+@@ -3072,6 +3086,11 @@
          assert_eq!(classified, vec![Ev::PinchEnded, Ev::RotationEnded, Ev::Pressed(0.0, 0.0)]);
          assert!(matches!(state.gesture_state, GestureRecognitionState::Idle));
          assert_eq!(state.primary_touch_id, Some(1));
@@ -169,7 +186,7 @@ clicking.
      }
  
      #[test]
-@@ -3104,6 +3114,11 @@
+@@ -3104,6 +3123,11 @@
          assert_eq!(classified, vec![Ev::Pressed(100.0, 200.0)]);
          assert!(matches!(state.gesture_state, GestureRecognitionState::Idle));
          assert_eq!(state.primary_touch_id, Some(1));

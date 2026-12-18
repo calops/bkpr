@@ -593,6 +593,7 @@ dependencies = [
  "pulldown-cmark",
  "slint",
  "slint-build",
+ "url",
  "wasm-bindgen",
  "web-time",
 ]

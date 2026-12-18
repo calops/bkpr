@@ -336,6 +336,10 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     let browser = PaneBrowser::bind(&view, bkpr_foreground_runtime::UsageThresholds::default())
         .map_err(|error| error.to_string())?;
     browser.configure_clipboard(crate::clipboard::SystemClipboard::new(&app));
+    let link_app = app.clone();
+    browser.configure_external_links(move |url| {
+        crate::links::open(&link_app, url).map_err(|error| anyhow::anyhow!("{error}"))
+    });
     let _downloads = downloads::Binding::new(&app, &view, &browser, files.clone())
         .map_err(|error| error.to_string())?;
     let _attachments =

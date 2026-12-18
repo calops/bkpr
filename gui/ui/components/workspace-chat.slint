@@ -204,6 +204,7 @@ component MarkdownBlock inherits VerticalLayout {
             padding-top: root.code ? 8px : 0px;
             padding-bottom: self.padding-top;
             StyledText {
+                selectable: true;
                 text: root.block.text;
                 default-font-family: root.code ? Theme.mono : "";
                 default-font-size: root.block.kind == ChatBlockKind.heading
@@ -382,6 +383,7 @@ component Post inherits VerticalLayout {
     in property <string> preview-reveal-key;
     callback save-attachment(string);
     callback preview-attachment(string);
+    callback open-link(string);
     callback reveal-attachment(PreviewBounds);
     callback open-image(string);
     callback image-visible(string, bool, int, int, bool);
@@ -414,8 +416,14 @@ component Post inherits VerticalLayout {
             images-available: root.images-available; scroll-enabled: root.scroll-enabled;
             viewport-top: root.viewport-top; viewport-height: root.viewport-height;
             follow-link(key) => {
-                if (root.attachments-available && !root.transfer-active) {
-                    root.preview-attachment(":styled:" + key);
+                if (root.scroll-enabled) {
+                    if (key.starts-with("bkpr-inline:")) {
+                        if (root.attachments-available && !root.transfer-active) {
+                            root.preview-attachment(":styled:" + key);
+                        }
+                    } else {
+                        root.open-link(key);
+                    }
                 }
             }
             open-image => { root.open-image(block.attachment); }
@@ -455,6 +463,7 @@ component HistoryPosts inherits VerticalLayout {
     in property <string> preview-reveal-key;
     callback save-attachment(string, string);
     callback preview-attachment(string, string);
+    callback open-link(string);
     callback reveal-attachment(PreviewBounds);
     callback open-image(string, string);
     callback image-visible(string, string, bool, int, int, bool);
@@ -474,6 +483,7 @@ component HistoryPosts inherits VerticalLayout {
         export-supported: root.export-supported; transfer-active: root.preview.saving && root.preview.busy;
         save-attachment(id) => { root.save-attachment(row.id, id); }
         preview-attachment(id) => { root.preview-attachment(row.id, id); }
+        open-link(key) => { root.open-link(key); }
         open-image(id) => { root.open-image(row.id, id); }
         image-visible(id, full, occurrence, visit, visible) => {
             root.image-visible(row.id, id, full, occurrence, visit, visible);
@@ -484,13 +494,14 @@ component HistoryPosts inherits VerticalLayout {
 
 export component WorkspaceBreadcrumb inherits Rectangle {
     in property <bool> floating;
+    in property <bool> tap-barrier: true;
     in property <string> session-name;
     in property <string> workspace-name;
     in property <string> pane-name;
 
     property <bool> has-pane: root.pane-name != "";
     property <length> inner-width: max(0px, root.width - 29px);
-    if root.floating: GlassSurface {}
+    if root.floating: GlassSurface { tap-barrier: root.tap-barrier; }
     crumbs := Rectangle {
         x: 13px; y: root.has-pane ? 3px : 0px;
         width: root.inner-width; height: root.has-pane ? root.height / 2 - 3px : root.height;
@@ -602,6 +613,7 @@ export component WorkspaceChat inherits Rectangle {
     callback channels-action();
     callback preview-attachment(string, string);
     callback save-attachment(string, string);
+    callback open-link(string);
     callback open-image(string, string);
     callback image-visible(string, string, bool, int, int, bool);
     public function focus-back() { if (root.input-enabled) { back-button.focus-action(); } }
@@ -903,6 +915,7 @@ export component WorkspaceChat inherits Rectangle {
                     export-supported: root.export-supported;
                     save-attachment(post, id) => { root.save-attachment(post, id); }
                     preview-attachment(post, id) => { root.preview-attachment(post, id); }
+                    open-link(key) => { root.open-link(key); }
                     open-image(post, id) => { root.open-image(post, id); }
                     image-visible(post, id, full, occurrence, visit, visible) => {
                         root.image-visible(post, id, full, occurrence, visit, visible);
@@ -923,6 +936,7 @@ export component WorkspaceChat inherits Rectangle {
                         export-supported: root.export-supported;
                         save-attachment(post, id) => { root.save-attachment(post, id); }
                         preview-attachment(post, id) => { root.preview-attachment(post, id); }
+                        open-link(key) => { root.open-link(key); }
                         open-image(post, id) => { root.open-image(post, id); }
                         image-visible(post, id, full, occurrence, visit, visible) => {
                             root.image-visible(post, id, full, occurrence, visit, visible);
@@ -932,10 +946,12 @@ export component WorkspaceChat inherits Rectangle {
                     for item in root.samples: Post {
                         author: item.author; body: ChatFormatting.markdown(item.body); own: item.own;
                         scroll-enabled: root.thread-interactive;
+                        open-link(key) => { root.open-link(key); }
                     }
                     for text in root.posted: Post {
                         author: "You"; body: ChatFormatting.markdown(text); own: true;
                         scroll-enabled: root.thread-interactive;
+                        open-link(key) => { root.open-link(key); }
                     }
                     if root.history.length == 0 && root.inserted.length == 0 && root.samples.length == 0
                         && root.posted.length == 0 && (!root.busy || root.cached || root.live) && root.error-message == "": Text {
@@ -948,6 +964,7 @@ export component WorkspaceChat inherits Rectangle {
         }
     }
     status := GlassSurface {
+        tap-barrier: !root.channels-open;
         x: (root.width - self.width) / 2; y: rail.y + rail.height + 5px;
         width: min(root.width - 32px, status-items.preferred-width + 20px); height: 32px;
         property <ChatStatus> phase: !root.connected ? ChatStatus.normal
@@ -1017,6 +1034,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     if root.channels-open: TouchArea { enabled: root.channels-open && root.input-enabled; clicked => { root.back(); } }
     rail := GlassSurface {
+        tap-barrier: !root.channels-open;
         x: back-button.x; width: root.width - 2 * self.x; height: back-button.height;
         y: back-button.y + back-button.height + 8px;
         tint: Theme.card-face;
@@ -1070,6 +1088,7 @@ export component WorkspaceChat inherits Rectangle {
         items := VerticalLayout {
             width: menu.width; height: self.preferred-height; padding: 4px; spacing: 6px;
             for choice[index] in root.channels: GlassSurface {
+                tap-barrier: false;
                 height: 42px; tint: root.channel == index ? Theme.hover : Theme.canvas;
                 ChannelTab {
                     label-padding: 12px;
@@ -1082,6 +1101,7 @@ export component WorkspaceChat inherits Rectangle {
                 }
             }
             if root.channels-action-label != "": GlassSurface {
+                tap-barrier: false;
                 height: 42px;
                 ChannelTab {
                     label-padding: 12px;
@@ -1099,6 +1119,7 @@ export component WorkspaceChat inherits Rectangle {
     }
     WorkspaceBreadcrumb {
         floating: true;
+        tap-barrier: !root.channels-open;
         x: back-button.x + back-button.width + 8px; y: back-button.y;
         width: root.width - self.x - back-button.x; height: back-button.height;
         session-name: root.session-name;
@@ -1106,6 +1127,7 @@ export component WorkspaceChat inherits Rectangle {
     }
 
     composition-note := GlassSurface {
+        tap-barrier: !root.channels-open;
         x: composer.x; width: composer.width;
         height: root.can-discard && root.width < 345px ? 80px : 48px;
         y: composer.visible ? composer.y - self.height - 6px : root.height - self.height - 12px;
@@ -1126,6 +1148,7 @@ export component WorkspaceChat inherits Rectangle {
     }
 
     composer := Composer {
+        tap-barrier: !root.channels-open;
         x: 12px; y: root.height - self.height - 12px;
         width: root.width - 2 * self.x;
         visible: !root.connected || root.channel-id != "";

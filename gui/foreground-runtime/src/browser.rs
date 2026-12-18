@@ -3,6 +3,7 @@
 mod chat;
 mod clipboard;
 mod home;
+mod links;
 mod prompts;
 mod push;
 mod reconnect;
@@ -32,6 +33,8 @@ use std::{
 };
 
 pub use chat::AttachmentExportObserver;
+
+type ExternalLinkHandler = Rc<dyn Fn(&str) -> anyhow::Result<()>>;
 pub use push::{PushChallenge, PushDistributor, PushPlatform, PushTap};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -526,6 +529,7 @@ pub struct PaneBrowser {
     home_lookup: RefCell<Option<crate::FiniteWork>>,
     home_target: RefCell<Option<SharedString>>,
     attachment_export: RefCell<Option<chat::AttachmentExport>>,
+    external_links: RefCell<Option<ExternalLinkHandler>>,
     attachment: RefCell<chat::AttachmentFlow>,
     selected_pane: RefCell<Option<SharedString>>,
     terminal_foreground: Cell<bool>,
@@ -552,6 +556,7 @@ impl PaneBrowser {
             home_lookup: RefCell::new(None),
             home_target: RefCell::new(None),
             attachment_export: RefCell::new(None),
+            external_links: RefCell::new(None),
             attachment: RefCell::new(chat::AttachmentFlow::default()),
             selected_pane: RefCell::new(None),
             terminal_foreground: Cell::new(false),
