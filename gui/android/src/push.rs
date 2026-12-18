@@ -49,6 +49,16 @@ pub(super) struct PushTap {
     pub store_id: String,
     pub session_id: String,
     pub notification_id: String,
+    #[serde(default)]
+    pub destination: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub message_sequence: Option<u64>,
 }
 
 impl PushPlatform {

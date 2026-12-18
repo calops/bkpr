@@ -110,6 +110,11 @@ impl RuntimePush for PushPlatform {
             store_id: tap.store_id,
             session_id: tap.session_id,
             notification_id: tap.notification_id,
+            destination: tap.destination,
+            workspace_id: tap.workspace_id,
+            channel_id: tap.channel_id,
+            message_id: tap.message_id,
+            sequence: tap.message_sequence,
         }))
     }
 }

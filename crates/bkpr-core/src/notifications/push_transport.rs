@@ -18,7 +18,7 @@ use web_push::{
 };
 
 const MAX_ENDPOINT_BYTES: usize = 4096;
-const MAX_PAYLOAD_BYTES: usize = 3000;
+use super::MAX_PUSH_PAYLOAD_BYTES as MAX_PAYLOAD_BYTES;
 const MAX_PRIVATE_CIDRS: usize = 16;
 const MAX_DNS_ADDRESSES: usize = 16;
 const MAX_DNS_LOOKUPS: usize = 4;

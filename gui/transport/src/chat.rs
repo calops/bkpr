@@ -734,6 +734,56 @@ fn list_after(operation: &Operation) -> Option<&ChannelId> {
     after.as_ref()
 }
 
+fn channel_entry(channel: ChannelSummary) -> ChannelEntry {
+    ChannelEntry {
+        can_post: user_can_post(&channel),
+        workspace_id: channel.workspace_id,
+        id: channel.id,
+        name: channel.name,
+        direct: channel.direct,
+    }
+}
+
+/// Find one exact channel identity in the workspace in a single authenticated exchange.
+///
+/// Follows every list continuation under one deadline; neither a missing channel
+/// nor an exhausted workspace list is confused with a bounded page prefix.
+#[allow(clippy::too_many_arguments)]
+pub async fn find_workspace_channel(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    workspace: &str,
+    target: &ChannelId,
+    after: Option<ChannelId>,
+    deadline: Duration,
+) -> Result<Option<ChannelEntry>> {
+    let prepared = prepare_channel_session(config, pin, session)?;
+    timeout(deadline, async move {
+        let (_, found) = exchange(config, identity, prepared, None, async |client, _| {
+            let mut after = after;
+            loop {
+                let operation = channel_list(workspace, after.clone());
+                let response = read_channel_operation(client, &operation, deadline, None).await?;
+                let (channels, next_after) =
+                    checked_channel_list(response, workspace, after.as_ref())?;
+                if let Some(found) = channels.into_iter().find(|channel| channel.id == *target) {
+                    return Ok(Some(channel_entry(found)));
+                }
+                match next_after {
+                    Some(next) => after = Some(next),
+                    None => return Ok(None),
+                }
+            }
+        })
+        .await?;
+        Ok::<_, anyhow::Error>(found)
+    })
+    .await
+    .context("foreground SSH channel lookup deadline expired")?
+}
+
 /// Read one page for a channel selected from this exact live session over pinned SSH.
 ///
 /// The deadline covers connect through detach. Timeout, error or cancellation
@@ -1519,16 +1569,7 @@ fn project_channels(
 ) -> Result<ChannelPage> {
     let (channels, next_after) = checked_channel_list(response, workspace, after)?;
     Ok(ChannelPage {
-        channels: channels
-            .into_iter()
-            .map(|channel| ChannelEntry {
-                can_post: user_can_post(&channel),
-                workspace_id: channel.workspace_id,
-                id: channel.id,
-                name: channel.name,
-                direct: channel.direct,
-            })
-            .collect(),
+        channels: channels.into_iter().map(channel_entry).collect(),
         next_after,
     })
 }

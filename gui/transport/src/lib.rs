@@ -73,9 +73,9 @@ pub use chat::{
     AttachmentBytes, AttachmentPreview, ChannelAttachmentSpan, ChannelEntry, ChannelPage,
     ChannelUpdate, DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES,
     MAX_POST_BYTES, MessageAttachment, MessageEntry, MessagePresentation, PostOutcome,
-    download_attachment, download_attachment_with_progress, list_workspace_channels, new_post_key,
-    post_channel, read_attachment, read_attachment_preview, read_channel_history,
-    upload_channel_file, watch_channel,
+    download_attachment, download_attachment_with_progress, find_workspace_channel,
+    list_workspace_channels, new_post_key, post_channel, read_attachment, read_attachment_preview,
+    read_channel_history, upload_channel_file, watch_channel,
 };
 pub use clipboard::{ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel};
 pub use consent::ConsentAccess;
@@ -86,7 +86,9 @@ pub use pane_input::{
     pane_input_channel,
 };
 pub use prompts::{RoleDecision, watch_role_approvals};
-pub use push::{HostPush, PushHostError, new_push_request_id, notification_catalog};
+pub use push::{
+    HostPush, NotificationDestination, PushHostError, new_push_request_id, notification_catalog,
+};
 pub use usage::watch_usage;
 
 const MAX_METADATA: usize = 8 * 1024 * 1024;

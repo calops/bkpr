@@ -22,6 +22,7 @@
 //! optional statement cache, WASM backend, async runtimes and extension features.
 //! SQLite owns rollback recovery, transactions and fsync; this module owns only
 //! notification policy, admission, private-file authority and finite retention.
+mod content;
 mod push_scheduler;
 mod push_store;
 #[cfg(test)]
@@ -47,6 +48,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Hard limit for one encrypted mobile push plaintext payload.
+pub(super) const MAX_PUSH_PAYLOAD_BYTES: usize = 3000;
 const QUEUE_CAPACITY: usize = 512;
 const REQUEST_CAPACITY: usize = 32;
 const SUBSCRIPTIONS: usize = 32;
@@ -71,6 +74,41 @@ impl std::fmt::Display for ChannelAttentionCapacity {
 
 impl std::error::Error for ChannelAttentionCapacity {}
 
+/// Bounded presentation labels and optional chat text for one notification push payload.
+///
+/// This is presentation content, never authority. The push payload builder
+/// sanitizes and truncates every field before serialization; attachment data is
+/// never represented by this structure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotificationContent {
+    /// Authoritative workspace display name when known.
+    pub workspace_name: Option<String>,
+    /// Authoritative window display name when known.
+    pub window_name: Option<String>,
+    /// Authoritative agent or pane display name when known.
+    pub agent_name: Option<String>,
+    /// Authoritative channel display name when known.
+    pub channel_name: Option<String>,
+    /// Committed chat message text, text only, never attachment data.
+    pub message_text: Option<String>,
+}
+
+/// Backend push content policy for mobile notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotificationContentPolicy {
+    /// Include committed channel message text in chat-attention push payloads.
+    /// Defaults to included; attachment contents and attachment lists are never included.
+    pub include_channel_message_text: bool,
+}
+
+impl Default for NotificationContentPolicy {
+    fn default() -> Self {
+        Self {
+            include_channel_message_text: true,
+        }
+    }
+}
+
 /// An already authenticated foreground status, or withdrawal of that authority.
 ///
 /// Call only after releasing pane, published-state, registry and capture locks.
@@ -85,6 +123,8 @@ pub struct NotificationObservation {
     pub kind: Option<String>,
     /// Source observation time in Unix milliseconds.
     pub observed_at_ms: u64,
+    /// Bounded display labels resolved by the owning session when available.
+    pub content: NotificationContent,
 }
 
 struct Shared {
@@ -182,7 +222,7 @@ enum Command {
     PolicyGet,
     PolicySet(NotificationPolicy),
     Push(Box<bkpr_protocol::PushRequest>),
-    ChannelAttention(ChannelNotificationSource, u64),
+    ChannelAttention(ChannelNotificationSource, NotificationContent, u64),
 }
 enum Reply {
     Page(NotificationPage),
@@ -206,7 +246,18 @@ impl NotificationService {
     /// Rejects unsafe paths/files and another writer. Database corruption or
     /// initialization failure leaves an explicitly unavailable, leased service.
     pub fn open(root: &Path) -> Result<Self> {
-        let opened = storage::Store::open(root)?;
+        Self::open_with_content_policy(root, NotificationContentPolicy::default())
+    }
+
+    /// Open the private notification directory with an explicit push content policy.
+    ///
+    /// The policy controls whether chat-attention push payloads include committed
+    /// message text; the default includes it. Attachments are never included.
+    pub fn open_with_content_policy(
+        root: &Path,
+        content_policy: NotificationContentPolicy,
+    ) -> Result<Self> {
+        let opened = storage::Store::open_with_content_policy(root, content_policy)?;
         let (retained, dropped, error) = match &opened {
             storage::Opened::Ready(store) => (store.retained()?, store.dropped(), None),
             storage::Opened::Unavailable(_) => (
@@ -295,15 +346,21 @@ impl NotificationService {
     /// `ChannelAttentionCapacity`, with the next receipt expiry. Cancellation
     /// after admission or a timeout can leave the outcome unknown; retry with the
     /// same session and message identity before the original retry horizon expires.
-    pub fn record_channel_attention(
+    /// Durably accept channel attention with bounded display labels and optional chat text.
+    ///
+    /// Call outside the channel writer with the original post timestamp on every retry.
+    /// Success covers the host decision (including policy suppression) and any push
+    /// admission, not delivery.
+    pub fn record_channel_attention_with_content(
         &self,
         source: ChannelNotificationSource,
+        content: NotificationContent,
         observed_at_ms: u64,
         is_connected: &dyn Fn() -> bool,
     ) -> Result<()> {
         source.validate()?;
         match self.command(
-            Command::ChannelAttention(source, observed_at_ms),
+            Command::ChannelAttention(source, content, observed_at_ms),
             is_connected,
         )? {
             Reply::Recorded => Ok(()),
@@ -741,8 +798,13 @@ fn process(store: &mut storage::Store, work: Work, shared: &Shared) {
                     }
                 }
                 Command::Push(request) => store.push_request(*request, now_ms()).map(Reply::Push),
-                Command::ChannelAttention(source, observed_at_ms) => {
-                    match store.record_channel_attention(source, observed_at_ms, now_ms()) {
+                Command::ChannelAttention(source, content, observed_at_ms) => {
+                    match store.record_channel_attention_with_content(
+                        source,
+                        content,
+                        observed_at_ms,
+                        now_ms(),
+                    ) {
                         Ok(changed) => {
                             publish_change(store, shared, changed);
                             Ok(Reply::Recorded)

@@ -249,6 +249,7 @@ mod tests {
                     },
                     launch_id: None,
                     workspace_open: true,
+                    workspace_name: None,
                     writable: true,
                     participants: Vec::new(),
                 })

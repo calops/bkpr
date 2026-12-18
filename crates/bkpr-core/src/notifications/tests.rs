@@ -28,6 +28,52 @@ fn store(root: &Path) -> storage::Store {
         storage::Opened::Unavailable(_) => panic!("fixture store unexpectedly unavailable"),
     }
 }
+trait ServiceAttention {
+    fn record_channel_attention(
+        &self,
+        source: ChannelNotificationSource,
+        observed_at_ms: u64,
+        is_connected: &dyn Fn() -> bool,
+    ) -> Result<()>;
+}
+impl ServiceAttention for NotificationService {
+    fn record_channel_attention(
+        &self,
+        source: ChannelNotificationSource,
+        observed_at_ms: u64,
+        is_connected: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        self.record_channel_attention_with_content(
+            source,
+            NotificationContent::default(),
+            observed_at_ms,
+            is_connected,
+        )
+    }
+}
+trait StoreAttention {
+    fn record_channel_attention(
+        &mut self,
+        source: ChannelNotificationSource,
+        observed_at_ms: u64,
+        now: u64,
+    ) -> Result<bool>;
+}
+impl StoreAttention for storage::Store {
+    fn record_channel_attention(
+        &mut self,
+        source: ChannelNotificationSource,
+        observed_at_ms: u64,
+        now: u64,
+    ) -> Result<bool> {
+        self.record_channel_attention_with_content(
+            source,
+            NotificationContent::default(),
+            observed_at_ms,
+            now,
+        )
+    }
+}
 fn source() -> PaneNotificationSource {
     PaneNotificationSource {
         session: SessionInfo {
@@ -68,6 +114,7 @@ fn observation(state: Option<&str>) -> NotificationObservation {
         state: state.map(str::to_owned),
         kind: (state == Some("blocked")).then(|| "question".into()),
         observed_at_ms: now_ms(),
+        content: NotificationContent::default(),
     }
 }
 fn health() -> NotificationHealth {

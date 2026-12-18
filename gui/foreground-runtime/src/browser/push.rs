@@ -2,8 +2,8 @@ use super::{Catalog, Page, PaneBrowser, reconnect::LoadEndpoint, rows};
 use crate::{EndpointRequest, FiniteWork, PaneCatalog, SavedProfile, SessionEntry, SessionRefused};
 use anyhow::{Result, ensure};
 use bkpr_foreground_transport::{
-    HostPush, PushDestinationInfo, PushEndpointPolicy, PushHostError, PushJobDiagnostic,
-    PushRevision, PushSubscription, new_push_request_id, notification_catalog,
+    HostPush, NotificationDestination, PushDestinationInfo, PushEndpointPolicy, PushHostError,
+    PushJobDiagnostic, PushRevision, PushSubscription, new_push_request_id, notification_catalog,
 };
 use bkpr_mobile_preview::{PushDestination, PushDistributor as DistributorRow, PushHost};
 use slint::{Model, SharedString, Timer, TimerMode};
@@ -16,6 +16,8 @@ use std::{
 };
 
 const TAP_UNAVAILABLE: &str = "Notification session is no longer available.";
+const TAP_DESTINATION_MISMATCH: &str = "Notification destination is no longer available.";
+const TAP_WORKSPACE_UNAVAILABLE: &str = "Notification workspace is no longer available.";
 
 fn tap_notice(error: &anyhow::Error) -> SharedString {
     error.downcast_ref::<SessionRefused>().map_or_else(
@@ -49,6 +51,7 @@ pub struct PushChallenge {
 }
 
 /// Minimal reference received on an actual Android notification tap.
+#[derive(Clone, Debug)]
 pub struct PushTap {
     /// App-private connector instance; never an SSH endpoint.
     pub instance: String,
@@ -58,6 +61,68 @@ pub struct PushTap {
     pub session_id: String,
     /// Exact durable notification record identity.
     pub notification_id: String,
+    /// Android-reported destination kind (`chat` or `workspace`), if carried by the alert.
+    pub destination: Option<String>,
+    /// Owning workspace identity carried by the notification payload.
+    pub workspace_id: Option<String>,
+    /// Owning channel identity for a chat notification.
+    pub channel_id: Option<String>,
+    /// Original committed message identity for a chat notification.
+    pub message_id: Option<String>,
+    /// Original committed message sequence for a chat notification.
+    pub sequence: Option<u64>,
+}
+
+fn tap_matches_destination(tap: &PushTap, destination: &NotificationDestination) -> bool {
+    match tap.destination.as_deref() {
+        None => {}
+        Some("chat") if matches!(destination, NotificationDestination::Chat { .. }) => {}
+        Some("workspace") if matches!(destination, NotificationDestination::Workspace { .. }) => {}
+        Some(_) => return false,
+    }
+    match destination {
+        NotificationDestination::Chat {
+            workspace_id,
+            channel_id,
+            message_id,
+            sequence,
+        } => {
+            if tap
+                .workspace_id
+                .as_deref()
+                .is_some_and(|value| value != workspace_id)
+                || tap
+                    .channel_id
+                    .as_deref()
+                    .is_some_and(|value| value != channel_id.as_ref())
+                || tap
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|value| value != message_id.as_ref())
+                || tap.sequence.is_some_and(|value| value != *sequence)
+            {
+                return false;
+            }
+            if tap.destination.as_deref() == Some("chat")
+                && (tap.workspace_id.as_deref() != Some(workspace_id.as_str())
+                    || tap.channel_id.as_deref() != Some(channel_id.as_ref())
+                    || tap.message_id.as_deref() != Some(message_id.as_ref()))
+            {
+                return false;
+            }
+            true
+        }
+        NotificationDestination::Workspace { workspace_id } => {
+            if tap.channel_id.is_some() || tap.message_id.is_some() || tap.sequence.is_some() {
+                return false;
+            }
+            match (tap.workspace_id.as_deref(), workspace_id.as_deref()) {
+                (Some(expected), Some(actual)) if expected != actual => false,
+                (Some(_), None) => false,
+                _ => true,
+            }
+        }
+    }
 }
 
 /// App-local connector operations. Called on a worker; no method may open SSH.
@@ -1393,43 +1458,51 @@ impl PaneBrowser {
         };
         self.view
             .set_notification_notice("Opening notification session…".into());
+        let lookup = tap.clone();
         self.start_push(
             Activity::Tap,
             Some(host),
             move || async move {
                 ensure!(
-                    platform.registration_status(&tap.instance)?.as_deref() == Some("ready"),
+                    platform.registration_status(&lookup.instance)?.as_deref() == Some("ready"),
                     "notification device registration is unavailable"
                 );
                 let confirmed = platform
-                    .confirmed_destination(&tap.instance)?
+                    .confirmed_destination(&lookup.instance)?
                     .ok_or_else(|| anyhow::anyhow!("notification pairing is not confirmed"))?;
                 let endpoint = target.endpoint().await?;
-                let (sessions, panes, workspace) = notification_catalog(
+                let (sessions, panes, destination) = notification_catalog(
                     host_push(&endpoint),
                     &target.device_label(),
                     &confirmed,
-                    &tap.store_id,
-                    &tap.session_id,
-                    &tap.notification_id,
+                    &lookup.store_id,
+                    &lookup.session_id,
+                    &lookup.notification_id,
                 )
                 .await?;
                 ensure!(
-                    platform.confirmed_destination(&tap.instance)?.as_ref() == Some(&confirmed),
+                    platform.confirmed_destination(&lookup.instance)?.as_ref() == Some(&confirmed),
                     "notification pairing changed"
                 );
-                Ok((endpoint, sessions, panes, workspace))
+                Ok((endpoint, sessions, panes, destination))
             },
             move |owner, result| {
                 if owner.page.get() == Page::Home && owner.push_available() {
                     match result {
-                        Ok((endpoint, sessions, panes, workspace)) => owner.open_notified_session(
-                            &receipt_host,
-                            endpoint,
-                            sessions,
-                            panes,
-                            workspace,
-                        ),
+                        Ok((endpoint, sessions, panes, destination))
+                            if tap_matches_destination(&tap, &destination) =>
+                        {
+                            owner.open_notified_session(
+                                &receipt_host,
+                                endpoint,
+                                sessions,
+                                panes,
+                                destination,
+                            )
+                        }
+                        Ok(_) => owner
+                            .view
+                            .set_notification_notice(TAP_DESTINATION_MISMATCH.into()),
                         Err(error) => owner.view.set_notification_notice(tap_notice(&error)),
                     }
                 }
@@ -1456,12 +1529,12 @@ impl PaneBrowser {
     }
 
     fn open_notified_session(
-        &self,
+        self: &Rc<Self>,
         host: &str,
         endpoint: Arc<EndpointRequest>,
         sessions: Vec<SessionEntry>,
         panes: PaneCatalog,
-        workspace: Option<String>,
+        destination: NotificationDestination,
     ) {
         let mut connections = self.connections.borrow_mut();
         let picks = connections.notification_visit_picks(host);
@@ -1504,6 +1577,13 @@ impl PaneBrowser {
         self.publish_remotes();
         self.view.set_notification_notice("".into());
         self.show(Page::FindingPanes);
+        let workspace = destination.workspace_id().map(str::to_owned);
+        let workspace_exists = workspace.as_deref().is_none_or(|id| {
+            panes
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.workspace_id == id)
+        });
         self.apply_workspaces(
             panes,
             workspace
@@ -1511,6 +1591,28 @@ impl PaneBrowser {
                 .map_or_else(SharedString::default, Into::into),
             false,
         );
+        match destination {
+            NotificationDestination::Workspace { .. } => {}
+            NotificationDestination::Chat {
+                workspace_id,
+                channel_id,
+                message_id,
+                sequence,
+            } => {
+                if !workspace_exists || !self.select_workspace(&workspace_id) {
+                    self.view
+                        .set_notification_notice(TAP_WORKSPACE_UNAVAILABLE.into());
+                    self.view
+                        .set_catalog_status(TAP_WORKSPACE_UNAVAILABLE.into());
+                    return;
+                }
+                self.open_workspace_chat_target(Some(super::chat::ChatTarget {
+                    channel_id: channel_id.0,
+                    message_id: message_id.0,
+                    sequence,
+                }));
+            }
+        }
     }
 }
 
@@ -1805,5 +1907,206 @@ mod tests {
         ] {
             assert!(private_policy(invalid).is_none());
         }
+    }
+
+    fn chat_tap(destination: Option<&str>) -> PushTap {
+        PushTap {
+            instance: "instance".into(),
+            store_id: "store".into(),
+            session_id: "session".into(),
+            notification_id: "notification".into(),
+            destination: destination.map(str::to_owned),
+            workspace_id: Some("workspace".into()),
+            channel_id: Some("channel".into()),
+            message_id: Some("message".into()),
+            sequence: Some(7),
+        }
+    }
+
+    fn workspace_tap(destination: Option<&str>) -> PushTap {
+        PushTap {
+            instance: "instance".into(),
+            store_id: "store".into(),
+            session_id: "session".into(),
+            notification_id: "notification".into(),
+            destination: destination.map(str::to_owned),
+            workspace_id: Some("workspace".into()),
+            channel_id: None,
+            message_id: None,
+            sequence: None,
+        }
+    }
+
+    #[test]
+    fn tap_destination_must_match_the_verified_notification_route() {
+        let chat = NotificationDestination::Chat {
+            workspace_id: "workspace".into(),
+            channel_id: bkpr_protocol::channels::ChannelId("channel".into()),
+            message_id: bkpr_protocol::channels::MessageId("message".into()),
+            sequence: 7,
+        };
+        assert!(tap_matches_destination(&chat_tap(Some("chat")), &chat));
+        assert!(!tap_matches_destination(
+            &workspace_tap(Some("workspace")),
+            &chat
+        ));
+        assert!(!tap_matches_destination(&chat_tap(Some("unknown")), &chat));
+        let legacy = PushTap {
+            destination: None,
+            workspace_id: None,
+            channel_id: None,
+            message_id: None,
+            sequence: None,
+            ..chat_tap(None)
+        };
+        assert!(tap_matches_destination(&legacy, &chat));
+        let mut wrong = chat_tap(Some("chat"));
+        wrong.message_id = Some("other".into());
+        assert!(!tap_matches_destination(&wrong, &chat));
+        let mut missing_fields = chat_tap(Some("chat"));
+        missing_fields.channel_id = None;
+        assert!(!tap_matches_destination(&missing_fields, &chat));
+
+        let workspace = NotificationDestination::Workspace {
+            workspace_id: Some("workspace".into()),
+        };
+        assert!(tap_matches_destination(
+            &workspace_tap(Some("workspace")),
+            &workspace
+        ));
+        assert!(!tap_matches_destination(
+            &chat_tap(Some("chat")),
+            &workspace
+        ));
+        let mut wrong = workspace_tap(Some("workspace"));
+        wrong.workspace_id = Some("other".into());
+        assert!(!tap_matches_destination(&wrong, &workspace));
+        let mut chat_fields = workspace_tap(Some("workspace"));
+        chat_fields.channel_id = Some("channel".into());
+        assert!(!tap_matches_destination(&chat_fields, &workspace));
+
+        let unavailable = NotificationDestination::Workspace { workspace_id: None };
+        assert!(tap_matches_destination(
+            &PushTap {
+                workspace_id: None,
+                ..workspace_tap(Some("workspace"))
+            },
+            &unavailable
+        ));
+        assert!(tap_matches_destination(&legacy, &workspace));
+    }
+
+    #[test]
+    fn unverified_tap_instance_shows_the_honest_unavailable_notice() {
+        use super::super::reconnect::tests::browser;
+        let owner = browser();
+        owner.view.set_manual_connection(true);
+        owner.view.set_can_connect(true);
+        owner.navigate_push(workspace_tap(Some("workspace")));
+        assert_eq!(
+            owner.view.get_notification_notice().as_str(),
+            TAP_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn tap_navigation_opens_workspace_or_chat_and_reports_missing_workspace() {
+        use super::super::reconnect::tests::{browser, workspace_visit};
+        let owner = browser();
+        let (host, endpoint, panes) = workspace_visit(&owner);
+        let sessions = vec![SessionEntry {
+            name: panes.session.name.clone(),
+            session_id: panes.session.session_id.clone(),
+            running: true,
+            daemon_id: Some(panes.session.daemon_id.clone()),
+        }];
+        // Cold start: no connected visit remains, but the verified catalog opens directly.
+        owner.suspend();
+        assert!(owner.page.get() == Page::Home);
+        owner.open_notified_session(
+            &host,
+            endpoint.clone(),
+            sessions.clone(),
+            (*panes).clone(),
+            NotificationDestination::Workspace {
+                workspace_id: Some("workspace".into()),
+            },
+        );
+        assert!(owner.page.get() == Page::Workspaces);
+        assert_eq!(owner.view.get_locate_workspace().as_str(), "workspace");
+
+        // Warm visit: chat destination selects the workspace and enters the target channel.
+        let destination = NotificationDestination::Chat {
+            workspace_id: "workspace".into(),
+            channel_id: bkpr_protocol::channels::ChannelId("channel-target".into()),
+            message_id: bkpr_protocol::channels::MessageId("message-target".into()),
+            sequence: 12,
+        };
+        owner.open_notified_session(
+            &host,
+            endpoint.clone(),
+            sessions.clone(),
+            (*panes).clone(),
+            destination,
+        );
+        {
+            let remotes = owner.remotes.borrow();
+            let catalog = remotes.selected().unwrap();
+            assert_eq!(catalog.workspace, Some(0));
+            let target = catalog.chat.target().expect("chat destination target");
+            assert_eq!(target.channel_id, "channel-target");
+            assert_eq!(target.message_id, "message-target");
+            assert_eq!(target.sequence, 12);
+        }
+        assert!(matches!(
+            owner.page.get(),
+            Page::LoadingChannels | Page::History
+        ));
+        owner.suspend();
+    }
+
+    #[test]
+    fn tap_navigation_reports_unavailable_workspace_honestly() {
+        use super::super::reconnect::tests::{browser, workspace_visit};
+        let owner = browser();
+        let (host, endpoint, panes) = workspace_visit(&owner);
+        let sessions = vec![SessionEntry {
+            name: panes.session.name.clone(),
+            session_id: panes.session.session_id.clone(),
+            running: true,
+            daemon_id: Some(panes.session.daemon_id.clone()),
+        }];
+        owner.open_notified_session(
+            &host,
+            endpoint.clone(),
+            sessions.clone(),
+            (*panes).clone(),
+            NotificationDestination::Workspace {
+                workspace_id: Some("missing-workspace".into()),
+            },
+        );
+        assert!(
+            owner
+                .view
+                .get_catalog_status()
+                .as_str()
+                .contains("no longer available")
+        );
+        owner.open_notified_session(
+            &host,
+            endpoint,
+            sessions,
+            (*panes).clone(),
+            NotificationDestination::Chat {
+                workspace_id: "missing-workspace".into(),
+                channel_id: bkpr_protocol::channels::ChannelId("channel".into()),
+                message_id: bkpr_protocol::channels::MessageId("message".into()),
+                sequence: 1,
+            },
+        );
+        assert_eq!(
+            owner.view.get_notification_notice().as_str(),
+            TAP_WORKSPACE_UNAVAILABLE
+        );
     }
 }

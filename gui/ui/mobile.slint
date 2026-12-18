@@ -1002,6 +1002,7 @@ export component ForegroundPane inherits PhoneWindow {
     in property <string> chat-session;
     in property <string> chat-workspace;
     in property <string> chat-channel-id;
+    in property <string> chat-target-post;
     in property <int> chat-channel: -1;
     in property <[ChannelChoice]> chat-channels;
     in property <string> chat-channels-action-label;
@@ -1395,7 +1396,8 @@ export component ForegroundPane inherits PhoneWindow {
             draft-edit-settled => { root.chat-draft-edit-settled(root.chat-channel-id); }
             can-discard: root.chat-can-discard; post-status: root.chat-post-status;
             session-name: root.chat-session; workspace-name: root.chat-workspace;
-            channel-id: root.chat-channel-id; channel: root.chat-channel; channels: root.chat-channels;
+            channel-id: root.chat-channel-id; target-post: root.chat-target-post;
+            channel: root.chat-channel; channels: root.chat-channels;
             channels-action-label: root.chat-channels-action-label;
             history: root.chat-history; inserted: root.chat-inserted; history-revision: root.chat-history-revision;
             has-older: root.chat-older; has-newer: root.chat-newer;

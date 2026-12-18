@@ -514,8 +514,10 @@ def accept(args, lab, owned, root, ca, receipt):
     require(job["destination_id"] == active["destination_id"] and job["generation"] == updated["generation"],
             "Notification job did not use the updated filters for the original subscription")
     alert, = wait_for(lambda: active_alerts(lab), "Background Bkpr did not post a native Android notification", 45)
-    heading, text = SESSION, "Question needs attention"
-    require(heading in alert and text in alert and PROMPT not in alert, "Android title/status privacy did not match")
+    heading, text = "Claude", "Question needs attention"
+    require(heading in alert and text in alert and SESSION in alert and WORKSPACE in alert
+            and PROMPT not in alert and "processed-attention" not in alert,
+            "Android notification content/labels did not match")
     require(not ssh_listening() and not ssh_connections() and PACKAGE not in (lab.top_resumed_activity() or ""),
             "Android notification was not delivered with Bkpr backgrounded and SSH offline")
     receipt["attention"] = {"record": record, "provider_job": job, "android_notification_posted": True}
@@ -529,7 +531,8 @@ def accept(args, lab, owned, root, ca, receipt):
 
     shade = wait_for(displayed, "Real Android notification shade did not render the title and fixed status")
     receipt["visible_notification"] = {**lab.save("android-notification-shade", lab.screenshot()[0]),
-                                       "title": heading, "text": text}
+                                       "title": heading, "text": text,
+                                       "session": SESSION, "workspace": WORKSPACE}
     host.start_ssh("sshd-for-explicit-tap")
     lab.command("restore Android SSH route for explicit tap", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
     tap_native_element(lab, shade, "tap actual Android notification")

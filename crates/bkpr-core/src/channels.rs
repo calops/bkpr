@@ -57,6 +57,8 @@ pub struct ChannelAuthority {
     pub writable: bool,
     /// Whether this exact workspace is still active; only the user can inspect an archive.
     pub workspace_open: bool,
+    /// Authoritative workspace display name when the workspace exists.
+    pub workspace_name: Option<String>,
     /// Currently authorized workspace participants, in addition to the caller.
     pub participants: Vec<WorkspaceParticipant>,
 }
@@ -1118,7 +1120,16 @@ pub(crate) fn deliver_channel_attention(
         };
         // The SELECT has ended. Never hold a SQLite statement, transaction, or
         // registry writer while waiting for the host's durable acknowledgement.
-        if let Err(error) = service.record_channel_attention(source, at, &|| !cancelled()) {
+        let content = crate::notifications::NotificationContent {
+            workspace_name: event.workspace_name,
+            window_name: None,
+            agent_name: event.author_name,
+            channel_name: event.channel_name,
+            message_text: event.body,
+        };
+        if let Err(error) =
+            service.record_channel_attention_with_content(source, content, at, &|| !cancelled())
+        {
             if cancelled() {
                 return Ok(None);
             }

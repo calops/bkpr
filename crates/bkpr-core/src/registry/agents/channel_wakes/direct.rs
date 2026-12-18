@@ -130,6 +130,13 @@ impl Registry {
                 actor: channel_agent(current, agent, &state, pane),
                 writable: true,
                 workspace_open: true,
+                workspace_name: state
+                    .record
+                    .registry
+                    .workspaces
+                    .iter()
+                    .find(|entry| entry.id == workspace)
+                    .map(|entry| entry.name.clone()),
                 participants,
                 launch_id: Some(current.grant.launch_id.clone()),
             },

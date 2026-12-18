@@ -137,12 +137,22 @@ a notification and destination jobs only when their policies allow it.
 An interrupted transfer retries the same message identity, independently of the
 unread badge and agent wakes. Pending transfer expires seven days after the post.
 The notification source identifies the original session, workspace, channel and
-message. Push does not contain chat text or attachment contents.
+message. Chat-attention push payloads include bounded, sanitized display labels
+(session, workspace, agent/author, channel) and, by default, the committed
+message text through the backend content policy. Dedicated attachment contents,
+bytes and attachment lists are never included; non-chat payloads never include
+chat text. Committed message text and display labels can still contain sensitive
+content authored by users or agents.
 Native notification queries opt in with `include_channel_attention` for
 channel attention and `include_session_aggregates` for session-wide aggregate
 alerts. Requests omitting the new flag retain their previous channel/pane
 selection and advance past session aggregate records; older pane-only requests
 also omit `include_channel_attention`.
+Rich mobile payloads extend the notification field allowlist; older Android
+receivers that enforce the original seven-field shape reject them. Install the
+updated receiver before enabling expanded rich payloads from the backend.
+Session-wide aggregate alerts carry session-only presentation without a
+workspace fallback.
 
 ## Events, notifications and deliveries
 
@@ -152,7 +162,7 @@ Keep distinct records:
 2. Notification: user-facing meaning, stable identity, grouping/attention-episode key, expiry and structured source references.
 3. Delivery: destination-specific attempt, acceptance/error/unknown state, retry deadline and expiry.
 
-Qualify source references by owning endpoint/session and the relevant pane/launch/binding generation. Historical notification records do not restore live harness status, bindings, tokens or authority. Never persist terminal contents. Default mobile content is session name and status, as accepted by the user; no prompts, transcripts or arbitrary status messages.
+Qualify source references by owning endpoint/session and the relevant pane/launch/binding generation. Historical notification records do not restore live harness status, bindings, tokens or authority. Never persist terminal contents. Notification history records persist structured source identities and semantic categories (including the source session name), but no added workspace, agent, channel or message presentation fields. Mobile push payloads add only bounded, sanitized display labels and, for channel attention when the backend content policy enables it (default included), the committed message text. Dedicated attachment metadata/contents, terminal contents, prompts, arbitrary status messages and backend credentials are never included; message text and labels themselves are not secret-scanned and can contain sensitive author-supplied content. The encrypted push plaintext remains bounded to 3,000 bytes with UTF-8-safe truncation and ellipsis; control and Unicode format characters are removed. The policy is a typed backend option (`NotificationContentPolicy`, default `include_channel_message_text: true`) intended to be driven by future configuration.
 
 Coalesce repeated/superseded updates within an attention episode, not unrelated lifecycle or permission events. Define finite byte/retention budgets and observable overflow/gap handling; never silently claim lossless capture or exactly-once delivery. Initial subscription establishes a baseline; reconnect must not replay all old statuses as new alerts.
 
@@ -164,7 +174,7 @@ Each attached TUI independently presents best-effort desktop notifications from 
 
 TUI clients suppress an intrusive alert only for their own actually attended source, using observed physical focus and the current owner-qualified pane/launch/binding. Unknown focus is not known attention. A fresh subscription or reconnect establishes a baseline rather than replaying history. Disconnection, unsupported presentation capabilities, source retirement and bounded resource eviction may lose desktop alerts; no terminal write is an acceptance/display acknowledgement. Notification presentation is separate from pane input, sizing and clipboard authority.
 
-Notification activation navigates to a structured source using ordinary client authority, never injects input, executes a provider-supplied command or implicitly creates/replays a pane. Missing/retired sources are reported honestly. User read/dismiss actions and provider acceptance are distinct from application task completion.
+Notification activation navigates to a structured source using ordinary client authority, never injects input, executes a provider-supplied command or implicitly creates/replays a pane. Mobile tap references carry only the connector instance, store, session and notification identities plus destination metadata (chat versus workspace, owning workspace and for chat the channel/message identity) that Rust validates against the authoritative host notification record before opening workspace chat on that channel and positioning the notified message, or the workspace view. Missing/retired sources are reported honestly. User read/dismiss actions and provider acceptance are distinct from application task completion.
 
 Cross-device escalation or delayed phone fallback is not an initial routing requirement; it needs explicit deadlines and acknowledgement semantics.
 
@@ -247,8 +257,11 @@ minutes, challenges after ten. There are at most 32 live logical destinations
 and 32 pending generations. Recent terminal diagnostics and retired generations
 are each bounded to 128. Overflow is durably counted, never disguised as delivery.
 Shutdown/restart preserves queued work and records interrupted dispatch as
-unknown rather than replaying a potentially accepted send. Private SQLite page
-or journal retention is not a secure-erasure guarantee.
+unknown rather than replaying a potentially accepted send. When the content
+policy includes chat text, the compact bounded plaintext payload remains in the
+private push outbox while queued or dispatching and is cleared on terminal
+settlement (provider acceptance, rejection, expiry or unknown dispatch); private
+SQLite page or journal retention is not a secure-erasure guarantee.
 
 ### Backend acceptance (2026-11-17)
 
@@ -358,7 +371,7 @@ UI acceptance are not implemented by this experiment.
 
 The TUI uses the viewing terminal's positively queried [OSC 99 protocol](https://sw.kovidgoyal.net/kitty/desktop-notifications/), including when the TUI or its panes are SSH-hosted. No terminal-name guess enables it. The framework owns discovery, safe UTF-8/base64 framing, reply demultiplexing, physical focus and terminal-resource cleanup; the client owns source policy and navigation. One output owner handles all terminal traffic.
 
-Desktop alerts show the event and `session · workspace · agent title`. The TUI looks up the workspace and sidebar title in the notification's owning session, never the foreground session. If that launch is no longer current, the alert uses the harness name rather than a replacement pane's title. If the workspace cannot be resolved, it says so. This is presentation only; durable notification records and push payloads do not gain titles, prompts, arbitrary status messages or transcripts.
+Desktop alerts show the event and `session · workspace · agent title`. The TUI looks up the workspace and sidebar title in the notification's owning session, never the foreground session. If that launch is no longer current, the alert uses the harness name rather than a replacement pane's title. If the workspace cannot be resolved, it says so. The TUI resolves these labels live from the owning session. Durable notification history remains body/label-free beyond its structured source identities, including the session name; mobile push payloads independently carry bounded, sanitized labels captured from the owning session, plus optional message text under the content policy above. Neither path adds attachment data, prompts, arbitrary status messages, terminal contents or transcripts as dedicated fields.
 
 Each admitted session has one cancellable observer outside the management-worker pool, reusing a runtime and a one-page queue. Processing is round-robin and bounded to one page per UI turn. Empty pages advance the cursor without waking the UI unless health or continuity changes. New attachments and replacement stores establish a fresh baseline; observation failures stop that subscription without replay. Reconnecting the owning session starts a new baseline. At most 64 physical IDs/source callbacks are retained; expiry, eviction, attachment retirement and TUI exit release owned resources on a best-effort basis.
 
@@ -394,7 +407,7 @@ explicit-title precedence also pass in the host-user registry regressions.
 
 Optional accounts explicitly link users' own daemons to a publisher-operated gateway. Daemons submit through outbound HTTPS with revocable pairing-scoped notification capabilities, not terminal credentials. The gateway alone holds the official apps' APNs/FCM provider authority; do not distribute those keys with the app or `bkprd`.
 
-Initial content is session name/status. Rich E2E payloads remain later exploration; pairing may exchange device encryption keys without manual key management. Relay accounts, deployment and official-store provisioning are not authorized by this design document.
+Initial content is bounded session/workspace/agent labels with the status or (for channel attention, configurable and enabled by default) the committed chat message text; dedicated attachments and backend credentials are excluded, while author-supplied text and labels are not secret-scanned. Pairing may exchange device encryption keys without manual key management. Relay accounts, deployment and official-store provisioning are not authorized by this design document.
 
 ## Delivery order and acceptance
 

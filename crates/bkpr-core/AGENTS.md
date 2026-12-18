@@ -100,6 +100,14 @@ retains its store lease. Do not reuse channel delivery records or acknowledgemen
 
 Push enrollment and its outbox share that same connection and notification-acceptance
 transaction (`notifications/push_store.rs`). No history cursor feeds a second pipeline.
+`notifications/content.rs` owns the bounded 3,000-byte mobile payload: authenticated
+source identities plus sanitized display labels and, under the typed
+`NotificationContentPolicy` (default `include_channel_message_text = true`), committed
+chat-attention text only. Dedicated attachment fields/content, terminal contents, prompts,
+arbitrary status and backend credentials are never accepted; supplied labels/text are not
+secret-scanned and can still carry sensitive author content. Pane agent labels use only explicit pane labels or authenticated
+native titles, never automatic terminal titles. Channel attention snapshots workspace/channel/author
+labels in its durable outbox; pane capture resolves labels from the owning registry.
 Only explicit authenticated host control manages destinations; pending encrypted nonce
 challenges expire after ten minutes. Confirmation stores a SHA-256 proof, while the
 private queued challenge payload is cleared when its attempt becomes terminal.

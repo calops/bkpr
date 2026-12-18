@@ -102,6 +102,7 @@ fn authority(actor: &str, kind: ParticipantKind) -> ChannelAuthority {
         launch_id: None,
         writable: true,
         workspace_open: true,
+        workspace_name: None,
         participants: Vec::new(),
     }
 }

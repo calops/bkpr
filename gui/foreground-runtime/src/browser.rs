@@ -745,7 +745,9 @@ impl PaneBrowser {
         self.cancel_refresh();
         match self.page.get() {
             Page::History if self.pause_reader_watch() => {
-                self.resume_chat.set(Some(ResumeChat::Watch));
+                if !matches!(self.resume_chat.get(), Some(ResumeChat::Channels)) {
+                    self.resume_chat.set(Some(ResumeChat::Watch));
+                }
             }
             Page::LoadingChannels => {
                 self.pause_channel_catalog();
