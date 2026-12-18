@@ -375,21 +375,23 @@ fn append_workspace(
             author: "You".into(),
             body: slint::format!("Notes for {name} start here."),
             own: true,
+            attachments: ModelRc::default(),
         }]),
         team: rows(vec![SamplePost {
             author: "You".into(),
             body: slint::format!("Use this thread to coordinate work in {name}."),
             own: true,
+            attachments: ModelRc::default(),
         }]),
         ..WorkspaceFixture::default()
     })
     .ok_or("Unable to add this workspace.")?;
     push_row(&app.get_states(), PaneState::Idle);
-    push_row(&app.get_added_panes(), rows(Vec::new()));
+    push_row(&app.get_added_panes(), ModelRc::default());
     let messages = app.get_posted_messages();
     let drafts = app.get_drafts();
     for _ in 0..CHANNELS {
-        push_row(&messages, rows(Vec::new()));
+        push_row(&messages, ModelRc::default());
         push_row(&drafts, SharedString::default());
     }
     let attachments = app.get_draft_attachments();
@@ -512,17 +514,20 @@ fn fixture_history(
         author: you.clone(),
         body: opening,
         own: true,
+        attachments: ModelRc::default(),
     });
     for (question, answer) in exchanges {
         posts.push(SamplePost {
             author: you.clone(),
             body: question.clone(),
             own: true,
+            attachments: ModelRc::default(),
         });
         posts.push(SamplePost {
             author: author.clone(),
             body: answer.clone(),
             own: false,
+            attachments: ModelRc::default(),
         });
     }
     if recent.row_count() == 0 {
@@ -530,6 +535,7 @@ fn fixture_history(
             author: author.clone(),
             body: latest(),
             own: false,
+            attachments: ModelRc::default(),
         });
     } else {
         posts.extend(recent.iter());
@@ -1014,7 +1020,8 @@ fn install_local_actions(app: &AppWindow, _comparison: bool) {
                 let current = attachments.row_data(thread).unwrap_or_default();
                 let next = match current.as_str() {
                     "" => "design-notes.txt",
-                    "design-notes.txt" => "layout-preview.png",
+                    "design-notes.txt" => "design-notes.txt|layout-preview.png",
+                    "layout-preview.png" => "design-notes.txt|layout-preview.png",
                     _ => "design-notes.txt",
                 };
                 attachments.set_row_data(thread, next.into());
@@ -1023,11 +1030,21 @@ fn install_local_actions(app: &AppWindow, _comparison: bool) {
     });
 
     let weak = app.as_weak();
-    app.on_clear_attachment(move |workspace, channel| {
+    app.on_clear_attachment(move |workspace, channel, key| {
         if let Some((app, thread)) = weak.upgrade().zip(thread_row(workspace, channel)) {
             let attachments = app.get_draft_attachments();
             if thread < attachments.row_count() {
-                attachments.set_row_data(thread, SharedString::default());
+                let current = attachments.row_data(thread).unwrap_or_default();
+                let remaining = if key.is_empty() {
+                    String::new()
+                } else {
+                    current
+                        .split('|')
+                        .filter(|name| *name != key.as_str())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                };
+                attachments.set_row_data(thread, remaining.into());
             }
         }
     });
@@ -1310,8 +1327,13 @@ mod tests {
         assert_eq!(attachment(thread).as_str(), "design-notes.txt");
         assert_eq!(attachment(other).as_str(), "");
         app.invoke_attach_sample(0, 0);
+        assert_eq!(
+            attachment(thread).as_str(),
+            "design-notes.txt|layout-preview.png"
+        );
+        app.invoke_clear_attachment(0, 0, "design-notes.txt".into());
         assert_eq!(attachment(thread).as_str(), "layout-preview.png");
-        app.invoke_clear_attachment(0, 0);
+        app.invoke_clear_attachment(0, 0, "".into());
         assert_eq!(attachment(thread).as_str(), "");
         app.invoke_attach_sample(0, 0);
         assert!(app.invoke_post_sample(0, 0, "Posted with fixture".into()));

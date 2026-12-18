@@ -1,6 +1,5 @@
-import { ActionSurface, GlassSurface } from "controls.slint";
+import { ActionSurface, AttachmentGlyph, GlassSurface } from "controls.slint";
 import { Theme } from "theme.slint";
-import { TerminalFont } from "terminal-font.slint";
 
 export struct DraftEdit { text: string, accepted: bool }
 export struct DraftFileRow { key: string, name: string, glyph: string }
@@ -33,11 +32,11 @@ component ComposerActionButton inherits ActionSurface {
         animate face, glyph-ink, rim { duration: Theme.feedback; easing: Theme.curve; }
         background: root.interaction-color(self.face, self.hover-face, self.press-face);
         border-width: 1px; border-color: self.rim;
-        if root.attach-icon: Path {
-            width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
-            commands: "M21.44 11.05 L12.25 20.24 A6 6 0 0 1 3.76 11.76 L12.95 2.57 A4 4 0 0 1 18.61 8.23 L9.41 17.43 A2 2 0 0 1 6.59 14.59 L14.41 6.78";
-            stroke: parent.glyph-ink;
-            stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round;
+        if root.attach-icon: AttachmentGlyph {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            icon-size: 18px;
+            ink: parent.glyph-ink;
         }
         if !root.attach-icon: Path {
             width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
@@ -48,11 +47,13 @@ component ComposerActionButton inherits ActionSurface {
     }
 }
 
-export component Composer inherits GlassSurface {
+export component Composer inherits Rectangle {
+    in property <bool> tap-barrier: true;
     in property <string> placeholder;
     in property <string> editor-label: root.placeholder;
     in property <string> action-label;
     in property <string> attach-label: "Attach file";
+    in property <string> glyph-font;
     in property <[DraftFileRow]> files;
     in property <bool> settle-native-edits;
     in property <bool> editor-enabled;
@@ -66,6 +67,8 @@ export component Composer inherits GlassSurface {
     in property <bool> attach-commits-preedit;
     in property <length> min-composer-height: 56px;
     in property <length> max-composer-height: 168px;
+    // Vertical space available to the whole composer, including floating attachments.
+    in property <length> available-height: 100000px;
     in-out property <string> text <=> entry.text;
     out property <bool> editor-has-focus: entry.has-focus;
     out property <int> anchor-byte-offset: entry.anchor-position-byte-offset;
@@ -74,9 +77,16 @@ export component Composer inherits GlassSurface {
     out property <bool> native-edit-unsettled: root.composing || root.native-edit-pending
         || entry.text != root.committed-text;
     out property <bool> actions-stacked: root.stack-target || root.stack-align > 0;
-    out property <bool> overflowing: root.overflow-height > 0px;
+    out property <bool> overflowing: root.scroll-overflow > 0px;
+    out property <length> attachments-height: root.attachment-visible-height
+        + root.attachment-gap * root.attachment-presence;
+    out property <length> attachments-min-height: root.attachment-row-stride + root.attachment-gap;
+    out property <length> top-overflow: min(0px, root.visual-box-height - root.target-box-height);
+    out property <length> editor-width: viewport.width;
+    out property <length> editor-height: viewport.height;
+    out property <length> text-height: max(root.line-height, entry.preferred-height);
     out property <length> scroll-y: scroll.content-y;
-    out property <length> scroll-overflow: root.overflow-height;
+    out property <length> scroll-overflow: max(0px, root.text-height - root.max-text-viewport);
     private property <bool> edit-rejected;
     private property <length> caret-y;
     private property <string> committed-text;
@@ -126,7 +136,10 @@ export component Composer inherits GlassSurface {
     // empty whole-buffer update only changes the text property. Changed
     // handlers run after the native event, not between those two operations.
     changed text => { if (root.settle-native-edits) { root.flush-native-edit(); } }
-    changed composing => { if (root.settle-native-edits) { root.flush-native-edit(); } }
+    changed composing => {
+        root.update-stack-target();
+        if (root.settle-native-edits) { root.flush-native-edit(); }
+    }
     changed anchor-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
     changed caret-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
     changed native-edit-pending => { if (root.native-edit-pending) { root.flush-native-edit(); } }
@@ -195,6 +208,23 @@ export component Composer inherits GlassSurface {
         root.reveal-caret();
     }
 
+    // Entry height already includes the native IME preedit at its real caret
+    // position; while unstacked the entry measures at side-room width. Once
+    // stacked, the hidden Text below measures committed text at side-room
+    // width to decide when the draft fits beside the actions again.
+    function update-stack-target() {
+        if (!root.supports-attachments || root.max-composer-height < root.stacked-min-height) {
+            root.stack-target = false;
+            return;
+        }
+        if (root.stack-target && root.composing) { return; }
+        if (!root.stack-target && root.stack-align > 0.01) { return; }
+        let narrow = root.stack-target ? root.side-content-height : root.text-height;
+        let wrapped = narrow > root.line-height * 1.5;
+        root.stack-target = (wrapped && narrow + 2 * root.pad-y > root.min-composer-height)
+            || narrow + 2 * root.pad-y >= root.stacked-min-height;
+    }
+
     private property <length> pad-left: 20px;
     private property <length> pad-right: 6px;
     private property <length> pad-y: 6px;
@@ -207,21 +237,37 @@ export component Composer inherits GlassSurface {
     private property <length> action-column: root.action-size;
     private property <length> side-room: max(0px,
         root.width - root.pad-left - root.pad-right - root.side-actions - root.text-gap - root.scroll-gutter);
-    private property <length> line-height: max(1px, measure.font-metrics.ascent - measure.font-metrics.descent);
-    private property <length> chip-height: min(root.files.length, 3) * 28px;
-    private property <length> chip-gap: root.chip-height > 0px ? 6px : 0px;
-    private property <length> side-content-height: max(root.line-height, measure.preferred-height);
+    private property <length> line-height: max(1px, entry.font-metrics.ascent - entry.font-metrics.descent);
+    private property <length> attachment-row-stride: 28px;
+    private property <length> attachment-row-height: root.attachment-row-stride - 2px;
+    private property <length> attachment-gap: 6px;
+    private property <int> attachment-count: root.files.length;
+    private property <float> attachment-presence: root.attachment-count > 0 ? 1 : 0;
+    animate attachment-presence { duration: Theme.feedback; easing: Theme.curve; }
+    private property <length> chip-box-budget: max(root.visual-box-height, root.target-box-height);
+    private property <length> max-chip-space: max(0px,
+        root.available-height - root.chip-box-budget - root.attachment-gap);
+    private property <int> attachment-visible-rows: root.attachment-count > 0
+        ? clamp(floor(root.max-chip-space / root.attachment-row-stride),
+            1, min(root.attachment-count, 3))
+        : 0;
+    private property <length> attachment-chips-height: root.attachment-visible-rows
+        * root.attachment-row-stride;
+    private property <length> attachment-visible-height: root.attachment-count > 0
+        ? root.attachment-chips-height : 0px;
+    animate attachment-visible-height { duration: Theme.feedback; easing: Theme.curve; }
+    private property <bool> side-measuring: root.supports-attachments && root.stack-target
+        && !root.composing;
+    private property <length> side-content-height: root.side-measuring
+        ? max(root.line-height, measure.preferred-height) : root.line-height;
     private property <length> stacked-min-height: 2 * root.action-size + root.action-gap + 2 * root.pad-y;
-    private property <bool> draft-wrapped: root.side-content-height > root.line-height * 1.5;
-    private property <bool> stack-target: root.supports-attachments && root.max-composer-height >= root.stacked-min-height
-        && ((root.draft-wrapped
-                && root.side-content-height + root.chip-height + root.chip-gap + 2 * root.pad-y > root.min-composer-height)
-            || root.side-content-height + root.chip-height + root.chip-gap + 2 * root.pad-y >= root.stacked-min-height);
+    private property <bool> stack-target;
     private property <float> stack-expand;
     animate stack-expand { duration: Theme.feedback * 0.65; easing: Theme.curve; }
     private property <float> stack-align;
     animate stack-align { duration: Theme.feedback * 0.35; easing: Theme.curve; }
     init => {
+        root.update-stack-target();
         if (root.stack-target) {
             root.stack-expand = 1;
             root.stack-align = 1;
@@ -240,210 +286,267 @@ export component Composer inherits GlassSurface {
         if (root.stack-target && root.stack-expand >= 1) { root.stack-align = 1; }
     }
     changed stack-align => {
+        if (root.stack-align <= 0.01) { root.update-stack-target(); }
         if (!root.stack-target && root.stack-align <= 0) { root.stack-expand = 0; }
     }
+    changed supports-attachments => { root.update-stack-target(); }
+    changed min-composer-height => { root.update-stack-target(); }
+    changed max-composer-height => { root.update-stack-target(); }
     private property <length> text-room: root.side-room
         + (root.supports-attachments ? (root.side-actions - root.action-column) * root.stack-align : 0px);
     changed text-room => { root.refresh-reflowed-caret(); }
-    private property <length> text-height: max(root.line-height, entry.preferred-height);
-    private property <length> content-height: root.text-height + root.chip-height + root.chip-gap;
-    private property <length> target-height: clamp((root.stack-target || root.stack-align > 0)
-            ? max(root.stacked-min-height, root.content-height + 2 * root.pad-y)
-            : root.content-height + 2 * root.pad-y,
+    changed text-height => {
+        root.update-stack-target();
+        root.reveal-caret();
+    }
+    changed side-content-height => { root.update-stack-target(); }
+    private property <length> target-box-height: clamp((root.stack-target || root.stack-align > 0)
+            ? max(root.stacked-min-height, root.text-height + 2 * root.pad-y)
+            : root.text-height + 2 * root.pad-y,
         root.min-composer-height, root.max-composer-height);
-    private property <length> viewport-height: max(0px, root.height - 2 * root.pad-y - root.chip-height - root.chip-gap);
-    private property <length> overflow-height: max(0px, root.text-height - root.viewport-height);
-    private property <length> actions-y: (root.height - root.action-size) / 2;
+    private property <length> visual-box-height: root.target-box-height;
+    animate visual-box-height { duration: Theme.feedback; easing: Theme.curve; }
+    private property <length> editor-area-height: max(0px, root.target-box-height - 2 * root.pad-y);
+    private property <length> max-text-viewport: max(root.line-height,
+        root.max-composer-height - 2 * root.pad-y);
+    private property <length> actions-y: (root.target-box-height - root.action-size) / 2;
     private property <length> stacked-attach-y: root.pad-y;
-    private property <length> stacked-send-y: root.height - root.pad-y - root.action-size;
+    private property <length> stacked-send-y: root.target-box-height - root.pad-y - root.action-size;
     private property <length> send-y: root.actions-y + (root.stacked-send-y - root.actions-y) * root.stack-expand;
     private property <length> attach-y: root.actions-y + (root.stacked-attach-y - root.actions-y) * root.stack-expand;
     private property <length> send-x: root.width - root.pad-right - root.action-size;
     private property <length> attach-x: (root.width - root.pad-right - root.side-actions)
         + (root.side-actions - root.action-column) * root.stack-align;
 
-    height: root.target-height;
-    border-radius: min(root.height / 2, 28px);
-    animate height { duration: Theme.feedback; easing: Theme.curve; }
-    focus-rim-opacity: root.editor-has-focus ? 0.65 : 0;
+    height: root.attachments-height + root.visual-box-height;
+    background: transparent;
 
-    // A side-action width copy of the draft measures whether the composer has
-    // grown tall enough for two aligned stacked actions.
     measure := Text {
         x: 0px; y: 0px;
         width: root.side-room;
         height: 0px;
         opacity: 0;
-        text: root.text;
+        text: root.side-measuring ? root.text : "";
         font-size: 15px;
         wrap: word-wrap;
         accessible-role: none;
     }
 
-    attachments := Flickable {
-        visible: root.files.length > 0;
-        x: root.pad-left; y: root.pad-y;
-        width: root.text-room; height: root.chip-height;
-        content-width: self.width; content-height: root.files.length * 28px;
-        interactive: self.content-height > self.height;
-        accessible-role: region; accessible-label: "Draft attachments";
-        for file[index] in root.files: Rectangle {
-            y: index * 28px;
-            width: attachments.width; height: 26px;
-            border-radius: 13px;
-            background: Theme.pill-tint;
-            HorizontalLayout {
-                x: 12px; width: max(0px, parent.width - 48px); height: parent.height; spacing: 5px;
-                if file.glyph != "": Text {
-                    text: file.glyph; font-family: TerminalFont.family; color: Theme.secondary;
-                    font-size: 13px; vertical-alignment: center; accessible-role: none;
-                }
-                Text {
-                    text: file.name; color: Theme.secondary; font-size: 13px; horizontal-stretch: 1;
-                    vertical-alignment: center; overflow: elide; accessible-role: none;
-                }
-            }
-            clear-action := ActionSurface {
-                x: parent.width - 32px;
-                width: 32px; height: parent.height;
-                label: "Remove attachment " + file.name;
-                activation-key: file.key;
-                enabled: root.editor-enabled && !root.editor-read-only;
-                activated => {
-                    let key = file.key;
-                    if (root.settle-native-edits) { root.flush-native-edit(); }
-                    root.remove-file(key);
-                }
-                Text {
-                    width: parent.width; height: parent.height;
-                    text: "×";
-                    color: clear-action.enabled ? Theme.secondary : Theme.muted;
-                    font-size: 17px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    accessible-role: none;
+    attachments-panel := Rectangle {
+        x: 0px; y: root.top-overflow;
+        width: root.width;
+        height: root.attachment-visible-height;
+        clip: true;
+        opacity: root.attachment-presence;
+        visible: root.attachment-presence > 0;
+        background: transparent;
+
+        attachments := Flickable {
+            x: 0px; y: 0px;
+            width: parent.width;
+            height: root.attachment-chips-height;
+            content-width: self.width;
+            content-height: root.attachment-count * root.attachment-row-stride;
+            interactive: root.attachment-count > root.attachment-visible-rows;
+            mouse-drag-pan-enabled: true;
+            accessible-role: region; accessible-label: "Draft attachments";
+            for file[index] in root.files: Rectangle {
+                y: index * root.attachment-row-stride
+                    + (root.attachment-row-stride - root.attachment-row-height) / 2;
+                width: attachments.width; height: root.attachment-row-height;
+                background: transparent;
+                chip := Rectangle {
+                    x: parent.width - self.width;
+                    width: min(parent.width, chip-content.preferred-width + 46px);
+                    height: parent.height;
+                    border-radius: parent.height / 2;
+                    background: Theme.pill-tint;
+                    TouchArea {
+                        width: parent.width; height: parent.height;
+                        enabled: root.editor-enabled && root.attachment-count > 0;
+                        clicked => { }
+                    }
+                    chip-content := HorizontalLayout {
+                        x: 10px; y: 0px;
+                        width: max(0px, parent.width - 44px);
+                        height: parent.height;
+                        spacing: 5px;
+                        alignment: start;
+                        cross-axis-alignment: center;
+                        if file.glyph != "": Text {
+                            text: file.glyph; font-family: root.glyph-font; color: Theme.secondary;
+                            font-size: 13px; vertical-alignment: center; accessible-role: none;
+                        }
+                        Text {
+                            text: file.name; color: Theme.secondary; font-size: 13px;
+                            horizontal-stretch: 1; min-width: 0px;
+                            vertical-alignment: center; overflow: elide; accessible-role: none;
+                        }
+                    }
+                    clear-action := ActionSurface {
+                        x: parent.width - 32px;
+                        width: 32px; height: parent.height;
+                        label: "Remove attachment " + file.name;
+                        activation-key: file.key;
+                        enabled: root.editor-enabled && !root.editor-read-only;
+                        activated => {
+                            let key = file.key;
+                            if (root.settle-native-edits) { root.flush-native-edit(); }
+                            root.remove-file(key);
+                        }
+                        Text {
+                            width: parent.width; height: parent.height;
+                            text: "×";
+                            color: clear-action.enabled ? Theme.secondary : Theme.muted;
+                            font-size: 17px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
                 }
             }
         }
     }
 
-    viewport := Rectangle {
-        x: root.pad-left;
-        y: root.pad-y + root.chip-height + root.chip-gap;
-        width: root.text-room;
-        height: root.viewport-height;
-        clip: true;
-        scroll := Flickable {
-            width: parent.width;
-            height: parent.height;
-            interactive: root.overflow-height > 0px;
-            mouse-drag-pan-enabled: false;
-            content-width: self.width;
-            content-height: max(self.height, entry.preferred-height);
-            accessible-role: region;
-            accessible-label: root.editor-label;
-            accessible-description: root.overflow-height > 0px ? "Scrollable message draft" : "";
-            changed content-height => {
-                self.content-y = clamp(self.content-y,
-                    min(0px, self.height - self.content-height), 0px);
-                root.reveal-caret();
-            }
-            changed height => {
-                self.content-y = clamp(self.content-y,
-                    min(0px, self.height - self.content-height), 0px);
-                root.reveal-caret();
-            }
-            if root.text == "" && !root.composing: Text {
-                width: parent.width; height: parent.height;
-                text: root.placeholder;
-                color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
-                accessible-role: none;
-            }
-            entry := TextInput {
-                width: scroll.width;
-                height: max(scroll.height, self.preferred-height);
-                enabled: root.editor-enabled && root.visible;
-                read-only: root.editor-read-only;
-                single-line: false;
-                wrap: word-wrap;
-                color: Theme.ink;
-                font-size: 15px;
-                vertical-alignment: center;
+    // The glass surface and layout height animate independently from the
+    // target layout. The target box stays bottom-anchored so wrapping text is
+    // reserved immediately and never clipped by the in-flight height; floating
+    // attachments stay anchored above the larger of the surface and target box.
+    bubble := GlassSurface {
+        x: 0px;
+        y: root.attachments-height;
+        width: parent.width;
+        height: root.visual-box-height;
+        border-radius: min(root.visual-box-height / 2, 28px);
+        focus-rim-opacity: root.editor-has-focus ? 0.65 : 0;
+        tap-barrier: root.tap-barrier;
+    }
+
+    content := Rectangle {
+        x: 0px;
+        y: root.height - root.target-box-height;
+        width: root.width;
+        height: root.target-box-height;
+        background: transparent;
+
+        viewport := Rectangle {
+            x: root.pad-left;
+            y: root.pad-y;
+            width: root.text-room;
+            height: root.editor-area-height;
+            clip: true;
+            scroll := Flickable {
+                width: parent.width;
+                height: parent.height;
+                interactive: root.scroll-overflow > 0px;
+                mouse-drag-pan-enabled: false;
+                content-width: self.width;
+                content-height: max(self.height, root.text-height);
+                accessible-role: region;
                 accessible-label: root.editor-label;
-                input-method-hints: {
-                    capitalization: root.literal-input ? CapitalizationMode.none : CapitalizationMode.sentences,
-                    auto-correct: !root.literal-input,
-                    auto-complete: !root.literal-input,
-                };
-                cursor-position-changed(pos) => {
-                    if (!root.settle-native-edits) { root.remember-selection(); }
-                    root.caret-y = pos.y;
+                accessible-description: root.scroll-overflow > 0px ? "Scrollable message draft" : "";
+                changed content-height => {
+                    self.content-y = clamp(self.content-y,
+                        min(0px, self.height - self.content-height), 0px);
                     root.reveal-caret();
                 }
-                key-pressed(event) => {
-                    if (root.settle-native-edits) { root.flush-native-edit(); }
-                    else { root.remember-selection(); }
-                    let enter = event.text == Key.Return || event.text == "\u{d}";
-                    if (root.literal-input) {
-                        if (event.modifiers.control || event.modifiers.meta
-                            || (event.modifiers.shift && event.text == Key.Insert)
-                            || (event.repeat && enter)) { return accept; }
-                        if (enter) { root.submit-if-ready(); return accept; }
-                    } else if (enter && !event.modifiers.shift && !event.modifiers.control
-                        && !event.modifiers.meta && !event.modifiers.alt) {
-                        if (!event.repeat) { root.submit-if-ready(); }
-                        return accept;
+                changed height => {
+                    self.content-y = clamp(self.content-y,
+                        min(0px, self.height - self.content-height), 0px);
+                    root.reveal-caret();
+                }
+                if root.text == "" && !root.composing: Text {
+                    width: parent.width; height: parent.height;
+                    text: root.placeholder;
+                    color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
+                    accessible-role: none;
+                }
+                entry := TextInput {
+                    width: scroll.width;
+                    height: max(scroll.height, root.text-height);
+                    enabled: root.editor-enabled && root.visible;
+                    read-only: root.editor-read-only;
+                    single-line: false;
+                    wrap: word-wrap;
+                    color: Theme.ink;
+                    font-size: 15px;
+                    vertical-alignment: center;
+                    accessible-label: root.editor-label;
+                    input-method-hints: {
+                        capitalization: root.literal-input ? CapitalizationMode.none : CapitalizationMode.sentences,
+                        auto-correct: !root.literal-input,
+                        auto-complete: !root.literal-input,
+                    };
+                    cursor-position-changed(pos) => {
+                        if (!root.settle-native-edits) { root.remember-selection(); }
+                        root.caret-y = pos.y;
+                        root.reveal-caret();
                     }
-                    return reject;
+                    key-pressed(event) => {
+                        if (root.settle-native-edits) { root.flush-native-edit(); }
+                        else { root.remember-selection(); }
+                        let enter = event.text == Key.Return || event.text == "\u{d}";
+                        if (root.literal-input) {
+                            if (event.modifiers.control || event.modifiers.meta
+                                || (event.modifiers.shift && event.text == Key.Insert)
+                                || (event.repeat && enter)) { return accept; }
+                            if (enter) { root.submit-if-ready(); return accept; }
+                        } else if (enter && !event.modifiers.shift && !event.modifiers.control
+                            && !event.modifiers.meta && !event.modifiers.alt) {
+                            if (!event.repeat) { root.submit-if-ready(); }
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    edited => {
+                        if (root.settle-native-edits) { root.native-edit-pending = true; }
+                        else { root.reconcile-edit(); }
+                    }
+                    accepted => { root.submit-if-ready(); }
                 }
-                edited => {
-                    if (root.settle-native-edits) { root.native-edit-pending = true; }
-                    else { root.reconcile-edit(); }
-                }
-                accepted => { root.submit-if-ready(); }
             }
         }
-    }
 
-    // Draw the scrollbar in the gutter beside the editor column.
-    track := Rectangle {
-        x: root.pad-left + root.text-room + 1px;
-        y: viewport.y + 2px;
-        width: 3px;
-        height: max(0px, viewport.height - 4px);
-        border-radius: 2px;
-        background: Theme.ink.with-alpha(0.06);
-        opacity: root.overflowing ? 1 : 0;
-        visible: self.opacity > 0;
-        animate opacity { duration: Theme.feedback; easing: Theme.curve; }
-        thumb := Rectangle {
-            width: parent.width;
-            height: root.overflow-height > 0px
-                ? min(parent.height, max(24px, parent.height * root.viewport-height
-                    / max(1px, scroll.content-height)))
-                : 0px;
-            y: (parent.height - self.height) * clamp(-scroll.content-y
-                / max(1px, root.overflow-height), 0, 1);
-            border-radius: parent.border-radius;
-            background: Theme.muted.with-alpha(0.68);
+        // Draw the scrollbar in the gutter beside the editor column.
+        track := Rectangle {
+            x: root.pad-left + root.text-room + 1px;
+            y: root.pad-y + 2px;
+            width: 3px;
+            height: max(0px, root.editor-area-height - 4px);
+            border-radius: 2px;
+            background: Theme.ink.with-alpha(0.06);
+            opacity: root.overflowing ? 1 : 0;
+            visible: self.opacity > 0;
+            animate opacity { duration: Theme.feedback; easing: Theme.curve; }
+            thumb := Rectangle {
+                width: parent.width;
+                height: root.scroll-overflow > 0px
+                    ? min(parent.height, max(24px, parent.height * scroll.height
+                        / max(1px, scroll.content-height)))
+                    : 0px;
+                y: (parent.height - self.height) * clamp(-scroll.content-y
+                    / max(1px, root.scroll-overflow), 0, 1);
+                border-radius: parent.border-radius;
+                background: Theme.muted.with-alpha(0.68);
+            }
+        }
+
+        if root.supports-attachments: attach := ComposerActionButton {
+            x: root.attach-x; y: root.attach-y;
+            attach-icon: true;
+            primary: false;
+            caption: root.attach-label;
+            enabled: root.can-attach && (!root.composing || root.attach-commits-preedit);
+            activated => { root.attach-if-ready(); }
+        }
+        send := ComposerActionButton {
+            x: root.send-x; y: root.send-y;
+            attach-icon: false;
+            primary: true;
+            caption: root.action-label;
+            enabled: root.can-submit;
+            activated => { root.submit-if-ready(); }
         }
     }
-
-    if root.supports-attachments: attach := ComposerActionButton {
-        x: root.attach-x; y: root.attach-y;
-        attach-icon: true;
-        primary: false;
-        caption: root.attach-label;
-        enabled: root.can-attach && (!root.composing || root.attach-commits-preedit);
-        activated => { root.attach-if-ready(); }
-    }
-    send := ComposerActionButton {
-        x: root.send-x; y: root.send-y;
-        attach-icon: false;
-        primary: true;
-        caption: root.action-label;
-        enabled: root.can-submit;
-        activated => { root.submit-if-ready(); }
-    }
-
 }

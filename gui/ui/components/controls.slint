@@ -94,10 +94,12 @@ export component PageHeader inherits HorizontalLayout {
 export component CardReveal inherits Rectangle {
     in property <bool> expanded;
     in property <length> content-height;
+    in property <duration> duration: Theme.navigation;
     private property <float> progress: root.expanded ? 1 : 0;
-    animate progress { duration: Theme.navigation; easing: Theme.curve; }
+    animate progress { duration: root.duration; easing: Theme.curve; }
     out property <bool> presenting: root.expanded || root.progress > 0;
-    height: root.content-height * root.progress;
+    out property <bool> settled: root.progress >= 1;
+    height: root.presenting ? root.content-height * root.progress : 0px;
     visible: root.presenting;
     clip: true;
     @children
@@ -114,6 +116,21 @@ export component Panel inherits Rectangle {
     drop-shadow-color: black.with-alpha(Theme.dark ? 0.72 : 0.23);
 
     @children
+}
+
+export component AttachmentGlyph inherits Path {
+    in property <length> icon-size: 18px;
+    in property <color> ink: Theme.secondary;
+
+    width: root.icon-size;
+    height: root.icon-size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M21.44 11.05 L12.25 20.24 A6 6 0 0 1 3.76 11.76 L12.95 2.57 A4 4 0 0 1 18.61 8.23 L9.41 17.43 A2 2 0 0 1 6.59 14.59 L14.41 6.78";
+    stroke: root.ink;
+    stroke-width: 2px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
 }
 
 export component GlassSurface inherits Rectangle {

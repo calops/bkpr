@@ -1,0 +1,56 @@
+import { Composer, DraftEdit, DraftFileRow } from "../../ui/components/composer.slint";
+export { DraftEdit, DraftFileRow }
+
+export component ComposerFixture inherits Window {
+    in-out property <string> text <=> composer.text;
+    in property <[DraftFileRow]> files;
+    in property <bool> supports-attachments: true;
+    in property <bool> can-submit: true;
+    in property <bool> can-attach: true;
+    in property <bool> settle-native-edits;
+    in-out property <length> composer-width: 369px;
+    in property <length> min-draft-height: 56px;
+    in property <length> max-draft-height: 168px;
+    in property <length> available-height: 100000px;
+    out property <length> composer-height: composer.height;
+    out property <length> current-width: root.composer-width;
+    out property <length> attachments-height: composer.attachments-height;
+    out property <length> editor-width: composer.editor-width;
+    out property <length> editor-height: composer.editor-height;
+    out property <length> draft-height: composer.text-height;
+    out property <bool> overflowing: composer.overflowing;
+    out property <length> scroll-y: composer.scroll-y;
+    out property <length> scroll-overflow: composer.scroll-overflow;
+    out property <bool> actions-stacked: composer.actions-stacked;
+    out property <bool> editor-has-focus: composer.editor-has-focus;
+    out property <string> removed-key;
+    callback submit();
+    callback attach();
+    callback remove-file-cb(string);
+    preferred-width: 430px;
+    preferred-height: 600px;
+    background: #ffffff;
+
+    Rectangle {
+        width: 430px; height: 600px;
+        composer := Composer {
+            x: 12px;
+            y: 600px - self.height - 12px;
+            width: root.composer-width;
+            placeholder: "Message #desk";
+            action-label: "Send message";
+            editor-enabled: true;
+            can-submit: root.can-submit;
+            supports-attachments: root.supports-attachments;
+            can-attach: root.can-attach;
+            files: root.files;
+            settle-native-edits: root.settle-native-edits;
+            min-composer-height: root.min-draft-height;
+            max-composer-height: root.max-draft-height;
+            available-height: root.available-height;
+            submit => { root.submit(); }
+            attach => { root.attach(); }
+            remove-file(key) => { root.removed-key = key; root.remove-file-cb(key); }
+        }
+    }
+}

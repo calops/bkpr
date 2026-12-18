@@ -2,14 +2,15 @@ import { Theme } from "components/theme.slint";
 import { PageHeader, ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
 import { RouteCard } from "components/route-card.slint";
 import { ConsentDialog } from "components/consent-dialog.slint";
-import { Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
+import { ChatAttachment, Harness, PaneState, ProjectAccent, ProjectFixture, WorkspaceCard, WorkspaceFixture, PaneFixture } from "components/workspaces.slint";
 import { AgentPicker } from "components/agent-picker.slint";
 import { Composer, DraftEdit, DraftFileRow } from "components/composer.slint";
 export { DraftEdit, DraftFileRow } from "components/composer.slint";
 import { WorkspaceBreadcrumb, WorkspaceChat, ChannelChoice, ChatPage, ChatRow, ChatPreview } from "components/workspace-chat.slint";
 import { ImageViewer } from "components/image-viewer.slint";
-export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatAttachment, ChatPreview, ChatImages, ChatImageState }
+export { ChannelChoice, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatFormatting, ChatIntent, ChatPreview, ChatImages, ChatImageState }
     from "components/workspace-chat.slint";
+export { ChatAttachment } from "components/workspaces.slint";
 export { ChatTableRow, ChatTableCell, ChatTableAlignment } from "components/markdown-table.slint";
 import { Recording, TerminalScene } from "components/terminal-scene.slint";
 import { TerminalKeys } from "components/terminal-keys.slint";
@@ -428,10 +429,16 @@ export component AppWindow inherits PhoneWindow {
             session: 0, unread: 2, notification: "Mobile design needs your review.",
             projects: [root.mux-project, root.browser-project],
             desk: [
-                { author: "You", own: true, body: "What did the project scan find?" },
-                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The [browser preview](https://example.test/mobile-preview) is in kittybrowser.\n\n| Worktree | Current branch | Verification evidence | Checks |\n| :--- | :--- | :--- | ---: |\n| `bkpr` | `feat/mobile-design` | Android foreground and channel history | 12 |\n| `bkpr-review` | `main` | Native workspace and pane lifecycle | 8 |" },
+                { author: "You", own: true, body: "What did the project scan find?", attachments: [] },
+                { author: "Mobile design", body: "Both worktrees resolve to bkpr. The [browser preview](https://example.test/mobile-preview) is in kittybrowser.\n\n| Worktree | Current branch | Verification evidence | Checks |\n| :--- | :--- | :--- | ---: |\n| `bkpr` | `feat/mobile-design` | Android foreground and channel history | 12 |\n| `bkpr-review` | `main` | Native workspace and pane lifecycle | 8 |", attachments: [
+                    { id: "design-notes", name: "design-notes.txt", description: "Composer layout notes", size: "18 KB", previewable: false, byte-len: 18432, inline-action: "", glyph: "" },
+                    { id: "review-checklist", name: "mobile-review.md", description: "Emulator verification checklist", size: "6 KB", previewable: false, byte-len: 6144, inline-action: "", glyph: "" },
+                ] },
+                { author: "Native review", body: "The Android verification log is attached for the final check.", attachments: [
+                    { id: "build-log", name: "build.log", description: "Android verification output", size: "4 KB", previewable: false, byte-len: 4096, inline-action: "", glyph: "" },
+                ] },
             ],
-            team: [{ author: "Native review", body: "I’ll check the pane lifecycle while you try the mobile layout." }],
+            team: [{ author: "Native review", body: "I’ll check the pane lifecycle while you try the mobile layout.", attachments: [] }],
             panes: [
                 { title: "Mobile design", project: root.mux-project, harness: Harness.codex, status: PaneState.waiting, branch: "feat/mobile-design", directory: "~/projects/bkpr" },
                 { title: "Native review", project: root.mux-project, harness: Harness.claude, status: PaneState.running, branch: "feat/native-review", directory: "~/projects/bkpr-review" },
@@ -444,10 +451,10 @@ export component AppWindow inherits PhoneWindow {
             session: 0, unread: 0,
             projects: [root.notes-project],
             desk: [
-                { author: "You", own: true, body: "What’s still open for the release?" },
-                { author: "Release checklist", body: "The notes are ready. I’m checking the install instructions against the tag." },
+                { author: "You", own: true, body: "What’s still open for the release?", attachments: [] },
+                { author: "Release checklist", body: "The notes are ready. I’m checking the install instructions against the tag.", attachments: [] },
             ],
-            team: [{ author: "Release checklist", body: "I’ll keep the smoke results together in the release notes." }],
+            team: [{ author: "Release checklist", body: "I’ll keep the smoke results together in the release notes.", attachments: [] }],
             panes: [
                 { title: "Release checklist", project: root.notes-project, harness: Harness.codex, status: PaneState.running, branch: "release-notes", directory: "~/work/lab-notes" },
                 { title: "Notes shell", project: root.notes-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/work/lab-notes" },
@@ -456,20 +463,20 @@ export component AppWindow inherits PhoneWindow {
         {
             name: "packaging", session: 1, unread: 1, notification: "Linux build finished.",
             projects: [root.mux-project],
-            desk: [{ author: "Build shell", body: "The package is ready to check." }],
-            team: [{ author: "You", own: true, body: "Keep release checks here." }],
+            desk: [{ author: "Build shell", body: "The package is ready to check.", attachments: [] }],
+            team: [{ author: "You", own: true, body: "Keep release checks here.", attachments: [] }],
             panes: [{ title: "Build shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/build/bkpr" }],
         },
         {
             name: "code-review", session: 2, projects: [root.mux-project],
-            desk: [{ author: "You", own: true, body: "Which patch is ready to review?" }],
-            team: [{ author: "You", own: true, body: "Leave review notes here." }],
+            desk: [{ author: "You", own: true, body: "Which patch is ready to review?", attachments: [] }],
+            team: [{ author: "You", own: true, body: "Leave review notes here.", attachments: [] }],
             panes: [{ title: "Review shell", project: root.mux-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/review/bkpr" }],
         },
         {
             name: "diagnostics", session: 3, projects: [root.notes-project],
-            desk: [{ author: "You", own: true, body: "Keep the lab checks here." }],
-            team: [{ author: "You", own: true, body: "The test host is ready." }],
+            desk: [{ author: "You", own: true, body: "Keep the lab checks here.", attachments: [] }],
+            team: [{ author: "You", own: true, body: "The test host is ready.", attachments: [] }],
             panes: [{ title: "Lab shell", project: root.notes-project, harness: Harness.shell, status: PaneState.idle, branch: "main", directory: "~/lab" }],
         },
     ];
@@ -491,7 +498,7 @@ export component AppWindow inherits PhoneWindow {
     callback post-sample(int, int, string) -> bool;
     callback edit-draft(int, int, string);
     callback attach-sample(int, int);
-    callback clear-attachment(int, int);
+    callback clear-attachment(int, int, string);
     in property <[string]> draft-attachments;
     callback create-sample(int, Harness) -> int;
     callback create-workspace(int, string) -> string;
@@ -532,11 +539,15 @@ export component AppWindow inherits PhoneWindow {
             chat.channels-open = false;
             chat.focus-back();
         } else {
+            chat.sample-toast = "";
             let parent-route = root.configuring ? root.attach-route
                 : root.view == -1 || root.attaching || root.showing-settings ? root.sessions-route : -1;
             root.navigate(root.selected-workspace, parent-route);
         }
         return true;
+    }
+    changed thread-index => {
+        if (chat.sample-toast != "") { chat.sample-toast = ""; }
     }
 
     function launch(workspace: int, harness: Harness) {
@@ -756,17 +767,39 @@ export component AppWindow inherits PhoneWindow {
                 posted: root.posted-messages[root.thread-index];
                 attachments-supported: true;
                 can-attach: true;
-                attachment-label: root.draft-attachments[root.thread-index];
-                back => { root.request-back(); }
-                select-channel(channel) => { root.navigate(root.selected-workspace, root.desk-route - channel); }
+                property <string> attachment-state: root.draft-attachments[root.thread-index];
+                attachment-label: self.attachment-state == "design-notes.txt|layout-preview.png"
+                    ? "" : self.attachment-state;
+                draft-files: self.attachment-state == "design-notes.txt|layout-preview.png" ? [
+                    { key: "design-notes.txt", name: "design-notes.txt", glyph: "" },
+                    { key: "layout-preview.png", name: "layout-preview.png", glyph: "" },
+                ] : [];
+                back => {
+                    self.sample-toast = "";
+                    root.request-back();
+                }
+                select-channel(channel) => {
+                    self.sample-toast = "";
+                    root.navigate(root.selected-workspace, root.desk-route - channel);
+                }
                 edit-draft(text, old-anchor, old-caret, new-anchor, new-caret) => {
                     root.edit-draft(root.selected-workspace, root.channel, text);
                     return { text: text, accepted: true };
                 }
-                post(text) => { root.post-sample(root.selected-workspace, root.channel, text); }
+                property <string> sample-toast;
+                property <int> sample-toast-serial;
+                post-toast: self.sample-toast;
+                post-toast-serial: self.sample-toast-serial;
+                dismiss-post-toast => { self.sample-toast = ""; }
                 open-link(url) => { root.open-link("", url); }
+                post(text) => {
+                    if (root.post-sample(root.selected-workspace, root.channel, text)) {
+                        self.sample-toast = "Message sent";
+                        self.sample-toast-serial += 1;
+                    }
+                }
                 attach => { root.attach-sample(root.selected-workspace, root.channel); }
-                clear-attachment => { root.clear-attachment(root.selected-workspace, root.channel); }
+                clear-attachment(key) => { root.clear-attachment(root.selected-workspace, root.channel, key); }
             }
         }
 
@@ -1032,6 +1065,8 @@ export component ForegroundPane inherits PhoneWindow {
     in property <bool> native-focus-commits-preedit;
     in property <bool> chat-can-discard;
     in property <string> chat-post-status;
+    in property <string> chat-post-toast;
+    in property <int> chat-post-toast-serial;
     out property <bool> chat-following-latest: connected-chat.follow-latest;
     out property <length> chat-anchor: connected-chat.anchor;
     in property <string> chat-error;
@@ -1054,6 +1089,7 @@ export component ForegroundPane inherits PhoneWindow {
     restore-chat-draft(text, anchor, caret) => { connected-chat.replace-draft(text, anchor, caret); }
     callback submit-chat-post(string);
     callback discard-chat-draft(string);
+    callback dismiss-chat-post-toast();
     callback restore-chat-anchor(length, bool);
     restore-chat-anchor(offset, following) => { connected-chat.restore-anchor(offset, following); }
     callback choose-chat-channel(string);
@@ -1395,6 +1431,9 @@ export component ForegroundPane inherits PhoneWindow {
             remove-draft-file(key) => { root.remove-chat-draft-file(root.chat-channel-id, key); }
             draft-edit-settled => { root.chat-draft-edit-settled(root.chat-channel-id); }
             can-discard: root.chat-can-discard; post-status: root.chat-post-status;
+            post-toast: root.chat-post-toast;
+            post-toast-serial: root.chat-post-toast-serial;
+            dismiss-post-toast => { root.dismiss-chat-post-toast(); }
             session-name: root.chat-session; workspace-name: root.chat-workspace;
             channel-id: root.chat-channel-id; target-post: root.chat-target-post;
             channel: root.chat-channel; channels: root.chat-channels;
