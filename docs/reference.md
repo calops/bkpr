@@ -549,6 +549,10 @@ Claude, Codex, Omp, OpenCode 2, Pi and Antigravity have managed conversation ada
 | Pi | A launch-local extension awaits the native session-manager ID before input and follows native session replacement. |
 | OpenCode 2 | Native server/TUI plugins bind the selected root before prompt admission and fence MCP calls to that conversation generation. |
 
+In managed Codex, a temporary `/side` chat keeps the main conversation selected
+for pane inspection, channel replies and recovery. An ordinary `/fork` selects
+the new conversation.
+
 #### Durable native integrations
 
 `bkpr install HARNESS` supports `claude`, `codex`, `omp`, `pi`, `opencode`

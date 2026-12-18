@@ -349,6 +349,7 @@ struct SelectionParams<'a> {
     thread_source: Option<Cow<'a, str>>,
     #[serde(borrow)]
     thread_id: Option<Cow<'a, str>>,
+    ephemeral: Option<bool>,
 }
 
 #[derive(Default)]
@@ -373,13 +374,12 @@ impl Selections {
         connection: u64,
         message: &RequestMetadata<'_>,
     ) -> Result<Option<u64>> {
-        let source = message
-            .params
-            .as_ref()
-            .and_then(|params| params.thread_source.as_deref());
+        let params = message.params.as_ref();
+        let source = params.and_then(|params| params.thread_source.as_deref());
+        let ephemeral = params.and_then(|params| params.ephemeral) == Some(true);
         let method = match message.method.as_deref() {
             Some("thread/start") if source == Some("user") => "thread/start",
-            Some("thread/fork") if source == Some("user") => "thread/fork",
+            Some("thread/fork") if source == Some("user") && !ephemeral => "thread/fork",
             Some("thread/resume") => "thread/resume",
             _ => return Ok(None),
         };
@@ -400,9 +400,7 @@ impl Selections {
         self.selected_thread = None;
         let expected_thread = if method == "thread/resume" {
             Some(
-                message
-                    .params
-                    .as_ref()
+                params
                     .and_then(|params| params.thread_id.as_deref())
                     .context("Codex resume has no thread ID")?
                     .to_owned(),
@@ -880,6 +878,50 @@ mod tests {
         state.request(&json!({"id":2,"method":"thread/resume","params":{"threadId":"root"}}))?;
         state.response(&json!({"id":2,"result":{"thread":{"id":"root"}}}))?;
         assert!(state.prompt_on(0, &prompt).is_none(), "one fact per launch");
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_fork_keeps_the_main_thread_selected_for_prompt_capture() -> Result<()> {
+        let mut state = Selections::default();
+        state.request(&json!({"id":1,"method":"thread/resume","params":{"threadId":"main"}}))?;
+        state.response(&json!({"id":1,"result":{"thread":{"id":"main"}}}))?;
+        state.request(&json!({
+            "id":2, "method":"thread/fork",
+            "params":{"threadSource":"user","threadId":"main","ephemeral":true}
+        }))?;
+        assert_eq!(
+            state.response(&json!({"id":2,"result":{"thread":{"id":"side"}}}))?,
+            None
+        );
+        let side = serde_json::from_slice(
+            br#"{"id":3,"method":"turn/start","params":{"threadId":"side"}}"#,
+        )?;
+        let main = serde_json::from_slice(
+            br#"{"id":4,"method":"turn/start","params":{"threadId":"main"}}"#,
+        )?;
+        assert!(state.prompt_on(0, &side).is_none());
+        assert_eq!(state.prompt_on(0, &main).as_deref(), Some("main"));
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_fork_does_not_supersede_a_pending_ordinary_fork() -> Result<()> {
+        let mut state = Selections::default();
+        for (id, ephemeral) in [(1, false), (2, true)] {
+            state.request(&json!({
+                "id":id, "method":"thread/fork",
+                "params":{"threadSource":"user","threadId":"main","ephemeral":ephemeral}
+            }))?;
+        }
+        assert_eq!(
+            state.response(&json!({"id":1,"result":{"thread":{"id":"fork"}}}))?,
+            Some(("thread/fork", "fork".to_owned()))
+        );
+        assert_eq!(
+            state.response(&json!({"id":2,"result":{"thread":{"id":"side"}}}))?,
+            None
+        );
         Ok(())
     }
 
