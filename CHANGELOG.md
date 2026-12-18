@@ -1,3 +1,15 @@
+## [0.20.0](https://github.com/calops/bkpr/compare/v0.19.0...v0.20.0) (2026-12-18)
+
+### Features
+
+* **notifications:** add configurable backend notification policy ([#304](https://github.com/calops/bkpr/issues/304)) ([2574017](https://github.com/calops/bkpr/commit/25740174194b16ea2d2a3674c04ae4df0683d6a8))
+* **notifications:** show rich push content and route mobile taps ([#306](https://github.com/calops/bkpr/issues/306)) ([b910385](https://github.com/calops/bkpr/commit/b9103852d77bc0035de9d15d8ff5e560449179e8)), closes [#302](https://github.com/calops/bkpr/issues/302)
+
+### Bug Fixes
+
+* **mobile:** open external links from chat ([#305](https://github.com/calops/bkpr/issues/305)) ([50a6aae](https://github.com/calops/bkpr/commit/50a6aae18a82895d3dacfe6d0c4b22da657d85b8))
+* **mobile:** polish composer attachments, post disclosures, and toasts ([#307](https://github.com/calops/bkpr/issues/307)) ([e4b08f2](https://github.com/calops/bkpr/commit/e4b08f29a96a1f0e2334ada22d21bfbb4e43142a))
+
 ## [0.19.0](https://github.com/calops/bkpr/compare/v0.18.0...v0.19.0) (2026-12-17)
 
 ### Features
