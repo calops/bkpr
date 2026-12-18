@@ -19,7 +19,17 @@ export struct PaneFixture {
     directory: string,
 }
 
-export struct SamplePost { author: string, body: string, own: bool }
+export struct ChatAttachment {
+    id: string, name: string, description: string, size: string, previewable: bool,
+    byte-len: int, inline-action: string, glyph: string,
+}
+
+export struct SamplePost {
+    author: string,
+    body: string,
+    own: bool,
+    attachments: [ChatAttachment],
+}
 
 export struct WorkspaceFixture {
     name: string,

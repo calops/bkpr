@@ -166,7 +166,7 @@ impl Draft {
                 slint::format!("Uploading {}…", file.row.name)
             }),
             Phase::Sending => "Sending…".into(),
-            Phase::Accepted => "Message sent".into(),
+            Phase::Accepted => SharedString::default(),
             Phase::Rejected(error) => slint::format!("Not sent: {error}"),
             Phase::Unknown => POST_UNKNOWN.into(),
         }
@@ -770,7 +770,7 @@ impl PaneBrowser {
                     owner.cancel_composer_upload(&host, &endpoint, id);
                 }
                 if let Err(notice) = edit {
-                    owner.view.set_chat_post_status(notice);
+                    owner.set_post_status(notice);
                 }
                 DraftEdit { text, accepted }
             },
@@ -858,8 +858,7 @@ impl PaneBrowser {
             self.cancel_composer_upload(&host, &endpoint, id);
         }
         if let Some(error) = error {
-            self.view
-                .set_chat_post_status(slint::format!("Attachment upload failed: {error}"));
+            self.set_post_status(slint::format!("Attachment upload failed: {error}"));
         }
     }
 
@@ -907,6 +906,7 @@ impl PaneBrowser {
         let password_visit = catalog.endpoint.identity.uses_visit_password();
         let pick_pending = self.attachment_pick_pending();
         let mut status = draft.map(Draft::status).unwrap_or_default();
+        let has_composer_status = !status.is_empty();
         if password_visit {
             let hint: SharedString = "File attachments require a saved SSH key.".into();
             status = if status.is_empty() {
@@ -916,7 +916,11 @@ impl PaneBrowser {
             };
         }
         self.view.set_chat_writable(target.is_some());
-        self.view.set_chat_post_status(status);
+        if has_composer_status {
+            self.set_post_status(status);
+        } else {
+            self.view.set_chat_post_status(status);
+        }
         self.view
             .set_chat_draft_editable(draft.is_none_or(Draft::editable));
         self.view
@@ -1074,6 +1078,9 @@ impl PaneBrowser {
                 self.restore_composer_text(catalog);
             }
             self.publish_composer(catalog);
+            if clear_selected {
+                self.show_post_toast("Message sent".into());
+            }
         }
     }
 
@@ -1122,8 +1129,7 @@ impl PaneBrowser {
             self.publish_composer(catalog);
             if selected {
                 self.restore_composer_text(catalog);
-                self.view
-                    .set_chat_post_status(slint::format!("Not sent: {error}"));
+                self.set_post_status(slint::format!("Not sent: {error}"));
             }
         }
     }
@@ -1170,6 +1176,90 @@ mod tests {
             workspace: "workspace",
             channel,
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn accepted_post_publishes_transient_toast_not_persistent_status() {
+        use crate::browser::reconnect::tests::{browser, workspace_visit};
+        use bkpr_foreground_transport::MessageEntry;
+
+        let owner = browser();
+        let (host, endpoint, _) = workspace_visit(&owner);
+        owner.page.set(Page::History);
+        {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.get_mut(&host).unwrap();
+            catalog.chat.selected = Some(ChannelEntry {
+                workspace_id: "workspace".into(),
+                id: bkpr_protocol::channels::ChannelId("desk".into()),
+                name: "#desk".into(),
+                direct: false,
+                can_post: true,
+            });
+            let panes = catalog.panes.clone().expect("selected panes");
+            let channel = catalog.chat.selected.clone().expect("selected channel");
+            let target = Target::new(&panes, &channel);
+            let composer = &mut catalog.composer;
+            composer.edit(target, "hello".into()).unwrap();
+            assert!(composer.begin(target).is_some());
+        }
+        owner.complete_post(
+            &host,
+            &endpoint,
+            PostOutcome::Accepted(MessageEntry {
+                author: "User".into(),
+                text: "hello".into(),
+                sequence: 1,
+                presentation: Default::default(),
+                attachments: Vec::new(),
+                attachment_spans: Vec::new(),
+            }),
+        );
+        assert_eq!(owner.view.get_chat_post_status().as_str(), "");
+        assert_eq!(owner.view.get_chat_post_toast().as_str(), "Message sent");
+        let first_serial = owner.view.get_chat_post_toast_serial();
+        assert!(first_serial > 0);
+        owner.view.invoke_dismiss_chat_post_toast();
+        assert_eq!(owner.view.get_chat_post_toast().as_str(), "");
+
+        let accepted = |text: &str| PostOutcome::Accepted(MessageEntry {
+            author: "User".into(),
+            text: text.into(),
+            sequence: 1,
+            presentation: Default::default(),
+            attachments: Vec::new(),
+            attachment_spans: Vec::new(),
+        });
+        let queue = |owner: &crate::browser::PaneBrowser, text: &str| {
+            let mut remotes = owner.remotes.borrow_mut();
+            let catalog = remotes.get_mut(&host).unwrap();
+            let panes = catalog.panes.clone().expect("selected panes");
+            let channel = catalog.chat.selected.clone().expect("selected channel");
+            let target = Target::new(&panes, &channel);
+            catalog.composer.edit(target, text.into()).unwrap();
+            assert!(catalog.composer.begin(target).is_some());
+        };
+
+        // A persistent rejection replaces and clears any active success toast.
+        queue(&owner, "again");
+        owner.complete_post(&host, &endpoint, accepted("again"));
+        assert_eq!(owner.view.get_chat_post_toast().as_str(), "Message sent");
+        queue(&owner, "fails");
+        owner.complete_post(
+            &host,
+            &endpoint,
+            PostOutcome::Rejected("busy".into()),
+        );
+        assert_eq!(owner.view.get_chat_post_status().as_str(), "Not sent: busy");
+        assert_eq!(owner.view.get_chat_post_toast().as_str(), "");
+
+        // A channel transition clears the toast from the previous channel.
+        queue(&owner, "third");
+        owner.complete_post(&host, &endpoint, accepted("third"));
+        assert_eq!(owner.view.get_chat_post_toast().as_str(), "Message sent");
+        owner.show_channel(None);
+        assert_eq!(owner.view.get_chat_post_toast().as_str(), "");
     }
 
     #[test]
@@ -1965,6 +2055,7 @@ mod tests {
             count.set(count.get() + 1);
             Ok(())
         });
+        owner.view.set_chat_post_toast("Message sent".into());
         owner.publish_selected_composer();
         assert!(!owner.view.get_chat_can_attach());
         assert!(
@@ -1972,6 +2063,11 @@ mod tests {
                 .view
                 .get_chat_post_status()
                 .contains("File attachments require a saved SSH key.")
+        );
+        assert_eq!(
+            owner.view.get_chat_post_toast().as_str(),
+            "Message sent",
+            "the informational key hint must not clear an active toast"
         );
         owner.view.invoke_attach_chat();
         assert_eq!(launches.get(), 0);

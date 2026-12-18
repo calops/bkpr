@@ -49,6 +49,11 @@ fn main() {
                 "chat-link-fixture.rs",
                 "ChatLinkFixture, ChatPage, ChatRow, ChatBlock, ChatBlockKind, ChatAttachment, ChatPreview, ChannelChoice, ChatIntent, ChatTableRow, ChatTableCell, ChatTableAlignment",
             ),
+            (
+                "composer-fixture.slint",
+                "composer-fixture.rs",
+                "ComposerFixture, DraftEdit, DraftFileRow",
+            ),
         ] {
             let fixture = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
                 .join("tests")

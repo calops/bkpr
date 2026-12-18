@@ -777,6 +777,12 @@ impl History {
 impl PaneBrowser {
     pub(super) fn bind_chat(owner: &Rc<Self>) {
         let weak = Rc::downgrade(owner);
+        owner.view.on_dismiss_chat_post_toast(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.view.set_chat_post_toast(Default::default());
+            }
+        });
+        let weak = Rc::downgrade(owner);
         owner.view.on_open_workspace_chat(move |id| {
             if let Some(owner) = weak.upgrade()
                 && owner.view.get_can_connect()
@@ -1006,8 +1012,7 @@ impl PaneBrowser {
             }
             drop(flow);
             self.publish_selected_composer();
-            self.view
-                .set_chat_post_status(slint::format!("Could not open file picker: {error:#}"));
+            self.set_post_status(slint::format!("Could not open file picker: {error:#}"));
         }
     }
 
@@ -1044,8 +1049,7 @@ impl PaneBrowser {
             }
             if self.attachment_target_current(&target) {
                 self.publish_selected_composer();
-                self.view
-                    .set_chat_post_status(slint::format!("Attachment picker failed: {error}"));
+                self.set_post_status(slint::format!("Attachment picker failed: {error}"));
             }
             return;
         }
@@ -1093,7 +1097,7 @@ impl PaneBrowser {
             Err(error) => {
                 discard_temp(Path::new(&path));
                 self.publish_selected_composer();
-                self.view.set_chat_post_status(error);
+                self.set_post_status(error);
                 return;
             }
         };
@@ -1260,8 +1264,7 @@ impl PaneBrowser {
             }
             self.publish_composer(catalog);
             if let Some(error) = error {
-                self.view
-                    .set_chat_post_status(slint::format!("Attachment upload failed: {error}"));
+                self.set_post_status(slint::format!("Attachment upload failed: {error}"));
             }
         }
     }
@@ -1434,8 +1437,7 @@ impl PaneBrowser {
             .as_ref()
             .map(|export| (export.directory.clone(), export.observer.clone()))
         else {
-            self.view
-                .set_chat_post_status("Saving files is not available on this device.".into());
+            self.set_post_status("Saving files is not available on this device.".into());
             return;
         };
         let Some((endpoint, panes, channel)) = self.attachment_target(post, id, false) else {
@@ -1520,8 +1522,12 @@ impl PaneBrowser {
             }
             Err(error) => {
                 pending.busy = false;
+                pending.saving = false;
                 pending.status = slint::format!("Could not save file: {error:#}");
+                let post = pending.post.clone();
+                let attachment = pending.attachment.clone();
                 self.view.set_chat_preview(pending);
+                self.view.invoke_reveal_chat_preview(post, attachment);
             }
         }
     }
@@ -1622,6 +1628,19 @@ impl PaneBrowser {
         self.view.set_chat_can_retry(can_retry);
     }
 
+    pub(super) fn set_post_status(&self, status: slint::SharedString) {
+        if !status.is_empty() && !self.view.get_chat_post_toast().is_empty() {
+            self.view.set_chat_post_toast(Default::default());
+        }
+        self.view.set_chat_post_status(status);
+    }
+
+    fn show_post_toast(&self, text: slint::SharedString) {
+        let serial = self.view.get_chat_post_toast_serial().wrapping_add(1);
+        self.view.set_chat_post_toast(text);
+        self.view.set_chat_post_toast_serial(serial);
+    }
+
     pub(super) fn clear_reader(&self) {
         self.leave_reader();
         self.clear_reader_projection();
@@ -1653,6 +1672,7 @@ impl PaneBrowser {
         self.view
             .invoke_restore_chat_draft(Default::default(), -1, -1);
         self.view.set_chat_post_status(Default::default());
+        self.view.set_chat_post_toast(Default::default());
         self.view.set_chat_can_send(false);
         self.view.set_chat_can_attach(false);
         self.view.set_chat_draft_files(Default::default());
@@ -2109,6 +2129,7 @@ impl PaneBrowser {
 
     fn show_channel(self: &Rc<Self>, anchor: Option<Anchor>) {
         self.publish_chat_image_projection();
+        self.view.set_chat_post_toast(Default::default());
         let channel_id = {
             let borrowed = self.remotes.borrow();
             let Some(catalog) = borrowed.selected() else {
@@ -2332,6 +2353,7 @@ impl PaneBrowser {
                 self.reset_chat_viewer_props();
                 self.clear_chat_images();
                 self.cancel_attachment_work(true);
+                self.view.set_chat_post_toast(Default::default());
                 self.view.set_chat_channel_id("".into());
                 self.view.set_chat_target_post("".into());
                 self.publish_channels();
@@ -2918,8 +2940,10 @@ mod tests {
         let (owner, _) = selected_chat();
         owner.apply_channel_update(ChannelUpdate::Snapshot(history_page(1..=3, None)));
         owner.apply_channel_update(ChannelUpdate::Current);
+        owner.show_post_toast("Message sent".into());
         owner.begin_catalog_lookup();
         owner.apply_channel_update(ChannelUpdate::Closed);
+        assert!(owner.view.get_chat_post_toast().is_empty());
         assert!(owner.view.get_chat_channels_busy());
         assert!(!owner.view.get_chat_can_retry());
         assert_eq!(
@@ -3381,6 +3405,27 @@ mod tests {
         fn ended(&self, transfer: u64) {
             self.0.lock().unwrap().push(format!("ended:{transfer}"));
         }
+    }
+
+    #[test]
+    fn file_export_failure_surfaces_inline_status_without_retiring_chat() {
+        let (owner, _) = selected_chat();
+        owner.view.set_chat_live(true);
+        let pending = ChatPreview {
+            post: "export-post".into(),
+            attachment: "report".into(),
+            busy: true,
+            saving: true,
+            ..Default::default()
+        };
+        owner.view.set_chat_preview(pending.clone());
+        owner.complete_attachment_export(pending, Err(anyhow::anyhow!("disk full")));
+        let failed = owner.view.get_chat_preview();
+        assert_eq!(failed.status.as_str(), "Could not save file: disk full");
+        assert!(!failed.busy && !failed.saving);
+        assert_eq!(failed.post.as_str(), "export-post");
+        assert_eq!(failed.attachment.as_str(), "report");
+        assert!(owner.view.get_chat_live());
     }
 
     #[test]
