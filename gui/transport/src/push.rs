@@ -13,7 +13,7 @@ use bkpr_protocol::{
     channels::{ChannelId, MessageId},
 };
 use serde::de::DeserializeOwned;
-use std::{cell::Cell, fmt, time::Duration};
+use std::{cell::Cell, fmt, future::Future, time::Duration};
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -84,62 +84,18 @@ impl<'a> HostPush<'a> {
     }
 
     /// List destinations and whether the host understands aggregate-aware requests.
-    /// Older hosts or helpers reject the aggregate-kind request flag; retry the legacy read.
+    /// The capability comes from the backend response; a rejected, unsupported or
+    /// unavailable optimistic probe retries the legacy read once, while authority
+    /// failures are never retried.
     pub async fn list_with_capabilities(&self) -> Result<(Vec<PushDestinationInfo>, bool)> {
-        let page: PushDestinationPage = match self
-            .push(
-                PushRequest::List {
-                    supports_all_idle: true,
-                },
-                false,
-            )
-            .await
-        {
-            Ok(page) => page,
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<PushHostError>(),
-                    Some(PushHostError::Unavailable | PushHostError::Unsupported)
-                ) =>
-            {
-                self.push(
-                    PushRequest::List {
-                        supports_all_idle: false,
-                    },
-                    false,
-                )
-                .await?
+        list_with_capability_probe(|supports_all_idle| {
+            let host = self;
+            async move {
+                host.push(PushRequest::List { supports_all_idle }, false)
+                    .await
             }
-            Err(error) => return Err(error),
-        };
-        ensure!(
-            page.retained_limit <= 128
-                && page.destinations.len() <= usize::from(page.retained_limit),
-            PushHostError::Unavailable
-        );
-        for (index, row) in page.destinations.iter().enumerate() {
-            ensure!(
-                PushRequest::Revoke {
-                    destination_id: row.destination_id.clone(),
-                    generation: row.generation
-                }
-                .validate()
-                .is_ok()
-                    && matches!(
-                        row.state.as_str(),
-                        "pending" | "active" | "revoked" | "expired"
-                    )
-                    && row.device_label.as_ref().is_none_or(
-                        |label| label.len() <= 160 && !label.chars().any(char::is_control)
-                    )
-                    && !page.destinations[..index]
-                        .iter()
-                        .any(|previous| previous.destination_id == row.destination_id
-                            && previous.generation == row.generation),
-                PushHostError::Unavailable
-            );
-        }
-        Ok((page.destinations, page.supports_all_idle))
+        })
+        .await
     }
 
     /// Read bounded provider outcomes without subscription secrets or implying device delivery.
@@ -322,6 +278,62 @@ pub fn new_push_request_id() -> Result<String> {
     Ok(format!("android-{:032x}", u128::from_ne_bytes(random)))
 }
 
+// Capability negotiation is a read-only probe: retry the legacy list once on
+// helper/backend failures (Unavailable, Unsupported or Rejected). Authority and
+// ambiguous failures are final.
+fn capability_probe_can_fallback(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<PushHostError>(),
+        Some(PushHostError::Unavailable | PushHostError::Unsupported | PushHostError::Rejected)
+    )
+}
+
+async fn list_with_capability_probe<F, Fut>(
+    mut request: F,
+) -> Result<(Vec<PushDestinationInfo>, bool)>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<PushDestinationPage>>,
+{
+    let page = match request(true).await {
+        Ok(page) => page,
+        Err(error) if capability_probe_can_fallback(&error) => request(false).await?,
+        Err(error) => return Err(error),
+    };
+    validate_destination_page(page)
+}
+
+fn validate_destination_page(page: PushDestinationPage) -> Result<(Vec<PushDestinationInfo>, bool)> {
+    ensure!(
+        page.retained_limit <= 128
+            && page.destinations.len() <= usize::from(page.retained_limit),
+        PushHostError::Unavailable
+    );
+    for (index, row) in page.destinations.iter().enumerate() {
+        ensure!(
+            PushRequest::Revoke {
+                destination_id: row.destination_id.clone(),
+                generation: row.generation
+            }
+            .validate()
+            .is_ok()
+                && matches!(
+                    row.state.as_str(),
+                    "pending" | "active" | "revoked" | "expired"
+                )
+                && row.device_label.as_ref().is_none_or(
+                    |label| label.len() <= 160 && !label.chars().any(char::is_control)
+                )
+                && !page.destinations[..index]
+                    .iter()
+                    .any(|previous| previous.destination_id == row.destination_id
+                        && previous.generation == row.generation),
+            PushHostError::Unavailable
+        );
+    }
+    Ok((page.destinations, page.supports_all_idle))
+}
+
 fn enrollment_kinds(supports_all_idle: bool) -> Vec<bkpr_protocol::NotificationKind> {
     let mut kinds = bkpr_protocol::NotificationPolicy::default().kinds;
     if !supports_all_idle {
@@ -494,6 +506,14 @@ mod tests {
         NotificationSource, PaneNotificationSource, ProcessIdentity, SessionInfo,
     };
 
+    fn probe_page(supports_all_idle: bool) -> PushDestinationPage {
+        PushDestinationPage {
+            destinations: Vec::new(),
+            retained_limit: 128,
+            supports_all_idle,
+        }
+    }
+
     #[test]
     fn enrollment_filters_follow_negotiated_aggregate_support() {
         assert_eq!(
@@ -508,6 +528,146 @@ mod tests {
             enrollment_kinds(false),
             [NotificationKind::Attention, NotificationKind::Error]
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_extended_list_retries_legacy_and_reports_false_capability() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (destinations, supports_all_idle) = list_with_capability_probe(|probe| {
+            calls.borrow_mut().push(probe);
+            std::future::ready(if probe {
+                Err(PushHostError::Rejected.into())
+            } else {
+                let legacy = serde_json::json!({
+                    "destinations": [],
+                    "retained_limit": 128
+                });
+                Ok(serde_json::from_value(legacy).unwrap())
+            })
+        })
+        .await
+        .unwrap();
+        assert!(destinations.is_empty());
+        assert!(!supports_all_idle);
+        assert_eq!(*calls.borrow(), [true, false]);
+        assert!(!enrollment_kinds(supports_all_idle).contains(&NotificationKind::AllIdle));
+    }
+
+    #[tokio::test]
+    async fn unavailable_and_unsupported_probes_retry_legacy() {
+        for unsupported in [false, true] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let (_, supports_all_idle) = list_with_capability_probe(|probe| {
+                calls.borrow_mut().push(probe);
+                std::future::ready(if probe {
+                    Err(if unsupported {
+                        PushHostError::Unsupported
+                    } else {
+                        PushHostError::Unavailable
+                    }
+                    .into())
+                } else {
+                    Ok(probe_page(true))
+                })
+            })
+            .await
+            .unwrap();
+            assert!(supports_all_idle);
+            assert_eq!(*calls.borrow(), [true, false]);
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_confirmed_capability_is_preserved_without_fallback() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (_, supports_all_idle) = list_with_capability_probe(|probe| {
+            calls.borrow_mut().push(probe);
+            std::future::ready(Ok(probe_page(true)))
+        })
+        .await
+        .unwrap();
+        assert!(supports_all_idle);
+        assert_eq!(*calls.borrow(), [true]);
+    }
+
+    #[tokio::test]
+    async fn successful_extended_probe_without_response_flag_reports_false() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (_, supports_all_idle) = list_with_capability_probe(|probe| {
+            calls.borrow_mut().push(probe);
+            std::future::ready(Ok(serde_json::from_value(serde_json::json!({
+                "destinations": [],
+                "retained_limit": 128
+            }))
+            .unwrap()))
+        })
+        .await
+        .unwrap();
+        assert!(!supports_all_idle);
+        assert_eq!(*calls.borrow(), [true]);
+    }
+
+    #[tokio::test]
+    async fn authority_and_unknown_probe_failures_are_not_retried() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let error = list_with_capability_probe(|probe| {
+            calls.borrow_mut().push(probe);
+            std::future::ready(Err(PushHostError::Authority.into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(PushHostError::Authority)
+        ));
+        assert_eq!(*calls.borrow(), [true]);
+        assert!(!capability_probe_can_fallback(&PushHostError::Unknown.into()));
+        assert!(capability_probe_can_fallback(&PushHostError::Rejected.into()));
+    }
+
+    #[tokio::test]
+    async fn legacy_probe_failure_propagates_unchanged() {
+        for legacy_authority in [false, true] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let error = list_with_capability_probe(|probe| {
+                calls.borrow_mut().push(probe);
+                std::future::ready(if probe {
+                    Err(PushHostError::Rejected.into())
+                } else if legacy_authority {
+                    Err(PushHostError::Authority.into())
+                } else {
+                    Err(PushHostError::Rejected.into())
+                })
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(
+                matches!(error.downcast_ref(), Some(PushHostError::Authority)),
+                legacy_authority
+            );
+            assert_eq!(
+                matches!(error.downcast_ref(), Some(PushHostError::Rejected)),
+                !legacy_authority
+            );
+            assert_eq!(*calls.borrow(), [true, false]);
+        }
+    }
+
+    #[test]
+    fn legacy_destination_page_without_capability_flag_never_claims_aggregate_support() {
+        let response = serde_json::to_vec(&Response {
+            version: PROTOCOL_VERSION,
+            ok: true,
+            result: Some(Payload::Control(serde_json::json!({
+                "destinations": [],
+                "retained_limit": 128
+            }))),
+            error: None,
+            failure: None,
+        })
+        .unwrap();
+        let page: PushDestinationPage = decode_reply(&response, false).unwrap();
+        assert!(!page.supports_all_idle);
     }
 
     #[test]
