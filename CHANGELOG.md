@@ -1,3 +1,9 @@
+## [0.20.1](https://github.com/calops/bkpr/compare/v0.20.0...v0.20.1) (2026-12-19)
+
+### Bug Fixes
+
+* **notifications:** retry legacy capability probe on rejection ([#311](https://github.com/calops/bkpr/issues/311)) ([f9c1704](https://github.com/calops/bkpr/commit/f9c170433427bb3ced6be052bdefa3dce60999df)), closes [#310](https://github.com/calops/bkpr/issues/310)
+
 ## [0.20.0](https://github.com/calops/bkpr/compare/v0.19.0...v0.20.0) (2026-12-18)
 
 ### Features
