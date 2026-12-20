@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bkpr_foreground_runtime::{
     EndpointRequest, ForegroundRuntime, HostProfile, PaneBrowser, PaneRequest, SavedHost,
-    UserIdentity,
+    UserIdentity, bind_appearance,
 };
 use bkpr_mobile_preview::ForegroundPane;
 use clap::Parser;
@@ -24,6 +24,10 @@ struct Args {
     /// Exact pane ID in this session.
     #[arg(long, requires = "session")]
     pane: Option<String>,
+    /// Glass appearance preference in an existing private directory; without it, Settings
+    /// changes last only for this window.
+    #[arg(long)]
+    appearance: Option<PathBuf>,
 }
 
 fn endpoint(profile: HostProfile, identity: PathBuf) -> Result<EndpointRequest> {
@@ -38,6 +42,9 @@ fn endpoint(profile: HostProfile, identity: PathBuf) -> Result<EndpointRequest> 
 fn main() -> Result<()> {
     let mut args = Args::parse();
     let window = ForegroundPane::new()?;
+    if let Some(path) = args.appearance.take() {
+        bind_appearance(&window, path)?;
+    }
     let Some((session, pane)) = args.session.take().zip(args.pane.take()) else {
         window.set_can_connect(false);
         let chooser =

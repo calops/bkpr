@@ -545,6 +545,8 @@ dependencies = [
  "bkpr-mobile-preview",
  "bkpr-protocol",
  "chrono",
+ "serde",
+ "serde_json",
  "slint",
  "tempfile",
  "tokio",

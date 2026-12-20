@@ -1,4 +1,5 @@
 import { Theme } from "components/theme.slint";
+export { Appearance } from "components/theme.slint";
 import { PageHeader, ActionSurface, BackButton, GlassIconButton, GlassSurface, HostLabel, PillButton, SceneScroll } from "components/controls.slint";
 import { RouteCard } from "components/route-card.slint";
 import { ConsentDialog } from "components/consent-dialog.slint";
@@ -1017,6 +1018,9 @@ export component ForegroundPane inherits PhoneWindow {
     callback push-pair(string, string, string);
     callback push-list(string);
     callback push-revoke(string, string, string);
+    // Settings committed a change to the `Appearance` global.
+    callback appearance-changed();
+    in property <string> appearance-status;
     in property <[bool]> expanded-workspaces;
     in-out property <string> locate-workspace;
     in-out property <length> workspace-scroll;
@@ -1330,6 +1334,8 @@ export component ForegroundPane inherits PhoneWindow {
         push-pair(host, distributor, cidrs) => { root.push-pair(host, distributor, cidrs); }
         push-list(host) => { root.push-list(host); }
         push-revoke(host, destination, generation) => { root.push-revoke(host, destination, generation); }
+        appearance-changed => { root.appearance-changed(); }
+        appearance-status: root.appearance-status;
         back => { root.request-back(); }
     }
     live-pane := RouteCard {

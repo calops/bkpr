@@ -1,6 +1,6 @@
-import { PageHeader, AdvancedOptions, BackButton, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll, SectionTitle } from "controls.slint";
+import { PageHeader, AdvancedOptions, BackButton, CardReveal, FormField, HostLabel, Panel, PillButton, SceneScroll, SectionTitle, SliderControl, SwitchControl } from "controls.slint";
 import { RouteCard } from "route-card.slint";
-import { Theme } from "theme.slint";
+import { Appearance, Theme } from "theme.slint";
 import { Spinner } from "std-widgets.slint";
 
 export struct PushDistributor { id: string, label: string, icon: image }
@@ -40,6 +40,9 @@ export component SettingsCard inherits RouteCard {
     callback push-pair(string, string, string);
     callback push-list(string);
     callback push-revoke(string, string, string);
+    // The user committed a change to the `Appearance` global.
+    callback appearance-changed();
+    in property <string> appearance-status;
     callback back();
     private property <string> pairing-host;
     private property <string> revoke-host;
@@ -63,6 +66,83 @@ export component SettingsCard inherits RouteCard {
             y: 0px; width: scroll.width; height: self.preferred-height;
             padding: root.width < 345px ? 14px : 18px; padding-top: Theme.back-inset; spacing: 13px;
             PageHeader { title: "Settings"; back: true; }
+            SectionTitle { text: "Appearance"; }
+            Panel {
+                height: appearance.preferred-height;
+                appearance := VerticalLayout {
+                    padding: 4px; spacing: 2px;
+                    SwitchControl {
+                        height: 48px;
+                        label: "Glass effects";
+                        checked: Appearance.glass;
+                        enabled: scroll.enabled;
+                        toggled(on) => { Appearance.glass = on; root.appearance-changed(); }
+                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        Text {
+                            x: 12px; width: parent.width - parent.track-space - self.x;
+                            text: parent.label; color: parent.enabled ? Theme.ink : Theme.muted;
+                            font-size: 15px; font-weight: 600; vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px; padding-right: 8px;
+                        Text {
+                            text: Appearance.glass ? "Floating controls blur what is behind them; dialogs and notices let it show through."
+                                : "Floating controls, dialogs and notices are solid, without blur or transparency.";
+                            color: Theme.secondary; font-size: 13px; wrap: word-wrap;
+                            accessible-live-region: polite;
+                        }
+                    }
+                    SliderControl {
+                        label: "Blur radius";
+                        value-text: Appearance.blur + " px";
+                        minimum: Appearance.blur-minimum; maximum: Appearance.blur-maximum;
+                        step: Appearance.blur-step; value: Appearance.blur;
+                        enabled: scroll.enabled && Appearance.glass;
+                        changed(value) => { Appearance.blur = value; }
+                        committed => { root.appearance-changed(); }
+                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                    }
+                    SliderControl {
+                        label: "Tint opacity";
+                        value-text: Math.round(Appearance.tint-percent) + "%";
+                        minimum: Appearance.tint-minimum; maximum: Appearance.tint-maximum;
+                        step: Appearance.tint-step; value: Appearance.tint-percent;
+                        enabled: scroll.enabled && Appearance.glass;
+                        changed(value) => { Appearance.tint-percent = value; }
+                        committed => { root.appearance-changed(); }
+                        focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 8px; padding-right: 8px;
+                        Text {
+                            text: !Appearance.glass ? "Relative to the default tint. Kept while glass is off."
+                                : "Relative to the default tint. Effective opacity "
+                                    + Math.round(Theme.glass-opacity * 100) + "%, at most "
+                                    + Math.round(Appearance.tint-cap * 100) + "%.";
+                            color: Appearance.glass ? Theme.secondary : Theme.muted; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                    if root.appearance-status != "": HorizontalLayout {
+                        padding-left: 8px; padding-right: 8px;
+                        Text {
+                            text: root.appearance-status; color: Theme.error; font-size: 13px; wrap: word-wrap;
+                            accessible-live-region: polite;
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: start; padding: 4px;
+                        PillButton {
+                            caption: "Reset glass"; label: self.caption;
+                            icon: @image-url("../icons/retry.svg");
+                            enabled: scroll.enabled;
+                            activated => { Appearance.reset(); root.appearance-changed(); }
+                            focused => { scroll.reveal(self.absolute-position.y, self.height); }
+                        }
+                    }
+                }
+            }
             if root.download-settings: Panel {
                 height: downloads.preferred-height;
                 downloads := VerticalLayout {

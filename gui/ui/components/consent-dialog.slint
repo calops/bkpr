@@ -24,7 +24,7 @@ export component ConsentDialog inherits Rectangle {
         if root.open { root.focus-dialog(); }
     }
     visible: root.open || root.openness > 0;
-    background: black.with-alpha(root.openness * (Theme.dark ? 0.62 : 0.36));
+    background: Theme.scrim(root.openness);
     TouchArea { enabled: root.open; }
     keys := FocusScope {
         enabled: root.open;

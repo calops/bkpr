@@ -57,7 +57,7 @@ export component AgentPicker inherits Rectangle {
 
     visible: root.open || root.progress > 0;
     clip: true;
-    background: black.with-alpha(root.progress * (Theme.dark ? 0.62 : 0.36));
+    background: Theme.scrim(root.progress);
 
     TouchArea {
         enabled: root.open;

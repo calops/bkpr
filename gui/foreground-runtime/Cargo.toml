@@ -11,6 +11,8 @@ bkpr-foreground-transport = { path = "../transport" }
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
 bkpr-mobile-preview = { path = "../preview", features = ["foreground"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync"] }
