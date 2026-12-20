@@ -1,6 +1,8 @@
 use crate::{attachments, back, device_key::DeviceKeys, downloads, push::PushPlatform};
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{EndpointRequest, PaneBrowser, SavedHost, UserIdentity};
+use bkpr_foreground_runtime::{
+    EndpointRequest, PaneBrowser, SavedHost, UserIdentity, bind_appearance,
+};
 use bkpr_foreground_runtime::{
     PushChallenge, PushDistributor, PushPlatform as RuntimePush, PushSubscription, PushTap,
 };
@@ -337,6 +339,7 @@ pub(super) fn run(app: AndroidApp) -> Result<(), String> {
     .map_err(|error| error.to_string())?;
     let view = ForegroundPane::new().map_err(|error| error.to_string())?;
     install_file_glyph_fallback(&view);
+    bind_appearance(&view, files.join("appearance.json")).map_err(|error| error.to_string())?;
     view.set_hardware_keyboard(initial_keyboard);
     let browser = PaneBrowser::bind(&view, bkpr_foreground_runtime::UsageThresholds::default())
         .map_err(|error| error.to_string())?;

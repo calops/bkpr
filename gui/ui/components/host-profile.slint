@@ -249,7 +249,7 @@ export component HostProfilePage inherits Rectangle {
 
     Rectangle {
         visible: root.confirming-replacement || root.confirmation-openness > 0;
-        background: black.with-alpha(root.confirmation-openness * (Theme.dark ? 0.62 : 0.36));
+        background: Theme.scrim(root.confirmation-openness);
         TouchArea {
             enabled: root.available && root.confirming-replacement;
             clicked => { root.back(); }

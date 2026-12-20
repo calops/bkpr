@@ -1,0 +1,33 @@
+import { GlassSurface } from "../../ui/components/controls.slint";
+import { ConsentDialog } from "../../ui/components/consent-dialog.slint";
+import { SettingsCard } from "../../ui/components/settings.slint";
+import { Appearance, Theme } from "../../ui/components/theme.slint";
+export { Appearance }
+
+// Glass, a real modal and the toast face over a saturated backdrop above the
+// real Settings page, so pixels show what each surface lets through. The page
+// is shorter than its content, so it scrolls.
+export component GlassFixture inherits Window {
+    // Slint lowers `backdrop-blur` and shadows into generated items, so read the theme values
+    // GlassSurface binds; the pixels check its face.
+    out property <length> sample-blur: Theme.glass-blur;
+    out property <color> sample-shadow: Theme.glass-shadow;
+    out property <float> glass-opacity: Theme.glass-opacity;
+    out property <bool> dark: Theme.dark;
+    out property <color> canvas: Theme.canvas;
+    out property <color> ink: Theme.ink;
+    out property <int> commits;
+    preferred-width: 400px;
+    preferred-height: 900px;
+    background: #ff0000;
+
+    GlassSurface { x: 20px; y: 20px; width: 120px; height: 40px; tap-barrier: false; }
+    ConsentDialog { x: 160px; y: 0px; width: 100px; height: 80px; open: true; heading: "Probe"; }
+    Rectangle { x: 280px; y: 20px; width: 100px; height: 40px; border-radius: 20px; background: Theme.toast-face; }
+
+    SettingsCard {
+        y: 80px; width: 400px; height: 480px;
+        open: true; enabled: true;
+        appearance-changed => { root.commits += 1; }
+    }
+}

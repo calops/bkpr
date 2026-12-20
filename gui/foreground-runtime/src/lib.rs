@@ -1,9 +1,11 @@
 //! Foreground-only ownership of SSH requests, watches, and Slint projection.
 
+mod appearance;
 mod browser;
 mod clipboard;
 mod input;
 mod settings;
+pub use appearance::bind_appearance;
 pub use bkpr_foreground_transport::ConsentAccess;
 pub use browser::{
     AttachmentExportObserver, PaneBrowser, PushChallenge, PushDistributor, PushPlatform, PushTap,

@@ -139,14 +139,14 @@ export component GlassSurface inherits Rectangle {
     in property <bool> tap-barrier: true;
 
     border-radius: self.height / 2;
-    backdrop-blur: 8px;
-    background: root.tint.with-alpha(Theme.dark ? 0.68 : 0.73);
+    backdrop-blur: Theme.glass-blur;
+    background: Theme.glass-face(root.tint);
     border-width: 1px;
     border-color: root.focus-rim-opacity > 0
-        ? Theme.accent.with-alpha(root.focus-rim-opacity)
-        : Theme.ink.with-alpha(0.20);
+        ? Theme.glass-rim(Theme.accent, root.focus-rim-opacity, root.tint)
+        : Theme.glass-rim(Theme.ink, 0.20, root.tint);
     animate border-color { duration: Theme.feedback; easing: Theme.curve; }
-    drop-shadow-color: black.with-alpha(Theme.dark ? 0.44 : 0.15);
+    drop-shadow-color: Theme.glass-shadow;
     drop-shadow-offset-y: 3px;
     drop-shadow-blur: 9px;
 
@@ -280,6 +280,145 @@ export component SwitchControl inherits ActionSurface {
             x: root.checked ? track.width - self.width - 3px : 3px;
             background: Theme.canvas;
             animate x { duration: Theme.feedback; easing: Theme.curve; }
+        }
+    }
+}
+
+// A labelled horizontal slider. The caller owns `value`: `changed` reports
+// each snapped, clamped edit and `committed` the end of a gesture or step.
+export component SliderControl inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <string> value-text;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in property <float> step: 0.1;
+    in property <float> value;
+    callback changed(float);
+    callback committed();
+    callback focused;
+
+    public function focus-slider() { keys.focus(); }
+
+    private property <length> knob-size: 22px;
+    private property <length> travel: max(1px, track.width - root.knob-size);
+    private property <float> fraction: root.maximum > root.minimum
+        ? clamp((root.value - root.minimum) / (root.maximum - root.minimum), 0, 1) : 0;
+    private property <bool> dragging;
+    private property <float> drag-start;
+    changed enabled => {
+        if (!root.enabled && root.dragging) { root.finish-drag(true); }
+    }
+
+    pure function snapped(raw: float) -> float {
+        let steps = root.step > 0 ? round((raw - root.minimum) / root.step) : 0;
+        return clamp(root.minimum + steps * root.step, root.minimum, root.maximum);
+    }
+    function propose(raw: float) -> bool {
+        let next = root.snapped(raw);
+        if (!root.enabled || next == root.value) { return false; }
+        root.changed(next);
+        return true;
+    }
+    function step-to(raw: float) {
+        if (root.propose(raw)) { root.committed(); }
+    }
+    // A gesture the surrounding scroll takes over restores its starting value.
+    function finish-drag(keep: bool) {
+        root.dragging = false;
+        if (root.value == root.drag-start) { return; }
+        if (keep) { root.committed(); } else { root.changed(root.drag-start); }
+    }
+    function follow(x: length) {
+        root.propose(root.minimum + clamp((x - track.x - root.knob-size / 2) / root.travel, 0, 1)
+            * (root.maximum - root.minimum));
+    }
+
+    height: 68px;
+    border-radius: Theme.tile-radius;
+    border-width: 1px;
+    border-color: root.enabled && keys.has-focus ? Theme.accent : transparent;
+    animate border-color { duration: Theme.feedback; easing: Theme.curve; }
+
+    accessible-role: slider;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-value: root.value-text;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-increment => { root.step-to(root.value + root.step); }
+    accessible-action-decrement => { root.step-to(root.value - root.step); }
+    accessible-action-set-value(text) => {
+        if (text.is-float()) { root.step-to(text.to-float()); }
+    }
+    forward-focus: keys;
+
+    Text {
+        x: 12px; y: 6px; width: max(0px, value.x - self.x - 8px); height: 20px;
+        text: root.label; color: root.enabled ? Theme.ink : Theme.muted;
+        font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide;
+        accessible-role: none;
+    }
+    value := Text {
+        x: parent.width - self.width - 12px; y: 6px; width: self.preferred-width; height: 20px;
+        text: root.value-text; color: root.enabled ? Theme.secondary : Theme.muted;
+        font-family: Theme.mono; font-size: 13px; vertical-alignment: center; horizontal-alignment: right;
+        accessible-role: none;
+    }
+    track := Rectangle {
+        x: 12px; y: 26px; width: max(0px, parent.width - 24px); height: 40px;
+        opacity: root.enabled ? 1 : 0.62;
+        Rectangle {
+            x: root.knob-size / 2; y: (parent.height - self.height) / 2;
+            width: max(0px, parent.width - root.knob-size); height: 4px; border-radius: 2px;
+            background: Theme.ink.with-alpha(0.18);
+        }
+        Rectangle {
+            x: root.knob-size / 2; y: (parent.height - self.height) / 2;
+            width: root.fraction * root.travel; height: 4px; border-radius: 2px;
+            background: root.enabled ? Theme.accent : Theme.muted;
+        }
+        Rectangle {
+            x: root.fraction * root.travel; y: (parent.height - self.height) / 2;
+            width: root.knob-size; height: root.knob-size; border-radius: self.height / 2;
+            background: Theme.canvas;
+            border-width: 1px; border-color: root.enabled ? Theme.accent : Theme.rule;
+            drop-shadow-offset-y: 1px; drop-shadow-blur: 3px;
+            drop-shadow-color: black.with-alpha(Theme.dark ? 0.48 : 0.18);
+        }
+    }
+
+    TouchArea {
+        y: track.y; height: track.height;
+        enabled: root.enabled;
+        pointer-event(event) => {
+            if (event.button != PointerEventButton.left && event.kind != PointerEventKind.cancel) { return; }
+            if (event.kind == PointerEventKind.down) {
+                root.dragging = true;
+                root.drag-start = root.value;
+                root.follow(self.mouse-x);
+            } else if (root.dragging && event.kind == PointerEventKind.up) {
+                root.follow(self.mouse-x);
+                root.finish-drag(true);
+            } else if (root.dragging && event.kind == PointerEventKind.cancel) {
+                root.finish-drag(false);
+            }
+        }
+        moved => { if (root.dragging) { root.follow(self.mouse-x); } }
+    }
+
+    keys := FocusScope {
+        width: 0px; height: 0px;
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-gained => { root.focused(); }
+        key-pressed(event) => {
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) { root.step-to(root.value + root.step); return accept; }
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) { root.step-to(root.value - root.step); return accept; }
+            if (event.text == Key.Home) { root.step-to(root.minimum); return accept; }
+            if (event.text == Key.End) { root.step-to(root.maximum); return accept; }
+            return reject;
         }
     }
 }

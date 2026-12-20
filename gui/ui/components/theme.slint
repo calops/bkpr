@@ -2,6 +2,35 @@ import { Palette } from "std-widgets.slint";
 import "@fonts/DejaVuSansMono.ttf";
 import "@fonts/DejaVuSansMono-Bold.ttf";
 
+// The user's glass preference. Hosts restore and persist it; Settings edits it
+// in place, so every open view follows at once. Components read the derived
+// `Theme.glass-*` values instead.
+export global Appearance {
+    // Blurred translucent glass; off draws every glass surface and modal
+    // scrim opaque, without backdrop blur or drop shadows.
+    in-out property <bool> glass: true;
+    // Backdrop blur standard deviation in logical pixels.
+    in-out property <float> blur: 8;
+    // Tint opacity as a percentage of the default glass tint.
+    in-out property <float> tint-percent: 100;
+    out property <float> blur-minimum: 1;
+    out property <float> blur-maximum: 24;
+    out property <float> blur-step: 0.5;
+    out property <float> blur-default: 8;
+    out property <float> tint-minimum: 40;
+    out property <float> tint-maximum: 135;
+    out property <float> tint-step: 5;
+    out property <float> tint-default: 100;
+    // Highest effective tint opacity, so tuned glass never silently turns solid.
+    out property <float> tint-cap: 0.95;
+
+    public function reset() {
+        self.glass = true;
+        self.blur = self.blur-default;
+        self.tint-percent = self.tint-default;
+    }
+}
+
 // PaperColor swatches and MIT notice: crates/bkpr-client/src/themes.rs.
 export global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
@@ -39,6 +68,32 @@ export global Theme {
     out property <duration> feedback: 240ms;
     out property <duration> navigation: 300ms;
     out property <easing> curve: cubic-bezier(0.22, 0.80, 0.18, 1);
+
+    out property <bool> glass: Appearance.glass;
+    // Settings and the hosts keep `Appearance` within its declared ranges.
+    out property <length> glass-blur: glass ? Appearance.blur * 1px : 0px;
+    out property <float> glass-opacity: min(Appearance.tint-cap, (dark ? 0.68 : 0.73) * (Appearance.tint-percent / 100));
+    out property <color> glass-shadow: glass ? black.with-alpha(dark ? 0.44 : 0.15) : transparent;
+    private property <float> scrim-opacity: dark ? 0.62 : 0.36;
+    // Glass off keeps the modal dimming but hides the page beneath it.
+    private property <color> solid-scrim: black.mix(backdrop, scrim-opacity);
+    out property <color> toast-face: ink.with-alpha(glass ? 0.94 : 1);
+    out property <color> toast-shadow: glass ? black.with-alpha(dark ? 0.5 : 0.24) : transparent;
+
+    // The face of glass tinted with an opaque `tint`, translucent only with glass on.
+    public pure function glass-face(tint: color) -> color {
+        return glass ? tint.with-alpha(glass-opacity) : tint;
+    }
+
+    // A glass hairline of `rim` at `opacity` over `tint`; opaque with glass off.
+    public pure function glass-rim(rim: color, opacity: float, tint: color) -> color {
+        return glass ? rim.with-alpha(opacity) : rim.mix(tint, opacity);
+    }
+
+    // A modal backdrop at `openness` of its settled strength.
+    public pure function scrim(openness: float) -> color {
+        return glass ? black.with-alpha(openness * scrim-opacity) : solid-scrim.with-alpha(openness);
+    }
 
     // Sample and invert the same Bezier as `curve` so a gesture can resume
     // part-way through it. Slint requires literal control points above.

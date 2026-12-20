@@ -54,6 +54,11 @@ fn main() {
                 "composer-fixture.rs",
                 "ComposerFixture, DraftEdit, DraftFileRow",
             ),
+            (
+                "glass-fixture.slint",
+                "glass-fixture.rs",
+                "GlassFixture, Appearance",
+            ),
         ] {
             let fixture = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
                 .join("tests")
