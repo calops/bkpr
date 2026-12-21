@@ -225,7 +225,7 @@ mod tests {
             minimum: 1.0,
             maximum: 24.0,
             step: 0.5,
-            default: 8.0,
+            default: 4.0,
         },
         tint_percent: Range {
             minimum: 40.0,
@@ -300,7 +300,7 @@ mod tests {
         );
         assert_eq!(RANGES.blur.clamp(7.74), 7.5);
         assert_eq!(RANGES.tint_percent.clamp(103.0), 105.0);
-        assert_eq!(RANGES.blur.clamp(f32::NAN), 8.0);
+        assert_eq!(RANGES.blur.clamp(f32::NAN), 4.0);
     }
 
     #[test]

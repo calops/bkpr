@@ -10,13 +10,13 @@ export global Appearance {
     // scrim opaque, without backdrop blur or drop shadows.
     in-out property <bool> glass: true;
     // Backdrop blur standard deviation in logical pixels.
-    in-out property <float> blur: 8;
+    in-out property <float> blur: 4;
     // Tint opacity as a percentage of the default glass tint.
     in-out property <float> tint-percent: 100;
     out property <float> blur-minimum: 1;
     out property <float> blur-maximum: 24;
     out property <float> blur-step: 0.5;
-    out property <float> blur-default: 8;
+    out property <float> blur-default: 4;
     out property <float> tint-minimum: 40;
     out property <float> tint-maximum: 135;
     out property <float> tint-step: 5;
