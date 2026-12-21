@@ -51,12 +51,19 @@ mod fixture {
             }
         }
 
-        fn set_text(&mut self, text: &str) {
+        /// Replaces the draft and renders only the edit frame.
+        fn set_text_now(&mut self, text: &str) {
             self.fixture.set_text(text.into());
+            self.advance(0);
+        }
+
+        fn set_text(&mut self, text: &str) {
+            self.set_text_now(text);
             self.settle();
         }
 
-        fn set_files(&mut self, names: &[&str]) {
+        /// Stages files and renders only the first frame.
+        fn stage_files(&mut self, names: &[&str]) {
             let rows = names
                 .iter()
                 .enumerate()
@@ -67,6 +74,11 @@ mod fixture {
                 })
                 .collect::<Vec<_>>();
             self.fixture.set_files(ModelRc::new(VecModel::from(rows)));
+            self.advance(0);
+        }
+
+        fn set_files(&mut self, names: &[&str]) {
+            self.stage_files(names);
             self.settle();
         }
 
@@ -102,26 +114,103 @@ mod fixture {
             assert!(self.fixture.get_editor_has_focus(), "editor did not focus");
         }
 
+        fn dispatch_key(&self, text: slint::SharedString) {
+            let window = self.fixture.window();
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+        }
+
+        fn shift_enter(&mut self) {
+            use slint::platform::Key;
+            let shift: slint::SharedString = Key::Shift.into();
+            self.fixture
+                .window()
+                .dispatch_event(WindowEvent::KeyPressed {
+                    text: shift.clone(),
+                });
+            self.dispatch_key(Key::Return.into());
+            self.fixture
+                .window()
+                .dispatch_event(WindowEvent::KeyReleased { text: shift });
+            self.advance(16);
+        }
+
+        /// Height of one laid-out line, derived from a one-line draft.
+        fn line_height(&mut self) -> f32 {
+            let text = self.fixture.get_text();
+            self.set_text("x");
+            let line = self.fixture.get_draft_height();
+            self.set_text(text.as_str());
+            line
+        }
+
+        /// The box hugs the draft (or the minimum) exactly and never clips it.
+        fn assert_hugs_draft(&self) {
+            let draft = self.fixture.get_draft_height();
+            let expected = (draft + 2.0 * PAD_Y).clamp(
+                self.fixture.get_min_draft_height(),
+                self.fixture
+                    .get_max_draft_height()
+                    .max(self.fixture.get_min_draft_height()),
+            );
+            assert!(
+                (self.fixture.get_box_height() - expected).abs() < 0.5,
+                "box {} should hug draft {draft} (expected {expected})",
+                self.fixture.get_box_height()
+            );
+            assert!(
+                (self.fixture.get_editor_height() - (expected - 2.0 * PAD_Y)).abs() < 0.5,
+                "editor viewport {} out of step with box {expected}",
+                self.fixture.get_editor_height()
+            );
+            self.assert_no_clipped_draft();
+        }
+
+        /// Dark (glyph) pixels in one row of the editor column, ignoring the caret.
+        fn ink(&self, y: usize) -> usize {
+            let x0 = (self.editor_left() + 2.0) as usize;
+            let x1 = (self.editor_left() + self.fixture.get_editor_width() - 2.0) as usize;
+            (x0..x1)
+                .filter(|&x| {
+                    let pixel = self.pixels[y * WINDOW_W as usize + x];
+                    u32::from(pixel.r) + u32::from(pixel.g) + u32::from(pixel.b) < 450
+                })
+                .count()
+        }
+
+        /// Text is painted, and no glyph is cut by the selected viewport edges.
+        fn assert_edges_clean(&self, top_edge: bool, bottom_edge: bool) {
+            let top = self.editor_top().ceil() as usize;
+            let bottom = self.editor_bottom().floor() as usize - 1;
+            assert!(
+                (top..=bottom).any(|y| self.ink(y) >= 3),
+                "no draft text painted in the editor viewport"
+            );
+            assert!(
+                !top_edge || self.ink(top) < 3,
+                "a draft line is clipped at the viewport top: ink {}",
+                self.ink(top)
+            );
+            assert!(
+                !bottom_edge || self.ink(bottom) < 3,
+                "a draft line is clipped at the viewport bottom: ink {}",
+                self.ink(bottom)
+            );
+        }
+
+        /// A non-scrolled draft has no glyph cut by either viewport edge.
+        fn assert_ink_inside(&self) {
+            self.assert_edges_clean(true, true);
+        }
+
         fn press_key(&mut self, key: slint::platform::Key) {
-            let text: slint::SharedString = key.into();
-            self.fixture
-                .window()
-                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-            self.fixture
-                .window()
-                .dispatch_event(WindowEvent::KeyReleased { text });
+            self.dispatch_key(key.into());
             self.advance(16);
         }
 
         fn type_text(&mut self, text: &str) {
             for character in text.chars() {
-                let text: slint::SharedString = character.to_string().into();
-                self.fixture
-                    .window()
-                    .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
-                self.fixture
-                    .window()
-                    .dispatch_event(WindowEvent::KeyReleased { text });
+                self.dispatch_key(character.to_string().into());
                 self.advance(16);
             }
         }
@@ -158,193 +247,198 @@ mod fixture {
                 assert_eq!(scroll_y, 0.0, "non-overflowing draft should stay at rest");
             }
         }
+    }
 
-        // Horizontal bands of dark glyph pixels inside the editor viewport.
-        fn text_bands(&self) -> Vec<(usize, usize)> {
-            let x0 = (self.editor_left() + 2.0) as usize;
-            let x1 = (self.editor_left() + self.fixture.get_editor_width() - 2.0) as usize;
-            let y0 = (self.editor_top() + 1.0) as usize;
-            let y1 = (self.editor_bottom() - 1.0) as usize;
-            let stride = WINDOW_W as usize;
-            let rows = (y0..y1).filter(|&y| {
-                (x0..x1)
-                    .filter(|&x| {
-                        let pixel = self.pixels[y * stride + x];
-                        u32::from(pixel.r) + u32::from(pixel.g) + u32::from(pixel.b) < 450
-                    })
-                    .count()
-                    >= 2
-            });
-            let mut bands: Vec<(usize, usize)> = Vec::new();
-            for y in rows {
-                match bands.last_mut() {
-                    Some((_, end)) if y <= *end + 3 => *end = y,
-                    _ => bands.push((y, y)),
-                }
+    // Shape of the #316 report: a wrapping first paragraph and a second one.
+    const TWO_PARAGRAPHS: &str =
+        "A first paragraph long enough to wrap beside the actions\nThen a second one";
+
+    fn box_hugs_wrapped_and_explicit_lines_without_excess_space() {
+        let mut h = Harness::new();
+        let line = h.line_height();
+        let editor_width = h.fixture.get_editor_width();
+
+        h.set_text("");
+        assert_eq!(h.fixture.get_box_height(), 56.0);
+        h.assert_hugs_draft();
+
+        // #316: two paragraphs hug their lines without a
+        // reserved action column height.
+        h.set_text(TWO_PARAGRAPHS);
+        assert!(h.fixture.get_draft_height() >= 2.0 * (line - 1.0));
+        h.assert_hugs_draft();
+        h.assert_ink_inside();
+        assert!(h.fixture.get_box_height() <= 3.0 * line + 2.0 * PAD_Y + 0.5);
+
+        // Each further line grows the box by exactly one line, never more.
+        h.set_text("");
+        let mut previous = h.fixture.get_box_height();
+        for lines in 1..=9 {
+            let draft = (0..lines)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            h.set_text(&draft);
+            h.assert_hugs_draft();
+            let height = h.fixture.get_box_height();
+            assert!(height >= previous, "{lines} lines shrank the box");
+            if previous > 56.0 && height < 168.0 {
+                assert!(
+                    (height - previous - line).abs() < 1.5,
+                    "{lines} lines grew {previous} -> {height}, line {line}"
+                );
             }
-            bands
+            assert_eq!(
+                h.fixture.get_editor_width(),
+                editor_width,
+                "editor column must not reflow"
+            );
+            if !h.fixture.get_overflowing() {
+                h.assert_ink_inside();
+            }
+            previous = height;
+        }
+
+        // Soft-wrapped prose grows like explicit lines.
+        h.set_text(
+            "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen",
+        );
+        assert!(h.fixture.get_draft_height() > 1.5 * line);
+        h.assert_hugs_draft();
+        h.assert_ink_inside();
+
+        // Unbroken tokens wrap rather than widen the editor.
+        h.set_text(&"x".repeat(600));
+        assert_eq!(h.fixture.get_box_height(), 168.0);
+        assert!(h.fixture.get_overflowing());
+        assert_eq!(h.fixture.get_editor_width(), editor_width);
+        h.assert_hugs_draft();
+
+        // Clearing (as after a send) resets height, overflow and scroll.
+        h.set_text("");
+        assert_eq!(h.fixture.get_box_height(), 56.0);
+        assert!(!h.fixture.get_overflowing());
+        assert_eq!(h.fixture.get_scroll_y(), 0.0);
+        h.assert_hugs_draft();
+
+        // Terminal composer without attachments: same rules, wider column.
+        h.fixture.set_supports_attachments(false);
+        h.set_text("quick gyp\njump lazy\nbrown fox\nstays whole");
+        assert!(h.fixture.get_editor_width() > editor_width);
+        h.assert_hugs_draft();
+        h.assert_ink_inside();
+    }
+
+    fn size_changes_apply_on_the_first_frame() {
+        let mut h = Harness::new();
+        let tall = (0..5)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [tall.as_str(), "", tall.as_str(), "short"] {
+            h.set_text_now(text);
+            h.assert_hugs_draft();
+            let first = (h.fixture.get_composer_height(), h.fixture.get_box_height());
+            if !h.fixture.get_overflowing() {
+                h.assert_ink_inside();
+            }
+            h.settle();
+            assert_eq!(
+                (h.fixture.get_composer_height(), h.fixture.get_box_height()),
+                first,
+                "size kept moving after the edit frame ({text:?})"
+            );
         }
     }
 
-    #[test]
-    fn composer_growth_clamping_scrolling_and_floating_attachments() {
+    fn trailing_newline_and_caret_line_are_reserved_while_typing() {
         let mut h = Harness::new();
-
-        // Empty, one-line and wrapped drafts grow without clipping and shrink back.
-        assert_eq!(h.fixture.get_composer_height(), 56.0);
-        assert!(!h.fixture.get_overflowing());
-        assert!(!h.fixture.get_actions_stacked());
-        assert_eq!(h.fixture.get_attachments_height(), 0.0);
-        h.assert_no_clipped_draft();
-
-        h.set_text("short draft");
-        assert_eq!(h.fixture.get_composer_height(), 56.0);
-        assert!(!h.fixture.get_overflowing());
-        h.assert_no_clipped_draft();
-
-        let two_lines = "one two three four five six seven eight nine ten eleven twelve";
-        h.set_text(two_lines);
-        assert!(!h.fixture.get_overflowing());
-        h.assert_no_clipped_draft();
-
-        let three_lines = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone";
-        let prior_height = h.fixture.get_composer_height();
-        h.set_text(three_lines);
+        let line = h.line_height();
+        h.set_text("");
+        h.focus_editor();
+        h.type_text("first line");
+        h.shift_enter();
+        assert_eq!(h.fixture.get_text(), "first line\n");
+        assert!(h.fixture.get_draft_height() >= 2.0 * (line - 1.0));
+        h.type_text("second");
+        h.shift_enter();
+        h.shift_enter();
+        assert_eq!(h.fixture.get_text(), "first line\nsecond\n\n");
         assert!(
-            h.fixture.get_composer_height() > prior_height,
-            "wrapped draft must grow the composer: {prior_height} -> {}",
-            h.fixture.get_composer_height()
+            h.fixture.get_draft_height() >= 4.0 * (line - 1.0),
+            "caret on the fourth line must be inside the box: {}",
+            h.fixture.get_draft_height()
         );
-        assert!(h.fixture.get_actions_stacked());
-        assert!(!h.fixture.get_overflowing());
-        h.assert_no_clipped_draft();
+        h.assert_hugs_draft();
+        h.assert_ink_inside();
+        h.press_key(slint::platform::Key::Backspace);
+        h.press_key(slint::platform::Key::Backspace);
+        h.settle();
+        assert_eq!(h.fixture.get_text(), "first line\nsecond");
+        h.assert_hugs_draft();
+        h.assert_ink_inside();
 
-        // A large text replacement reserves its target editor height immediately
-        // so growth cannot clip lines while the surface animates.
+        // Plain Enter submits instead of inserting a newline.
+        let submitted = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = submitted.clone();
+        h.fixture.on_submit(move || counter.set(counter.get() + 1));
+        h.press_key(slint::platform::Key::Return);
+        assert_eq!(submitted.get(), 1);
+        assert_eq!(h.fixture.get_text(), "first line\nsecond");
+
+        // In a tall box the send action is hit-testable at the bottom edge.
+        h.set_text("one\ntwo\nthree\nfour\nfive");
+        assert!(h.fixture.get_box_height() > 90.0);
+        let send_x = h.composer_left() + h.fixture.get_current_width() - 6.0 - 22.0;
+        let send_y = h.editor_bottom() - 22.0 + PAD_Y;
+        h.tap(send_x, send_y);
+        assert_eq!(
+            submitted.get(),
+            2,
+            "bottom-aligned send button did not activate"
+        );
+    }
+
+    fn long_drafts_cap_scroll_and_follow_the_caret() {
+        let mut h = Harness::new();
         let long_draft =
             "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(7);
-        h.fixture.set_text(long_draft.as_str().into());
-        h.advance(16);
+        h.set_text_now(long_draft.as_str());
         assert!(h.fixture.get_overflowing());
+        assert_eq!(h.fixture.get_box_height(), 168.0);
         assert_eq!(h.fixture.get_editor_height(), 168.0 - 2.0 * PAD_Y);
-        h.assert_no_clipped_draft();
-        h.settle();
-        assert_eq!(h.fixture.get_composer_height(), 168.0);
-        assert!(h.fixture.get_scroll_overflow() > 0.0);
-        assert!(h.fixture.get_actions_stacked());
-        h.assert_no_clipped_draft();
+        h.assert_hugs_draft();
 
-        // Long unbroken tokens wrap and clamp identically to prose.
-        let token = "x".repeat(600);
-        h.set_text(&token);
-        assert_eq!(h.fixture.get_composer_height(), 168.0);
-        assert!(h.fixture.get_overflowing());
-        h.assert_no_clipped_draft();
-
-        // Removing text shrinks back and clears overflow/scroll.
-        h.set_text("short again");
-        assert_eq!(h.fixture.get_composer_height(), 56.0);
-        assert!(!h.fixture.get_overflowing());
-        assert_eq!(h.fixture.get_scroll_overflow(), 0.0);
-        assert_eq!(h.fixture.get_scroll_y(), 0.0);
-        assert!(
-            !h.fixture.get_actions_stacked(),
-            "short draft must unstack the actions"
-        );
-        h.assert_no_clipped_draft();
-
-        // Rendered check: without stacking, a four-line draft fits its box exactly
-        // and every rendered line retains its full height.
-        h.fixture.set_supports_attachments(false);
-        h.settle();
-        h.fixture
-            .set_text("quick gyp\njump lazy\nbrown fox\nstays whole".into());
-        h.advance(16);
-        assert!(!h.fixture.get_overflowing());
-        assert!(!h.fixture.get_actions_stacked());
-        assert!(
-            (h.fixture.get_editor_height() - h.fixture.get_draft_height()).abs() < 1.0,
-            "non-stacked box should hug its wrapped lines"
-        );
-        let bands = h.text_bands();
-        assert_eq!(
-            bands.len(),
-            4,
-            "expected four visible text lines, got {bands:?}"
-        );
-        let first_height = bands[0].1 - bands[0].0;
-        let last_height = bands[3].1 - bands[3].0;
-        assert!(
-            last_height + 3 >= first_height && first_height + 3 >= last_height,
-            "last rendered line is clipped on the growth frame: bands {bands:?}"
-        );
-        h.assert_no_clipped_draft();
-        h.settle();
-        h.fixture.set_supports_attachments(true);
-        h.set_text("");
-        h.settle();
-
-        // Wrapped prose crossing the stacking threshold renders complete lines
-        // on the growth frame; unstacking does not clip the shorter draft.
-        h.fixture.set_text(three_lines.into());
-        h.advance(16);
-        assert!(h.fixture.get_actions_stacked());
-        h.assert_no_clipped_draft();
-        let wrapped_bands = h.text_bands();
-        assert!(
-            wrapped_bands.len() >= 3,
-            "expected wrapped lines while stacking, got {wrapped_bands:?}"
-        );
-        let first_wrapped = wrapped_bands[0].1 - wrapped_bands[0].0;
-        assert!(
-            wrapped_bands.iter().all(|(top, bottom)| {
-                let height = bottom - top;
-                height + 3 >= first_wrapped && first_wrapped + 3 >= height
-            }),
-            "stacking growth frame clipped a wrapped line: {wrapped_bands:?}"
-        );
-        h.settle();
-        h.fixture.set_text("short draft".into());
-        h.advance(16);
-        h.assert_no_clipped_draft();
-        let shrink_bands = h.text_bands();
-        assert_eq!(
-            shrink_bands.len(),
-            1,
-            "short unstacking draft: {shrink_bands:?}"
-        );
-        h.settle();
-        assert!(!h.fixture.get_actions_stacked());
-        h.assert_no_clipped_draft();
-
-        // IME inset / rotation resize: a smaller maximum clamps and scrolls, then restores.
-        h.set_text(&long_draft);
+        // IME inset / rotation: a smaller maximum clamps and scrolls, then restores.
         h.fixture.set_max_draft_height(104.0);
-        h.settle();
-        assert_eq!(h.fixture.get_composer_height(), 104.0);
-        assert!(h.fixture.get_overflowing());
-        assert_eq!(h.fixture.get_editor_height(), 92.0);
-        h.assert_no_clipped_draft();
+        h.advance(0);
+        assert_eq!(h.fixture.get_box_height(), 104.0);
+        h.assert_hugs_draft();
+        h.fixture.set_max_draft_height(40.0);
+        h.advance(0);
+        assert_eq!(
+            h.fixture.get_box_height(),
+            56.0,
+            "the minimum wins over a tiny maximum"
+        );
+        h.assert_hugs_draft();
         h.fixture.set_max_draft_height(168.0);
-        h.settle();
-        assert_eq!(h.fixture.get_composer_height(), 168.0);
-        h.assert_no_clipped_draft();
+        h.advance(0);
+        assert_eq!(h.fixture.get_box_height(), 168.0);
+        h.assert_hugs_draft();
 
         let wide_editor = h.fixture.get_editor_width();
         h.fixture.set_composer_width(296.0);
         h.settle();
         assert!(h.fixture.get_editor_width() < wide_editor);
-        assert_eq!(h.fixture.get_composer_height(), 168.0);
-        h.assert_no_clipped_draft();
+        h.assert_hugs_draft();
         h.fixture.set_composer_width(369.0);
         h.settle();
 
-        // Max-height scrolling: caret reveal follows the caret to both ends.
-        h.set_text(&long_draft);
+        // Caret reveal follows the caret to both ends.
         h.focus_editor();
         let overflow = h.fixture.get_scroll_overflow();
         assert!(overflow > 0.0);
-        h.press_key(slint::platform::Key::End);
         for _ in 0..40 {
             h.press_key(slint::platform::Key::DownArrow);
         }
@@ -356,6 +450,16 @@ mod fixture {
             -overflow
         );
         h.assert_no_clipped_draft();
+        h.assert_edges_clean(false, true);
+        // Typing new lines at the end of a capped draft keeps the caret visible.
+        h.shift_enter();
+        h.type_text("tail");
+        let overflow = h.fixture.get_scroll_overflow();
+        assert!(
+            h.fixture.get_scroll_y() <= -overflow + 1.0,
+            "new line at the cap must stay revealed"
+        );
+        h.assert_hugs_draft();
 
         for _ in 0..40 {
             h.press_key(slint::platform::Key::UpArrow);
@@ -363,20 +467,18 @@ mod fixture {
         h.press_key(slint::platform::Key::Home);
         assert!(
             h.fixture.get_scroll_y() >= -1.0,
-            "caret at start should scroll to the top: {}",
-            h.fixture.get_scroll_y()
+            "caret at start should scroll to the top"
         );
         h.assert_no_clipped_draft();
+        h.assert_edges_clean(true, false);
 
-        // A mouse tap on a visible line at a nonzero scroll offset places the
-        // caret in that exact newline-delimited line.
+        // A tap on a visible line at a nonzero scroll offset places the caret there.
         let numbered = (0..12)
             .map(|index| format!("line{index:02}"))
             .collect::<Vec<_>>()
             .join("\n");
         h.set_text(&numbered);
         h.focus_editor();
-        h.press_key(slint::platform::Key::End);
         for _ in 0..12 {
             h.press_key(slint::platform::Key::DownArrow);
         }
@@ -384,10 +486,7 @@ mod fixture {
         h.settle();
         let numbered_overflow = h.fixture.get_scroll_overflow();
         assert!(numbered_overflow > 1.0);
-        assert!(
-            h.fixture.get_scroll_y() <= -numbered_overflow + 1.0,
-            "end of numbered draft should scroll to the bottom"
-        );
+        assert!(h.fixture.get_scroll_y() <= -numbered_overflow + 1.0);
         let center = LogicalPosition::new(
             h.editor_left() + h.fixture.get_editor_width() / 2.0,
             h.editor_top() + h.fixture.get_editor_height() / 2.0,
@@ -405,121 +504,101 @@ mod fixture {
         let line_height = h.fixture.get_draft_height() / 12.0;
         let target_line = ((-scroll_y / line_height).ceil() as usize + 1).min(11);
         let tap_y = h.editor_top() + (target_line as f32 + 0.5) * line_height + scroll_y;
-        assert!(tap_y > h.editor_top() && tap_y < h.editor_top() + h.fixture.get_editor_height());
         h.tap(h.editor_left() + 20.0, tap_y);
         h.type_text("Z");
         let after_tap = h.fixture.get_text().to_string();
-        let inserted = after_tap
-            .find('Z')
-            .expect("typed character missing after tapping the scrolled draft");
-        assert_eq!(after_tap.len(), numbered.len() + 1);
-        let line_start = if target_line == 0 {
-            0
-        } else {
-            numbered
-                .match_indices('\n')
-                .nth(target_line - 1)
-                .map(|(index, _)| index + 1)
-                .unwrap()
-        };
+        let inserted = after_tap.find('Z').expect("typed character missing");
+        let line_start = numbered
+            .match_indices('\n')
+            .nth(target_line - 1)
+            .map(|(i, _)| i + 1)
+            .unwrap();
         let line_end = numbered
             .match_indices('\n')
             .nth(target_line)
-            .map(|(index, _)| index)
+            .map(|(i, _)| i)
             .unwrap_or(numbered.len());
         assert!(
             inserted > line_start && inserted <= line_end,
-            "tap at scroll {scroll_y} must place the caret in line {target_line}: {line_start}..{line_end}, inserted at {inserted}"
-        );
-        h.press_key(slint::platform::Key::Backspace);
-        h.set_text(&long_draft);
-        h.focus_editor();
-
-        for _ in 0..40 {
-            h.press_key(slint::platform::Key::DownArrow);
-        }
-        h.press_key(slint::platform::Key::End);
-        assert!(
-            h.fixture.get_scroll_y() <= -overflow + 1.0,
-            "caret back at end should reveal the last line: {} / {}",
-            h.fixture.get_scroll_y(),
-            -overflow
+            "tap at scroll {scroll_y} must place the caret in line {target_line}"
         );
 
-        // Wheel scrolling clamps at both ends; touch drag is exercised on Android.
-        let center = LogicalPosition::new(
-            h.editor_left() + h.fixture.get_editor_width() / 2.0,
-            h.editor_top() + h.fixture.get_editor_height() / 2.0,
-        );
+        // Wheel scrolling clamps at both ends.
         for _ in 0..8 {
             h.wheel(center.x, center.y, 80.0);
         }
-        assert!(
-            h.fixture.get_scroll_y() >= -1.0,
-            "scrolling up must clamp at the top: {}",
-            h.fixture.get_scroll_y()
-        );
+        assert!(h.fixture.get_scroll_y() >= -1.0);
         for _ in 0..8 {
             h.wheel(center.x, center.y, -80.0);
         }
-        assert!(
-            h.fixture.get_scroll_y() <= -overflow + 1.0,
-            "scrolling down must reach the bottom: {} / {}",
-            h.fixture.get_scroll_y(),
-            -overflow
-        );
+        assert!(h.fixture.get_scroll_y() <= -h.fixture.get_scroll_overflow() + 1.0);
         h.assert_no_clipped_draft();
+    }
 
-        // Short side-by-side drafts keep their action layout and editor geometry
-        // while staged chips float directly above the box without a disclosure pill.
+    fn attachment_chips_float_without_moving_the_draft() {
+        let mut h = Harness::new();
+        let long_draft =
+            "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu ".repeat(14);
+
+        // #316: a chip plus a draft ending in a new line keeps every line whole.
+        h.set_files(&["capture-0001.png"]);
+        h.focus_editor();
+        h.type_text("Please have a look at the attached capture");
+        h.shift_enter();
+        h.type_text("first: [Image 1]");
+        h.shift_enter();
+        h.assert_hugs_draft();
+        h.assert_ink_inside();
+        assert!(
+            h.fixture.get_box_height() > 56.0,
+            "three lines need more than the minimum"
+        );
+
         h.set_text("short draft");
-        let short_height = h.fixture.get_composer_height();
-        let short_editor_w = h.fixture.get_editor_width();
-        let short_editor_h = h.fixture.get_editor_height();
-        assert!(!h.fixture.get_actions_stacked());
-        h.set_files(&["one.txt", "two.txt"]);
-        let short_panel = h.fixture.get_attachments_height();
-        assert!(
-            (short_panel - (2.0 * 28.0 + 6.0)).abs() < 0.5,
-            "two staged chips should be one compact floating list, got {short_panel}"
-        );
-        assert!(!h.fixture.get_actions_stacked());
-        assert_eq!(h.fixture.get_editor_width(), short_editor_w);
-        assert_eq!(h.fixture.get_editor_height(), short_editor_h);
-        assert!(
-            (h.fixture.get_composer_height() - short_height - short_panel).abs() < 0.5,
-            "floating panel must not change editor height"
-        );
         h.set_files(&[]);
+        let short_box = h.fixture.get_box_height();
+        let short_editor = (h.fixture.get_editor_width(), h.fixture.get_editor_height());
 
-        // Floating attachments on an overflowing draft do not change the typing
-        // area, draft height, overflow or scroll position.
-        let overflow_draft = long_draft.repeat(2);
-        h.set_text(&overflow_draft);
-        let base_height = h.fixture.get_composer_height();
-        let base_editor_w = h.fixture.get_editor_width();
-        let base_editor_h = h.fixture.get_editor_height();
-        let base_draft_h = h.fixture.get_draft_height();
-        let base_overflow = h.fixture.get_overflowing();
-        let base_scroll_over = h.fixture.get_scroll_overflow();
+        // Chips change the layout on the first frame, then only fade in.
+        h.stage_files(&["one.txt", "two.txt"]);
+        let panel = h.fixture.get_attachments_height();
+        assert!(
+            (panel - (2.0 * 28.0 + 6.0)).abs() < 0.5,
+            "two chips, got {panel}"
+        );
+        h.settle();
+        assert_eq!(
+            h.fixture.get_attachments_height(),
+            panel,
+            "chip layout must not animate"
+        );
+        assert_eq!(h.fixture.get_box_height(), short_box);
+        assert_eq!(
+            (h.fixture.get_editor_width(), h.fixture.get_editor_height()),
+            short_editor
+        );
+        assert!((h.fixture.get_composer_height() - short_box - panel).abs() < 0.5);
+        h.set_files(&[]);
+        assert_eq!(h.fixture.get_attachments_height(), 0.0);
+
+        // Chips on an overflowing, scrolled draft do not touch its scroll state.
+        h.set_text(&long_draft);
+        let base = (
+            h.fixture.get_editor_width(),
+            h.fixture.get_editor_height(),
+            h.fixture.get_draft_height(),
+            h.fixture.get_scroll_overflow(),
+        );
         h.focus_editor();
         for _ in 0..60 {
             h.press_key(slint::platform::Key::DownArrow);
         }
         h.press_key(slint::platform::Key::End);
-        assert!(
-            h.fixture.get_scroll_y() <= -base_scroll_over + 1.0,
-            "caret should start at the overflow bottom"
-        );
-        let scroll_x = h.editor_left() + base_editor_w / 2.0;
-        let scroll_y = h.editor_top() + base_editor_h / 2.0;
-        h.wheel(scroll_x, scroll_y, 10.0);
-        let base_scroll_y = h.fixture.get_scroll_y();
-        assert!(
-            base_scroll_y < -1.0 && base_scroll_y > -base_scroll_over + 1.0,
-            "expected an intermediate scroll offset before staging files: {base_scroll_y} / {}",
-            -base_scroll_over
-        );
+        let x = h.editor_left() + base.0 / 2.0;
+        let y = h.editor_top() + base.1 / 2.0;
+        h.wheel(x, y, 10.0);
+        let base_scroll = h.fixture.get_scroll_y();
+        assert!(base_scroll < -1.0 && base_scroll > -base.3 + 1.0);
 
         h.set_files(&["design-notes.txt"]);
         let row_y = (h.composer_top() + 13.0) as usize;
@@ -527,42 +606,27 @@ mod fixture {
         assert_eq!(
             h.pixels[row_y * WINDOW_W as usize + left_x],
             h.pixels[0],
-            "floating attachment area outside the compact chip must stay transparent"
+            "area outside the compact chip must stay transparent"
         );
-        let staged_panel = h.fixture.get_attachments_height();
-        assert!(
-            (staged_panel - 34.0).abs() < 0.5,
-            "one staged chip plus gap should float above the box, got {staged_panel}"
+        assert!((h.fixture.get_attachments_height() - 34.0).abs() < 0.5);
+        assert_eq!(
+            (
+                h.fixture.get_editor_width(),
+                h.fixture.get_editor_height(),
+                h.fixture.get_draft_height(),
+                h.fixture.get_scroll_overflow(),
+            ),
+            base
         );
-        assert!(
-            (h.fixture.get_composer_height() - base_height - staged_panel).abs() < 0.5,
-            "staged attachments must float above the box: base {base_height}, panel {staged_panel}, total {}",
-            h.fixture.get_composer_height()
-        );
-        assert_eq!(h.fixture.get_editor_width(), base_editor_w);
-        assert_eq!(h.fixture.get_editor_height(), base_editor_h);
-        assert_eq!(h.fixture.get_draft_height(), base_draft_h);
-        assert_eq!(h.fixture.get_overflowing(), base_overflow);
-        assert_eq!(h.fixture.get_scroll_overflow(), base_scroll_over);
-        assert_eq!(h.fixture.get_scroll_y(), base_scroll_y);
-        assert!(h.fixture.get_actions_stacked());
+        assert_eq!(h.fixture.get_scroll_y(), base_scroll);
         h.assert_no_clipped_draft();
 
-        // Tapping the staged chip's remove control reports the exact attachment
-        // key without disturbing the draft scroll offset.
         h.remove_chip(0, 0.0);
         assert_eq!(h.fixture.get_removed_key(), "key-0");
-        assert_eq!(h.fixture.get_scroll_y(), base_scroll_y);
+        assert_eq!(h.fixture.get_scroll_y(), base_scroll);
 
-        // More files: the chip viewport caps at three rows, scrolls, and the
-        // hidden-row remove target reports its exact key rather than the first file.
-        h.set_files(&["one.txt", "two.txt", "three.txt", "four.txt", "five.txt"]);
-        let multi_height = h.fixture.get_attachments_height();
-        assert!(
-            (multi_height - (3.0 * 28.0 + 6.0)).abs() < 0.5,
-            "multi-file staging should cap at three floating rows, got {multi_height}"
-        );
-        h.set_files(&[
+        // Many files cap at three visible rows and scroll to expose the last key.
+        let many = [
             "one.txt",
             "two.txt",
             "three.txt",
@@ -570,65 +634,45 @@ mod fixture {
             "five.txt",
             "six.txt",
             "seven.txt",
-        ]);
-        assert_eq!(
-            h.fixture.get_attachments_height(),
-            multi_height,
-            "the chip list must cap at three visible rows and scroll instead"
-        );
-        let chips_x = h.composer_left() + 100.0;
-        h.wheel(chips_x, h.composer_top() + 40.0, -1000.0);
+        ];
+        h.set_files(&many);
+        assert!((h.fixture.get_attachments_height() - (3.0 * 28.0 + 6.0)).abs() < 0.5);
+        h.wheel(h.composer_left() + 100.0, h.composer_top() + 40.0, -1000.0);
         h.settle();
         h.remove_chip(6, -112.0);
-        assert_eq!(
-            h.fixture.get_removed_key(),
-            "key-6",
-            "scrolling the chip list must expose the last staged file's remove target"
-        );
-        assert_eq!(h.fixture.get_editor_width(), base_editor_w);
-        assert_eq!(h.fixture.get_editor_height(), base_editor_h);
-        h.assert_no_clipped_draft();
+        assert_eq!(h.fixture.get_removed_key(), "key-6");
 
-        // Shrinking a draft keeps the chip row budget anchored to the
-        // still-animated box height instead of jumping ahead of it.
+        // Limited height (keyboard up) shows one row, more again once the draft shrinks.
         h.set_files(&[]);
         h.fixture.set_available_height(202.0);
-        h.set_text(&long_draft);
         h.set_files(&["one.txt", "two.txt", "three.txt"]);
+        assert!((h.fixture.get_attachments_height() - 34.0).abs() < 0.5);
+        h.set_text_now("short draft");
         assert!(
-            (h.fixture.get_attachments_height() - 34.0).abs() < 0.5,
-            "limited height should show one floating row"
+            h.fixture.get_attachments_height() > 34.0,
+            "budget follows the box immediately"
         );
-        h.fixture.set_text("short draft".into());
-        h.advance(16);
-        let shrinking_panel = h.fixture.get_attachments_height();
-        assert!(
-            shrinking_panel < 60.0,
-            "chip rows jumped ahead of the shrinking glass: {shrinking_panel}"
-        );
-        h.settle();
-        assert!(h.fixture.get_attachments_height() > shrinking_panel);
         h.fixture.set_available_height(100000.0);
 
-        // Removing every staged file retires the floating list; a new attachment shows it again.
-        h.set_files(&[]);
-        h.settle();
-        assert_eq!(h.fixture.get_attachments_height(), 0.0);
-        h.set_files(&["fresh.txt"]);
-        assert!((h.fixture.get_attachments_height() - 34.0).abs() < 0.5);
-
-        // Narrow phone width: staged chips stay floating and do not reduce the text area.
+        // Narrow width: chips still float and the editor geometry is unchanged.
         h.fixture.set_composer_width(260.0);
+        h.set_files(&[]);
         h.set_text("short draft");
-        let narrow_editor_w = h.fixture.get_editor_width();
-        let narrow_editor_h = h.fixture.get_editor_height();
-        let narrow_panel = h.fixture.get_attachments_height();
-        assert!(narrow_panel > 0.0);
-        h.tap(h.composer_left() + 100.0, h.composer_top() + 16.0);
-        h.settle();
-        assert_eq!(h.fixture.get_attachments_height(), narrow_panel);
-        assert_eq!(h.fixture.get_editor_width(), narrow_editor_w);
-        assert_eq!(h.fixture.get_editor_height(), narrow_editor_h);
-        h.assert_no_clipped_draft();
+        let narrow = (h.fixture.get_editor_width(), h.fixture.get_editor_height());
+        h.set_files(&["fresh.txt"]);
+        assert_eq!(
+            (h.fixture.get_editor_width(), h.fixture.get_editor_height()),
+            narrow
+        );
+        h.assert_hugs_draft();
+    }
+
+    #[test]
+    fn composer_sizing_scrolling_and_attachments() {
+        box_hugs_wrapped_and_explicit_lines_without_excess_space();
+        size_changes_apply_on_the_first_frame();
+        trailing_newline_and_caret_line_are_reserved_while_typing();
+        long_drafts_cap_scroll_and_follow_the_caret();
+        attachment_chips_float_without_moving_the_draft();
     }
 }

@@ -76,17 +76,22 @@ export component Composer inherits Rectangle {
     out property <bool> composing: entry.preedit-text != "";
     out property <bool> native-edit-unsettled: root.composing || root.native-edit-pending
         || entry.text != root.committed-text;
-    out property <bool> actions-stacked: root.stack-target || root.stack-align > 0;
     out property <bool> overflowing: root.scroll-overflow > 0px;
-    out property <length> attachments-height: root.attachment-visible-height
-        + root.attachment-gap * root.attachment-presence;
+    out property <length> attachments-height: root.attachment-count > 0
+        ? root.attachment-visible-height + root.attachment-gap : 0px;
     out property <length> attachments-min-height: root.attachment-row-stride + root.attachment-gap;
-    out property <length> top-overflow: min(0px, root.visual-box-height - root.target-box-height);
     out property <length> editor-width: viewport.width;
     out property <length> editor-height: viewport.height;
-    out property <length> text-height: max(root.line-height, entry.preferred-height);
+    // The laid-out draft, including native preedit. A focused caret reported on
+    // the line just past the measured text (a fresh trailing line) also counts.
+    out property <length> text-height: max(root.line-height, entry.preferred-height,
+        root.editor-has-focus && entry.text != ""
+            && abs(root.caret-y - entry.preferred-height) < root.line-height / 2
+            ? entry.preferred-height + root.line-height : 0px);
     out property <length> scroll-y: scroll.content-y;
-    out property <length> scroll-overflow: max(0px, root.text-height - root.max-text-viewport);
+    out property <length> scroll-overflow: max(0px, root.text-height - root.editor-area-height);
+    out property <length> box-height: clamp(root.text-height + 2 * root.pad-y,
+        root.min-composer-height, max(root.min-composer-height, root.max-composer-height));
     private property <bool> edit-rejected;
     private property <length> caret-y;
     private property <string> committed-text;
@@ -136,10 +141,7 @@ export component Composer inherits Rectangle {
     // empty whole-buffer update only changes the text property. Changed
     // handlers run after the native event, not between those two operations.
     changed text => { if (root.settle-native-edits) { root.flush-native-edit(); } }
-    changed composing => {
-        root.update-stack-target();
-        if (root.settle-native-edits) { root.flush-native-edit(); }
-    }
+    changed composing => { if (root.settle-native-edits) { root.flush-native-edit(); } }
     changed anchor-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
     changed caret-byte-offset => { if (root.settle-native-edits) { root.flush-native-edit(); } }
     changed native-edit-pending => { if (root.native-edit-pending) { root.flush-native-edit(); } }
@@ -188,41 +190,23 @@ export component Composer inherits Rectangle {
     }
 
     function reveal-caret() {
-        let top = root.caret-y + scroll.content-y;
+        let top = root.caret-y + root.text-offset + scroll.content-y;
         if (top < 0px) {
-            scroll.content-y = min(0px, -root.caret-y);
+            scroll.content-y = -(root.caret-y + root.text-offset);
         } else if (top + root.line-height > scroll.height) {
-            scroll.content-y = scroll.height - root.caret-y - root.line-height;
+            scroll.content-y = scroll.height - root.caret-y - root.text-offset - root.line-height;
         }
-        scroll.content-y = clamp(scroll.content-y,
-            min(0px, scroll.height - scroll.content-height), 0px);
+        scroll.content-y = clamp(scroll.content-y, min(0px, scroll.height - scroll.content-height), 0px);
     }
 
     // The native cursor callback only runs on caret movement. Re-applying the
     // same selection after a width change makes it report the reflowed line.
     function refresh-reflowed-caret() {
-        if (root.editor-has-focus) {
+        if (root.editor-has-focus && !root.composing) {
             entry.set-selection-offsets(entry.anchor-position-byte-offset,
                 entry.cursor-position-byte-offset);
         }
         root.reveal-caret();
-    }
-
-    // Entry height already includes the native IME preedit at its real caret
-    // position; while unstacked the entry measures at side-room width. Once
-    // stacked, the hidden Text below measures committed text at side-room
-    // width to decide when the draft fits beside the actions again.
-    function update-stack-target() {
-        if (!root.supports-attachments || root.max-composer-height < root.stacked-min-height) {
-            root.stack-target = false;
-            return;
-        }
-        if (root.stack-target && root.composing) { return; }
-        if (!root.stack-target && root.stack-align > 0.01) { return; }
-        let narrow = root.stack-target ? root.side-content-height : root.text-height;
-        let wrapped = narrow > root.line-height * 1.5;
-        root.stack-target = (wrapped && narrow + 2 * root.pad-y > root.min-composer-height)
-            || narrow + 2 * root.pad-y >= root.stacked-min-height;
     }
 
     private property <length> pad-left: 20px;
@@ -232,119 +216,50 @@ export component Composer inherits Rectangle {
     private property <length> action-gap: 4px;
     private property <length> text-gap: 6px;
     private property <length> scroll-gutter: 4px;
-    private property <length> side-actions: root.supports-attachments
+    private property <length> actions-width: root.supports-attachments
         ? 2 * root.action-size + root.action-gap : root.action-size;
-    private property <length> action-column: root.action-size;
-    private property <length> side-room: max(0px,
-        root.width - root.pad-left - root.pad-right - root.side-actions - root.text-gap - root.scroll-gutter);
+    private property <length> text-room: max(0px, root.width - root.pad-left - root.pad-right
+        - root.actions-width - root.text-gap - root.scroll-gutter);
     private property <length> line-height: max(1px, entry.font-metrics.ascent - entry.font-metrics.descent);
+    private property <length> editor-area-height: max(0px, root.box-height - 2 * root.pad-y);
+    // Centres drafts shorter than the minimum box; taller drafts start at the top.
+    private property <length> text-offset: max(0px, (root.editor-area-height - root.text-height) / 2);
+    private property <length> actions-y: max((root.box-height - root.action-size) / 2,
+        root.box-height - root.pad-y - root.action-size);
+
     private property <length> attachment-row-stride: 28px;
     private property <length> attachment-row-height: root.attachment-row-stride - 2px;
     private property <length> attachment-gap: 6px;
     private property <int> attachment-count: root.files.length;
+    private property <int> attachment-visible-rows: root.attachment-count > 0
+        ? clamp(floor((root.available-height - root.box-height - root.attachment-gap)
+            / root.attachment-row-stride), 1, min(root.attachment-count, 3))
+        : 0;
+    private property <length> attachment-visible-height: root.attachment-visible-rows
+        * root.attachment-row-stride;
+    // Chips fade and slide in; their layout height is never animated.
     private property <float> attachment-presence: root.attachment-count > 0 ? 1 : 0;
     animate attachment-presence { duration: Theme.feedback; easing: Theme.curve; }
-    private property <length> chip-box-budget: max(root.visual-box-height, root.target-box-height);
-    private property <length> max-chip-space: max(0px,
-        root.available-height - root.chip-box-budget - root.attachment-gap);
-    private property <int> attachment-visible-rows: root.attachment-count > 0
-        ? clamp(floor(root.max-chip-space / root.attachment-row-stride),
-            1, min(root.attachment-count, 3))
-        : 0;
-    private property <length> attachment-chips-height: root.attachment-visible-rows
-        * root.attachment-row-stride;
-    private property <length> attachment-visible-height: root.attachment-count > 0
-        ? root.attachment-chips-height : 0px;
-    animate attachment-visible-height { duration: Theme.feedback; easing: Theme.curve; }
-    private property <bool> side-measuring: root.supports-attachments && root.stack-target
-        && !root.composing;
-    private property <length> side-content-height: root.side-measuring
-        ? max(root.line-height, measure.preferred-height) : root.line-height;
-    private property <length> stacked-min-height: 2 * root.action-size + root.action-gap + 2 * root.pad-y;
-    private property <bool> stack-target;
-    private property <float> stack-expand;
-    animate stack-expand { duration: Theme.feedback * 0.65; easing: Theme.curve; }
-    private property <float> stack-align;
-    animate stack-align { duration: Theme.feedback * 0.35; easing: Theme.curve; }
-    init => {
-        root.update-stack-target();
-        if (root.stack-target) {
-            root.stack-expand = 1;
-            root.stack-align = 1;
-        }
-    }
-    changed stack-target => {
-        if (root.stack-target) {
-            if (root.stack-expand >= 1) { root.stack-align = 1; }
-            else { root.stack-expand = 1; }
-        } else {
-            root.stack-align = 0;
-            if (root.stack-align <= 0) { root.stack-expand = 0; }
-        }
-    }
-    changed stack-expand => {
-        if (root.stack-target && root.stack-expand >= 1) { root.stack-align = 1; }
-    }
-    changed stack-align => {
-        if (root.stack-align <= 0.01) { root.update-stack-target(); }
-        if (!root.stack-target && root.stack-align <= 0) { root.stack-expand = 0; }
-    }
-    changed supports-attachments => { root.update-stack-target(); }
-    changed min-composer-height => { root.update-stack-target(); }
-    changed max-composer-height => { root.update-stack-target(); }
-    private property <length> text-room: root.side-room
-        + (root.supports-attachments ? (root.side-actions - root.action-column) * root.stack-align : 0px);
-    changed text-room => { root.refresh-reflowed-caret(); }
-    changed text-height => {
-        root.update-stack-target();
-        root.reveal-caret();
-    }
-    changed side-content-height => { root.update-stack-target(); }
-    private property <length> target-box-height: clamp((root.stack-target || root.stack-align > 0)
-            ? max(root.stacked-min-height, root.text-height + 2 * root.pad-y)
-            : root.text-height + 2 * root.pad-y,
-        root.min-composer-height, root.max-composer-height);
-    private property <length> visual-box-height: root.target-box-height;
-    animate visual-box-height { duration: Theme.feedback; easing: Theme.curve; }
-    private property <length> editor-area-height: max(0px, root.target-box-height - 2 * root.pad-y);
-    private property <length> max-text-viewport: max(root.line-height,
-        root.max-composer-height - 2 * root.pad-y);
-    private property <length> actions-y: (root.target-box-height - root.action-size) / 2;
-    private property <length> stacked-attach-y: root.pad-y;
-    private property <length> stacked-send-y: root.target-box-height - root.pad-y - root.action-size;
-    private property <length> send-y: root.actions-y + (root.stacked-send-y - root.actions-y) * root.stack-expand;
-    private property <length> attach-y: root.actions-y + (root.stacked-attach-y - root.actions-y) * root.stack-expand;
-    private property <length> send-x: root.width - root.pad-right - root.action-size;
-    private property <length> attach-x: (root.width - root.pad-right - root.side-actions)
-        + (root.side-actions - root.action-column) * root.stack-align;
 
-    height: root.attachments-height + root.visual-box-height;
+    changed text-room => { root.refresh-reflowed-caret(); }
+    changed text-height => { root.reveal-caret(); }
+
+    height: root.attachments-height + root.box-height;
     background: transparent;
 
-    measure := Text {
-        x: 0px; y: 0px;
-        width: root.side-room;
-        height: 0px;
-        opacity: 0;
-        text: root.side-measuring ? root.text : "";
-        font-size: 15px;
-        wrap: word-wrap;
-        accessible-role: none;
-    }
-
     attachments-panel := Rectangle {
-        x: 0px; y: root.top-overflow;
+        x: 0px; y: (1 - root.attachment-presence) * 6px;
         width: root.width;
         height: root.attachment-visible-height;
         clip: true;
         opacity: root.attachment-presence;
-        visible: root.attachment-presence > 0;
+        visible: root.attachment-count > 0;
         background: transparent;
 
         attachments := Flickable {
             x: 0px; y: 0px;
             width: parent.width;
-            height: root.attachment-chips-height;
+            height: parent.height;
             content-width: self.width;
             content-height: root.attachment-count * root.attachment-row-stride;
             interactive: root.attachment-count > root.attachment-visible-rows;
@@ -409,26 +324,20 @@ export component Composer inherits Rectangle {
         }
     }
 
-    // The glass surface and layout height animate independently from the
-    // target layout. The target box stays bottom-anchored so wrapping text is
-    // reserved immediately and never clipped by the in-flight height; floating
-    // attachments stay anchored above the larger of the surface and target box.
-    bubble := GlassSurface {
+    box := Rectangle {
         x: 0px;
         y: root.attachments-height;
-        width: parent.width;
-        height: root.visual-box-height;
-        border-radius: min(root.visual-box-height / 2, 28px);
-        focus-rim-opacity: root.editor-has-focus ? 0.65 : 0;
-        tap-barrier: root.tap-barrier;
-    }
-
-    content := Rectangle {
-        x: 0px;
-        y: root.height - root.target-box-height;
         width: root.width;
-        height: root.target-box-height;
+        height: root.box-height;
         background: transparent;
+
+        GlassSurface {
+            width: parent.width;
+            height: parent.height;
+            border-radius: min(parent.height / 2, 28px);
+            focus-rim-opacity: root.editor-has-focus ? 0.65 : 0;
+            tap-barrier: root.tap-barrier;
+        }
 
         viewport := Rectangle {
             x: root.pad-left;
@@ -446,32 +355,26 @@ export component Composer inherits Rectangle {
                 accessible-role: region;
                 accessible-label: root.editor-label;
                 accessible-description: root.scroll-overflow > 0px ? "Scrollable message draft" : "";
-                changed content-height => {
-                    self.content-y = clamp(self.content-y,
-                        min(0px, self.height - self.content-height), 0px);
-                    root.reveal-caret();
-                }
-                changed height => {
-                    self.content-y = clamp(self.content-y,
-                        min(0px, self.height - self.content-height), 0px);
-                    root.reveal-caret();
-                }
+                changed content-height => { root.reveal-caret(); }
+                changed height => { root.reveal-caret(); }
                 if root.text == "" && !root.composing: Text {
-                    width: parent.width; height: parent.height;
+                    y: root.text-offset;
+                    width: parent.width; height: root.line-height;
                     text: root.placeholder;
-                    color: Theme.muted; font-size: 15px; vertical-alignment: center; overflow: elide;
+                    color: Theme.muted; font-size: 15px; overflow: elide;
                     accessible-role: none;
                 }
                 entry := TextInput {
+                    y: root.text-offset;
                     width: scroll.width;
-                    height: max(scroll.height, root.text-height);
+                    height: root.text-height;
                     enabled: root.editor-enabled && root.visible;
                     read-only: root.editor-read-only;
                     single-line: false;
                     wrap: word-wrap;
                     color: Theme.ink;
                     font-size: 15px;
-                    vertical-alignment: center;
+                    vertical-alignment: top;
                     accessible-label: root.editor-label;
                     input-method-hints: {
                         capitalization: root.literal-input ? CapitalizationMode.none : CapitalizationMode.sentences,
@@ -533,7 +436,7 @@ export component Composer inherits Rectangle {
         }
 
         if root.supports-attachments: attach := ComposerActionButton {
-            x: root.attach-x; y: root.attach-y;
+            x: root.width - root.pad-right - root.actions-width; y: root.actions-y;
             attach-icon: true;
             primary: false;
             caption: root.attach-label;
@@ -541,7 +444,7 @@ export component Composer inherits Rectangle {
             activated => { root.attach-if-ready(); }
         }
         send := ComposerActionButton {
-            x: root.send-x; y: root.send-y;
+            x: root.width - root.pad-right - root.action-size; y: root.actions-y;
             attach-icon: false;
             primary: true;
             caption: root.action-label;
