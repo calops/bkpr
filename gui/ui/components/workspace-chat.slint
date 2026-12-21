@@ -842,7 +842,7 @@ export component WorkspaceChat inherits Rectangle {
     private property <length> available-composer-height: max(0px,
         root.height - root.composer-bottom-margin - root.post-note-space);
     private property <length> footer-top: composition-note.visible ? composition-note.y
-        : composer.visible ? composer.y + composer.top-overflow : root.height - 12px;
+        : composer.visible ? composer.y : root.height - 12px;
     private property <bool> near-top: thread.content-y >= -64px;
     private property <bool> user-scrolling;
     private property <length> observed-scroll-y;
@@ -1333,7 +1333,7 @@ export component WorkspaceChat inherits Rectangle {
         tap-barrier: !root.channels-open;
         x: composer.x; width: composer.width;
         height: root.post-note-height;
-        y: composer.visible ? composer.y + composer.top-overflow - self.height - 5px
+        y: composer.visible ? composer.y - self.height - 5px
             : root.height - self.height - 12px;
         visible: root.post-note;
         HorizontalLayout {

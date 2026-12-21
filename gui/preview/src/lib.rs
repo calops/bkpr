@@ -1458,17 +1458,17 @@ mod tests {
         let draft = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven twentyeight twentynine thirty";
         type_text(draft);
         advance(16);
-        let growing = view.get_terminal_viewport();
-        advance(400);
+        let after_edit = view.get_terminal_viewport();
+        for _ in 0..25 {
+            advance(16);
+            assert_eq!(
+                view.get_terminal_viewport().rows,
+                after_edit.rows,
+                "composer growth must resize the pane once, on the edit frame"
+            );
+        }
         let grown = view.get_terminal_viewport();
         assert_eq!(grown.cols, initial.cols);
-        assert!(
-            growing.rows < initial.rows && growing.rows > grown.rows,
-            "composer height should animate through intermediate pane sizes: initial={} growing={} settled={}",
-            initial.rows,
-            growing.rows,
-            grown.rows
-        );
         assert!(
             grown.rows + 3 <= initial.rows,
             "terminal composer growth did not reduce pane rows: {} -> {}",
