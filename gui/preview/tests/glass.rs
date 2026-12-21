@@ -215,7 +215,7 @@ mod fixture {
             harness.appearance(),
             (true, global.get_blur_default(), global.get_tint_default())
         );
-        assert_eq!(harness.fixture.get_sample_blur(), 8.0);
+        assert_eq!(harness.fixture.get_sample_blur(), 4.0);
         assert_eq!(harness.fixture.get_glass_opacity(), tint);
         assert_near(
             harness.pixel(GLASS.0, GLASS.1),
