@@ -1,3 +1,10 @@
+## [0.21.1](https://github.com/calops/bkpr/compare/v0.21.0...v0.21.1) (2026-12-21)
+
+### Bug Fixes
+
+* **mobile:** default the Slint glass blur to 4 px ([#317](https://github.com/calops/bkpr/issues/317)) ([8a69eb8](https://github.com/calops/bkpr/commit/8a69eb80e0003d3ccbc8732c263d22c5c69b0d63))
+* **mobile:** size the shared composer from its laid-out draft ([#318](https://github.com/calops/bkpr/issues/318)) ([d175c01](https://github.com/calops/bkpr/commit/d175c019af89abb9aa9363c7e46414e34ae049a8)), closes [#316](https://github.com/calops/bkpr/issues/316)
+
 ## [0.21.0](https://github.com/calops/bkpr/compare/v0.20.1...v0.21.0) (2026-12-21)
 
 ### Features
