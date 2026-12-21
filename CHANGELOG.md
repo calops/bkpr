@@ -1,3 +1,9 @@
+## [0.21.0](https://github.com/calops/bkpr/compare/v0.20.1...v0.21.0) (2026-12-21)
+
+### Features
+
+* **mobile:** add configurable glass blur settings to the Slint client ([#314](https://github.com/calops/bkpr/issues/314)) ([14b3c57](https://github.com/calops/bkpr/commit/14b3c578ab6bc56679a2743d91b4672f9b96f495)), closes [#313](https://github.com/calops/bkpr/issues/313)
+
 ## [0.20.1](https://github.com/calops/bkpr/compare/v0.20.0...v0.20.1) (2026-12-19)
 
 ### Bug Fixes
