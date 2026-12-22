@@ -52,6 +52,11 @@ test('native header windows retain fractions, counts, independent resets and unk
       resets_at_ms: 2000000000000, duration_seconds: null },
   ]);
   expect(responseAllowances({ 'x-codex-primary-used-percent': 'Infinity' }).size).toBe(0);
+  const unused = { 'x-codex-secondary-used-percent': '0', 'x-codex-secondary-window-minutes': '0' };
+  expect(responseAllowances(unused).size).toBe(0);
+  expect(responseAllowances({ ...unused, 'x-codex-secondary-reset-at': '2000000000' }).size).toBe(1);
+  expect(responseAllowances({ ...unused, 'x-codex-secondary-window-minutes': '300' }).size).toBe(1);
+  expect(responseAllowances({ ...unused, 'x-codex-secondary-used-percent': '1' }).size).toBe(1);
   expect(responseAllowances(codex(31)).get('openai-codex')![0]).toMatchObject({ used: 0.31, duration_seconds: 18000 });
   expect(responseAllowances({
     'anthropic-ratelimit-requests-limit': '0', 'anthropic-ratelimit-requests-remaining': '-2',

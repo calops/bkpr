@@ -24,8 +24,18 @@ export type AccountObservation = {
 type State = {
   launch: string; sequence: number; accounts: Map<string, readonly AccountObservation[]>;
   responses: Map<string, AccountObservation>;
+  /** Credential that signed each exact response; optional because an older bundle may own this state. */
+  signers?: WeakMap<AccountObservation, string>;
+  signed?: SignedAccounts;
   active: Json[]; retire?: () => void;
 };
+/**
+ * The one account measured by a credential, and its windows keyed by equivalent `responseWindowKey`.
+ * `null` marks an equivalent whose native scope is ambiguous, unlike a missing window.
+ */
+export type SignedAccount = { account: AccountObservation; windows: ReadonlyMap<string, string | null> };
+/** Accounts in a snapshot by provider, then by the native credential that can sign their responses. */
+export type SignedAccounts = ReadonlyMap<string, ReadonlyMap<string, SignedAccount>>;
 type Selection = { account_id?: string | null; local_id?: string | null };
 
 /** Launch-wide native selection, quota snapshots and existing response observation. */
@@ -34,10 +44,14 @@ export interface UsageCollector {
   readonly signal: AbortSignal;
   /** Publish native selection without deriving account identity from measurements. */
   select(provider: unknown, identity?: Selection): void;
-  /** Atomically replace native account snapshots; independent responses remain separate. */
-  snapshot(accounts: ReadonlyMap<string, readonly AccountObservation[]>): void;
+  /**
+   * Atomically replace native account snapshots. A response signed by a credential in
+   * `signed` updates that account's older equivalent windows and adds its other windows.
+   * Every other response remains separate.
+   */
+  snapshot(accounts: ReadonlyMap<string, readonly AccountObservation[]>, signed?: SignedAccounts): void;
   /** Observe existing response metadata without making a provider request. */
-  response(headers: Record<string, string>): void;
+  response(headers: Record<string, string>, signer?: { provider: string; credential: string }): void;
   /** Cancel pending publication and retire this extension instance. */
   close(): void;
 }
@@ -109,6 +123,8 @@ export function responseAllowances(headers: Record<string, string>): Map<string,
       const reset = instant(number(normalized[`x-codex-${id}-reset-at`]), 1000);
       const value = instant(number(normalized[`x-codex-${id}-window-minutes`]), 60);
       const duration = value !== null && value > 0 ? value : null;
+      // Codex sends an unused slot as 0% without a duration or reset; its own client ignores it too.
+      if (used === 0 && duration === null && !reset) continue;
       if (used !== null || reset !== null || duration !== null) {
         add('openai-codex', window(id, id, { kind: 'fraction' }, used === null ? null : used / 100, null, null, reset, duration));
       }
@@ -127,6 +143,38 @@ function providerId(value: unknown): value is string {
   }
   return bytes <= 256;
 }
+/** Identity of a response window; its duration is part of what the native slot measures. */
+export function responseWindowKey(id: string, duration_seconds: number | null): string {
+  return JSON.stringify([id, duration_seconds]);
+}
+
+/** Add a signed response to its account without dropping any measurement, or refuse. */
+function projectResponse(target: SignedAccount, response: AccountObservation): AccountObservation | undefined {
+  const windows = [...target.account.observation.windows as UsageWindow[]];
+  for (const value of response.observation.windows as UsageWindow[]) {
+    const native = target.windows.get(responseWindowKey(value.id, value.duration_seconds));
+    if (native === null) return;
+    const index = native === undefined ? -1 : windows.findIndex(window => window.id === native);
+    if (index < 0) {
+      if (windows.length >= MAX_WINDOWS || windows.some(window => window.id === value.id)) return;
+      windows.push(value);
+      continue;
+    }
+    const previous = windows[index];
+    if (value.used === null || (value.observed_at_ms ?? 0) <= (previous.observed_at_ms ?? 0)) {
+      windows[index] = { ...previous, resets_at_ms: previous.resets_at_ms ?? value.resets_at_ms };
+      continue;
+    }
+    const resets_at_ms = value.resets_at_ms ?? previous.resets_at_ms;
+    windows[index] = value.used === previous.used && resets_at_ms === previous.resets_at_ms
+      ? { ...previous, observed_at_ms: value.observed_at_ms }
+      // Native status and remaining quantities describe the older measurement.
+      : { ...previous, used: value.used, remaining: null, resets_at_ms, limited: null,
+        notes: previous.notes?.filter(note => !note.startsWith('Native status: ')), observed_at_ms: value.observed_at_ms };
+  }
+  return { ...target.account, observation: { ...target.account.observation, windows } };
+}
+
 function account(provider: string): UsageAccount {
   return { provider_id: provider, provider_name: provider === 'anthropic' ? 'Anthropic' : provider === 'openai-codex' ? 'OpenAI Codex' : provider,
     account_id: null, account_label: null };
@@ -180,14 +228,25 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
     if (failed || lifetime.signal.aborted) return;
     if (!Number.isSafeInteger(current.sequence + 1)) { fail(); return; }
     const accounts: AccountObservation[] = [];
+    const separate: AccountObservation[] = [];
+    const projected = new Map<AccountObservation, AccountObservation>();
+    for (const [provider, response] of current.responses) {
+      const signer = current.signers?.get(response);
+      const target = signer === undefined ? undefined : current.signed?.get(provider)?.get(signer);
+      // An older bundle can replace the accounts without replacing `signed`.
+      const row = target && current.accounts.get(provider)?.includes(target.account) ? projectResponse(target, response) : undefined;
+      if (target && row) projected.set(target.account, row);
+      else separate.push(response);
+    }
     for (const [provider, observations] of current.accounts) {
+      const independent = separate.some(row => row.account.provider_id === provider);
       for (const observation of observations) {
-        if (!current.responses.has(provider) || observation.account.account_id !== null || observation.account.local_id != null) {
-          accounts.push(observation);
+        if (!independent || observation.account.account_id !== null || observation.account.local_id != null) {
+          accounts.push(projected.get(observation) ?? observation);
         }
       }
     }
-    for (const response of current.responses.values()) accounts.push(response);
+    accounts.push(...separate);
     for (const selection of current.active) {
       const provider = selection.provider_id as string;
       if (!accounts.some(row => row.account.provider_id === provider)) accounts.push({
@@ -213,7 +272,7 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
         publish();
       } catch { fail(); }
     },
-    snapshot(accounts) {
+    snapshot(accounts, signed) {
       if (failed || lifetime.signal.aborted) return;
       try {
         let count = 0;
@@ -224,12 +283,16 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
             throw new Error('invalid native usage account snapshot');
           }
         }
-        if (JSON.stringify([...current.accounts]) === JSON.stringify([...accounts])) return;
+        const facts = (rows: typeof accounts, targets?: SignedAccounts): string => JSON.stringify([[...rows],
+          [...targets ?? []].map(([provider, credentials]) => [provider, [...credentials].map(([credential, target]) =>
+            [credential, target.account.account, [...target.windows]])])]);
+        if (facts(current.accounts, current.signed) === facts(accounts, signed)) return;
         current.accounts = new Map(accounts);
+        current.signed = signed;
         publish();
       } catch { fail(); }
     },
-    response(headers) {
+    response(headers, signer) {
       if (failed || lifetime.signal.aborted) return;
       try {
         const reports = responseAllowances(headers);
@@ -238,8 +301,10 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
         for (const [provider, windows] of reports) {
           for (const window of windows) window.observed_at_ms =
             window.used !== null || window.remaining !== null || window.limit !== null ? observed_at_ms : 0;
-          current.responses.set(provider, { account: account(provider), observed_at_ms,
-            observation: { state: 'available', source_at_ms: null, windows } });
+          const response: AccountObservation = { account: account(provider), observed_at_ms,
+            observation: { state: 'available', source_at_ms: null, windows } };
+          current.responses.set(provider, response);
+          if (signer?.provider === provider) (current.signers ??= new WeakMap()).set(response, signer.credential);
         }
         publish();
       } catch { fail(); }
