@@ -59,12 +59,7 @@ sandbox name="default" *args:
         exit 2
     fi
     bin="$dir/bin/bkpr"
-    socket="$dir/bkpr/d"
-    if [[ -x "$bin" ]] && "$bin" daemon --socket "$socket" info >/dev/null 2>&1; then
-        echo "Using running sandbox '$name' and its original binaries." >&2
-    else
-        just sandbox-install "$dir" "$profile" "${BKPR_SANDBOX_BIN:-}"
-    fi
+    bash scripts/sandbox-lock.sh "$dir" just sandbox-prepare "$name" "$dir" "$profile" "${BKPR_SANDBOX_BIN:-}"
     if [[ ${1:-} == run && ${2:-} != --help && ${2:-} != -h && $# -ge 2 ]]; then
         sessions="$dir/state-home/bkpr/sessions"
         if [[ -d "$sessions" ]] &&
@@ -92,8 +87,7 @@ sandbox-upgrade name bin_dir="":
         echo "The pair in $2 can't restart a daemon. Stop it with 'just sandbox $1 -- daemon stop', then reopen the sandbox with BKPR_SANDBOX_BIN." >&2
         exit 2
     fi
-    just sandbox-install "$dir" "${BKPR_SANDBOX_PROFILE:-debug}" "${2:-}"
-    exec bash scripts/sandbox-exec.sh "$dir" daemon restart
+    exec bash scripts/sandbox-lock.sh "$dir" just sandbox-replace "$dir" "${BKPR_SANDBOX_PROFILE:-debug}" "${2:-}"
 
 # Stop an isolated sandbox's daemon and all its sessions, then delete its directory.
 sandbox-stop name="default":
@@ -138,14 +132,26 @@ sandbox-install dir profile source:
         just build "$2"
         source="${CARGO_TARGET_DIR:-$PWD/target}/$2"
     fi
-    for file in bkpr bkprd; do
-        if [[ ! -x "$source/$file" ]]; then echo "no executable $source/$file" >&2; exit 2; fi
-    done
-    staged=$(mktemp -d "$1/bin.XXXXXX")
-    cp -L "$source/bkpr" "$source/bkprd" "$staged/"
-    rm -rf "$1/bin"
-    mv "$staged" "$1/bin"
-    if command -v sha256sum >/dev/null 2>&1; then (cd "$1/bin" && sha256sum bkpr bkprd >&2); fi
+    exec bash scripts/sandbox-install.sh "$1" "$source"
+
+# Install a pair unless the sandbox's daemon is running.
+[private]
+sandbox-prepare name dir profile source:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -x "$2/bin/bkpr" ]] && "$2/bin/bkpr" daemon --socket "$2/bkpr/d" info >/dev/null 2>&1; then
+        echo "Using running sandbox '$1' and its original binaries." >&2
+    else
+        just sandbox-install "$2" "$3" "$4"
+    fi
+
+# Install a pair and restart the daemon with it.
+[private]
+sandbox-replace dir profile source:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just sandbox-install "$1" "$2" "$3"
+    bash scripts/sandbox-exec.sh "$1" daemon restart
 
 # Refuse to reuse or delete a directory whose stored name marker disagrees.
 [private]

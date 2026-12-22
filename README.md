@@ -73,16 +73,24 @@ launch inside the first pane of a fresh sandbox. To run another harness in an ex
 attach and run `bkpr run HARNESS` in one of its panes. The sandbox keeps its
 matching binaries while its daemon is running. `just sandbox-stop chat` stops
 that daemon and deletes the sandbox's saved state.
-To keep your own logins and config out, create the sandbox with
-`BKPR_SANDBOX_PRIVATE=1`. Commands in its `private/bin` directory come first in
-`PATH`, so that's the place for fake harnesses. Recovery starts them again after
-a restart, and the real ones would run otherwise. To test an upgrade, start from
-the older pair and replace it in place, sessions included:
+
+For acceptance checks, `BKPR_SANDBOX_PRIVATE=1` gives a new sandbox its own HOME
+and config. It ignores your `PATH` and shell startup files too: only commands in
+its `private/bin`, its own `bkpr`, and a fixed list of basic tools are found by
+name. Put fake harnesses in `private/bin` before opening it. Restarting the
+daemon starts recovered harnesses again, and a missing fake then fails instead
+of running your real one. It isn't an OS sandbox: absolute paths and the network
+still work.
+
+This stages a fake, opens the sandbox on an older pair, then upgrades it in
+place with its sessions:
 
 ```sh
-export BKPR_SANDBOX_PRIVATE=1
-BKPR_SANDBOX_BIN=/path/to/old/bin nix develop --command just sandbox upgrade
-nix develop --command just sandbox-upgrade upgrade
+export BKPR_SANDBOX_PRIVATE=1 BKPR_SANDBOX_BIN=/path/to/old/bin
+just sandbox upgrade -- --version    # creates it without starting a daemon
+cp fake-claude "$(just sandbox-dir upgrade)/private/bin/claude"
+just sandbox upgrade
+just sandbox-upgrade upgrade         # from another terminal
 ```
 
 `just sandbox-clean` stops and deletes all development sandboxes in the current
