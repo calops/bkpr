@@ -24,8 +24,13 @@ export type AccountObservation = {
 type State = {
   launch: string; sequence: number; accounts: Map<string, readonly AccountObservation[]>;
   responses: Map<string, AccountObservation>;
+  /** Credential that signed each exact response; optional because an older bundle may own this state. */
+  signers?: WeakMap<AccountObservation, string>;
+  measured?: MeasuredCredentials;
   active: Json[]; retire?: () => void;
 };
+/** Credentials whose own native reports measure each provider in a snapshot. */
+export type MeasuredCredentials = ReadonlyMap<string, ReadonlySet<string>>;
 type Selection = { account_id?: string | null; local_id?: string | null };
 
 /** Launch-wide native selection, quota snapshots and existing response observation. */
@@ -34,10 +39,13 @@ export interface UsageCollector {
   readonly signal: AbortSignal;
   /** Publish native selection without deriving account identity from measurements. */
   select(provider: unknown, identity?: Selection): void;
-  /** Atomically replace native account snapshots; independent responses remain separate. */
-  snapshot(accounts: ReadonlyMap<string, readonly AccountObservation[]>): void;
+  /**
+   * Atomically replace native account snapshots. A response is withheld while `measured`
+   * contains the credential that signed it; every other response remains separate.
+   */
+  snapshot(accounts: ReadonlyMap<string, readonly AccountObservation[]>, measured?: MeasuredCredentials): void;
   /** Observe existing response metadata without making a provider request. */
-  response(headers: Record<string, string>): void;
+  response(headers: Record<string, string>, signer?: { provider: string; credential: string }): void;
   /** Cancel pending publication and retire this extension instance. */
   close(): void;
 }
@@ -180,14 +188,19 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
     if (failed || lifetime.signal.aborted) return;
     if (!Number.isSafeInteger(current.sequence + 1)) { fail(); return; }
     const accounts: AccountObservation[] = [];
+    const responses = new Map(current.responses);
+    for (const [provider, response] of current.responses) {
+      const signer = current.signers?.get(response);
+      if (signer !== undefined && current.measured?.get(provider)?.has(signer)) responses.delete(provider);
+    }
     for (const [provider, observations] of current.accounts) {
       for (const observation of observations) {
-        if (!current.responses.has(provider) || observation.account.account_id !== null || observation.account.local_id != null) {
+        if (!responses.has(provider) || observation.account.account_id !== null || observation.account.local_id != null) {
           accounts.push(observation);
         }
       }
     }
-    for (const response of current.responses.values()) accounts.push(response);
+    accounts.push(...responses.values());
     for (const selection of current.active) {
       const provider = selection.provider_id as string;
       if (!accounts.some(row => row.account.provider_id === provider)) accounts.push({
@@ -213,7 +226,7 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
         publish();
       } catch { fail(); }
     },
-    snapshot(accounts) {
+    snapshot(accounts, measured) {
       if (failed || lifetime.signal.aborted) return;
       try {
         let count = 0;
@@ -224,12 +237,15 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
             throw new Error('invalid native usage account snapshot');
           }
         }
-        if (JSON.stringify([...current.accounts]) === JSON.stringify([...accounts])) return;
+        const facts = (rows: typeof accounts, credentials?: MeasuredCredentials): string =>
+          JSON.stringify([[...rows], [...credentials ?? []].map(([provider, ids]) => [provider, [...ids]])]);
+        if (facts(current.accounts, current.measured) === facts(accounts, measured)) return;
         current.accounts = new Map(accounts);
+        current.measured = measured;
         publish();
       } catch { fail(); }
     },
-    response(headers) {
+    response(headers, signer) {
       if (failed || lifetime.signal.aborted) return;
       try {
         const reports = responseAllowances(headers);
@@ -238,8 +254,10 @@ export function createUsageCollector(native: Pick<NativeCallbacks, 'environment'
         for (const [provider, windows] of reports) {
           for (const window of windows) window.observed_at_ms =
             window.used !== null || window.remaining !== null || window.limit !== null ? observed_at_ms : 0;
-          current.responses.set(provider, { account: account(provider), observed_at_ms,
-            observation: { state: 'available', source_at_ms: null, windows } });
+          const response: AccountObservation = { account: account(provider), observed_at_ms,
+            observation: { state: 'available', source_at_ms: null, windows } };
+          current.responses.set(provider, response);
+          if (signer?.provider === provider) (current.signers ??= new WeakMap()).set(response, signer.credential);
         }
         publish();
       } catch { fail(); }

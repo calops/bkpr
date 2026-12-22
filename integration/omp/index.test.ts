@@ -1105,3 +1105,49 @@ test('one native sticky credential cannot pick the first of conflicting known ac
   expect(fixture.usage.at(-1)!.active).toEqual([{ provider_id: 'openai-codex', account_id: null }]);
   expect((fixture.usage.at(-1)!.accounts as { account: { account_id: string } }[]).map(row => row.account.account_id)).toEqual(['opaque-A', 'opaque-B']);
 }));
+
+test('a signed Omp response is withheld only while its own credential has a native report', async () => withFixture(async fixture => {
+  const report = (credentialId: number, accountId: string, limits = 1, measured = true): UsageReport => ({
+    provider: 'openai-codex', fetchedAt: 1234000, metadata: { credentialId, accountId },
+    limits: Array.from({ length: limits }, () => ({ id: 'weekly', label: 'Weekly', scope: { provider: 'openai-codex' },
+      amount: { unit: 'percent' as const, ...(measured ? { used: 3 } : {}) } })),
+  });
+  let reports: UsageReport[] | undefined = [report(17, 'account-A')];
+  fixture.provider = 'codex-alias';
+  fixture.authStorage = { usage: {
+    async reports() {
+      if (!reports) throw new Error('native quota query failed');
+      return reports;
+    },
+    providerFor: () => ({ id: 'openai-codex' }),
+  }, sessions: { sticky: () => ({ credentialId: 17 }) } };
+  const respond = async (credentialId?: number): Promise<(string | null)[]> => {
+    await fixture.emit('after_provider_response', { status: 200, credentialId, headers: {
+      'x-codex-primary-used-percent': '3', 'x-codex-primary-window-minutes': '10080',
+      'x-codex-secondary-used-percent': '0', 'x-codex-secondary-window-minutes': '0' } });
+    await settle();
+    return (fixture.usage.at(-1)!.accounts as { account: { account_id: string | null }; observation: { state: string } }[])
+      .filter(row => row.observation.state === 'available').map(row => row.account.account_id);
+  };
+  await fixture.emit('session_start');
+  await settle();
+  expect(await respond(17)).toEqual(['account-A']);
+  expect(await respond(18)).toEqual(['account-A', null]);
+  expect(await respond(17)).toEqual(['account-A']);
+  // Older hooks omit the signer; the matching sticky credential is not evidence.
+  expect(await respond()).toEqual(['account-A', null]);
+  reports = [report(17, 'account-A'), report(18, 'account-B')];
+  expect(await respond(17)).toEqual(['account-A', 'account-B']);
+  expect(await respond(18)).toEqual(['account-A', 'account-B']);
+  expect(await respond(19)).toEqual(['account-A', 'account-B', null]);
+  reports = [report(17, 'account-A'), report(17, 'account-B')];
+  expect(await respond(17)).toEqual(['account-A', 'account-B', null]);
+  reports = [report(17, 'account-A', 0)];
+  expect(await respond(17)).toEqual([null]);
+  reports = [report(17, 'account-A', 1, false)];
+  expect(await respond(17)).toEqual(['account-A', null]);
+  reports = undefined;
+  expect(await respond(17)).toEqual([null]);
+  reports = [report(17, 'account-A')];
+  expect(await respond(17)).toEqual(['account-A']);
+}));

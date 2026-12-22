@@ -65,6 +65,10 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   Publication requirements; Bkpr doesn't inspect credential stores. An opaque
   native credential tag is tracked in
   [Omp #22995](https://github.com/can1357/oh-my-pi/issues/22995).
+  Since 19.8.9, `after_provider_response` includes the signing `credentialId`, and
+  AuthStorage records the same headers in that credential's own report. Bkpr
+  withholds a signed response while exactly one measured report has its credential
+  ID. Unsigned, conflicting or unreported responses stay separate, unattributed rows.
   Native [banked-reset details in 19.2.1](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage.ts#L74-L144)
   provide `availableCount` and per-credit `expiresAt`; redemption cooldown and
   ordinary quota refill are separate facts. One typed reset inventory retains

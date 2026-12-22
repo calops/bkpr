@@ -1,7 +1,7 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { UsageReport } from '@oh-my-pi/pi-ai/usage';
 import type { NativeCallbacks } from '../shared/native.ts';
-import { createUsageCollector, type AccountObservation, type UsageWindow } from '../shared/usage.ts';
+import { createUsageCollector, type AccountObservation, type MeasuredCredentials, type UsageWindow } from '../shared/usage.ts';
 import { createUsagePoller } from '../shared/usage-poll.ts';
 
 const quantity = (value: unknown, signed = false): number | null =>
@@ -200,12 +200,37 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
   return providers;
 }
 
+/** Credentials with exactly one measured native report; repeated IDs can come from different stores. */
+function measuredCredentials(reports: readonly UsageReport[]): MeasuredCredentials {
+  const measured = new Map<string, Set<string>>();
+  const seen = new Set<string>();
+  for (const report of reports) {
+    const credential = credentialId(report.metadata?.credentialId);
+    if (!credential) continue;
+    const key = JSON.stringify([report.provider, credential]);
+    if (seen.has(key)) {
+      measured.get(report.provider)?.delete(credential);
+      continue;
+    }
+    seen.add(key);
+    if (!report.limits.some(({ amount }) => quantity(amount.usedFraction) !== null || quantity(amount.used) !== null ||
+      quantity(amount.remainingFraction, true) !== null || quantity(amount.remaining, true) !== null)) continue;
+    let credentials = measured.get(report.provider);
+    if (!credentials) measured.set(report.provider, credentials = new Set());
+    credentials.add(credential);
+  }
+  return measured;
+}
+
 /** Supported native quota reads plus response-only fallback for older extension APIs. */
 export interface OmpUsageCollector {
   /** Observe the native selected model, without blocking its callback on quota I/O. */
   observe(ctx: ExtensionContext): void;
-  /** Observe an existing root response; let native AuthStorage own header/account attribution. */
-  response(headers: Record<string, string>, ctx: ExtensionContext): void;
+  /**
+   * Observe an existing root response and the native credential that signed it, when Omp
+   * supplies one. AuthStorage records those headers in the same credential's quota report.
+   */
+  response(headers: Record<string, string>, credential: unknown, ctx: ExtensionContext): void;
   /** Retire quota reads and publication. */
   close(): void;
 }
@@ -271,7 +296,7 @@ export function createOmpUsageCollector(native: NativeCallbacks, warn: () => voi
       if (credential && account_id) bindings.push({ provider: report.provider, credential, account_id });
     }
     latest = snapshots;
-    publisher.snapshot(snapshots);
+    publisher.snapshot(snapshots, measuredCredentials(fetched ?? []));
     if (context?.modelRegistry.authStorage.usage === api) select(context);
     return true;
   }, () => {
@@ -294,9 +319,13 @@ export function createOmpUsageCollector(native: NativeCallbacks, warn: () => voi
     }
     selected = provider;
   };
-  return { observe, response(headers, ctx) {
+  return { observe, response(headers, credential, ctx) {
     observe(ctx);
-    publisher.response(headers);
+    const signer = credentialId(credential);
+    const provider = ctx.model?.provider ?? currentProvider(ctx);
+    publisher.response(headers, signer && provider ? {
+      provider: ctx.modelRegistry?.authStorage?.usage?.providerFor?.(provider)?.id ?? provider, credential: signer,
+    } : undefined);
     if (nativeQuota) poller.refresh();
   }, close: () => publisher.close() };
 }

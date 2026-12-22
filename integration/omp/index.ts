@@ -263,7 +263,7 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   pi.on('after_provider_response', (event, ctx) => {
     if (!disposed && ctx.agent.kind === 'main') {
       observeSelection(ctx);
-      usage!.response(event.headers, ctx);
+      usage!.response(event.headers, 'credentialId' in event ? event.credentialId : undefined, ctx);
     }
   });
   pi.on('before_agent_start', async (event, ctx) => {
