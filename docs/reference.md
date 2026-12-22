@@ -20,7 +20,7 @@ adapter uses the pinned `libghostty-rs` SDK over libghostty-vt.
 - [Workspace, window and pane controls](#workspace-window-and-pane-controls)
 - [Resizing](#resizing-panes), [scrollback](#scrollback-navigation), [copy](#selection-and-copy) and [search](#terminal-search)
 - [Ownership](#workspace-and-session-ownership), [external graphical panes](#register-an-external-graphical-pane) and [atomic pane placement](#atomic-pane-creation-and-placement)
-- [Requests and shutdown](#requests-and-explicit-shutdown)
+- [Requests and shutdown](#requests-and-explicit-shutdown) and [host daemon restart](#host-daemon-restart)
 - [Tests](#tests), [screenshot maintenance](#screenshot-maintenance) and [packaging](#packaging-and-releases)
 
 ## Build
@@ -199,7 +199,9 @@ without `-s` it targets `bkpr`. Reopening preserves the logical session identity
 and recovery intent but gets a new session runtime instance. The host incarnation
 changes only when `bkprd` restarts. Closing the final session leaves the host idle.
 `bkpr daemon info` inspects the host without starting it; `bkpr daemon stop`
-explicitly stops the host and all its sessions.
+explicitly stops the host and all its sessions. `bkpr daemon restart` replaces the
+host with the current `bkprd` and reopens the sessions it was running; see
+[host daemon restart](#host-daemon-restart).
 
 `bkpr context`, `bkpr request` and `bkpr keyboard` are headless and never start a
 daemon. Inside a managed pane they default to its `BKPR_SOCKET`; explicit `-s`
@@ -2388,8 +2390,8 @@ table fields. New operations may be unsupported; mandatory semantics need an
 explicit required capability, not silent field omission. Ordinary attachment
 still rejects a different native family without replacing or restarting its owner.
 Family 12 separates geometry-only updates from pane activation. Upgrade the
-client and daemon together on each host. To replace a running family-11 daemon,
-stop it explicitly with `bkpr daemon stop` before starting the matching pair.
+client and daemon together on each host. To replace a running family-11 daemon
+with the matching pair, run `bkpr daemon restart` from the new installation.
 
 `bkpr stop` does not require data-plane compatibility. Frozen `BKPA` administration
 version 1 shares the private Unix endpoint and existing bounded admission/drain,
@@ -2463,6 +2465,89 @@ bkpr keyboard --socket PATH --pane PANE_ID --view VIEW_ID '[PHYSICAL_INPUT_BYTES
 ```
 
 Input acceptance means queued bytes, not proof the application processed them.
+
+### Host daemon restart
+
+`bkpr daemon restart` replaces the local host daemon with a new process and
+reopens exactly the sessions that the old host was serving:
+
+```sh
+bkpr daemon restart
+"$CARGO_TARGET_DIR/debug/bkpr" daemon restart \
+  --socket "$BKPR_RUN/control.sock" --state-root "$BKPR_RUN/state"
+```
+
+The replacement is the `bkprd` next to the `bkpr` you run, or `--bkprd PATH`; it
+is never the old process's executable, so restarting is the upgrade path for a
+long-lived daemon. The command checks that the replacement is an executable file
+before stopping anything. A private namespace needs both `--socket` and
+`--state-root`.
+
+1. Using frozen `BKPA` administration (or the legacy bridge), the command
+   identifies the host and every stored session it serves now, so an older
+   native family can be replaced. Stopped, closed or ended sessions, sessions
+   owned by another identity and panes outside a workspace are not part of the
+   set. Any identification error aborts before anything stops.
+2. It durably records the set in `restart-intent.json` under the host state
+   root. The record holds names, persistent session IDs, owned pane IDs and each
+   session's previous default CWD/HOME. It never holds argv, tokens, terminal
+   contents or launch authority.
+3. It stops the exact host incarnation through the ordinary host shutdown, which
+   checkpoints recovery intent, drains every session and reaps owned pane trees.
+   The command then waits up to 60 seconds for the old process to release its host
+   lease. It holds the launch lock from capture through the replacement's
+   readiness, so a concurrent `bkpr` can't start another host; it waits up to 10
+   seconds for the lock and then fails.
+4. It starts the replacement host, then opens each recorded session like a cold
+   `bkpr -s NAME`. Saved layouts and pane IDs return with fresh daemon, session
+   instance, launch and MCP identities. Ordinary terminals run the current shell
+   (or the argv after `--`) in their last verified directory. Verified harness
+   conversations resume through their native adapters. A session that had no
+   owned panes reopens headless without running anything. Sessions keep their
+   previous default CWD/HOME unless you pass `--cwd` or `--home`. An old host on
+   an older native family can't report panes or defaults; the receipt then warns
+   and those sessions reopen with the current defaults.
+
+The JSON receipt names the previous and current `daemon_id`, the replacement's PID
+and executable, and each reopened session's identities and pane states. Restoring
+never substitutes directories or conversations. If a session can't open, or any
+owned pane isn't running afterwards, the receipt lists it under `failures` and the
+command exits nonzero. Missing panes keep their saved intent; see `bkprd.log`
+under the host state root.
+
+Without a running host and without a retained intent, the command reports that
+there is nothing to restart and creates no state. A failure before the stop is
+sent leaves the host and its sessions unchanged. Once the stop is sent, only the
+old host's exit settles the outcome. If it doesn't exit in time, or the
+replacement fails to start, the intent stays and the command says so.
+
+Rerunning `bkpr daemon restart` resumes a retained intent. With no host running,
+it starts the replacement and reopens the recorded set; with a live host, it adds
+the recorded sessions to those running now. While reopening, the intent keeps
+only the sessions not yet attempted, so an interrupted pass never revives one you
+have closed since. A session that failed to reopen isn't retried; open it with
+`bkpr -s NAME`. The completed command removes the intent. Any host started without
+the restart's hidden `bkprd --restart` flag discards a pending intent once it holds
+the host lease, so an ordinary cold start never revives an interrupted restart.
+
+Attached clients see their transport close when the old host stops. Their client
+registrations, views and grants end with that session instance. The reopened
+instance rejects the old authority and runtime identity, so reattach with `bkpr`.
+Programs, terminal contents and scrollback don't survive a restart.
+
+The command restarts only the local host for the current user. For a host you
+reach over SSH, run `bkpr daemon restart` on that host. A replacement started
+this way runs in the caller's login context, like a local cold start. It doesn't
+create the systemd user service the SSH helper uses, so on logind-managed hosts
+run it from a context that outlives the SSH login.
+
+A restart doesn't keep programs running across the new process. Keeping them
+would mean handing every PTY master, listener and lease to the new process, and
+transferring each pane's in-process engine state, process-ownership records and
+live harness/agent authority across possibly incompatible versions. The engine
+has no serialization format for that state, and partial handoff would weaken the
+pane ownership and cleanup guarantees. Restart therefore reuses the cold-start
+recovery path.
 
 ## Tests
 
@@ -2663,8 +2748,9 @@ and CLI/daemon smoke. Older releases and their assets are left unchanged.
 **Upgrading from the Zellij implementation:** existing Zellij sessions are not
 adopted or converted. Keep the older executable available to finish those
 sessions. New sessions use the native daemon. An already-running native daemon
-also keeps its existing code until explicitly stopped; upgrading does not
-restart live programs automatically.
+also keeps its existing code until explicitly restarted; upgrading does not
+restart live programs automatically. `bkpr daemon restart` from the new
+installation switches the host to the new `bkprd` and reopens its running sessions.
 
 Conventional Commits and the existing pre-1.0 policy remain: features and
 breaking changes advance the `0.x` minor version; fixes advance patch versions;

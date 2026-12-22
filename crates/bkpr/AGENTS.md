@@ -12,6 +12,8 @@ The existing-only `__remote-notifications --stdio` helper resolves the ambient c
 
 On logind-managed SSH startup, `session/systemd.rs` verifies lingering and the runtime root before asking the user manager to launch the daemon. Match the private socket's ready PID to that exact transient service; a detached POSIX session alone does not survive login cgroup cleanup. An existing host never needs a second service.
 
+`session/restart.rs` owns `bkpr daemon restart`. Identify the host and its running sessions through administration, record only names, persistent IDs, owned pane IDs and default directories in the host's `restart-intent.json`, stop the exact incarnation, wait for its host lease, then start the invoking installation's `bkprd --restart` under the launch lock and reopen each recorded session through the ordinary cold-open path. Never stop before the replacement executable is validated, never replay argv or authority, and keep the intent only for an explicit retry; `bkprd` without `--restart` discards it.
+
 `session/administration.rs` owns explicit stop routing independently of the native data-plane family. Inspect and fence the exact host/session incarnation over frozen BKPA v1; never escalate a session stop to a host signal. Pin the mutation connection before observation for known legacy native owners, validate private paths and named manifests, and never replay an uncertain shutdown.
 
 ## Harness authority

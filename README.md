@@ -155,6 +155,11 @@ workspace also stops its terminals, including hidden ones.
 
 The daemon stays up after the last session closes. `bkpr daemon info` checks it
 without starting it; `bkpr daemon stop` stops it and all of its sessions.
+`bkpr daemon restart` replaces it with the `bkprd` installed next to the `bkpr`
+you run, then reopens only the sessions that were running, like a cold
+`bkpr -s NAME`. Use it after an upgrade. Running programs restart; layouts,
+working directories and verified harness conversations come back. Attached
+clients disconnect; reopen them with `bkpr`.
 
 See [remote sessions](docs/reference.md#remote-sessions) for connection options,
 reconnect behavior and headless commands.
@@ -317,7 +322,8 @@ cache; Bkpr rebuilds it as needed.
 ## Current limits
 
 - Before 1.0, protocol and storage formats can change. Upgrades don't replace
-  running daemons. Keep matching binaries for sessions you haven't stopped.
+  running daemons by themselves; run `bkpr daemon restart` to switch to the new
+  build.
 - Layouts and recovery metadata survive daemon restarts. Processes, terminal
   contents and scrollback don't.
 - Managed capture on Linux needs kernel peer-PIDFD support. Recognition alone

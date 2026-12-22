@@ -107,14 +107,19 @@ fn main() -> Result<()> {
         if let Some(socket) = matches.get_one::<PathBuf>("socket") {
             host.socket = cli::absolute(socket.clone())?;
         }
-        let stop = matches
+        if let Some(state_root) = matches.get_one::<PathBuf>("state-root") {
+            host.state_root = cli::absolute(state_root.clone())?;
+        }
+        let action = matches
             .subcommand_matches("daemon")
             .context("missing daemon command")?
-            .subcommand_name()
-            == Some("stop");
+            .subcommand_name();
+        if action == Some("restart") {
+            return restart_daemon(&matches, &host);
+        }
         println!(
             "{}",
-            serde_json::to_string(&session::administer(&host, stop)?)?
+            serde_json::to_string(&session::administer(&host, action == Some("stop"))?)?
         );
         return Ok(());
     }
@@ -348,6 +353,29 @@ fn run_tui(matches: &clap::ArgMatches) -> Result<()> {
         }
     }
     bkpr_client::run_sessions(targets, options)
+}
+
+fn restart_daemon(matches: &clap::ArgMatches, host: &session::HostPaths) -> Result<()> {
+    let binary = matches
+        .get_one::<PathBuf>("bkprd")
+        .cloned()
+        .map(cli::absolute)
+        .transpose()?;
+    let defaults = local_defaults(matches)?;
+    let receipt = session::restart(
+        host,
+        &session::RestartOptions {
+            binary: binary.as_deref(),
+            defaults: &defaults,
+            override_cwd: matches.contains_id("cwd"),
+            override_home: matches.contains_id("home"),
+        },
+    )?;
+    println!("{}", serde_json::to_string(&receipt.report)?);
+    if !receipt.success {
+        bail!("daemon restarted, but some sessions were not fully restored; see the receipt");
+    }
+    Ok(())
 }
 
 fn local_defaults(matches: &clap::ArgMatches) -> Result<SpawnDefaults> {

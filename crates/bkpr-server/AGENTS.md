@@ -6,6 +6,7 @@ This package builds `bkprd`; it has no public Rust library API. `src/main.rs` pa
 
 - `HostDaemon::bind` acquires one host metadata/socket lease; named registries retain separate durable leases and private sockets. Live listeners and metadata owners must not be displaced or adopted.
 - `--socket`/`--state-root` select a private host namespace. Optional `--session` opens a headless initial session; explicit argv without a name selects the default session and authorizes bootstrap/restoration. No name and no argv starts an empty host. Missing/invalid defaults must not make headless control unavailable or replay historical programs.
+- After acquiring the host lease, startup discards a pending `bkpr daemon restart` intent unless the hidden `--restart` flag marks this process as that restart's replacement. An ordinary start therefore never revives an interrupted restart.
 - `--home` selects core's scrubbed fixture environment, not an OS sandbox. Use a separate empty fixture HOME; GUI tools can populate their own HOME before the daemon initializes its isolation marker.
 - Session-local harness/forwarding services are configured before session bootstrap. `--bkpr` supplies the companion utility; otherwise it is resolved adjacent to the daemon executable. Never use an incompatible or live debug helper in a fixture.
 - The Linux internal Xvnc entry point runs before host initialization. It owns one display tree and communicates over inherited private descriptors, not a daemon endpoint. Do not initialize a host, registry, listeners or browser proxy in that process.

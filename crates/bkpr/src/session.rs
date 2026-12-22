@@ -19,8 +19,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 mod administration;
+mod restart;
 #[cfg(target_os = "linux")]
 mod systemd;
+
+pub use restart::{RestartOptions, restart};
 
 pub const DEFAULT_SESSION: &str = "bkpr";
 
@@ -116,6 +119,48 @@ impl Roots {
         })
     }
 
+    /// Session roots of the namespace owned by `host`.
+    fn of_host(host: &HostPaths) -> Result<Self> {
+        Ok(Self {
+            runtime: host
+                .socket
+                .parent()
+                .context("host socket needs parent")?
+                .to_owned(),
+            state: host.state_root.join("sessions"),
+        })
+    }
+
+    /// Stored named sessions with their routes, without inspecting liveness.
+    fn stored(&self) -> Result<Vec<(StoredSession, LocalPaths)>> {
+        let mut sessions = Vec::new();
+        if !private_directory(
+            self.state.parent().context("state root needs parent")?,
+            false,
+        )? || !private_directory(&self.state, false)?
+        {
+            return Ok(sessions);
+        }
+        for entry in std::fs::read_dir(&self.state)? {
+            let entry = entry?;
+            ensure!(
+                entry.file_type()?.is_dir(),
+                "unexpected entry in named session directory"
+            );
+            let Some(stored) = read_manifest(&entry.path())? else {
+                continue;
+            };
+            let paths = self.named(&stored.name)?;
+            ensure!(
+                entry.path() == paths.state_root,
+                "session manifest name does not match hashed root"
+            );
+            sessions.push((stored, paths));
+        }
+        sessions.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+        Ok(sessions)
+    }
+
     pub fn named(&self, name: &str) -> Result<LocalPaths> {
         validate_name(name)?;
         let hash = bkpr_protocol::session_key(name)?;
@@ -172,15 +217,9 @@ impl LocalPaths {
             let socket = crate::cli::absolute(socket)?;
             if let Some(state_root) = state_root {
                 let state_root = crate::cli::absolute(state_root)?;
-                let fixture = Roots {
-                    runtime: socket
-                        .parent()
-                        .context("host socket needs parent")?
-                        .to_owned(),
-                    state: state_root.join("sessions"),
-                };
-                let mut paths = fixture.named(DEFAULT_SESSION)?;
-                paths.host = Some(HostPaths { socket, state_root });
+                let host = HostPaths { socket, state_root };
+                let mut paths = Roots::of_host(&host)?.named(DEFAULT_SESSION)?;
+                paths.host = Some(host);
                 return Ok(paths);
             }
             return Ok(Self {
@@ -539,28 +578,8 @@ pub struct ListedSession {
 }
 
 pub fn list(roots: &Roots) -> Result<Vec<ListedSession>> {
-    if !private_directory(
-        roots.state.parent().context("state root needs parent")?,
-        false,
-    )? || !private_directory(&roots.state, false)?
-    {
-        return Ok(Vec::new());
-    }
     let mut sessions = Vec::new();
-    for entry in std::fs::read_dir(&roots.state)? {
-        let entry = entry?;
-        ensure!(
-            entry.file_type()?.is_dir(),
-            "unexpected entry in named session directory"
-        );
-        let Some(stored) = read_manifest(&entry.path())? else {
-            continue;
-        };
-        let paths = roots.named(&stored.name)?;
-        ensure!(
-            entry.path() == paths.state_root,
-            "session manifest name does not match hashed root"
-        );
+    for (stored, paths) in roots.stored()? {
         let live = match inspect(&paths) {
             Ok(info) => Some(info),
             Err(error) if unavailable(&error) => None,
@@ -575,7 +594,6 @@ pub fn list(roots: &Roots) -> Result<Vec<ListedSession>> {
             daemon_id: live.map(|info| info.daemon_id),
         });
     }
-    sessions.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(sessions)
 }
 
@@ -654,21 +672,41 @@ pub fn ensure_server(
         SessionLaunch::Local { defaults, .. } => defaults.clone(),
         SessionLaunch::RemoteHelper => spawn_defaults(None, None, None)?,
     };
-    let initial = PaneSpawnSpec {
+    let initial = initial_spec(&defaults, size);
+    let owner = ensure_host(host, launch, cancellation)?;
+    open_on_host(paths, &owner, defaults, Some(initial), cancellation)
+}
+
+/// The bootstrap/restoration command a session's defaults select.
+fn initial_spec(defaults: &SpawnDefaults, size: Size) -> PaneSpawnSpec {
+    PaneSpawnSpec {
         argv: defaults.argv.clone(),
         cwd: defaults.cwd.clone(),
         home: defaults.home.clone(),
         isolated_environment: defaults.isolated_environment,
         size,
         title: None,
-    };
-    let owner = ensure_host(host, launch, cancellation)?;
+    }
+}
+
+/// Open one named session on the verified host owner and confirm its live identity.
+fn open_on_host(
+    paths: &LocalPaths,
+    owner: &DaemonInfo,
+    defaults: SpawnDefaults,
+    initial: Option<PaneSpawnSpec>,
+    cancellation: &CancellationToken,
+) -> Result<SessionInfo> {
+    let host = paths
+        .host
+        .as_ref()
+        .context("session opening requires a host namespace")?;
     let value = transport::checked_cancellable(
         &host.socket,
         Operation::SessionOpen {
             name: paths.name.clone().context("host session needs a name")?,
             defaults: Some(Box::new(defaults)),
-            initial: Some(initial),
+            initial,
         },
         cancellation,
     )?;
@@ -685,23 +723,28 @@ pub fn ensure_server(
     Ok(observed)
 }
 
-fn ensure_host(
-    paths: &HostPaths,
-    launch: SessionLaunch<'_>,
-    cancellation: &CancellationToken,
-) -> Result<DaemonInfo> {
-    let check_cancelled = || -> Result<()> {
-        ensure!(
-            !cancellation.is_cancelled(),
-            "local session preparation cancelled"
-        );
-        Ok(())
-    };
-    check_cancelled()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+fn startup_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .context("creating local startup wait runtime")?;
+        .context("creating local startup wait runtime")
+}
+
+fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
+    ensure!(
+        !cancellation.is_cancelled(),
+        "local session preparation cancelled"
+    );
+    Ok(())
+}
+
+/// Serialize host bootstrap with every other local launcher until the guard drops.
+fn lock_bootstrap(
+    paths: &HostPaths,
+    runtime: &tokio::runtime::Runtime,
+    cancellation: &CancellationToken,
+) -> Result<LaunchLock> {
+    check_cancelled(cancellation)?;
     private_directory(paths.socket.parent().context("socket needs parent")?, true)?;
     private_directory(&paths.state_root, true)?;
     let lock = LaunchLock(private_file(&paths.state_root.join("launch.lock"), true)?);
@@ -709,7 +752,7 @@ fn ensure_host(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let mut retry = Duration::from_millis(25);
         loop {
-            check_cancelled()?;
+            check_cancelled(cancellation)?;
             match lock.0.try_lock_exclusive() {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -728,14 +771,30 @@ fn ensure_host(
             retry = (retry * 2).min(Duration::from_millis(500));
         }
     })?;
-    check_cancelled()?;
+    Ok(lock)
+}
+
+fn ensure_host(
+    paths: &HostPaths,
+    launch: SessionLaunch<'_>,
+    cancellation: &CancellationToken,
+) -> Result<DaemonInfo> {
+    let runtime = startup_runtime()?;
+    let _lock = lock_bootstrap(paths, &runtime, cancellation)?;
+    check_cancelled(cancellation)?;
     match inspect_host(paths, Some(cancellation)) {
         Ok(info) => return Ok(info),
         Err(error) if unavailable(&error) => {}
         Err(error) => return Err(error),
     }
+    let server = server_executable(launch)?;
+    start_host(paths, launch, &server, &runtime, cancellation, false)
+}
+
+/// Resolve the daemon executable a launch would start: explicit, else the sibling `bkprd`.
+fn server_executable(launch: SessionLaunch<'_>) -> Result<PathBuf> {
     let bkpr = std::env::current_exe().context("locating bkpr for managed harness launches")?;
-    let server = match launch {
+    Ok(match launch {
         SessionLaunch::Local {
             binary: Some(binary),
             ..
@@ -755,7 +814,20 @@ fn ensure_host(
             }
             sibling
         }
-    };
+    })
+}
+
+/// Start a host while the caller holds the bootstrap lock and has observed no live host.
+/// `restart` retains a pending restart intent that an ordinary start would discard.
+fn start_host(
+    paths: &HostPaths,
+    launch: SessionLaunch<'_>,
+    server: &Path,
+    runtime: &tokio::runtime::Runtime,
+    cancellation: &CancellationToken,
+    restart: bool,
+) -> Result<DaemonInfo> {
+    let bkpr = std::env::current_exe().context("locating bkpr for managed harness launches")?;
     let remote = matches!(launch, SessionLaunch::RemoteHelper);
     #[cfg(target_os = "linux")]
     let systemd = match launch {
@@ -778,6 +850,9 @@ fn ensure_host(
         .arg(&paths.state_root)
         .arg("--bkpr")
         .arg(&bkpr);
+    if restart {
+        command.arg("--restart");
+    }
     if !managed {
         for (key, _) in std::env::vars_os() {
             let name = key.to_string_lossy();
@@ -821,7 +896,7 @@ fn ensure_host(
             });
         }
     }
-    check_cancelled()?;
+    check_cancelled(cancellation)?;
     let mut child = {
         let _entered = runtime.enter();
         tokio::process::Command::from(command)

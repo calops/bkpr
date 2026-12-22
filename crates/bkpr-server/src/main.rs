@@ -51,6 +51,9 @@ struct Cli {
     /// Without argv, startup executes nothing; daemon SHELL only configures future panes.
     #[arg(last = true)]
     argv: Vec<std::ffi::OsString>,
+    /// Retain the pending restart intent; set only by `bkpr daemon restart`.
+    #[arg(long, hide = true)]
+    restart: bool,
 }
 fn main() {
     if let Err(error) = run(Cli::parse()) {
@@ -156,6 +159,20 @@ fn run(cli: Cli) -> Result<()> {
         state_root: state_root.clone(),
         bkpr: executable,
     })?;
+    // Holding the host lease, an ordinary start supersedes any interrupted restart.
+    if !cli.restart {
+        let intent = state_root.join(bkpr_protocol::RESTART_INTENT_FILE);
+        match std::fs::remove_file(&intent) {
+            Ok(()) => {
+                std::fs::File::open(&state_root)?.sync_all()?;
+                eprintln!("bkprd: discarded interrupted restart intent");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context("discarding interrupted restart intent");
+            }
+        }
+    }
     let diagnostic_guard = match diagnostics::install(&state_root, &host.info().daemon_id) {
         Ok(guard) => Some(guard),
         Err(error) => {
