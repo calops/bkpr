@@ -632,10 +632,11 @@ fn an_event_queued_behind_exhausted_ones_keeps_its_own_retries() {
         .unwrap();
     fixture.pane("pane", fixture.root.path());
     fixture.sync();
-    let source = fixture.worker.bindings["pane"].source.clone().unwrap();
+    // The database fixture lives beside the watched credentials directory.
+    fixture.worker.auth_watcher = None;
+    fixture.worker.auth_dirty.store(false, Ordering::Release);
     let workspace = created["workspace_id"].as_str().unwrap();
     let transition = |id: &str| transitions::Transition {
-        target: transitions::Target::of(&source),
         request: None,
         event: crate::channels::NewEvent {
             kind: "ci.job_failed",
@@ -673,4 +674,104 @@ fn an_event_queued_behind_exhausted_ones_keeps_its_own_retries() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(posts, ["new"]);
+}
+
+fn job(status: &str, conclusion: serde_json::Value) -> serde_json::Value {
+    json!({"data":{"r0":{
+        "object":{"target":{"oid":"tip","statusCheckRollup":{"contexts":{"nodes":[{
+            "__typename":"CheckRun","id":"job","name":"test","status":status,"conclusion":conclusion
+        }],"pageInfo":{"hasNextPage":false}}}}},
+        "b0":{"associatedPullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false}}},
+        "c0":{"nodes":[]}
+    },"rateLimit":{"remaining":5000}}})
+}
+
+impl Fixture {
+    /// A pane in a workspace whose job was last seen running.
+    fn with_running_job() -> Self {
+        let mut fixture = Self::new();
+        fixture.pane("pane", fixture.root.path());
+        fixture
+            .registry
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .record
+            .registry
+            .panes[0]
+            .workspace_id = Some("workspace".into());
+        fixture.sync();
+        fixture.reply(job("IN_PROGRESS", serde_json::Value::Null));
+        fixture.accept();
+        assert!(fixture.worker.outbox.due().is_none());
+        fixture
+    }
+    fn reply(&mut self, value: serde_json::Value) {
+        let source = self.worker.bindings["pane"].source.clone().unwrap();
+        self.worker
+            .monitor
+            .finish_json_fixture(std::slice::from_ref(&source), value);
+    }
+    fn accept(&mut self) {
+        self.worker.accept_observations(&self.registry.inner);
+    }
+}
+
+#[test]
+fn a_result_from_a_retired_source_leaves_its_transition_for_the_next_fetch() {
+    let mut fixture = Fixture::with_running_job();
+    fixture.reply(job("COMPLETED", json!("FAILURE")));
+    fixture
+        .registry
+        .inner
+        .ci_inputs
+        .lock()
+        .unwrap()
+        .insert(fixture.root.path().to_owned(), 2);
+    fixture.accept();
+    assert!(fixture.worker.outbox.due().is_none());
+    fixture.sync();
+    fixture.accept();
+    assert!(fixture.worker.outbox.due().is_none());
+
+    fixture.reply(job("COMPLETED", json!("FAILURE")));
+    fixture.accept();
+    assert!(fixture.worker.outbox.due().is_some());
+}
+
+#[test]
+fn a_source_retained_after_failed_discovery_reports_nothing_until_it_recovers() {
+    let mut fixture = Fixture::with_running_job();
+    let binding = fixture.worker.bindings.get_mut("pane").unwrap();
+    binding.error = Some("local CI source discovery unavailable".into());
+    fixture.reply(job("COMPLETED", json!("FAILURE")));
+    fixture.accept();
+    assert!(fixture.worker.outbox.due().is_none());
+
+    fixture.worker.bindings.get_mut("pane").unwrap().error = None;
+    fixture.accept();
+    assert!(fixture.worker.outbox.due().is_none());
+    fixture.reply(job("COMPLETED", json!("FAILURE")));
+    fixture.accept();
+    assert!(fixture.worker.outbox.due().is_some());
+}
+
+#[test]
+fn changed_credentials_drop_evidence_read_by_the_previous_account() {
+    let mut fixture = Fixture::with_running_job();
+    fixture.reply(job("COMPLETED", json!("FAILURE")));
+    fixture.accept();
+    let queued = fixture.worker.outbox.due();
+    assert!(queued.is_some());
+
+    // Until the change is handled, nothing more is accepted or published.
+    let inner = Arc::clone(&fixture.registry.inner);
+    fixture.worker.auth_dirty.store(true, Ordering::Release);
+    fixture.worker.publish_events(&inner);
+    assert_eq!(fixture.worker.outbox.due(), queued);
+
+    fixture.worker.auth_dirty.store(false, Ordering::Release);
+    fixture.worker.retire_auth(&inner);
+    assert!(fixture.worker.outbox.due().is_none());
 }

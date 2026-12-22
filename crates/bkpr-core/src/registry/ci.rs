@@ -176,6 +176,7 @@ impl Worker {
             }
             self.monitor.advance();
             self.publish(&inner);
+            self.accept_observations(&inner);
             self.publish_events(&inner);
             let provider = self.monitor.timeout();
             let retry = self
@@ -627,6 +628,8 @@ impl Worker {
     }
     fn retire_auth(&mut self, inner: &Inner) {
         self.monitor.retire_auth();
+        // Undelivered evidence belongs to the account that was allowed to read it.
+        self.outbox = events::Outbox::default();
         self.bindings.clear();
         let _transaction = inner.transaction.lock().unwrap();
         let mut state = inner.state.lock().unwrap();

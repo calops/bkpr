@@ -725,6 +725,11 @@ impl Store {
                     "reserved role channel name"
                 );
                 self.provision([workspace_id.as_str()])?;
+                // Two channels displayed as #events would be indistinguishable.
+                ensure!(
+                    !events::displayed_as_events(&name),
+                    "workspace already has an #events channel"
+                );
                 return self.create(
                     workspace_id,
                     name,
@@ -962,13 +967,7 @@ impl Store {
             return Ok(None);
         }
         let lookup = |connection: &Connection| {
-            connection
-                .query_row(
-                    "SELECT id FROM channels WHERE workspace_id=?1 AND name=?2",
-                    params![workspace, selector.as_ref()],
-                    |row| Ok(ChannelId(row.get(0)?)),
-                )
-                .optional()
+            events::builtin_channel(connection, workspace, selector.as_ref())
         };
         if let Some(id) = lookup(&self.connection)? {
             return Ok(Some(id));
@@ -2929,11 +2928,9 @@ fn provision_channels<'a>(
     tx: &Transaction<'_>,
     workspaces: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
-    let mut exists =
-        tx.prepare("SELECT EXISTS(SELECT 1 FROM channels WHERE workspace_id=?1 AND name=?2)")?;
     for workspace in workspaces {
         for (name, settings) in PRESETS {
-            if !exists.query_row([workspace, name], |row| row.get::<_, bool>(0))? {
+            if events::builtin_channel(tx, workspace, name)?.is_none() {
                 insert_channel(tx, &ChannelId(new_id()), workspace, name, true, settings)?;
             }
         }

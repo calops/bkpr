@@ -70,7 +70,8 @@ impl Observer {
     fn see(&mut self, value: Value) -> Vec<Transition> {
         self.monitor
             .finish_json_fixture(std::slice::from_ref(&self.source), value);
-        self.monitor.take_transitions()
+        let source = self.source.clone();
+        self.monitor.settle(&source, true)
     }
 }
 
@@ -188,11 +189,15 @@ fn merge_with_deleted_fork_branch_is_seen_by_exact_number_once() {
         transition.event.id,
         "pull_request.merged:github.com/owner/repo#12"
     );
-    assert!(
-        observer
-            .monitor
-            .tracks()
-            .tied_to(&observer.source, transition.request.as_ref().unwrap())
+    // Its deleted branch still routes to the agents that worked on it.
+    assert_eq!(
+        observer.monitor.tracks().request(&observer.source),
+        transition.request.as_ref()
+    );
+    // Nothing the reply left out is claimed.
+    assert_eq!(
+        transition.event.text,
+        "**Pull request merged**\n\nOwner/Repo#12"
     );
     assert!(
         observer
@@ -302,4 +307,103 @@ fn merge_is_seen_when_the_head_repository_is_gone() {
     }));
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event.kind, EVENT_PULL_REQUEST_MERGED);
+}
+
+#[test]
+fn merged_request_is_described_by_the_reply_that_showed_the_merge() {
+    let mut observer = Observer::new();
+    observer.see(observed(vec![pr("OPEN")], vec![]));
+    let mut merged = observed(vec![], vec![]);
+    merged["data"]["p0"] = json!({"pullRequest":{"number":12,"state":"MERGED","isDraft":false,
+        "title":"Renamed","url":"https://github.com/Owner/Repo/pull/12","baseRefName":"release",
+        "repository":{"nameWithOwner":"Owner/Repo"}}});
+    assert_eq!(
+        observer.see(merged)[0].event.text,
+        "**Pull request merged** into `release`\n\n\
+         [Owner/Repo#12 · Renamed](<https://github.com/Owner/Repo/pull/12>)"
+    );
+}
+
+#[test]
+fn reusing_a_branch_unties_its_agents_from_the_merged_request() {
+    let mut observer = Observer::new();
+    observer.see(observed(vec![pr("OPEN")], vec![]));
+    let mut replacement = pr("OPEN");
+    replacement["number"] = json!(13);
+    let mut reused = observed(vec![replacement], vec![]);
+    reused["data"]["p0"] = json!({"pullRequest":{"number":12,"state":"MERGED","isDraft":false,
+        "repository":{"nameWithOwner":"Owner/Repo"}}});
+    let events = observer.see(reused);
+    assert_eq!(events.len(), 1);
+    let merged = events[0].request.as_ref().unwrap();
+    assert_eq!(merged.number(), 12);
+    let current = observer.monitor.tracks().request(&observer.source).unwrap();
+    assert_eq!(current.number(), 13);
+    assert!(!current.matches(merged));
+}
+
+#[test]
+fn a_check_missing_from_a_partial_result_can_still_fail_later() {
+    let partial = |checks| {
+        let mut value = observed(vec![], checks);
+        value["data"]["r0"]["object"]["target"]["statusCheckRollup"]["contexts"]["pageInfo"]["hasNextPage"] =
+            json!(true);
+        value
+    };
+    let mut observer = Observer::new();
+    observer.see(observed(vec![], vec![running("job"), failed("old")]));
+    assert!(observer.see(partial(vec![running("other")])).is_empty());
+    let events = observer.see(partial(vec![
+        failed("job"),
+        failed("old"),
+        failed("unseen"),
+    ]));
+    let ids: Vec<_> = events.iter().map(|item| item.event.id.as_str()).collect();
+    assert_eq!(ids, ["ci.job_failed:github.com:job"]);
+}
+
+#[test]
+fn a_missing_commit_is_not_a_complete_first_observation() {
+    let mut observer = Observer::new();
+    observer.see(
+        json!({"data":{"r0":{"object":null,"b0":null,"c0":{"nodes":[]}},
+        "rateLimit":{"remaining":5000}}}),
+    );
+    assert!(
+        observer
+            .see(observed(vec![], vec![failed("already failed")]))
+            .is_empty()
+    );
+    assert_eq!(
+        observer.see(observed(vec![], vec![failed("rerun")])).len(),
+        1
+    );
+}
+
+#[test]
+fn event_links_are_complete_or_absent() {
+    let base = "https://ci.example.test/";
+    let long = format!("{base}{}", "a".repeat(1000));
+    let too_long = format!("{base}{}", "a".repeat(MAX_EVENT_URL_BYTES));
+    for (url, expected) in [
+        (long.as_str(), Some(long.as_str())),
+        (&too_long, None),
+        ("https://user:secret@ci.example.test/1", None),
+        ("https://ci.example.test/\u{202e}1", None),
+        ("https://ci.example.test/>1", None),
+    ] {
+        let mut observer = Observer::new();
+        observer.see(observed(vec![], vec![running("job")]));
+        let mut check = failed("job");
+        check["detailsUrl"] = json!(url);
+        let event = &observer.see(observed(vec![], vec![check]))[0].event;
+        assert_eq!(event.url.as_deref(), expected);
+        assert_eq!(
+            event.text.lines().next().unwrap(),
+            expected.map_or_else(
+                || "**CI job failed:** test".to_owned(),
+                |url| format!("**CI job failed:** [test](<{url}>)")
+            )
+        );
+    }
 }

@@ -7,7 +7,7 @@ use bkpr_protocol::{
     ChangeRequest, ChangeRequestBase, ChangeRequestState, CiCheck, CiFetchState, CiSnapshot,
     CiStatus, IssueTracker, LinkedIssue,
 };
-use bkpr_protocol::{ForgeProvider, ForgeRepository};
+use bkpr_protocol::{ForgeProvider, ForgeRepository, channels::MAX_EVENT_URL_BYTES};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -97,7 +97,7 @@ fn query(sources: &[CiSource], tracks: &Tracks) -> String {
             && let Some((owner, name)) = request.repository().path.split_once('/')
         {
             query.push_str(&format!(
-                "p{index}:repository(owner:{owner},name:{name}) {{ pullRequest(number:{number}) {{ number state isDraft repository {{ nameWithOwner }} }} }} ",
+                "p{index}:repository(owner:{owner},name:{name}) {{ pullRequest(number:{number}) {{ number state isDraft title url baseRefName repository {{ nameWithOwner }} }} }} ",
                 owner = json!(owner),
                 name = json!(name),
                 number = request.number(),
@@ -130,11 +130,14 @@ pub(super) fn request(
     ))
 }
 
+/// Longer provider text is cut in presentation snapshots.
+pub(in super::super) const MAX_TEXT_CHARS: usize = 512;
+
 fn text(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)?
         .as_str()
-        .map(|value| value.chars().take(512).collect())
+        .map(|value| value.chars().take(MAX_TEXT_CHARS).collect())
 }
 
 fn status(node: &Value) -> CiStatus {
@@ -344,6 +347,9 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                 path: request["repository"]["nameWithOwner"].as_str()?.to_owned(),
                 number: request["number"].as_u64()?,
                 state: change_request_state(request)?,
+                title: text(request, "title"),
+                url: request["url"].as_str().map(str::to_owned),
+                base: text(request, "baseRefName"),
             })
         })(),
         checks: snapshot
@@ -368,7 +374,12 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                     },
                     id: id.to_owned(),
                     name: check.name.clone(),
-                    url: check.url.clone(),
+                    // The snapshot's copy may be cut short, which would link elsewhere.
+                    url: node["detailsUrl"]
+                        .as_str()
+                        .or_else(|| node["targetUrl"].as_str())
+                        .filter(|url| url.len() <= MAX_EVENT_URL_BYTES)
+                        .map(str::to_owned),
                     failed: if status {
                         matches!(node["state"].as_str(), Some("FAILURE" | "ERROR"))
                     } else {

@@ -38,6 +38,7 @@ const STOP_STORE_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const STALE_USER_MENTION: &str = "selected channel mention changed or left the channel; refresh the roster and select it again; nothing was posted";
 
 /// Current workspace participant supplied by the authenticated owner, not the request.
+#[derive(Clone)]
 pub struct WorkspaceParticipant {
     /// Stable reference and current safe display label.
     pub actor: Participant,
@@ -130,14 +131,26 @@ pub(crate) struct NewEvent {
     pub(crate) text: String,
 }
 
+/// Outcome of recording a batch of backend events.
+#[derive(Debug, Default)]
+pub(crate) struct PublishedEvents {
+    pub(crate) posts: usize,
+    /// Indexes of events left unrecorded because their wakes didn't fit.
+    pub(crate) deferred: Vec<usize>,
+}
+
 /// Live context for committing backend events to one workspace.
 pub(crate) struct EventRoutes<'a> {
-    /// Agents verified for the event at this index, sampled while bindings are fenced.
-    pub(crate) recipients: &'a dyn Fn(usize) -> Result<Vec<WorkspaceParticipant>>,
+    /// Agents verified for each event at these indexes, in the same order. Resolved as one
+    /// batch while bindings are fenced.
+    pub(crate) recipients: &'a EventRecipients<'a>,
     pub(crate) binding_live: &'a dyn Fn(&str, u64) -> bool,
     pub(crate) fence: &'a UserMentionFence<'a>,
     pub(crate) publish: &'a dyn Fn(&[WakeTarget<'_>]),
 }
+
+pub(crate) type EventRecipients<'a> =
+    dyn Fn(&[usize]) -> Result<Vec<Vec<WorkspaceParticipant>>> + 'a;
 
 pub(crate) type UserMentionFence<'a> =
     dyn Fn(&str, &[ChannelMentionBinding]) -> Result<MutexGuard<'a, ()>> + 'a;
@@ -638,6 +651,7 @@ impl ChannelEngine {
 
     /// Commit backend events and their wakes off every registry lock. Success means the
     /// events are durable or were already recorded, not that any agent received them.
+    /// Returns the indexes of events to retry once wake capacity is available.
     pub(crate) fn publish_events(
         &self,
         workspace: &str,
@@ -645,18 +659,18 @@ impl ChannelEngine {
         cancelled: &impl Fn() -> bool,
         workspace_open: &impl Fn(&str) -> bool,
         routes: &EventRoutes<'_>,
-    ) -> Result<()> {
+    ) -> Result<Vec<usize>> {
         let published = self.with_wake_delivery_store(cancelled, workspace_open, |store| {
             if workspace_open(workspace) {
                 store.publish_events(workspace, events, routes)
             } else {
-                Ok(0)
+                Ok(PublishedEvents::default())
             }
         })?;
-        if published != 0 {
+        if published.posts != 0 {
             self.invalidate();
         }
-        Ok(())
+        Ok(published.deferred)
     }
 
     pub(crate) fn with_delivery_store<T>(

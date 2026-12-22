@@ -1311,20 +1311,23 @@ many panes, worktrees or refreshes observe it. A rerun is a new attempt and can 
 reported again. Cancelled, skipped, stale and approval-gated jobs are not failures,
 and a provider or authentication error is never reported as one.
 
-An event wakes only live agents in that workspace whose pane is on the checkout it
-was observed from, or on another branch or clone last tied to the same repository
-and pull request number. A CI failure without a pull request, or an event with no
+An event wakes only live agents in that workspace whose pane shows a checkout
+currently tied to the same repository and pull request number, in any branch, clone
+or worktree. An agent on a merged and deleted branch stays tied to that pull request
+until the branch gets a new one. A CI failure without a pull request, or an event with no
 matching agent, stays as a silent record. Events never raise user attention, and the
 Coordinator is woken only by the same rule. If you restrict the channel's members,
 events wake only matching members. Workspaces that already had an `#events` channel
-keep it with its members and settings.
+keep it with its members and settings. This includes one stored as `events`, which
+is displayed the same way; if both exist, events go to the one named `#events`.
 
 Events follow the existing refreshes and add no polling. Once every check has
 completed, a later merge or rerun is not seen until a push, source change, auth
 change or manual refresh. The first observation after a daemon start or auth change
 is a silent baseline, so changes made in between are not reported. An event that
-could not be saved is retried from memory for a few minutes, and is lost if the
-daemon stops first or storage never recovers.
+could not be saved, or whose wakes do not all fit in the wake queue, is retried from
+memory for a few minutes. It is lost if the daemon stops first or the problem
+persists. A GitHub account change discards events not yet saved.
 
 Only the daemon can author an event. Ordinary posts in `#events` keep their real
 author and the channel's settings, whatever their text says.

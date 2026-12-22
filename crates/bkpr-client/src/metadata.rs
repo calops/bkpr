@@ -163,7 +163,7 @@ impl Paragraph {
         self.truncate = true;
     }
     pub(crate) fn linked(mut self, url: &str) -> Self {
-        self.link = crate::ci::safe_link(url).map(str::to_owned);
+        self.link = bkpr_protocol::safe_link(url).map(str::to_owned);
         self
     }
     pub(crate) fn single_line(mut self) -> Self {

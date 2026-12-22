@@ -321,6 +321,8 @@ mod portable {
         context_budget_bytes: usize,
         version: u64,
         tracks: Tracks,
+        /// Latest results not yet compared: their source may already be retired.
+        observations: BTreeMap<CiSource, (Option<CiSnapshot>, Evidence)>,
         #[cfg(test)]
         requests: u64,
     }
@@ -335,6 +337,7 @@ mod portable {
                 context_budget_bytes: CONTEXT_HISTORY_BYTES,
                 version: 0,
                 tracks: Tracks::default(),
+                observations: BTreeMap::new(),
                 #[cfg(test)]
                 requests: 0,
             }
@@ -472,11 +475,27 @@ mod portable {
             self.contexts.clear();
             self.sync(std::iter::empty());
             self.tracks.clear();
+            self.observations.clear();
         }
         pub(crate) fn tracks(&self) -> &Tracks {
             &self.tracks
         }
-        pub(crate) fn take_transitions(&mut self) -> Vec<Transition> {
+        pub(crate) fn observed_sources(&self) -> impl Iterator<Item = &CiSource> {
+            self.observations.keys()
+        }
+        /// Compare a result with its baseline, or forget it so that the next fetch is
+        /// compared instead.
+        pub(crate) fn settle(&mut self, source: &CiSource, accept: bool) -> Vec<Transition> {
+            let Some((snapshot, evidence)) = self.observations.remove(source) else {
+                return Vec::new();
+            };
+            if !accept {
+                return Vec::new();
+            }
+            match snapshot {
+                Some(snapshot) => self.tracks.observe(source, &snapshot, &evidence),
+                None => self.tracks.observe_request(source, None, &evidence),
+            }
             self.tracks.take()
         }
         pub(crate) fn sync(&mut self, sources: impl Iterator<Item = CiSource>) {
@@ -549,6 +568,8 @@ mod portable {
                     },
                 );
             }
+            self.observations
+                .retain(|source, _| wanted.contains(source));
             self.entries.retain(|source, _| wanted.contains(source));
             let now = Instant::now();
             self.tracks.retain(wanted.iter(), now);
@@ -939,13 +960,16 @@ mod portable {
                         ))
                     }),
                 };
+                let evidence = response
+                    .as_mut()
+                    .ok()
+                    .and_then(|batch| batch.evidence.remove(source));
                 entry.eager = false;
                 match result {
                     Ok(snapshot) => {
-                        if let Ok(batch) = &response
-                            && let Some(evidence) = batch.evidence.get(source)
-                        {
-                            self.tracks.observe(source, &snapshot, evidence);
+                        if let Some(evidence) = evidence {
+                            self.observations
+                                .insert(source.clone(), (Some(snapshot.clone()), evidence));
                         }
                         entry.due = if final_snapshot(&snapshot) {
                             None
@@ -955,10 +979,8 @@ mod portable {
                         entry.snapshot = snapshot;
                     }
                     Err(error) => {
-                        if let Ok(batch) = &response
-                            && let Some(evidence) = batch.evidence.get(source)
-                        {
-                            self.tracks.observe_request(source, None, evidence);
+                        if let Some(evidence) = evidence {
+                            self.observations.insert(source.clone(), (None, evidence));
                         }
                         let snapshot = &mut entry.snapshot;
                         snapshot.stale = snapshot.updated_at != 0;

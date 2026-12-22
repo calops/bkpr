@@ -390,7 +390,8 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
     let merged = json!({
         "r0":{"object":null,"b0":null,"c0":{"nodes":[]}},
         "p0":{"pullRequest":{"number":12,"state":"MERGED","isDraft":false,
-            "repository":{"nameWithOwner":"owner/repo"}}}
+            "title":"Change 12, retargeted","url":"https://github.com/owner/repo/pull/12",
+            "baseRefName":"release","repository":{"nameWithOwner":"owner/repo"}}}
     });
     answer(&topic, merged);
     refresh(&daemon, &author);
@@ -483,6 +484,9 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
         }
     }
     println!("{transcript}");
+    assert!(
+        transcript.contains("merged** into `release`\n\n[owner/repo#12 · Change 12, retargeted]")
+    );
     drop(_lifetime);
     daemon.shutdown_host();
 }

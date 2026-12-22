@@ -396,6 +396,12 @@ impl ChannelPost {
         );
         if let Some(source) = &self.source {
             valid_source_ids(source.channel_id.as_ref(), source.message_id.as_ref())?;
+            // Posts stored before this selector existed may still name it, so only
+            // new posts are held to it.
+            ensure!(
+                source.channel_id.as_ref() != "#events",
+                "channel source requires an exact channel ID"
+            );
         }
         valid_references(&self.mentions, self.reply_to.as_ref(), &self.attachments)?;
         ChannelAttachmentSpan::validate_all(
@@ -813,9 +819,7 @@ impl ChannelEvent {
         valid_id(&self.id)?;
         ensure!(
             self.url.as_ref().is_none_or(|url| {
-                url.len() <= MAX_EVENT_URL_BYTES
-                    && url.starts_with("https://")
-                    && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+                url.len() <= MAX_EVENT_URL_BYTES && crate::safe_link(url).is_some()
             }),
             "invalid channel event URL"
         );
@@ -1867,7 +1871,7 @@ pub(crate) fn valid_id(value: &str) -> Result<()> {
 pub(crate) fn valid_source_ids(channel_id: &str, message_id: &str) -> Result<()> {
     valid_id(channel_id)?;
     ensure!(
-        !matches!(channel_id, "#desk" | "#team" | "#events" | "#coordinator"),
+        !matches!(channel_id, "#desk" | "#team" | "#coordinator"),
         "channel source requires an exact channel ID"
     );
     valid_id(message_id)

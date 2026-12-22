@@ -14,25 +14,46 @@ fn event(id: &str) -> NewEvent {
 impl Fixture {
     /// Publish and return the launches handed to native delivery after commit.
     fn publish(&self, workspace: &str, events: &[&NewEvent], targets: &[&str]) -> Vec<String> {
+        let (woken, deferred, _) = self.publish_each(workspace, events, |_| targets);
+        assert!(deferred.is_empty());
+        woken
+    }
+
+    /// Also returns the deferred indexes and how often recipients were resolved.
+    fn publish_each<'a>(
+        &self,
+        workspace: &str,
+        events: &[&NewEvent],
+        targets: impl Fn(usize) -> &'a [&'a str],
+    ) -> (Vec<String>, Vec<usize>, usize) {
+        let scans = Cell::new(0);
         let lock = Mutex::new(());
         let woken = std::cell::RefCell::new(Vec::new());
-        self.engine
+        let deferred = self
+            .engine
             .publish_events(
                 workspace,
                 events,
                 &|| false,
                 &|workspace| workspace != "closed",
                 &EventRoutes {
-                    recipients: &|_| {
-                        let mut entries = self.authority(&self.user, WORKSPACE)?.participants;
-                        // The user stays in the candidates to prove events cannot select them.
-                        entries.retain(|entry| {
-                            entry
-                                .launch_id
-                                .as_deref()
-                                .is_none_or(|launch| targets.contains(&launch))
-                        });
-                        Ok(entries)
+                    recipients: &|indexes| {
+                        scans.set(scans.get() + 1);
+                        indexes
+                            .iter()
+                            .map(|index| {
+                                let mut entries =
+                                    self.authority(&self.user, WORKSPACE)?.participants;
+                                // The user stays to prove events cannot select them.
+                                entries.retain(|entry| {
+                                    entry
+                                        .launch_id
+                                        .as_deref()
+                                        .is_none_or(|launch| targets(*index).contains(&launch))
+                                });
+                                Ok(entries)
+                            })
+                            .collect()
                     },
                     binding_live: &|_, _| true,
                     fence: &|_, _| Ok(lock.lock().unwrap()),
@@ -44,7 +65,7 @@ impl Fixture {
                 },
             )
             .unwrap();
-        woken.into_inner()
+        (woken.into_inner(), deferred, scans.get())
     }
 
     fn events(&self) -> ChannelSummary {
@@ -200,4 +221,125 @@ fn legacy_readers_receive_a_decodable_event_projection() {
     assert_eq!(message.message.author.display_name, "Bkpr");
     assert_eq!(message.message.event, None);
     assert_eq!(message.text, event("pr-12").text);
+}
+
+#[test]
+fn events_that_do_not_fit_are_deferred_whole_and_recorded_later() {
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    posted(f.as_actor(&f.a, send(&channel, post("parent"))).unwrap());
+    f.sql(
+        "WITH RECURSIVE fill(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM fill WHERE x<4095)
+         INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed)
+         SELECT p.channel_id,p.id,'queued-'||x,'full-queue',0 FROM fill CROSS JOIN posts p;",
+    );
+    let events = ["both", "one", "none", "late"].map(event);
+    let events = events.each_ref();
+    let targets = |index| -> &[&str] {
+        match index {
+            0 => &["launch-a", "launch-b"],
+            1 | 3 => &["launch-a"],
+            _ => &[],
+        }
+    };
+    let (woken, deferred, _) = f.publish_each(WORKSPACE, &events, targets);
+    assert_eq!(woken, ["launch-a"]);
+    assert_eq!(deferred, [0, 3]);
+    let ids = |f: &Fixture| -> Vec<_> {
+        f.event_history(&f.a, true)
+            .into_iter()
+            .map(|message| message.message.event.unwrap().id)
+            .collect()
+    };
+    assert_eq!(ids(&f).len(), 2);
+
+    f.sql("DELETE FROM notification_work WHERE launch_id='full-queue'");
+    let (woken, deferred, _) = f.publish_each(WORKSPACE, &events, targets);
+    assert_eq!(woken.len(), 3);
+    assert!(deferred.is_empty());
+    assert_eq!(ids(&f).len(), 4);
+}
+
+#[test]
+fn many_events_resolve_their_recipients_once() {
+    let f = Fixture::new();
+    let events: Vec<_> = (0..200)
+        .map(|index| event(&format!("job-{index}")))
+        .collect();
+    let events: Vec<_> = events.iter().collect();
+    let (woken, deferred, scans) = f.publish_each(WORKSPACE, &events, |_| &["launch-a"]);
+    assert_eq!((woken.len(), scans), (200, 1));
+    assert!(deferred.is_empty());
+}
+
+#[test]
+fn a_users_channel_displayed_as_events_is_used_as_is() {
+    let f = Fixture::new();
+    let original = f.events();
+    let custom = ChannelSettings {
+        agent_wake: WakePolicy::All,
+        ..quiet()
+    };
+    f.request(ChannelRequest::SetSettings {
+        channel_id: original.id.clone(),
+        settings: custom,
+    })
+    .unwrap();
+    f.request(ChannelRequest::SetMembership {
+        channel_id: original.id.clone(),
+        membership: MembershipMode::Explicit,
+        members: vec![f.a.id.clone()],
+    })
+    .unwrap();
+    // As an older daemon would have stored a channel the user named `events`.
+    f.sql(&format!(
+        "UPDATE channels SET name='events' WHERE id='{}'",
+        original.id.as_ref()
+    ));
+    let f = f.reopen();
+    assert_eq!(
+        f.publish(WORKSPACE, &[&event("pr-12")], &["launch-a", "launch-b"]),
+        ["launch-a"]
+    );
+    let displayed = |f: &Fixture| -> Vec<_> {
+        f.list(&f.user)
+            .into_iter()
+            .filter(|channel| channel.name.ends_with("events"))
+            .collect()
+    };
+    let [channel] = displayed(&f).try_into().unwrap();
+    assert_eq!((&channel.id, channel.last_sequence), (&original.id, 1));
+    assert_eq!(channel.settings, custom);
+    assert_eq!(channel.membership, MembershipMode::Explicit);
+    for name in ["events", "#events"] {
+        let created = f.request(ChannelRequest::Create {
+            workspace_id: WORKSPACE.into(),
+            name: name.into(),
+            membership: MembershipMode::WorkspaceWide,
+            members: Vec::new(),
+            settings: quiet(),
+        });
+        assert!(created.is_err(), "{name}");
+    }
+
+    // With both spellings already stored, the exact one wins and neither changes.
+    f.sql(&format!(
+        "INSERT INTO channels(id,workspace_id,name,workspace_wide,settings)
+         SELECT 'exact',workspace_id,'#events',1,settings FROM channels WHERE id='{}'",
+        original.id.as_ref()
+    ));
+    let f = f.reopen();
+    f.publish(WORKSPACE, &[&event("pr-13")], &[]);
+    let mut both: Vec<_> = displayed(&f)
+        .into_iter()
+        .map(|channel| (channel.name, channel.membership, channel.last_sequence))
+        .collect();
+    both.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        both,
+        [
+            ("#events".into(), MembershipMode::WorkspaceWide, 1),
+            ("events".into(), MembershipMode::Explicit, 1)
+        ]
+    );
 }

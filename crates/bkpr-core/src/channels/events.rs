@@ -8,13 +8,40 @@ use super::{
     WorkspaceParticipant, insert_post, insert_wakes, member, new_id, optional_wake_access,
     unix_time_ms,
 };
-use crate::channels::{EventRoutes, NewEvent};
-use anyhow::Context;
+use crate::channels::{EventRoutes, NewEvent, PublishedEvents};
+use anyhow::{Context, ensure};
 use bkpr_protocol::channels::ChannelEvent;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use sha2::Digest;
 
 pub(super) const NAME: &str = "#events";
+/// Clients display a channel stored under this name exactly like the built-in one.
+const UNPREFIXED: &str = "events";
+
+/// Whether clients would display a channel with this stored name as `#events`.
+pub(super) fn displayed_as_events(name: &str) -> bool {
+    name == NAME || name == UNPREFIXED
+}
+
+/// Resolve a built-in name to the workspace's channel, whoever created it.
+///
+/// A user's own `events` channel stands in for the built-in one. If both spellings
+/// exist, the exact one always wins and the other stays an ordinary channel.
+pub(super) fn builtin_channel(
+    connection: &Connection,
+    workspace: &str,
+    name: &str,
+) -> rusqlite::Result<Option<ChannelId>> {
+    let alternate = if name == NAME { UNPREFIXED } else { name };
+    connection
+        .query_row(
+            "SELECT id FROM channels WHERE workspace_id=?1 AND name IN (?2,?3)
+             ORDER BY name<>?2 LIMIT 1",
+            [workspace, name, alternate],
+            |row| Ok(ChannelId(row.get(0)?)),
+        )
+        .optional()
+}
 const AUTHOR_ID: &str = "bkpr";
 
 fn request_key(workspace: &str, event: &str) -> String {
@@ -28,23 +55,26 @@ fn request_key(workspace: &str, event: &str) -> String {
 impl Store {
     /// Record each event at most once in the workspace and wake only its recipients.
     ///
-    /// Posts, dedupe identities and wake work commit together. Returns the number of
-    /// new posts; a closed workspace records nothing.
+    /// Posts, dedupe identities and wake work commit together. An event whose wakes
+    /// don't all fit is left unrecorded and reported as deferred, never posted without
+    /// them. A closed workspace records nothing.
     pub(crate) fn publish_events(
         &mut self,
         workspace: &str,
         events: &[&NewEvent],
         routes: &EventRoutes<'_>,
-    ) -> Result<usize> {
+    ) -> Result<PublishedEvents> {
         self.provision([workspace])?;
-        let (id, channel) = self
+        let id = builtin_channel(&self.connection, workspace, NAME)?
+            .context("workspace events channel is missing")?;
+        let channel = self
             .connection
             .query_row(
-                "SELECT id,workspace_id,name,workspace_wide,settings,last_sequence,
+                "SELECT workspace_id,name,workspace_wide,settings,last_sequence,
                         change_sequence,0,0
-                 FROM channels WHERE workspace_id=?1 AND name=?2",
-                [workspace, NAME],
-                |row| Ok((ChannelId(row.get(0)?), StoredChannel::read(row, 1)?)),
+                 FROM channels WHERE id=?1",
+                [id.as_ref()],
+                |row| StoredChannel::read(row, 0),
             )
             .context("read workspace events channel")?;
         let mut fresh = Vec::new();
@@ -64,33 +94,46 @@ impl Store {
             }
         }
         if fresh.is_empty() {
-            return Ok(0);
+            return Ok(PublishedEvents::default());
         }
         let members = self.members_if_explicit(&id, &channel)?;
+        let indexes: Vec<_> = fresh.iter().map(|(index, _, _)| *index).collect();
+        let mut deferred = Vec::new();
         let mut reclaimed = false;
         let (guard, recipients) = loop {
             // Pins the selected launches and bindings until posts and wakes commit.
             let Some(guard) = optional_wake_access((routes.fence)(workspace, &[]))? else {
-                return Ok(0);
+                return Ok(PublishedEvents::default());
             };
-            let mut recipients = Vec::with_capacity(fresh.len());
-            for (index, _, _) in &fresh {
-                let mut selected = (routes.recipients)(*index)?;
+            let mut recipients = (routes.recipients)(&indexes)?;
+            ensure!(
+                recipients.len() == fresh.len(),
+                "event recipients do not match their events"
+            );
+            for selected in &mut recipients {
                 selected.retain(|entry| {
                     entry.actor.kind == ParticipantKind::Agent
                         && entry.launch_id.is_some()
                         && member(&entry.actor, members.as_deref())
                 });
-                recipients.push(selected);
             }
+            let mut capacity = self.wake_capacity()?;
             let wanted: usize = recipients.iter().map(Vec::len).sum();
-            if wanted <= self.wake_capacity()? {
+            if wanted <= capacity {
                 break (guard, recipients);
             }
             if reclaimed {
-                // The record is still useful. Never pretend these wakes were queued.
                 crate::diagnostics::record("channels.events", None, "wake capacity exhausted");
-                recipients.iter_mut().for_each(Vec::clear);
+                let selected = std::mem::take(&mut recipients);
+                for (event, selected) in std::mem::take(&mut fresh).into_iter().zip(selected) {
+                    if selected.len() <= capacity {
+                        capacity -= selected.len();
+                        fresh.push(event);
+                        recipients.push(selected);
+                    } else {
+                        deferred.push(event.0);
+                    }
+                }
                 break (guard, recipients);
             }
             // Reconciliation may inspect registry state, so unpin bindings first.
@@ -148,7 +191,10 @@ impl Store {
             (routes.publish)(&published);
         }
         drop(guard);
-        Ok(fresh.len())
+        Ok(PublishedEvents {
+            posts: fresh.len(),
+            deferred,
+        })
     }
 }
 

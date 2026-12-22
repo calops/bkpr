@@ -105,6 +105,8 @@ pub struct MessagePresentation {
     pub has_source: bool,
     /// Whether the daemon attributed the post to a Coordinator tenure.
     pub coordinator: bool,
+    /// Whether the daemon itself recorded the post as an event. A display name proves nothing.
+    pub backend: bool,
 }
 
 /// An immutable attachment in the displayed post's channel.
@@ -1668,6 +1670,8 @@ fn project_history(
                     reply_to: entry.message.reply_to,
                     has_source: entry.message.source.is_some(),
                     coordinator: entry.message.role.is_some(),
+                    backend: entry.message.author.kind
+                        == bkpr_protocol::channels::ParticipantKind::System,
                 },
                 attachments: entry
                     .attachments
@@ -1700,8 +1704,8 @@ fn project_history(
 mod tests {
     use super::*;
     use bkpr_protocol::channels::{
-        ChannelChange, ChannelSummary, MembershipMode, MessageId, MessageSummary, Participant,
-        ParticipantId, ParticipantKind,
+        ChannelChange, ChannelEvent, ChannelSummary, MembershipMode, MessageId, MessageSummary,
+        Participant, ParticipantId, ParticipantKind,
     };
 
     #[test]
@@ -2741,6 +2745,32 @@ mod tests {
                 sequence: 10,
             },
         }
+    }
+
+    #[test]
+    fn only_daemon_authored_posts_are_marked_as_events() {
+        let channel = ChannelId("selected".into());
+        let mut response = history(channel.as_ref(), &[7, 8], None, None);
+        let ChannelResponse::History { messages, .. } = &mut response else {
+            unreachable!();
+        };
+        for post in messages.iter_mut() {
+            post.message.author.kind = ParticipantKind::Agent;
+            post.message.author.display_name = "Bkpr".into();
+        }
+        messages[1].message.author.kind = ParticipantKind::System;
+        messages[1].message.event = Some(Box::new(ChannelEvent {
+            kind: "ci.job_failed".into(),
+            id: "ci.job_failed:github.com:1".into(),
+            url: None,
+        }));
+        let marked: Vec<_> = project_history(response, &channel, HistoryBound::Latest, 2)
+            .unwrap()
+            .messages
+            .into_iter()
+            .map(|post| (post.author, post.presentation.backend))
+            .collect();
+        assert_eq!(marked, [("Bkpr".into(), false), ("Bkpr".into(), true)]);
     }
 
     #[test]

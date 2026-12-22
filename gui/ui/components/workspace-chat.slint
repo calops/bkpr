@@ -14,7 +14,7 @@ export struct ChatBlock {
     attachment: string, label: string, image-slot: int,
 }
 export struct ChatRow {
-    id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool,
+    id: string, author: string, body: [ChatBlock], intent: ChatIntent, reply: bool, source: bool, coordinator: bool, backend: bool,
     timestamp: string,
     attachments: [ChatAttachment],
 }
@@ -436,6 +436,7 @@ component Post inherits VerticalLayout {
     in property <bool> reply;
     in property <bool> source;
     in property <bool> coordinator;
+    in property <bool> backend;
     in property <[ChatAttachment]> attachments;
     in property <ChatPreview> preview;
     in property <bool> attachments-available;
@@ -481,12 +482,13 @@ component Post inherits VerticalLayout {
             horizontal-alignment: right; vertical-alignment: center;
         }
     }
-    if root.intent != ChatIntent.note || root.reply || root.source || root.coordinator: HorizontalLayout {
+    if root.intent != ChatIntent.note || root.reply || root.source || root.coordinator || root.backend: HorizontalLayout {
         alignment: start; spacing: 5px;
         if root.intent == ChatIntent.report: MessageTag { label: "Report"; tint: Theme.green; }
         if root.intent == ChatIntent.question: MessageTag { label: "Question"; tint: Theme.amber; }
         if root.reply: MessageTag { label: "Reply"; }
         if root.source: MessageTag { label: "Linked context"; tint: Theme.accent; }
+        if root.backend: MessageTag { label: "Bkpr event"; }
         if root.coordinator: MessageTag { label: "Coordinator"; tint: Theme.info; }
     }
     if root.body.length > 0: VerticalLayout {
@@ -590,7 +592,7 @@ component HistoryPosts inherits VerticalLayout {
         target-bounds(id, top, height) => { root.target-bounds(id, top, height); }
         author: row.author; body: row.body; attachments: row.attachments; intent: row.intent;
         timestamp: row.timestamp;
-        reply: row.reply; source: row.source; coordinator: row.coordinator;
+        reply: row.reply; source: row.source; coordinator: row.coordinator; backend: row.backend;
         preview: root.preview.post == row.id ? root.preview : {};
         preview-reveal-key: root.preview-reveal-key;
         reveal-attachment(bounds) => { root.reveal-attachment(bounds); }

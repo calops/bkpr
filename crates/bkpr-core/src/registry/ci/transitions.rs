@@ -2,7 +2,7 @@
 //!
 //! The first observation of a target is a silent baseline. Provider failures never
 //! reach this module, so an outage can neither look like a failed job nor move a baseline.
-use super::monitor::CiSource;
+use super::monitor::{CiSource, github::MAX_TEXT_CHARS};
 use crate::channels::NewEvent;
 use bkpr_protocol::channels::{
     EVENT_CI_JOB_FAILED, EVENT_PULL_REQUEST_MERGED, MAX_EVENT_URL_BYTES,
@@ -18,6 +18,8 @@ use std::{
 const UNSUBSCRIBED_GRACE: Duration = Duration::from_secs(300);
 /// Failed attempts remembered after they leave a target's latest result.
 const MAX_PAST_FAILURES: usize = 256;
+/// Check slots remembered for one target while the provider returns only part of them.
+const MAX_KNOWN_CHECKS: usize = 1024;
 const MAX_LABEL_CHARS: usize = 200;
 
 /// Remote ref or detached commit observed with one directory's credentials.
@@ -62,7 +64,7 @@ impl RequestKey {
     }
 
     /// GitHub repository paths are case-insensitive.
-    fn matches(&self, other: &Self) -> bool {
+    pub(super) fn matches(&self, other: &Self) -> bool {
         self.number == other.number
             && self.repository.provider == other.repository.provider
             && self.repository.host == other.repository.host
@@ -79,6 +81,9 @@ pub(super) struct RequestEvidence {
     pub(super) path: String,
     pub(super) number: u64,
     pub(super) state: ChangeRequestState,
+    pub(super) title: Option<String>,
+    pub(super) url: Option<String>,
+    pub(super) base: Option<String>,
 }
 
 /// One returned check with the identities the presentation snapshot omits.
@@ -101,12 +106,19 @@ pub(super) struct Evidence {
     pub(super) checks: Vec<CheckEvidence>,
 }
 
+#[derive(Clone)]
 struct TrackedRequest {
     key: RequestKey,
-    title: String,
-    url: String,
-    base: String,
+    details: Details,
     state: ChangeRequestState,
+}
+
+/// What one provider reply said about a request. Unknown parts are left out of events.
+#[derive(Clone)]
+struct Details {
+    title: Option<String>,
+    url: Option<String>,
+    base: Option<String>,
 }
 
 impl TrackedRequest {
@@ -117,9 +129,12 @@ impl TrackedRequest {
                 repository: base.repository.clone(),
                 number: request.number,
             },
-            title: request.title.clone(),
-            url: request.url.clone(),
-            base: base.branch.clone(),
+            details: Details {
+                title: Some(request.title.clone()),
+                // Snapshot text may be cut short, which would link elsewhere.
+                url: (request.url.chars().count() < MAX_TEXT_CHARS).then(|| request.url.clone()),
+                base: Some(base.branch.clone()),
+            },
             state: request.state,
         })
     }
@@ -132,17 +147,18 @@ impl TrackedRequest {
     }
 
     fn link(&self) -> String {
-        link(
-            &format!(
-                "{}#{} · {}",
-                self.key.repository.path, self.key.number, self.title
-            ),
-            safe_url(&self.url),
-        )
+        let mut label = format!("{}#{}", self.key.repository.path, self.key.number);
+        if let Some(title) = &self.details.title {
+            label.push_str(" · ");
+            label.push_str(title);
+        }
+        link(&label, self.details.url.as_deref().and_then(safe_url))
     }
 }
 
 struct Track {
+    /// Provider commit the checks belong to.
+    head: String,
     checks: BTreeMap<String, bool>,
     /// Known failures no longer returned, such as those of a commit pushed over. Seeing
     /// one again after the branch moves back is not a new failure.
@@ -155,8 +171,6 @@ struct Track {
 
 /// A transition not yet recorded in any workspace.
 pub(super) struct Transition {
-    /// Where the change was observed; its panes determine the workspaces.
-    pub(super) target: Target,
     /// Pull request whose agents the event concerns. Without one it wakes nobody.
     pub(super) request: Option<RequestKey>,
     pub(super) event: NewEvent,
@@ -199,6 +213,7 @@ impl Tracks {
     /// Credentials changed: nothing observed before is comparable with what follows.
     pub(super) fn clear(&mut self) {
         self.tracks.clear();
+        self.pending.clear();
     }
 
     pub(super) fn take(&mut self) -> Vec<Transition> {
@@ -211,25 +226,22 @@ impl Tracks {
         request.open().then_some(&request.key)
     }
 
-    /// Whether the last observation of this source tied it to exactly this request.
-    pub(super) fn tied_to(&self, source: &CiSource, key: &RequestKey) -> bool {
-        self.tracks
-            .get(&Target::of(source))
-            .and_then(|track| track.request.as_ref())
-            .is_some_and(|request| request.key.matches(key))
+    /// The one request the last observation tied this source to, even after it merged.
+    pub(super) fn request(&self, source: &CiSource) -> Option<&RequestKey> {
+        let request = self.tracks.get(&Target::of(source))?.request.as_ref()?;
+        Some(&request.key)
     }
 
     /// Apply request lifecycle alone, which stays usable when the head repository fails.
     pub(super) fn observe_request(
         &mut self,
         source: &CiSource,
-        current: Option<(&RequestKey, ChangeRequestState)>,
+        current: Option<&ChangeRequest>,
         evidence: &Evidence,
     ) {
-        let target = Target::of(source);
         let Some(tracked) = self
             .tracks
-            .get_mut(&target)
+            .get_mut(&Target::of(source))
             .and_then(|track| track.request.as_mut())
             .filter(|request| request.open())
         else {
@@ -241,17 +253,24 @@ impl Tracks {
                     .path
                     .eq_ignore_ascii_case(&tracked.key.repository.path)
         });
-        let state = exact.map(|exact| exact.state).or_else(|| {
-            current
-                .filter(|(key, _)| key.matches(&tracked.key))
-                .map(|(_, state)| state)
-        });
-        if let Some(state) = state {
-            tracked.state = state;
+        let current = current
+            .and_then(TrackedRequest::new)
+            .filter(|current| current.key.matches(&tracked.key));
+        // Describe the change with the reply that showed it: a request can be retargeted
+        // or renamed just before it merges.
+        if let Some(exact) = exact {
+            tracked.state = exact.state;
+            tracked.details = Details {
+                title: exact.title.clone(),
+                url: exact.url.clone(),
+                base: exact.base.clone(),
+            };
+        } else if let Some(current) = current {
+            tracked.state = current.state;
+            tracked.details = current.details;
         }
         if tracked.state == ChangeRequestState::Merged {
             self.pending.push(Transition {
-                target,
                 request: Some(tracked.key.clone()),
                 event: merged(tracked),
             });
@@ -275,20 +294,15 @@ impl Tracks {
             .iter()
             .map(|check| (check.slot.clone(), check.failed))
             .collect();
-        self.observe_request(
-            source,
-            current
-                .as_ref()
-                .map(|request| (&request.key, request.state)),
-            evidence,
-        );
+        self.observe_request(source, snapshot.change_request.as_ref(), evidence);
         let Some(track) = self.tracks.get_mut(&target) else {
             self.tracks.insert(
                 target,
                 Track {
+                    head: snapshot.head_sha.clone(),
                     checks,
                     past_failures: VecDeque::new(),
-                    complete: !snapshot.truncated,
+                    complete: !snapshot.truncated && !snapshot.commit_missing,
                     request: current,
                     unsubscribed: None,
                 },
@@ -308,7 +322,6 @@ impl Tracks {
             };
             if new {
                 self.pending.push(Transition {
-                    target: target.clone(),
                     request: open.map(|request| request.key.clone()),
                     event: job_failed(source, snapshot, check, open),
                 });
@@ -318,11 +331,16 @@ impl Tracks {
         if !snapshot.commit_missing {
             let previous = std::mem::replace(&mut track.checks, checks);
             track.complete = !snapshot.truncated;
+            // A partial result only omits checks; what they last showed still holds.
+            let omitted = snapshot.truncated && track.head == snapshot.head_sha;
+            track.head.clone_from(&snapshot.head_sha);
             for (slot, failed) in previous {
-                if failed
-                    && !track.checks.contains_key(&slot)
-                    && !track.past_failures.contains(&slot)
-                {
+                if track.checks.contains_key(&slot) {
+                    continue;
+                }
+                if omitted && track.checks.len() < MAX_KNOWN_CHECKS {
+                    track.checks.insert(slot, failed);
+                } else if failed && !track.past_failures.contains(&slot) {
                     if track.past_failures.len() == MAX_PAST_FAILURES {
                         track.past_failures.pop_front();
                     }
@@ -356,10 +374,19 @@ fn merged(request: &TrackedRequest) -> NewEvent {
             repository.host,
             repository.path.to_ascii_lowercase()
         ),
-        url: safe_url(&request.url).map(str::to_owned),
+        url: request
+            .details
+            .url
+            .as_deref()
+            .and_then(safe_url)
+            .map(str::to_owned),
         text: format!(
-            "**Pull request merged** into {}\n\n{}",
-            code(&request.base),
+            "**Pull request merged**{}\n\n{}",
+            request
+                .details
+                .base
+                .as_deref()
+                .map_or_else(String::new, |base| format!(" into {}", code(base))),
             request.link()
         ),
     }
@@ -426,12 +453,9 @@ fn link(label: &str, url: Option<&str>) -> String {
 }
 
 fn safe_url(url: &str) -> Option<&str> {
-    (url.len() <= MAX_EVENT_URL_BYTES
-        && url.starts_with("https://")
-        && !url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '<' | '>' | '\\')))
-    .then_some(url)
+    // Angle brackets would end the Markdown destination early.
+    bkpr_protocol::safe_link(url)
+        .filter(|url| url.len() <= MAX_EVENT_URL_BYTES && !url.contains(['<', '>']))
 }
 
 #[cfg(test)]

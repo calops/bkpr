@@ -2582,3 +2582,32 @@ fn event_identity_and_backend_author_cannot_appear_apart() {
         assert!(Codec::new().encode_response(&response).is_err());
     }
 }
+
+#[test]
+fn stored_events_source_stays_readable_but_new_posts_need_an_exact_channel() {
+    let source = Some(Box::new(ChannelSource {
+        channel_id: ChannelId("#events".into()),
+        message_id: MessageId("message".into()),
+    }));
+    assert!(
+        ChannelRequest::Post {
+            channel_id: channel(),
+            post: ChannelPost {
+                source: source.clone(),
+                ..post()
+            },
+        }
+        .validate()
+        .is_err()
+    );
+    let mut message = renderable_message();
+    message.message.source = source;
+    let mut codec = Codec::new();
+    let response = reply(ChannelResponse::Message {
+        message: Box::new(message.clone()),
+    });
+    let decoded = decode_response(codec.encode_response(&response).unwrap()).unwrap();
+    assert!(
+        matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message { message: actual })) if *actual == message)
+    );
+}

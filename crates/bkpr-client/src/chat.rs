@@ -3169,7 +3169,7 @@ fn channel_order(channel: &ChannelSummary) -> (u8, &str, &ChannelId) {
         (_, false, "#desk") => 0,
         (_, false, "#team") => 1,
         (Some(thread), _, _) if !thread.archived => 2,
-        (None, false, "#events") => 3,
+        (None, false, "#events" | "events") => 3,
         (None, false, _) => 4,
         (None, true, _) => 5,
         (Some(_), _, _) => 6,
