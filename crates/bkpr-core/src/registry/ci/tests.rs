@@ -642,15 +642,18 @@ impl Fixture {
         (fixture, workspace)
     }
     fn queue(&mut self, workspace: &str, id: &str) {
+        self.queue_for(workspace, id, None);
+    }
+    fn queue_for(&mut self, workspace: &str, id: &str, request: Option<u64>) {
         self.worker.outbox.queue_for_test(
             workspace,
             transitions::Transition {
-                request: None,
+                request: request.map(transitions::RequestKey::for_test),
                 event: crate::channels::NewEvent {
                     kind: "ci.job_failed",
                     id: id.into(),
                     url: None,
-                    text: id.into(),
+                    text: request.map_or_else(|| id.into(), |number| format!("{id} #{number}")),
                 },
             },
         );
@@ -707,6 +710,76 @@ fn a_burst_of_new_events_does_not_spend_the_retries_of_waiting_ones() {
         fixture.publish_events();
     }
     assert_eq!(fixture.worker.outbox.attempts(&workspace), [5, 1, 1, 1, 1]);
+}
+
+#[test]
+fn copies_of_a_waiting_event_keep_every_request_and_are_recorded_once() {
+    for order in [[Some(12), None], [None, Some(12)]] {
+        let (mut fixture, workspace) = Fixture::with_workspace(true);
+        fixture.queue_for(&workspace, "job", order[0]);
+        fixture.publish_events();
+        assert_eq!(fixture.worker.outbox.attempts(&workspace), [1]);
+        // A silent copy doesn't make the waiting one due.
+        fixture.queue_for(&workspace, "job", order[1]);
+        fixture.publish_events();
+        assert_eq!(fixture.worker.outbox.attempts(&workspace), [1]);
+        assert_eq!(fixture.worker.outbox.requests(&workspace), [[12]]);
+
+        fs::remove_dir(fixture.database()).unwrap();
+        fixture.worker.outbox.retry_now();
+        fixture.publish_events();
+        assert!(fixture.worker.outbox.due().is_none());
+        assert_eq!(fixture.posts(), ["job #12"]);
+    }
+
+    let mut outbox = Fixture::with_workspace(true).0;
+    outbox.queue_for("workspace", "job", Some(12));
+    outbox.queue_for("workspace", "job", Some(13));
+    outbox.queue_for("workspace", "job", Some(12));
+    assert_eq!(outbox.worker.outbox.requests("workspace"), [[12, 13]]);
+}
+
+#[test]
+fn evidence_outliving_its_checkout_keeps_its_credentials_watched() {
+    for queued in [true, false] {
+        let mut fixture = Fixture::with_running_job();
+        let config = fixture.root.path().join(".gh-private");
+        fs::create_dir(&config).unwrap();
+        fixture.worker.auth_config = Some(PathBuf::from(".gh-private"));
+        fixture.worker.watch_auth();
+        if queued {
+            fixture.reply(job("COMPLETED", json!("FAILURE")));
+            fixture.accept();
+            // Leave only the queued event holding the watch.
+            fixture.worker.monitor.retire_auth();
+        }
+        fixture
+            .registry
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .record
+            .registry
+            .panes
+            .clear();
+        fixture.sync();
+        assert!(fixture.worker.bindings.is_empty());
+        fixture.worker.auth.take();
+
+        fs::write(config.join("hosts.yml"), "changed").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fixture.worker.auth.changed() {
+            assert!(Instant::now() < deadline, "unnoticed account change");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fixture.worker.auth_events_changed());
+        let inner = Arc::clone(&fixture.registry.inner);
+        fixture.worker.retire_auth(&inner);
+        assert!(fixture.worker.outbox.due().is_none());
+        fixture.worker.watch_auth();
+        assert!(fixture.worker.auth_directories.is_empty());
+    }
 }
 
 #[test]

@@ -17,6 +17,11 @@ const TURN_BUDGET: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct Queued {
     transition: Arc<Transition>,
+    /// Every request this event was observed for. A check can belong to several, or be
+    /// seen without one from another checkout.
+    requests: Vec<RequestKey>,
+    /// Directories whose credentials read this evidence.
+    origins: BTreeSet<PathBuf>,
     attempts: u32,
     due: Instant,
 }
@@ -70,10 +75,35 @@ impl Outbox {
         self.0.values().flatten().map(|queued| queued.due).min()
     }
 
-    fn push(&mut self, workspace: String, transition: Arc<Transition>) {
+    /// Directories whose credentials must stay watched while their evidence is queued.
+    pub(super) fn origins(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.values().flatten().flat_map(|queued| &queued.origins)
+    }
+
+    /// Queue one event per identity, since a workspace records each only once: a copy
+    /// that wakes nobody must not be recorded ahead of one that does.
+    fn push(&mut self, workspace: String, origin: &Path, transition: Arc<Transition>) {
         let queue = self.0.entry(workspace).or_default();
-        if queue.len() < MAX_QUEUED {
+        if let Some(queued) = queue
+            .iter_mut()
+            .find(|queued| queued.transition.event.id == transition.event.id)
+        {
+            queued.origins.insert(origin.to_owned());
+            if let Some(request) = &transition.request
+                && !queued.requests.iter().any(|known| known.matches(request))
+            {
+                queued.requests.push(request.clone());
+                if queued.transition.request.is_none() {
+                    // This copy also describes the request.
+                    queued.transition = transition;
+                }
+                queued.attempts = 0;
+                queued.due = Instant::now();
+            }
+        } else if queue.len() < MAX_QUEUED {
             queue.push(Queued {
+                requests: transition.request.iter().cloned().collect(),
+                origins: BTreeSet::from([origin.to_owned()]),
                 transition,
                 attempts: 0,
                 due: Instant::now(),
@@ -179,7 +209,8 @@ impl Worker {
             let transitions = self.monitor.settle(&source, workspaces.is_some());
             for transition in transitions.into_iter().map(Arc::new) {
                 for workspace in workspaces.iter().flatten() {
-                    self.outbox.push(workspace.clone(), Arc::clone(&transition));
+                    self.outbox
+                        .push(workspace.clone(), &source.cwd, Arc::clone(&transition));
                 }
             }
         }
@@ -258,16 +289,16 @@ impl Worker {
             let wanted: Vec<_> = indexes
                 .iter()
                 .map(|index| {
-                    let request = queued[*index].transition.request.as_ref()?;
-                    Some(
+                    let positions = queued[*index].requests.iter().map(|request| {
                         requests
                             .iter()
                             .position(|known| known.matches(request))
                             .unwrap_or_else(|| {
                                 requests.push(request);
                                 requests.len() - 1
-                            }),
-                    )
+                            })
+                    });
+                    positions.collect::<Vec<_>>()
                 })
                 .collect();
             let mut groups = vec![Vec::new(); requests.len()];
@@ -287,7 +318,13 @@ impl Worker {
             }
             Ok(wanted
                 .into_iter()
-                .map(|group| group.map_or_else(Vec::new, |group| groups[group].clone()))
+                .map(|wanted| {
+                    // An agent is tied to one request, so groups never overlap.
+                    wanted
+                        .into_iter()
+                        .flat_map(|group| groups[group].iter().cloned())
+                        .collect()
+                })
                 .collect())
         };
         let events: Vec<_> = queued.iter().map(|item| &item.transition.event).collect();
@@ -329,7 +366,14 @@ impl Outbox {
             .collect()
     }
 
+    pub(super) fn requests(&self, workspace: &str) -> Vec<Vec<u64>> {
+        self.0[workspace]
+            .iter()
+            .map(|queued| queued.requests.iter().map(RequestKey::number).collect())
+            .collect()
+    }
+
     pub(super) fn queue_for_test(&mut self, workspace: &str, transition: Transition) {
-        self.push(workspace.to_owned(), Arc::new(transition));
+        self.push(workspace.to_owned(), Path::new("/"), Arc::new(transition));
     }
 }

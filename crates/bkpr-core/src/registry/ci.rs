@@ -696,11 +696,18 @@ impl Worker {
             if config.is_absolute() {
                 directories.insert(config.clone());
             } else {
-                for binding in self.bindings.values().filter(|binding| binding.live) {
-                    if let Some(source) = &binding.source {
-                        directories.insert(source.cwd.join(config));
-                    }
-                }
+                // Queued events and baselines outlive their checkout's last pane, and
+                // must still be retired when the account that read them changes.
+                directories.extend(
+                    self.bindings
+                        .values()
+                        .filter(|binding| binding.live)
+                        .filter_map(|binding| binding.source.as_ref())
+                        .map(|source| &source.cwd)
+                        .chain(self.outbox.origins())
+                        .chain(self.monitor.tracks().directories())
+                        .map(|cwd| cwd.join(config)),
+                );
             }
         }
         let canonical: Vec<_> = directories

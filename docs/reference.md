@@ -1314,7 +1314,8 @@ and a provider or authentication error is never reported as one.
 An event wakes only live agents in that workspace whose pane shows a checkout
 currently tied to the same repository and pull request number, in any branch, clone
 or worktree. An agent on a merged and deleted branch stays tied to that pull request
-until the branch gets a newer one, even if that one is already closed or merged. A CI failure without a pull request, or an event with no
+until the branch gets a newer one in the same repository, even if already closed or
+merged, or an open one in another. A CI failure without a pull request, or an event with no
 matching agent, stays as a silent record. Events never raise user attention, and the
 Coordinator is woken only by the same rule. If you restrict the channel's members,
 events wake only matching members. Workspaces that already had an `#events` channel

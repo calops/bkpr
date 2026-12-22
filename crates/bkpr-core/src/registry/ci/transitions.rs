@@ -55,6 +55,15 @@ pub(super) struct RequestKey {
 }
 
 impl RequestKey {
+    #[cfg(test)]
+    pub(super) fn for_test(number: u64) -> Self {
+        Self {
+            repository: super::monitor::github::repository("https://github.com/owner/repo")
+                .unwrap(),
+            number,
+        }
+    }
+
     pub(super) fn repository(&self) -> &ForgeRepository {
         &self.repository
     }
@@ -63,10 +72,13 @@ impl RequestKey {
         self.number
     }
 
-    /// GitHub repository paths are case-insensitive.
     pub(super) fn matches(&self, other: &Self) -> bool {
-        self.number == other.number
-            && self.repository.provider == other.repository.provider
+        self.number == other.number && self.same_repository(other)
+    }
+
+    /// GitHub repository paths are case-insensitive.
+    fn same_repository(&self, other: &Self) -> bool {
+        self.repository.provider == other.repository.provider
             && self.repository.host == other.repository.host
             && self
                 .repository
@@ -256,6 +268,11 @@ impl Tracks {
         request.open().then_some(&request.key)
     }
 
+    /// Directories whose credentials produced a retained baseline.
+    pub(super) fn directories(&self) -> impl Iterator<Item = &PathBuf> {
+        self.tracks.keys().map(|target| &target.cwd)
+    }
+
     /// The one request the last observation tied this source to, even after it merged.
     pub(super) fn request(&self, source: &CiSource) -> Option<&RequestKey> {
         let request = self.tracks.get(&Target::of(source))?.request.as_ref()?;
@@ -381,11 +398,12 @@ impl Tracks {
                 Some(old) if old.key.matches(&current.key) => {
                     old.state != ChangeRequestState::Merged
                 }
-                // An older request of the same repository can't have replaced this one.
+                // An inactive request replaces this one only if it's provably newer. A
+                // fork's own closed request can share the head of the upstream one.
                 Some(old) => {
                     current.open()
-                        || current.key.repository != old.key.repository
-                        || current.key.number > old.key.number
+                        || (current.key.same_repository(&old.key)
+                            && current.key.number > old.key.number)
                 }
                 None => true,
             };

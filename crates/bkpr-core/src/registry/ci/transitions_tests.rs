@@ -438,6 +438,28 @@ fn an_inactive_replacement_unties_the_branch_but_an_older_request_does_not() {
     }
 }
 
+/// The fork's own closed request and the upstream one share the same head commit.
+#[test]
+fn a_forks_closed_request_does_not_untie_the_merged_upstream_one() {
+    for number in [3, 40] {
+        let mut observer = Observer::new();
+        observer.see(observed(vec![pr("OPEN")], vec![]));
+        let mut own = pr("CLOSED");
+        own["number"] = json!(number);
+        own["url"] = json!(format!("https://github.com/fork/repo/pull/{number}"));
+        own["repository"] =
+            json!({"nameWithOwner":"fork/repo","url":"https://github.com/fork/repo"});
+        let mut merged = observed(vec![], vec![]);
+        merged["data"]["r0"]["c0"]["nodes"] = json!([own]);
+        merged["data"]["p0"] = json!({"pullRequest":{"number":12,"state":"MERGED","isDraft":false,
+            "repository":{"nameWithOwner":"owner/repo"}}});
+        let events = observer.see(merged);
+        assert_eq!(events.len(), 1);
+        let current = observer.monitor.tracks().request(&observer.source).unwrap();
+        assert!(current.matches(events[0].request.as_ref().unwrap()));
+    }
+}
+
 #[test]
 fn rendered_links_open_the_exact_provider_url() {
     use pulldown_cmark::{Event, Parser, Tag};
