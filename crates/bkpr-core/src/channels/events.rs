@@ -57,7 +57,7 @@ impl Store {
     ///
     /// Posts, dedupe identities and wake work commit together. An event whose wakes
     /// don't all fit is left unrecorded and reported as deferred, never posted without
-    /// them. A closed workspace records nothing.
+    /// them. A closing workspace defers everything, since the closure can still fail.
     pub(crate) fn publish_events(
         &mut self,
         workspace: &str,
@@ -103,7 +103,10 @@ impl Store {
         let (guard, recipients) = loop {
             // Pins the selected launches and bindings until posts and wakes commit.
             let Some(guard) = optional_wake_access((routes.fence)(workspace, &[]))? else {
-                return Ok(PublishedEvents::default());
+                return Ok(PublishedEvents {
+                    posts: 0,
+                    deferred: indexes,
+                });
             };
             let mut recipients = (routes.recipients)(&indexes)?;
             ensure!(
@@ -186,10 +189,12 @@ impl Store {
             insert_wakes(&tx, &id, &message, &wakes, true)?;
             published.extend(wakes);
         }
+        let admitted = (routes.commit)()?;
         tx.commit()?;
         if !published.is_empty() {
             (routes.publish)(&published);
         }
+        drop(admitted);
         drop(guard);
         Ok(PublishedEvents {
             posts: fresh.len(),

@@ -2,7 +2,7 @@
 //! Requests share remote targets within one canonical CWD and retain local identity.
 //! Adapted from pre-native-rewrite e9ee402 (crates/bkpr/src/ci.rs); native Unix
 //! child ownership, context-scoped backoff and source leases replace the plugin loop.
-use super::transitions::{Evidence, Tracks, Transition};
+use super::transitions::{Evidence, Observation, Tracks, Transition};
 use bkpr_protocol::CiStatus;
 use bkpr_protocol::{CiFetchState, CiSnapshot, ForgeRepository};
 use bkpr_protocol::{CiRefreshTarget, ForgeProvider};
@@ -322,7 +322,7 @@ mod portable {
         version: u64,
         tracks: Tracks,
         /// Latest results not yet compared: their source may already be retired.
-        observations: BTreeMap<CiSource, (Option<CiSnapshot>, Evidence)>,
+        observations: BTreeMap<CiSource, Observation>,
         #[cfg(test)]
         requests: u64,
     }
@@ -486,15 +486,10 @@ mod portable {
         /// Compare a result with its baseline, or forget it so that the next fetch is
         /// compared instead.
         pub(crate) fn settle(&mut self, source: &CiSource, accept: bool) -> Vec<Transition> {
-            let Some((snapshot, evidence)) = self.observations.remove(source) else {
-                return Vec::new();
-            };
-            if !accept {
-                return Vec::new();
-            }
-            match snapshot {
-                Some(snapshot) => self.tracks.observe(source, &snapshot, &evidence),
-                None => self.tracks.observe_request(source, None, &evidence),
+            if let Some(observation) = self.observations.remove(source)
+                && accept
+            {
+                self.tracks.observe(source, observation);
             }
             self.tracks.take()
         }
@@ -968,8 +963,10 @@ mod portable {
                 match result {
                     Ok(snapshot) => {
                         if let Some(evidence) = evidence {
-                            self.observations
-                                .insert(source.clone(), (Some(snapshot.clone()), evidence));
+                            self.observations.insert(
+                                source.clone(),
+                                Observation::new(Some(&snapshot), evidence),
+                            );
                         }
                         entry.due = if final_snapshot(&snapshot) {
                             None
@@ -980,7 +977,8 @@ mod portable {
                     }
                     Err(error) => {
                         if let Some(evidence) = evidence {
-                            self.observations.insert(source.clone(), (None, evidence));
+                            self.observations
+                                .insert(source.clone(), Observation::new(None, evidence));
                         }
                         let snapshot = &mut entry.snapshot;
                         snapshot.stale = snapshot.updated_at != 0;

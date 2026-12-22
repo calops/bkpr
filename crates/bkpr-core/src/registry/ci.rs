@@ -45,7 +45,7 @@ struct Worker {
     bindings: BTreeMap<String, Binding>,
     next_source_generation: u64,
     published_version: u64,
-    auth_dirty: Arc<AtomicBool>,
+    auth: Arc<events::AuthFence>,
     auth_watcher: Option<RecommendedWatcher>,
     auth_watched: BTreeSet<PathBuf>,
     auth_retry: Option<Instant>,
@@ -56,6 +56,9 @@ struct Worker {
     auth_overflow: Arc<AtomicBool>,
     notify_wake: crossbeam_channel::Sender<()>,
     outbox: events::Outbox,
+    /// Runs after an event batch is written and before its commit is admitted.
+    #[cfg(test)]
+    before_commit: Option<Box<dyn Fn() + Send>>,
 }
 
 impl Registry {
@@ -75,7 +78,7 @@ impl Registry {
                     bindings: BTreeMap::new(),
                     next_source_generation: 0,
                     published_version: 0,
-                    auth_dirty: Arc::new(AtomicBool::new(true)),
+                    auth: Arc::new(events::AuthFence::new(true)),
                     auth_watcher: None,
                     auth_watched: BTreeSet::new(),
                     auth_retry: None,
@@ -86,6 +89,8 @@ impl Registry {
                     auth_sender,
                     auth_overflow: Arc::new(AtomicBool::new(true)),
                     outbox: events::Outbox::default(),
+                    #[cfg(test)]
+                    before_commit: None,
                 }
                 .run();
             })?;
@@ -146,7 +151,7 @@ impl Worker {
                 break;
             };
             let retry_auth = self.auth_retry.is_some_and(|due| due <= Instant::now());
-            if self.auth_dirty.swap(false, Ordering::AcqRel) || retry_auth {
+            if self.auth.take() || retry_auth {
                 let changed = self.auth_events_changed();
                 // A changed-and-restored file still retires the old account.
                 // gh alone reads credentials; no token contents enter this cache.
@@ -171,12 +176,11 @@ impl Worker {
             }
             // Authentication invalidation retires the whole auth context. Generic
             // status/layout changes do not invalidate independently keyed sources.
-            if self.auth_dirty.load(Ordering::Acquire) {
+            if self.auth.changed() {
                 continue;
             }
             self.monitor.advance();
             self.publish(&inner);
-            self.accept_observations(&inner);
             self.publish_events(&inner);
             let provider = self.monitor.timeout();
             let retry = self
@@ -467,6 +471,7 @@ impl Worker {
     fn publish(&mut self, inner: &Inner) {
         let version = self.monitor.version();
         if self.published_version == version
+            && self.monitor.observed_sources().next().is_none()
             && self
                 .bindings
                 .values()
@@ -547,9 +552,9 @@ impl Worker {
             };
             updates.push((id, identity, snapshot, base));
         }
-        let _transaction = inner.transaction.lock().unwrap();
+        let transaction = inner.transaction.lock().unwrap();
         let mut state = inner.state.lock().unwrap();
-        if state.closing || self.auth_dirty.load(Ordering::Acquire) {
+        if state.closing || self.auth.changed() {
             return;
         }
         let inputs = inner.ci_inputs.lock().unwrap();
@@ -621,10 +626,13 @@ impl Worker {
             }
         }
         self.published_version = version;
+        let settled = self.settle_observations(&state, &inputs);
         if changed && let Ok(revision) = next_revision(state.record.registry.revision) {
             state.record.registry.revision = revision;
             inner.changed.notify_all();
         }
+        drop((inputs, state, transaction));
+        self.queue_transitions(settled);
     }
     fn retire_auth(&mut self, inner: &Inner) {
         self.monitor.retire_auth();
@@ -722,7 +730,7 @@ impl Worker {
         }
         let result = (|| -> notify::Result<()> {
             if self.auth_watcher.is_none() && !wanted.is_empty() {
-                let dirty = Arc::clone(&self.auth_dirty);
+                let auth = Arc::clone(&self.auth);
                 let overflow = Arc::clone(&self.auth_overflow);
                 let events = self.auth_sender.clone();
                 let wake = self.notify_wake.clone();
@@ -737,7 +745,7 @@ impl Worker {
                         if events.try_send(event).is_err() {
                             overflow.store(true, Ordering::Release);
                         }
-                        dirty.store(true, Ordering::Release);
+                        auth.invalidate();
                         let _ = wake.try_send(());
                     },
                 )?);

@@ -106,6 +106,36 @@ pub(super) struct Evidence {
     pub(super) checks: Vec<CheckEvidence>,
 }
 
+/// One provider result reduced to what transitions compare.
+pub(super) struct Observation {
+    request: Option<TrackedRequest>,
+    evidence: Evidence,
+    /// Absent when the head repository failed and only request lifecycle is usable.
+    commit: Option<ObservedCommit>,
+}
+
+struct ObservedCommit {
+    head: String,
+    missing: bool,
+    truncated: bool,
+}
+
+impl Observation {
+    pub(super) fn new(snapshot: Option<&CiSnapshot>, evidence: Evidence) -> Self {
+        Self {
+            request: snapshot
+                .and_then(|snapshot| snapshot.change_request.as_ref())
+                .and_then(TrackedRequest::new),
+            evidence,
+            commit: snapshot.map(|snapshot| ObservedCommit {
+                head: snapshot.head_sha.clone(),
+                missing: snapshot.commit_missing,
+                truncated: snapshot.truncated,
+            }),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct TrackedRequest {
     key: RequestKey,
@@ -232,16 +262,15 @@ impl Tracks {
         Some(&request.key)
     }
 
-    /// Apply request lifecycle alone, which stays usable when the head repository fails.
-    pub(super) fn observe_request(
+    fn observe_request(
         &mut self,
-        source: &CiSource,
-        current: Option<&ChangeRequest>,
+        target: &Target,
+        current: Option<&TrackedRequest>,
         evidence: &Evidence,
     ) {
         let Some(tracked) = self
             .tracks
-            .get_mut(&Target::of(source))
+            .get_mut(target)
             .and_then(|track| track.request.as_mut())
             .filter(|request| request.open())
         else {
@@ -253,9 +282,7 @@ impl Tracks {
                     .path
                     .eq_ignore_ascii_case(&tracked.key.repository.path)
         });
-        let current = current
-            .and_then(TrackedRequest::new)
-            .filter(|current| current.key.matches(&tracked.key));
+        let current = current.filter(|current| current.key.matches(&tracked.key));
         // Describe the change with the reply that showed it: a request can be retargeted
         // or renamed just before it merges.
         if let Some(exact) = exact {
@@ -267,7 +294,7 @@ impl Tracks {
             };
         } else if let Some(current) = current {
             tracked.state = current.state;
-            tracked.details = current.details;
+            tracked.details = current.details.clone();
         }
         if tracked.state == ChangeRequestState::Merged {
             self.pending.push(Transition {
@@ -277,32 +304,31 @@ impl Tracks {
         }
     }
 
-    /// Compare one successful observation with the target's previous one.
-    pub(super) fn observe(
-        &mut self,
-        source: &CiSource,
-        snapshot: &CiSnapshot,
-        evidence: &Evidence,
-    ) {
+    /// Compare one observation with the target's previous one.
+    pub(super) fn observe(&mut self, source: &CiSource, observation: Observation) {
         let target = Target::of(source);
-        let current = snapshot
-            .change_request
-            .as_ref()
-            .and_then(TrackedRequest::new);
+        let Observation {
+            request: current,
+            evidence,
+            commit,
+        } = observation;
+        self.observe_request(&target, current.as_ref(), &evidence);
+        let Some(commit) = commit else {
+            return;
+        };
         let checks = evidence
             .checks
             .iter()
             .map(|check| (check.slot.clone(), check.failed))
             .collect();
-        self.observe_request(source, snapshot.change_request.as_ref(), evidence);
         let Some(track) = self.tracks.get_mut(&target) else {
             self.tracks.insert(
                 target,
                 Track {
-                    head: snapshot.head_sha.clone(),
+                    head: commit.head,
                     checks,
                     past_failures: VecDeque::new(),
-                    complete: !snapshot.truncated && !snapshot.commit_missing,
+                    complete: !commit.truncated && !commit.missing,
                     request: current,
                     unsubscribed: None,
                 },
@@ -316,24 +342,24 @@ impl Tracks {
                 Some(failed) => !failed,
                 None => {
                     track.complete
-                        && !snapshot.truncated
+                        && !commit.truncated
                         && !track.past_failures.contains(&check.slot)
                 }
             };
             if new {
                 self.pending.push(Transition {
                     request: open.map(|request| request.key.clone()),
-                    event: job_failed(source, snapshot, check, open),
+                    event: job_failed(source, &commit.head, check, open),
                 });
             }
         }
         // A missing commit or deleted branch says nothing about its checks.
-        if !snapshot.commit_missing {
+        if !commit.missing {
             let previous = std::mem::replace(&mut track.checks, checks);
-            track.complete = !snapshot.truncated;
+            track.complete = !commit.truncated;
             // A partial result only omits checks; what they last showed still holds.
-            let omitted = snapshot.truncated && track.head == snapshot.head_sha;
-            track.head.clone_from(&snapshot.head_sha);
+            let omitted = commit.truncated && track.head == commit.head;
+            track.head = commit.head;
             for (slot, failed) in previous {
                 if track.checks.contains_key(&slot) {
                     continue;
@@ -355,7 +381,12 @@ impl Tracks {
                 Some(old) if old.key.matches(&current.key) => {
                     old.state != ChangeRequestState::Merged
                 }
-                Some(_) => current.open(),
+                // An older request of the same repository can't have replaced this one.
+                Some(old) => {
+                    current.open()
+                        || current.key.repository != old.key.repository
+                        || current.key.number > old.key.number
+                }
                 None => true,
             };
             if replace {
@@ -394,13 +425,13 @@ fn merged(request: &TrackedRequest) -> NewEvent {
 
 fn job_failed(
     source: &CiSource,
-    snapshot: &CiSnapshot,
+    head: &str,
     check: &CheckEvidence,
     request: Option<&TrackedRequest>,
 ) -> NewEvent {
     let url = check.url.as_deref().and_then(safe_url);
     let subject = request.map_or_else(|| escape(&source.repository.path), TrackedRequest::link);
-    let commit = code(&snapshot.head_sha.chars().take(9).collect::<String>());
+    let commit = code(&head.chars().take(9).collect::<String>());
     let place = source.remote_branch.as_ref().map_or_else(
         || format!("Commit {commit}"),
         |branch| format!("Branch {} at {commit}", code(&branch.name)),
@@ -449,7 +480,25 @@ fn code(text: &str) -> String {
 
 fn link(label: &str, url: Option<&str>) -> String {
     let label = escape(label);
-    url.map_or_else(|| label.clone(), |url| format!("[{label}](<{url}>)"))
+    url.map_or_else(
+        || label.clone(),
+        |url| format!("[{label}](<{}>)", destination(url)),
+    )
+}
+
+/// Markdown decodes `&name;` in destinations, so an ampersand that could start one is
+/// written as an entity itself. Others stay readable in the raw text.
+fn destination(url: &str) -> String {
+    let mut parts = url.split('&');
+    let mut escaped = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let entity = part
+            .split_once(';')
+            .is_some_and(|(name, _)| name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'#'));
+        escaped.push_str(if entity { "&amp;" } else { "&" });
+        escaped.push_str(part);
+    }
+    escaped
 }
 
 fn safe_url(url: &str) -> Option<&str> {

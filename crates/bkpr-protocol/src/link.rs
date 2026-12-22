@@ -4,7 +4,7 @@
 /// credentials, whitespace, control or text-direction characters. Returns the URL unchanged.
 pub fn safe_link(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
-    let authority = rest.split('/').next()?;
+    let authority = rest.split(['/', '?', '#']).next()?;
     let host = if let Some((host, port)) = authority.split_once(':') {
         port.parse::<u16>().ok().filter(|port| *port != 0)?;
         host
@@ -31,9 +31,17 @@ mod tests {
             "https://github.com/repo\nnext",
             "https://github.com/repo\u{202e}",
             "https://github.com\\evil/repo",
+            "https://user@github.com?check=1",
+            "https://?check=1",
         ] {
             assert!(safe_link(url).is_none(), "{url:?}");
         }
-        assert!(safe_link("https://github.com/owner/repo/actions/runs/7?check=1").is_some());
+        for url in [
+            "https://github.com/owner/repo/actions/runs/7?check=1",
+            "https://ci.example.test?build=7",
+            "https://ci.example.test:8443#build",
+        ] {
+            assert_eq!(safe_link(url), Some(url));
+        }
     }
 }

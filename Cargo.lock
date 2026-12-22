@@ -405,6 +405,7 @@ dependencies = [
  "notify",
  "png",
  "portable-pty",
+ "pulldown-cmark",
  "reqwest",
  "rusqlite",
  "scraper",

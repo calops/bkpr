@@ -135,7 +135,8 @@ pub(crate) struct NewEvent {
 #[derive(Debug, Default)]
 pub(crate) struct PublishedEvents {
     pub(crate) posts: usize,
-    /// Indexes of events left unrecorded because their wakes didn't fit.
+    /// Indexes of events left unrecorded because their wakes didn't fit or the workspace
+    /// is closing. Closing can fail and leave the workspace open.
     pub(crate) deferred: Vec<usize>,
 }
 
@@ -146,6 +147,9 @@ pub(crate) struct EventRoutes<'a> {
     pub(crate) recipients: &'a EventRecipients<'a>,
     pub(crate) binding_live: &'a dyn Fn(&str, u64) -> bool,
     pub(crate) fence: &'a UserMentionFence<'a>,
+    /// Final admission, taken after every write and held through commit and wake
+    /// publication. An error records nothing.
+    pub(crate) commit: &'a dyn Fn() -> Result<MutexGuard<'a, ()>>,
     pub(crate) publish: &'a dyn Fn(&[WakeTarget<'_>]),
 }
 
@@ -651,7 +655,7 @@ impl ChannelEngine {
 
     /// Commit backend events and their wakes off every registry lock. Success means the
     /// events are durable or were already recorded, not that any agent received them.
-    /// Returns the indexes of events to retry once wake capacity is available.
+    /// Returns the indexes of events to retry. A workspace that no longer exists drops them.
     pub(crate) fn publish_events(
         &self,
         workspace: &str,

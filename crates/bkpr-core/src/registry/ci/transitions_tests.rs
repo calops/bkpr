@@ -254,7 +254,10 @@ fn baseline_survives_a_short_unsubscription_only() {
         observer.monitor.snapshot(&source).unwrap()
     };
     let mut tracks = Tracks::default();
-    tracks.observe(&source, &snapshot, &Evidence::default());
+    tracks.observe(
+        &source,
+        Observation::new(Some(&snapshot), Evidence::default()),
+    );
     let start = Instant::now();
     let mut retained = |after| {
         tracks.retain(std::iter::empty(), start + after);
@@ -265,7 +268,10 @@ fn baseline_survives_a_short_unsubscription_only() {
     assert_eq!(retained(UNSUBSCRIBED_GRACE), 0);
 
     // Nothing may sync while a pane stays elsewhere, so returning late also expires it.
-    tracks.observe(&source, &snapshot, &Evidence::default());
+    tracks.observe(
+        &source,
+        Observation::new(Some(&snapshot), Evidence::default()),
+    );
     tracks.retain(std::iter::empty(), start);
     tracks.retain([&source].into_iter(), start + UNSUBSCRIBED_GRACE);
     assert!(tracks.tracks.is_empty());
@@ -405,5 +411,53 @@ fn event_links_are_complete_or_absent() {
                 |url| format!("**CI job failed:** [test](<{url}>)")
             )
         );
+    }
+}
+
+#[test]
+fn an_inactive_replacement_unties_the_branch_but_an_older_request_does_not() {
+    for (number, state, tied) in [
+        (13, "MERGED", 13),
+        (13, "CLOSED", 13),
+        (7, "MERGED", 12),
+        (7, "CLOSED", 12),
+    ] {
+        let mut observer = Observer::new();
+        observer.see(observed(vec![pr("OPEN")], vec![]));
+        let mut other = pr(state);
+        other["number"] = json!(number);
+        let mut reused = observed(vec![], vec![]);
+        reused["data"]["r0"]["c0"]["nodes"] = json!([other]);
+        reused["data"]["p0"] = json!({"pullRequest":{"number":12,"state":"MERGED","isDraft":false,
+            "repository":{"nameWithOwner":"Owner/Repo"}}});
+        let events = observer.see(reused);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].request.as_ref().unwrap().number(), 12);
+        let current = observer.monitor.tracks().request(&observer.source).unwrap();
+        assert_eq!(current.number(), tied, "{number} {state}");
+    }
+}
+
+#[test]
+fn rendered_links_open_the_exact_provider_url() {
+    use pulldown_cmark::{Event, Parser, Tag};
+    for url in [
+        "https://ci.example.test/?a=1&b=2",
+        "https://ci.example.test/?a=1&amp;b=2",
+        "https://ci.example.test/?a=1&lt;b&#62;c&#x3E;",
+        "https://ci.example.test/?a=&&amp;&amp;amp;&unknown;",
+        "https://ci.example.test?a=1&copy=2;3#x&y",
+    ] {
+        let mut observer = Observer::new();
+        observer.see(observed(vec![], vec![running("job")]));
+        let mut check = failed("job");
+        check["detailsUrl"] = json!(url);
+        let event = &observer.see(observed(vec![], vec![check]))[0].event;
+        assert_eq!(event.url.as_deref(), Some(url));
+        let rendered = Parser::new(&event.text).find_map(|part| match part {
+            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
+            _ => None,
+        });
+        assert_eq!(rendered.as_deref(), Some(url));
     }
 }

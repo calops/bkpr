@@ -1314,7 +1314,7 @@ and a provider or authentication error is never reported as one.
 An event wakes only live agents in that workspace whose pane shows a checkout
 currently tied to the same repository and pull request number, in any branch, clone
 or worktree. An agent on a merged and deleted branch stays tied to that pull request
-until the branch gets a new one. A CI failure without a pull request, or an event with no
+until the branch gets a newer one, even if that one is already closed or merged. A CI failure without a pull request, or an event with no
 matching agent, stays as a silent record. Events never raise user attention, and the
 Coordinator is woken only by the same rule. If you restrict the channel's members,
 events wake only matching members. Workspaces that already had an `#events` channel
@@ -1325,8 +1325,9 @@ Events follow the existing refreshes and add no polling. Once every check has
 completed, a later merge or rerun is not seen until a push, source change, auth
 change or manual refresh. The first observation after a daemon start or auth change
 is a silent baseline, so changes made in between are not reported. An event that
-could not be saved, or whose wakes do not all fit in the wake queue, is retried from
-memory for a few minutes. It is lost if the daemon stops first or the problem
+could not be saved, whose wakes do not all fit in the wake queue, or whose workspace
+is closing is retried from memory for a few minutes. If the workspace does close, the
+event is dropped. It is lost if the daemon stops first or the problem
 persists. A GitHub account change discards events not yet saved.
 
 Only the daemon can author an event. Ordinary posts in `#events` keep their real

@@ -6,35 +6,78 @@
 use super::transitions::{RequestKey, Target, Transition};
 use super::*;
 use crate::channels::EventRoutes;
+use std::sync::{MutexGuard, PoisonError};
 
 const MAX_QUEUED: usize = 256;
 const MAX_ATTEMPTS: u32 = 8;
 /// Longest one turn waits for the channel store before returning to provider work.
 const TURN_BUDGET: Duration = Duration::from_secs(2);
 
-struct Queue {
-    /// Each event with its own failed attempts, so a new one gets a full retry budget.
-    transitions: Vec<(Arc<Transition>, u32)>,
+/// One event with its own retry schedule, so newer ones neither delay nor exhaust it.
+#[derive(Clone)]
+struct Queued {
+    transition: Arc<Transition>,
+    attempts: u32,
     due: Instant,
+}
+
+/// Orders forge credential changes against commits of evidence they invalidate.
+pub(super) struct AuthFence {
+    changed: AtomicBool,
+    commit: Mutex<()>,
+}
+
+impl AuthFence {
+    pub(super) fn new(changed: bool) -> Self {
+        Self {
+            changed: AtomicBool::new(changed),
+            commit: Mutex::new(()),
+        }
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+
+    /// Consume a reported change.
+    pub(super) fn take(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Report a change. Waits for an admitted commit to finish publishing.
+    pub(super) fn invalidate(&self) {
+        let _commit = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed.store(true, Ordering::Release);
+    }
+
+    /// Admit one commit unless a change was reported. None is reported while it's held.
+    pub(super) fn admit(&self) -> Result<MutexGuard<'_, ()>> {
+        let commit = self.commit.lock().unwrap_or_else(PoisonError::into_inner);
+        ensure!(
+            !self.changed(),
+            "forge credentials changed before publication"
+        );
+        Ok(commit)
+    }
 }
 
 /// Bounded per-workspace events awaiting a durable commit.
 #[derive(Default)]
-pub(super) struct Outbox(BTreeMap<String, Queue>);
+pub(super) struct Outbox(BTreeMap<String, Vec<Queued>>);
 
 impl Outbox {
     pub(super) fn due(&self) -> Option<Instant> {
-        self.0.values().map(|queue| queue.due).min()
+        self.0.values().flatten().map(|queued| queued.due).min()
     }
 
     fn push(&mut self, workspace: String, transition: Arc<Transition>) {
-        let queue = self.0.entry(workspace).or_insert_with(|| Queue {
-            transitions: Vec::new(),
-            due: Instant::now(),
-        });
-        if queue.transitions.len() < MAX_QUEUED {
-            queue.transitions.push((transition, 0));
-            queue.due = Instant::now();
+        let queue = self.0.entry(workspace).or_default();
+        if queue.len() < MAX_QUEUED {
+            queue.push(Queued {
+                transition,
+                attempts: 0,
+                due: Instant::now(),
+            });
         } else {
             crate::diagnostics::record("ci.events", None, "queue full");
         }
@@ -68,24 +111,23 @@ impl Binding {
     }
 }
 
+/// Whether each observed source is current, and for which workspaces.
+pub(super) type Settled = Vec<(CiSource, Option<BTreeSet<String>>)>;
+
 impl Worker {
-    /// Compare provider results whose exact source is still current, and queue what
-    /// changed for the workspaces showing it.
+    /// Decide which provider results may move their baselines.
     ///
-    /// A result from a retired source leaves the baseline alone, so the next fetch still
-    /// sees the change.
-    pub(super) fn accept_observations(&mut self, inner: &Inner) {
-        let observed: Vec<_> = self.monitor.observed_sources().cloned().collect();
-        if observed.is_empty() {
-            return;
-        }
+    /// Must run under the locks that publish the matching snapshots: a published final
+    /// result is not fetched again, so its transition can't wait for a later decision.
+    /// A result from a retired source leaves the baseline alone for the next fetch.
+    pub(super) fn settle_observations(
+        &self,
+        state: &State,
+        inputs: &BTreeMap<PathBuf, u64>,
+    ) -> Settled {
         let mut settled = Vec::new();
-        {
-            let state = inner.state.lock().unwrap();
-            if state.closing || self.auth_dirty.load(Ordering::Acquire) {
-                return;
-            }
-            let inputs = inner.ci_inputs.lock().unwrap();
+        let observed: Vec<_> = self.monitor.observed_sources().cloned().collect();
+        if !observed.is_empty() {
             let verified: Vec<_> = state
                 .record
                 .registry
@@ -95,7 +137,7 @@ impl Worker {
                     let binding = self.bindings.get(&pane.id)?;
                     let source = binding.source.as_ref()?;
                     binding
-                        .verifies(pane, &inputs)
+                        .verifies(pane, inputs)
                         .then_some((pane, binding, source))
                 })
                 .collect();
@@ -128,6 +170,11 @@ impl Worker {
                 // Otherwise the pane is changing: decide after it has been synchronized.
             }
         }
+        settled
+    }
+
+    /// Compare accepted results and queue what changed for the workspaces showing it.
+    pub(super) fn queue_transitions(&mut self, settled: Settled) {
         for (source, workspaces) in settled {
             let transitions = self.monitor.settle(&source, workspaces.is_some());
             for transition in transitions.into_iter().map(Arc::new) {
@@ -140,7 +187,7 @@ impl Worker {
 
     pub(super) fn publish_events(&mut self, inner: &Arc<Inner>) {
         // Changed credentials either retire this queue or prove unrelated on the next turn.
-        if self.auth_dirty.load(Ordering::Acquire) {
+        if self.auth.changed() {
             return;
         }
         let now = Instant::now();
@@ -148,46 +195,44 @@ impl Worker {
             .outbox
             .0
             .iter()
-            .filter(|(_, queue)| queue.due <= now)
+            .filter(|(_, queue)| queue.iter().any(|queued| queued.due <= now))
             .map(|(workspace, _)| workspace.clone())
             .collect();
         for workspace in due {
             if now.elapsed() >= TURN_BUDGET {
                 break;
             }
-            let mut queue = self.outbox.0.remove(&workspace).expect("due queue");
-            match self.commit_events(inner, &workspace, &queue.transitions, now + TURN_BUDGET) {
+            let queue = self.outbox.0.remove(&workspace).expect("due queue");
+            let (mut batch, mut queue): (Vec<_>, Vec<_>) =
+                queue.into_iter().partition(|queued| queued.due <= now);
+            match self.commit_events(inner, &workspace, &batch, now + TURN_BUDGET) {
                 Ok(deferred) => {
                     let mut index = 0;
-                    queue.transitions.retain(|_| {
+                    batch.retain(|_| {
                         index += 1;
                         deferred.contains(&(index - 1))
                     });
                 }
-                Err(_) if self.auth_dirty.load(Ordering::Acquire) => {
+                Err(_) if self.auth.changed() => {
                     // Interrupted rather than failed, so it costs no attempt.
+                    queue.append(&mut batch);
                     self.outbox.0.insert(workspace, queue);
                     break;
                 }
                 Err(_) => {}
             }
-            for (_, attempts) in &mut queue.transitions {
-                *attempts += 1;
+            let retry = Instant::now();
+            for queued in &mut batch {
+                queued.attempts += 1;
+                queued.due = retry + Duration::from_secs(1 << queued.attempts);
             }
-            let queued = queue.transitions.len();
-            queue
-                .transitions
-                .retain(|(_, attempts)| *attempts < MAX_ATTEMPTS);
-            if queue.transitions.len() < queued {
+            let failed = batch.len();
+            batch.retain(|queued| queued.attempts < MAX_ATTEMPTS);
+            if batch.len() < failed {
                 crate::diagnostics::record("ci.events", None, "dropped after repeated failures");
             }
-            if let Some(attempts) = queue
-                .transitions
-                .iter()
-                .map(|(_, attempts)| *attempts)
-                .min()
-            {
-                queue.due = Instant::now() + Duration::from_secs(1 << attempts);
+            queue.append(&mut batch);
+            if !queue.is_empty() {
                 self.outbox.0.insert(workspace, queue);
             }
         }
@@ -198,7 +243,7 @@ impl Worker {
         &self,
         inner: &Arc<Inner>,
         workspace: &str,
-        transitions: &[(Arc<Transition>, u32)],
+        queued: &[Queued],
         deadline: Instant,
     ) -> Result<Vec<usize>> {
         let registry = Registry {
@@ -213,7 +258,7 @@ impl Worker {
             let wanted: Vec<_> = indexes
                 .iter()
                 .map(|index| {
-                    let request = transitions[*index].0.request.as_ref()?;
+                    let request = queued[*index].transition.request.as_ref()?;
                     Some(
                         requests
                             .iter()
@@ -245,9 +290,8 @@ impl Worker {
                 .map(|group| group.map_or_else(Vec::new, |group| groups[group].clone()))
                 .collect())
         };
-        let events: Vec<_> = transitions.iter().map(|(item, _)| &item.event).collect();
-        let stopped =
-            || self.cancel.load(Ordering::Acquire) || self.auth_dirty.load(Ordering::Acquire);
+        let events: Vec<_> = queued.iter().map(|item| &item.transition.event).collect();
+        let stopped = || self.cancel.load(Ordering::Acquire) || self.auth.changed();
         inner.channels.publish_events(
             workspace,
             &events,
@@ -256,11 +300,13 @@ impl Worker {
             &EventRoutes {
                 recipients: &recipients,
                 binding_live: &|launch, binding| registry.channel_binding_live(launch, binding),
-                fence: &|workspace, bindings| {
-                    let guard = registry.fence_user_mentions(workspace, bindings)?;
-                    // Last check before commit: the evidence may belong to another account.
-                    ensure!(!stopped(), "forge credentials changed before publication");
-                    Ok(guard)
+                fence: &|workspace, bindings| registry.fence_user_mentions(workspace, bindings),
+                commit: &|| {
+                    #[cfg(test)]
+                    if let Some(before_commit) = &self.before_commit {
+                        before_commit();
+                    }
+                    self.auth.admit()
                 },
                 publish: &|wakes| inner.agents.publish_channel_work(wakes),
             },
@@ -271,9 +317,16 @@ impl Worker {
 #[cfg(test)]
 impl Outbox {
     pub(super) fn retry_now(&mut self) {
-        for queue in self.0.values_mut() {
-            queue.due = Instant::now();
+        for queued in self.0.values_mut().flatten() {
+            queued.due = Instant::now();
         }
+    }
+
+    pub(super) fn attempts(&self, workspace: &str) -> Vec<u32> {
+        self.0[workspace]
+            .iter()
+            .map(|queued| queued.attempts)
+            .collect()
     }
 
     pub(super) fn queue_for_test(&mut self, workspace: &str, transition: Transition) {

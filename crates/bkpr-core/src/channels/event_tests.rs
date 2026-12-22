@@ -28,6 +28,7 @@ impl Fixture {
     ) -> (Vec<String>, Vec<usize>, usize) {
         let scans = Cell::new(0);
         let lock = Mutex::new(());
+        let commit = Mutex::new(());
         let woken = std::cell::RefCell::new(Vec::new());
         let deferred = self
             .engine
@@ -57,7 +58,9 @@ impl Fixture {
                     },
                     binding_live: &|_, _| true,
                     fence: &|_, _| Ok(lock.lock().unwrap()),
+                    commit: &|| Ok(commit.lock().unwrap()),
                     publish: &|wakes| {
+                        assert!(commit.try_lock().is_err(), "wakes stay inside the fence");
                         woken
                             .borrow_mut()
                             .extend(wakes.iter().map(|wake| wake.launch.to_owned()));
@@ -341,5 +344,34 @@ fn a_users_channel_displayed_as_events_is_used_as_is() {
             ("#events".into(), MembershipMode::WorkspaceWide, 1),
             ("events".into(), MembershipMode::Explicit, 1)
         ]
+    );
+}
+
+#[test]
+fn a_closing_workspace_defers_events_until_the_closure_is_decided() {
+    let f = Fixture::new();
+    let lock = Mutex::new(());
+    let merged = event("pr-12");
+    let deferred = f
+        .engine
+        .publish_events(
+            WORKSPACE,
+            &[&merged],
+            &|| false,
+            &|_| true,
+            &EventRoutes {
+                recipients: &|_| unreachable!("closing workspace"),
+                binding_live: &|_, _| true,
+                fence: &|_, _| Err(crate::channels::ChannelAccessLost.into()),
+                commit: &|| Ok(lock.lock().unwrap()),
+                publish: &|_| unreachable!("closing workspace"),
+            },
+        )
+        .unwrap();
+    assert_eq!(deferred, [0]);
+    // The closure failed, so the workspace still gets its event.
+    assert_eq!(
+        f.publish(WORKSPACE, &[&merged], &["launch-a"]),
+        ["launch-a"]
     );
 }
