@@ -37,7 +37,7 @@ pub fn checked_cancellable(
                         .await
                         .with_context(|| format!("connecting to {}", socket.display()))?;
                     dispatched.set(true);
-                    request_async(&mut stream, &Request::new(operation), wire::MAX_RESPONSE).await
+                    request_async(&mut stream, &Request::new(operation), Codec::new(), wire::MAX_RESPONSE).await
                 } => checked_response(response?),
             }
         })
@@ -47,9 +47,9 @@ pub fn checked_cancellable(
 pub(crate) async fn request_async(
     stream: &mut tokio::net::UnixStream,
     request: &Request,
+    mut codec: Codec,
     response_limit: usize,
 ) -> Result<Response> {
-    let mut codec = Codec::new();
     let frame = wire::encode_frame(Kind::Request, codec.encode_request(request)?)?;
     request_frame_async(stream, frame, response_limit).await
 }
@@ -204,9 +204,15 @@ pub fn request_using(socket: &Path, request: &Request, mut codec: Codec) -> Resu
 /// A caller-owned connection allows cancellation by shutting down a cloned socket.
 /// Configure read/write deadlines before dispatch; no request is replayed.
 pub fn request_stream(stream: &mut UnixStream, request: &Request) -> Result<Response> {
-    let mut codec = Codec::new();
-    let payload = codec.encode_request(request)?;
-    request_encoded_stream(stream, payload)
+    request_stream_using(stream, request, Codec::new())
+}
+
+fn request_stream_using(
+    stream: &mut UnixStream,
+    request: &Request,
+    mut codec: Codec,
+) -> Result<Response> {
+    request_encoded_stream(stream, codec.encode_request(request)?)
 }
 
 fn request_client_stream(
@@ -329,7 +335,13 @@ pub async fn agent_display_request(
         ),
         "expected a binding-guarded display request"
     );
-    let response = request_async(stream, &Request::new(operation), DISPLAY_RECEIPT_LIMIT).await?;
+    let response = request_async(
+        stream,
+        &Request::new(operation),
+        Codec::new(),
+        DISPLAY_RECEIPT_LIMIT,
+    )
+    .await?;
     match checked_payload_response(response)? {
         Payload::Display(reply) => Ok(reply),
         _ => Err(mark_outcome_unknown(anyhow::anyhow!(

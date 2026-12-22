@@ -478,12 +478,14 @@ fn a_chat_without_room_on_screen_takes_no_input() {
     };
     assert!(!app.rects(tiny).iter().any(|(id, _)| id == "chat"));
     physical_keys(&mut app, b"seen").unwrap();
+    app.observe_chat_geometry(&app.rects(tiny));
     app.key(key("KeyX"), &mut Vec::new(), tiny, &[]).unwrap();
+    app.bracketed_paste("pasted".into()).unwrap();
     assert!(!app.chat_active());
     assert_eq!(app.state.focused.as_deref(), Some("chat"));
     assert_no_application_input(&capture);
 
-    app.observe_chat_geometry(size());
+    app.observe_chat_geometry(&app.rects(size()));
     assert!(app.chat_active());
     assert_eq!(draft(&app), "seen", "an invisible composer took the key");
 }
@@ -553,4 +555,117 @@ fn the_workspace_menu_opens_the_chat_pane() {
     publish_test_tree(&mut app);
     choose(&mut app);
     assert!(!app.management.is_empty(), "a closed chat is reopened");
+}
+
+/// Give the chat window's pane exactly `rows` content rows.
+fn chat_rows(app: &mut App, rows: u16) -> Size {
+    let screen = (1..200)
+        .map(|height| Size {
+            rows: height,
+            ..size()
+        })
+        .find(|screen| {
+            app.rects(*screen)
+                .iter()
+                .any(|(id, outer)| id == "chat" && app.chat_content(*outer).height == rows)
+        })
+        .expect("a screen with this chat height");
+    app.observe_chat_geometry(&app.rects(screen));
+    screen
+}
+
+#[test]
+fn a_chat_with_only_history_on_screen_keeps_commands_but_takes_no_text() {
+    let (mut app, capture) = fixture();
+    chat_layout(&mut app);
+    add_channel(&mut app);
+    app.switch_window("chat-window".into());
+    app.observe_chat_geometry(&app.rects(size()));
+    app.bracketed_paste("kept".into()).unwrap();
+    assert_eq!(draft(&app), "kept");
+
+    // A paste in the same turn as the resize sees the new height first.
+    let screen = chat_rows(&mut app, 1);
+    app.bracketed_paste("lost".into()).unwrap();
+    app.composer_paste_start(b"5522;type=read:status=OK:pw=token", false);
+    assert!(app.composer_paste.is_none());
+    assert!(app.chat_active(), "the chat still owns its keys");
+    app.key(key("KeyX"), &mut Vec::new(), screen, &[]).unwrap();
+    app.key(key("Backspace"), &mut Vec::new(), screen, &[])
+        .unwrap();
+    app.key(key("Enter"), &mut Vec::new(), screen, &[]).unwrap();
+    assert_eq!(draft(&app), "kept");
+    use crate::keyguide::ChatAction;
+    assert!(app.chat.supports(ChatAction::MarkRead, false));
+    assert!(app.chat.supports(ChatAction::ChannelChooser, false));
+    assert!(!app.chat.supports(ChatAction::Send, false));
+    assert_no_application_input(&capture);
+
+    chat_rows(&mut app, 2);
+    app.bracketed_paste("!".into()).unwrap();
+    assert_eq!(draft(&app), "kept!");
+    // The status line takes the second row back from the composer.
+    app.chat.catalog_error(&anyhow::anyhow!("offline"));
+    app.bracketed_paste("?".into()).unwrap();
+    assert_eq!(draft(&app), "kept!");
+}
+
+#[test]
+fn a_notification_jump_survives_until_the_chat_has_room() {
+    let (mut app, _capture) = fixture();
+    chat_beside_terminals(&mut app);
+    add_channel(&mut app);
+    app.focus("chat".into());
+    let tiny = Size {
+        cols: 4,
+        rows: 3,
+        ..size()
+    };
+    app.observe_chat_geometry(&app.rects(tiny));
+    app.open_chat(
+        "resize".into(),
+        Some(chat::Jump {
+            workspace: "resize".into(),
+            channel: bkpr_protocol::channels::ChannelId("desk".into()),
+            message: bkpr_protocol::channels::MessageId("asked".into()),
+            sequence: 7,
+        }),
+    )
+    .unwrap();
+    app.observe_chat_geometry(&app.rects(tiny));
+    assert!(!app.chat_active());
+    assert!(app.chat.jumping(), "the notified message was dropped");
+    app.observe_chat_geometry(&app.rects(size()));
+    assert!(app.chat_active());
+    assert!(app.chat.jumping());
+
+    app.observe_chat_geometry(&app.rects(tiny));
+    app.switch("other".into());
+    assert!(!app.chat.jumping(), "a jump outlived its workspace");
+}
+
+#[test]
+fn closing_a_focused_split_chat_hands_focus_and_size_to_its_neighbour() {
+    let (mut app, _capture) = fixture();
+    chat_beside_terminals(&mut app);
+    app.focus("chat".into());
+    let window = app.state.window.clone();
+    let mut closed = app.registry.clone();
+    closed.revision += 1;
+    closed.chat_panes.clear();
+    let layout = &mut closed.workspaces[0].windows[0].layout;
+    let Some(LayoutNode::Split { first, .. }) = layout.take() else {
+        panic!("expected a split");
+    };
+    *layout = Some(*first);
+    app.layout_activation_pending = None;
+    managed(&mut app, closed, |app| {
+        app.operation(Operation::PaneTerminate {
+            pane_id: "chat".into(),
+        })
+        .unwrap()
+    });
+    assert_eq!(app.state.window, window);
+    assert_ne!(app.state.focused.as_deref(), Some("chat"));
+    assert_eq!(app.layout_activation_pending, Some(app.selection_epoch));
 }

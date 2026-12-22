@@ -227,6 +227,11 @@ fn clients_without_chat_support_see_no_chat_and_cannot_discard_it() {
     })
     .unwrap_err();
     assert!(refused.to_string().contains("chat-pane-capable client"));
+    let refused = native(Operation::PaneTerminate {
+        pane_id: chats.chat().id,
+    })
+    .unwrap_err();
+    assert!(refused.to_string().contains("chat-pane-capable client"));
     assert_eq!(chats.snapshot().panes.len(), 1, "nothing was closed");
     assert!(
         chats.windows()[0]
@@ -511,4 +516,19 @@ fn a_nearly_full_older_record_still_opens_with_its_chats() {
     let refused = rename(format!("{name}{}", "y".repeat(8))).unwrap_err();
     let refused = format!("{refused:#}");
     assert!(refused.contains("registry file limit"), "{refused}");
+    drop(registry);
+
+    // The chats' extra room doesn't admit a larger record on load either.
+    let mut large: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    large["registry"]["workspaces"][0]["name"] = json!(format!("{name}{}", "y".repeat(8)));
+    let bytes = serde_json::to_vec(&large).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let refused = Registry::open(root.path()).err().expect("oversized record");
+    let refused = format!("{refused:#}");
+    assert!(refused.contains("registry file limit"), "{refused}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        bytes,
+        "the refused record changed"
+    );
 }

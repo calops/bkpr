@@ -467,7 +467,12 @@ impl Registry {
     }
 
     /// Close the chat view, or return `None` when `id` isn't a chat pane.
-    pub(super) fn close_chat(&self, id: &str, author: Author) -> Result<Option<Value>> {
+    pub(super) fn close_chat(
+        &self,
+        id: &str,
+        support: wire::ReplySupport,
+        author: Author,
+    ) -> Result<Option<Value>> {
         let _transaction = self.inner.transaction.lock().unwrap();
         let (mut next, pane) = {
             let state = self.inner.state.lock().unwrap();
@@ -482,6 +487,10 @@ impl Registry {
             else {
                 return Ok(None);
             };
+            ensure!(
+                support.chat_panes,
+                "closing the workspace chat requires a chat-pane-capable client"
+            );
             author.authorize()?;
             ensure!(
                 !state.closing && !self.session_end_requested(),

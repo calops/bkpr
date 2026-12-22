@@ -1294,6 +1294,9 @@ impl Coordinator {
     ) -> Result<()> {
         use crate::{keyguide::Action, tree::Node};
         let index = target.owner.slot;
+        if action == Action::OpenChat {
+            self.app_mut().chat.set_channel_chooser(false);
+        }
         if self
             .sessions
             .get(index)
@@ -3055,6 +3058,34 @@ mod tests {
         );
         activate_composer(app, &first);
         (first, second)
+    }
+
+    #[test]
+    fn opening_the_chat_from_the_menu_closes_a_channel_chooser_but_not_an_editor() {
+        for editor in [false, true] {
+            let (mut coordinator, _capture) = coordinator_fixture();
+            composer_channels(coordinator.app_mut());
+            let app = coordinator.app_mut();
+            if editor {
+                let mut create = key("KeyN");
+                create.modifiers = 2;
+                app.key(create, &mut io::sink(), size(), &[]).unwrap();
+            } else {
+                app.chat.set_channel_chooser(true);
+            }
+            assert!(app.chat.dialog_open());
+            assert_eq!(app.chat.editor_open(), editor);
+            let target = crate::tree::Target {
+                owner: coordinator.current_owner(),
+                node: crate::tree::Node::Native(SidebarTarget::Workspace("workspace".into())),
+            };
+            coordinator
+                .dispatch_tree(target, crate::keyguide::Action::OpenChat, size(), false)
+                .unwrap();
+            let app = coordinator.app();
+            assert_eq!(app.chat.dialog_open(), editor);
+            assert!(app.chat_active());
+        }
     }
 
     fn activate_composer(app: &mut App, channel: &ChannelId) {

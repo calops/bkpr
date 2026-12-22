@@ -303,7 +303,7 @@ struct ManagementIntent {
     selection: Option<management::Selection>,
     created_directory: Option<PathBuf>,
     /// Window presented when this client asked to close something.
-    closing_in: Option<String>,
+    closing_in: Option<(String, Option<String>)>,
     /// Message to reveal once a reopened chat pane is selected.
     jump: Option<chat::Jump>,
 }
@@ -2586,15 +2586,20 @@ impl App {
     fn presented_chat(&self) -> Option<&ChatPaneInfo> {
         self.selected_chat().filter(|_| !self.chat_collapsed)
     }
-    /// Record whether the viewport has room for the selected chat pane. A split
-    /// too small to divide only shows its first half.
-    fn observe_chat_geometry(&mut self, size: Size) {
-        let collapsed = self.selected_chat().is_some_and(|pane| {
-            !self.rects(size).iter().any(|(id, outer)| {
-                let content = self.chat_content(*outer);
-                *id == pane.id && content.width != 0 && content.height != 0
-            })
+    /// Record the room that the composed `rects` leave for the selected chat
+    /// pane. A split too small to divide only shows its first half.
+    fn observe_chat_geometry(&mut self, rects: &[(String, Rect)]) {
+        let content = self.selected_chat().and_then(|pane| {
+            rects
+                .iter()
+                .find(|(id, _)| *id == pane.id)
+                .map(|(_, outer)| self.chat_content(*outer))
+                .filter(|content| content.width != 0 && content.height != 0)
         });
+        let collapsed = content.is_none() && self.selected_chat().is_some();
+        if let Some(content) = content {
+            self.chat.observe_rows(content.height);
+        }
         if collapsed != self.chat_collapsed {
             self.chat_collapsed = collapsed;
             self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
@@ -2637,8 +2642,14 @@ impl App {
                     self.chat.dismiss_transients();
                 }
             }
-            // An open dialog covers the panes and still owns its input.
-            None if self.chat_collapsed && self.chat.dialog_open() => {}
+            // An open dialog covers the panes and still owns its input. A jump
+            // finishes loading, so the message is there once the chat has room.
+            None if self.chat_collapsed
+                && (self.chat.dialog_open()
+                    || self.chat.jumping()
+                        && self.selected_chat().is_some_and(|pane| {
+                            self.chat.workspace() == Some(pane.workspace_id.as_str())
+                        })) => {}
             None => self.chat.close(),
         }
     }
@@ -2888,7 +2899,7 @@ impl App {
                 Operation::PaneTerminate { .. } | Operation::WindowClose { .. }
             )
         )
-        .then(|| self.state.window.clone())
+        .then(|| Some((self.state.window.clone()?, self.state.focused.clone())))
         .flatten();
         let key = format!("manage:{scope}");
         let socket = self.socket.to_owned();
@@ -2984,11 +2995,11 @@ impl App {
             self.adopt_registry(result.registry);
             self.state.reconcile(&self.registry);
         }
-        // Our own close brought another window forward, like navigating to it.
+        // Our own close brought another pane forward, like navigating to it.
         if let Some(intent) = &intent
             && intent.epoch == self.selection_epoch
-            && intent.closing_in.is_some()
-            && intent.closing_in != self.state.window
+            && let Some((window, pane)) = &intent.closing_in
+            && (self.state.window.as_ref() != Some(window) || self.state.focused != *pane)
         {
             self.activate_layout();
         }
@@ -6136,7 +6147,6 @@ impl App {
         size: Size,
         rects: &[(String, Rect)],
     ) -> Result<bool> {
-        self.observe_chat_geometry(size);
         match event.action {
             KeyAction::Repeat if self.role_keys.contains(&event.key) => return Ok(false),
             KeyAction::Release if self.role_keys.remove(&event.key) => return Ok(false),
@@ -8467,7 +8477,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             tree_artwork.reset(size);
             app.validate_sidebar_resize(size);
             app.validate_resize(size);
-            app.observe_chat_geometry(size);
             let layout_rects = app.layout_rects(size);
             let zoom_entry = app.zoom_presentation(size);
             let zoomed_rect = zoom_entry.as_ref().map(|(_, rect)| *rect);
@@ -8475,6 +8484,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let rects: &[(String, Rect)] = zoom_rects
                 .as_ref()
                 .map_or(layout_rects.as_slice(), |entries| &entries[..]);
+            app.observe_chat_geometry(rects);
             let chat_pane = app.presented_chat().map(|pane| pane.id.clone());
             let chat_frame = rects
                 .iter()
@@ -10510,6 +10520,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.sidebar_resize_hover = false;
             }
             let resized_rects = (input_size != size).then(|| app.rects(input_size));
+            if let Some(rects) = &resized_rects {
+                app.observe_chat_geometry(rects);
+            }
             let input_rects = resized_rects.as_deref().unwrap_or(rects);
             if !PhysicalInputTurn::ready(&fds[0]) {
                 let parts = if last_input.elapsed() > Duration::from_millis(50) {

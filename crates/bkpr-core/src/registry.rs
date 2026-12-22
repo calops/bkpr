@@ -1773,7 +1773,7 @@ impl Registry {
                     if let Some(result) = self.close_graphical(&pane_id, support)? {
                         return Ok(Payload::Control(result));
                     }
-                    if let Some(result) = self.close_chat(&pane_id, author)? {
+                    if let Some(result) = self.close_chat(&pane_id, support, author)? {
                         return Ok(Payload::Control(result));
                     }
                 }
@@ -3891,6 +3891,9 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
         "recovery records cannot contain graphical registrations"
     );
     validate_record(&record)?;
+    if bytes.len() as u64 > MAX_RECORD {
+        check_record_size(&record)?;
+    }
     if predates_chat {
         persist(root, &record)?;
     }

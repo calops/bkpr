@@ -1,5 +1,5 @@
 use super::{
-    checked_payload_response, checked_response, request_client_stream, request_stream,
+    checked_payload_response, checked_response, request_client_stream, request_stream_using,
     validate_response,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -444,7 +444,7 @@ impl Endpoint {
                         &mut stream, authority, &operation, self.codec(),
                     ).await,
                     None => super::request_async(
-                        &mut stream, &Request::new(operation), wire::MAX_RESPONSE,
+                        &mut stream, &Request::new(operation), self.codec(), wire::MAX_RESPONSE,
                     ).await,
                 }?;
                 checked_payload_response(response)
@@ -540,7 +540,11 @@ impl Endpoint {
                 Some(authority) => {
                     request_client_stream(&mut stream, authority, &operation, self.codec(), admit)?
                 }
-                None if admit() => Some(request_stream(&mut stream, &Request::new(operation))?),
+                None if admit() => Some(request_stream_using(
+                    &mut stream,
+                    &Request::new(operation),
+                    self.codec(),
+                )?),
                 None => None,
             };
             response.map(checked_payload_response).transpose()
@@ -712,7 +716,10 @@ impl RegisteredClient {
                         let mut probe = tokio::net::UnixStream::connect(socket).await
                             .with_context(|| format!("connecting to {}", socket.display()))?;
                         let response = super::request_async(
-                            &mut probe, &Request::new(Operation::SessionInfo), wire::MAX_RESPONSE,
+                            &mut probe,
+                            &Request::new(Operation::SessionInfo),
+                            wire::Codec::new(),
+                            wire::MAX_RESPONSE,
                         ).await?;
                         let expected: SessionReply = serde_json::from_value(checked_response(response)?)
                             .context("decoding server session identity")?;
@@ -725,6 +732,7 @@ impl RegisteredClient {
                                 daemon_id: expected.session.daemon_id.clone(),
                                 session_instance_id: expected.session.session_instance_id.clone(),
                             }),
+                            wire::Codec::new(),
                             MAX_LIFETIME_PAYLOAD,
                         ).await?;
                         Self::from_registration(
@@ -1479,6 +1487,35 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             assert!(matches!(listener.accept(), Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock));
+        }
+    }
+
+    #[test]
+    fn unregistered_requests_keep_the_selected_reply_support() {
+        for asynchronous in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("admin.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let frame =
+                    wire::read_frame(&mut stream, wire::Kind::Request, wire::MAX_REQUEST).unwrap();
+                let (_, support) =
+                    wire::decode_request_with_reply_support(&frame, &mut |_| Ok(())).unwrap();
+                stream.write_all(&response(serde_json::json!({}))).unwrap();
+                support
+            });
+            let endpoint = Endpoint::admin(&socket).with_chat_panes();
+            if asynchronous {
+                endpoint
+                    .checked_cancellable(Operation::Inspect, &CancellationToken::new())
+                    .unwrap();
+            } else {
+                endpoint.checked(Operation::Inspect).unwrap();
+            }
+            let support = server.join().unwrap();
+            assert!(support.chat_panes, "asynchronous: {asynchronous}");
+            assert!(!support.graphical_panes);
         }
     }
 

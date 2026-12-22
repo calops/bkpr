@@ -554,6 +554,8 @@ pub(super) struct Chat {
     lines_changed: bool,
     catalog_error: Option<String>,
     workspace: Option<String>,
+    /// Content rows of the composed pane, once known.
+    rows: Option<u16>,
     active: Option<Active>,
     recent_history: VecDeque<(ChannelId, History)>,
     selected: HashMap<String, ChannelId>,
@@ -1276,8 +1278,29 @@ impl Chat {
             .map_or(!channel.direct, |thread| !thread.archived)
     }
 
-    fn writable(&self, read_only: bool) -> bool {
+    fn may_write(&self, read_only: bool) -> bool {
         !read_only && self.summary().is_some_and(Self::can_write)
+    }
+
+    /// The current channel takes text here, and its composer is on screen.
+    fn writable(&self, read_only: bool) -> bool {
+        self.may_write(read_only) && self.composer_fits()
+    }
+
+    /// Record the height that the next frame gives this chat.
+    pub(super) fn observe_rows(&mut self, rows: u16) {
+        self.rows = Some(rows);
+    }
+
+    /// A notified message is still being loaded into the current channel.
+    pub(super) fn jumping(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| matches!(active.history.load, Some(Load::Jump { .. })))
+            || self.pending.values().any(|kind| {
+                matches!(kind, JobKind::History { epoch, load: Load::Jump { .. } }
+                    if *epoch == self.epoch)
+            })
     }
 
     fn draft(&mut self) -> Option<&mut Draft> {
@@ -1627,7 +1650,9 @@ impl Chat {
                 .path_prompt
                 .as_ref()
                 .is_some_and(|(target, form)| form.can_submit(target.editable(read_only))),
-            ChatAction::Retry => self.writable(read_only) && matches!(send, Some(Send::Unknown(_))),
+            ChatAction::Retry => {
+                self.may_write(read_only) && matches!(send, Some(Send::Unknown(_)))
+            }
             ChatAction::Send => {
                 self.can_target_draft(read_only)
                     && !self.completing()
@@ -3161,6 +3186,18 @@ impl Chat {
 impl History {
     fn latest(&self) -> u64 {
         self.entries.back().map_or(0, view::Entry::sequence)
+    }
+
+    /// The view isn't following the live tail.
+    fn behind(&self, unread: u64) -> bool {
+        self.anchor.is_some() || unread > 0 && self.loaded
+    }
+
+    /// Posts newer than the ones the reader has seen.
+    fn unread(&self, summary: &ChannelSummary) -> u64 {
+        summary
+            .last_sequence
+            .saturating_sub(self.paused_at.unwrap_or_else(|| self.latest()))
     }
 
     fn apply(&mut self, load: Load, messages: Vec<view::Entry>, older: bool) {
