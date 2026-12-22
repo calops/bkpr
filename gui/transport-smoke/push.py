@@ -540,6 +540,11 @@ def verify_markdown(lab, host, receipt):
         return title.get("text")
 
     background(lab)
+    # Only the UnifiedPush receiver may start the process that renders this alert.
+    lab.shell("end the cached Bkpr process", "am", "kill", PACKAGE)
+    wait_for(lambda: PACKAGE not in lab.shell("list Android processes", "ps", "-A", "-o", "NAME").split(),
+             "Android kept the cached Bkpr process")
+    result["cold_receiver"] = True
     row = deliver(MARKDOWN, READABLE)
     for _ in range(2):
         png = lab.screenshot()[0]
@@ -634,7 +639,7 @@ def accept(args, lab, owned, root, ca, receipt):
     lab.launch()
     open_settings(lab)
     reveal_pairing(lab)
-    tap_foreground(lab, "View paired devices")
+    tap_foreground(lab, "View paired devices", beside="Pair notifications")
     reveal_pairing(lab)
     row = foreground_control(lab, "active", save="bkpr-revoke-exact-destination")
     _, screen, _ = lab.screenshot()
@@ -644,6 +649,7 @@ def accept(args, lab, owned, root, ca, receipt):
     # The trailing icon is centered in its 36px button inside the panel's 10px padding.
     center = round(screen.width / 2 + (width / 2 - gutter - 10 - 18) * scale)
     lab.tap({"label": "Revoke exact destination", "tap": (center, row["tap"][1])})
+    reveal_pairing(lab)
     tap_foreground(lab, "Confirm revoke", save="bkpr-confirm-revoke")
     revoked = wait_for(lambda: next((row for row in host.push("list")["destinations"]
                                     if row["destination_id"] == active["destination_id"]

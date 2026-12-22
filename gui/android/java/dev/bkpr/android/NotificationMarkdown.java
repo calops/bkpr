@@ -15,12 +15,16 @@ import org.commonmark.node.StrongEmphasis;
 import org.commonmark.node.Text;
 import org.commonmark.parser.IncludeSourceSpans;
 import org.commonmark.parser.Parser;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -68,6 +72,8 @@ final class NotificationMarkdown {
     /** Replaces a destination cut before its end; it is never shown or opened. */
     private static final String LINK_END = "](#)";
     private static final Pattern CUT_DESTINATION = Pattern.compile("\\]\\((?:[^()]|\\([^()]*\\)?)*+$");
+    private static final Pattern CUT_IMAGE = Pattern.compile("!\\[[^\\]]*+$");
+    private static final Pattern CUT_AUTOLINK = Pattern.compile("<((?:https?|mailto):[^\\s`]*+)$");
     private static final Pattern DANGLING_OPENER = Pattern.compile("\\s*(?:(?<!\\S)[*_~`]+)?\\s*$");
     private static final Pattern LEADING_BLOCK = Pattern.compile("^(?:(?:>|#{1,6}|-{3,}|\\*{3,}|_{3,})\\s+)++");
     private static final Pattern MARKER = Pattern.compile("(?<!\\S)(?:(?<heading>#{2,6})"
@@ -76,8 +82,16 @@ final class NotificationMarkdown {
     private static final Pattern TABLE_RULE = Pattern.compile("\\|(?:\\s*:?-+:?\\s*\\|)++");
     private static final Pattern TABLE_ROW = Pattern.compile("\\|\\s*\\|");
     /** A flattened multi-line fence keeps a space before its closing run; inline code need not. */
-    private static final Pattern FENCE_WITH_INFO = Pattern.compile("(`{3,})[^\\s`]+\\s+(\\S.*)\\s\\1");
-    private static final Pattern HTML_TAG = Pattern.compile("^</?([A-Za-z][A-Za-z0-9]*)");
+    private static final Pattern FENCE_WITH_INFO = Pattern.compile("(`{3,})([^\\s`]+)\\s+(\\S.*)\\s\\1");
+    /** Common info words; any other first word stays visible, since it may be the command itself. */
+    private static final Set<String> LANGUAGES = new HashSet<>(Arrays.asList("bash", "c", "console", "cpp",
+            "cs", "csharp", "css", "csv", "diff", "dockerfile", "fish", "go", "graphql", "groovy", "html",
+            "ini", "java", "javascript", "js", "json", "json5", "jsonc", "jsx", "kotlin", "kt", "log", "lua",
+            "makefile", "markdown", "md", "mermaid", "nix", "patch", "php", "plaintext", "powershell",
+            "proto", "py", "python", "rb", "rs", "ruby", "rust", "scss", "sh", "shell", "slint", "sql",
+            "svg", "swift", "text", "toml", "ts", "tsx", "txt", "typescript", "xml", "yaml", "yml", "zig",
+            "zsh"));
+    private static final Pattern HTML_TAG = Pattern.compile("^<(/?)([A-Za-z][A-Za-z0-9]*)");
     /** Lowercase only, so generic parameters such as {@code Vec<U>} stay visible. */
     private static final Set<String> INLINE_TAGS = new HashSet<>(Arrays.asList("a", "b", "code", "del", "em",
             "i", "ins", "kbd", "mark", "s", "small", "span", "strong", "sub", "sup", "u"));
@@ -112,17 +126,32 @@ final class NotificationMarkdown {
 
     private static Renderer render(String source) {
         String body = LEADING_BLOCK.matcher(source).replaceFirst("");
-        Matcher rule = TABLE_RULE.matcher(body);
+        int fullLength = body.length();
         boolean rows = false;
+        Matcher rule = TABLE_RULE.matcher(body);
         if (rule.find()) {
-            int columns = pipes(rule.group()) - 1;
-            body = rule.replaceAll("");
-            if (body.startsWith("|")) body = body.substring(1);
-            if (body.endsWith("|")) body = body.substring(0, body.length() - 1);
-            rows = hasFullRows(body, columns);
+            Syntax syntax = new Syntax(PARSER.parse(body));
+            StringBuilder kept = new StringBuilder();
+            int columns = 0;
+            int copied = 0;
+            do {
+                if (syntax.inCode(rule.start())) continue;
+                if (columns == 0) columns = pipes(rule.group()) - 1;
+                kept.append(body, copied, rule.start());
+                copied = rule.end();
+                if (copied < body.length() && body.charAt(copied) == ' ') copied++;
+            } while (rule.find());
+            if (columns > 0) {
+                body = kept.append(body, copied, body.length()).toString().trim();
+                if (body.startsWith("|")) body = body.substring(1).trim();
+                if (body.endsWith("|")) body = body.substring(0, body.length() - 1).trim();
+                rows = hasFullRows(body, columns);
+            }
         }
-        Renderer renderer = new Renderer(body, rows, body.startsWith("* "));
-        PARSER.parse(body).accept(renderer);
+        Node document = PARSER.parse(body);
+        Renderer renderer = new Renderer(body, rows, body.startsWith("* "), new Syntax(document).pairedTags);
+        renderer.hidden = fullLength - body.length();
+        document.accept(renderer);
         return renderer;
     }
 
@@ -154,8 +183,9 @@ final class NotificationMarkdown {
         for (int index = 0; index < CLOSERS.length && closed < MAX_CLOSED; ) {
             String closer = CLOSERS[index];
             if (mayBeOpen(body, closer, cut)) {
-                String candidate = closer.equals(LINK_END)
-                        ? CUT_DESTINATION.matcher(body).replaceFirst(LINK_END)
+                Matcher destination = CUT_DESTINATION.matcher(body);
+                String candidate = closer.equals(LINK_END) && destination.find()
+                        ? destination.replaceFirst(LINK_END)
                         : body + (closer.equals(FENCE) ? " " : "") + closer;
                 Renderer rendered = render(candidate + tail);
                 int visible = rendered.sourceLength();
@@ -170,22 +200,60 @@ final class NotificationMarkdown {
             }
             index++;
         }
+        if (cut) body = CUT_AUTOLINK.matcher(body).replaceFirst("$1");
         return body + tail;
     }
 
     private static boolean mayBeOpen(String body, String closer, boolean cut) {
-        if (closer.equals(LINK_END)) return cut && CUT_DESTINATION.matcher(body).find();
+        if (closer.equals(LINK_END)) {
+            return cut && (CUT_DESTINATION.matcher(body).find() || CUT_IMAGE.matcher(body).find());
+        }
         int opener = body.lastIndexOf(closer);
         if (opener < 0) return false;
         int next = opener + closer.length();
         switch (closer) {
             // Elsewhere in an uncut body, a lone fence is more likely being mentioned than left open.
             case FENCE: return cut || opener == 0;
-            // Emphasis starts on a word, code or link; **/*.md is a glob.
+            // Emphasis starts on a word, code or link. Before other symbols it must also start a
+            // word itself: **/*.md is a glob and __("text") is a call.
             case "**": case "__": case "~~":
-                return cut && next < body.length() && (Character.isLetterOrDigit(body.codePointAt(next))
-                        || "`[*_".indexOf(body.charAt(next)) >= 0);
+                if (!cut || next == body.length()) return false;
+                if (Character.isLetterOrDigit(body.codePointAt(next)) || "`[*_".indexOf(body.charAt(next)) >= 0) {
+                    return true;
+                }
+                return !closer.equals("__") && " /.".indexOf(body.charAt(next)) < 0
+                        && (opener == 0 || body.charAt(opener - 1) == ' ');
             default: return cut;
+        }
+    }
+
+    /** Code ranges and matched HTML tags, which decide whether lookalike syntax is content. */
+    private static final class Syntax extends AbstractVisitor {
+        final Set<Node> pairedTags = new HashSet<>();
+        private final List<SourceSpan> code = new ArrayList<>();
+        private final Map<String, Deque<Node>> openTags = new HashMap<>();
+
+        Syntax(Node document) { document.accept(this); }
+
+        boolean inCode(int index) {
+            for (SourceSpan span : code) {
+                if (index >= span.getInputIndex() && index < span.getInputIndex() + span.getLength()) return true;
+            }
+            return false;
+        }
+
+        @Override public void visit(Code node) { code.addAll(node.getSourceSpans()); }
+
+        @Override public void visit(HtmlInline node) {
+            Matcher tag = HTML_TAG.matcher(node.getLiteral());
+            if (!tag.find()) return;
+            Deque<Node> open = openTags.computeIfAbsent(tag.group(2), name -> new ArrayDeque<>());
+            if (tag.group(1).isEmpty()) {
+                open.push(node);
+            } else if (!open.isEmpty()) {
+                pairedTags.add(open.pop());
+                pairedTags.add(node);
+            }
         }
     }
 
@@ -195,17 +263,24 @@ final class NotificationMarkdown {
         private final String source;
         private final boolean rows;
         private final boolean starList;
+        private final Set<Node> pairedTags;
+        /** Source characters dropped by the table projection. */
+        private int hidden;
         private int labelLength;
 
-        Renderer(String source, boolean rows, boolean starList) {
+        Renderer(String source, boolean rows, boolean starList, Set<Node> pairedTags) {
             this.source = source;
             this.rows = rows;
             this.starList = starList;
+            this.pairedTags = pairedTags;
         }
 
         @Override public void visit(Text node) {
             String prose = node.getLiteral();
-            if (rows) prose = TABLE_ROW.matcher(prose).replaceAll("·");
+            if (rows) {
+                prose = TABLE_ROW.matcher(prose).replaceAll("·");
+                hidden += node.getLiteral().length() - prose.length();
+            }
             // Let the lookbehind see what precedes this node, so `a`- is not a list marker.
             String before = out.lastCharacter();
             String text = before + prose;
@@ -236,7 +311,8 @@ final class NotificationMarkdown {
             SourceSpan span = node.getSourceSpans().get(0);
             Matcher fence = FENCE_WITH_INFO.matcher(
                     source.substring(span.getInputIndex(), span.getInputIndex() + span.getLength()));
-            String literal = fence.matches() ? fence.group(2) : node.getLiteral();
+            boolean hasInfo = fence.matches() && LANGUAGES.contains(fence.group(2).toLowerCase(Locale.ROOT));
+            String literal = hasInfo ? fence.group(3) : node.getLiteral();
             int from = out.length();
             out.append(literal);
             style(from, Style.MONOSPACE);
@@ -261,7 +337,7 @@ final class NotificationMarkdown {
         }
 
         @Override public void visit(Image node) {
-            Renderer alt = new Renderer(source, false, false);
+            Renderer alt = new Renderer(source, false, false, pairedTags);
             alt.visitChildren(node);
             label(alt.out.length() == 0 ? "[image" : "[image: ");
             out.append(alt.out.toString());
@@ -272,11 +348,11 @@ final class NotificationMarkdown {
             String literal = node.getLiteral();
             if (literal.startsWith("<!--")) return;
             Matcher tag = HTML_TAG.matcher(literal);
-            String name = tag.find() ? tag.group(1) : "";
+            String name = tag.find() ? tag.group(2) : "";
             if (name.equals("img")) label("[image]");
             else if (name.equals("br") || name.equals("hr")) out.append(" ");
             // An unpaired tag is more likely a placeholder such as <a> than markup.
-            else if (!source.contains("<" + name) || !source.contains("</" + name + ">")) out.append(literal);
+            else if (!pairedTags.contains(node)) out.append(literal);
             else if (BREAKING_TAGS.contains(name)) out.append(" ");
             else if (!INLINE_TAGS.contains(name)) out.append(literal);
         }
@@ -287,7 +363,8 @@ final class NotificationMarkdown {
             labelLength += text.length();
         }
 
-        int sourceLength() { return out.length() - labelLength; }
+        /** Visible length with placeholders and table projection undone, so parses are comparable. */
+        int sourceLength() { return out.length() - labelLength + hidden; }
 
         private void styled(Node node, Style style) {
             int from = out.length();

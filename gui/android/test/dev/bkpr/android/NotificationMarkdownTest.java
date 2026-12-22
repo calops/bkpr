@@ -57,6 +57,10 @@ public final class NotificationMarkdownTest {
                 "MONOSPACE:a");
         // An empty cell and a flattened row break look alike; keep the pipes when rows do not add up.
         expect("| a | | b | |---|---|---| | 1 | | 3 |", "a | | b | | 1 | | 3");
+        // Table syntax inside code is content.
+        expect("Use `|---|` as the separator", "Use |---| as the separator", "MONOSPACE:|---|");
+        expect("| a | b | |---|---| | `|-|` | c |", "a | b · |-| | c", "MONOSPACE:|-|");
+        expect("``` | a | |---| | 1…", "| a | |---| | 1…", "MONOSPACE:| a | |---| | 1");
     }
 
     private static void fences() {
@@ -65,6 +69,8 @@ public final class NotificationMarkdownTest {
         expect("Use ```a b``` inline", "Use a b inline", "MONOSPACE:a b");
         expect("Use ``` to open a fence", "Use ``` to open a fence");
         expect("Use ```rust to start one", "Use ```rust to start one");
+        // Only a language name is dropped; anything else may be the command itself.
+        expect("foo ```cargo test ```", "foo cargo test", "MONOSPACE:cargo test");
         expect("```sh cargo test", "cargo test", "MONOSPACE:cargo test");
     }
 
@@ -82,6 +88,9 @@ public final class NotificationMarkdownTest {
     private static void inertMarkup() {
         expect("a<br>b <b>bold</b> <!-- hidden --> <script>x</script>", "a b bold <script>x</script>");
         expect("Set <a> to <p> or </b>", "Set <a> to <p> or </b>");
+        expect("Replace <b> in `x </b>` now", "Replace <b> in x </b> now", "MONOSPACE:x </b>");
+        expect("The </b> closes; <blockquote>x</blockquote>", "The </b> closes; x");
+        expect("</i> then <i>x</i>", "</i> then x");
         expect("Vec<String> or Vec<U> stays", "Vec<String> or Vec<U> stays");
         // Entities decode after the first sanitization pass, so they need their own.
         expect("a&#x202e;b&#27;[31mc&#10;&#8232;&nbsp;d&zwj;", "ab[31mc d");
@@ -102,6 +111,16 @@ public final class NotificationMarkdownTest {
         expect("See [d](https://x.y \"tit…", "See d…");
         expect("Compare a](b and `f[0](x…", "Compare a](b and f[0](x…", "MONOSPACE:f[0](x");
         expect("See ![x](a…", "See [image: x]…");
+        expect("See ![Sha…", "See [image: Sha]…");
+        expect("See ![…", "See [image]…");
+        expect("Visit <https://exam…", "Visit https://exam…");
+        expect("Visit `<https://exam…", "Visit <https://exam…", "MONOSPACE:<https://exam");
+        // An open bracket alone is as likely an index or a list as a link label.
+        expect("x = [1, 2…", "x = [1, 2…");
+        expect("Fix **✅ done te…", "Fix ✅ done te…", "BOLD:✅ done te");
+        expect("Fix **#331 te…", "Fix #331 te…", "BOLD:#331 te");
+        expect("Fix **(see te…", "Fix (see te…", "BOLD:(see te");
+        expect("Call __(\"text…", "Call __(\"text…");
         expect("All *.rs files and _private te…", "All *.rs files and _private te…");
         expect("All **/x and 3 * 4*5 te…", "All **/x and 3 * 4*5 te…");
         expect("Call foo(bar and 2 * 3…", "Call foo(bar and 2 * 3…");

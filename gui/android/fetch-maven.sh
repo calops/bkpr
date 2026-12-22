@@ -6,8 +6,8 @@ cache=$1
 pattern=${2:-*}
 lock="$(dirname -- "$0")/unifiedpush-maven.lock"
 mkdir -p "$cache"
-partial=$(mktemp "$cache/.download.XXXXXXXX")
-trap 'rm -f -- "$partial"' EXIT
+partial=
+trap '[[ -z $partial ]] || rm -f -- "$partial"' EXIT
 while read -r sha path; do
     [[ $sha && $sha != \#* && $path == $pattern ]] || continue
     case "$path" in
@@ -16,10 +16,12 @@ while read -r sha path; do
     esac
     file=${path##*/}
     if [[ ! -f $cache/$file ]] || ! printf '%s  %s\n' "$sha" "$cache/$file" | sha256sum --status -c; then
+        # Builds may share a cold cache: publish only a private, verified file, by rename.
+        partial=$(mktemp "$cache/.download.XXXXXXXX")
         curl --fail --silent --show-error --proto '=https' --retry 3 --retry-max-time 90 \
             --output "$partial" "$url"
         printf '%s  %s\n' "$sha" "$partial" | sha256sum --quiet -c
-        cp -- "$partial" "$cache/$file.new"
-        mv -f -- "$cache/$file.new" "$cache/$file"
+        mv -f -- "$partial" "$cache/$file"
+        partial=
     fi
 done < "$lock"
