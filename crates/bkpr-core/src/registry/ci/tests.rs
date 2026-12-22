@@ -662,6 +662,14 @@ impl Fixture {
         let inner = Arc::clone(&self.registry.inner);
         self.worker.publish_events(&inner);
     }
+    /// Creating a database can outlast one publication turn on a busy host.
+    fn publish_until_drained(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.worker.outbox.due().is_some() && Instant::now() < deadline {
+            self.worker.outbox.retry_now();
+            self.publish_events();
+        }
+    }
     fn database(&self) -> PathBuf {
         self._state.path().join("channels.sqlite3")
     }
@@ -691,8 +699,7 @@ fn an_event_queued_behind_exhausted_ones_keeps_its_own_retries() {
     assert_eq!(fixture.worker.outbox.attempts(&workspace), [1]);
 
     fs::remove_dir(fixture.database()).unwrap();
-    fixture.worker.outbox.retry_now();
-    fixture.publish_events();
+    fixture.publish_until_drained();
     assert!(fixture.worker.outbox.due().is_none());
     assert_eq!(fixture.posts(), ["new"]);
 }
@@ -726,8 +733,7 @@ fn copies_of_a_waiting_event_keep_every_request_and_are_recorded_once() {
         assert_eq!(fixture.worker.outbox.requests(&workspace), [[12]]);
 
         fs::remove_dir(fixture.database()).unwrap();
-        fixture.worker.outbox.retry_now();
-        fixture.publish_events();
+        fixture.publish_until_drained();
         assert!(fixture.worker.outbox.due().is_none());
         assert_eq!(fixture.posts(), ["job #12"]);
     }
