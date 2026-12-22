@@ -1,6 +1,6 @@
 use super::{Budget, generated::native_wire as g};
 use crate::*;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use planus::{Builder, UnionOffset};
 
 use super::agents::{read_agent_request, write_agent_request};
@@ -1283,6 +1283,7 @@ fn write_graphical_placement(
     let runtime = write_text(builder, &value.session_instance_id, budget)?;
     let workspace = write_text(builder, &value.workspace_id, budget)?;
     let window = write_text(builder, &value.window_id, budget)?;
+    check_new_window(value)?;
     let split = value
         .split
         .as_ref()
@@ -1305,7 +1306,7 @@ fn read_graphical_placement(
     depth: usize,
 ) -> Result<GraphicalPlacement> {
     budget.node(depth)?;
-    Ok(GraphicalPlacement {
+    let placement = GraphicalPlacement {
         session_instance_id: read_text(value.session_instance_id()?, budget)?,
         workspace_id: read_text(value.workspace_id()?, budget)?,
         window_id: read_text(value.window_id()?, budget)?,
@@ -1315,7 +1316,19 @@ fn read_graphical_placement(
             .map(|split| read_leaf_split(split, budget, depth + 1))
             .transpose()?,
         new_window: value.new_window()?,
-    })
+    };
+    check_new_window(&placement)?;
+    Ok(placement)
+}
+
+/// Older receivers ignore `new_window`, so it can't accompany a placement they
+/// would act on.
+fn check_new_window(value: &GraphicalPlacement) -> Result<()> {
+    ensure!(
+        !value.new_window || value.window_id.is_empty() && value.split.is_none(),
+        "a new window takes neither window_id nor split"
+    );
+    Ok(())
 }
 
 fn write_leaf_split(

@@ -1497,10 +1497,13 @@ impl Coordinator {
                 Ok(Admission::Active(active)) => {
                     let Active {
                         validated,
-                        registry,
+                        mut registry,
                         registry_pump,
                         input,
                     } = *active;
+                    if self.options.read_only {
+                        crate::local_chat::project(&mut registry);
+                    }
                     let Validated { owner, defaults } = validated;
                     let initialized = self
                         .jobs

@@ -791,7 +791,6 @@ impl App {
                                 selection: navigate.then_some(selection),
                             },
                             navigate.then_some(ManagementIntent {
-                                opens_chat: false,
                                 closing_in: None,
                                 jump: None,
                                 epoch: self.selection_epoch,

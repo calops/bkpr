@@ -354,9 +354,33 @@ fn spawn_layout(
     }
 }
 
+/// The daemon confirmed that it predates chat panes.
+#[derive(Debug)]
+pub(crate) struct ChatUnsupported;
+impl std::fmt::Display for ChatUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the running bkprd has no chat panes")
+    }
+}
+impl std::error::Error for ChatUnsupported {}
+
+/// Explain a failed chat request only when the daemon proves the cause.
+fn chat_failure(socket: &Endpoint, error: anyhow::Error) -> anyhow::Error {
+    match socket.checked(Operation::SessionInfo) {
+        Ok(info) if info["supports_chat_panes"] != true => error.context(ChatUnsupported),
+        _ => error,
+    }
+}
+
 fn single(socket: &Endpoint, operation: Operation) -> Result<Completion> {
     let expected = operation.clone();
-    let result = request(socket, operation, "operation")?;
+    let result = request(socket, operation, "operation").map_err(|error| {
+        if matches!(expected, Operation::ChatOpen { .. }) {
+            chat_failure(socket, error)
+        } else {
+            error
+        }
+    })?;
     let registry = &result.registry;
     if let Operation::GraphicalAttach {
         spec: GraphicalAttachSpec { placement, .. },

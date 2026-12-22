@@ -108,6 +108,20 @@ fn add_channel(app: &mut App) {
     )]));
 }
 
+fn paint_chat(app: &mut App, size: Size) -> Rect {
+    let rect = app.chat_rect(size).unwrap();
+    app.chat.paint(
+        rect,
+        size,
+        &Theme::default(),
+        false,
+        false,
+        true,
+        [ColorSource::Default; 3],
+    );
+    rect
+}
+
 fn draft(app: &App) -> String {
     chat::tests::draft_text_and_error(&app.chat).0.to_owned()
 }
@@ -169,16 +183,7 @@ fn clicking_a_chat_beside_a_terminal_focuses_it() {
     let (mut app, capture) = fixture();
     let mut pointer = chat_beside_terminals(&mut app);
     add_channel(&mut app);
-    let rect = app.chat_rect(pointer.size).unwrap();
-    app.chat.paint(
-        rect,
-        pointer.size,
-        &Theme::default(),
-        false,
-        false,
-        true,
-        [ColorSource::Default; 3],
-    );
+    let rect = paint_chat(&mut app, pointer.size);
     pointer.hits = Scene {
         size: pointer.size,
         surfaces: vec![Surface {
@@ -333,18 +338,50 @@ fn removing_the_focused_chat_closes_it_and_its_key_reopens_it() {
     assert!(app.chat_active());
 }
 
-#[test]
-fn a_refused_chat_on_an_older_daemon_suggests_restarting_it() {
+/// Refuse to open the chat, then report the daemon's capabilities.
+fn refused_chat(capabilities: serde_json::Value) -> String {
     let (mut app, _capture) = fixture();
     chat_layout(&mut app);
     app.registry.chat_panes.clear();
     app.registry.workspaces[0].windows.remove(0);
-    app.socket = Endpoint::unmanaged(Path::new("/nonexistent/bkpr-chat.sock"));
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("chat.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    app.socket = Endpoint::unmanaged(&socket);
+    let server = std::thread::spawn(move || {
+        for result in [None, Some(capabilities)] {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_resize_request(&mut stream);
+            transport::test_wire::write_response(
+                &mut stream,
+                &Response {
+                    version: PROTOCOL_VERSION,
+                    ok: result.is_some(),
+                    error: result.is_none().then(|| "refused".into()),
+                    result: result.map(Into::into),
+                    failure: None,
+                },
+            )
+            .unwrap();
+        }
+    });
     app.open_chat("resize".into(), None).unwrap();
     wait_background(&mut app, "manage:workspace:resize");
+    server.join().unwrap();
     let store = app.diagnostics.lock().unwrap();
-    let incident = store.get(store.latest().unwrap()).unwrap();
-    assert!(incident.summary.contains("bkpr daemon restart"));
+    store
+        .get(store.latest().unwrap())
+        .unwrap()
+        .summary
+        .to_string()
+}
+
+#[test]
+fn only_a_daemon_without_chat_panes_gets_the_restart_hint() {
+    let old = refused_chat(serde_json::json!({ "supports_graphical_panes": true }));
+    assert!(old.contains("bkpr daemon restart"), "{old}");
+    let current = refused_chat(serde_json::json!({ "supports_chat_panes": true }));
+    assert!(!current.contains("restart"), "{current}");
 }
 
 #[test]
@@ -384,12 +421,93 @@ fn a_focused_chat_launches_where_its_workspace_works() {
 }
 
 #[test]
-fn a_read_only_client_is_told_it_cannot_reopen_the_chat() {
+fn a_read_only_client_keeps_reading_a_chat_that_others_close_and_reopen() {
     let (mut app, _capture) = fixture();
     chat_layout(&mut app);
-    app.registry.chat_panes.clear();
-    app.registry.workspaces[0].windows.remove(0);
     app.options.read_only = true;
-    app.open_chat("resize".into(), None).unwrap();
-    assert!(app.management.is_empty());
+    app.switch_window("chat-window".into());
+    let open = app.registry.clone();
+    let mut closed = open.clone();
+    closed.revision += 1;
+    closed.chat_panes.clear();
+    closed.workspaces[0].windows.remove(0);
+    let update = |app: &mut App, registry| {
+        app.apply_registry_update(
+            RegistryUpdate {
+                registry,
+                gui_selection: None,
+            },
+            true,
+        );
+    };
+
+    update(&mut app, closed);
+    assert!(app.chat_active(), "the reader lost its chat");
+    assert_eq!(app.chat.workspace(), Some("resize"));
+    app.focus("focused-pane".into());
+    app.switch_window("resize-window".into());
+    physical_keys(&mut app, b"\x02c").unwrap();
+    assert!(app.chat_active(), "the closed chat can still be read");
+    assert!(app.management.is_empty(), "reading changed the workspace");
+
+    let mut reopened = open;
+    reopened.revision = app.registry.revision + 1;
+    update(&mut app, reopened);
+    assert_eq!(app.state.focused.as_deref(), Some("chat"));
+    assert!(app.chat_active());
+    assert_eq!(
+        app.registry
+            .chat_panes
+            .iter()
+            .filter(|pane| pane.workspace_id == "resize")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_chat_without_room_on_screen_takes_no_input() {
+    let (mut app, capture) = fixture();
+    chat_beside_terminals(&mut app);
+    add_channel(&mut app);
+    app.focus("chat".into());
+    let tiny = Size {
+        cols: 4,
+        rows: 3,
+        ..size()
+    };
+    assert!(!app.rects(tiny).iter().any(|(id, _)| id == "chat"));
+    physical_keys(&mut app, b"seen").unwrap();
+    app.key(key("KeyX"), &mut Vec::new(), tiny, &[]).unwrap();
+    assert!(!app.chat_active());
+    assert_eq!(app.state.focused.as_deref(), Some("chat"));
+    assert_no_application_input(&capture);
+
+    app.observe_chat_geometry(size());
+    assert!(app.chat_active());
+    assert_eq!(draft(&app), "seen", "an invisible composer took the key");
+}
+
+#[test]
+fn escape_leaves_a_zoomed_chat_that_offers_an_invitation() {
+    use bkpr_protocol::channels::MembershipMode;
+    let (mut app, _capture) = fixture();
+    let pointer = chat_beside_terminals(&mut app);
+    add_channel(&mut app);
+    let mut summary = app
+        .chat
+        .channel("resize", &bkpr_protocol::channels::ChannelId("desk".into()))
+        .unwrap()
+        .clone();
+    summary.membership = MembershipMode::Explicit;
+    app.chat
+        .replace_catalog(HashMap::from([(summary.id.clone(), summary)]));
+    app.chat.set_roles_enabled(true);
+    app.focus("chat".into());
+    app.toggle_zoom().unwrap();
+    paint_chat(&mut app, pointer.size);
+    assert_eq!(app.guide_context(), crate::keyguide::Context::ChatInvite);
+    app.key(key("Escape"), &mut Vec::new(), pointer.size, &[])
+        .unwrap();
+    assert!(!app.state.zoomed());
 }

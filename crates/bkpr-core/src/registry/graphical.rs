@@ -1100,6 +1100,9 @@ impl Serialize for DurableChats<'_> {
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         let registry = &self.0.registry;
+        if registry.graphical_panes.is_empty() {
+            return registry.chat_panes.serialize(serializer);
+        }
         serializer.collect_seq(registry.chat_panes.iter().filter(|pane| {
             registry
                 .workspaces

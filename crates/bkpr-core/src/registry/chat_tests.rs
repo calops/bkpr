@@ -448,3 +448,67 @@ fn opening_a_chat_that_was_just_reopened_elsewhere_leaves_it_there() {
     });
     assert_eq!(json!(chats.windows()), placed);
 }
+
+#[test]
+fn a_nearly_full_older_record_still_opens_with_its_chats() {
+    let root = private_tempdir();
+    let registry = Registry::open(root.path()).unwrap();
+    create(&registry, "first");
+    let path = root.path().join("registry.json");
+    drop(registry);
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old["version"] = json!(4);
+    before_chat(&mut old);
+    let workspace = |index: usize, name: String| {
+        let windows: Vec<_> = (0..8)
+            .map(|window| {
+                json!({
+                    "id": Uuid::new_v4().to_string(),
+                    "name": format!("Window {window}"),
+                    "revision": 1,
+                    "layout": null,
+                })
+            })
+            .collect();
+        json!({
+            "id": Uuid::new_v4().to_string(),
+            "name": format!("{index}{name}"),
+            "revision": 1,
+            "windows": windows,
+        })
+    };
+    let count = 4000;
+    old["registry"]["workspaces"] = (0..count)
+        .map(|index| workspace(index, String::new()))
+        .collect();
+    // Spend what is left of the old limit on workspace names.
+    let spare = MAX_RECORD as usize - serde_json::to_vec(&old).unwrap().len();
+    let workspaces = old["registry"]["workspaces"].as_array_mut().unwrap();
+    for (index, entry) in workspaces.iter_mut().enumerate() {
+        let padding = spare / count + usize::from(index < spare % count);
+        entry["name"] = json!(format!("{index}{}", "x".repeat(padding)));
+    }
+    let bytes = serde_json::to_vec(&old).unwrap();
+    assert_eq!(bytes.len() as u64, MAX_RECORD);
+    fs::write(&path, bytes).unwrap();
+
+    let registry = Registry::open(root.path()).unwrap();
+    assert_eq!(registry.snapshot().unwrap().chat_panes.len(), count);
+    assert!(fs::metadata(&path).unwrap().len() > MAX_RECORD);
+    drop(registry);
+    let registry = Registry::open(root.path()).unwrap();
+    let snapshot = registry.snapshot().unwrap();
+    assert_eq!(snapshot.chat_panes.len(), count);
+    let rename = |name: String| {
+        let target = &registry.snapshot().unwrap().workspaces[0];
+        registry.request(Request::new(Operation::WorkspaceRename {
+            workspace_id: target.id.clone(),
+            expected_revision: target.revision,
+            name,
+        }))
+    };
+    let name = snapshot.workspaces[0].name.clone();
+    let refused = rename(format!("{name}{}", "y".repeat(8))).unwrap_err();
+    let refused = format!("{refused:#}");
+    assert!(refused.contains("registry file limit"), "{refused}");
+}

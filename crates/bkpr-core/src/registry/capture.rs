@@ -110,7 +110,9 @@ impl Registry {
                 graphical::require_graphical_support(support.graphical_panes)?;
                 #[cfg(target_os = "linux")]
                 {
-                    self.launch_pane_gui(peer, placement, argv, cwd)
+                    let mut result = self.launch_pane_gui(peer, placement, argv, cwd)?;
+                    graphical::project_legacy_result(&mut result, support);
+                    Ok(result)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {

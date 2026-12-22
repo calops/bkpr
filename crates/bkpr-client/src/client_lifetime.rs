@@ -257,7 +257,9 @@ impl Endpoint {
         self
     }
 
-    pub(crate) fn with_chat_panes(mut self) -> Self {
+    /// Receive chat panes and their layout leaves in replies. Without this,
+    /// the daemon omits them.
+    pub fn with_chat_panes(mut self) -> Self {
         self.chat_panes = true;
         self
     }

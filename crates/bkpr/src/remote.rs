@@ -99,7 +99,7 @@ fn target(matches: &ArgMatches) -> Result<RemoteTarget> {
 /// Catalog calls reuse the single existing remote attachment and its no-replay transport.
 pub fn api_call(matches: &ArgMatches, operation: Operation) -> Result<Value> {
     let mut session = RemoteSession::connect(target(matches)?)?;
-    let result = session.endpoint().checked(operation);
+    let result = session.endpoint().with_chat_panes().checked(operation);
     let disconnected = session.disconnect();
     match result {
         Ok(value) => {
@@ -143,7 +143,7 @@ pub fn execute(matches: &ArgMatches) -> Result<()> {
         return emit(&mut std::io::stdout().lock(), &json!({"session":session}));
     }
     let mut session = RemoteSession::connect(target)?;
-    let endpoint = session.endpoint();
+    let endpoint = session.endpoint().with_chat_panes();
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
     let result = match command {

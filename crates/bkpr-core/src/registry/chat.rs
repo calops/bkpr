@@ -58,6 +58,41 @@ pub(super) fn executes(registry: &RegistrySnapshot, workspace: &str, window: Opt
         .any(|pane| pane.workspace_id == workspace && window.is_none_or(|id| pane.window_id == id))
 }
 
+/// Give every workspace of an older record its first chat pane.
+pub(super) fn provision_all(registry: &mut RegistrySnapshot) -> Result<()> {
+    for workspace in &mut registry.workspaces {
+        let pane = add_window(workspace, unplaced(&workspace.id))?;
+        registry.chat_panes.push(pane);
+    }
+    Ok(())
+}
+
+/// Remove every chat pane, leaving other content exactly as it was.
+pub(super) fn strip(registry: &mut RegistrySnapshot) {
+    let chats: BTreeMap<_, _> = std::mem::take(&mut registry.chat_panes)
+        .into_iter()
+        .map(|pane| (pane.window_id, pane.id))
+        .collect();
+    let occupied: BTreeSet<_> = registry
+        .panes
+        .iter()
+        .filter_map(|pane| pane.window_id.as_ref())
+        .chain(registry.graphical_panes.iter().map(|pane| &pane.window_id))
+        .collect();
+    for workspace in &mut registry.workspaces {
+        workspace.windows.retain_mut(|window| {
+            let Some(chat) = chats.get(&window.id) else {
+                return true;
+            };
+            window.layout = window
+                .layout
+                .take()
+                .and_then(|layout| remove_layout_pane(layout, chat));
+            occupied.contains(&window.id)
+        });
+    }
+}
+
 /// Add a chat window ahead of the workspace's other windows. The workspace must
 /// not already have a chat pane.
 pub(super) fn provision(registry: &mut RegistrySnapshot, workspace: &str) -> Result<()> {
@@ -207,12 +242,18 @@ pub(super) fn guard_close(
     author.authorize()
 }
 
-fn place_in_window(registry: &mut RegistrySnapshot, mut pane: ChatPaneInfo) -> Result<()> {
+fn place_in_window(registry: &mut RegistrySnapshot, pane: ChatPaneInfo) -> Result<()> {
     let workspace = registry
         .workspaces
         .iter_mut()
         .find(|entry| entry.id == pane.workspace_id)
         .context("unknown workspace")?;
+    let pane = add_window(workspace, pane)?;
+    registry.chat_panes.push(pane);
+    Ok(())
+}
+
+fn add_window(workspace: &mut Workspace, mut pane: ChatPaneInfo) -> Result<ChatPaneInfo> {
     let name = available_name(
         None,
         WINDOW_NAME,
@@ -230,8 +271,7 @@ fn place_in_window(registry: &mut RegistrySnapshot, mut pane: ChatPaneInfo) -> R
             }),
         },
     );
-    registry.chat_panes.push(pane);
-    Ok(())
+    Ok(pane)
 }
 
 /// Take the pane out of its layout and window, dropping a window it leaves empty.

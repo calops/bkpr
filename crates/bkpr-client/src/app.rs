@@ -302,7 +302,6 @@ struct ManagementIntent {
     epoch: u64,
     selection: Option<management::Selection>,
     created_directory: Option<PathBuf>,
-    opens_chat: bool,
     /// Window presented when this client asked to close something.
     closing_in: Option<String>,
     /// Message to reveal once a reopened chat pane is selected.
@@ -799,6 +798,8 @@ struct App {
     chrome_graphics_enabled: bool,
     fancy_chrome_available: bool,
     pane_padding: u16,
+    /// The viewport is too small to show the selected chat pane.
+    chat_collapsed: bool,
     notified_focus: Option<(String, String)>,
     focus_intent: Option<FocusIntent>,
     focus_out_pending: HashSet<(String, String)>,
@@ -2404,8 +2405,7 @@ impl App {
                         crate::controller::contains_leaf(win.layout.as_ref(), &hint.pane_id)
                     })
         });
-        self.observe_resize(&update.registry);
-        self.registry = update.registry;
+        self.adopt_registry(update.registry);
         if let Some(hint) = selection {
             if self.state.window.as_ref() != Some(&hint.window_id) {
                 self.switch_window(hint.window_id);
@@ -2575,8 +2575,27 @@ impl App {
         self.activate_layout();
         self.sync_chat();
     }
-    /// The current workspace's chat pane while its layout presents it.
+    /// The current workspace's chat pane while it is composed on screen.
     fn presented_chat(&self) -> Option<&ChatPaneInfo> {
+        self.selected_chat().filter(|_| !self.chat_collapsed)
+    }
+    /// Record whether the viewport has room for the selected chat pane. A split
+    /// too small to divide only shows its first half.
+    fn observe_chat_geometry(&mut self, size: Size) {
+        let collapsed = self.selected_chat().is_some_and(|pane| {
+            !self.rects(size).iter().any(|(id, outer)| {
+                let content = self.chat_content(*outer);
+                *id == pane.id && content.width != 0 && content.height != 0
+            })
+        });
+        if collapsed != self.chat_collapsed {
+            self.chat_collapsed = collapsed;
+            self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
+        }
+        self.sync_chat();
+    }
+    /// The chat pane selected by the current window or zoom, whatever its size.
+    fn selected_chat(&self) -> Option<&ChatPaneInfo> {
         let workspace = self.state.workspace.as_ref()?;
         let pane = crate::controller::chat_pane(&self.registry, workspace)?;
         match self.state.zoom_pane() {
@@ -2611,7 +2630,31 @@ impl App {
                     self.chat.dismiss_transients();
                 }
             }
+            // An open dialog covers the panes and still owns its input.
+            None if self.chat_collapsed && self.chat.dialog_open() => {}
             None => self.chat.close(),
+        }
+    }
+    /// Adopt a daemon snapshot. A read-only client keeps its own view of each
+    /// chat, so a reader stays in the chat when it is closed or reopened.
+    fn adopt_registry(&mut self, mut registry: RegistrySnapshot) {
+        let mut reading = None;
+        if self.options.read_only {
+            crate::local_chat::project(&mut registry);
+            reading = self
+                .selected_chat()
+                .filter(|pane| self.state.focused.as_ref() == Some(&pane.id))
+                .cloned();
+        }
+        self.observe_resize(&registry);
+        self.registry = registry;
+        if let Some(previous) = reading
+            && let Some(pane) =
+                crate::controller::chat_pane(&self.registry, &previous.workspace_id).cloned()
+            && (&pane.id, &pane.window_id) != (&previous.id, &previous.window_id)
+        {
+            self.state.switch_window(pane.window_id, &self.registry);
+            self.state.focus(pane.id);
         }
     }
     /// Focus the workspace's chat pane, reopening it first when it isn't displayed.
@@ -2675,8 +2718,7 @@ impl App {
         jump: Option<chat::Jump>,
     ) -> Result<()> {
         if self.options.read_only {
-            self.notify("The chat is closed. A read-only client can't reopen it.".into());
-            return Ok(());
+            bail!("read-only client cannot move the workspace chat");
         }
         self.retire_resize();
         self.selection_focus_lost();
@@ -2687,7 +2729,6 @@ impl App {
             placement,
         })?;
         if let Some(intent) = self.management.get_mut(&key) {
-            intent.opens_chat = true;
             intent.jump = jump;
         }
         Ok(())
@@ -2856,7 +2897,6 @@ impl App {
                 epoch: self.selection_epoch,
                 selection,
                 created_directory,
-                opens_chat: false,
                 closing_in,
                 jump: None,
             },
@@ -2934,8 +2974,7 @@ impl App {
             self.record_recent_directory(directory);
         }
         if result.registry.revision >= self.registry.revision {
-            self.observe_resize(&result.registry);
-            self.registry = result.registry;
+            self.adopt_registry(result.registry);
             self.state.reconcile(&self.registry);
         }
         // Our own close brought another window forward, like navigating to it.
@@ -3081,10 +3120,7 @@ impl App {
                     let error = error.context(format!("background job {}", completion.key));
                     let summary = if completion.key.starts_with("attach:") {
                         "Couldn't load this pane."
-                    } else if intent.as_ref().is_some_and(|intent| intent.opens_chat)
-                        && self.registry.chat_panes.is_empty()
-                    {
-                        // A daemon that predates chat panes never publishes one.
+                    } else if error.is::<management::ChatUnsupported>() {
                         "Couldn't open the chat. An older bkprd needs `bkpr daemon restart`."
                     } else {
                         "Couldn't complete the operation."
@@ -6093,6 +6129,7 @@ impl App {
         size: Size,
         rects: &[(String, Rect)],
     ) -> Result<bool> {
+        self.observe_chat_geometry(size);
         match event.action {
             KeyAction::Repeat if self.role_keys.contains(&event.key) => return Ok(false),
             KeyAction::Release if self.role_keys.remove(&event.key) => return Ok(false),
@@ -6607,7 +6644,12 @@ impl App {
         if self.chat_active() {
             self.state.suppressed.insert(event.key.clone());
             if self.state.zoomed()
-                && self.guide_context() == crate::keyguide::Context::Chat
+                && matches!(
+                    self.guide_context(),
+                    crate::keyguide::Context::Chat
+                        | crate::keyguide::Context::ChatInvite
+                        | crate::keyguide::Context::ChatAssignment
+                )
                 && crate::keyguide::lookup(crate::keyguide::Context::Zoomed, &event)
                     == Some(crate::keyguide::Action::ExitZoom)
             {
@@ -8134,6 +8176,7 @@ impl App {
             chrome_graphics_enabled: true,
             fancy_chrome_available: false,
             pane_padding: 0,
+            chat_collapsed: false,
             notified_focus: None,
             focus_out_pending: HashSet::new(),
             lease_pending: HashSet::new(),
@@ -8417,7 +8460,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             tree_artwork.reset(size);
             app.validate_sidebar_resize(size);
             app.validate_resize(size);
-            app.sync_chat();
+            app.observe_chat_geometry(size);
             let layout_rects = app.layout_rects(size);
             let zoom_entry = app.zoom_presentation(size);
             let zoomed_rect = zoom_entry.as_ref().map(|(_, rect)| *rect);
@@ -11261,6 +11304,7 @@ pub(super) mod tests {
                 chrome_graphics_enabled: true,
                 fancy_chrome_available: false,
                 pane_padding: 0,
+                chat_collapsed: false,
                 notified_focus: None,
                 focus_out_pending: HashSet::new(),
                 lease_pending: HashSet::new(),
@@ -12606,7 +12650,6 @@ pub(super) mod tests {
                 epoch: app.selection_epoch,
                 selection: None,
                 created_directory: None,
-                opens_chat: false,
                 closing_in: None,
                 jump: None,
             };
@@ -14396,7 +14439,6 @@ pub(super) mod tests {
                 epoch: 1,
                 selection: None,
                 created_directory: None,
-                opens_chat: false,
                 closing_in: None,
                 jump: None,
             },
@@ -14407,7 +14449,6 @@ pub(super) mod tests {
                 epoch: 2,
                 selection: None,
                 created_directory: None,
-                opens_chat: false,
                 closing_in: None,
                 jump: None,
             },
@@ -17320,7 +17361,6 @@ pub(super) mod tests {
                     epoch: app.selection_epoch,
                     selection: None,
                     created_directory: Some(directory),
-                    opens_chat: false,
                     closing_in: None,
                     jump: None,
                 }),
@@ -17337,7 +17377,6 @@ pub(super) mod tests {
                 epoch: app.selection_epoch,
                 selection: None,
                 created_directory: Some(PathBuf::from("/tmp/recent-3")),
-                opens_chat: false,
                 closing_in: None,
                 jump: None,
             }),

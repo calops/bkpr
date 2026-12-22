@@ -900,11 +900,35 @@ fn every_operation_and_optional_presence_roundtrips() {
     let placement = GraphicalPlacement {
         session_instance_id: "runtime".into(),
         workspace_id: "workspace".into(),
-        window_id: "window".into(),
+        window_id: String::new(),
         expected_revision: 23,
         split: None,
         new_window: true,
     };
+    let split = GraphicalSplit {
+        pane_id: "pane".into(),
+        axis: Axis::Vertical,
+        ratio: 400,
+    };
+    for (window_id, split) in [("window", None), ("", Some(split))] {
+        let request = Request::new(Operation::GraphicalLaunch {
+            spec: GraphicalLaunchSpec {
+                placement: GraphicalPlacement {
+                    window_id: window_id.into(),
+                    split,
+                    ..placement.clone()
+                },
+                title: "Graphical app".into(),
+                argv: vec!["app".into()],
+                cwd: "/".into(),
+                width: 640,
+                height: 480,
+                shell_command: None,
+            },
+        });
+        let error = Codec::new().encode_request(&request).unwrap_err();
+        assert!(error.to_string().contains("a new window takes neither"));
+    }
     for placement in [
         ChatPlacement::Current,
         ChatPlacement::Window,

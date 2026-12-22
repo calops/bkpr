@@ -41,6 +41,9 @@ const FULL_REPLY: wire::ReplySupport = wire::ReplySupport {
     authority_failure: false,
 };
 const MAX_RECORD: u64 = 4 * 1024 * 1024;
+/// Bound on the whole registry file. Chat panes don't count toward [`MAX_RECORD`],
+/// so this leaves room for one in every workspace that fits there.
+const MAX_REGISTRY_FILE: u64 = 6 * MAX_RECORD;
 
 enum ChannelProjection {
     Native,
@@ -2086,7 +2089,7 @@ impl Registry {
             graphical: false,
         };
         // Size validation uses a bounded sink, outside registry and writer locks.
-        serde_json::to_writer(RecordSize(0), &durable_record(&candidate))?;
+        check_record_size(&candidate)?;
         drop(candidate);
         #[cfg(test)]
         {
@@ -3771,9 +3774,12 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
     check_file(&file)?;
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
-        .take(MAX_RECORD + 1)
+        .take(MAX_REGISTRY_FILE + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_RECORD, "registry file limit");
+    ensure!(
+        bytes.len() as u64 <= MAX_REGISTRY_FILE,
+        "registry file limit"
+    );
     let mut value: Value = serde_json::from_slice(&bytes)
         .context("decode registry (never discard unreadable metadata)")?;
     let legacy_binding = matches!(value["version"].as_u64(), Some(1 | 2));
@@ -3878,15 +3884,7 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
     }
     let mut record: Record = serde_json::from_value(value).context("decode registry metadata")?;
     if predates_chat {
-        let ids: Vec<_> = record
-            .registry
-            .workspaces
-            .iter()
-            .map(|workspace| workspace.id.clone())
-            .collect();
-        for id in ids {
-            chat::provision(&mut record.registry, &id)?;
-        }
+        chat::provision_all(&mut record.registry)?;
     }
     ensure!(
         record.registry.graphical_panes.is_empty(),
@@ -3916,14 +3914,30 @@ fn durable_record(record: &Record) -> DurableRecord<'_> {
         },
     }
 }
+/// Limit a record's own content to [`MAX_RECORD`], as before chat panes existed.
+fn check_record_size(record: &Record) -> Result<()> {
+    if serde_json::to_writer(RecordSize::new(MAX_RECORD), &durable_record(record)).is_ok() {
+        return Ok(());
+    }
+    serde_json::to_writer(RecordSize::new(MAX_REGISTRY_FILE), &durable_record(record))?;
+    let mut own = record.clone();
+    chat::strip(&mut own.registry);
+    serde_json::to_writer(RecordSize::new(MAX_RECORD), &durable_record(&own))?;
+    Ok(())
+}
+/// Bytes left before a serialized record exceeds its limit.
 struct RecordSize(u64);
+impl RecordSize {
+    fn new(limit: u64) -> Self {
+        Self(limit)
+    }
+}
 impl Write for RecordSize {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let remaining = MAX_RECORD.saturating_sub(self.0);
-        if bytes.len() as u64 > remaining {
-            return Err(std::io::Error::other("registry file limit"));
-        }
-        self.0 += bytes.len() as u64;
+        self.0 = self
+            .0
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(|| std::io::Error::other("registry file limit"))?;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3941,10 +3955,9 @@ fn persist_with_directory_sync(
     let mut temporary = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(temporary.as_file_mut(), &durable_record(record))?;
     temporary.as_file_mut().flush()?;
-    ensure!(
-        temporary.as_file().metadata()?.len() <= MAX_RECORD,
-        "registry file limit"
-    );
+    if temporary.as_file().metadata()?.len() > MAX_RECORD {
+        check_record_size(record)?;
+    }
     temporary.as_file().sync_all()?;
     temporary.persist(root.join("registry.json"))?;
     let synced = sync_directory(root);

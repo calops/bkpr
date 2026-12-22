@@ -1659,8 +1659,16 @@ and displays beside it, but only you can close, hide or move it.
 Workspaces saved by an older Bkpr gain a Chat window when first opened; their
 default focus is unchanged. Older clients don't see the chat pane, and can't
 change the layout of a window that displays it. An older daemon doesn't have chat
-panes. Run `bkpr daemon restart` after updating to use them. An older daemon
-can't read a session saved by a newer one.
+panes. Run `bkpr daemon restart` after updating to use them.
+
+This changes the saved session format to version 5. An older daemon refuses a
+version 5 session, and Bkpr doesn't keep a version 4 copy. To be able to go back,
+stop the daemon and copy Bkpr's state directory before updating. Going back to
+that copy loses workspace changes made since.
+
+With `--read-only`, a chat that nobody displays still appears in the sidebar and
+can be read. That view belongs to the read-only client, and changes nothing for
+others.
 
 Tab opens a channel chooser. Use arrows and Enter to choose; Esc cancels.
 On narrow terminals, use the Channels button to open the chooser from chat.
