@@ -623,6 +623,7 @@ pub(in crate::channels) fn file_principal<'a>(
 
     match authority.actor.kind {
         ParticipantKind::User => Ok(authority.actor.id.as_ref().into()),
+        ParticipantKind::System => anyhow::bail!("the backend does not transfer files"),
         ParticipantKind::Agent => {
             let (launch, generation) = exact_binding
                 .filter(|(launch, _)| authority.launch_id.as_deref() == Some(*launch))
@@ -669,7 +670,20 @@ pub(super) fn promote_file<'a>(
 pub(super) fn compatible_read(
     mut response: ChannelResponse,
     supports_files: bool,
+    supports_events: bool,
 ) -> Result<ChannelResponse> {
+    if !supports_events {
+        let legacy = |entry: &mut ChannelMessage| {
+            if entry.message.event.take().is_some() {
+                entry.message.author.kind = bkpr_protocol::channels::ParticipantKind::Agent;
+            }
+        };
+        match &mut response {
+            ChannelResponse::Message { message } => legacy(message),
+            ChannelResponse::History { messages, .. } => messages.iter_mut().for_each(legacy),
+            _ => unreachable!(),
+        }
+    }
     if !supports_files {
         let legacy = |message: &mut ChannelMessage| -> Result<()> {
             for attachment in &mut message.attachments {

@@ -582,6 +582,7 @@ fn channel(
 fn history(id: &ChannelId) -> ChannelRequest {
     ChannelRequest::History {
         supports_attachment_spans: false,
+        supports_events: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -1419,7 +1420,7 @@ fn workspace_presets_repair_without_resetting_existing_channel() {
     let created = entries(&db);
     assert_eq!(
         created.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["#desk", "#team"]
+        ["#desk", "#events", "#team"]
     );
     let desk = &created["#desk"];
     let persisted_settings: String = db
@@ -1471,13 +1472,13 @@ fn workspace_presets_repair_without_resetting_existing_channel() {
     remove_team(&db);
     let first = channel(&registry, None, list()).unwrap();
     assert_eq!(channel(&registry, None, list()).unwrap(), first);
-    assert_eq!(entries(&db).len(), 2);
+    assert_eq!(entries(&db).len(), 3);
     remove_team(&db);
     drop(registry);
 
     let registry = Registry::open(root.path()).unwrap();
     let reopened = entries(&db);
-    assert_eq!(reopened.len(), 2);
+    assert_eq!(reopened.len(), 3);
     assert_eq!(&reopened["#desk"], desk);
     let ChannelResponse::Listed {
         channels,
@@ -1553,7 +1554,7 @@ fn create_repairs_presets_after_storage_recovers() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(names, ["#desk", "#team", "custom"]);
+    assert_eq!(names, ["#desk", "#events", "#team", "custom"]);
 }
 
 #[test]
@@ -1601,7 +1602,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
         after: None,
         limit: 10,
     };
-    for name in ["#desk", "#team"] {
+    for name in ["#desk", "#team", "#events"] {
         let selector = ChannelId(name.into());
         let empty = compact(history(&selector)).unwrap();
         assert_eq!(empty["messages"], json!([]));
@@ -1666,6 +1667,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
             None,
             ChannelRequest::Read {
                 supports_attachment_spans: false,
+                supports_events: false,
                 supports_file_attachments: true,
                 channel_id: exact_id,
                 message_id: message_id.clone(),
@@ -1685,6 +1687,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
                 ChannelRequest::Read {
                     supports_file_attachments: true,
                     supports_attachment_spans: false,
+                    supports_events: false,
                     channel_id: selector,
                     message_id,
                 },
@@ -1884,7 +1887,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         limit: 10,
     };
     let listed = agent_channel(&registry, &sender, list(foreign.clone())).unwrap();
-    assert_eq!(listed["channels"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["channels"].as_array().unwrap().len(), 3);
     assert!(
         listed["channels"]
             .as_array()
@@ -2514,6 +2517,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         &b,
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             supports_file_attachments: true,
             channel_id: desk.clone(),
             before: None,

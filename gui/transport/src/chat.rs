@@ -813,6 +813,7 @@ fn history_operation(channel_id: &ChannelId, bound: HistoryBound, limit: u16) ->
     Operation::Channels {
         request: ChannelRequest::History {
             supports_attachment_spans: true,
+            supports_events: true,
             channel_id: channel_id.clone(),
             before,
             after,
@@ -2726,6 +2727,7 @@ mod tests {
                         source: None,
                         role: None,
                         coordinator_addressee: None,
+                        event: None,
                     },
                     text: "Original text".into(),
                     attachments: Vec::new(),

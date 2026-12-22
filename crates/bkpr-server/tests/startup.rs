@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "startup/events.rs"]
+mod events;
 #[path = "startup/graphical.rs"]
 mod graphical;
 
@@ -2105,7 +2107,7 @@ fn channel_history_reopens_on_the_same_session_only() {
     else {
         panic!("expected the workspace presets");
     };
-    assert_eq!(channels.len(), 2);
+    assert_eq!(channels.len(), 3);
     let defaults = |name| {
         channels
             .iter()
@@ -2167,6 +2169,7 @@ fn channel_history_reopens_on_the_same_session_only() {
         &authority,
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             supports_file_attachments: true,
             channel_id: channel.id.clone(),
             before: None,
@@ -2204,6 +2207,7 @@ fn channel_history_reopens_on_the_same_session_only() {
     ));
     let read = ChannelRequest::Read {
         supports_attachment_spans: false,
+        supports_events: false,
         supports_file_attachments: true,
         channel_id: channel.id,
         message_id: message.id.clone(),
@@ -2261,7 +2265,7 @@ fn channel_history_reopens_on_the_same_session_only() {
         panic!("expected the retained channels");
     };
     assert_eq!(workspace_ids, [workspace.id]);
-    assert_eq!(archived.len(), 3);
+    assert_eq!(archived.len(), 4);
     assert_eq!(
         archived
             .iter()
@@ -2475,14 +2479,14 @@ fn channel_catalog_resumes_after_detach_and_restart_in_its_own_session() {
         },
     )
     else {
-        panic!("expected all four presets");
+        panic!("expected every preset");
     };
     assert_eq!(
         channels
             .iter()
             .filter(|channel| channel.workspace_id == hidden.id)
             .count(),
-        2
+        3
     );
     control(
         &endpoint.socket,
@@ -2594,7 +2598,7 @@ fn channel_catalog_resumes_after_detach_and_restart_in_its_own_session() {
     else {
         panic!("expected catalog without archived rows");
     };
-    assert_eq!(channels.len(), 2);
+    assert_eq!(channels.len(), 3);
     assert!(
         channels
             .iter()

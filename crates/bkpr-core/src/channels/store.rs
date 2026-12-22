@@ -4,7 +4,7 @@ use super::{
     artifacts::{Artifacts, DiskVolume},
     thumbnail,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::ChannelAttentionKind;
 use bkpr_protocol::channels::{
     AttachmentDescriptor, AttachmentId, AttachmentUpload, ChannelAttachmentSpan, ChannelChange,
@@ -33,6 +33,8 @@ use uuid::Uuid;
 
 #[path = "catalog.rs"]
 pub(super) mod catalog;
+#[path = "events.rs"]
+mod events;
 #[path = "files.rs"]
 pub(super) mod files;
 #[path = "legacy.rs"]
@@ -49,7 +51,8 @@ mod wakes;
 
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
-const STORE_VERSION: i64 = 23;
+// 24 stores backend-authored event posts, which older readers cannot decode.
+const STORE_VERSION: i64 = 24;
 const REPLY_ACK_VERSION: i64 = 20;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
@@ -95,7 +98,7 @@ pub(super) const MAX_ARCHIVE_CANDIDATES: usize = 128;
 pub(super) const MAX_STAGED_BYTES: u64 = 64 * 1024 * 1024;
 const STAGING_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 pub(super) const MAX_STAGING_RECLAIM: usize = 128;
-const PRESETS: [(&str, ChannelSettings); 2] = [
+const PRESETS: [(&str, ChannelSettings); 3] = [
     (
         "#desk",
         ChannelSettings {
@@ -110,6 +113,15 @@ const PRESETS: [(&str, ChannelSettings); 2] = [
         ChannelSettings {
             user_wake: WakePolicy::AddressedOrAll,
             agent_wake: WakePolicy::AddressedOrAll,
+            attention_questions: false,
+            attention_reports: false,
+        },
+    ),
+    (
+        events::NAME,
+        ChannelSettings {
+            user_wake: WakePolicy::None,
+            agent_wake: WakePolicy::None,
             attention_questions: false,
             attention_reports: false,
         },
@@ -868,6 +880,7 @@ impl Store {
                 limit,
                 supports_file_attachments,
                 supports_attachment_spans,
+                supports_events,
             } => Ok((
                 files::compatible_read(
                     self.history(
@@ -879,6 +892,7 @@ impl Store {
                         supports_attachment_spans,
                     )?,
                     supports_file_attachments,
+                    supports_events,
                 )?,
                 false,
             )),
@@ -887,6 +901,7 @@ impl Store {
                 message_id,
                 supports_file_attachments,
                 supports_attachment_spans,
+                supports_events,
             } => Ok((
                 files::compatible_read(
                     self.read(
@@ -896,6 +911,7 @@ impl Store {
                         supports_attachment_spans,
                     )?,
                     supports_file_attachments,
+                    supports_events,
                 )?,
                 false,
             )),
@@ -942,7 +958,7 @@ impl Store {
                     .clone(),
             ));
         }
-        if !matches!(selector.as_ref(), "#desk" | "#team") {
+        if !PRESETS.iter().any(|(name, _)| *name == selector.as_ref()) {
             return Ok(None);
         }
         let lookup = |connection: &Connection| {
@@ -1431,6 +1447,7 @@ impl Store {
             })
             .transpose()?;
         let (policy, attention) = match authority.actor.kind {
+            ParticipantKind::System => bail!("backend events are not channel posts"),
             ParticipantKind::User => (channel.settings.user_wake, false),
             ParticipantKind::Agent => (
                 channel.settings.agent_wake,
@@ -1861,6 +1878,7 @@ impl Store {
             mentions: post.mentions,
             mention_spans,
             coordinator_addressee,
+            event: None,
             reply_to: post.reply_to,
             attachments: post.attachments,
             source: post.source,
@@ -1889,52 +1907,28 @@ impl Store {
                 ],
             )?;
         }
-        if !wakes.is_empty() || attention {
-            // `posts` is the last rowid table inserted into by this transaction.
+        insert_wakes(&tx, id, &message, &wakes, pending_wakes)?;
+        if attention {
             let enqueue_ordinal = tx.last_insert_rowid();
             let attention_channel = if channel.direct {
                 "Direct message"
             } else {
                 channel.name.as_str()
             };
-            let mut insert = tx.prepare(
+            tx.execute(
                 "INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed,pending,binding_revision,enqueue_ordinal,channel_sequence,attention_posted_ms,attention_origin,attention_workspace_name,attention_channel_name)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            )?;
-            for wake in &wakes {
-                insert.execute(params![
+                 VALUES(?1,?2,'',NULL,0,1,0,?3,?4,?5,?6,?7,?8)",
+                params![
                     id.as_ref(),
                     message.id.as_ref(),
-                    wake.participant,
-                    wake.launch,
-                    wake.addressed,
-                    pending_wakes,
-                    wake.binding,
-                    enqueue_ordinal,
-                    sequence,
-                    None::<u64>,
-                    None::<&str>,
-                    None::<&str>,
-                    None::<&str>,
-                ])?;
-            }
-            if attention {
-                insert.execute(params![
-                    id.as_ref(),
-                    message.id.as_ref(),
-                    "",
-                    None::<&str>,
-                    false,
-                    true,
-                    0,
                     enqueue_ordinal,
                     sequence,
                     message.posted_at_ms,
                     attention_origin,
                     authority.workspace_name.as_deref(),
-                    Some(attention_channel),
-                ])?;
-            }
+                    attention_channel,
+                ],
+            )?;
         }
         tx.commit()?;
         if pending_wakes {
@@ -2994,6 +2988,39 @@ pub(super) fn insert_post(
         params![id.as_ref(), message.sequence, attention],
     )?;
     add_change(tx, id, ChannelChangeKind::Post, None)
+}
+
+/// Queue native wakes for the post just inserted by this transaction.
+fn insert_wakes(
+    tx: &Transaction<'_>,
+    id: &ChannelId,
+    message: &MessageSummary,
+    wakes: &[WakeTarget<'_>],
+    pending: bool,
+) -> Result<()> {
+    if wakes.is_empty() {
+        return Ok(());
+    }
+    // `posts` is the last rowid table inserted into by this transaction.
+    let enqueue_ordinal = tx.last_insert_rowid();
+    let mut insert = tx.prepare(
+        "INSERT INTO notification_work(channel_id,message_id,participant_id,launch_id,addressed,pending,binding_revision,enqueue_ordinal,channel_sequence)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+    )?;
+    for wake in wakes {
+        insert.execute(params![
+            id.as_ref(),
+            message.id.as_ref(),
+            wake.participant,
+            wake.launch,
+            wake.addressed,
+            pending,
+            wake.binding,
+            enqueue_ordinal,
+            message.sequence,
+        ])?;
+    }
+    Ok(())
 }
 
 impl StoredChannel {

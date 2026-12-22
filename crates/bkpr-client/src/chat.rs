@@ -418,6 +418,7 @@ impl Job {
                         limit: 1,
                         supports_file_attachments: true,
                         supports_attachment_spans: true,
+                        supports_events: true,
                     },
                 })?;
                 let Payload::Channels(ChannelResponse::History {
@@ -2459,6 +2460,7 @@ impl Chat {
                     JobKind::History { epoch, load },
                     Job::Request(ChannelRequest::History {
                         supports_attachment_spans: true,
+                        supports_events: true,
                         supports_file_attachments: true,
                         channel_id: channel.clone(),
                         before,
@@ -3167,9 +3169,10 @@ fn channel_order(channel: &ChannelSummary) -> (u8, &str, &ChannelId) {
         (_, false, "#desk") => 0,
         (_, false, "#team") => 1,
         (Some(thread), _, _) if !thread.archived => 2,
-        (None, false, _) => 3,
-        (None, true, _) => 4,
-        (Some(_), _, _) => 5,
+        (None, false, "#events") => 3,
+        (None, false, _) => 4,
+        (None, true, _) => 5,
+        (Some(_), _, _) => 6,
     };
     (order, channel.name.as_str(), &channel.id)
 }
@@ -3867,6 +3870,7 @@ pub(super) mod tests {
             attachments: Vec::new(),
             mention_spans: Vec::new(),
             coordinator_addressee: None,
+            event: None,
             source: None,
             role: None,
         }

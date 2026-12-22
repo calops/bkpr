@@ -2,6 +2,7 @@
 //! Requests share remote targets within one canonical CWD and retain local identity.
 //! Adapted from pre-native-rewrite e9ee402 (crates/bkpr/src/ci.rs); native Unix
 //! child ownership, context-scoped backoff and source leases replace the plugin loop.
+use super::transitions::{Evidence, Tracks, Transition};
 use bkpr_protocol::CiStatus;
 use bkpr_protocol::{CiFetchState, CiSnapshot, ForgeRepository};
 use bkpr_protocol::{CiRefreshTarget, ForgeProvider};
@@ -90,6 +91,7 @@ impl FetchError {
 
 struct BatchResponse {
     results: BTreeMap<CiSource, Result<CiSnapshot, FetchError>>,
+    evidence: BTreeMap<CiSource, Evidence>,
     global_error: Option<FetchError>,
     retry_after: Option<u64>,
 }
@@ -183,7 +185,8 @@ mod portable {
                 .and_then(|branch| branch.tracking_sha.as_ref())
                 .map_or(0, String::len),
         ];
-        // GitHub's fixed check/PR query fragments use less than 2 KiB/source.
+        // GitHub's fixed check/PR query fragments, including an exact lookup of the
+        // tracked request, use less than 2 KiB/source.
         // A branch appears at most three times; 48 bytes/input byte covers
         // JSON's six-byte escapes, the enclosing JSON escaping and source clones.
         strings.into_iter().try_fold(
@@ -317,6 +320,7 @@ mod portable {
         context_retry: Option<Instant>,
         context_budget_bytes: usize,
         version: u64,
+        tracks: Tracks,
         #[cfg(test)]
         requests: u64,
     }
@@ -330,6 +334,7 @@ mod portable {
                 context_retry: None,
                 context_budget_bytes: CONTEXT_HISTORY_BYTES,
                 version: 0,
+                tracks: Tracks::default(),
                 #[cfg(test)]
                 requests: 0,
             }
@@ -466,6 +471,13 @@ mod portable {
             self.pending = None;
             self.contexts.clear();
             self.sync(std::iter::empty());
+            self.tracks.clear();
+        }
+        pub(crate) fn tracks(&self) -> &Tracks {
+            &self.tracks
+        }
+        pub(crate) fn take_transitions(&mut self) -> Vec<Transition> {
+            self.tracks.take()
         }
         pub(crate) fn sync(&mut self, sources: impl Iterator<Item = CiSource>) {
             let wanted: BTreeSet<_> = sources.collect();
@@ -538,7 +550,9 @@ mod portable {
                 );
             }
             self.entries.retain(|source, _| wanted.contains(source));
-            self.reconcile_contexts(Instant::now());
+            let now = Instant::now();
+            self.tracks.retain(wanted.iter(), now);
+            self.reconcile_contexts(now);
         }
 
         pub(crate) fn refresh(&mut self, target: &CiRefreshTarget) {
@@ -716,7 +730,8 @@ mod portable {
                 || matches!(observed, Some(Ok(true) | Err(_)));
             if done {
                 let mut pending = self.pending.take().unwrap();
-                let result = if now >= pending.deadline {
+                // A late turn must not discard a reply that already arrived.
+                let result = if matches!(observed, Some(Ok(false))) {
                     Err(FetchError::normal("CI request timed out"))
                 } else if matches!(observed, Some(Err(_))) {
                     Err(FetchError::normal("CI CLI process status is unavailable"))
@@ -729,7 +744,7 @@ mod portable {
             if sources.is_empty() {
                 return;
             }
-            match start(&sources) {
+            match start(&sources, &self.tracks) {
                 Ok(pending) => self.pending = Some(pending),
                 Err(error) => self.finish(
                     &sources,
@@ -927,6 +942,11 @@ mod portable {
                 entry.eager = false;
                 match result {
                     Ok(snapshot) => {
+                        if let Ok(batch) = &response
+                            && let Some(evidence) = batch.evidence.get(source)
+                        {
+                            self.tracks.observe(source, &snapshot, evidence);
+                        }
                         entry.due = if final_snapshot(&snapshot) {
                             None
                         } else {
@@ -935,6 +955,11 @@ mod portable {
                         entry.snapshot = snapshot;
                     }
                     Err(error) => {
+                        if let Ok(batch) = &response
+                            && let Some(evidence) = batch.evidence.get(source)
+                        {
+                            self.tracks.observe_request(source, None, evidence);
+                        }
                         let snapshot = &mut entry.snapshot;
                         snapshot.stale = snapshot.updated_at != 0;
                         snapshot.fetch_state = CiFetchState::Unavailable;
@@ -1007,9 +1032,9 @@ mod portable {
     fn scratch_file() -> std::io::Result<File> {
         tempfile::tempfile()
     }
-    fn start(sources: &[CiSource]) -> std::io::Result<Pending> {
+    fn start(sources: &[CiSource], tracks: &Tracks) -> std::io::Result<Pending> {
         let (mut command, payload) = match sources[0].repository.provider {
-            ForgeProvider::Github => github::request(sources)?,
+            ForgeProvider::Github => github::request(sources, tracks)?,
         };
         let stdout = scratch_file()?;
         let stderr = scratch_file()?;
@@ -1471,6 +1496,7 @@ mod portable {
             monitor.finish(
                 &sources,
                 Ok(BatchResponse {
+                    evidence: BTreeMap::new(),
                     results,
                     global_error: None,
                     retry_after: None,
@@ -2849,7 +2875,7 @@ mod portable {
                         .sum::<usize>()
                         <= REQUEST_WORK_BYTES
                 );
-                let (_, payload) = github::request(&batch).unwrap();
+                let (_, payload) = github::request(&batch, &Tracks::default()).unwrap();
                 assert!(payload.len() <= REQUEST_WORK_BYTES);
                 let before = remaining.len();
                 for source in &batch {
@@ -2871,6 +2897,7 @@ mod portable {
                 monitor.finish(
                     &batch,
                     Ok(BatchResponse {
+                        evidence: BTreeMap::new(),
                         results,
                         global_error: None,
                         retry_after: None,

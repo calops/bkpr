@@ -35,6 +35,7 @@ impl Fixture {
             auth_events,
             auth_sender,
             auth_overflow: Arc::new(AtomicBool::new(false)),
+            outbox: events::Outbox::default(),
         };
         let fixture = Self {
             registry,
@@ -611,4 +612,65 @@ fn publication_rejects_new_working_stats_errors_without_a_metadata_epoch_change(
     }
     fixture.worker.publish(&fixture.registry.inner);
     assert_eq!(fixture.project("pane").ci, previous);
+}
+
+#[test]
+fn an_event_queued_behind_exhausted_ones_keeps_its_own_retries() {
+    let mut fixture = Fixture::new();
+    let database = fixture._state.path().join("channels.sqlite3");
+    fs::create_dir(&database).unwrap();
+    let created = fixture
+        .registry
+        .request(bkpr_protocol::Request::new(
+            bkpr_protocol::Operation::WorkspaceCreate {
+                name: None,
+                initial: None,
+            },
+        ))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    fixture.pane("pane", fixture.root.path());
+    fixture.sync();
+    let source = fixture.worker.bindings["pane"].source.clone().unwrap();
+    let workspace = created["workspace_id"].as_str().unwrap();
+    let transition = |id: &str| transitions::Transition {
+        target: transitions::Target::of(&source),
+        request: None,
+        event: crate::channels::NewEvent {
+            kind: "ci.job_failed",
+            id: id.into(),
+            url: None,
+            text: id.into(),
+        },
+    };
+    let inner = Arc::clone(&fixture.registry.inner);
+    fixture
+        .worker
+        .outbox
+        .queue_for_test(workspace, transition("old"));
+    for _ in 0..7 {
+        fixture.worker.outbox.retry_now();
+        fixture.worker.publish_events(&inner);
+    }
+    fixture
+        .worker
+        .outbox
+        .queue_for_test(workspace, transition("new"));
+    fixture.worker.publish_events(&inner);
+    assert!(fixture.worker.outbox.due().is_some());
+
+    fs::remove_dir(&database).unwrap();
+    fixture.worker.outbox.retry_now();
+    fixture.worker.publish_events(&inner);
+    assert!(fixture.worker.outbox.due().is_none());
+    let db = rusqlite::Connection::open(&database).unwrap();
+    let posts: Vec<String> = db
+        .prepare("SELECT body FROM posts")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(posts, ["new"]);
 }

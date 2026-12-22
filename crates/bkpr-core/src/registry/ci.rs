@@ -1,7 +1,9 @@
 //! Native CI coordinator. Git discovery and gh children run only on this worker;
 //! neither the local Git worker nor registry/input/render paths wait for providers.
 mod discovery;
+mod events;
 mod monitor;
+mod transitions;
 use super::*;
 use bkpr_protocol::{CiRefreshTarget, CiSnapshot, ProjectState};
 use crossbeam_channel::Receiver;
@@ -53,6 +55,7 @@ struct Worker {
     auth_sender: crossbeam_channel::Sender<notify::Result<notify::Event>>,
     auth_overflow: Arc<AtomicBool>,
     notify_wake: crossbeam_channel::Sender<()>,
+    outbox: events::Outbox,
 }
 
 impl Registry {
@@ -82,6 +85,7 @@ impl Registry {
                     auth_events,
                     auth_sender,
                     auth_overflow: Arc::new(AtomicBool::new(true)),
+                    outbox: events::Outbox::default(),
                 }
                 .run();
             })?;
@@ -172,12 +176,14 @@ impl Worker {
             }
             self.monitor.advance();
             self.publish(&inner);
+            self.publish_events(&inner);
             let provider = self.monitor.timeout();
             let retry = self
                 .bindings
                 .values()
                 .filter_map(|binding| binding.retry)
                 .chain(self.auth_retry)
+                .chain(self.outbox.due())
                 .min();
             let deadline = (provider >= 0)
                 .then(|| Instant::now() + Duration::from_millis(provider as u64))

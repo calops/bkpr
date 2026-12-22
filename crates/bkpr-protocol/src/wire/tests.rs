@@ -594,6 +594,7 @@ fn agent_channel_requests_append_ordinals_and_roundtrip() {
             AgentRequest::Channels {
                 request: Box::new(ChannelRequest::History {
                     supports_attachment_spans: false,
+                    supports_events: false,
                     channel_id: ChannelId("channel".into()),
                     before: None,
                     after: Some(0),

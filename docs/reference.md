@@ -977,7 +977,7 @@ Check all unhandled IDs in `messages`, not just the selected post. Use
 `channel_read` with `offset: 0` for unhandled IDs without a body page.
 
 `channel_members`, `channel_history`, and `channel_read` also accept `#desk`,
-`#team`, and the holder's current `#coordinator` in the launch's own workspace.
+`#team`, `#events`, and the holder's current `#coordinator` in the launch's own workspace.
 Page sizes are 1 to 10, default 10.
 For history, take `next_before` or `next_after` from the post page.
 `cursor.sequence` belongs to a channel change stream, not post pagination.
@@ -1295,6 +1295,39 @@ allowance, rather than a pane-derived context count. New contexts show CI
 authentication is retired. Existing embargoes are never evicted or shortened.
 Active source snapshots are retained, and provider request batches have their
 own 1 MiB work allowance without dropping unselected subscribers.
+
+#### Workspace events
+
+Every workspace has an `#events` channel that all its members can read. The daemon
+posts there as **Bkpr** when the refreshes above observe one of these changes:
+
+| Event kind | Recorded when |
+| --- | --- |
+| `pull_request.merged` | A pull request previously seen open or draft is now merged |
+| `ci.job_failed` | A job newly reports failure, timeout or startup failure, or a commit status reports failure or error |
+
+Each event has a stable identity and is posted at most once per workspace, however
+many panes, worktrees or refreshes observe it. A rerun is a new attempt and can be
+reported again. Cancelled, skipped, stale and approval-gated jobs are not failures,
+and a provider or authentication error is never reported as one.
+
+An event wakes only live agents in that workspace whose pane is on the checkout it
+was observed from, or on another branch or clone last tied to the same repository
+and pull request number. A CI failure without a pull request, or an event with no
+matching agent, stays as a silent record. Events never raise user attention, and the
+Coordinator is woken only by the same rule. If you restrict the channel's members,
+events wake only matching members. Workspaces that already had an `#events` channel
+keep it with its members and settings.
+
+Events follow the existing refreshes and add no polling. Once every check has
+completed, a later merge or rerun is not seen until a push, source change, auth
+change or manual refresh. The first observation after a daemon start or auth change
+is a silent baseline, so changes made in between are not reported. An event that
+could not be saved is retried from memory for a few minutes, and is lost if the
+daemon stops first or storage never recovers.
+
+Only the daemon can author an event. Ordinary posts in `#events` keep their real
+author and the channel's settings, whatever their text says.
 
 GitHub.com is the supported forge. The focused `Ctrl-b i` inspector remains
 Git-only; sidebar cards and Finder previews consume the enriched metadata.
@@ -1633,7 +1666,7 @@ the frontend does not query providers or invent those facts.
 ### Workspace channels
 
 Click a workspace name or select it in the sidebar and press Enter. `#desk`
-comes first, then `#team`, named channels and private agent threads. Selecting a
+comes first, then `#team`, `#events`, named channels and private agent threads. Selecting a
 pane or pressing Esc from the composer returns to the native application without
 closing its process. Local and SSH chats use the selected session's own channels.
 
@@ -2857,6 +2890,8 @@ the eligible agents they explicitly mention. Replies additionally wake their
 eligible agent author. Agent questions and reports request user attention.
 `#team` wakes all eligible agents except the author unless the post mentions
 specific agents, and requests no user attention.
+`#events` records what Bkpr observes and wakes nobody by default; see
+[Workspace events](#workspace-events).
 You can select **Coordinator first** on ordinary channels, including `#desk`
 and `#team`; direct messages and the managed coordinator channel have fixed
 settings. If the role is held but its holder has no active conversation or

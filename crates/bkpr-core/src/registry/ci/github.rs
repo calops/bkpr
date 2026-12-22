@@ -1,6 +1,7 @@
 //! GitHub transport and response normalization; no provider protocol escapes this module.
 //! Provider query/parsing retained from pre-native-rewrite e9ee402, using gh for
 //! maintained active-account authentication and scraper for canonical HTML links.
+use super::super::transitions::{CheckEvidence, Evidence, RequestEvidence, Tracks};
 use super::{BatchResponse, CiSource, FetchError, RetryPolicy, empty, same_target};
 use bkpr_protocol::{
     ChangeRequest, ChangeRequestBase, ChangeRequestState, CiCheck, CiFetchState, CiSnapshot,
@@ -9,6 +10,7 @@ use bkpr_protocol::{
 use bkpr_protocol::{ForgeProvider, ForgeRepository};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 pub(crate) fn repository(url: &str) -> Option<ForgeRepository> {
     let path = url
@@ -35,7 +37,7 @@ pub(crate) fn repository(url: &str) -> Option<ForgeRepository> {
     })
 }
 
-fn query(sources: &[CiSource]) -> String {
+fn query(sources: &[CiSource], tracks: &Tracks) -> String {
     let mut query = String::from("query { rateLimit { cost remaining resetAt } ");
     for (index, source) in sources.iter().enumerate() {
         if sources[..index]
@@ -65,7 +67,7 @@ fn query(sources: &[CiSource]) -> String {
                 sha = json!(source.sha),
             ));
         }
-        query.push_str("oid statusCheckRollup { state contexts(first:100) { nodes { __typename ... on CheckRun { name status conclusion detailsUrl startedAt completedAt } ... on StatusContext { context state targetUrl } } pageInfo { hasNextPage } } }");
+        query.push_str("oid statusCheckRollup { state contexts(first:100) { nodes { __typename ... on CheckRun { id name status conclusion detailsUrl startedAt completedAt } ... on StatusContext { id context state targetUrl } } pageInfo { hasNextPage } } }");
         query.push_str(" } } ");
         if source.remote_branch.is_some() {
             query.push_str(" } ");
@@ -90,12 +92,26 @@ fn query(sources: &[CiSource]) -> String {
             ));
         }
         query.push_str(" } ");
+        // Branch lookups lose a request merged with its branch or into another repository.
+        if let Some(request) = tracks.open_request(source)
+            && let Some((owner, name)) = request.repository().path.split_once('/')
+        {
+            query.push_str(&format!(
+                "p{index}:repository(owner:{owner},name:{name}) {{ pullRequest(number:{number}) {{ number state isDraft repository {{ nameWithOwner }} }} }} ",
+                owner = json!(owner),
+                name = json!(name),
+                number = request.number(),
+            ));
+        }
     }
     query.push('}');
     query
 }
 
-pub(super) fn request(sources: &[CiSource]) -> std::io::Result<(std::process::Command, Vec<u8>)> {
+pub(super) fn request(
+    sources: &[CiSource],
+    tracks: &Tracks,
+) -> std::io::Result<(std::process::Command, Vec<u8>)> {
     let mut command = std::process::Command::new("gh");
     // The scheduler batches only sources with the same canonical item CWD.
     command.current_dir(&sources[0].cwd);
@@ -110,7 +126,7 @@ pub(super) fn request(sources: &[CiSource]) -> std::io::Result<(std::process::Co
     ]);
     Ok((
         command,
-        serde_json::to_vec(&json!({"query": query(sources)}))?,
+        serde_json::to_vec(&json!({"query": query(sources, tracks)}))?,
     ))
 }
 
@@ -301,8 +317,8 @@ fn change_request_base(node: &Value) -> Option<ChangeRequestBase> {
     })
 }
 
-fn change_request(node: &Value) -> Option<ChangeRequest> {
-    let state = match node["state"].as_str()? {
+fn change_request_state(node: &Value) -> Option<ChangeRequestState> {
+    Some(match node["state"].as_str()? {
         "OPEN" => match node["isDraft"].as_bool()? {
             true => ChangeRequestState::Draft,
             false => ChangeRequestState::Open,
@@ -310,7 +326,66 @@ fn change_request(node: &Value) -> Option<ChangeRequest> {
         "MERGED" => ChangeRequestState::Merged,
         "CLOSED" => ChangeRequestState::Closed,
         _ => return None,
+    })
+}
+
+/// Identities behind a parsed snapshot. An older or partial reply yields less evidence,
+/// never invented evidence.
+fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) -> Evidence {
+    let request = &exact["pullRequest"];
+    let commit = if repository["object"]["target"].is_object() {
+        &repository["object"]["target"]
+    } else {
+        &repository["object"]
     };
+    Evidence {
+        request: (|| {
+            Some(RequestEvidence {
+                path: request["repository"]["nameWithOwner"].as_str()?.to_owned(),
+                number: request["number"].as_u64()?,
+                state: change_request_state(request)?,
+            })
+        })(),
+        checks: snapshot
+            .into_iter()
+            .flat_map(|snapshot| {
+                commit["statusCheckRollup"]["contexts"]["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .zip(&snapshot.checks)
+                    .map(move |(node, check)| (snapshot, node, check))
+            })
+            .filter_map(|(snapshot, node, check)| {
+                let id = node["id"].as_str().filter(|id| id.len() <= 200)?;
+                let status = node["__typename"] == "StatusContext";
+                Some(CheckEvidence {
+                    // Services repost a status under a new ID without a new attempt.
+                    slot: if status {
+                        format!("{}:{}", snapshot.head_sha, check.name)
+                    } else {
+                        id.to_owned()
+                    },
+                    id: id.to_owned(),
+                    name: check.name.clone(),
+                    url: check.url.clone(),
+                    failed: if status {
+                        matches!(node["state"].as_str(), Some("FAILURE" | "ERROR"))
+                    } else {
+                        node["status"] == "COMPLETED"
+                            && matches!(
+                                node["conclusion"].as_str(),
+                                Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE")
+                            )
+                    },
+                })
+            })
+            .collect(),
+    }
+}
+
+fn change_request(node: &Value) -> Option<ChangeRequest> {
+    let state = change_request_state(node)?;
     let mut issues = Vec::new();
     for comment in node["comments"]["nodes"]
         .as_array()
@@ -475,7 +550,7 @@ fn parse(
 }
 
 fn alias_index(alias: &str, count: usize) -> Option<usize> {
-    let digits = alias.strip_prefix('r')?;
+    let digits = alias.strip_prefix(['r', 'p'])?;
     if digits.len() > 1 && digits.starts_with('0') {
         return None;
     }
@@ -547,6 +622,7 @@ pub(super) fn normalize<'a>(
         .into_iter()
         .chain(value["_retry_after"].as_u64())
         .max();
+    let mut observed = BTreeMap::new();
     let results = subscribers
         .into_iter()
         .filter_map(|source| {
@@ -555,22 +631,31 @@ pub(super) fn normalize<'a>(
                 .iter()
                 .position(|queried| same_target(queried, source))?;
             let alias = format!("r{index}");
-            let result = if let Some(error) = &global_error {
-                Err(error.clone())
-            } else if let Some(error) = errors.and_then(|errors| {
+            if let Some(error) = &global_error {
+                return Some((source.clone(), Err(error.clone())));
+            }
+            let repository = &value["data"][alias.as_str()];
+            let result = if let Some(error) = errors.and_then(|errors| {
                 errors
                     .iter()
                     .find(|error| error["path"][0].as_str() == Some(alias.as_str()))
             }) {
                 Err(graphql_error(error))
             } else {
-                parse(source, &value["data"][alias.as_str()], now, branch_index)
+                parse(source, repository, now, branch_index)
             };
+            // A deleted fork fails its own lookup, not the one in the base repository.
+            let exact = &value["data"][format!("p{index}")];
+            observed.insert(
+                source.clone(),
+                evidence(repository, result.as_ref().ok(), exact),
+            );
             Some((source.clone(), result))
         })
         .collect();
     BatchResponse {
         results,
+        evidence: observed,
         global_error,
         retry_after,
     }
@@ -624,6 +709,7 @@ pub(super) fn response<'a>(
             .collect();
         Ok(BatchResponse {
             results,
+            evidence: BTreeMap::new(),
             global_error: Some(error),
             retry_after: Some(delay),
         })
@@ -850,7 +936,7 @@ printf '{"data":{"r0":{"object":{"oid":"abc","statusCheckRollup":{"contexts":{"n
             std::fs::create_dir(&source.cwd).unwrap();
             source.cwd = std::fs::canonicalize(&source.cwd).unwrap();
             let sources = [source.clone()];
-            let (mut command, _) = request(&sources).unwrap();
+            let (mut command, _) = request(&sources, &Tracks::default()).unwrap();
             assert_eq!(command.get_current_dir(), Some(source.cwd.as_path()));
             assert_eq!(command.get_envs().count(), 0);
             // Override PATH only on this child; never mutate the test process's auth/env.

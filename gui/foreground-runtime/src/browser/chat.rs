@@ -2644,7 +2644,8 @@ fn channel_order(channel: &ChannelEntry) -> (u8, &str) {
     let order = match (channel.direct, channel.name.as_str()) {
         (false, "#desk") => 0,
         (false, "#team") => 1,
-        _ => 2,
+        (false, "#events") => 2,
+        _ => 3,
     };
     (order, channel.id.as_ref())
 }

@@ -456,7 +456,8 @@ pub(super) fn member_group(entry: &ChannelRosterEntry) -> MemberGroup {
         };
     }
     match entry.participant.kind {
-        ParticipantKind::Agent => MemberGroup::Agents,
+        // The backend is never a member; an unexpected row must not look like the user.
+        ParticipantKind::Agent | ParticipantKind::System => MemberGroup::Agents,
         ParticipantKind::User => MemberGroup::Users,
     }
 }
@@ -3751,6 +3752,9 @@ fn paint_history(
         let duplicate = duplicates.get(meta.author.display_name.as_str()) == Some(&None);
         let name = if meta.author.kind == ParticipantKind::User {
             "You".into()
+        } else if meta.author.kind == ParticipantKind::System {
+            // No handle: an agent that takes the same name still shows one.
+            display_name.clone()
         } else if duplicate {
             let short: String = meta
                 .author
@@ -4091,8 +4095,10 @@ fn channel_name(summary: &ChannelSummary) -> String {
 }
 
 fn sender_role(participant: &Participant) -> Role {
-    if participant.kind == ParticipantKind::User {
-        return Role::Accent;
+    match participant.kind {
+        ParticipantKind::User => return Role::Accent,
+        ParticipantKind::System => return Role::Muted,
+        ParticipantKind::Agent => {}
     }
     let mut hash = DefaultHasher::new();
     participant.id.hash(&mut hash);
@@ -4256,6 +4262,7 @@ mod tests {
                     mentions: Vec::new(),
                     mention_spans: Vec::new(),
                     coordinator_addressee: None,
+                    event: None,
                     reply_to: None,
                     attachments: attachments.iter().map(|file| file.id.clone()).collect(),
                     source: None,
@@ -5001,6 +5008,7 @@ mod tests {
                         mentions: Vec::new(),
                         mention_spans: Vec::new(),
                         coordinator_addressee: None,
+                        event: None,
                         reply_to: None,
                         attachments: ids.into(),
                         source: None,
@@ -5453,6 +5461,7 @@ mod tests {
                         mentions: vec![coordinator.id.clone()],
                         mention_spans,
                         coordinator_addressee: Some(coordinator.clone()),
+                        event: None,
                         reply_to: None,
                         attachments: Vec::new(),
                         source: None,
@@ -6507,6 +6516,7 @@ mod tests {
                         mentions: Vec::new(),
                         mention_spans: Vec::new(),
                         coordinator_addressee: None,
+                        event: None,
                         reply_to: None,
                         attachments: Vec::new(),
                         source: None,

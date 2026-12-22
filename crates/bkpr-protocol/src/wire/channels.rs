@@ -31,7 +31,11 @@ wire_enum!(WakePolicy {
     None,
     CoordinatorFirst
 });
-wire_enum!(ParticipantKind { User, Agent });
+wire_enum!(ParticipantKind {
+    User,
+    Agent,
+    System
+});
 wire_enum!(PostIntent {
     Note,
     Question,
@@ -228,6 +232,7 @@ pub(super) fn write_request(
             limit,
             supports_file_attachments,
             supports_attachment_spans,
+            supports_events,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let before = write_optional_sequence(b, *before, budget, depth)?;
@@ -240,6 +245,7 @@ pub(super) fn write_request(
                 after,
                 *supports_file_attachments,
                 *supports_attachment_spans,
+                *supports_events,
             );
             G::create_channel_request_history(b, offset)
         }
@@ -248,6 +254,7 @@ pub(super) fn write_request(
             message_id,
             supports_file_attachments,
             supports_attachment_spans,
+            supports_events,
         } => {
             let channel = write_text(b, channel_id.as_ref(), budget)?;
             let message = write_text(b, message_id.as_ref(), budget)?;
@@ -257,6 +264,7 @@ pub(super) fn write_request(
                 message,
                 *supports_file_attachments,
                 *supports_attachment_spans,
+                *supports_events,
             );
             G::create_channel_request_read(b, offset)
         }
@@ -463,12 +471,14 @@ pub(super) fn read_request(
             limit: v.limit()?,
             supports_file_attachments: v.supports_file_attachments()?,
             supports_attachment_spans: v.supports_attachment_spans()?,
+            supports_events: v.supports_events()?,
         },
         R::ChannelRequestRead(v) => ChannelRequest::Read {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
             message_id: MessageId(read_id(v.message_id()?, budget)?),
             supports_file_attachments: v.supports_file_attachments()?,
             supports_attachment_spans: v.supports_attachment_spans()?,
+            supports_events: v.supports_events()?,
         },
         R::ChannelRequestMarkRead(v) => ChannelRequest::MarkRead {
             channel_id: ChannelId(read_id(v.channel_id()?, budget)?),
@@ -1239,6 +1249,18 @@ fn write_message(
         .as_ref()
         .map(|holder| write_participant(b, holder, budget, depth + 1))
         .transpose()?;
+    validate_event(value)?;
+    let event = value
+        .event
+        .as_ref()
+        .map(|event| -> Result<_> {
+            budget.node(depth + 1)?;
+            let kind = write_text(b, &event.kind, budget)?;
+            let id = write_text(b, &event.id, budget)?;
+            let url = write_optional_text(b, event.url.as_deref(), budget)?;
+            Ok(g::ChannelEvent::create(b, kind, id, url))
+        })
+        .transpose()?;
     Ok(g::ChannelMessageSummary::create(
         b,
         id,
@@ -1253,6 +1275,7 @@ fn write_message(
         source,
         role,
         coordinator_addressee,
+        event,
     ))
 }
 
@@ -1298,6 +1321,17 @@ fn read_message(
             .coordinator_addressee()?
             .map(|holder| read_participant(holder, budget, depth + 1))
             .transpose()?,
+        event: v
+            .event()?
+            .map(|event| -> Result<_> {
+                budget.node(depth + 1)?;
+                Ok(Box::new(ChannelEvent {
+                    kind: read_id(event.kind()?, budget)?,
+                    id: read_id(event.id()?, budget)?,
+                    url: event.url()?.map(|url| read_text(url, budget)).transpose()?,
+                }))
+            })
+            .transpose()?,
     };
     ensure!(
         message.role.is_none() || message.author.kind == ParticipantKind::Agent,
@@ -1305,7 +1339,19 @@ fn read_message(
     );
     message.validate_mention_spans(text)?;
     validate_coordinator_addressee(&message)?;
+    validate_event(&message)?;
     Ok(message)
+}
+
+fn validate_event(message: &MessageSummary) -> Result<()> {
+    ensure!(
+        (message.author.kind == ParticipantKind::System) == message.event.is_some(),
+        "a channel event identity requires the backend author, and only it"
+    );
+    message
+        .event
+        .as_ref()
+        .map_or(Ok(()), |event| event.validate())
 }
 
 fn validate_coordinator_addressee(message: &MessageSummary) -> Result<()> {
