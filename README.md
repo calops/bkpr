@@ -358,7 +358,8 @@ several launches share a group, **Show N original observations** lists the lates
 windows from each live launch. Reset countdowns and observation ages use
 days/hours/minutes; a due reset never fabricates a refill.
 Used-fraction bars are green, yellow from 50%, and red from 80%; applications
-can supply another named threshold policy. An outlined bar has no known used share,
+can supply another named threshold policy. A banked-reset inventory shows one
+solid blue section per reset left (an empty track for none). An outlined bar has no known used share,
 a red rim marks a quota the provider reports as limited, and a dotted line marks an
 account without reported windows. When a provider has multiple distinct identities,
 including source-local unknown credentials, each tile's mark gets a colored ring and

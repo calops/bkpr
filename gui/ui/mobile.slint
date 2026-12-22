@@ -706,6 +706,7 @@ export component AppWindow inherits PhoneWindow {
                 anchor-x: usage-grid.anchor-x; anchor-y: usage-grid.anchor-y;
                 anchor-width: usage-grid.anchor-width; anchor-height: usage-grid.anchor-height;
                 back-openness: root.back-openness(BackPage.usage);
+                navigation-duration: root.back-duration(BackPage.usage);
                 closed(index) => { usage-grid.focus-tile(index); }
             }
         }
@@ -1278,6 +1279,7 @@ export component ForegroundPane inherits PhoneWindow {
         usage-open <=> root.usage-open;
         usage-details-shown <=> root.usage-details-shown;
         usage-back-openness: root.back-openness(BackPage.usage);
+        usage-navigation-duration: root.back-duration(BackPage.usage);
         manage-back-openness: root.back-openness(BackPage.manage);
         workspace-back-openness: root.back-openness(BackPage.workspaces);
         closing-opening-session: root.leaving(BackPage.workspaces) && root.outgoing-opening;

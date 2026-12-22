@@ -78,6 +78,23 @@ impl Harness {
         )
     }
 
+    /// The most separate runs of `color` on any pixel row of a tile.
+    fn tile_runs(&self, index: usize, color: Color) -> usize {
+        let (x, y, w, h) = self.tile(index);
+        let target = Rgb8Pixel::new(color.red(), color.green(), color.blue());
+        (y as u32..(y + h) as u32)
+            .map(|row| {
+                let hits = (x as u32..(x + w) as u32)
+                    .map(|column| self.pixels[(row * self.width + column) as usize] == target);
+                hits.fold((0, false), |(runs, inside), hit| {
+                    (runs + usize::from(hit && !inside), hit)
+                })
+                .0
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
     fn pixel(&self, x: f32, y: f32) -> Rgb8Pixel {
         self.pixels[(y as u32 * self.width + x as u32) as usize]
     }
@@ -128,6 +145,8 @@ fn window(
         age: "Quantity observed 10m ago".into(),
         show_gauge: fraction.is_some(),
         fraction: fraction.unwrap_or_default(),
+        counted: fraction.is_none(),
+        sections: 5,
         level,
         native_limit: limit,
         ..Default::default()
@@ -197,7 +216,15 @@ fn tiles() -> Vec<UsageAccountRow> {
             UsageBrand::Generic,
             "",
             -1,
-            vec![window("Daily", Some(0.1), Normal, Unknown)],
+            vec![
+                window("Daily", Some(0.1), Normal, Unknown),
+                UsageWindowRow {
+                    value: "0 resets left".into(),
+                    amounts: "Usage unknown · 0 resets remaining".into(),
+                    sections: 0,
+                    ..window("Spent resets", None, UsageLevel::Unknown, Unknown)
+                },
+            ],
         ),
         tile(
             "Zed",
@@ -346,6 +373,9 @@ fn bars_use_severity_ink_and_unknown_or_unavailable_quotas_show_none() {
             harness.tile_has(0, green) && harness.tile_has(0, amber) && harness.tile_has(0, error)
         );
         assert!(harness.tile_has(1, green) && !harness.tile_has(1, error));
+        let info = f.get_info();
+        assert_eq!(harness.tile_runs(0, info), 5, "one section per reset left");
+        assert!(!harness.tile_has(3, info), "no resets left fills nothing");
         for color in [green, amber, error] {
             assert!(
                 !harness.tile_has(2, color),
@@ -355,7 +385,7 @@ fn bars_use_severity_ink_and_unknown_or_unavailable_quotas_show_none() {
         harness.dump(if dark { "grid-dark" } else { "grid-light" });
         harness.fixture.set_cached(true);
         harness.settle();
-        for color in [green, amber, error] {
+        for color in [green, amber, error, harness.fixture.get_info()] {
             assert!(!harness.tile_has(0, color), "cached bars are muted");
         }
     }

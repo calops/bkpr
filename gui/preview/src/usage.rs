@@ -41,6 +41,21 @@ fn compact_value(window: &UsageWindow) -> String {
     }
 }
 
+/// Whole banked resets left, when the native report counts them exactly.
+fn resets_left(window: &UsageWindow) -> Option<i32> {
+    match (&window.unit, window.remaining) {
+        (UsageUnit::Resets {}, Some(left))
+            if left.is_finite()
+                && left >= 0.0
+                && left.fract() == 0.0
+                && left <= f64::from(i32::MAX) =>
+        {
+            Some(left as i32)
+        }
+        _ => None,
+    }
+}
+
 fn window_row(window: &UsageWindow, thresholds: &UsageThresholds) -> UsageWindowRow {
     let mut amounts = Vec::with_capacity(3);
     if window.used.is_none() && window.remaining.is_none() {
@@ -77,6 +92,8 @@ fn window_row(window: &UsageWindow, thresholds: &UsageThresholds) -> UsageWindow
         age: Default::default(),
         show_gauge: fraction.is_some(),
         fraction: fraction.unwrap_or_default().clamp(0.0, 1.0) as f32,
+        counted: resets_left(window).is_some(),
+        sections: resets_left(window).unwrap_or_default(),
         level,
         native_limit: match window.limited {
             Some(true) => UsageLimitState::Limited,
@@ -1073,6 +1090,16 @@ mod tests {
         assert_eq!(
             values,
             ["25%", "17 / 20 requests", "5 resets left", "Unknown"]
+        );
+        let sections: Vec<_> = tile
+            .windows
+            .iter()
+            .map(|window| window.counted.then_some(window.sections))
+            .collect();
+        assert_eq!(
+            sections,
+            [None, None, Some(5), None],
+            "only exact reset counts are sectioned"
         );
         assert_eq!(
             tile.summary,

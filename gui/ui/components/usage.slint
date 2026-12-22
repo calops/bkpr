@@ -24,6 +24,10 @@ export struct UsageWindowRow {
     duration: string,
     show-gauge: bool,
     fraction: float,
+    // A banked-reset inventory with an exact count of whole resets left,
+    // drawn as one bar section each.
+    counted: bool,
+    sections: int,
     level: UsageLevel,
     native-limit: UsageLimitState,
     scope: string,
@@ -91,24 +95,45 @@ component UsageLogo inherits Rectangle {
     }
 }
 
-// One quota as a bar: a filled gauge for a known share, an outline without a
-// known share, and an error rim when the provider reports a limit.
+// One quota as a bar: a filled gauge for a known share, one solid section per
+// banked reset left (an empty track for none), an outline without a known
+// share, and an error rim when the provider reports a limit.
 component UsageBar inherits Rectangle {
     in property <UsageWindowRow> window;
     in property <bool> quiet;
     private property <bool> limited: root.window.native-limit == UsageLimitState.limited;
+    private property <bool> counted: root.window.counted;
+    private property <bool> track: root.window.show-gauge || root.counted;
     private property <color> ink: UsageStyle.ink(root.window.level, root.window.native-limit, root.quiet);
+    private property <color> section-ink: root.quiet ? Theme.muted : root.limited ? Theme.error : Theme.info;
+    private property <length> section-gap: 2px;
+    private property <length> section-width: root.counted && root.window.sections > 0
+        ? (self.width - (root.window.sections - 1) * root.section-gap) / root.window.sections : 0px;
     border-radius: self.height / 2;
-    background: root.window.show-gauge ? Theme.rule : transparent;
-    border-width: root.limited || !root.window.show-gauge ? 1px : 0px;
+    background: root.track && !(root.counted && root.window.sections > 0) ? Theme.rule : transparent;
+    border-width: root.limited || !root.track ? 1px : 0px;
     border-color: root.limited && !root.quiet ? Theme.error : Theme.muted;
     accessible-role: none;
-    if root.window.show-gauge && root.window.fraction > 0: Rectangle {
+    if !root.counted && root.window.show-gauge && root.window.fraction > 0: Rectangle {
         x: 0px;
         width: max(parent.height, parent.width * clamp(root.window.fraction, 0, 1));
         height: parent.height;
         border-radius: self.height / 2;
         background: root.ink;
+    }
+    if root.counted && root.section-width >= 2px: Rectangle {
+        for index in root.window.sections: Rectangle {
+            x: index * (root.section-width + root.section-gap);
+            width: root.section-width;
+            height: parent.height;
+            border-radius: min(self.height, self.width) / 2;
+            background: root.section-ink;
+        }
+    }
+    // Too many sections to separate at this width: one solid line.
+    if root.counted && root.window.sections > 0 && root.section-width < 2px: Rectangle {
+        border-radius: self.height / 2;
+        background: root.section-ink;
     }
 }
 
@@ -327,10 +352,12 @@ export component UsageDetails inherits Rectangle {
     in property <length> anchor-width;
     in property <length> anchor-height;
     in property <float> back-openness: -1;
+    // Zero while a committed Back gesture has already carried the motion.
+    in property <duration> navigation-duration: Theme.navigation;
     callback closed(int);
 
     out property <float> normal-openness: root.open >= 0 ? 1 : 0;
-    animate normal-openness { duration: Theme.navigation; easing: Theme.curve; }
+    animate normal-openness { duration: root.navigation-duration; easing: Theme.curve; }
     out property <float> openness: root.back-openness < 0 ? root.normal-openness : root.back-openness;
     // The tile shown while opening or closing.
     private property <int> shown: -1;

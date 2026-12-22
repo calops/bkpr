@@ -76,6 +76,7 @@ export component ForegroundCatalog inherits Rectangle {
     in property <string> usage-notice;
     in property <bool> usage-cached;
     in property <float> usage-back-openness: -1;
+    in property <duration> usage-navigation-duration: Theme.navigation;
     out property <float> usage-openness: usage-details.normal-openness;
     public function close-usage() { usage-details.close(); }
     in property <[SavedRemote]> saved-hosts;
@@ -607,6 +608,7 @@ export component ForegroundCatalog inherits Rectangle {
             anchor-x: usage-grid.anchor-x; anchor-y: usage-grid.anchor-y;
             anchor-width: usage-grid.anchor-width; anchor-height: usage-grid.anchor-height;
             back-openness: root.usage-back-openness;
+            navigation-duration: root.usage-navigation-duration;
             closed(index) => { usage-grid.focus-tile(index); }
         }
     }
