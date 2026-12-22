@@ -1680,3 +1680,87 @@ fn workspace_role_delegation_does_not_replay_or_share_private_history() {
     assert_eq!(messages[0].text, "first tenure only");
     assert!(messages[0].current_delegation.is_none());
 }
+
+#[test]
+fn direct_desk_report_and_question_wake_only_the_mentioned_coordinator() {
+    let root = private_root();
+    let (registry, _server, producer, coordinator) = open_channel_pair(root.path());
+    let bystander = add_channel_peer(&registry, launch_spec(root.path(), "third", "third"));
+    assign_fixture_coordinator(&registry, &coordinator);
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let desk = desk_channel(&registry, &workspace);
+    let receivers =
+        [&producer, &coordinator, &bystander].map(|launch| (launch, receiver(&registry, launch)));
+
+    let ChannelResponse::Posted {
+        message: request, ..
+    } = channel(
+        &registry,
+        None,
+        post(&desk, "please check this", PostIntent::Note),
+    )
+    .unwrap()
+    else {
+        panic!("expected the user post");
+    };
+    let coordinator_receiver = &receivers[1].1;
+    let wake = subscribe(&registry, &coordinator, coordinator_receiver);
+    settle_wake(&registry, &coordinator, coordinator_receiver, &wake);
+
+    let roster = agent_channel(
+        &registry,
+        &producer,
+        ChannelRequest::ListMembers {
+            channel_id: desk.clone(),
+            after: None,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    let mention = roster["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["role"]["role"] == "coordinator")
+        .unwrap()["mention_id"]
+        .as_str()
+        .unwrap();
+
+    for (text, intent) in [
+        ("here is the result", PostIntent::Report),
+        ("which one do you want?", PostIntent::Question),
+    ] {
+        let ChannelRequest::Post {
+            channel_id,
+            post: mut direct,
+        } = post(&desk, text, intent)
+        else {
+            unreachable!()
+        };
+        direct.reply_to = Some(request.id.clone());
+        direct.mentions.push(ParticipantId(mention.into()));
+        let receipt = agent_channel(
+            &registry,
+            &producer,
+            ChannelRequest::Post {
+                channel_id,
+                post: direct,
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt["wake_count"], 1);
+        assert_eq!(receipt["attention"], true);
+        for (launch, receiver) in &receivers {
+            let wake = subscribe(&registry, launch, receiver);
+            if launch.grant.launch_id == coordinator.grant.launch_id {
+                assert_eq!(
+                    wake["channel_wake"]["addressed_message_id"],
+                    receipt["message"]["id"]
+                );
+                settle_wake(&registry, launch, receiver, &wake);
+            } else {
+                assert!(wake.is_null(), "unexpected wake: {wake}");
+            }
+        }
+    }
+}

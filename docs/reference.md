@@ -934,15 +934,27 @@ explicit passthrough invocations remain unchanged.
 | `display_input` | Typed X11 keysym or source-pixel pointer events, or release held controls, for an exact display controller |
 | `read_result` | Temporary, authenticated pages for an explicitly oversized result |
 
+An agent posts its own standalone result, data or screenshot directly to `#desk`
+with `intent: report`, and uses `intent: question` for a question no other agent
+can answer. It replies to the verified original user post when there is one, and
+mentions the current Coordinator on that same post. `channel_members` marks the
+Coordinator with `role.role: "coordinator"` and returns the `mention_id` to use;
+`@coordinator` in agent text doesn't route. Without an eligible Coordinator, or
+if the saved policy doesn't wake it, the post still goes to the user. No lead,
+approval, `#team` copy or DM is involved, and the Coordinator doesn't restate it.
+Ordinary progress isn't a report.
+
+`#team` is for joint decisions, conflicting proposals, dependencies and handoffs.
 The user chooses the lead for the current authenticated request only, not for
 unrelated requests. The lead posts one unmentioned kickoff in `#team` with a
 proposal and a `source: {channel_id, message_id}` linking the original user post,
 then checks the receipt. With `wake_count: 0`, proceed without peer input or
 report the blocker. A positive count isn't a delivery receipt; wait for native
 wakes instead of polling. Peers contribute one substantive finding, objection
-or improvement instead of echoing agreement. Only the lead sends one synthesis
-to the exact original `#desk` `reply_target` unless the user explicitly requests
-individual reports. A wake that needs no action needs no terminal chatter.
+or improvement instead of echoing agreement. For that joint work, only the lead
+sends one synthesis to the exact original `#desk` `reply_target` unless the user
+explicitly requests individual reports. A wake that needs no action needs no
+terminal chatter.
 
 By default in a new `#team`, user and agent posts without agent mentions wake
 eligible peers. Exact agent mentions narrow policy recipients to the named
