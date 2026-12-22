@@ -117,12 +117,14 @@ jobs:
     runs-on: macos-15
     steps: *native_build
   android-preview:
+    name: Android
     if: github.ref_type != 'tag' && needs.prepare.outputs.build == 'true'
     needs: prepare
     uses: ./.github/workflows/mobile-preview.yml
     with:
       phone-test: false
   android-phone-test:
+    name: Android release
     if: needs.prepare.outputs.release == 'true'
     needs: prepare
     uses: ./.github/workflows/mobile-preview.yml
