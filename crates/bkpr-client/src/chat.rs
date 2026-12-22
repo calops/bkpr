@@ -2627,6 +2627,7 @@ impl Chat {
             .filter(|draft| draft.completion.is_some() && !draft.slash_completing());
         let role_target = mention.is_some_and(Draft::completing_role_target);
         let members = self.paint.member_page_rows() != 0
+            || self.paint.unnamed_mention()
             || picker == Some(Picker::Invite)
             || mention.is_some() && !role_target;
         let candidates = picker.is_some() || role_target && self.roles_enabled == Some(true);
