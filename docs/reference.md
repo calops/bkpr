@@ -1526,6 +1526,10 @@ semantic styles continue to use Bkpr's appearance recipe.
 
 Previews only change what this client draws. The pane's current size owner
 publishes its committed defaults and ANSI16 palette to the virtual terminal.
+Every client draws panes with its own defaults and observed ANSI16 colors, whoever
+owns the size, so an unfocused or newly attached pane has the right background from
+its first frame. In inferred mode, colors an application set through OSC 4, 10 or
+11 are kept when they differ from the published defaults; a preset replaces them.
 OSC 4, 10 and 11 queries return effective colors, including any application
 overrides. These overrides survive theme commits until the app resets them.
 CSI `?996n` reports light/dark based on the published default background.

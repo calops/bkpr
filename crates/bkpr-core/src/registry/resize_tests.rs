@@ -527,6 +527,44 @@ read -r line"#;
 }
 
 #[test]
+fn passive_visible_views_see_unseeded_defaults_without_application_overrides() {
+    let fixture = Fixture::new();
+    let registry = &fixture.registry;
+    let home = fixture.home("passive-colors");
+    let pane_id = spawn_shell(registry, &home, vec!["/bin/sh".into()]);
+    let passive = view(registry, &pane_id, 80);
+    let policy = |spec| {
+        pane_request(
+            registry,
+            &pane_id,
+            PaneRequest::Update {
+                view_id: passive.clone(),
+                spec,
+            },
+        )
+        .unwrap();
+    };
+    policy(ViewSpec {
+        visible: false,
+        interactive: false,
+        ..policy_spec(80)
+    });
+    policy(policy_spec(80));
+    let snapshot = poll(registry, &pane_id, &passive);
+    assert!(snapshot.size_owner.is_none());
+    assert!(
+        pane_request(
+            registry,
+            &pane_id,
+            colors(passive.clone(), None, None, None)
+        )
+        .is_err()
+    );
+    assert_eq!(snapshot.color_overrides, Some(Default::default()));
+    assert_eq!(snapshot.frame.unwrap().background, [0; 3]);
+}
+
+#[test]
 fn queued_colors_cannot_apply_after_the_exact_size_owner_changes() {
     let fixture = Fixture::new();
     let registry = &fixture.registry;
