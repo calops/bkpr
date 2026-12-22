@@ -2784,10 +2784,8 @@ Quit old Bkpr sessions and stop their daemon yourself before switching installs.
 The macOS build job stages the existing Nix binaries, uses macOS's system
 `libiconv`, and bundles the OpenSSL dylibs. It rejects unexpected Mach-O load
 paths.
-Apple's `pkgbuild` and `productbuild` assemble the installer; no second
-Cargo build or third-party bundler is needed. Dispatch **Build, cache and
-publish** with `macos_installer_smoke` checked to build an unsigned installer
-and test it on a second Mac runner without Nix. That run doesn't publish a release.
+Apple's `pkgbuild` and `productbuild` assemble the installer without a second
+Cargo build or a third-party bundler. This runs only for release tags.
 
 Tagged releases upload the same installer that passed the clean Mac install
 and CLI/daemon smoke. Older releases and their assets are left unchanged.
@@ -2825,14 +2823,13 @@ Merging the release PR tags its exact commit and dispatches **Build, cache and
 publish**. If dispatch alone fails after tagging, rerun the publish job or
 dispatch `cache.yml` on the existing tag. Do not move the tag.
 
-Only the tagged run builds publishable assets. Its Nix/Cachix matrix and packaged
-loader checks, clean macOS installer test, and signed ARM64 phone APK must all
-succeed before GitHub Release publication or advancement of `unstable` for a
-release tag. The macOS installer and signed APK are release assets; Android
-preview/debug builds are not. Branch dispatch never publishes or advances
-`unstable`.
+Only release tags build publishable assets or advance `unstable`. All three
+Nix/Cachix builds and packaged loader checks, the clean macOS installer test,
+and the signed ARM64 phone APK must succeed before either action. The macOS
+installer and signed APK are release assets; Android preview/debug builds are not.
 
-Ordinary PRs and pushes to `main` still run native and Android build checks.
+Ordinary PRs and pushes to `main` run Linux builds and Android preview checks.
+GitHub marks the macOS build and installer check as skipped outside release tags.
 Superseded builds for the same PR or branch are cancelled. The generated release
 PR and its merge skip the duplicate package jobs; preparation validates the
 version and both lockfiles before opening or updating the PR.

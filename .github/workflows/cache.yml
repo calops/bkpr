@@ -6,11 +6,6 @@ on:
     tags:
       - "**"
   workflow_dispatch:
-    inputs:
-      macos_installer_smoke:
-        description: Build and test an unsigned Apple Silicon installer without publishing it
-        type: boolean
-        default: false
 permissions:
   contents: read
   pull-requests: read
@@ -73,10 +68,8 @@ jobs:
             runner: ubuntu-24.04
           - system: aarch64-linux
             runner: ubuntu-24.04-arm
-          - system: aarch64-darwin
-            runner: macos-15
     runs-on: ${{ matrix.runner }}
-    steps:
+    steps: &native_build
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -96,7 +89,7 @@ jobs:
           name: bkpr
           authToken: ${{ needs.prepare.outputs.upload_cache == 'true' && secrets.CACHIX_AUTH_TOKEN || '' }}
           skipPush: ${{ needs.prepare.outputs.upload_cache != 'true' }}
-      - name: Build packages for ${{ matrix.system }}
+      - name: Build native packages
         run: nix build --no-link .#bkpr .#libghostty-vt
       - name: Exercise packaged executable loaders
         run: |
@@ -104,26 +97,34 @@ jobs:
           "$package/bin/bkpr" --help
           "$package/bin/bkprd" --help
       - name: Build standalone Apple Silicon installer
-        if: matrix.system == 'aarch64-darwin' && (needs.prepare.outputs.release == 'true' || inputs.macos_installer_smoke)
+        if: runner.os == 'macOS'
         run: |
           openssl_source=$(nix build --no-link --print-out-paths .#bkpr.opensslSource)
           bash .github/scripts/macos-package.sh \
             "$(nix path-info .#bkpr.binaries)" "$(nix path-info .#bkpr.terminfo)" \
             "$openssl_source" "$RUNNER_TEMP/bkpr-macos-arm64-unsigned.pkg"
       - uses: actions/upload-artifact@v7
-        if: matrix.system == 'aarch64-darwin' && (needs.prepare.outputs.release == 'true' || inputs.macos_installer_smoke)
+        if: runner.os == 'macOS'
         with:
           name: bkpr-macos-arm64
           path: ${{ runner.temp }}/bkpr-macos-arm64-unsigned.pkg
           if-no-files-found: error
           overwrite: true
+  build-macos:
+    name: build (aarch64-darwin, macos-15)
+    if: needs.prepare.outputs.build == 'true' && needs.prepare.outputs.release == 'true'
+    needs: prepare
+    runs-on: macos-15
+    steps: *native_build
   android-preview:
+    name: Android
     if: github.ref_type != 'tag' && needs.prepare.outputs.build == 'true'
     needs: prepare
     uses: ./.github/workflows/mobile-preview.yml
     with:
       phone-test: false
   android-phone-test:
+    name: Android release
     if: needs.prepare.outputs.release == 'true'
     needs: prepare
     uses: ./.github/workflows/mobile-preview.yml
@@ -133,8 +134,8 @@ jobs:
       ANDROID_TEST_KEYSTORE: ${{ secrets.ANDROID_TEST_KEYSTORE }}
       ANDROID_TEST_STORE_PASSWORD: ${{ secrets.ANDROID_TEST_STORE_PASSWORD }}
   verify-macos-installer:
-    if: needs.prepare.outputs.release == 'true' || inputs.macos_installer_smoke
-    needs: [prepare, build]
+    if: needs.prepare.outputs.release == 'true'
+    needs: [prepare, build, build-macos]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
@@ -151,13 +152,13 @@ jobs:
           python3 .github/scripts/smoke-macos-package.py
   promote-unstable:
     if: >-
-      always() && !cancelled() && github.ref_type == 'tag' && github.ref_name != 'unstable' &&
-      needs.build.result == 'success' &&
-      (needs.prepare.outputs.release != 'true' ||
-       (needs.verify-macos-installer.result == 'success' && needs.android-phone-test.result == 'success'))
+      always() && !cancelled() && github.ref_type == 'tag' && needs.prepare.outputs.release == 'true' &&
+      needs.build.result == 'success' && needs.build-macos.result == 'success' &&
+      needs.verify-macos-installer.result == 'success' && needs.android-phone-test.result == 'success'
     needs:
       - prepare
       - build
+      - build-macos
       - verify-macos-installer
       - android-phone-test
     runs-on: ubuntu-24.04
@@ -180,6 +181,7 @@ jobs:
     needs:
       - prepare
       - build
+      - build-macos
       - verify-macos-installer
       - android-phone-test
     runs-on: ubuntu-24.04
