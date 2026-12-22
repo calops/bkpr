@@ -1,10 +1,9 @@
-import { ActionSurface, Caps, GlassSurface, Panel, PillButton, SceneScroll, SectionTitle, CardDivider } from "controls.slint";
+import { Brand, BrandMark } from "brand.slint";
+import { ActionSurface, GlassSurface, Panel, PillButton, SceneScroll, SectionTitle, CardDivider } from "controls.slint";
 import { Theme } from "theme.slint";
 
 export enum UsageLevel { unknown, normal, warning, danger }
 export enum UsageLimitState { unknown, limited, not-limited }
-// Provider marks with a bundled logo; other providers show their monogram.
-export enum UsageBrand { generic, anthropic, openai }
 
 export struct UsageRequirementRow {
     source: string,
@@ -36,10 +35,11 @@ export struct UsageWindowRow {
 export struct UsageAccountRow {
     provider-id: string,
     provider: string,
-    brand: UsageBrand,
+    // Providers without a bundled mark (`none`) show their monogram.
+    brand: Brand,
     monogram: string,
     account: string,
-    // Account ring for a provider with several accounts, or -1.
+    // Identity ring telling apart a provider's several tiles, or -1. Never a status.
     accent: int,
     source: string,
     status: string,
@@ -66,25 +66,23 @@ export global UsageStyle {
 }
 
 component UsageLogo inherits Rectangle {
-    in property <UsageBrand> brand;
+    in property <Brand> brand;
     in property <string> monogram;
     in property <int> accent: -1;
-    in property <color> ink: Theme.ink;
+    in property <bool> quiet;
+    private property <color> ink: root.quiet ? Theme.muted : Theme.ink;
     in property <length> size: 30px;
     width: root.size;
     height: root.size;
     border-radius: self.width / 2;
     border-width: root.accent >= 0 ? 2px : 0px;
     border-color: root.accent >= 0 ? UsageStyle.accent(root.accent) : transparent;
-    if root.brand != UsageBrand.generic: Image {
+    if root.brand != Brand.none: BrandMark {
         width: root.size * (root.accent >= 0 ? 0.62 : 0.86);
         height: self.width;
-        source: root.brand == UsageBrand.anthropic ? @image-url("../icons/claude.svg") : @image-url("../icons/openai.svg");
-        colorize: root.ink;
-        image-fit: contain;
-        accessible-role: none;
+        brand: root.brand; ink: root.ink; quiet: root.quiet;
     }
-    if root.brand == UsageBrand.generic: Text {
+    if root.brand == Brand.none: Text {
         text: root.monogram;
         color: root.ink;
         font-size: root.size * 0.5;
@@ -167,7 +165,7 @@ component UsageTile inherits ActionSurface {
         x: root.inset;
         y: (parent.height - self.height) / 2;
         brand: root.account.brand; monogram: root.account.monogram; accent: root.account.accent;
-        ink: root.quiet || root.account.muted ? Theme.muted : Theme.ink;
+        quiet: root.quiet || root.account.muted;
     }
     bars := VerticalLayout {
         x: logo.x + logo.width + 10px;
@@ -219,7 +217,6 @@ export component UsageGrid inherits VerticalLayout {
     }
 
     spacing: 8px;
-    Caps { text: "PROVIDER USAGE"; }
     if root.notice != "": Text {
         text: root.notice; color: Theme.secondary; font-size: 13px;
         wrap: word-wrap; min-width: 0px;
@@ -385,7 +382,9 @@ export component UsageDetails inherits Rectangle {
         }
     }
 
-    visible: root.shown >= 0 && root.openness > 0;
+    // Read `openness` first: an animated property that was never read at rest starts at its target,
+    // so the first opening would snap.
+    visible: root.openness > 0 && root.shown >= 0;
     // The static page behind frosts while details are open; glass off hides it.
     GlassSurface {
         width: parent.width; height: parent.height;
@@ -404,11 +403,17 @@ export component UsageDetails inherits Rectangle {
     private property <length> target-x: clamp(root.tile-x, root.margin, max(root.margin, root.width - root.margin - root.target-width));
     private property <length> target-y: clamp(root.tile-y, root.margin, max(root.margin, root.height - root.margin - root.target-height));
 
-    panel := Panel {
+    // The face, rim and shadow fade as one layer, so none of them pops over the tile.
+    Panel {
+        x: panel.x; y: panel.y; width: panel.width; height: panel.height;
+        opacity: root.openness;
+    }
+    panel := Rectangle {
         x: root.tile-x + (root.target-x - root.tile-x) * root.openness;
         y: root.tile-y + (root.target-y - root.tile-y) * root.openness;
         width: root.anchor-width + (root.target-width - root.anchor-width) * root.openness;
         height: root.anchor-height + (root.target-height - root.anchor-height) * root.openness;
+        border-radius: Theme.card-radius;
         clip: true;
         TouchArea {}
         content := VerticalLayout {
@@ -422,7 +427,7 @@ export component UsageDetails inherits Rectangle {
                 UsageLogo {
                     y: (parent.height - self.height) / 2;
                     brand: root.account.brand; monogram: root.account.monogram; accent: root.account.accent;
-                    ink: root.cached || root.account.muted ? Theme.muted : Theme.ink;
+                    quiet: root.cached || root.account.muted;
                 }
                 VerticalLayout {
                     alignment: center; spacing: 1px; horizontal-stretch: 1;

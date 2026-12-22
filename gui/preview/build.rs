@@ -57,7 +57,7 @@ fn main() {
             (
                 "usage-fixture.slint",
                 "usage-fixture.rs",
-                "UsageFixture, Appearance, UsageAccountRow, UsageRequirementRow, UsageWindowRow, UsageLevel, UsageLimitState, UsageBrand",
+                "UsageFixture, Appearance, UsageAccountRow, UsageRequirementRow, UsageWindowRow, UsageLevel, UsageLimitState, Brand",
             ),
             (
                 "glass-fixture.slint",

@@ -1,0 +1,24 @@
+import { Theme } from "theme.slint";
+
+// Harness and provider marks with a bundled image; `none` has no mark.
+export enum Brand { none, bkpr, terminal, claude, openai, opencode, pi }
+
+// The one place that chooses a brand's asset and how it may be tinted.
+export component BrandMark inherits Image {
+    in property <Brand> brand;
+    in property <color> ink: Theme.secondary;
+    // Stale or cached content. Marks that keep their own colors dim instead of taking `ink`.
+    in property <bool> quiet;
+    private property <bool> own-colors: root.brand == Brand.opencode;
+    source: root.brand == Brand.terminal ? @image-url("../icons/terminal.svg")
+        : root.brand == Brand.claude ? @image-url("../icons/claude.svg")
+        : root.brand == Brand.openai ? @image-url("../icons/openai.svg")
+        : root.brand == Brand.pi ? @image-url("../icons/pi.svg")
+        : root.brand == Brand.opencode ? (Theme.dark ? @image-url("../icons/opencode-dark.svg") : @image-url("../icons/opencode-light.svg"))
+        : root.brand == Brand.bkpr ? @image-url("../../../crates/bkpr-client/assets/bee.svg")
+        : @image-url("");
+    colorize: root.own-colors ? transparent : root.ink;
+    opacity: root.own-colors && root.quiet ? 0.5 : 1;
+    image-fit: contain;
+    accessible-role: none;
+}

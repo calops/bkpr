@@ -1,6 +1,7 @@
 import { Palette } from "std-widgets.slint";
 import { UsageGrid, UsageDetails, UsageAccountRow, UsageRequirementRow } from "../../ui/components/usage.slint";
-export { UsageAccountRow, UsageRequirementRow, UsageWindowRow, UsageLevel, UsageLimitState, UsageBrand } from "../../ui/components/usage.slint";
+export { UsageAccountRow, UsageRequirementRow, UsageWindowRow, UsageLevel, UsageLimitState } from "../../ui/components/usage.slint";
+export { Brand } from "../../ui/components/brand.slint";
 import { Appearance, Theme } from "../../ui/components/theme.slint";
 export { Appearance }
 
@@ -17,6 +18,7 @@ export component UsageFixture inherits Window {
     in property <bool> cached;
     in-out property <int> open: -1;
     in-out property <bool> showing-sources;
+    in property <float> back-openness: -1;
     out property <int> closed-index: -1;
     out property <length> origin-x: grid.origin-x;
     out property <length> origin-y: grid.origin-y;
@@ -62,6 +64,7 @@ export component UsageFixture inherits Window {
         cached: root.cached;
         open <=> root.open;
         showing-sources <=> root.showing-sources;
+        back-openness: root.back-openness;
         anchor-x: grid.anchor-x; anchor-y: grid.anchor-y;
         anchor-width: grid.anchor-width; anchor-height: grid.anchor-height;
         closed(index) => { root.closed-index = index; grid.focus-tile(index); }

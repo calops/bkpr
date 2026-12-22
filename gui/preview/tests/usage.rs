@@ -155,7 +155,7 @@ fn window(
 
 fn tile(
     provider: &str,
-    brand: UsageBrand,
+    brand: Brand,
     account: &str,
     accent: i32,
     windows: Vec<UsageWindowRow>,
@@ -184,7 +184,7 @@ fn tiles() -> Vec<UsageAccountRow> {
             sources_count: 2,
             ..tile(
                 "OpenAI",
-                UsageBrand::Openai,
+                Brand::Openai,
                 "",
                 -1,
                 vec![
@@ -202,18 +202,18 @@ fn tiles() -> Vec<UsageAccountRow> {
         },
         tile(
             "Anthropic",
-            UsageBrand::Anthropic,
+            Brand::Claude,
             "Personal",
             0,
             vec![window("Sonnet weekly", Some(0.24), Normal, Unknown)],
         ),
         UsageAccountRow {
             status: "Unavailable: Native harness has not reported limits · Live source".into(),
-            ..tile("Anthropic", UsageBrand::Anthropic, "Work", 1, Vec::new())
+            ..tile("Anthropic", Brand::Claude, "Work", 1, Vec::new())
         },
         tile(
             "Gemini",
-            UsageBrand::Generic,
+            Brand::None,
             "",
             -1,
             vec![
@@ -228,10 +228,21 @@ fn tiles() -> Vec<UsageAccountRow> {
         ),
         tile(
             "Zed",
-            UsageBrand::Generic,
+            Brand::None,
             "",
             -1,
             vec![window("Monthly", Some(0.55), Normal, Unknown)],
+        ),
+        tile(
+            "OpenCode Go",
+            Brand::Opencode,
+            "",
+            -1,
+            vec![
+                window("rolling", Some(0.34), Normal, NotLimited),
+                window("weekly", Some(0.62), Warning, NotLimited),
+                window("monthly", Some(0.12), Normal, NotLimited),
+            ],
         ),
     ]
 }
@@ -435,6 +446,70 @@ fn details_are_opaque_and_glass_off_hides_the_page_behind_them() {
     }
 }
 
+fn opencode_keeps_its_own_colors_and_dims_when_cached() {
+    for (dark, ink) in [
+        (false, Color::from_rgb_u8(0x1f, 0x1f, 0x1f)),
+        (true, Color::from_rgb_u8(0xee, 0xee, 0xee)),
+    ] {
+        let mut harness = Harness::new(393, 852, dark);
+        assert!(harness.tile_has(5, ink), "official mark, dark: {dark}");
+        harness.fixture.set_cached(true);
+        harness.settle();
+        assert!(!harness.tile_has(5, ink), "cached mark is dimmed");
+    }
+}
+
+fn the_grid_starts_without_a_title() {
+    let harness = Harness::new(393, 852, false);
+    assert_eq!(harness.fixture.get_origin_y(), 70.0, "the page's own inset");
+}
+
+/// The panel's face joins and leaves gradually whichever way the motion is driven.
+fn the_details_face_fades_with_the_motion() {
+    for dark in [false, true] {
+        let theme = if dark { "dark" } else { "light" };
+        let mut harness = Harness::new(393, 852, dark);
+        let face = harness.fixture.get_card_face();
+        let face = [face.red(), face.green(), face.blue()].map(i32::from);
+        // How far the empty strip along the panel's lower edge still is from the solid face.
+        let distance = |harness: &Harness| {
+            let f = &harness.fixture;
+            let pixel = harness.pixel(
+                f.get_panel_x() + f.get_panel_width() / 2.0,
+                f.get_panel_y() + f.get_panel_height() - 4.0,
+            );
+            [pixel.r, pixel.g, pixel.b]
+                .into_iter()
+                .zip(face)
+                .map(|(channel, face)| (i32::from(channel) - face).abs())
+                .sum::<i32>()
+        };
+        for (direction, open) in [("open", 1), ("close", -1)] {
+            harness.fixture.set_open(open);
+            let mut partial = 0;
+            for frame in 0..40 {
+                harness.step(1);
+                let openness = harness.fixture.get_openness();
+                if openness > 0.05 && openness < 0.8 {
+                    partial += 1;
+                    assert!(distance(&harness) > 0, "{direction} snapped at {openness}");
+                    harness.dump(&format!("motion-{theme}-{direction}-{frame:02}"));
+                }
+            }
+            assert!(partial > 2, "{direction} motion was sampled");
+        }
+        harness.fixture.set_open(1);
+        harness.settle();
+        assert_eq!(distance(&harness), 0, "fully open is solid");
+        for openness in [0.75, 0.5, 0.25] {
+            harness.fixture.set_back_openness(openness);
+            harness.step(1);
+            assert!(distance(&harness) > 0, "Back snapped at {openness}");
+            harness.dump(&format!("motion-{theme}-back-{openness}"));
+        }
+    }
+}
+
 // Slint's platform belongs to one thread, so the scenarios share one test.
 #[test]
 fn usage_grid_and_details() {
@@ -444,5 +519,8 @@ fn usage_grid_and_details() {
     outside_taps_and_the_close_button_dismiss_without_opening_another_tile();
     reopening_resets_the_original_observation_view();
     bars_use_severity_ink_and_unknown_or_unavailable_quotas_show_none();
+    opencode_keeps_its_own_colors_and_dims_when_cached();
+    the_grid_starts_without_a_title();
+    the_details_face_fades_with_the_motion();
     details_are_opaque_and_glass_off_hides_the_page_behind_them();
 }

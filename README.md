@@ -357,7 +357,8 @@ To regenerate the recording with the pinned native engine prepared, run
 the checked-in scene and don't need Ghostty.
 **Provider usage** above the workspace cards shows passive native-harness
 observations as a grid of tiles, one per quota group that the terminal also shows.
-Each tile has the provider's mark and one small bar per quota. Tap a tile to
+Each tile has the provider's mark and one small bar per quota, shortest window
+first; quotas without a known period follow in the reported order. Tap a tile to
 open its quota names, amounts, reset or expiry countdowns, scope and Limited
 status over the page; tap outside it, press Back or Escape to close it. When
 several launches share a group, **Show N original observations** lists the latest
@@ -367,9 +368,10 @@ Used-fraction bars are green, yellow from 50%, and red from 80%; applications
 can supply another named threshold policy. A banked-reset inventory shows one
 solid blue section per reset left (an empty track for none). An outlined bar has no known used share,
 a red rim marks a quota the provider reports as limited, and a dotted line marks an
-account without reported windows. When a provider has multiple distinct identities,
-including source-local unknown credentials, each tile's mark gets a colored ring and
-its details name the account; unattributed Omp OpenCode Go reports are treated as one account.
+account without reported windows. When a provider has several tiles, each mark gets a
+colored ring that only tells the accounts apart; it isn't a status. Details name the account
+when the provider has multiple distinct identities, including source-local unknown
+credentials; unattributed Omp OpenCode Go reports are treated as one account.
 The overview has no focused harness, so fresh observations keep their severity
 colors regardless of a publisher's credential selection. The daemon withdraws a
 launch's observations when it ends. Connection loss can leave cached observations,
