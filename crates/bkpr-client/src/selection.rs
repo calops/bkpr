@@ -394,6 +394,7 @@ impl App {
 
     pub(super) fn history_selection_owner(&self) -> bool {
         self.chat.is_attending()
+            && self.chat_active()
             && self.host_focused
             && !self.backgrounded
             && !self.state.sidebar.active
@@ -455,7 +456,7 @@ impl App {
     }
 
     pub(super) fn copy_focused_selection(&mut self) -> Result<()> {
-        if self.chat.visible() {
+        if self.chat_active() {
             self.queue_history_copy();
             return Ok(());
         }

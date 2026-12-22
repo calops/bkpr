@@ -47,6 +47,7 @@ impl Attachment {
             Self::Remote(session) => session.endpoint(),
         }
         .with_graphical_panes()
+        .with_chat_panes()
     }
     fn info(&self) -> &SessionInfo {
         match self {
@@ -540,12 +541,8 @@ fn refresh_presentation(index: usize, session: &mut Session, empty: &EmptyMetada
                 statuses,
                 history,
                 app.state.workspace.as_ref(),
-                (!app.chat.visible())
-                    .then_some(app.state.window.as_ref())
-                    .flatten(),
-                (!app.chat.visible())
-                    .then_some(app.state.focused.as_ref())
-                    .flatten(),
+                app.state.window.as_ref(),
+                app.state.focused.as_ref(),
             )
         } else {
             (
@@ -628,6 +625,7 @@ fn refresh_presentation(index: usize, session: &mut Session, empty: &EmptyMetada
 fn empty_registry() -> RegistrySnapshot {
     RegistrySnapshot {
         graphical_panes: Vec::new(),
+        chat_panes: Vec::new(),
         revision: 0,
         workspaces: Vec::new(),
         panes: Vec::new(),
@@ -967,12 +965,12 @@ impl Coordinator {
             slot: index,
             generation: session.generation,
         });
-        self.tree.lock().unwrap().set_channel_attention(
+        self.tree.lock().unwrap().set_chat_lines(
             crate::tree::Owner {
                 slot: index,
                 generation: session.generation,
             },
-            HashSet::new(),
+            HashMap::new(),
         );
         session.notifications_attempted = false;
         let mut app = session.app.take();
@@ -1112,6 +1110,15 @@ impl Coordinator {
                 .unwrap_or_else(|error| error.into_inner())
                 .reconcile(sessions, owner);
             self.tree_owner = Some(owner);
+        }
+        for (slot, session) in self.sessions.iter_mut().enumerate() {
+            let owner = crate::tree::Owner {
+                slot,
+                generation: session.generation,
+            };
+            if let Some(lines) = session.app.as_mut().and_then(|app| app.chat.take_lines()) {
+                self.tree.lock().unwrap().set_chat_lines(owner, lines);
+            }
         }
     }
 
@@ -1287,6 +1294,9 @@ impl Coordinator {
     ) -> Result<()> {
         use crate::{keyguide::Action, tree::Node};
         let index = target.owner.slot;
+        if action == Action::OpenChat {
+            self.app_mut().chat.set_channel_chooser(false);
+        }
         if self
             .sessions
             .get(index)
@@ -1499,10 +1509,13 @@ impl Coordinator {
                 Ok(Admission::Active(active)) => {
                     let Active {
                         validated,
-                        registry,
+                        mut registry,
                         registry_pump,
                         input,
                     } = *active;
+                    if self.options.read_only {
+                        crate::local_chat::project(&mut registry);
+                    }
                     let Validated { owner, defaults } = validated;
                     let initialized = self
                         .jobs
@@ -1745,38 +1758,15 @@ impl Coordinator {
         use crate::catalog_updates::Update;
         let session = &mut self.sessions[index];
         let Some(app) = &mut session.app else { return };
-        let owner = crate::tree::Owner {
-            slot: index,
-            generation: session.generation,
-        };
-        let replace_badges = match update {
-            Ok(Update::Snapshot(catalog)) => {
-                app.chat.replace_catalog(catalog);
-                true
-            }
-            Ok(Update::Reset) => {
-                app.chat.reset_catalog();
-                true
-            }
+        match update {
+            Ok(Update::Snapshot(catalog)) => app.chat.replace_catalog(catalog),
+            Ok(Update::Reset) => app.chat.reset_catalog(),
             Ok(Update::Changes(changes)) => app.chat.apply_catalog_changes(changes),
             Err(error) => {
                 session.catalog.take();
                 app.chat.catalog_error(&error);
-                true
             }
-        };
-        if replace_badges {
-            self.publish_channel_attention(owner);
         }
-    }
-
-    fn publish_channel_attention(&self, owner: crate::tree::Owner) {
-        let app = self.sessions[owner.slot].app.as_ref().unwrap();
-        let workspaces = app.chat.attention().map(str::to_owned).collect();
-        self.tree
-            .lock()
-            .unwrap()
-            .set_channel_attention(owner, workspaces);
     }
 
     pub fn append_poll_fds(&self, fds: &mut Vec<libc::pollfd>) {
@@ -2055,6 +2045,7 @@ impl Coordinator {
                 && app.is_some_and(|app| {
                     app.chat.workspace() == Some(source.workspace_id.as_str())
                         && app.chat.is_attending()
+                        && app.chat_active()
                         && !app.state.sidebar.active
                         && !app.state.prefix
                         && app.session_navigation_allowed()
@@ -2249,17 +2240,21 @@ impl Coordinator {
             return Ok(());
         }
         let app = self.app_mut();
-        let badges_changed = missing && summary.is_some_and(|summary| app.chat.upsert(summary));
-        app.open_chat(target.workspace_id.clone());
+        if missing && let Some(summary) = summary {
+            app.chat.upsert(summary);
+        }
         app.leave_sidebar();
-        app.chat.jump(
-            target.workspace_id,
-            target.channel_id,
-            target.message_id,
-            target.sequence,
+        let opened = app.open_chat(
+            target.workspace_id.clone(),
+            Some(super::chat::Jump {
+                workspace: target.workspace_id,
+                channel: target.channel_id,
+                message: target.message_id,
+                sequence: target.sequence,
+            }),
         );
-        if badges_changed {
-            self.publish_channel_attention(owner);
+        if let Err(error) = opened {
+            app.report_failure("Couldn't open the workspace chat.", &error);
         }
         Ok(())
     }
@@ -2415,7 +2410,7 @@ impl Coordinator {
                     });
                     let mut destination = PasteDestination::Ignore;
                     if let Some(app) = self.device_owner(owner) {
-                        if app.chat.visible() {
+                        if app.chat_active() {
                             app.composer_paste_start(response, composer_busy || pane_busy);
                             destination = PasteDestination::Composer;
                         } else if composer_busy {
@@ -3066,13 +3061,42 @@ mod tests {
         (first, second)
     }
 
+    #[test]
+    fn opening_the_chat_from_the_menu_closes_a_channel_chooser_but_not_an_editor() {
+        for editor in [false, true] {
+            let (mut coordinator, _capture) = coordinator_fixture();
+            composer_channels(coordinator.app_mut());
+            let app = coordinator.app_mut();
+            if editor {
+                let mut create = key("KeyN");
+                create.modifiers = 2;
+                app.key(create, &mut io::sink(), size(), &[]).unwrap();
+            } else {
+                app.chat.set_channel_chooser(true);
+            }
+            assert!(app.chat.dialog_open());
+            assert_eq!(app.chat.editor_open(), editor);
+            let target = crate::tree::Target {
+                owner: coordinator.current_owner(),
+                node: crate::tree::Node::Native(SidebarTarget::Workspace("workspace".into())),
+            };
+            coordinator
+                .dispatch_tree(target, crate::keyguide::Action::OpenChat, size(), false)
+                .unwrap();
+            let app = coordinator.app();
+            assert_eq!(app.chat.dialog_open(), editor);
+            assert!(app.chat_active());
+        }
+    }
+
     fn activate_composer(app: &mut App, channel: &ChannelId) {
-        app.chat.jump(
-            "workspace".into(),
-            channel.clone(),
-            bkpr_protocol::channels::MessageId("unused".into()),
-            0,
-        );
+        crate::app::tests::show_chat(app, "workspace");
+        app.chat.jump(crate::app::chat::Jump {
+            workspace: "workspace".into(),
+            channel: channel.clone(),
+            message: bkpr_protocol::channels::MessageId("unused".into()),
+            sequence: 0,
+        });
     }
 
     fn offer(
@@ -3444,7 +3468,19 @@ mod tests {
                 id: target.workspace_id.clone(),
                 name: "Owner workspace".into(),
                 revision: 1,
-                windows: Vec::new(),
+                windows: vec![Window {
+                    id: "channel-window".into(),
+                    name: "Chat".into(),
+                    revision: 1,
+                    layout: Some(LayoutNode::Chat {
+                        pane_id: "channel-chat".into(),
+                    }),
+                }],
+            });
+            app.registry.chat_panes.push(ChatPaneInfo {
+                id: "channel-chat".into(),
+                workspace_id: target.workspace_id.clone(),
+                window_id: "channel-window".into(),
             });
             session.owner = Some(Attachment::Local(client));
             coordinator.start_channel_activation(owner, target.clone());

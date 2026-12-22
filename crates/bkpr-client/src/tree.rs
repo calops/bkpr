@@ -51,6 +51,7 @@ impl TreeRow {
                     | SidebarRowKind::Window { .. }
                     | SidebarRowKind::Pane { .. }
                     | SidebarRowKind::Graphical { .. }
+                    | SidebarRowKind::Chat { .. }
             )
         )
     }
@@ -69,7 +70,7 @@ impl TreeRow {
             Kind::Native(SidebarRowKind::Projects { .. }) => {
                 Prefix::secondary(self.depth, self.continuations, true)
             }
-            Kind::Native(SidebarRowKind::Detail { .. }) => {
+            Kind::Native(SidebarRowKind::Detail { .. } | SidebarRowKind::ChatDetail { .. }) => {
                 Prefix::secondary(self.depth, self.continuations, false)
             }
             _ => Prefix::node(self.depth, self.continuations, self.last_sibling),
@@ -101,12 +102,21 @@ pub(crate) struct Session {
     pub history: Arc<HashMap<String, (u64, u64)>>,
 }
 
+/// What a workspace's chat row reports on its second line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChatLine {
+    /// The channel concerned, or empty when several need attention.
+    pub channel: String,
+    /// Unread attention, when there is any.
+    pub attention: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct Tree {
     navigation: Navigation<Target, TreeRow>,
     sessions: Vec<Arc<Session>>,
     collapsed: HashSet<Target>,
-    channel_attention: HashMap<Owner, HashSet<String>>,
+    chat_lines: HashMap<Owner, HashMap<String, ChatLine>>,
     projects: ProjectColors,
     pane_rows: HashMap<Owner, HashMap<String, usize>>,
     session_roots: bool,
@@ -129,25 +139,53 @@ impl Tree {
     pub fn session(&self, owner: Owner) -> Option<&Arc<Session>> {
         self.sessions.iter().find(|session| session.owner == owner)
     }
-    pub fn set_channel_attention(&mut self, owner: Owner, workspaces: HashSet<String>) {
-        if workspaces.is_empty() {
-            self.channel_attention.remove(&owner);
+    /// Replace the chat lines of every workspace in one session.
+    pub fn set_chat_lines(&mut self, owner: Owner, lines: HashMap<String, ChatLine>) {
+        if lines.is_empty() {
+            self.chat_lines.remove(&owner);
         } else {
-            self.channel_attention.insert(owner, workspaces);
+            self.chat_lines.insert(owner, lines);
         }
     }
+    /// The chat line of the workspace that `row` belongs to.
+    pub fn chat_line(&self, row: &TreeRow) -> Option<&ChatLine> {
+        let Node::Native(target) = &row.target.as_ref()?.node else {
+            return None;
+        };
+        self.chat_lines.get(&row.owner)?.get(target.workspace())
+    }
 
+    /// Whether `row` should report unread channels: the workspace's chat row, or
+    /// the workspace itself while that row is closed or folded away.
     pub fn channel_attention(&self, row: &TreeRow) -> bool {
         let Some(Target {
-            node: Node::Native(SidebarTarget::Workspace(id)),
+            node: Node::Native(target),
             ..
         }) = &row.target
         else {
             return false;
         };
-        self.channel_attention
-            .get(&row.owner)
-            .is_some_and(|workspaces| workspaces.contains(id))
+        self.chat_line(row)
+            .is_some_and(|line| line.attention.is_some())
+            && match row.kind {
+                Kind::Native(SidebarRowKind::Chat { .. }) => true,
+                Kind::Native(SidebarRowKind::Workspace { .. }) => {
+                    !self.chat_row_shown(row.owner, target.workspace())
+                }
+                _ => false,
+            }
+    }
+    fn chat_row_shown(&self, owner: Owner, workspace: &str) -> bool {
+        let Some(session) = self.session(owner) else {
+            return false;
+        };
+        session.registry.chat_panes.iter().any(|pane| {
+            pane.workspace_id == workspace
+                && self
+                    .pane_rows
+                    .get(&owner)
+                    .is_some_and(|rows| rows.contains_key(&pane.id))
+        })
     }
     pub fn sessions_len(&self) -> usize {
         self.sessions.len()
@@ -231,7 +269,7 @@ impl Tree {
             });
         self.sessions = sessions;
         if topology_changed {
-            self.channel_attention
+            self.chat_lines
                 .retain(|owner, _| self.sessions.iter().any(|session| session.owner == *owner));
         }
         if registry_changed {
@@ -329,6 +367,11 @@ impl Tree {
                             .graphical_panes
                             .iter()
                             .find(|entry| entry.id == *pane && &entry.workspace_id == workspace)
+                            .map(|entry| &entry.window_id)
+                    })
+                    .or_else(|| {
+                        crate::controller::chat_pane(&session.registry, workspace)
+                            .filter(|entry| entry.id == *pane)
                             .map(|entry| &entry.window_id)
                     })
                     .and_then(|id| {
@@ -477,7 +520,16 @@ impl Tree {
                         target.as_ref().and_then(|target| self.parent(target)),
                         1 + u16::from(multi),
                     ),
-                    SidebarRowKind::Graphical { .. } => {
+                    SidebarRowKind::ChatDetail { .. } => {
+                        let grouped = target
+                            .as_ref()
+                            .and_then(|target| self.parent(target))
+                            .is_some_and(|target| {
+                                matches!(&target.node, Node::Native(SidebarTarget::Window { .. }))
+                            });
+                        (target.clone(), 2 + u16::from(grouped) + u16::from(multi))
+                    }
+                    SidebarRowKind::Graphical { .. } | SidebarRowKind::Chat { .. } => {
                         let parent = target.as_ref().and_then(|target| self.parent(target));
                         let grouped = parent.as_ref().is_some_and(|target| {
                             matches!(&target.node, Node::Native(SidebarTarget::Window { .. }))
@@ -563,7 +615,11 @@ impl Tree {
         for (index, row) in self.navigation.rows.iter_mut().enumerate() {
             let depth = usize::from(row.depth);
             if let (
-                Kind::Native(SidebarRowKind::Pane { .. } | SidebarRowKind::Graphical { .. }),
+                Kind::Native(
+                    SidebarRowKind::Pane { .. }
+                    | SidebarRowKind::Graphical { .. }
+                    | SidebarRowKind::Chat { .. },
+                ),
                 Some(Target {
                     node: Node::Native(SidebarTarget::Pane { pane, .. }),
                     ..
@@ -773,6 +829,7 @@ mod tests {
         }
         let registry = Arc::new(RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "workspace".into(),

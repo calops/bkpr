@@ -323,6 +323,54 @@ fn cold_remote_resolver_opens_once_and_existing_only_reattaches() -> Result<()> 
 }
 
 #[test]
+fn a_remote_cli_request_sees_the_chat_pane() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let host = ColdHost::new()?;
+    let test_cli = Path::new(env!("CARGO_BIN_EXE_bkpr"));
+    let server = std::env::var_os("BKPR_TEST_SERVER")
+        .map_or_else(|| test_cli.with_file_name("bkprd"), PathBuf::from);
+    link_executable(&server, &host.root.join("bkprd"))?;
+    let session = resolve_cold_fixture(&host, true)?;
+    let ssh = host.root.join("ssh");
+    fs::write(
+        &ssh,
+        "#!/bin/sh\nfor helper; do :; done\nexec /bin/sh -c \"$helper\"\n",
+    )?;
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
+    let output = host
+        .command()
+        .env("PATH", format!("{}:/usr/bin:/bin", host.root.display()))
+        .args(["--remote", "fixture", "--session", &session.name])
+        .arg("--remote-bkpr-bin")
+        .arg(host.root.join("bkpr"))
+        .args(["remote", "request"])
+        .arg(serde_json::to_string(&Operation::Inspect)?)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut reply: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let registry = if reply["registry"].is_null() {
+        reply["result"]["registry"].take()
+    } else {
+        reply["registry"].take()
+    };
+    let registry: RegistrySnapshot = serde_json::from_value(registry)?;
+    let [chat] = registry.chat_panes.as_slice() else {
+        anyhow::bail!("expected one chat pane, got {:?}", registry.chat_panes);
+    };
+    let window = &registry.workspaces[0].windows[0];
+    assert_eq!(chat.window_id, window.id);
+    assert_eq!(
+        window.layout.as_ref().and_then(|layout| layout.pane_id()),
+        Some(chat.id.as_str())
+    );
+    Ok(())
+}
+
+#[test]
 fn remote_notification_helper_reads_diagnostics_but_cannot_queue_a_test() -> Result<()> {
     use bkpr_protocol::{
         NotificationRequest, Payload, PushDiagnostics, PushRequest, Request, Response,

@@ -1043,6 +1043,7 @@ mod tests {
     fn registry() -> RegistrySnapshot {
         RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![bkpr_protocol::Workspace {
                 id: "work".into(),
@@ -1276,6 +1277,7 @@ mod tests {
     fn workspace_qualification_rejects_foreign_or_stale_panes() {
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             panes: vec![],
             workspaces: vec![bkpr_protocol::Workspace {
@@ -1328,6 +1330,7 @@ mod tests {
     fn window_metadata_excludes_other_windows_in_the_same_workspace() {
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![bkpr_protocol::Workspace {
                 id: "work".into(),

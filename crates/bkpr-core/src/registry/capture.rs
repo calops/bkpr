@@ -66,14 +66,14 @@ impl Registry {
     }
     #[cfg(test)]
     pub(crate) fn request_authenticated(&self, request: Request, peer: &Peer) -> Result<Payload> {
-        self.request_authenticated_cancellable(request, peer, &|| true, false)
+        self.request_authenticated_cancellable(request, peer, &|| true, Default::default())
     }
     pub(crate) fn request_authenticated_cancellable(
         &self,
         request: Request,
         peer: &Peer,
         is_connected: &dyn Fn() -> bool,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Payload> {
         ensure!(
             request.version == PROTOCOL_VERSION,
@@ -107,10 +107,12 @@ impl Registry {
             } => self.pane_context(&pane_id),
             Operation::Context { pane_id: None } => self.context_for_peer(peer),
             Operation::PaneGuiLaunch { placement, argv, cwd } => {
-                graphical::require_graphical_support(supports_graphical)?;
+                graphical::require_graphical_support(support.graphical_panes)?;
                 #[cfg(target_os = "linux")]
                 {
-                    self.launch_pane_gui(peer, placement, argv, cwd)
+                    let mut result = self.launch_pane_gui(peer, placement, argv, cwd)?;
+                    graphical::project_legacy_result(&mut result, support);
+                    Ok(result)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -125,7 +127,7 @@ impl Registry {
                 request,
             } => {
                 let launch = self.lookup_agent_callback(&launch_id, &token, guard)?;
-                return self.agent_request(launch, peer, request, is_connected, supports_graphical);
+                return self.agent_request(launch, peer, request, is_connected, support);
             }
             Operation::HarnessBegin { kind } => self.begin_capture(peer, kind, is_connected),
             Operation::HarnessEvent {

@@ -19,7 +19,8 @@ clean() {
     fi
     local processes
     processes=$(ps -u "$(id -u)" -o args=) || return 1
-    if [[ -e $socket || $processes == "$daemon"* || $processes == *$'\n'"$daemon"* ]]; then
+    if [[ -e $socket || $processes == "$daemon"* || $processes == *$'\n'"$daemon"* ||
+        $'\n'$processes =~ $'\n'"$dir/pairs/"[^/]+/bkprd ]]; then
         printf 'Preserved %s: daemon has not exited\n' "$dir" >&2
         return 1
     fi
@@ -30,7 +31,9 @@ clean() {
 # Reclaim space from inactive sandboxes before asking live ones to flush state.
 for pass in inactive active; do
     for dir in "$runtime"/b-* "$runtime"/bks-*; do
-        [[ -d $dir && ! -L $dir && -O $dir && ! -L $dir/bin ]] || continue
+        [[ -d $dir && ! -L $dir && -O $dir ]] || continue
+        # bin may only be a link to one of the sandbox's own pairs.
+        [[ ! -L $dir/bin || $(readlink "$dir/bin") =~ ^pairs/[A-Za-z0-9]+$ && ! -L $dir/pairs ]] || continue
         name=${dir##*/}
         case $name in
             bks-*) name=${name#bks-}; socket=$dir/c.sock ;;

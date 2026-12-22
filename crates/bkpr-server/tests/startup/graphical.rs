@@ -57,6 +57,7 @@ fn attach_spec(
             workspace_id: workspace.id.clone(),
             window_id: window.id.clone(),
             expected_revision: window.revision,
+            new_window: false,
             split: window.layout.as_ref().map(|layout| GraphicalSplit {
                 pane_id: first_leaf(layout),
                 axis: Axis::Horizontal,
@@ -396,7 +397,15 @@ fn graphical_registration_and_layout_are_not_restored_or_adopted() {
         assert!(!bytes.contains(private));
     }
     let expected_workspaces = serde_json::to_value(expected).unwrap();
-    assert_eq!(saved["workspaces"], expected_workspaces);
+    let mut terminals = saved["workspaces"].clone();
+    for workspace in terminals.as_array_mut().unwrap() {
+        // This client doesn't negotiate chat panes, so only storage shows them.
+        workspace["windows"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|window| window["layout"]["kind"] != "chat");
+    }
+    assert_eq!(terminals, expected_workspaces);
 
     control(&endpoint.socket, Operation::Shutdown);
     wait_for_retired_session(&mut daemon, &endpoint.socket);

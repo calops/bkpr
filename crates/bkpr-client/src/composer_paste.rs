@@ -262,7 +262,7 @@ impl App {
             && self.image_viewer.is_none()
             && self.role_prompt().is_none()
             && !self.clipboard_prompt_open()
-            && self.chat.visible()
+            && self.chat_active()
             && !self.chat.card_focused()
     }
 
@@ -997,12 +997,13 @@ mod tests {
     }
 
     fn select(app: &mut App, channel: &ChannelId) {
-        app.chat.jump(
-            "workspace".into(),
-            channel.clone(),
-            MessageId("unused".into()),
-            0,
-        );
+        crate::app::tests::show_chat(app, "workspace");
+        app.chat.jump(crate::app::chat::Jump {
+            workspace: "workspace".into(),
+            channel: channel.clone(),
+            message: MessageId("unused".into()),
+            sequence: 0,
+        });
     }
 
     fn start_offer(app: &mut App) {

@@ -619,7 +619,7 @@ fn startup_defaults_are_authenticated_read_only_before_activation() {
         &server.socket,
         Operation::LayoutUpdate {
             workspace_id: workspace.id.clone(),
-            window_id: workspace.windows[0].id.clone(),
+            window_id: workspace.windows[1].id.clone(),
             expected_revision: workspace.revision,
             layout: None,
         },
@@ -2049,4 +2049,60 @@ fn pending_pane_read_keeps_shutdown_distinct_from_takeover_after_its_view_is_rem
             );
         }
     }
+}
+
+#[test]
+fn a_registered_client_needs_user_admission_to_change_the_chat() {
+    let server = Server::new("chat-admission");
+    let created = wire(
+        &server.socket,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: None,
+        },
+    );
+    let workspace = created["result"]["workspace_id"].as_str().unwrap();
+    // This client runs inside the daemon process, so it can't be the user.
+    let client = server.register();
+    assert_eq!(server.activate(&client, false)["ok"], true);
+    let before = server.registry.snapshot().unwrap();
+    let window = before.workspaces[0].windows[0].clone();
+    for operation in [
+        Operation::ChatOpen {
+            workspace_id: workspace.into(),
+            placement: ChatPlacement::Window,
+        },
+        Operation::PaneTerminate {
+            pane_id: before.chat_panes[0].id.clone(),
+        },
+        Operation::WindowClose {
+            workspace_id: workspace.into(),
+            window_id: window.id.clone(),
+            expected_revision: window.revision,
+        },
+        Operation::LayoutUpdate {
+            workspace_id: workspace.into(),
+            window_id: window.id.clone(),
+            expected_revision: window.revision,
+            layout: None,
+        },
+    ] {
+        let refused = server.managed(&client, operation);
+        assert_eq!(refused["ok"], false, "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains("daemon-owned processes"), "{error}");
+    }
+    let after = server.registry.snapshot().unwrap();
+    assert_eq!(json!(after.workspaces), json!(before.workspaces));
+    assert_eq!(json!(after.chat_panes), json!(before.chat_panes));
+    let renamed = server.managed(
+        &client,
+        Operation::WindowRename {
+            workspace_id: workspace.into(),
+            window_id: window.id,
+            expected_revision: window.revision,
+            name: "Renamed".into(),
+        },
+    );
+    assert_eq!(renamed["ok"], true, "{renamed}");
 }

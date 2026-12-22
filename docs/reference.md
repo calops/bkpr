@@ -1344,8 +1344,10 @@ Finder's `pr:`, `ci:` and `ticket:` search filters remain unsupported.
 `Ctrl-Space` enters the all-workspace sidebar. Selection is local:
 browsing does not change the active application or attach hidden terminal views.
 Arrows or `j`/`k` move, Home/End and PageUp/PageDown reveal other rows, Left/Right
-fold or unfold a workspace or window. Enter opens a workspace's channels or
-activates the selected window or pane. The mouse selects the same targets;
+fold or unfold a workspace or window. Enter activates the selected window or
+pane. A workspace isn't a focus target: activating another workspace returns to
+its last focused window, and activating the current one changes nothing. The mouse
+selects the same targets;
 the workspace disclosure arrow only folds the tree.
 
 Right-click a sidebar row for its available actions. Open, Rename and Close use
@@ -1669,10 +1671,45 @@ the frontend does not query providers or invent those facts.
 
 ### Workspace channels
 
-Click a workspace name or select it in the sidebar and press Enter. `#desk`
-comes first, then `#team`, `#events`, named channels and private agent threads. Selecting a
-pane or pressing Esc from the composer returns to the native application without
-closing its process. Local and SSH chats use the selected session's own channels.
+Each workspace has one chat pane, marked with a chat icon in the sidebar. A new
+workspace lists its Chat window above its Shell window and focuses the shell.
+Select the chat like any pane, or press `Ctrl-b c`. `#desk` comes first, then
+`#team`, `#events`, named channels and private agent threads. Local and SSH chats
+use the selected session's own channels.
+
+The chat follows the normal pane controls: split beside it, focus, exchange,
+resize and zoom. It receives typing only while focused, and stays live beside a
+focused terminal or display. `Ctrl-b m` moves it beside the focused pane; from
+the chat it gives the chat its own window again. Its position belongs to the
+workspace, so every attached client sees it. The selected channel, unsent drafts,
+scroll position and focus belong to each client.
+
+The second line of its sidebar row shows your last selected channel. When
+something needs attention, it shows how much and where instead, for example
+`#desk · 2 need attention`. An older daemon doesn't report counts.
+
+`Ctrl-b x`, or Close in the sidebar, closes the chat view. Channels, history,
+membership and drafts remain. `Ctrl-b c`, or **Open chat pane** in the workspace's
+right-click menu, reopens it in its own window. A closed chat stays closed after a
+restart. Following a chat notification reopens it. The chat alone doesn't keep a
+workspace open: when the last terminal or display closes, so does the workspace.
+
+Agents find the pane through `workspace_chat` in `whoami`. They can open terminals
+and displays beside it, but only you can close, hide or move it.
+
+Workspaces saved by an older Bkpr gain a Chat window when first opened; their
+default focus is unchanged. Older clients don't see the chat pane, and can't
+change the layout of a window that displays it. An older daemon doesn't have chat
+panes. Run `bkpr daemon restart` after updating to use them.
+
+This changes the saved session format to version 5. An older daemon refuses a
+version 5 session, and Bkpr doesn't keep a version 4 copy. To be able to go back,
+stop the daemon and copy Bkpr's state directory before updating. Going back to
+that copy loses workspace changes made since.
+
+With `--read-only`, a chat that nobody displays still appears in the sidebar and
+can be read. That view belongs to the read-only client, and changes nothing for
+others.
 
 Tab opens a channel chooser. Use arrows and Enter to choose; Esc cancels.
 On narrow terminals, use the Channels button to open the chooser from chat.
@@ -1859,7 +1896,9 @@ its alt text and file actions remain available. Markdown never opens local
 paths or fetches remote images. Message text cannot inject terminal escapes;
 the shared renderer owns hyperlink and styling control sequences.
 
-`!` marks unread attention on the channel and owning workspace. Only the
+`!` marks unread attention on the channel, and an alert icon marks the chat in
+the sidebar. The workspace row carries the mark while its chat row is closed or
+folded. Only the
 backend sets that flag. Viewing a different channel doesn't clear it. The
 focused TUI marks through the newest message it has rendered; Alt-m explicitly
 marks the whole selected channel read. A desktop alert, when supported, opens
@@ -1883,7 +1922,9 @@ Press `Ctrl-b`, then a command:
 | `[` / `]` | Previous / next workspace |
 | Arrows / Tab | Focus direction / next pane |
 | Shift+Arrows | Exchange focused pane with nearest pane in that direction |
-| `x` | Remove a layout leaf; keep its process running |
+| `x` | Remove a layout leaf; keep its process running. Closes the view when the leaf is the workspace chat |
+| `c` | Open or focus the workspace chat |
+| `m` | Move the workspace chat beside the focused pane, or a focused chat to its own window |
 | `g` / `t` | Toggle fancy/plain chrome / choose theme |
 | `d` | Detach client |
 | `Ctrl-b` | Send literal Ctrl-b to the application (live mode only) |
@@ -2140,6 +2181,8 @@ but only unregisters external displays. Closing the last owned pane, including
 normal shell or managed app exit, retires its window and, if empty, its workspace.
 Closing the last workspace closes the session and its attachments, not the host
 daemon. Detaching a client or removing a layout projection does not close a pane.
+The [workspace chat](#workspace-channels) is a view, not an execution: it never
+keeps a window, workspace or session open by itself.
 
 Whole-workspace references across sessions or remote endpoints are still planned,
 not implemented routing. They will allow normal use through the owner, not
@@ -2319,7 +2362,9 @@ authorized launch, capture, input, and release of held controls. Discovery and
 capture use `control`; sending input or releasing holds uses `display_input`.
 Graphical entries in `session.inspect` include `display_target`, which identifies
 the owning session runtime, pane, source and generation. `display.launch` uses
-the spec in the managed launch above.
+the spec in the managed launch above. To give the display its own window, set
+`placement.new_window` to `true`, use the workspace revision as
+`expected_revision` and omit `window_id` and `split`.
 
 `display.screenshot` needs no TUI. It returns a complete lossless, unscaled PNG
 in an MCP image block and separate JSON metadata. The PNG includes the pointer

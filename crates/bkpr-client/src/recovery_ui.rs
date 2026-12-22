@@ -791,6 +791,8 @@ impl App {
                                 selection: navigate.then_some(selection),
                             },
                             navigate.then_some(ManagementIntent {
+                                closing_in: None,
+                                jump: None,
                                 epoch: self.selection_epoch,
                                 selection: None,
                                 created_directory: None,

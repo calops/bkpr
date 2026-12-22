@@ -62,6 +62,7 @@ fn context(id: &str, workspace: Option<&str>) -> ContextFact {
         registry_revision: 7,
         workspace_revision: Some(3),
         window_revision: Some(2),
+        workspace_chat: None,
         pane_revision: Some(5),
         first_prompt_submitted_at_ms: None,
         status: Value::Null,

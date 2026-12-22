@@ -51,11 +51,33 @@ For an initial DM, call `channel_post` with `recipient: {launch_id}` instead of 
 
 `terminal_input` requires explicit user authority, never peer delivery or wake recovery. Never add Enter implicitly or replay unknown mutations/input. Inspect existing state instead. Omp's void aside API cannot prove wake acceptance; do not replace its native receiver yourself.
 
+## Show something beside the workspace chat
+
+The workspace chat is an ordinary pane. `whoami.workspace_chat` gives its `pane_id`, `window_id`, `window_revision`, whether it is `displayed`, and whether it is `alone` in its window; it is null when the user closed it. `session.inspect` lists the same pane with `content: "workspace_chat"`. Don't guess it from titles or positions.
+
+When the user asks in chat to be shown something, choose the placement in this order:
+
+1. The user named a place: use it.
+2. `displayed` and `alone`: split beside the chat. Use axis `horizontal` (side by side) with ratio 500 and the chat's `window_id` and `window_revision`.
+3. The chat already shares its window, is closed or hidden, or the content clearly needs a full window: add a window to the same workspace.
+
+Pick the pane for the content: `display.launch` for a GUI, browser or image viewer; `pane.create` (split) or `window.create` (window) for a terminal program. For a terminal beside the chat, pass the complete layout:
+
+```json
+{
+  "kind": "split", "axis": "horizontal", "ratio": 500,
+  "first": {"kind": "existing", "pane_id": "CHAT_PANE_ID"},
+  "second": {"kind": "new", "reference": "shown"}
+}
+```
+
+Reuse the pane you already opened for later requests about the same thing. Keep the chat in every layout you publish: only the user can close, hide or move it. Don't type into it, and don't move the user's focus. Reply in the channel with what is now visible.
+
 ## Graphical pane workflow
 
 Use this for an authorized GUI task in the live workspace. Managed Omp, OpenCode 2 and Antigravity can expose these operations for an exact live native binding. Check the live Bkpr catalog: `control` is enough for discovery and read-only capture, while sending input or releasing held controls also requires `display_input`. Report the limitation for any unavailable or refused operation; don't work around native tool consent. Tool visibility doesn't prove permission, image support in the harness/model, or an available Linux display host. This is pixel-based app control, not browser or DOM tooling.
 
-1. **Find or launch the requested app.** Call `control` with `{"operation":"session.inspect","arguments":{"detail":true}}` at the default workspace scope. Follow `next_cursor` with `after` if needed. If the pane already exists, keep its returned `display_target`. Otherwise, only if the user authorized launch, call `display.launch` through `control`. For an installed Xterm on a Linux owner with `bkpr-xvnc-host`, use the shape below. Set `session_instance_id` from `whoami`; take `workspace_id`, `window_id`, and `expected_revision` from the selected window item's `workspace_id`, `window_id`, and `window_revision`. For `split.pane_id`, use an exact leaf from that item's `layout`; omit `split` only for an empty layout. Use the authorized owner-host `argv` and absolute `cwd`. Keep the launch receipt's `display_target`. Don't register arbitrary external endpoints or pass socket paths or credentials.
+1. **Find or launch the requested app.** Call `control` with `{"operation":"session.inspect","arguments":{"detail":true}}` at the default workspace scope. Follow `next_cursor` with `after` if needed. If the pane already exists, keep its returned `display_target`. Otherwise, only if the user authorized launch, call `display.launch` through `control`. For an installed Xterm on a Linux owner with `bkpr-xvnc-host`, use the shape below. Set `session_instance_id` from `whoami`; take `workspace_id`, `window_id`, and `expected_revision` from the selected window item's `workspace_id`, `window_id`, and `window_revision`. For `split.pane_id`, use an exact leaf from that item's `layout`; omit `split` only for an empty layout. For a new window instead, set `new_window: true`, use the workspace's revision as `expected_revision`, and omit `window_id` and `split`. Use the authorized owner-host `argv` and absolute `cwd`. Keep the launch receipt's `display_target`. Don't register arbitrary external endpoints or pass socket paths or credentials.
 
    ```json
    {

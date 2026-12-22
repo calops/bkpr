@@ -19,6 +19,7 @@ mod form_fields;
 mod graphical_view;
 mod harness_hint;
 mod keyguide;
+mod local_chat;
 mod metadata;
 mod modal_form;
 mod notification_updates;

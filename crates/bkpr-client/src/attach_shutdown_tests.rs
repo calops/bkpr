@@ -195,14 +195,16 @@ fn spawn_inherits_focused_foreground_directory_locally_and_remotely() {
         focused.workspace_id = Some("history".into());
         focused.window_id = Some("history-window".into());
         app.registry.panes.push(focused);
-        app.registry.workspaces[0].windows[0].layout = split_leaf(
+        app.registry.workspaces[0].windows[0].layout = Some(split_leaf(
             Some(LayoutNode::Leaf {
                 pane_id: "neighbor".into(),
             }),
             "neighbor",
-            "focused-pane",
+            LayoutNode::Leaf {
+                pane_id: "focused-pane".into(),
+            },
             Axis::Horizontal,
-        );
+        ));
         let defaults = app.spawn_defaults.as_mut().unwrap();
         defaults.argv = vec!["/client/shell".into(), "--client-flag".into()];
         defaults.cwd = "/client/cwd".into();

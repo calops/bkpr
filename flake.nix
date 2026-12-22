@@ -131,6 +131,7 @@
             packages = [
               (toolchainFor pkgs)
               pkgs.just
+              pkgs.flock
               pkgs.git
               pkgs.gh
               pkgs.nodejs

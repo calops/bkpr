@@ -270,6 +270,10 @@ pub enum Action {
     SplitHorizontal,
     SplitVertical,
     RemovePaneFromLayout,
+    /// Focus the workspace chat pane, reopening it when closed.
+    OpenChat,
+    /// Bring the chat beside the focused pane, or move a focused chat to its own window.
+    MoveChat,
     /// Toggle the client-local full-window presentation of the focused pane.
     ToggleZoom,
     /// Leave the focused pane's client-local full-window presentation.
@@ -423,6 +427,8 @@ impl Action {
             Self::SplitHorizontal => "split side by side",
             Self::SplitVertical => "split above / below",
             Self::RemovePaneFromLayout => "remove from layout",
+            Self::OpenChat => "workspace chat",
+            Self::MoveChat => "move chat here / to window",
             Self::ToggleZoom => "toggle pane zoom",
             Self::ExitZoom => "exit zoom",
             Self::PreviousWorkspace => "previous workspace",
@@ -493,7 +499,7 @@ impl Action {
                     Context::ChatDropdown => "close dropdown",
                     Context::ChatAttachment { .. } => "return to composer",
                     Context::ChatControls => "close settings",
-                    _ => "return to native pane",
+                    _ => "return to composer",
                 },
             },
         }
@@ -1075,6 +1081,8 @@ static BINDINGS: &[Binding] = &[
     text(PREFIX, "\"", A::SplitVertical, 22),
     text(PREFIX, "x", A::RemovePaneFromLayout, 43),
     text(PREFIX, "z", A::ToggleZoom, 23),
+    text(PREFIX, "c", A::OpenChat, 24),
+    text(PREFIX, "m", A::MoveChat, 25),
     text(PREFIX, "[", A::PreviousWorkspace, 16),
     text(PREFIX, "]", A::NextWorkspace, 17),
     text(PREFIX, "d", A::Detach, 90),

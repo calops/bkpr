@@ -600,6 +600,7 @@ table GraphicalPlacement {
   window_id:string (required);
   expected_revision:ulong;
   split:GraphicalSplit;
+  new_window:bool;
 }
 table OperationGraphicalAttach {
   placement:GraphicalPlacement (required);
@@ -614,6 +615,14 @@ table OperationGraphicalLaunch {
   width:ushort;
   height:ushort;
   shell_command:string;
+}
+enum ChatPlacementKind:ubyte { Current, Window, Beside }
+table OperationChatOpen {
+  workspace_id:string (required);
+  placement:ChatPlacementKind = Current;
+  window_id:string;
+  expected_revision:ulong;
+  split:GraphicalSplit;
 }
 enum GuiPlacement:ubyte { Replace, Right, Down, Window }
 table OperationPaneGuiLaunch {
@@ -767,7 +776,8 @@ union Operation {
   OperationDisplay,
   OperationPaneGuiLaunch,
   OperationUsage,
-  OperationHarnessUsage
+  OperationHarnessUsage,
+  OperationChatOpen
 }
 table PaneRequestInspect {
 
@@ -895,7 +905,10 @@ table LayoutNodeSplit {
 table LayoutNodeGraphical {
   pane_id:string (required);
 }
-union LayoutNode { LayoutNodeLeaf, LayoutNodeSplit, LayoutNodeGraphical }
+table LayoutNodeChat {
+  pane_id:string (required);
+}
+union LayoutNode { LayoutNodeLeaf, LayoutNodeSplit, LayoutNodeGraphical, LayoutNodeChat }
 table SpawnLayoutNodeExisting {
   pane_id:string (required);
 }
@@ -1328,6 +1341,7 @@ table Request {
   operation:Operation (required);
   supports_graphical_panes:bool;
   supports_authority_failure:bool;
+  supports_chat_panes:bool;
 }
 table OptionalPayload { value:Payload (required); }
 table OptionalFailure { value:RequestFailure (required); }

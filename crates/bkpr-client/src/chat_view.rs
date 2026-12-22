@@ -1373,6 +1373,35 @@ impl HistoryRow {
 }
 
 impl Chat {
+    /// Whether the composed height has room for the composer, before painting it.
+    pub(super) fn composer_fits(&self) -> bool {
+        let Some(rows) = self.rows else {
+            return true;
+        };
+        let fits = |status| {
+            let (catalog, detail) = status_rows(rows, self.catalog_error.is_some(), status);
+            composer_fits(rows, catalog + detail)
+        };
+        fits(true)
+            || fits(false)
+                && self.active.as_ref().is_none_or(|active| {
+                    let new = self
+                        .catalog
+                        .get(&active.id)
+                        .map_or(0, |summary| active.history.unread(summary));
+                    thread_status(
+                        self.sends.get(&active.id),
+                        self.drafts.get(&active.id),
+                        active.history.error.as_deref(),
+                        new,
+                        active.history.behind(new),
+                        self.file_guard.is_some(),
+                        || Cow::Borrowed(""),
+                    )
+                    .is_none()
+                })
+    }
+
     /// Whether the captured pointer press belongs to the Send button.
     pub(in crate::app) fn pressed_send(&self) -> bool {
         self.paint
@@ -2528,14 +2557,7 @@ impl Chat {
                 let summary = self.catalog.get(id);
                 let unread = summary.is_some_and(|summary| summary.unread_attention);
                 let lead = if unread { "!" } else { " " };
-                let name = match summary {
-                    Some(summary) if summary.role_thread.is_some_and(|thread| thread.archived) => {
-                        let short: String = id.as_ref().chars().take(6).collect();
-                        format!("Archive {}", safe_text(&short))
-                    }
-                    Some(summary) => channel_name(summary),
-                    None => "#coordinator".into(),
-                };
+                let name = channel_label(id, summary);
                 let full = format!("{lead}{name}");
                 let bounds = row(body.x, body.y + first_channel + line as u16, body.width);
                 let chosen = list_only && self.list_cursor == index;
@@ -2685,53 +2707,25 @@ impl Chat {
             }
         });
         let history = &mut active.history;
-        let new = summary
-            .last_sequence
-            .saturating_sub(history.paused_at.unwrap_or_else(|| history.latest()));
-        let status = if let Some(send) = self.sends.get(&active.id) {
-            let (role, label) = match send {
-                Send::Pending { .. } => (Role::Info, Cow::Borrowed("Sending…")),
-                Send::Uploading(_) => (
-                    Role::Info,
-                    paint
-                        .upload_progress
-                        .expect("active upload sampled")
-                        .label(),
-                ),
-                Send::SettingRole => (Role::Info, Cow::Borrowed("Updating Coordinator…")),
-                Send::Unknown(_) => (
-                    Role::Error,
-                    Cow::Borrowed("Send outcome unknown · Ctrl-r retries the same post"),
-                ),
-            };
-            Some((role, label, None))
-        } else if draft.is_some_and(|draft| draft.staging.is_some()) {
-            Some((Role::Info, Cow::Borrowed("Preparing attachments…"), None))
-        } else if let Some(error) =
-            draft.and_then(|draft| draft.error.as_deref().or(draft.input.error()))
-        {
-            Some((Role::Error, Cow::Borrowed(error), None))
-        } else if let Some(error) = &history.error {
-            Some((Role::Error, Cow::Borrowed(error.as_str()), None))
-        } else if history.anchor.is_some() || new > 0 && history.loaded {
-            Some((
-                Role::Info,
-                if new > 0 {
-                    Cow::Owned(format!("{new} new · [Latest]"))
-                } else {
-                    Cow::Borrowed("Reading history · [Latest]")
-                },
-                Some(Hit::Latest),
-            ))
-        } else if self.file_guard.is_some() {
-            Some((Role::Info, Cow::Borrowed("Working on attachment…"), None))
-        } else {
-            None
-        };
-        let catalog_rows = u16::from(self.catalog_error.is_some());
-        let detail_rows = u16::from(status.is_some() && size.rows > 1 + catalog_rows);
+        let new = history.unread(summary);
+        let status = thread_status(
+            self.sends.get(&active.id),
+            draft,
+            history.error.as_deref(),
+            new,
+            history.behind(new),
+            self.file_guard.is_some(),
+            || {
+                paint
+                    .upload_progress
+                    .expect("active upload sampled")
+                    .label()
+            },
+        );
+        let (catalog_rows, detail_rows) =
+            status_rows(size.rows, self.catalog_error.is_some(), status.is_some());
         let status_rows = catalog_rows + detail_rows;
-        let has_composer = writing && size.rows > 1 + status_rows;
+        let has_composer = writing && composer_fits(size.rows, status_rows);
         let atom_width = draft.map_or(0, Draft::attachment_wrap);
         let channels_in_composer = has_composer && (atom_width == 0 || columns != atom_width);
         let minimum_composer = atom_width + u16::from(!channels_wide && channels_in_composer);
@@ -3178,6 +3172,62 @@ impl Chat {
             None
         }
     }
+}
+
+/// The line above the composer: sending, drafting and history state.
+fn thread_status<'a>(
+    send: Option<&Send>,
+    draft: Option<&'a Draft>,
+    error: Option<&'a str>,
+    new: u64,
+    reading: bool,
+    file_action: bool,
+    upload: impl FnOnce() -> Cow<'static, str>,
+) -> Option<(Role, Cow<'a, str>, Option<Hit>)> {
+    if let Some(send) = send {
+        let (role, label) = match send {
+            Send::Pending { .. } => (Role::Info, Cow::Borrowed("Sending…")),
+            Send::Uploading(_) => (Role::Info, upload()),
+            Send::SettingRole => (Role::Info, Cow::Borrowed("Updating Coordinator…")),
+            Send::Unknown(_) => (
+                Role::Error,
+                Cow::Borrowed("Send outcome unknown · Ctrl-r retries the same post"),
+            ),
+        };
+        Some((role, label, None))
+    } else if draft.is_some_and(|draft| draft.staging.is_some()) {
+        Some((Role::Info, Cow::Borrowed("Preparing attachments…"), None))
+    } else if let Some(error) =
+        draft.and_then(|draft| draft.error.as_deref().or(draft.input.error()))
+    {
+        Some((Role::Error, Cow::Borrowed(error), None))
+    } else if let Some(error) = error {
+        Some((Role::Error, Cow::Borrowed(error), None))
+    } else if reading {
+        Some((
+            Role::Info,
+            if new > 0 {
+                Cow::Owned(format!("{new} new · [Latest]"))
+            } else {
+                Cow::Borrowed("Reading history · [Latest]")
+            },
+            Some(Hit::Latest),
+        ))
+    } else if file_action {
+        Some((Role::Info, Cow::Borrowed("Working on attachment…"), None))
+    } else {
+        None
+    }
+}
+
+/// Rows taken by the catalog error and the thread status at this height.
+fn status_rows(rows: u16, catalog_error: bool, status: bool) -> (u16, u16) {
+    let catalog = u16::from(catalog_error);
+    (catalog, u16::from(status && rows > 1 + catalog))
+}
+
+fn composer_fits(rows: u16, status_rows: u16) -> bool {
+    rows > 1 + status_rows
 }
 
 fn picker_status_label(picker: Picker, active: &Active, candidates: &Roster) -> &'static str {
@@ -4081,6 +4131,19 @@ fn check_copy_size(bytes: usize, limit: usize) -> anyhow::Result<()> {
         "Selection exceeds clipboard payload limit; nothing sent"
     );
     Ok(())
+}
+
+/// Name a channel in a list. A channel without a summary is the vacant
+/// coordinator thread.
+pub(super) fn channel_label(id: &ChannelId, summary: Option<&ChannelSummary>) -> String {
+    match summary {
+        Some(summary) if summary.role_thread.is_some_and(|thread| thread.archived) => {
+            let short: String = id.as_ref().chars().take(6).collect();
+            format!("Archive {}", safe_text(&short))
+        }
+        Some(summary) => channel_name(summary),
+        None => "#coordinator".into(),
+    }
 }
 
 fn channel_name(summary: &ChannelSummary) -> String {
@@ -6328,6 +6391,7 @@ mod tests {
         let query = std::str::from_utf8(&query).unwrap();
         let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
         app.colors.feed(format!("graphics;Gi={id};OK").as_bytes());
+        crate::app::tests::show_chat(&mut app, "workspace");
         open_channel(&mut app.chat, 0);
         let size = size();
         let theme = Theme::default();
@@ -6489,6 +6553,7 @@ mod tests {
         let (mut app, input) = fixture();
         attach_fixture(&mut app);
         app.pane_padding = crate::appearance::FANCY_PANE_PADDING;
+        crate::app::tests::show_chat(&mut app, "workspace");
         open_channel(&mut app.chat, 2);
         let job = app.chat.next_job(false).unwrap().0;
         let job = app.chat.track(job);

@@ -320,9 +320,11 @@ pub(crate) fn resize_feedback(
 // Adjacent subtrees share their border cell; saturation handles deep trees.
 fn minimum(layout: &LayoutNode, axis: Axis) -> u16 {
     match layout {
-        LayoutNode::Leaf { .. } | LayoutNode::Graphical { .. } => crate::appearance::PANE_BORDER
-            .saturating_mul(2)
-            .saturating_add(1),
+        LayoutNode::Leaf { .. } | LayoutNode::Graphical { .. } | LayoutNode::Chat { .. } => {
+            crate::appearance::PANE_BORDER
+                .saturating_mul(2)
+                .saturating_add(1)
+        }
         LayoutNode::Split {
             axis: split_axis,
             first,

@@ -275,6 +275,16 @@ pub enum Operation {
         /// Target window, display geometry and owner-host command.
         spec: GraphicalLaunchSpec,
     },
+    /// Show a workspace's chat pane, creating or moving it as requested.
+    ///
+    /// A workspace has at most one chat pane. Channels, membership and drafts
+    /// are independent of it.
+    ChatOpen {
+        /// Workspace whose chat pane is wanted.
+        workspace_id: String,
+        /// Where the pane must end up.
+        placement: ChatPlacement,
+    },
     /// Launch an application from the foreground job of the transport peer's own pane.
     PaneGuiLaunch {
         /// Placement relative to the verified caller's terminal.
@@ -432,6 +442,9 @@ pub struct RegistrySnapshot {
     /// Currently registered graphical panes; terminal records remain in `panes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub graphical_panes: Vec<GraphicalPaneInfo>,
+    /// Workspace chat panes, at most one for each workspace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_panes: Vec<ChatPaneInfo>,
 }
 /// Session-owned collection of windows.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -471,6 +484,11 @@ pub enum LayoutNode {
         /// Graphical pane owned by the containing window.
         pane_id: String,
     },
+    /// Display the owning workspace's chat, which has no execution of its own.
+    Chat {
+        /// Chat pane owned by the containing window.
+        pane_id: String,
+    },
     /// Divide the region between two children.
     Split {
         /// Direction in which the children are arranged.
@@ -485,13 +503,53 @@ pub enum LayoutNode {
     },
 }
 impl LayoutNode {
-    /// Return the identity of either kind of leaf, or `None` for a split.
+    /// Return the identity of any kind of leaf, or `None` for a split.
     pub fn pane_id(&self) -> Option<&str> {
         match self {
-            Self::Leaf { pane_id } | Self::Graphical { pane_id } => Some(pane_id),
+            Self::Leaf { pane_id } | Self::Graphical { pane_id } | Self::Chat { pane_id } => {
+                Some(pane_id)
+            }
             Self::Split { .. } => None,
         }
     }
+
+    /// Whether this tree displays the pane with this exact identity.
+    pub fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::Split { first, second, .. } => first.contains(id) || second.contains(id),
+            leaf => leaf.pane_id() == Some(id),
+        }
+    }
+}
+
+/// Registry metadata for a workspace's chat pane.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatPaneInfo {
+    /// Opaque pane identity in the same namespace as terminal panes.
+    pub id: String,
+    /// Workspace whose channels the pane shows.
+    pub workspace_id: String,
+    /// Owning window.
+    pub window_id: String,
+}
+
+/// Destination of a workspace's chat pane.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ChatPlacement {
+    /// Leave a displayed pane where it is; otherwise put it in its own window.
+    Current,
+    /// Give the pane its own window, listed first in the workspace.
+    Window,
+    /// Move the pane next to an existing leaf.
+    Beside {
+        /// Target window in the same workspace.
+        window_id: String,
+        /// Revision required for changing that window's layout.
+        expected_revision: u64,
+        /// Leaf to split; the chat pane becomes the second child.
+        split: GraphicalSplit,
+    },
 }
 
 /// Exact runtime, owner and window revision for registering a graphical pane.
@@ -502,19 +560,23 @@ pub struct GraphicalPlacement {
     pub session_instance_id: String,
     /// Owning workspace.
     pub workspace_id: String,
-    /// Owning window.
+    /// Owning window; omit only with `new_window`.
+    #[serde(default)]
     pub window_id: String,
-    /// Revision required for changing that window's layout.
+    /// Window revision, or the workspace revision with `new_window`.
     pub expected_revision: u64,
-    /// Omit for an empty layout; otherwise select an existing leaf to split.
+    /// Omit for an empty layout or a new window; otherwise select an existing leaf to split.
     pub split: Option<GraphicalSplit>,
+    /// Create a window for a managed launch instead of using an existing one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_window: bool,
 }
 
-/// Split one visible leaf to make space for the graphical pane.
+/// Split one visible leaf to make space for a graphical or chat pane.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphicalSplit {
-    /// Existing terminal or graphical leaf in the target window.
+    /// Existing leaf in the target window.
     pub pane_id: String,
     /// Arrangement, with the new pane second.
     pub axis: Axis,

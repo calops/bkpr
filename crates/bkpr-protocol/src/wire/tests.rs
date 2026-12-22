@@ -346,7 +346,14 @@ fn push_requests_are_structural_and_reject_invalid_revisions() {
     let request = g::NotificationRequest::create_notification_request_push(&mut builder, request);
     let operation = g::OperationNotifications::create(&mut builder, request);
     let operation = g::Operation::create_operation_notifications(&mut builder, operation);
-    let request = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false, false);
+    let request = g::Request::create(
+        &mut builder,
+        PROTOCOL_VERSION,
+        operation,
+        false,
+        false,
+        false,
+    );
     let bytes = builder.finish(request, None).to_vec();
     assert!(decode_request(&bytes).is_err());
 }
@@ -471,7 +478,14 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
             g::NotificationRequest::create_notification_request_inspect(&mut builder, inspect);
         let notifications = g::OperationNotifications::create(&mut builder, request);
         let operation = g::Operation::create_operation_notifications(&mut builder, notifications);
-        let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false, false);
+        let root = g::Request::create(
+            &mut builder,
+            PROTOCOL_VERSION,
+            operation,
+            false,
+            false,
+            false,
+        );
         builder.finish(root, None).to_vec()
     }
     let valid = unchecked_inspect(64, &[g::NotificationKind::Attention], "store", "session");
@@ -887,10 +901,61 @@ fn every_operation_and_optional_presence_roundtrips() {
     let placement = GraphicalPlacement {
         session_instance_id: "runtime".into(),
         workspace_id: "workspace".into(),
-        window_id: "window".into(),
+        window_id: String::new(),
         expected_revision: 23,
         split: None,
+        new_window: true,
     };
+    let split = GraphicalSplit {
+        pane_id: "pane".into(),
+        axis: Axis::Vertical,
+        ratio: 400,
+    };
+    for (window_id, split) in [("window", None), ("", Some(split))] {
+        let request = Request::new(Operation::GraphicalLaunch {
+            spec: GraphicalLaunchSpec {
+                placement: GraphicalPlacement {
+                    window_id: window_id.into(),
+                    split,
+                    ..placement.clone()
+                },
+                title: "Graphical app".into(),
+                argv: vec!["app".into()],
+                cwd: "/".into(),
+                width: 640,
+                height: 480,
+                shell_command: None,
+            },
+        });
+        let error = Codec::new().encode_request(&request).unwrap_err();
+        assert!(error.to_string().contains("a new window takes neither"));
+    }
+    for placement in [
+        ChatPlacement::Current,
+        ChatPlacement::Window,
+        ChatPlacement::Beside {
+            window_id: "window".into(),
+            expected_revision: 23,
+            split: GraphicalSplit {
+                pane_id: "pane".into(),
+                axis: Axis::Vertical,
+                ratio: 400,
+            },
+        },
+    ] {
+        assert_request(Operation::ChatOpen {
+            workspace_id: "workspace".into(),
+            placement,
+        });
+    }
+    assert_request(Operation::LayoutUpdate {
+        workspace_id: "workspace".into(),
+        window_id: "window".into(),
+        expected_revision: 7,
+        layout: Some(LayoutNode::Chat {
+            pane_id: "chat".into(),
+        }),
+    });
     for (argv, shell_command) in [
         (vec!["app".into(), "literal *".into()], None),
         (
@@ -1744,7 +1809,7 @@ fn malformed_native_frame_rejects_unknown_wake_policy_tags() {
     let request = g::ChannelRequest::create_channel_request_set_settings(&mut b, update);
     let channels = g::OperationChannels::create(&mut b, request, true);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
-    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false);
+    let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
     let body = b.finish(root, None);
     let (_, operation) = root_field(body, 2);
     let (_, request) = table_field(body, indirect(body, operation), 1);
@@ -2017,7 +2082,14 @@ fn accounted_request_decode_bounds_owned_expansion_without_rejecting_small_contr
         Some(layout),
     );
     let operation = g::Operation::create_operation_pane_spawn(&mut builder, spawn);
-    let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false, false);
+    let root = g::Request::create(
+        &mut builder,
+        PROTOCOL_VERSION,
+        operation,
+        false,
+        false,
+        false,
+    );
     let bytes = builder.finish(root, None);
     // The aliased DAG is compact, but its independently owned leaves are not.
     assert!(bytes.len() < 4096);
@@ -2097,6 +2169,7 @@ fn mixed_spawn_layout_and_result_mapping_roundtrip() {
     let result = RegistryResult {
         registry: RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 8,
             workspaces: vec![],
             panes: vec![],
@@ -2529,7 +2602,14 @@ fn native_ansi_palettes_reject_invalid_vector_lengths() {
             let pane_request = g::PaneRequest::create_pane_request_colors(&mut builder, colors);
             let pane = g::OperationPane::create(&mut builder, pane_id, pane_request);
             let operation = g::Operation::create_operation_pane(&mut builder, pane);
-            let root = g::Request::create(&mut builder, PROTOCOL_VERSION, operation, false, false);
+            let root = g::Request::create(
+                &mut builder,
+                PROTOCOL_VERSION,
+                operation,
+                false,
+                false,
+                false,
+            );
             let bytes = builder.finish(root, None);
             assert_eq!(
                 decode_request(bytes).unwrap_err().to_string(),
