@@ -673,42 +673,32 @@ impl State {
                 let local_id = omp_observation_id(source, usage);
                 let starts_provider = index == 0;
                 let start = self.summary.len();
-                if folded {
-                    if starts_provider {
-                        self.summary_emphasis.heading(start);
-                    }
-                    let mut row = DisplayRow::text(
-                        if starts_provider {
-                            &name
-                        } else if profile {
-                            "Local profile"
+                let shared = group.agents > 1;
+                // A lone folded group is identified by its provider heading.
+                let identified = multiple && !(folded && provider.summary.len() == 1);
+                if starts_provider && (multiple || shared || snapshot.providers.len() > 1) {
+                    self.summary_emphasis.heading(start);
+                    self.summary.push(DisplayRow::text(&name, "", Role::Base));
+                }
+                if identified {
+                    self.summary.push(DisplayRow::text(
+                        if profile {
+                            "Local profile".into()
+                        } else if folded {
+                            "Unverified".into()
                         } else {
-                            "Unverified"
+                            account_label(usage).unwrap_or_else(|| "Unverified report".into())
                         },
-                        group.agents.to_string(),
-                        if starts_provider { Role::Base } else { role },
-                    );
+                        local_id.map_or_else(String::new, clean),
+                        role,
+                    ));
+                }
+                if shared && let Some(row) = self.summary.last_mut() {
+                    row.value = group.agents.to_string();
                     row.badge = Some(Badge {
                         glyph: AGENT_ICON,
                         deemphasized: false,
                     });
-                    self.summary.push(row);
-                } else {
-                    if starts_provider && (multiple || snapshot.providers.len() > 1) {
-                        self.summary_emphasis.heading(start);
-                        self.summary.push(DisplayRow::text(&name, "", Role::Base));
-                    }
-                    if multiple {
-                        self.summary.push(DisplayRow::text(
-                            if profile {
-                                "Local profile".into()
-                            } else {
-                                account_label(usage).unwrap_or_else(|| "Unverified report".into())
-                            },
-                            local_id.map_or_else(String::new, clean),
-                            role,
-                        ));
-                    }
                 }
                 let mut live = self.summary.len() > start && source.live;
                 if group.windows.is_empty() {
@@ -1825,6 +1815,133 @@ mod tests {
             summary(&state),
             [("75%".into(), true), ("75%".into(), false)]
         );
+    }
+
+    /// Merges the first provider's leading fixture groups into one curated Summary group.
+    fn fold_summary(view: &mut UsageView, groups: usize, one_account: bool, agents: u16) {
+        let section = &mut view.providers[0];
+        let merged: Vec<_> = section.summary.drain(..groups).collect();
+        let mut group = merged[0].clone();
+        group.agents = agents;
+        group.reports = merged.iter().flat_map(|g| g.reports.clone()).collect();
+        if !one_account {
+            group.accounts = merged.iter().flat_map(|g| g.accounts.clone()).collect();
+        }
+        section.multiple_accounts = !one_account || !section.summary.is_empty();
+        section.summary.insert(0, group);
+    }
+
+    fn summary_text(state: &State) -> Vec<(&str, &str, Option<bool>)> {
+        state
+            .summary
+            .iter()
+            .filter(|row| row.compact.is_none())
+            .map(|row| {
+                (
+                    row.label.as_str(),
+                    row.value.as_str(),
+                    row.badge.map(|badge| badge.deemphasized),
+                )
+            })
+            .collect()
+    }
+
+    fn curated(sources: Vec<UsageSource>, curate: impl FnOnce(&mut UsageView)) -> State {
+        let mut state = State::default();
+        state.update_fixture(UsageSnapshot {
+            instance_id: "one".into(),
+            revision: 1,
+            sources,
+        });
+        let mut view = state.snapshot.take().unwrap();
+        curate(&mut view);
+        state.update(view);
+        state
+    }
+
+    #[test]
+    fn one_shared_account_shows_its_agents_on_the_provider_heading() {
+        let sources = ["a", "b", "c"]
+            .map(|launch| {
+                let mut source = source(launch, Some("seat"), &["7d"]);
+                let account = &mut source.report.accounts[0].account;
+                account.provider_id = "openai-codex".into();
+                account.provider_name = "OpenAI Codex".into();
+                source.report.active[0].provider_id = "openai-codex".into();
+                source
+            })
+            .to_vec();
+        let mut state = curated(sources, |view| {
+            fold_summary(view, 3, true, 3);
+            view.focus = vec![vec![0], vec![0], vec![]];
+        });
+        assert_eq!(
+            summary_text(&state),
+            [("OpenAI Codex", "3", Some(false))],
+            "a lone provider still needs a row for its count"
+        );
+        state.focus(Some("c"));
+        assert_eq!(summary_text(&state), [("OpenAI Codex", "3", Some(true))]);
+        assert!(state.summary.iter().all(|row| row.deemphasized));
+        state.focus(Some("a"));
+        assert_eq!(summary_text(&state), [("OpenAI Codex", "3", Some(false))]);
+    }
+
+    #[test]
+    fn folded_accounts_keep_their_count_on_a_sole_provider_heading() {
+        let state = curated(
+            vec![source("a", None, &["5h"]), source("b", None, &["5h"])],
+            |view| fold_summary(view, 2, false, 2),
+        );
+        assert_eq!(summary_text(&state), [("Anthropic", "2", Some(false))]);
+    }
+
+    #[test]
+    fn several_account_groups_own_their_counts_below_a_plain_heading() {
+        let labeled = |launch, account: &str| {
+            let mut source = source(launch, Some(account), &["5h"]);
+            source.report.accounts[0].account.account_label = Some(account.into());
+            source
+        };
+        let mut state = curated(
+            vec![
+                source("a", None, &["5h"]),
+                source("b", None, &["5h"]),
+                labeled("c", "Personal"),
+                labeled("d", "Work"),
+            ],
+            |view| {
+                fold_summary(view, 2, false, 2);
+                view.providers[0].summary[1].agents = 4;
+            },
+        );
+        assert_eq!(
+            summary_text(&state),
+            [
+                ("Anthropic", "", None),
+                ("Unverified", "2", Some(false)),
+                ("Personal", "4", Some(false)),
+                ("Work", "", None),
+            ]
+        );
+        state.focus(Some("c"));
+        assert_eq!(
+            summary_text(&state),
+            [
+                ("Anthropic", "", None),
+                ("Unverified", "2", Some(true)),
+                ("Personal", "4", Some(false)),
+                ("Work", "", None),
+            ]
+        );
+        assert!(!state.summary[0].deemphasized);
+    }
+
+    #[test]
+    fn single_agent_summary_adds_no_heading_or_badge() {
+        let state = curated(vec![source("a", Some("seat"), &["5h"])], |_| {});
+        assert!(summary_text(&state).is_empty());
+        assert!(state.summary.iter().all(|row| row.badge.is_none()));
     }
 
     #[test]
