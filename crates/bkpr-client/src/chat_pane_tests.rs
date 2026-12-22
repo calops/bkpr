@@ -341,3 +341,50 @@ fn a_refused_chat_on_an_older_daemon_suggests_restarting_it() {
     let incident = store.get(store.latest().unwrap()).unwrap();
     assert!(incident.summary.contains("bkpr daemon restart"));
 }
+
+#[test]
+fn cycling_between_focused_chats_never_types_into_the_previous_workspace() {
+    let (mut app, _capture) = fixture();
+    chat_layout(&mut app);
+    app.registry.workspaces[1].windows = vec![Window {
+        id: "other-window".into(),
+        name: "Chat".into(),
+        revision: 1,
+        layout: Some(LayoutNode::Chat {
+            pane_id: "other-chat".into(),
+        }),
+    }];
+    app.registry.chat_panes.push(ChatPaneInfo {
+        id: "other-chat".into(),
+        workspace_id: "other".into(),
+        window_id: "other-window".into(),
+    });
+    app.switch_window("chat-window".into());
+    assert_eq!(app.chat.workspace(), Some("resize"));
+    physical_keys(&mut app, b"\x02]").unwrap();
+    assert!(app.chat_active());
+    assert_eq!(app.chat.workspace(), Some("other"));
+
+    app.state.cycle_workspace(&app.registry, 1);
+    assert!(!app.chat_active(), "a stale chat view accepted input");
+}
+
+#[test]
+fn a_focused_chat_launches_where_its_workspace_works() {
+    let (mut app, _capture) = fixture();
+    chat_layout(&mut app);
+    app.switch_window("chat-window".into());
+    let origin = app.launch_origin().unwrap();
+    assert_eq!(origin.workspace_id.as_deref(), Some("resize"));
+}
+
+#[test]
+fn a_read_only_client_is_told_it_cannot_reopen_the_chat() {
+    let (mut app, _capture) = fixture();
+    chat_layout(&mut app);
+    app.registry.chat_panes.clear();
+    app.registry.workspaces[0].windows.remove(0);
+    app.options.read_only = true;
+    app.open_chat("resize".into(), None).unwrap();
+    assert!(app.management.is_empty());
+}

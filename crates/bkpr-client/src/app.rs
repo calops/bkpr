@@ -2247,10 +2247,7 @@ impl App {
         let directory = if has_directory {
             let defaults = self.defaults()?;
             Some(if matches!(kind, FormKind::CreateWindow) {
-                self.state
-                    .focused
-                    .as_ref()
-                    .and_then(|id| self.registry.panes.iter().find(|pane| pane.id == *id))
+                self.launch_origin()
                     .map(|pane| pane.foreground_cwd.as_ref().unwrap_or(&pane.cwd).clone())
                     .unwrap_or_else(|| defaults.cwd.clone())
             } else {
@@ -2592,9 +2589,10 @@ impl App {
     /// The presented chat is the focused pane and receives application input.
     fn chat_active(&self) -> bool {
         self.chat.visible()
-            && self
-                .presented_chat()
-                .is_some_and(|pane| self.state.focused.as_ref() == Some(&pane.id))
+            && self.presented_chat().is_some_and(|pane| {
+                self.state.focused.as_ref() == Some(&pane.id)
+                    && self.chat.workspace() == Some(pane.workspace_id.as_str())
+            })
     }
     fn is_chat_pane(&self, pane: &str) -> bool {
         self.registry.chat_panes.iter().any(|chat| chat.id == pane)
@@ -2675,7 +2673,8 @@ impl App {
         jump: Option<chat::Jump>,
     ) -> Result<()> {
         if self.options.read_only {
-            bail!("read-only client cannot open or move the workspace chat");
+            self.notify("The chat is closed. A read-only client can't reopen it.".into());
+            return Ok(());
         }
         self.retire_resize();
         self.selection_focus_lost();
@@ -4742,6 +4741,17 @@ impl App {
             Ok((defaults.home.clone(), defaults.isolated_environment))
         }
     }
+    /// The terminal whose directory a new one starts in. The chat has none, so
+    /// it borrows one from its workspace.
+    fn launch_origin(&self) -> Option<&PaneInfo> {
+        let focused = self.state.focused.as_ref()?;
+        let mut panes = self.registry.panes.iter();
+        if self.is_chat_pane(focused) {
+            panes.find(|pane| pane.workspace_id == self.state.workspace)
+        } else {
+            panes.find(|pane| pane.id == *focused)
+        }
+    }
     fn spawn(&mut self, size: Size, axis: Axis) -> Result<()> {
         if self.options.read_only {
             bail!("read-only client cannot create panes");
@@ -4756,17 +4766,7 @@ impl App {
             .current_window(&self.registry)
             .cloned()
             .context("no selected window")?;
-        let parent =
-            self.state
-                .focused
-                .as_ref()
-                .and_then(|id| self.registry.panes.iter().find(|p| p.id == *id))
-                .or_else(|| {
-                    // The chat has no directory; start where its workspace works.
-                    self.registry.panes.iter().find(|p| {
-                        self.chat_active() && p.workspace_id.as_ref() == Some(&workspace.id)
-                    })
-                });
+        let parent = self.launch_origin();
         let defaults = self.defaults()?;
         let spec = PaneSpawnSpec {
             argv: defaults.argv.clone(),
@@ -5862,6 +5862,7 @@ impl App {
                         1
                     },
                 );
+                self.sync_chat();
                 self.activate_layout();
             }
             Action::NextPane => {
@@ -6551,12 +6552,14 @@ impl App {
                     self.retire_resize();
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     self.state.cycle_workspace(&self.registry, -1);
+                    self.sync_chat();
                     self.activate_layout();
                 }
                 Some(Action::NextWorkspace) => {
                     self.retire_resize();
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     self.state.cycle_workspace(&self.registry, 1);
+                    self.sync_chat();
                     self.activate_layout();
                 }
                 Some(Action::NextPane) => {

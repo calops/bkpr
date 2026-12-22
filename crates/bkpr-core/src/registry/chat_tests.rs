@@ -311,3 +311,29 @@ fn a_workspace_left_with_only_displays_and_chat_is_not_saved() {
             .is_none_or(|panes| panes == &json!([]))
     );
 }
+
+#[test]
+fn unregistered_chat_changes_are_recognized_for_the_external_caller_check() {
+    let chats = Chats::new();
+    let registry = &chats.fixture.registry;
+    let chat = chats.chat();
+    let windows = chats.windows();
+    let terminate = |pane: &str| Operation::PaneTerminate {
+        pane_id: pane.into(),
+    };
+    let layout = |window: &Window, layout| Operation::LayoutUpdate {
+        workspace_id: chats.workspace.clone(),
+        window_id: window.id.clone(),
+        expected_revision: window.revision,
+        layout,
+    };
+    assert!(registry.moves_chat(&Operation::ChatOpen {
+        workspace_id: chats.workspace.clone(),
+        placement: ChatPlacement::Current,
+    }));
+    assert!(registry.moves_chat(&terminate(&chat.id)));
+    assert!(registry.moves_chat(&layout(&windows[0], None)));
+    assert!(!registry.moves_chat(&layout(&windows[0], windows[0].layout.clone())));
+    assert!(!registry.moves_chat(&layout(&windows[1], None)));
+    assert!(!registry.moves_chat(&terminate(&chats.shell)));
+}

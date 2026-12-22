@@ -830,7 +830,7 @@ impl BoundSocket {
                                 if matches!(
                                     &operation,
                                     Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }
-                                ) {
+                                ) || registry.moves_chat(&operation) {
                                     ClientOwner::authenticate(&stream)?.ensure_external_to_daemon()?;
                                 }
                                 registry.request_native(Request::new(operation), reply_support)?

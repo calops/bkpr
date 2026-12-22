@@ -301,6 +301,37 @@ fn open(registry: &mut RegistrySnapshot, id: &str, placement: ChatPlacement) -> 
 }
 
 impl Registry {
+    /// Whether an operation would open, move, hide or close a workspace chat.
+    /// Only a user outside the daemon's pane processes may do that unregistered.
+    pub(crate) fn moves_chat(&self, operation: &Operation) -> bool {
+        let state = self.inner.state.lock().unwrap();
+        let registry = &state.record.registry;
+        let drops = |window: &str, keeps: &dyn Fn(&str) -> bool| {
+            registry
+                .chat_panes
+                .iter()
+                .any(|pane| pane.window_id == window && !keeps(&pane.id))
+        };
+        match operation {
+            Operation::ChatOpen { .. } => true,
+            Operation::PaneTerminate { pane_id } => {
+                registry.chat_panes.iter().any(|pane| pane.id == *pane_id)
+            }
+            Operation::WindowClose { window_id, .. } => drops(window_id, &|_| false),
+            Operation::LayoutUpdate {
+                window_id, layout, ..
+            } => drops(window_id, &|chat| {
+                layout.as_ref().is_some_and(|layout| layout.contains(chat))
+            }),
+            Operation::PaneSpawn {
+                window_id: Some(window_id),
+                layout: Some(layout),
+                ..
+            } => drops(window_id, &|chat| spawn_layout_keeps(layout, chat)),
+            _ => false,
+        }
+    }
+
     pub(super) fn open_chat(&self, workspace: &str, placement: ChatPlacement) -> Result<Value> {
         let shown = {
             let state = self.inner.state.lock().unwrap();
