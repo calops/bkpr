@@ -73,6 +73,28 @@ launch inside the first pane of a fresh sandbox. To run another harness in an ex
 attach and run `bkpr run HARNESS` in one of its panes. The sandbox keeps its
 matching binaries while its daemon is running. `just sandbox-stop chat` stops
 that daemon and deletes the sandbox's saved state.
+
+For acceptance checks, `BKPR_SANDBOX_PRIVATE=1` gives a new sandbox its own HOME
+and config. It ignores your `PATH` and shell startup files too: only commands in
+its `private/bin`, its own `bkpr`, and a fixed list of basic tools are found by
+name. Those tools, such as `git`, are linked in `private/tools` from your `PATH`
+on the first run and trusted as they are, so check the links if you use
+wrappers. Put fake harnesses in `private/bin` before opening it. Restarting the
+daemon starts recovered harnesses again, and a missing fake then fails instead
+of running your real one. This doesn't contain credentials or arbitrary programs:
+any tool can still use absolute paths and the network.
+
+This stages a fake, opens the sandbox on an older pair, then upgrades it in
+place with its sessions:
+
+```sh
+export BKPR_SANDBOX_PRIVATE=1 BKPR_SANDBOX_BIN=/path/to/old/bin
+just sandbox upgrade -- --version    # creates it without starting a daemon
+cp fake-claude "$(just sandbox-dir upgrade)/private/bin/claude"
+just sandbox upgrade
+just sandbox-upgrade upgrade         # from another terminal
+```
+
 `just sandbox-clean` stops and deletes all development sandboxes in the current
 runtime directory. It leaves the normal daemon alone. Don't start a sandbox
 while cleanup is running.
@@ -233,7 +255,11 @@ scopes, retention and per-harness notification behavior.
 
 ### Talk to agents in workspace channels
 
-Open a workspace by name to reach `#desk` or choose another channel with Tab.
+A new workspace starts with a Chat window above its Shell window. Select **Chat**
+in the sidebar or press `Ctrl-b c` to reach `#desk`, or choose another channel
+with Tab. The chat is an ordinary pane: split beside it, resize it, zoom it, or
+press `Ctrl-b m` to move it next to the pane you're in. Closing it leaves the
+channels untouched.
 Type `@` and select an agent to address its current conversation. The mention
 picker shows wake scope when space permits. Enter sends; Shift-Enter adds a line
 on terminals that report it separately. Paste does not send.
@@ -291,6 +317,7 @@ shows the keys for the current mode. Run `bkpr keys` for the full list.
 | `Ctrl-b` Shift+arrows | Exchange pane positions |
 | `Ctrl-b w` / `W` / `o` | Choose workspace / window / pane |
 | `Ctrl-b [` / `]` | Previous / next workspace |
+| `Ctrl-b c` / `m` | Open the workspace chat / move it here or to its own window |
 | `Ctrl-b e` | Resize with arrows; Enter or Esc finishes |
 | `Ctrl-b s` / Shift+PageUp | Enter scrollback |
 | `Ctrl-b /` | Search terminal contents |

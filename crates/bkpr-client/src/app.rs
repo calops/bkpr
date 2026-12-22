@@ -60,7 +60,6 @@ fn paint_tree_chrome(
     size: Size,
     state: &Controller,
     rects: &[(String, Rect)],
-    chat_frame: Option<Rect>,
     pane_graphics: &[Rect],
     guide_rows: u16,
     hovered_pane: Option<&str>,
@@ -78,7 +77,6 @@ fn paint_tree_chrome(
             size,
             state,
             rects,
-            chat_frame,
             pane_graphics,
             guide_rows,
             hovered_pane,
@@ -304,6 +302,10 @@ struct ManagementIntent {
     epoch: u64,
     selection: Option<management::Selection>,
     created_directory: Option<PathBuf>,
+    /// Window presented when this client asked to close something.
+    closing_in: Option<(String, Option<String>)>,
+    /// Message to reveal once a reopened chat pane is selected.
+    jump: Option<chat::Jump>,
 }
 enum CompletionPlan {
     Cancel,
@@ -796,6 +798,8 @@ struct App {
     chrome_graphics_enabled: bool,
     fancy_chrome_available: bool,
     pane_padding: u16,
+    /// The viewport is too small to show the selected chat pane.
+    chat_collapsed: bool,
     notified_focus: Option<(String, String)>,
     focus_intent: Option<FocusIntent>,
     focus_out_pending: HashSet<(String, String)>,
@@ -1140,25 +1144,14 @@ impl App {
         else {
             return false;
         };
-        let window_id = registry
-            .panes
-            .iter()
-            .find(|info| {
-                info.id == *pane && info.workspace_id.as_deref() == Some(workspace.id.as_str())
-            })
-            .and_then(|info| info.window_id.as_deref())
-            .or_else(|| {
-                registry
-                    .graphical_panes
-                    .iter()
-                    .find(|info| info.id == *pane && info.workspace_id == workspace.id)
-                    .map(|info| info.window_id.as_str())
-            });
+        let window_id = crate::controller::owned_pane(registry, pane)
+            .filter(|owned| owned.workspace == workspace.id)
+            .map(|owned| owned.window);
         window_id.is_some_and(|window_id| {
             workspace
                 .windows
                 .iter()
-                .find(|window| window.id == *window_id)
+                .find(|window| window.id == window_id)
                 .is_some_and(|window| {
                     crate::controller::zoomable_layout(window.layout.as_ref(), pane)
                 })
@@ -1178,14 +1171,11 @@ impl App {
         }
     }
     fn toggle_zoom(&mut self) -> Result<()> {
-        anyhow::ensure!(
-            !self.chat.visible(),
-            "pane zoom is unavailable while a workspace chat is open"
-        );
         self.retire_resize();
         if self.state.toggle_zoom(&self.registry) {
             self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
             self.select_current_lease();
+            self.sync_chat();
             Ok(())
         } else {
             bail!("focused pane already fills this window")
@@ -1319,7 +1309,9 @@ impl App {
         };
         if native {
             actions.push(item("󰏌", "Open", Action::ActivateSelected));
-            if !self.options.read_only && display.is_none() {
+            let chat = matches!(&target.node, TreeNode::Native(SidebarTarget::Pane { pane, .. })
+                if session.registry.chat_panes.iter().any(|entry| &entry.id == pane));
+            if !self.options.read_only && display.is_none() && !chat {
                 actions.push(item("󰏫", "Rename", Action::RenameSelected));
             }
         }
@@ -1357,6 +1349,13 @@ impl App {
                 ("󰅂", "Expand")
             };
             actions.push(item(icon, label, Action::ToggleFoldSidebar));
+        }
+        if let TreeNode::Native(SidebarTarget::Workspace(_)) = &target.node {
+            actions.push(item(
+                crate::controller::CHAT,
+                "Open chat pane",
+                Action::OpenChat,
+            ));
         }
         if !self.options.read_only {
             match &target.node {
@@ -1518,21 +1517,14 @@ impl App {
         if let Action::Chat(action) = action {
             return self.chat.supports(action, self.options.read_only);
         }
-        if self.chat.visible()
+        if self.chat_active()
             && !self.state.sidebar.active
             && matches!(
                 action,
                 Action::StartHistory
                     | Action::StartSearch
-                    | Action::StartResize
                     | Action::ProjectDetails
                     | Action::ReopenPane
-                    | Action::SplitHorizontal
-                    | Action::SplitVertical
-                    | Action::RemovePaneFromLayout
-                    | Action::MovePane(_)
-                    | Action::FocusPane(_)
-                    | Action::ToggleZoom
             )
         {
             return false;
@@ -1615,7 +1607,7 @@ impl App {
         };
         if !backend_available {
             if matches!(action, Action::ToggleZoom | Action::ExitZoom) {
-                return self.state.zoomed() && !self.chat.visible();
+                return self.state.zoomed();
             }
             return matches!(
                 action,
@@ -1691,18 +1683,18 @@ impl App {
             | Action::SplitVertical
             | Action::RemovePaneFromLayout
             | Action::MovePane(_) => !self.options.read_only,
+            Action::OpenChat => self.state.current(&self.registry).is_some(),
+            Action::MoveChat => !self.options.read_only && self.state.focused.is_some(),
             Action::StartResize => !self.options.read_only && !self.state.zoomed(),
             Action::ToggleZoom if self.state.sidebar.active => self
                 .sidebar_target
                 .as_ref()
                 .is_some_and(|target| self.zoom_target_available(target)),
-            Action::ToggleZoom => {
-                !self.chat.visible() && self.state.can_toggle_zoom(&self.registry)
-            }
+            Action::ToggleZoom => self.state.can_toggle_zoom(&self.registry),
             Action::ExitZoom => self.state.zoomed(),
             Action::CopySelection => {
                 self.options.clipboard_policy != "deny"
-                    && (!self.chat.visible()
+                    && (!self.chat_active()
                         || self.history_selection_owner() && self.chat.can_copy_history())
             }
             Action::SendPrefix => {
@@ -1814,7 +1806,7 @@ impl App {
             zoomed: self.state.zoomed(),
         }
         .context();
-        if matches!(context, Context::Application | Context::Zoomed) && self.chat.visible() {
+        if matches!(context, Context::Application | Context::Zoomed) && self.chat_active() {
             if self.chat.picker_open() {
                 Context::ChatDropdown
             } else if let attachment @ Context::ChatAttachment { .. } = self.chat.context() {
@@ -1967,7 +1959,9 @@ impl App {
     }
 
     fn refresh_usage_focus(&mut self) {
-        if let Some(workspace) = self.chat.workspace() {
+        if self.chat_active()
+            && let Some(workspace) = self.chat.workspace()
+        {
             self.usage.focus_workspace(workspace, &self.registry);
             return;
         }
@@ -2036,7 +2030,7 @@ impl App {
     }
 
     fn local_repeat(&self, event: &KeyEvent) -> bool {
-        if self.chat.visible()
+        if self.chat_active()
             && !self.state.prefix
             && !self.state.sidebar.active
             && self.state.form.is_none()
@@ -2263,10 +2257,7 @@ impl App {
         let directory = if has_directory {
             let defaults = self.defaults()?;
             Some(if matches!(kind, FormKind::CreateWindow) {
-                self.state
-                    .focused
-                    .as_ref()
-                    .and_then(|id| self.registry.panes.iter().find(|pane| pane.id == *id))
+                self.launch_origin()
                     .map(|pane| pane.foreground_cwd.as_ref().unwrap_or(&pane.cwd).clone())
                     .unwrap_or_else(|| defaults.cwd.clone())
             } else {
@@ -2361,6 +2352,7 @@ impl App {
                 .current_window(&self.registry)
                 .context("no owning window")?
                 .revision,
+            new_window: false,
             split: self.state.focused.clone().map(|pane_id| GraphicalSplit {
                 pane_id,
                 axis: Axis::Horizontal,
@@ -2393,7 +2385,6 @@ impl App {
                 && self.colors.graphics.supported()
                 && self.application_has_focus()
                 && !self.state.prefix
-                && !self.chat.visible()
                 && self.role_prompt().is_none()
                 && self.overlays.keyboard_owner().is_none()
                 && self.state.workspace.as_ref() == Some(&hint.workspace_id)
@@ -2421,8 +2412,7 @@ impl App {
                         crate::controller::contains_leaf(win.layout.as_ref(), &hint.pane_id)
                     })
         });
-        self.observe_resize(&update.registry);
-        self.registry = update.registry;
+        self.adopt_registry(update.registry);
         if let Some(hint) = selection {
             if self.state.window.as_ref() != Some(&hint.window_id) {
                 self.switch_window(hint.window_id);
@@ -2431,6 +2421,7 @@ impl App {
             self.activate_layout();
         }
         self.state.reconcile(&self.registry);
+        self.sync_chat();
         self.present_harness_hints(selected);
     }
 
@@ -2560,7 +2551,6 @@ impl App {
     }
 
     fn select_pane(&mut self, pane: String) {
-        self.chat.close();
         if self.state.focused.as_ref() != Some(&pane) {
             self.retire_resize();
             self.close_search();
@@ -2568,9 +2558,9 @@ impl App {
         self.selection_epoch = self.selection_epoch.wrapping_add(1);
         self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
         self.state.focus(pane);
+        self.sync_chat();
     }
     fn switch(&mut self, workspace: String) {
-        self.chat.close();
         if self.state.workspace.as_ref() != Some(&workspace) {
             self.retire_resize();
             self.close_search();
@@ -2579,9 +2569,9 @@ impl App {
         self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
         self.state.switch(workspace, &self.registry);
         self.activate_layout();
+        self.sync_chat();
     }
     fn switch_window(&mut self, window: String) {
-        self.chat.close();
         if self.state.window.as_ref() != Some(&window) {
             self.retire_resize();
             self.close_search();
@@ -2590,17 +2580,176 @@ impl App {
         self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
         self.state.switch_window(window, &self.registry);
         self.activate_layout();
+        self.sync_chat();
     }
-    fn open_chat(&mut self, workspace: String) {
-        if self.chat.workspace() != Some(workspace.as_str()) {
-            self.switch(workspace.clone());
+    /// The current workspace's chat pane while it is composed on screen.
+    fn presented_chat(&self) -> Option<&ChatPaneInfo> {
+        self.selected_chat().filter(|_| !self.chat_collapsed)
+    }
+    /// Record the room that the composed `rects` leave for the selected chat
+    /// pane. A split too small to divide only shows its first half.
+    fn observe_chat_geometry(&mut self, rects: &[(String, Rect)]) {
+        let content = self.selected_chat().and_then(|pane| {
+            rects
+                .iter()
+                .find(|(id, _)| *id == pane.id)
+                .map(|(_, outer)| self.chat_content(*outer))
+                .filter(|content| content.width != 0 && content.height != 0)
+        });
+        let collapsed = content.is_none() && self.selected_chat().is_some();
+        if let Some(content) = content {
+            self.chat.observe_rows(content.height);
         }
-        self.state.clear_zoom();
+        if collapsed != self.chat_collapsed {
+            self.chat_collapsed = collapsed;
+            self.presentation_epoch = self.presentation_epoch.wrapping_add(1);
+        }
+        self.sync_chat();
+    }
+    /// The chat pane selected by the current window or zoom, whatever its size.
+    fn selected_chat(&self) -> Option<&ChatPaneInfo> {
+        let workspace = self.state.workspace.as_ref()?;
+        let pane = crate::controller::chat_pane(&self.registry, workspace)?;
+        match self.state.zoom_pane() {
+            Some(zoomed) => zoomed == pane.id,
+            None => crate::controller::contains_leaf(
+                self.state.current_window(&self.registry)?.layout.as_ref(),
+                &pane.id,
+            ),
+        }
+        .then_some(pane)
+    }
+    /// The presented chat is the focused pane and receives application input.
+    fn chat_active(&self) -> bool {
+        self.chat.visible()
+            && self.presented_chat().is_some_and(|pane| {
+                self.state.focused.as_ref() == Some(&pane.id)
+                    && self.chat.workspace() == Some(pane.workspace_id.as_str())
+            })
+    }
+    fn is_chat_pane(&self, pane: &str) -> bool {
+        self.registry.chat_panes.iter().any(|chat| chat.id == pane)
+    }
+    /// Follow the selected layout. Drafts and channel selection outlive the view.
+    fn sync_chat(&mut self) {
+        let workspace = self.presented_chat().map(|pane| pane.workspace_id.clone());
+        match workspace {
+            Some(workspace) => {
+                if self.chat.workspace() != Some(workspace.as_str()) {
+                    self.chat.open(workspace);
+                }
+                if !self.chat_active() {
+                    self.chat.dismiss_transients();
+                }
+            }
+            // An open dialog covers the panes and still owns its input. A jump
+            // finishes loading, so the message is there once the chat has room.
+            None if self.chat_collapsed
+                && (self.chat.dialog_open()
+                    || self.chat.jumping()
+                        && self.selected_chat().is_some_and(|pane| {
+                            self.chat.workspace() == Some(pane.workspace_id.as_str())
+                        })) => {}
+            None => self.chat.close(),
+        }
+    }
+    /// Adopt a daemon snapshot. A read-only client keeps its own view of each
+    /// chat, so a reader stays in the chat when it is closed or reopened.
+    fn adopt_registry(&mut self, mut registry: RegistrySnapshot) {
+        let mut reading = None;
+        if self.options.read_only {
+            crate::local_chat::project(&mut registry);
+            reading = self
+                .selected_chat()
+                .filter(|pane| self.state.focused.as_ref() == Some(&pane.id))
+                .cloned();
+        }
+        self.observe_resize(&registry);
+        self.registry = registry;
+        if let Some(previous) = reading
+            && let Some(pane) =
+                crate::controller::chat_pane(&self.registry, &previous.workspace_id).cloned()
+            && (&pane.id, &pane.window_id) != (&previous.id, &previous.window_id)
+        {
+            self.state.switch_window(pane.window_id, &self.registry);
+            self.state.focus(pane.id);
+        }
+    }
+    /// Focus the workspace's chat pane, reopening it first when it isn't displayed.
+    fn open_chat(&mut self, workspace: String, jump: Option<chat::Jump>) -> Result<()> {
+        self.popover.hide();
+        let displayed = crate::controller::chat_pane(&self.registry, &workspace)
+            .and_then(|pane| crate::controller::owned_pane(&self.registry, &pane.id))
+            .filter(|owned| owned.displayed)
+            .map(|owned| (owned.window.to_owned(), owned.leaf));
+        if let Some((window, leaf)) = displayed {
+            if self.state.workspace.as_ref() != Some(&workspace) {
+                self.switch(workspace);
+            }
+            if self.state.window.as_ref() != Some(&window) {
+                self.switch_window(window);
+            }
+            self.focus(leaf.pane_id().context("chat pane has no identity")?.into());
+            if let Some(jump) = jump {
+                self.chat.jump(jump);
+            }
+            return Ok(());
+        }
+        self.place_chat(workspace, ChatPlacement::Current, jump)
+    }
+    /// Bring the chat beside the focused pane, or give a focused chat its own window.
+    fn move_chat(&mut self) -> Result<()> {
+        let workspace = self
+            .state
+            .current(&self.registry)
+            .context("no workspace")?
+            .id
+            .clone();
+        let window = self
+            .state
+            .current_window(&self.registry)
+            .context("no window")?;
+        let focused = self.state.focused.clone().context("no focused pane")?;
+        let placement = if self.is_chat_pane(&focused) {
+            if matches!(window.layout, Some(LayoutNode::Chat { .. })) {
+                self.notify("The chat already has its own window.".into());
+                return Ok(());
+            }
+            ChatPlacement::Window
+        } else {
+            ChatPlacement::Beside {
+                window_id: window.id.clone(),
+                expected_revision: window.revision,
+                split: GraphicalSplit {
+                    pane_id: focused,
+                    axis: Axis::Horizontal,
+                    ratio: 500,
+                },
+            }
+        };
+        self.place_chat(workspace, placement, None)
+    }
+    fn place_chat(
+        &mut self,
+        workspace_id: String,
+        placement: ChatPlacement,
+        jump: Option<chat::Jump>,
+    ) -> Result<()> {
+        if self.options.read_only {
+            bail!("read-only client cannot move the workspace chat");
+        }
         self.retire_resize();
         self.selection_focus_lost();
         self.close_search();
-        self.popover.hide();
-        self.chat.open(workspace);
+        let key = format!("manage:workspace:{workspace_id}");
+        self.operation(Operation::ChatOpen {
+            workspace_id,
+            placement,
+        })?;
+        if let Some(intent) = self.management.get_mut(&key) {
+            intent.jump = jump;
+        }
+        Ok(())
     }
 
     fn submit_chat(&mut self, kind: chat::JobKind, job: chat::Job) {
@@ -2656,10 +2805,6 @@ impl App {
     fn chat_effect(&mut self, effect: chat::Effect) {
         match effect {
             chat::Effect::None => {}
-            chat::Effect::Native => {
-                self.chat.close();
-                self.activate_layout();
-            }
             chat::Effect::Notify(message) => self.notify(message.into()),
             chat::Effect::Submit(kind, job) => self.submit_chat(kind, job),
         }
@@ -2705,7 +2850,9 @@ impl App {
                     | management::Command::CreateWindow { .. }
                     | management::Command::Reopen { .. }
                     | management::Command::Single(
-                        Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }
+                        Operation::GraphicalAttach { .. }
+                            | Operation::GraphicalLaunch { .. }
+                            | Operation::ChatOpen { .. }
                     )
             );
         let scope = match &command {
@@ -2717,7 +2864,8 @@ impl App {
             }
             management::Command::Single(operation) => match operation {
                 Operation::WorkspaceRename { workspace_id, .. }
-                | Operation::WorkspaceClose { workspace_id, .. } => {
+                | Operation::WorkspaceClose { workspace_id, .. }
+                | Operation::ChatOpen { workspace_id, .. } => {
                     format!("workspace:{workspace_id}")
                 }
                 Operation::WindowRename { window_id, .. }
@@ -2745,6 +2893,14 @@ impl App {
             }
             _ => None,
         };
+        let closing_in = matches!(
+            &command,
+            management::Command::Single(
+                Operation::PaneTerminate { .. } | Operation::WindowClose { .. }
+            )
+        )
+        .then(|| Some((self.state.window.clone()?, self.state.focused.clone())))
+        .flatten();
         let key = format!("manage:{scope}");
         let socket = self.socket.to_owned();
         self.jobs.submit(key.clone(), move || {
@@ -2759,6 +2915,8 @@ impl App {
                 epoch: self.selection_epoch,
                 selection,
                 created_directory,
+                closing_in,
+                jump: None,
             },
         );
         if let Some(form) = &mut self.state.form {
@@ -2834,9 +2992,16 @@ impl App {
             self.record_recent_directory(directory);
         }
         if result.registry.revision >= self.registry.revision {
-            self.observe_resize(&result.registry);
-            self.registry = result.registry;
+            self.adopt_registry(result.registry);
             self.state.reconcile(&self.registry);
+        }
+        // Our own close brought another pane forward, like navigating to it.
+        if let Some(intent) = &intent
+            && intent.epoch == self.selection_epoch
+            && let Some((window, pane)) = &intent.closing_in
+            && (self.state.window.as_ref() != Some(window) || self.state.focused != *pane)
+        {
+            self.activate_layout();
         }
         if let Some(intent) = intent
             && intent.epoch == self.selection_epoch
@@ -2858,23 +3023,23 @@ impl App {
                 &mut projected,
             );
             if projected.contains(&selection.pane)
-                && (self.registry.panes.iter().any(|pane| {
-                    pane.id == selection.pane
-                        && pane.workspace_id.as_ref() == Some(&selection.workspace)
-                        && pane.window_id.as_ref() == Some(&selection.window)
-                }) || self.registry.graphical_panes.iter().any(|pane| {
-                    pane.id == selection.pane
-                        && pane.workspace_id == selection.workspace
-                        && pane.window_id == selection.window
-                }))
+                && crate::controller::owned_pane(&self.registry, &selection.pane).is_some_and(
+                    |owned| {
+                        owned.workspace == selection.workspace && owned.window == selection.window
+                    },
+                )
             {
-                self.chat.close();
                 self.state.switch(selection.workspace, &self.registry);
                 self.state.switch_window(selection.window, &self.registry);
                 self.state.focus(selection.pane);
                 self.state.reconcile(&self.registry);
+                self.sync_chat();
+                if let Some(jump) = intent.jump {
+                    self.chat.jump(jump);
+                }
             }
         }
+        self.sync_chat();
     }
     fn complete_background(&mut self) -> Result<()> {
         for completion in self.jobs.latest()? {
@@ -2973,6 +3138,8 @@ impl App {
                     let error = error.context(format!("background job {}", completion.key));
                     let summary = if completion.key.starts_with("attach:") {
                         "Couldn't load this pane."
+                    } else if error.is::<management::ChatUnsupported>() {
+                        "Couldn't open the chat. An older bkprd needs `bkpr daemon restart`."
                     } else {
                         "Couldn't complete the operation."
                     };
@@ -3545,9 +3712,6 @@ impl App {
             })
     }
     fn active(&self) -> Option<(String, String)> {
-        if self.chat.visible() {
-            return None;
-        }
         let id = self.state.focused.as_ref()?;
         if !self.input_enabled(id) || self.execution_completed(id) {
             return None;
@@ -3579,7 +3743,6 @@ impl App {
         graphics: &crate::chrome_graphics::ChromeGraphics,
         frame: &mut Frame,
         rects: &[(String, Rect)],
-        chat_frame: Option<Rect>,
         size: Size,
         zoomed_rect: Option<Rect>,
         hovered_pane: Option<&str>,
@@ -3593,7 +3756,6 @@ impl App {
             size,
             state: &self.state,
             rects,
-            chat_frame,
             pane_graphics: &[],
             guide_rows: 0,
             hovered_pane,
@@ -3604,7 +3766,7 @@ impl App {
         let mut used_edge = false;
         let mut used_native = false;
         let mut base_ok = true;
-        for (index, (_, rect, _)) in context.pane_frames().enumerate() {
+        for (index, (rect, _)) in context.pane_frames().enumerate() {
             let raised = Some(rect) == zoomed_rect;
             let exclusions: &[Rect] = if raised { zoom_body.as_slice() } else { &[] };
             let base = PANE_PLACEMENT_BASE + index as u32 * 128;
@@ -3644,7 +3806,7 @@ impl App {
                 bkpr_tui_framework::window::PaneChrome::Focused,
                 bkpr_tui_framework::window::PaneChrome::Hovered,
             ] {
-                for (index, (_, rect, wanted)) in context.pane_frames().enumerate() {
+                for (index, (rect, wanted)) in context.pane_frames().enumerate() {
                     if Some(rect) == zoomed_rect {
                         continue;
                     }
@@ -3714,18 +3876,12 @@ impl App {
     fn layout_rects(&self, size: Size) -> Vec<(String, Rect)> {
         let (_, content) = self.screen_geometry(size);
         let mut rects = Vec::new();
-        if self.chat.visible() {
-            return rects;
-        }
         if let Some(window) = self.state.current_window(&self.registry) {
             layout_rects(window.layout.as_ref(), content, &mut rects);
         }
         rects
     }
     fn zoom_presentation(&self, size: Size) -> Option<(String, Rect)> {
-        if self.chat.visible() {
-            return None;
-        }
         let pane = self.state.zoom_pane()?;
         Some((pane.to_owned(), self.screen_geometry(size).1))
     }
@@ -3788,7 +3944,7 @@ impl App {
                 Role::Error,
             ));
         }
-        if has_frame {
+        if has_frame || self.is_chat_pane(pane) {
             return None;
         }
         if self
@@ -4050,6 +4206,15 @@ impl App {
     }
     fn pane_content(&self, rect: Rect) -> Rect {
         crate::controller::padded_content(rect, self.pane_padding)
+    }
+
+    /// Content cells of the presented chat pane.
+    fn chat_rect(&self, size: Size) -> Option<Rect> {
+        let pane = &self.presented_chat()?.id;
+        self.rects(size)
+            .into_iter()
+            .find(|(id, _)| id == pane)
+            .map(|(_, rect)| self.chat_content(rect))
     }
 
     fn chat_content(&self, rect: Rect) -> Rect {
@@ -4649,6 +4814,17 @@ impl App {
             Ok((defaults.home.clone(), defaults.isolated_environment))
         }
     }
+    /// The terminal whose directory a new one starts in. The chat has none, so
+    /// it borrows one from its workspace.
+    fn launch_origin(&self) -> Option<&PaneInfo> {
+        let focused = self.state.focused.as_ref()?;
+        let mut panes = self.registry.panes.iter();
+        if self.is_chat_pane(focused) {
+            panes.find(|pane| pane.workspace_id == self.state.workspace)
+        } else {
+            panes.find(|pane| pane.id == *focused)
+        }
+    }
     fn spawn(&mut self, size: Size, axis: Axis) -> Result<()> {
         if self.options.read_only {
             bail!("read-only client cannot create panes");
@@ -4657,17 +4833,13 @@ impl App {
             .state
             .current(&self.registry)
             .cloned()
-            .context("create a workspace first (Ctrl-b c)")?;
+            .context("create a workspace first")?;
         let window = self
             .state
             .current_window(&self.registry)
             .cloned()
             .context("no selected window")?;
-        let parent = self
-            .state
-            .focused
-            .as_ref()
-            .and_then(|id| self.registry.panes.iter().find(|p| p.id == *id));
+        let parent = self.launch_origin();
         let defaults = self.defaults()?;
         let spec = PaneSpawnSpec {
             argv: defaults.argv.clone(),
@@ -4696,32 +4868,13 @@ impl App {
         )
     }
     fn show_existing(&mut self, pane: String) -> Result<()> {
-        let display = self
-            .registry
-            .graphical_panes
-            .iter()
-            .find(|entry| entry.id == pane);
-        let graphical = display.is_some();
-        let (workspace_id, window_id) = if let Some(display) = display {
-            (display.workspace_id.clone(), display.window_id.clone())
-        } else {
-            let owner = self
-                .registry
-                .panes
-                .iter()
-                .find(|entry| entry.id == pane)
-                .context("terminal no longer exists")?;
-            (
-                owner
-                    .workspace_id
-                    .clone()
-                    .context("administrative terminal has no owning workspace")?,
-                owner
-                    .window_id
-                    .clone()
-                    .context("terminal has no owning window")?,
-            )
-        };
+        let owned = crate::controller::owned_pane(&self.registry, &pane)
+            .context("pane no longer exists")?;
+        let (workspace_id, window_id, leaf) = (
+            owned.workspace.to_owned(),
+            owned.window.to_owned(),
+            owned.leaf,
+        );
         let window = self
             .registry
             .workspaces
@@ -4729,31 +4882,19 @@ impl App {
             .find(|entry| entry.id == workspace_id)
             .and_then(|entry| entry.windows.iter().find(|window| window.id == window_id))
             .cloned()
-            .context("terminal's owning window no longer exists")?;
+            .context("pane's owning window no longer exists")?;
         if self.state.workspace.as_ref() != Some(&workspace_id) {
             self.switch(workspace_id.clone());
         }
         if self.state.window.as_ref() != Some(&window_id) {
             self.switch_window(window_id.clone());
         }
-        let mut visible = Vec::new();
-        leaves(window.layout.as_ref(), &mut visible);
-        if !visible.contains(&pane) {
+        if !crate::controller::contains_leaf(window.layout.as_ref(), &pane) {
             if self.options.read_only {
                 bail!("read-only client cannot restore a removed pane projection");
             }
             let target = self.state.focused.as_deref().unwrap_or("");
-            let layout = if graphical {
-                crate::controller::split_owned_leaf(
-                    window.layout,
-                    target,
-                    &pane,
-                    Axis::Horizontal,
-                    true,
-                )
-            } else {
-                split_leaf(window.layout, target, &pane, Axis::Horizontal)
-            };
+            let layout = Some(split_leaf(window.layout, target, leaf, Axis::Horizontal));
             return self.manage(
                 management::Command::Single(Operation::LayoutUpdate {
                     workspace_id: workspace_id.clone(),
@@ -5591,6 +5732,12 @@ impl App {
                         String::new(),
                     );
                 }
+                if self.is_chat_pane(pane) {
+                    anyhow::ensure!(close, "the workspace chat can't be renamed");
+                    return self.operation(Operation::PaneTerminate {
+                        pane_id: pane.clone(),
+                    });
+                }
                 let pane = self
                     .registry
                     .panes
@@ -5619,7 +5766,16 @@ impl App {
     }
     fn activate_sidebar(&mut self, target: SidebarTarget, preserve_hover: bool) -> Result<()> {
         match target {
-            SidebarTarget::Workspace(id) => self.open_chat(id),
+            SidebarTarget::Workspace(id) => {
+                if !self.registry.workspaces.iter().any(|entry| entry.id == id) {
+                    bail!("selected workspace no longer exists");
+                }
+                // A workspace isn't a view: reveal its last window, and leave
+                // the current one alone.
+                if self.state.workspace.as_ref() != Some(&id) {
+                    self.switch(id);
+                }
+            }
             SidebarTarget::Window { workspace, window } => {
                 if !self.registry.workspaces.iter().any(|entry| {
                     entry.id == workspace && entry.windows.iter().any(|entry| entry.id == window)
@@ -5654,6 +5810,8 @@ impl App {
                 | Action::SplitHorizontal
                 | Action::SplitVertical
                 | Action::RemovePaneFromLayout
+                | Action::OpenChat
+                | Action::MoveChat
                 | Action::ToggleZoom
                 | Action::MovePane(_)
                 | Action::FocusPane(_)
@@ -5666,6 +5824,43 @@ impl App {
                 | Action::ProjectDetails
                 | Action::ReconnectSession
         )
+    }
+    /// Make the tree target current before an action that applies to it.
+    fn sidebar_select(
+        &mut self,
+        target: &SidebarTarget,
+        action: crate::keyguide::Action,
+    ) -> Result<()> {
+        // Activation makes its own selection and needs to know what was current.
+        if action != crate::keyguide::Action::ActivateSelected {
+            self.state.switch(target.workspace().into(), &self.registry);
+            let window = match target {
+                SidebarTarget::Workspace(_) => None,
+                SidebarTarget::Window { window, .. } => Some(window.clone()),
+                SidebarTarget::Pane { workspace, pane } => Some(
+                    crate::controller::owned_pane(&self.registry, pane)
+                        .filter(|owned| owned.workspace == workspace)
+                        .context("selected pane no longer exists")?
+                        .window
+                        .to_owned(),
+                ),
+            };
+            if let Some(window) = window {
+                if !self.state.current(&self.registry).is_some_and(|workspace| {
+                    workspace.windows.iter().any(|entry| entry.id == window)
+                }) {
+                    bail!("selected window no longer exists");
+                }
+                self.state.switch_window(window, &self.registry);
+            }
+            if let SidebarTarget::Pane { pane, .. } = target {
+                self.state.focus(pane.clone());
+            }
+            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            self.sync_chat();
+        }
+        self.state.sidebar.select(target.clone());
+        Ok(())
     }
     pub(super) fn dispatch_tree_action(
         &mut self,
@@ -5684,52 +5879,7 @@ impl App {
             {
                 bail!("selected workspace no longer exists");
             }
-            self.state.switch(target.workspace().into(), &self.registry);
-            match target {
-                SidebarTarget::Workspace(_) => {}
-                SidebarTarget::Window { window, .. } => {
-                    if !self.state.current(&self.registry).is_some_and(|workspace| {
-                        workspace.windows.iter().any(|entry| entry.id == *window)
-                    }) {
-                        bail!("selected window no longer exists");
-                    }
-                    self.state.switch_window(window.clone(), &self.registry);
-                }
-                SidebarTarget::Pane { workspace, pane } => {
-                    if let Some(display) = self
-                        .registry
-                        .graphical_panes
-                        .iter()
-                        .find(|entry| entry.id == *pane && &entry.workspace_id == workspace)
-                    {
-                        self.state
-                            .switch_window(display.window_id.clone(), &self.registry);
-                        self.state.focus(display.id.clone());
-                    } else {
-                        let pane = self
-                            .registry
-                            .panes
-                            .iter()
-                            .find(|entry| {
-                                entry.id == *pane && entry.workspace_id.as_ref() == Some(workspace)
-                            })
-                            .context("selected terminal no longer exists")?;
-                        let window = pane
-                            .window_id
-                            .clone()
-                            .context("selected terminal has no window")?;
-                        if !self.state.current(&self.registry).is_some_and(|workspace| {
-                            workspace.windows.iter().any(|entry| entry.id == window)
-                        }) {
-                            bail!("selected terminal's owning window no longer exists");
-                        }
-                        self.state.switch_window(window, &self.registry);
-                        self.state.focus(pane.id.clone());
-                    }
-                }
-            }
-            self.state.sidebar.select(target.clone());
-            self.selection_epoch = self.selection_epoch.wrapping_add(1);
+            self.sidebar_select(target, action)?;
         }
         if action == Action::ToggleZoom
             && let Some(pane) = self.state.focused.clone()
@@ -5758,32 +5908,15 @@ impl App {
             Action::ReopenPane => self.confirm_reopen()?,
             Action::SplitHorizontal => self.spawn(size, Axis::Horizontal)?,
             Action::SplitVertical => self.spawn(size, Axis::Vertical)?,
-            Action::RemovePaneFromLayout => {
-                if self.options.read_only {
-                    bail!("read-only client cannot change layouts");
-                }
-                let workspace = self
-                    .state
-                    .current(&self.registry)
-                    .context("no workspace")?
-                    .id
-                    .clone();
-                let window = self
-                    .state
-                    .current_window(&self.registry)
-                    .cloned()
-                    .context("no window")?;
-                let pane = self
-                    .state
-                    .focused
-                    .as_deref()
-                    .context("no focused terminal")?;
-                self.operation(Operation::LayoutUpdate {
-                    workspace_id: workspace,
-                    window_id: window.id,
-                    expected_revision: window.revision,
-                    layout: remove_leaf(window.layout, pane),
-                })?;
+            Action::RemovePaneFromLayout => self.remove_focused()?,
+            Action::OpenChat => {
+                let workspace = self.state.workspace.clone().context("no workspace")?;
+                self.open_chat(workspace, None)?;
+                self.leave_sidebar();
+            }
+            Action::MoveChat => {
+                self.move_chat()?;
+                self.leave_sidebar();
             }
             Action::ToggleZoom => self.toggle_zoom()?,
             Action::MovePane(direction) => self.move_directional(direction.key(), size)?,
@@ -5792,7 +5925,6 @@ impl App {
                 self.directional(direction.key(), &rects);
             }
             Action::PreviousWorkspace | Action::NextWorkspace => {
-                self.chat.close();
                 self.retire_resize();
                 self.selection_epoch = self.selection_epoch.wrapping_add(1);
                 self.state.cycle_workspace(
@@ -5803,10 +5935,10 @@ impl App {
                         1
                     },
                 );
+                self.sync_chat();
                 self.activate_layout();
             }
             Action::NextPane => {
-                self.chat.close();
                 self.retire_resize();
                 self.selection_epoch = self.selection_epoch.wrapping_add(1);
                 self.state.cycle_pane(&self.registry);
@@ -5926,6 +6058,30 @@ impl App {
         self.synchronize_tree_focus();
         Ok(true)
     }
+    /// Take the focused pane out of its layout. A chat has no process to keep
+    /// running unseen, so removing it closes the view.
+    fn remove_focused(&mut self) -> Result<()> {
+        if self.options.read_only {
+            bail!("read-only client cannot change layouts");
+        }
+        let workspace = self.state.current(&self.registry).context("no workspace")?;
+        let window = self
+            .state
+            .current_window(&self.registry)
+            .context("no window")?;
+        let pane = self.state.focused.clone().context("no focused pane")?;
+        let operation = if self.is_chat_pane(&pane) {
+            Operation::PaneTerminate { pane_id: pane }
+        } else {
+            Operation::LayoutUpdate {
+                workspace_id: workspace.id.clone(),
+                window_id: window.id.clone(),
+                expected_revision: window.revision,
+                layout: remove_leaf(window.layout.clone(), &pane),
+            }
+        };
+        self.operation(operation)
+    }
     fn move_directional(&mut self, key: &str, size: Size) -> Result<()> {
         if self.options.read_only {
             bail!("read-only client cannot rearrange panes");
@@ -5971,7 +6127,7 @@ impl App {
             || self.focused_history()
             || self.resize_capturing()
             || self.search_open();
-        let local = local || self.chat.visible();
+        let local = local || self.chat_active();
         match self.key(event, out, size, rects) {
             Err(error) if error.downcast_ref::<updates::InputRejected>().is_some() => {
                 self.scope_input_result(Err(error))?;
@@ -6458,46 +6614,28 @@ impl App {
                 Some(Action::GrantDisplayControl) => self.inspect_display_grant()?,
                 Some(Action::SplitHorizontal) => self.spawn(size, Axis::Horizontal)?,
                 Some(Action::SplitVertical) => self.spawn(size, Axis::Vertical)?,
-                Some(Action::RemovePaneFromLayout) => {
-                    if self.options.read_only {
-                        bail!("read-only client cannot change layouts");
-                    }
-                    let workspace = self
-                        .state
-                        .current(&self.registry)
-                        .context("no workspace")?
-                        .clone();
-                    let window = self
-                        .state
-                        .current_window(&self.registry)
-                        .cloned()
-                        .context("no window")?;
-                    let target = self.state.focused.as_deref().context("no focused pane")?;
-                    let layout = remove_leaf(window.layout, target);
-                    self.operation(Operation::LayoutUpdate {
-                        workspace_id: workspace.id,
-                        window_id: window.id,
-                        expected_revision: window.revision,
-                        layout,
-                    })?;
+                Some(Action::RemovePaneFromLayout) => self.remove_focused()?,
+                Some(Action::OpenChat) => {
+                    let workspace = self.state.workspace.clone().context("no workspace")?;
+                    self.open_chat(workspace, None)?;
                 }
+                Some(Action::MoveChat) => self.move_chat()?,
                 Some(Action::ToggleZoom) => self.toggle_zoom()?,
                 Some(Action::PreviousWorkspace) => {
-                    self.chat.close();
                     self.retire_resize();
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     self.state.cycle_workspace(&self.registry, -1);
+                    self.sync_chat();
                     self.activate_layout();
                 }
                 Some(Action::NextWorkspace) => {
-                    self.chat.close();
                     self.retire_resize();
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     self.state.cycle_workspace(&self.registry, 1);
+                    self.sync_chat();
                     self.activate_layout();
                 }
                 Some(Action::NextPane) => {
-                    self.chat.close();
                     self.retire_resize();
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
                     self.state.cycle_pane(&self.registry);
@@ -6520,8 +6658,20 @@ impl App {
             }
             return Ok(false);
         }
-        if self.chat.visible() {
+        if self.chat_active() {
             self.state.suppressed.insert(event.key.clone());
+            if self.state.zoomed()
+                && matches!(
+                    self.guide_context(),
+                    crate::keyguide::Context::Chat
+                        | crate::keyguide::Context::ChatInvite
+                        | crate::keyguide::Context::ChatAssignment
+                )
+                && crate::keyguide::lookup(crate::keyguide::Context::Zoomed, &event)
+                    == Some(crate::keyguide::Action::ExitZoom)
+            {
+                return self.toggle_zoom().map(|()| false);
+            }
             if self.composer_paste_key(&event) {
                 return Ok(false);
             }
@@ -6755,8 +6905,9 @@ impl App {
                 if release {
                     self.pointer_capture = None;
                 }
-                if self.history_selection_owner() {
-                    let rect = self.chat_content(self.screen_geometry(size).1);
+                if self.history_selection_owner()
+                    && let Some(rect) = self.chat_rect(size)
+                {
                     if self
                         .chat
                         .drag_history_selection(rect, size, mouse.x, mouse.y, release)
@@ -6961,7 +7112,8 @@ impl App {
                 .hit_test(mouse.x, mouse.y)
                 .is_some_and(|id| !matches!(id, "ui:modal" | "ui:search" | "ui:window"))
             && (self.begin_sidebar_resize(size, mouse.x, mouse.y)
-                || !self.chat.visible() && self.begin_divider_resize(size, mouse.x, mouse.y)?)
+                || self.chat.divider(point).is_none()
+                    && self.begin_divider_resize(size, mouse.x, mouse.y)?)
         {
             self.clear_tree_pointer();
             return Ok(());
@@ -7481,8 +7633,10 @@ impl App {
                 f32::from(mouse.y - area.y) + 0.5,
             )
         };
-        if origin.is_none() && chat_target {
-            let rect = self.chat_content(self.screen_geometry(size).1);
+        if origin.is_none()
+            && chat_target
+            && let Some(rect) = self.chat_rect(size)
+        {
             if self.chat.geometry() == rect && rect.contains(mouse.x, mouse.y) {
                 self.chat.update_button_pointer(Some(point));
                 if captured.is_none()
@@ -7494,8 +7648,15 @@ impl App {
                 {
                     self.chat.hover_channel(Some((mouse.x, mouse.y)));
                 }
-                if !wheel && action == MouseAction::Press && self.state.sidebar.active {
-                    self.leave_sidebar();
+                if !wheel && action == MouseAction::Press {
+                    if self.state.sidebar.active {
+                        self.leave_sidebar();
+                    }
+                    if !self.chat_active()
+                        && let Some(pane) = self.presented_chat().map(|pane| pane.id.clone())
+                    {
+                        self.focus(pane);
+                    }
                 }
                 if captured.is_none()
                     && event_button == MouseButton::Left
@@ -7614,6 +7775,8 @@ impl App {
         if origin.is_none() && button == MouseButton::Left && action == MouseAction::Press {
             self.leave_sidebar();
             self.focus(pane.clone());
+        } else if self.is_chat_pane(pane) {
+            return Ok(());
         } else if origin.is_none()
             && action == MouseAction::Press
             && button != MouseButton::None
@@ -8030,6 +8193,7 @@ impl App {
             chrome_graphics_enabled: true,
             fancy_chrome_available: false,
             pane_padding: 0,
+            chat_collapsed: false,
             notified_focus: None,
             focus_out_pending: HashSet::new(),
             lease_pending: HashSet::new(),
@@ -8320,7 +8484,12 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let rects: &[(String, Rect)] = zoom_rects
                 .as_ref()
                 .map_or(layout_rects.as_slice(), |entries| &entries[..]);
-            let chat_frame = app.chat.visible().then(|| app.screen_geometry(size).1);
+            app.observe_chat_geometry(rects);
+            let chat_pane = app.presented_chat().map(|pane| pane.id.clone());
+            let chat_frame = rects
+                .iter()
+                .find(|(id, _)| Some(id) == chat_pane.as_ref())
+                .map(|(_, rect)| *rect);
             let zoom_extra = app
                 .state
                 .zoom_pane()
@@ -8382,7 +8551,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     .as_ref()
                     .is_some_and(|consent| consent.state.paste);
             let local = app.sidebar_menu.is_some()
-                || app.chat.visible()
+                || app.chat_active()
                 || !matches!(
                     app.guide_context(),
                     crate::keyguide::Context::Application | crate::keyguide::Context::Zoomed
@@ -8444,7 +8613,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 size,
                 &app.state,
                 rects,
-                chat_frame,
                 &pane_graphics,
                 guide_rows,
                 hovered_pane,
@@ -8477,12 +8645,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             graphics.set_enabled(app.chrome_graphics_enabled);
             graphics.prepare_tree_guides(&theme);
             graphics.prepare(ui_colors, size, &marker_sources);
-            graphics.prepare_panes(size, rects.iter().map(|(_, rect)| *rect).chain(chat_frame));
+            graphics.prepare_panes(size, rects.iter().map(|(_, rect)| *rect));
             app.decorate_pane_chrome(
                 &graphics,
                 &mut chrome_surface.frame,
                 rects,
-                chat_frame,
                 size,
                 zoomed_rect,
                 hovered_pane,
@@ -8498,7 +8665,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     size,
                     &app.state,
                     rects,
-                    chat_frame,
                     &pane_graphics,
                     guide_rows,
                     hovered_pane,
@@ -9281,6 +9447,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             terminal.set_background(&mut out, background)?;
             app.paint_pane_feedback(size, rects, &theme);
             let chat_focused = app.host_focused
+                && app.chat_active()
+                && !searching
                 && !sidebar_active
                 && !popup
                 && !app.state.prefix
@@ -9524,7 +9692,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
                 for (id, outer) in rects {
                     let rect = app.pane_content(*outer);
-                    if rect.height == 0 || rect.width == 0 {
+                    if rect.height == 0 || rect.width == 0 || Some(id) == chat_pane.as_ref() {
                         continue;
                     }
                     if let Some(surface) = app
@@ -10222,7 +10390,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             size,
                             &app.state,
                             rects,
-                            chat_frame,
                             &pane_graphics,
                             guide_rows,
                             hovered_pane,
@@ -10353,6 +10520,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.sidebar_resize_hover = false;
             }
             let resized_rects = (input_size != size).then(|| app.rects(input_size));
+            if let Some(rects) = &resized_rects {
+                app.observe_chat_geometry(rects);
+            }
             let input_rects = resized_rects.as_deref().unwrap_or(rects);
             if !PhysicalInputTurn::ready(&fds[0]) {
                 let parts = if last_input.elapsed() > Duration::from_millis(50) {
@@ -10434,7 +10604,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 let presentation_before = (
                     app.presentation_epoch,
                     app.state.sidebar.active,
-                    app.chat.visible(),
+                    app.chat_active(),
                     app.state.form.is_some(),
                     app.sidebar_menu.is_some(),
                 );
@@ -10523,7 +10693,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         != (
                             app.presentation_epoch,
                             app.state.sidebar.active,
-                            app.chat.visible(),
+                            app.chat_active(),
                             app.state.form.is_some(),
                             app.sidebar_menu.is_some(),
                         )
@@ -10991,9 +11161,68 @@ pub(super) mod tests {
         );
     }
 
+    /// Display and focus `workspace`'s chat, creating whatever the fixture lacks.
+    /// An existing layout keeps its panes and gains the chat beside them.
+    pub(super) fn show_chat(app: &mut App, workspace: &str) {
+        let pane_id = format!("{workspace}-chat");
+        if !app.is_chat_pane(&pane_id) {
+            let leaf = LayoutNode::Chat {
+                pane_id: pane_id.clone(),
+            };
+            let current = app.state.window.clone();
+            let window = match app
+                .registry
+                .workspaces
+                .iter_mut()
+                .find(|entry| entry.id == workspace)
+            {
+                Some(entry) => {
+                    let index = entry
+                        .windows
+                        .iter()
+                        .position(|window| Some(&window.id) == current.as_ref())
+                        .unwrap_or(0);
+                    &mut entry.windows[index]
+                }
+                None => {
+                    app.registry.workspaces.push(Workspace {
+                        id: workspace.into(),
+                        name: workspace.into(),
+                        revision: 1,
+                        windows: vec![Window {
+                            id: format!("{workspace}-window"),
+                            name: "Chat".into(),
+                            revision: 1,
+                            layout: None,
+                        }],
+                    });
+                    &mut app.registry.workspaces.last_mut().unwrap().windows[0]
+                }
+            };
+            window.layout = Some(match window.layout.take() {
+                Some(layout) => LayoutNode::Split {
+                    axis: Axis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(layout),
+                    second: Box::new(leaf),
+                },
+                None => leaf,
+            });
+            app.registry.chat_panes.push(ChatPaneInfo {
+                id: pane_id,
+                workspace_id: workspace.into(),
+                window_id: window.id.clone(),
+            });
+            app.registry.revision += 1;
+        }
+        app.open_chat(workspace.into(), None).unwrap();
+        assert!(app.chat_active());
+    }
+
     pub(super) fn fixture() -> (App, updates::Capture) {
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 0,
             workspaces: Vec::new(),
             panes: Vec::new(),
@@ -11095,6 +11324,7 @@ pub(super) mod tests {
                 chrome_graphics_enabled: true,
                 fancy_chrome_available: false,
                 pane_padding: 0,
+                chat_collapsed: false,
                 notified_focus: None,
                 focus_out_pending: HashSet::new(),
                 lease_pending: HashSet::new(),
@@ -12412,12 +12642,14 @@ pub(super) mod tests {
             neighbor.id = "neighbor".into();
             neighbor.status = PaneStatus::Running;
             app.registry.panes.push(neighbor);
-            app.registry.workspaces[0].windows[0].layout = split_leaf(
+            app.registry.workspaces[0].windows[0].layout = Some(split_leaf(
                 app.registry.workspaces[0].windows[0].layout.take(),
                 "focused-pane",
-                "neighbor",
+                LayoutNode::Leaf {
+                    pane_id: "neighbor".into(),
+                },
                 Axis::Horizontal,
-            );
+            ));
             let mut snapshot = app.registry.clone();
             let mut replacement = snapshot.panes[0].clone();
             replacement.id = "new-execution".into();
@@ -12425,17 +12657,21 @@ pub(super) mod tests {
             snapshot.panes.push(replacement);
             snapshot.revision += 1;
             if still_projected {
-                snapshot.workspaces[0].windows[0].layout = split_leaf(
+                snapshot.workspaces[0].windows[0].layout = Some(split_leaf(
                     snapshot.workspaces[0].windows[0].layout.take(),
                     "focused-pane",
-                    "new-execution",
+                    LayoutNode::Leaf {
+                        pane_id: "new-execution".into(),
+                    },
                     Axis::Horizontal,
-                );
+                ));
             }
             let intent = ManagementIntent {
                 epoch: app.selection_epoch,
                 selection: None,
                 created_directory: None,
+                closing_in: None,
+                jump: None,
             };
             if epoch_changed {
                 app.focus("neighbor".into());
@@ -12511,7 +12747,7 @@ pub(super) mod tests {
     fn removed_prefix_management_commands_do_not_mutate_or_open_sidebar_forms() {
         let (mut app, received) = fixture();
         attach_fixture(&mut app);
-        for command in ["b", "S", "c", "N", "r", "p", "X"] {
+        for command in ["b", "S", "N", "r", "p", "X"] {
             physical_keys(&mut app, format!("\x02{command}").as_bytes()).unwrap();
             assert!(app.state.form.is_none(), "{command}");
             assert!(!app.state.sidebar.active, "{command}");
@@ -12862,7 +13098,6 @@ pub(super) mod tests {
                     size,
                     state: &app.state,
                     rects: &rects,
-                    chat_frame: None,
                     pane_graphics: &[],
                     guide_rows: 0,
                     hovered_pane: None,
@@ -14199,6 +14434,7 @@ pub(super) mod tests {
         };
         let older = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 3,
             workspaces: vec![old.clone()],
             panes: app.registry.panes.clone(),
@@ -14209,6 +14445,7 @@ pub(super) mod tests {
         new_pane.window_id = Some("new-window".into());
         let newer = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 7,
             workspaces: vec![old, new],
             panes: vec![app.registry.panes[0].clone(), new_pane],
@@ -14222,6 +14459,8 @@ pub(super) mod tests {
                 epoch: 1,
                 selection: None,
                 created_directory: None,
+                closing_in: None,
+                jump: None,
             },
         );
         app.management.insert(
@@ -14230,6 +14469,8 @@ pub(super) mod tests {
                 epoch: 2,
                 selection: None,
                 created_directory: None,
+                closing_in: None,
+                jump: None,
             },
         );
         let (release, waiting) = mpsc::sync_channel(1);
@@ -17140,6 +17381,8 @@ pub(super) mod tests {
                     epoch: app.selection_epoch,
                     selection: None,
                     created_directory: Some(directory),
+                    closing_in: None,
+                    jump: None,
                 }),
             );
         }
@@ -17154,6 +17397,8 @@ pub(super) mod tests {
                 epoch: app.selection_epoch,
                 selection: None,
                 created_directory: Some(PathBuf::from("/tmp/recent-3")),
+                closing_in: None,
+                jump: None,
             }),
         );
         assert_eq!(app.recent_directories.len(), RECENT_DIRECTORY_LIMIT);
@@ -17934,8 +18179,8 @@ pub(super) mod tests {
         assert!(menu_text(&mut app).contains("Unzoom pane"));
         dispatch(&mut app);
         assert!(!app.state.zoomed());
-        app.open_chat("resize".into());
-        assert!(app.chat.visible());
+        show_chat(&mut app, "resize");
+        assert!(app.chat_active());
         assert!(menu_text(&mut app).contains("Zoom pane"));
         dispatch(&mut app);
         assert!(app.state.zoomed());
@@ -18934,7 +19179,6 @@ pub(super) mod tests {
                 &graphics,
                 &mut chrome,
                 &rects,
-                None,
                 size,
                 None,
                 hovered,
@@ -18965,4 +19209,5 @@ pub(super) mod tests {
     include!("attach_shutdown_tests.rs");
     include!("search_tests.rs");
     include!("session_stop_tests.rs");
+    include!("chat_pane_tests.rs");
 }

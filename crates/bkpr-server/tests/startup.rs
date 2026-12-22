@@ -18,11 +18,11 @@ mod graphical;
 fn append_spawn_layout(layout: Option<&LayoutNode>) -> SpawnLayoutNode {
     fn existing(layout: &LayoutNode) -> SpawnLayoutNode {
         match layout {
-            LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => {
-                SpawnLayoutNode::Existing {
-                    pane_id: pane_id.clone(),
-                }
-            }
+            LayoutNode::Leaf { pane_id }
+            | LayoutNode::Graphical { pane_id }
+            | LayoutNode::Chat { pane_id } => SpawnLayoutNode::Existing {
+                pane_id: pane_id.clone(),
+            },
             LayoutNode::Split {
                 axis,
                 ratio,
@@ -2366,6 +2366,24 @@ fn pane_process_cannot_obtain_user_channel_authority_by_registering() {
     let Some(Payload::Channels(ChannelResponse::Channel { channel })) = created.result else {
         panic!("expected the workspace's new channel");
     };
+    // The same admission lets this client manage the chat pane.
+    let mut stream = UnixStream::connect(&endpoint.socket).unwrap();
+    let mut codec = bkpr_protocol::wire::Codec::new().with_chat_panes();
+    let open = as_channel_client(
+        &authority,
+        Operation::ChatOpen {
+            workspace_id: workspace.id.clone(),
+            placement: bkpr_protocol::ChatPlacement::Window,
+        },
+    );
+    bkpr_protocol::wire::write_frame(
+        &mut stream,
+        bkpr_protocol::wire::Kind::Request,
+        codec.encode_request(&Request::new(open)).unwrap(),
+    )
+    .unwrap();
+    let opened = read_response(&mut stream).unwrap();
+    assert!(opened.ok, "{:?}", opened.error);
     let response = request(
         &endpoint.socket,
         as_channel_client(&authority, channel_list_operation(workspace.id)),

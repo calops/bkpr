@@ -482,7 +482,8 @@ impl Registry {
                 self.request_for_client(
                     Request::new(operation),
                     Some(client),
-                    reply_support.graphical_panes,
+                    reply_support,
+                    chat::Author::Unverified,
                 )
             }
             Operation::Client { .. }
@@ -498,11 +499,15 @@ impl Registry {
             | Operation::Agent { .. } => {
                 bail!("operation is not available through a managed client")
             }
-            operation => self.request_for_client(
-                Request::new(operation),
-                Some(client),
-                reply_support.graphical_panes,
-            ),
+            operation => {
+                let author = self.chat_author(&operation, || Self::admit_user_client(&client))?;
+                self.request_for_client(
+                    Request::new(operation),
+                    Some(client),
+                    reply_support,
+                    author,
+                )
+            }
         }
     }
     fn activate_client(

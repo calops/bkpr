@@ -368,7 +368,7 @@ macro_rules! catalog {
                         "operations":inventory(),
                         "scope":{"default":"workspace","supported":["workspace","session","all"],"all":"current daemon only"},
                         "capabilities":{"atomic_pane_batch":true,"terminal_read":"paged right-trimmed UTF-8 visible viewport; no history/image pixels","input":"explicit authority, no implicit Enter/replay","temporary_views":"owned read-only; no size/focus/clipboard authority","cross_daemon":false},
-                        "notes":["expected_revision: workspace for workspace mutations/window.create; window for window mutations/pane.create/reopen/layout.set","pane.create: workspace_id,window_id,expected_revision,layout all present or all absent; unowned requires session/all scope","pane.close terminates; remove layout references before pane.forget"]
+                        "notes":["expected_revision: workspace for workspace mutations/window.create; window for window mutations/pane.create/reopen/layout.set","pane.create: workspace_id,window_id,expected_revision,layout all present or all absent; unowned requires session/all scope","pane.close terminates; remove layout references before pane.forget","whoami.workspace_chat and session.inspect locate the workspace chat pane. Split beside it like any leaf; keep it in every layout. Closing or moving it is user-only"]
                     })));
                 }
                 "api.schema" => {
@@ -534,9 +534,19 @@ fn argument_contract(operation: &str, mut arguments: Value) -> Value {
                 "expected_revision":{"type":"null"},"layout":{"type":"null"}}}
         ]);
     }
+    if operation == "display.launch" {
+        arguments["description"] = json!(
+            "placement: split an existing leaf of window_id at that window's revision, or set new_window with the workspace's revision and neither window_id nor split. The display never takes focus."
+        );
+    }
     if operation == "session.inspect" {
         arguments["description"] = json!(
             "Flat page of elementary workspace/window/pane IDs and current revisions. Filters and scope apply before paging. limit defaults10 (1..50); next_cursor continues after identity, not registry revision. detail opts into metadata/layout; include_retired opts into retained history, never deletes it."
+        );
+    }
+    if operation == "layout.set" {
+        arguments["description"] = json!(
+            "Complete replacement layout at the window revision. Keep a displayed workspace chat as {kind:\"chat\",pane_id}; only the user can hide it."
         );
     }
     if operation == "pane.read" {
@@ -731,7 +741,7 @@ fn receipt_target(operation: &Operation) -> Option<ReceiptTarget<'_>> {
         } => (Some(workspace_id), Some(window_id), None, "layout.set"),
         Operation::GraphicalLaunch { spec } => (
             Some(&spec.placement.workspace_id),
-            Some(&spec.placement.window_id),
+            (!spec.placement.new_window).then_some(&spec.placement.window_id),
             None,
             "display.launch",
         ),

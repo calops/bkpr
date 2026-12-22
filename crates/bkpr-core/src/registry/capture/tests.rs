@@ -746,6 +746,7 @@ fn restored_foreground_facts_are_stripped_and_metadata_writes_do_not_persist_the
         gui_replacements: BTreeMap::new(),
         registry: RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: Vec::new(),
             panes: vec![pane],

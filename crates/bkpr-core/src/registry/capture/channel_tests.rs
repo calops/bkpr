@@ -1093,7 +1093,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
     assert_eq!(agent(&registry, &old, ack())["acknowledged"], false);
     assert_eq!(agent(&registry, &other, send_direct()), direct);
     let pane = old.grant.pane_id.clone();
-    let window = &workspace.windows[0];
+    let window = &workspace.windows[1];
     drop(server);
     drop(registry);
     // An earlier channel store retained history alongside a separate launch delivery ledger.
@@ -1134,7 +1134,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
         expected,
         workspace: None,
     };
-    let revision = registry.snapshot().unwrap().workspaces[0].windows[0].revision;
+    let revision = registry.snapshot().unwrap().workspaces[0].windows[1].revision;
     // Use the owned launcher fixture as the exact PTY root of the reserved execution.
     registry
         .spawn_inner(
@@ -2897,7 +2897,7 @@ fn role_wake_replacement_and_subscriber_backpressure_preserve_pending_work() {
                         }),
                         &peer,
                         &|| connected.load(Ordering::Acquire),
-                        false,
+                        Default::default(),
                     )
                     .and_then(Payload::into_json);
                 let _ = done.send(reply);
@@ -4024,7 +4024,7 @@ fn wake_validation_and_settlement_wait_for_request_admission() {
                 }),
                 &peer,
                 &|| connected_clone.load(std::sync::atomic::Ordering::Acquire),
-                false,
+                Default::default(),
             );
             let _ = done.send(response.map(|_| ()));
         });

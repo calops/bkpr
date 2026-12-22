@@ -31,7 +31,7 @@ fn reopen_replaces_only_owned_unavailable_position_and_retires_membership_not_re
     let r = registry.snapshot().unwrap();
     let workspace = r.workspaces.iter().find(|w| w.id == workspace_id).unwrap();
     assert_eq!(
-        workspace.windows[0].layout,
+        workspace.windows[1].layout,
         Some(LayoutNode::Leaf {
             pane_id: new.into()
         })
@@ -107,7 +107,7 @@ fn reopen_rejects_foreign_window_live_stale_and_missing_leaf_before_argv() {
     assert!(!fixture.home("unreferenced").exists());
     let pane = spawn(registry, &fixture.home("live"), Some(b.clone()), Some(1));
     let r = registry.snapshot().unwrap();
-    let window = &r.workspaces.iter().find(|w| w.id == b).unwrap().windows[0];
+    let window = &r.workspaces.iter().find(|w| w.id == b).unwrap().windows[1];
     assert!(
         registry
             .request(Request::new(Operation::PaneReopen {
@@ -199,9 +199,9 @@ fn bootstrap_restores_saved_unavailable_position_with_current_argv_only_once() {
     );
     let r = registry.snapshot().unwrap();
     assert_eq!(r.workspaces.len(), 1);
-    assert_eq!(r.workspaces[0].windows[0].id, window);
+    assert_eq!(r.workspaces[0].windows[1].id, window);
     assert_eq!(
-        r.workspaces[0].windows[0].layout,
+        r.workspaces[0].windows[1].layout,
         Some(LayoutNode::Leaf {
             pane_id: old.clone()
         })

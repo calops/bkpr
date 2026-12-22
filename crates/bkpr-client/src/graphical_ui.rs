@@ -188,7 +188,7 @@ impl App {
             || self.backgrounded
             || self.socket.is_revoked()
             || self.state.prefix
-            || self.chat.visible()
+            || self.chat_active()
             || self.role_prompt().is_some()
             || !self.application_has_focus()
             || self.resize_capturing()

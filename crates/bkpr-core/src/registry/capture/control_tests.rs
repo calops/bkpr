@@ -473,12 +473,15 @@ fn authenticated_control_batch_checks_all_existing_refs_and_stale_revision_befor
         .find(|window| window.id == f.window)
         .unwrap();
     assert_eq!(window.revision, 3);
-    assert!(layout_references(window.layout.as_ref().unwrap(), &f.pane));
-    assert!(layout_references(window.layout.as_ref().unwrap(), created));
-    assert!(layout_references(
-        window.layout.as_ref().unwrap(),
-        result["created_panes"]["second"].as_str().unwrap()
-    ));
+    assert!(window.layout.as_ref().unwrap().contains(&f.pane));
+    assert!(window.layout.as_ref().unwrap().contains(created));
+    assert!(
+        window
+            .layout
+            .as_ref()
+            .unwrap()
+            .contains(result["created_panes"]["second"].as_str().unwrap())
+    );
 }
 
 #[test]
@@ -1693,4 +1696,115 @@ fn authenticated_end_revokes_control_before_automatic_intent_durability_finishes
         .automatic
         .contains_key(&f.pane);
     assert!(!automatic_after);
+}
+
+#[test]
+fn agents_locate_and_split_beside_the_workspace_chat_but_cannot_hide_move_or_close_it() {
+    let f = ControlFixture::new();
+    let registry = &f.fixture.registry;
+    let support = wire::ReplySupport {
+        chat_panes: true,
+        ..Default::default()
+    };
+    let agent = |request| {
+        registry
+            .request_authenticated_cancellable(
+                Request::new(Operation::Agent {
+                    launch_id: f.grant.launch_id.clone(),
+                    token: f.grant.token.clone(),
+                    guard: None,
+                    request,
+                }),
+                &f.peer,
+                &|| true,
+                support,
+            )?
+            .into_json()
+    };
+    let control = |operation: &str, arguments| {
+        let ControlAction::Native(operation) = resolve(operation, arguments)? else {
+            bail!("test expected native operation")
+        };
+        agent(AgentRequest::Control {
+            request: Box::new(operation),
+            scope: AgentScope::Workspace,
+            reply: ControlReply::Receipt,
+        })
+    };
+    registry
+        .request(Request::new(Operation::ChatOpen {
+            workspace_id: f.workspace.clone(),
+            placement: ChatPlacement::Current,
+        }))
+        .unwrap();
+    let whoami = agent(AgentRequest::Whoami { detail: false }).unwrap();
+    let chat = &whoami["workspace_chat"];
+    assert_eq!(chat["alone"], true);
+    assert_eq!(chat["displayed"], true);
+    let (pane, window) = (&chat["pane_id"], &chat["window_id"]);
+    let inspected = control("session.inspect", json!({"pane_id": pane})).unwrap();
+    assert_eq!(inspected["items"][0]["content"], "workspace_chat");
+    assert_eq!(&inspected["items"][0]["window_id"], window);
+
+    let spec = serde_json::to_value(control_spec(
+        &f.fixture.home,
+        "while IFS= read -r line; do :; done",
+    ))
+    .unwrap();
+    let launch = |first: Value| {
+        json!({
+            "workspace_id": f.workspace, "window_id": window,
+            "expected_revision": chat["window_revision"],
+            "panes": [{"reference": "shown", "spec": spec}],
+            "layout": first,
+        })
+    };
+    let shown = json!({"kind": "new", "reference": "shown"});
+    let replaced = control("pane.create", launch(shown.clone())).unwrap_err();
+    assert!(
+        replaced.to_string().contains("user authority"),
+        "{replaced}"
+    );
+    let created = control(
+        "pane.create",
+        launch(json!({
+            "kind": "split", "axis": "horizontal", "ratio": 500,
+            "first": {"kind": "existing", "pane_id": pane}, "second": shown,
+        })),
+    )
+    .unwrap();
+    assert_eq!(&created["window_id"], window);
+    let beside = agent(AgentRequest::Whoami { detail: false }).unwrap();
+    assert_eq!(beside["workspace_chat"]["alone"], false);
+    assert_eq!(beside["workspace_chat"]["displayed"], true);
+
+    let revision = &created["window_revision"];
+    for (operation, arguments) in [
+        (
+            "layout.set",
+            json!({"workspace_id": f.workspace, "window_id": window, "expected_revision": revision,
+                "layout": {"kind": "leaf", "pane_id": created["pane_id"]}}),
+        ),
+        (
+            "window.close",
+            json!({"workspace_id": f.workspace, "window_id": window, "expected_revision": revision}),
+        ),
+        ("pane.close", json!({"pane_id": pane})),
+        ("pane.read", json!({"pane_id": pane})),
+        ("input.text", json!({"pane_id": pane, "text": "x"})),
+    ] {
+        let error = control(operation, arguments).unwrap_err().to_string();
+        assert!(error.contains("user authority"), "{operation}: {error}");
+    }
+    let error = agent(AgentRequest::Control {
+        request: Box::new(Operation::ChatOpen {
+            workspace_id: f.workspace.clone(),
+            placement: ChatPlacement::Window,
+        }),
+        scope: AgentScope::Workspace,
+        reply: ControlReply::Receipt,
+    });
+    assert!(error.is_err());
+    let after = agent(AgentRequest::Whoami { detail: false }).unwrap();
+    assert_eq!(after["workspace_chat"], beside["workspace_chat"]);
 }

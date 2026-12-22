@@ -200,6 +200,7 @@ fn legacy_metadata(root: &Path, foreign: bool) -> (String, String) {
     let mut value = serde_json::to_value(&registry.inner.state.lock().unwrap().record).unwrap();
     drop(registry);
     value["version"] = json!(1);
+    before_chat(&mut value);
     let workspaces = value["registry"]["workspaces"].as_array_mut().unwrap();
     for w in workspaces.iter_mut() {
         let windows = w.as_object_mut().unwrap().remove("windows").unwrap();
@@ -230,10 +231,10 @@ fn legacy_compat_next_major_upgrades_unambiguous_metadata_once_without_command_r
     let (workspace, pane) = legacy_metadata(root.path(), false);
     let registry = Registry::open(root.path()).unwrap();
     let r = registry.snapshot().unwrap();
-    assert_eq!(r.workspaces[0].windows[0].id, workspace);
+    assert_eq!(r.workspaces[0].windows[1].id, workspace);
     assert_eq!(r.panes[0].window_id.as_deref(), Some(workspace.as_str()));
     assert_eq!(
-        r.workspaces[0].windows[0].layout,
+        r.workspaces[0].windows[1].layout,
         Some(LayoutNode::Leaf { pane_id: pane })
     );
     assert_eq!(r.panes[0].status, PaneStatus::Stopped);
@@ -279,8 +280,8 @@ fn review_regression_legacy_exited_receipt_does_not_become_owned_terminal() {
         &registry,
         Operation::PaneReopen {
             workspace_id: workspace_id.clone(),
-            window_id: restored.workspaces[0].windows[0].id.clone(),
-            expected_revision: restored.workspaces[0].windows[0].revision,
+            window_id: restored.workspaces[0].windows[1].id.clone(),
+            expected_revision: restored.workspaces[0].windows[1].revision,
             pane_id: saved_id,
             spec: spec(&root.path().join("reopened")),
         },

@@ -652,6 +652,7 @@ mod tests {
             }],
             panes: Vec::new(),
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
         }
     }
 
@@ -1124,6 +1125,7 @@ mod tests {
                     workspace_id: "w1".into(),
                     window_id: "window".into(),
                     expected_revision: 1,
+                    new_window: false,
                     split: None,
                 },
                 managed: false,

@@ -28,8 +28,9 @@ run *args: build
     set -euo pipefail
     exec "${CARGO_TARGET_DIR:-$PWD/target}/debug/bkpr" "$@"
 
+# BKPR_SANDBOX_PROFILE=release uses a release build, and BKPR_SANDBOX_BIN=DIR an existing bkpr/bkprd pair.
+# BKPR_SANDBOX_PRIVATE=1 gives a new sandbox its own HOME and config, without your logins.
 # Open an isolated development instance: just sandbox NAME -- [BKPR ARGS...].
-# Set BKPR_SANDBOX_PROFILE=release to use a release build.
 sandbox name="default" *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -46,36 +47,47 @@ sandbox name="default" *args:
     if [[ ! -e "$dir" && ! -L "$dir" ]]; then
         mkdir -m 700 "$dir"
         printf '%s\n' "$name" > "$dir/.sandbox-name"
+        if [[ ${BKPR_SANDBOX_PRIVATE:-} == 1 ]]; then mkdir "$dir/private"; fi
     fi
     if [[ ! -d "$dir" || -L "$dir" || ! -O "$dir" ]]; then
         echo "Sandbox directory must be owned by you and not a symlink: $dir" >&2
         exit 2
     fi
     just sandbox-verify "$name" "$dir"
-    export XDG_RUNTIME_DIR="$dir" XDG_STATE_HOME="$dir/state-home"
-    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
-    unset BKPR_SOCKET
-    bin="$dir/bin/bkpr"
-    socket="$dir/bkpr/d"
-    if [[ -x "$bin" ]] && "$bin" daemon --socket "$socket" info >/dev/null 2>&1; then
-        echo "Using running sandbox '$name' and its original binaries." >&2
-    else
-        just build "$profile"
-        out="${CARGO_TARGET_DIR:-$PWD/target}/$profile"
-        # Copies, so later rebuilds never relink binaries this sandbox is running.
-        rm -rf "$dir/bin"
-        mkdir -p "$dir/bin"
-        cp "$out/bkpr" "$out/bkprd" "$dir/bin/"
+    if [[ ${BKPR_SANDBOX_PRIVATE:-} == 1 && ! -d "$dir/private" ]]; then
+        echo "Sandbox '$name' already exists without a private environment. Use a fresh name." >&2
+        exit 2
     fi
+    bin="$dir/bin/bkpr"
+    bash scripts/sandbox-lock.sh "$dir" just sandbox-prepare "$name" "$dir" "$profile" "${BKPR_SANDBOX_BIN:-}"
     if [[ ${1:-} == run && ${2:-} != --help && ${2:-} != -h && $# -ge 2 ]]; then
-        if [[ -d "$XDG_STATE_HOME/bkpr/sessions" ]] &&
-            [[ -n $(find "$XDG_STATE_HOME/bkpr/sessions" -mindepth 1 -maxdepth 1 -type d -print -quit) ]]; then
+        sessions="$dir/state-home/bkpr/sessions"
+        if [[ -d "$sessions" ]] &&
+            [[ -n $(find "$sessions" -mindepth 1 -maxdepth 1 -type d -print -quit) ]]; then
             echo "To run a harness in existing sandbox '$name', open it and run 'bkpr run' in a pane. Use a fresh sandbox name to launch directly." >&2
             exit 2
         fi
         set -- tui -- "$bin" "$@"
     fi
-    exec "$bin" "$@"
+    exec bash scripts/sandbox-exec.sh "$dir" "$@"
+
+# Uses this checkout's build, or the bkpr/bkprd pair in BIN_DIR.
+# Replace a running sandbox's binaries and restart its daemon, keeping its sessions.
+sandbox-upgrade name bin_dir="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir=$(just sandbox-dir "$1")
+    if [[ ! -d "$dir" || -L "$dir" || ! -O "$dir" ]]; then echo "no sandbox '$1'" >&2; exit 2; fi
+    just sandbox-verify "$1" "$dir"
+    if ! "$dir/bin/bkpr" daemon --socket "$dir/bkpr/d" info >/dev/null 2>&1; then
+        echo "Sandbox '$1' isn't running. Open it first." >&2
+        exit 2
+    fi
+    if [[ -n "${2:-}" ]] && ! "$2/bkpr" daemon restart --help >/dev/null 2>&1; then
+        echo "The pair in $2 can't restart a daemon. Stop it with 'just sandbox $1 -- daemon stop', then reopen the sandbox with BKPR_SANDBOX_BIN." >&2
+        exit 2
+    fi
+    exec bash scripts/sandbox-lock.sh "$dir" just sandbox-replace "$dir" "${BKPR_SANDBOX_PROFILE:-debug}" "${2:-}"
 
 # Stop an isolated sandbox's daemon and all its sessions, then delete its directory.
 sandbox-stop name="default":
@@ -109,6 +121,38 @@ sandbox-dir name:
     #!/usr/bin/env bash
     exec bash scripts/sandbox-dir.sh "$1"
 
+# Copy a matching pair into a sandbox, so later rebuilds never relink what it runs.
+[private]
+sandbox-install dir profile source:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    source=$3
+    if [[ -z "$source" ]]; then
+        export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
+        just build "$2" 9>&-  # a compiler cache server must not keep the setup lock
+        source="${CARGO_TARGET_DIR:-$PWD/target}/$2"
+    fi
+    exec bash scripts/sandbox-install.sh "$1" "$source"
+
+# Install a pair unless the sandbox's daemon is running.
+[private]
+sandbox-prepare name dir profile source:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -x "$2/bin/bkpr" ]] && "$2/bin/bkpr" daemon --socket "$2/bkpr/d" info >/dev/null 2>&1; then
+        echo "Using running sandbox '$1' and its original binaries." >&2
+    else
+        just sandbox-install "$2" "$3" "$4"
+    fi
+
+# Install a pair and restart the daemon with it.
+[private]
+sandbox-replace dir profile source:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just sandbox-install "$1" "$2" "$3"
+    bash scripts/sandbox-exec.sh "$1" daemon restart
+
 # Refuse to reuse or delete a directory whose stored name marker disagrees.
 [private]
 sandbox-verify name dir:
@@ -126,7 +170,7 @@ sandbox-verify name dir:
         exit 2
     fi
 
-# Exercise sandbox path resolution and bulk-cleanup recognition without a daemon.
+# Exercise sandbox paths, environment, installation and bulk cleanup without a daemon.
 test-sandbox-paths:
     bash scripts/test-sandbox-paths.sh
 

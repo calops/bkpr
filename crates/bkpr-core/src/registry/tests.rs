@@ -75,7 +75,11 @@ fn spawn(
             .iter()
             .find(|w| w.id == workspace_id)
             .unwrap();
-        if let Some(window) = workspace.windows.first() {
+        if let Some(window) = workspace
+            .windows
+            .iter()
+            .find(|window| !chat::sole_member(&snapshot, &workspace_id, &window.id))
+        {
             Operation::PaneSpawn {
                 workspace_id: Some(workspace_id),
                 window_id: Some(window.id.clone()),
@@ -160,6 +164,25 @@ fn poll(registry: &Registry, pane_id: &str, view_id: &str) -> PaneSnapshot {
     ))
     .unwrap()
 }
+/// Rewrite saved metadata as a version that predates chat panes.
+fn before_chat(record: &mut Value) {
+    let registry = &mut record["registry"];
+    let Some(chats) = registry.as_object_mut().unwrap().remove("chat_panes") else {
+        return;
+    };
+    for workspace in registry["workspaces"].as_array_mut().unwrap() {
+        workspace["windows"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|window| {
+                !chats
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|pane| pane["window_id"] == window["id"])
+            });
+    }
+}
 struct Fixture {
     registry: Registry,
     _root: tempfile::TempDir,
@@ -240,6 +263,7 @@ fn graphical_source_resolution_rejects_replaced_socket_and_retired_registration(
     let attach = Operation::GraphicalAttach {
         spec: GraphicalAttachSpec {
             placement: GraphicalPlacement {
+                new_window: false,
                 session_instance_id: runtime.clone(),
                 workspace_id,
                 window_id,
@@ -346,7 +370,7 @@ fn restart_preserves_window_membership_without_content_or_token_recovery() {
     assert_eq!(r.panes[0].status, PaneStatus::Stopped);
     assert_eq!(r.panes[0].window_id.as_deref(), Some(window_id.as_str()));
     assert_eq!(
-        r.workspaces[0].windows[0].layout,
+        r.workspaces[0].windows[1].layout,
         Some(LayoutNode::Leaf {
             pane_id: pane_id.clone()
         })
@@ -463,8 +487,8 @@ fn independent_windows_reject_foreign_membership_and_layout_removal_is_not_close
         registry
             .request(Request::new(Operation::LayoutUpdate {
                 workspace_id: b.clone(),
-                window_id: bw.windows[0].id.clone(),
-                expected_revision: bw.windows[0].revision,
+                window_id: bw.windows[1].id.clone(),
+                expected_revision: bw.windows[1].revision,
                 layout: Some(LayoutNode::Leaf {
                     pane_id: one.clone()
                 })
@@ -484,8 +508,8 @@ fn independent_windows_reject_foreign_membership_and_layout_removal_is_not_close
         registry,
         Operation::LayoutUpdate {
             workspace_id: a.clone(),
-            window_id: aw.windows[0].id.clone(),
-            expected_revision: aw.windows[0].revision,
+            window_id: aw.windows[1].id.clone(),
+            expected_revision: aw.windows[1].revision,
             layout: None,
         },
     );
@@ -634,6 +658,8 @@ fn normal_home_and_environment_are_preserved_and_initial_cwd_is_recorded() {
 
 #[path = "automatic_tests.rs"]
 mod automatic_tests;
+#[path = "chat_tests.rs"]
+mod chat_tests;
 #[path = "clipboard_tests.rs"]
 mod clipboard_tests;
 #[path = "completion_tests.rs"]

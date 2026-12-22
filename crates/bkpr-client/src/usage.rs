@@ -2201,6 +2201,7 @@ mod tests {
             })
             .into(),
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
         };
         let bright = |state: &State| {
             state

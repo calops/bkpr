@@ -32,15 +32,15 @@ fn independent_windows_have_no_backend_active_selection_and_close_only_owned_exe
     let second_pane = second.pane_id.unwrap();
     let second_window = second.window_id.unwrap();
     let workspace = &second.registry.workspaces[0];
-    assert_eq!(workspace.windows.len(), 2);
+    assert_eq!(workspace.windows.len(), 3);
     assert_eq!(
-        workspace.windows[0].layout,
+        workspace.windows[1].layout,
         Some(LayoutNode::Leaf {
             pane_id: first_pane.clone()
         })
     );
     assert_eq!(
-        workspace.windows[1].layout,
+        workspace.windows[2].layout,
         Some(LayoutNode::Leaf {
             pane_id: second_pane.clone()
         })
@@ -52,12 +52,12 @@ fn independent_windows_have_no_backend_active_selection_and_close_only_owned_exe
         Operation::WindowClose {
             workspace_id: workspace_id.clone(),
             window_id: second_window,
-            expected_revision: workspace.windows[1].revision,
+            expected_revision: workspace.windows[2].revision,
         },
     );
     assert_eq!(snapshot(registry, &first_pane)["lifecycle"], "running");
     assert_eq!(snapshot(registry, &second_pane)["lifecycle"], "terminated");
-    assert_eq!(registry.snapshot().unwrap().workspaces[0].windows.len(), 1);
+    assert_eq!(registry.snapshot().unwrap().workspaces[0].windows.len(), 2);
     assert!(!registry.session_end_requested());
     send(
         registry,
@@ -151,7 +151,7 @@ fn empty_admin_standalone_detach_and_layout_only_removal_do_not_end_session() {
     let created = initial(registry, &fixture.home("bound"));
     let pane = created.pane_id.unwrap();
     let workspace = &created.registry.workspaces[1];
-    let window = &workspace.windows[0];
+    let window = &workspace.windows[1];
     let id = view(registry, &pane, 80);
     send(
         registry,
@@ -195,7 +195,7 @@ fn faults_keep_owned_recovery_documents_instead_of_closing_session() {
     let r = registry.snapshot().unwrap();
     assert_eq!(r.panes[0].status, PaneStatus::Stopped);
     assert_eq!(r.workspaces.len(), 1);
-    assert_eq!(r.workspaces[0].windows.len(), 1);
+    assert_eq!(r.workspaces[0].windows.len(), 2);
     assert!(!registry.session_end_requested());
 }
 #[test]
@@ -312,8 +312,8 @@ fn window_revisions_are_independent_and_workspace_close_cas_covers_all_membershi
     );
     let result: RegistryResult = serde_json::from_value(created).unwrap();
     let workspace = &result.registry.workspaces[0];
-    let one = &workspace.windows[0];
-    let two = &workspace.windows[1];
+    let one = &workspace.windows[1];
+    let two = &workspace.windows[2];
     send(
         registry,
         Operation::WindowRename {
@@ -356,7 +356,7 @@ fn window_revisions_are_independent_and_workspace_close_cas_covers_all_membershi
     );
     let pane = split["pane_id"].as_str().unwrap();
     let r = registry.snapshot().unwrap();
-    assert_eq!(r.workspaces[0].windows[0].name, "renamed");
+    assert_eq!(r.workspaces[0].windows[1].name, "renamed");
     assert_eq!(
         r.panes
             .iter()
@@ -424,7 +424,7 @@ fn review_regression_window_close_drains_sibling_normal_completion() {
     ))
     .unwrap();
     let sibling_id = second.pane_id.unwrap();
-    let window = &second.registry.workspaces[0].windows[0];
+    let window = &second.registry.workspaces[0].windows[1];
     let closing = registry
         .inner
         .state

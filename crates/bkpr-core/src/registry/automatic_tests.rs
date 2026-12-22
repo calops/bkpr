@@ -68,9 +68,9 @@ fn cold_restore_keeps_nested_layout_hidden_ownership_names_and_excludes_receipts
             let workspace = r.workspaces.iter_mut().find(|w| w.id == workspace).unwrap();
             workspace
                 .windows
-                .retain(|w| w.id == windows[0] || w.id == windows[4]);
-            workspace.windows[0].name = "Nested".into();
-            workspace.windows[0].layout = Some(LayoutNode::Split {
+                .retain(|w| !windows.contains(&w.id) || w.id == windows[0] || w.id == windows[4]);
+            workspace.windows[1].name = "Nested".into();
+            workspace.windows[1].layout = Some(LayoutNode::Split {
                 axis: Axis::Vertical,
                 ratio: 317,
                 first: Box::new(LayoutNode::Leaf {
@@ -447,6 +447,7 @@ fn historical_native_descriptor_and_schema_three_migration_restore_shell_not_old
     let path = root.path().join("registry.json");
     let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     value["version"] = json!(3);
+    before_chat(&mut value);
     value.as_object_mut().unwrap().remove("automatic");
     value.as_object_mut().unwrap().remove("directories");
     fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();

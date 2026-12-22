@@ -47,6 +47,15 @@ pub enum RowKind {
         index: usize,
         projected: bool,
     },
+    /// The workspace chat pane.
+    Chat {
+        index: usize,
+        projected: bool,
+    },
+    /// The second line of a chat row.
+    ChatDetail {
+        index: usize,
+    },
     Detail {
         index: usize,
     },
@@ -120,14 +129,11 @@ impl Sidebar {
                 for (window_index, window) in workspace.windows.iter().enumerate() {
                     projected.clear();
                     fn leaves<'a>(node: &'a LayoutNode, result: &mut HashSet<&'a str>) {
-                        match node {
-                            LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => {
-                                result.insert(pane_id);
-                            }
-                            LayoutNode::Split { first, second, .. } => {
-                                leaves(first, result);
-                                leaves(second, result);
-                            }
+                        if let LayoutNode::Split { first, second, .. } = node {
+                            leaves(first, result);
+                            leaves(second, result);
+                        } else {
+                            result.extend(node.pane_id());
                         }
                     }
                     if let Some(layout) = &window.layout {
@@ -157,7 +163,11 @@ impl Sidebar {
                             .filter(|(_, pane)| {
                                 pane.workspace_id == workspace.id && pane.window_id == window.id
                             });
-                    let children = usize::from(first.is_some())
+                    let chat = registry.chat_panes.iter().enumerate().find(|(_, pane)| {
+                        pane.workspace_id == workspace.id && pane.window_id == window.id
+                    });
+                    let children = usize::from(chat.is_some())
+                        + usize::from(first.is_some())
                         + usize::from(panes.peek().is_some())
                         + graphical.clone().take(2).count();
                     if workspace.windows.len() > 1 && children != 1 {
@@ -171,6 +181,23 @@ impl Sidebar {
                                 index: window_index,
                                 collapsed: false,
                             },
+                        });
+                    }
+                    if let Some((index, pane)) = chat {
+                        let target = SidebarTarget::Pane {
+                            workspace: workspace.id.clone(),
+                            pane: pane.id.clone(),
+                        };
+                        self.rows.push(Row {
+                            target: Some(target.clone()),
+                            kind: RowKind::Chat {
+                                index,
+                                projected: projected.contains(pane.id.as_str()),
+                            },
+                        });
+                        self.rows.push(Row {
+                            target: Some(target),
+                            kind: RowKind::ChatDetail { index },
                         });
                     }
                     for (index, pane, visible) in first.into_iter().chain(panes) {
@@ -301,6 +328,7 @@ mod tests {
         };
         RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![
                 Workspace {

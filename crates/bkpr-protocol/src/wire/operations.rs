@@ -1,6 +1,6 @@
 use super::{Budget, generated::native_wire as g};
 use crate::*;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use planus::{Builder, UnionOffset};
 
 use super::agents::{read_agent_request, write_agent_request};
@@ -119,6 +119,29 @@ pub(super) fn write_operation(
                 shell_command,
             );
             g::Operation::create_operation_graphical_launch(builder, offset)
+        }
+        Operation::ChatOpen {
+            workspace_id,
+            placement,
+        } => {
+            let workspace = write_text(builder, workspace_id, budget)?;
+            let (kind, window, revision, split) = match placement {
+                ChatPlacement::Current => (g::ChatPlacementKind::Current, None, 0, None),
+                ChatPlacement::Window => (g::ChatPlacementKind::Window, None, 0, None),
+                ChatPlacement::Beside {
+                    window_id,
+                    expected_revision,
+                    split,
+                } => (
+                    g::ChatPlacementKind::Beside,
+                    Some(write_text(builder, window_id, budget)?),
+                    *expected_revision,
+                    Some(write_leaf_split(builder, split, budget, depth + 1)?),
+                ),
+            };
+            let offset =
+                g::OperationChatOpen::create(builder, workspace, kind, window, revision, split);
+            g::Operation::create_operation_chat_open(builder, offset)
         }
         Operation::PaneGuiLaunch {
             placement,
@@ -755,6 +778,27 @@ pub(super) fn read_operation(
                 },
             }
         }
+        g::OperationRef::OperationChatOpen(value) => Operation::ChatOpen {
+            workspace_id: read_text(value.workspace_id()?, budget)?,
+            placement: match value.placement()? {
+                g::ChatPlacementKind::Current => ChatPlacement::Current,
+                g::ChatPlacementKind::Window => ChatPlacement::Window,
+                g::ChatPlacementKind::Beside => ChatPlacement::Beside {
+                    window_id: read_text(
+                        value
+                            .window_id()?
+                            .context("chat placement omits its window")?,
+                        budget,
+                    )?,
+                    expected_revision: value.expected_revision()?,
+                    split: read_leaf_split(
+                        value.split()?.context("chat placement omits its split")?,
+                        budget,
+                        depth + 1,
+                    )?,
+                },
+            },
+        },
         g::OperationRef::OperationPaneGuiLaunch(value) => {
             let cwd = value.cwd()?;
             budget.bytes(cwd.len())?;
@@ -1179,6 +1223,11 @@ pub(super) fn write_layout_node(
             let offset = g::LayoutNodeGraphical::create(builder, pane_id);
             g::LayoutNode::create_layout_node_graphical(builder, offset)
         }
+        LayoutNode::Chat { pane_id } => {
+            let pane_id = write_text(builder, pane_id, budget)?;
+            let offset = g::LayoutNodeChat::create(builder, pane_id);
+            g::LayoutNode::create_layout_node_chat(builder, offset)
+        }
         LayoutNode::Split {
             axis,
             ratio,
@@ -1212,6 +1261,9 @@ pub(super) fn read_layout_node(
         g::LayoutNodeRef::LayoutNodeGraphical(value) => LayoutNode::Graphical {
             pane_id: read_text(value.pane_id()?, budget)?,
         },
+        g::LayoutNodeRef::LayoutNodeChat(value) => LayoutNode::Chat {
+            pane_id: read_text(value.pane_id()?, budget)?,
+        },
         g::LayoutNodeRef::LayoutNodeSplit(value) => LayoutNode::Split {
             axis: read_axis(value.axis()?),
             ratio: value.ratio()?,
@@ -1231,19 +1283,11 @@ fn write_graphical_placement(
     let runtime = write_text(builder, &value.session_instance_id, budget)?;
     let workspace = write_text(builder, &value.workspace_id, budget)?;
     let window = write_text(builder, &value.window_id, budget)?;
+    check_new_window(value)?;
     let split = value
         .split
         .as_ref()
-        .map(|split| {
-            budget.node(depth + 1)?;
-            let pane = write_text(builder, &split.pane_id, budget)?;
-            Ok::<_, anyhow::Error>(g::GraphicalSplit::create(
-                builder,
-                pane,
-                write_axis(split.axis),
-                split.ratio,
-            ))
-        })
+        .map(|split| write_leaf_split(builder, split, budget, depth + 1))
         .transpose()?;
     Ok(g::GraphicalPlacement::create(
         builder,
@@ -1252,6 +1296,7 @@ fn write_graphical_placement(
         window,
         value.expected_revision,
         split,
+        value.new_window,
     ))
 }
 
@@ -1261,22 +1306,57 @@ fn read_graphical_placement(
     depth: usize,
 ) -> Result<GraphicalPlacement> {
     budget.node(depth)?;
-    Ok(GraphicalPlacement {
+    let placement = GraphicalPlacement {
         session_instance_id: read_text(value.session_instance_id()?, budget)?,
         workspace_id: read_text(value.workspace_id()?, budget)?,
         window_id: read_text(value.window_id()?, budget)?,
         expected_revision: value.expected_revision()?,
         split: value
             .split()?
-            .map(|split| {
-                budget.node(depth + 1)?;
-                Ok::<_, anyhow::Error>(GraphicalSplit {
-                    pane_id: read_text(split.pane_id()?, budget)?,
-                    axis: read_axis(split.axis()?),
-                    ratio: split.ratio()?,
-                })
-            })
+            .map(|split| read_leaf_split(split, budget, depth + 1))
             .transpose()?,
+        new_window: value.new_window()?,
+    };
+    check_new_window(&placement)?;
+    Ok(placement)
+}
+
+/// Older receivers ignore `new_window`, so it can't accompany a placement they
+/// would act on.
+fn check_new_window(value: &GraphicalPlacement) -> Result<()> {
+    ensure!(
+        !value.new_window || value.window_id.is_empty() && value.split.is_none(),
+        "a new window takes neither window_id nor split"
+    );
+    Ok(())
+}
+
+fn write_leaf_split(
+    builder: &mut Builder,
+    split: &GraphicalSplit,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<planus::Offset<g::GraphicalSplit>> {
+    budget.node(depth)?;
+    let pane = write_text(builder, &split.pane_id, budget)?;
+    Ok(g::GraphicalSplit::create(
+        builder,
+        pane,
+        write_axis(split.axis),
+        split.ratio,
+    ))
+}
+
+fn read_leaf_split(
+    split: g::GraphicalSplitRef<'_>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<GraphicalSplit> {
+    budget.node(depth)?;
+    Ok(GraphicalSplit {
+        pane_id: read_text(split.pane_id()?, budget)?,
+        axis: read_axis(split.axis()?),
+        ratio: split.ratio()?,
     })
 }
 

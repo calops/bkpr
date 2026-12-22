@@ -157,7 +157,7 @@ impl App {
         if self.state.sidebar.active {
             return Ok(());
         }
-        if self.chat.visible() {
+        if self.chat_active() {
             self.chat.redraw();
             self.chat.paste(&text, self.options.read_only);
             return Ok(());
