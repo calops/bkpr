@@ -10,3 +10,6 @@ ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478 org/jetbrains/a
 dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0 com/google/code/gson/gson/2.13.2/gson-2.13.2.jar
 a56e782b5b50811ac204073a355a21d915a2107fce13ec711331ad036f660fcc com/google/errorprone/error_prone_annotations/2.41.0/error_prone_annotations-2.41.0.jar
 c24b2464ecfe9ac1d44e3a8fe281fca09e6ad2ca73dbd689dd7d6d719df987b5 com/google/protobuf/protobuf-java/4.33.6/protobuf-java-4.33.6.jar
+# commonmark-java 0.33.0, BSD-2-Clause: notification Markdown only.
+9f92ba931b9318d091f3491291858eb61b518b0b554cb79520cf645d55c3b533 org/commonmark/commonmark/0.33.0/commonmark-0.33.0.jar
+fa49490216f45232a5c1329148b9d0e68a4dfc94be4797dfb1c1358ef511225d org/commonmark/commonmark-ext-gfm-strikethrough/0.33.0/commonmark-ext-gfm-strikethrough-0.33.0.jar

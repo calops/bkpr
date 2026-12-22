@@ -320,6 +320,15 @@ def open_settings(lab):
     foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
 
 
+def reveal_pairing(lab):
+    """Scroll down half a screen: pairing controls and their results open below the fold."""
+    _, screen, _ = lab.screenshot()
+    middle = screen.width // 2
+    # A slow drag ends without a fling, so the next control lookup sees a settled page.
+    lab.shell("scroll to notification pairing", "input", "swipe", middle, screen.height * 3 // 4,
+              middle, screen.height // 4, 1200)
+
+
 def connect_host(lab, host, receipt, *, enable_session=False, password=None):
     def tap(label, **options):
         tap_foreground(lab, label, **options)
@@ -432,6 +441,7 @@ def enroll(lab, host, receipt, *, enable_session=False):
     require(host.push("list")["destinations"] == [], "Fresh fixture daemon already had a push destination")
     require(not active_alerts(lab), "Bkpr posted before explicit pairing")
     open_settings(lab)
+    reveal_pairing(lab)
     tap("Allow notifications")
     select_text(lab, "Allow", resource=":id/permission_allow_button")
     try:
@@ -440,10 +450,13 @@ def enroll(lab, host, receipt, *, enable_session=False):
         raise RuntimeError(f"Android permission dialog did not return to Bkpr "
                            f"(focus={lab.focused_activity()}, resumed={lab.top_resumed_activity()})") from error
     _, screen, _ = lab.screenshot()
-    if not label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Settings"):
+    if label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Sessions"):
         open_settings(lab)
+    reveal_pairing(lab)
     tap("Pair notifications", save="bkpr-explicit-pair")
+    reveal_pairing(lab)
     tap("Advanced options")
+    reveal_pairing(lab)
     private_cidrs = foreground_control(lab, "Trusted private push server")
     private_cidrs["tap"][1] += round(27 * lab.display_scale())
     lab.tap(private_cidrs)
@@ -470,6 +483,79 @@ def enroll(lab, host, receipt, *, enable_session=False):
     return sshd, ssh_bridge
 
 
+MARKDOWN = """## Build **ready**
+
+The `mobile` check *passed*; ~~retry~~ is not needed. See [the report](https://example.org/report).
+
+- [x] Unit tests
+- [ ] Review &amp; merge
+
+```sh
+just android-notify
+```
+
+![Shade](https://example.org/shade.png)"""
+READABLE = ("Build ready The mobile check passed; [struck: retry] is not needed. See the report. ☑ Unit tests "
+            "☐ Review & merge just android-notify [image: Shade]")
+
+
+def shade_row(lab, text):
+    """Find the expandable shade row showing exactly this body."""
+    for row in native_xml(lab).iter("node"):
+        if row.get("resource-id") == "com.android.systemui:id/expandableNotificationRow":
+            if any(node.get("text") == text for node in row.iter("node")):
+                return row
+    return None
+
+
+def verify_markdown(lab, host, receipt):
+    """Show rendered chat bodies in both real shade layouts, then open the original chat."""
+    result = receipt["markdown"] = {}
+
+    def deliver(body, text):
+        host.post_report(body)
+        wait_for(lambda: any("CATEGORY_MESSAGE" in alert or "category=msg" in alert for alert in active_alerts(lab)),
+                 "Chat attention did not reach Android", 45)
+        lab.shell("open Android notification shade", "cmd", "statusbar", "expand-notifications")
+        return wait_for(lambda: shade_row(lab, text), f"The shade did not show {text!r}")
+
+    def toggle(row):
+        button, = [node for node in row.iter("node") if node.get("resource-id") == "android:id/expand_button"]
+        state = button.get("content-desc")
+        tap_native_element(lab, button.attrib, f"{state} the Android notification")
+
+        def toggled():
+            current = shade_row(lab, READABLE)
+            labels = [] if current is None else [node.get("content-desc") for node in current.iter("node")
+                                                 if node.get("resource-id") == "android:id/expand_button"]
+            return current if labels and labels != [state] else None
+
+        return state, wait_for(toggled, "The notification did not change layout")
+
+    def open_chat(row, save):
+        title = next(node for node in row.iter("node") if node.get("resource-id") == "android:id/title")
+        tap_native_element(lab, title.attrib, "tap the chat notification")
+        foreground_control(lab, "Message #desk", save=save, timeout=40, text_only=True)
+        require(not active_alerts(lab), "The tapped chat notification is still active")
+        return title.get("text")
+
+    background(lab)
+    row = deliver(MARKDOWN, READABLE)
+    for _ in range(2):
+        png = lab.screenshot()[0]
+        state, row = toggle(row)
+        # The button names the action, so "Collapse" describes an expanded layout.
+        name = {"Collapse": "expanded", "Expand": "collapsed"}[state]
+        result[name] = lab.save(f"android-markdown-{name}", png)
+    require({"expanded", "collapsed"} <= result.keys(), "Both notification layouts were not captured")
+    result["title"] = open_chat(row, "bkpr-markdown-tap-destination")
+    background(lab)
+    # A body of invisible characters reaches Android exactly like an opted-out one: without message_text.
+    row = deliver("\u200b", "Needs attention")
+    result["without_text"] = lab.save("android-markdown-without-text", lab.screenshot()[0])
+    open_chat(row, "bkpr-without-text-tap-destination")
+
+
 def accept(args, lab, owned, root, ca, receipt):
     apk = root / "bkpr.apk"
     shutil.copyfile(args.apk, apk)
@@ -488,7 +574,9 @@ def accept(args, lab, owned, root, ca, receipt):
     lab.shell("stop Bkpr to discard process-local push state", "am", "force-stop", PACKAGE)
     lab.launch()
     open_settings(lab)
+    reveal_pairing(lab)
     tap_foreground(lab, "View paired devices", beside="Pair notifications")
+    reveal_pairing(lab)
     foreground_control(lab, "Notifications paired", save="bkpr-paired-after-restart", text_only=True)
     receipt["paired_after_restart"] = True
     receipt["background"] = background(lab)
@@ -539,10 +627,15 @@ def accept(args, lab, owned, root, ca, receipt):
     foreground_control(lab, WORKSPACE, save="bkpr-notification-tap-destination", timeout=40)
     receipt["tap"] = {"session_id": host.session["session_id"], "workspace": WORKSPACE}
     require(not active_alerts(lab), "OS notification still active after the actual tap")
+    verify_markdown(lab, host, receipt)
 
-    lab.key("BACK")
+    # Start from the root page for the revocation checks.
+    lab.shell("stop Bkpr after its notification taps", "am", "force-stop", PACKAGE)
+    lab.launch()
     open_settings(lab)
+    reveal_pairing(lab)
     tap_foreground(lab, "View paired devices")
+    reveal_pairing(lab)
     row = foreground_control(lab, "active", save="bkpr-revoke-exact-destination")
     _, screen, _ = lab.screenshot()
     scale = lab.display_scale()
@@ -559,12 +652,13 @@ def accept(args, lab, owned, root, ca, receipt):
                        "Visible Android Revoke did not retire the updated enrollment")
     receipt["revocation"] = revoked
     baseline = host.push("diagnostics")
+    retained = {row["id"] for row in host.records()}
     background(lab)
     host.emit("working")
     host.emit("attention")
-    later = wait_for(lambda: rows if len(rows := host.records()) == 2 else None,
+    later = wait_for(lambda: [row for row in host.records() if row["id"] not in retained],
                      "A distinct post-revocation attention was not durably recorded")
-    second, = [row for row in later if row["id"] != record["id"]]
+    second, = later
     require(second["source"]["pane_id"] == host.pane and second["sequence"] > record["sequence"],
             "Post-revocation event did not belong to the original source")
     # The durable commit fixes outbox admission; also observe the OS for late replay.
