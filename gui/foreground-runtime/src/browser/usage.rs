@@ -2,8 +2,9 @@ use super::{Page, PaneBrowser};
 use crate::{EndpointRequest, FiniteWork};
 use anyhow::Result;
 use bkpr_foreground_transport::{AuthorityChanged, SessionInfo, watch_usage};
+use bkpr_mobile_preview::UsageAccountRow;
 use bkpr_mobile_preview::usage_projection;
-use slint::{Model, Timer, TimerMode};
+use slint::{Model, ModelRc, Timer, TimerMode};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -112,19 +113,6 @@ impl PaneBrowser {
                     owner.usage.borrow_mut().stop_clock();
                 }
             }
-        });
-        let weak = Rc::downgrade(owner);
-        owner.view.on_toggle_usage(move |expanded| {
-            let Some(owner) = weak.upgrade() else { return };
-            if let Some(visit) = owner
-                .remotes
-                .borrow_mut()
-                .selected_mut()
-                .and_then(|catalog| catalog.visits.front_mut())
-            {
-                visit.usage_expanded = expanded;
-            }
-            owner.refresh_usage_time();
         });
     }
 
@@ -294,7 +282,7 @@ impl PaneBrowser {
                 if projection.borrow().accounts().row_count() == 0 {
                     "No usage reported by native harnesses".into()
                 } else {
-                    "Quantity observation ages are shown below".into()
+                    String::new()
                 }
             }
             (Some(_), None) => if usage.attempted {
@@ -316,6 +304,7 @@ impl PaneBrowser {
             .as_ref()
             .map(|projection| projection.borrow().accounts())
             .unwrap_or_default();
+        self.keep_open_usage_tile(&accounts);
         self.view.set_usage_accounts(accounts);
         self.view.set_usage_details(
             cached
@@ -332,6 +321,28 @@ impl PaneBrowser {
         self.view.set_usage_cached(is_cached);
         self.view.set_usage_notice(notice.into());
         self.refresh_usage_time();
+    }
+
+    /// Follow the open details to the same account in a new revision, preferring the same
+    /// selected source when several tiles share a label, or close them.
+    fn keep_open_usage_tile(&self, accounts: &ModelRc<UsageAccountRow>) {
+        let open = self.view.get_usage_open();
+        let Some(current) = usize::try_from(open)
+            .ok()
+            .and_then(|index| self.view.get_usage_accounts().row_data(index))
+        else {
+            return;
+        };
+        let same = |row: &UsageAccountRow| {
+            row.provider_id == current.provider_id && row.account == current.account
+        };
+        let rows = || accounts.iter().enumerate();
+        let next = rows()
+            .find(|(_, row)| same(row) && row.source == current.source)
+            .or_else(|| rows().find(|(_, row)| same(row)))
+            .map(|(index, _)| index);
+        self.view
+            .set_usage_open(next.map_or(-1, |index| index as i32));
     }
 
     fn refresh_usage_time(&self) {
@@ -352,9 +363,11 @@ impl PaneBrowser {
             .and_then(|catalog| catalog.visits.front().and_then(|visit| visit.usage.clone()));
         let now_ms = display_now_ms();
         let next = projection.and_then(|projection| {
-            projection
-                .borrow_mut()
-                .refresh_time(now_ms, self.view.get_usage_details_shown())
+            projection.borrow_mut().refresh_time(
+                now_ms,
+                self.view.get_usage_details_shown(),
+                usize::try_from(self.view.get_usage_open()).ok(),
+            )
         });
         if !self.view.get_usage_visible() {
             self.usage.borrow_mut().stop_clock();
@@ -501,13 +514,92 @@ mod tests {
     }
 
     #[test]
-    fn session_replacement_does_not_inherit_usage_or_disclosure() {
+    fn open_details_follow_their_account_across_revisions_and_close_when_it_leaves() {
+        let owner = browser();
+        let target = admit(&owner);
+        owner.view.set_manual_connection(true);
+        owner.receive_usage(&target, &snapshot("first"));
+        owner.view.set_usage_open(0);
+        owner.receive_usage(&target, &snapshot("refreshed"));
+        assert_eq!(owner.view.get_usage_open(), 0, "same account stays open");
+
+        let mut moved = snapshot("moved");
+        let source = Arc::make_mut(&mut Arc::make_mut(&mut moved.sources)[0]);
+        let mut earlier = source.report.accounts[0].clone();
+        earlier.account.provider_id = "earlier".into();
+        source.report.accounts.insert(0, earlier);
+        let first = UsageReportRef(0, 0);
+        let second = UsageReportRef(0, 1);
+        moved.accounts = vec![first, second];
+        moved.focus = vec![vec![0, 1]];
+        let mut section = moved.providers[0].clone();
+        section.summary[0].reports = vec![first];
+        section.summary[0].selected = first;
+        section.details[0].reports = vec![first];
+        moved.providers.insert(0, section);
+        let tail = &mut moved.providers[1];
+        tail.summary[0].accounts = vec![1];
+        tail.summary[0].reports = vec![second];
+        tail.summary[0].selected = second;
+        tail.details[0].accounts = vec![1];
+        tail.details[0].reports = vec![second];
+        moved.validate().unwrap();
+        owner.receive_usage(&target, &moved);
+        assert_eq!(
+            owner.view.get_usage_open(),
+            1,
+            "follows the account, not the slot"
+        );
+
+        let mut gone = snapshot("gone");
+        let source = Arc::make_mut(&mut Arc::make_mut(&mut gone.sources)[0]);
+        source.report.accounts[0].account.provider_id = "other".into();
+        owner.receive_usage(&target, &gone);
+        assert_eq!(owner.view.get_usage_open(), -1);
+    }
+
+    #[test]
+    fn open_details_keep_their_source_among_tiles_with_the_same_label() {
+        let twins = |reason: &str| {
+            let mut view = snapshot(reason);
+            let mut other = (*view.sources[0]).clone();
+            other.launch_id = "other-launch".into();
+            other.pane_id = "other-pane".into();
+            let mut sources = view.sources.to_vec();
+            sources.push(Arc::new(other));
+            view.sources = sources.into();
+            let second = UsageReportRef(1, 0);
+            view.accounts.push(second);
+            view.focus = vec![vec![0], vec![1]];
+            let mut group = view.providers[0].summary[0].clone();
+            group.accounts = vec![1];
+            group.reports = vec![second];
+            group.selected = second;
+            view.providers[0].summary.push(group);
+            let mut detail = view.providers[0].details[0].clone();
+            detail.accounts = vec![1];
+            detail.reports = vec![second];
+            view.providers[0].details.push(detail);
+            view.validate().unwrap();
+            view
+        };
+        let owner = browser();
+        let target = admit(&owner);
+        owner.view.set_manual_connection(true);
+        owner.receive_usage(&target, &twins("first"));
+        assert_eq!(owner.view.get_usage_accounts().row_count(), 2);
+        owner.view.set_usage_open(1);
+        owner.receive_usage(&target, &twins("refreshed"));
+        assert_eq!(owner.view.get_usage_open(), 1);
+    }
+
+    #[test]
+    fn session_replacement_does_not_inherit_usage_or_open_details() {
         let owner = browser();
         let target = admit(&owner);
         owner.view.set_manual_connection(true);
         owner.receive_usage(&target, &snapshot("old runtime"));
-        owner.view.set_usage_expanded(true);
-        owner.view.invoke_toggle_usage(true);
+        owner.view.set_usage_open(0);
         owner.terminal_foreground.set(false);
         let mut replacement = owner
             .remotes
@@ -523,7 +615,7 @@ mod tests {
         owner.apply_workspaces(replacement, "".into(), false);
         owner.receive_usage(&target, &snapshot("late old runtime"));
         assert_eq!(owner.view.get_usage_accounts().row_count(), 0);
-        assert!(!owner.view.get_usage_expanded());
+        assert_eq!(owner.view.get_usage_open(), -1);
         assert!(owner.view.get_usage_notice().contains("unknown"));
     }
 

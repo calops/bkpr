@@ -349,15 +349,20 @@ Resizing the preview scales that recorded grid; it does not reflow it or resize 
 To regenerate the recording with the pinned native engine prepared, run
 `nix develop -c bash gui/preview/fixtures/regenerate.sh`. Normal preview builds use
 the checked-in scene and don't need Ghostty.
-**Provider usage** above the workspace cards expands to show passive native-harness
-observations. Summary uses the same quota groups and samples as the terminal.
-Details shows the latest original allowance windows, units, scope and Limited
-status from each live launch. Reset countdowns and
-observation ages use days/hours/minutes; a due reset never fabricates a refill.
+**Provider usage** above the workspace cards shows passive native-harness
+observations as a grid of tiles, one per quota group that the terminal also shows.
+Each tile has the provider's mark and one small bar per quota. Tap a tile to
+open its quota names, amounts, reset or expiry countdowns, scope and Limited
+status over the page; tap outside it, press Back or Escape to close it. When
+several launches share a group, **Show N original observations** lists the latest
+windows from each live launch. Reset countdowns and observation ages use
+days/hours/minutes; a due reset never fabricates a refill.
 Used-fraction bars are green, yellow from 50%, and red from 80%; applications
-can supply another named threshold policy. Account labels appear only for
-multiple distinct identities per provider, including source-local unknown credentials;
-unattributed Omp OpenCode Go reports are treated as one account.
+can supply another named threshold policy. An outlined bar has no known used share,
+a red rim marks a quota the provider reports as limited, and a dotted line marks an
+account without reported windows. When a provider has multiple distinct identities,
+including source-local unknown credentials, each tile's mark gets a colored ring and
+its details name the account; unattributed Omp OpenCode Go reports are treated as one account.
 The overview has no focused harness, so fresh observations keep their severity
 colors regardless of a publisher's credential selection. The daemon withdraws a
 launch's observations when it ends. Connection loss can leave cached observations,

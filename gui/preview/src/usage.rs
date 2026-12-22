@@ -1,5 +1,6 @@
 use crate::{
-    AppWindow, UsageAccountRow, UsageLevel, UsageLimitState, UsageRequirementRow, UsageWindowRow,
+    AppWindow, UsageAccountRow, UsageBrand, UsageLevel, UsageLimitState, UsageRequirementRow,
+    UsageWindowRow,
 };
 use bkpr_protocol::usage::{
     AccountUsage, UsageDetail, UsageGroupKind, UsageObservation, UsageProvider, UsageReportRef,
@@ -7,7 +8,7 @@ use bkpr_protocol::usage::{
     UsageWindowRef, time::RelativeTime,
 };
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
-use std::{cell::RefCell, fmt::Write as _, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, fmt::Write as _, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 fn amount(value: f64, unit: &UsageUnit) -> String {
     match unit {
@@ -21,6 +22,22 @@ fn amount(value: f64, unit: &UsageUnit) -> String {
         UsageUnit::Resets {} => format!("{value} resets"),
         UsageUnit::Currency { code } => format!("{value} {code}"),
         UsageUnit::Other { label } => format!("{value} {label}"),
+    }
+}
+
+/// The headline amount of a detail row; the full native values stay in `amounts`.
+fn compact_value(window: &UsageWindow) -> String {
+    if let (UsageUnit::Fraction {}, Some(used)) = (&window.unit, window.used_fraction()) {
+        return amount(used, &window.unit);
+    }
+    match (window.used, window.remaining, window.limit) {
+        (Some(used), _, Some(limit)) => {
+            let limit = amount(limit, &window.unit);
+            format!("{used} / {limit}")
+        }
+        (Some(used), _, None) => amount(used, &window.unit),
+        (None, Some(remaining), _) => format!("{} left", amount(remaining, &window.unit)),
+        (None, None, _) => "Unknown".into(),
     }
 }
 
@@ -53,6 +70,7 @@ fn window_row(window: &UsageWindow, thresholds: &UsageThresholds) -> UsageWindow
             window.label.as_str()
         }
         .into(),
+        value: compact_value(window).into(),
         amounts: amounts.join(" · ").into(),
         reset: Default::default(),
         expiry: Default::default(),
@@ -103,17 +121,18 @@ pub struct UsageProjection {
 #[derive(Default)]
 struct UsageClocks {
     accounts: Vec<AccountTimes>,
+    rows: Range<usize>,
     projected_at_ms: Option<u64>,
     next_change_at_ms: Option<u64>,
 }
 
 impl UsageProjection {
-    /// Shared resident rows for the usage card.
+    /// One resident row per daemon Summary tile.
     pub fn accounts(&self) -> ModelRc<UsageAccountRow> {
         self.accounts.clone()
     }
 
-    /// Original observations for the usage card's Details view.
+    /// Original observations, addressed by each tile's `sources-start` and `sources-count`.
     pub fn details(&self) -> ModelRc<UsageAccountRow> {
         self.details.clone()
     }
@@ -123,12 +142,27 @@ impl UsageProjection {
         self.requirements.clone()
     }
 
-    /// Refresh the displayed mode's relative labels and return its next visible deadline.
-    pub fn refresh_time(&mut self, now_ms: u64, details: bool) -> Option<u64> {
+    /// Refresh relative labels and return their next visible deadline.
+    ///
+    /// With `open`, only that tile's Summary row, or its original observations when `details`
+    /// is set, is refreshed; without it, every row of the selected mode is.
+    pub fn refresh_time(&mut self, now_ms: u64, details: bool, open: Option<usize>) -> Option<u64> {
+        let count = self.clocks[usize::from(details)].accounts.len();
+        let visible =
+            match open.and_then(|index| self.accounts.row_data(index).map(|row| (index, row))) {
+                None => 0..count,
+                Some((index, _)) if !details => index..index + 1,
+                Some((_, row)) => {
+                    let start = usize::try_from(row.sources_start).unwrap_or(0).min(count);
+                    let end = start + usize::try_from(row.sources_count).unwrap_or(0);
+                    start..end.min(count)
+                }
+            };
         let clock = &mut self.clocks[usize::from(details)];
-        if clock
-            .projected_at_ms
-            .is_some_and(|previous| now_ms >= previous)
+        if clock.rows == visible
+            && clock
+                .projected_at_ms
+                .is_some_and(|previous| now_ms >= previous)
             && clock
                 .next_change_at_ms
                 .is_none_or(|deadline| now_ms < deadline)
@@ -141,7 +175,8 @@ impl UsageProjection {
             &self.accounts
         };
         let mut next = None;
-        for (index, times) in clock.accounts.iter().enumerate() {
+        for index in visible.clone() {
+            let times = &clock.accounts[index];
             let mut row = rows.row_data(index).expect("usage account timing row");
             let age = RelativeTime::observation_age(times.observed_at_ms, now_ms);
             note_deadline(&mut next, age);
@@ -217,6 +252,7 @@ impl UsageProjection {
                 }
             }
         }
+        clock.rows = visible;
         clock.projected_at_ms = Some(now_ms);
         clock.next_change_at_ms = next;
         next
@@ -243,6 +279,36 @@ fn observation_windows(usage: &AccountUsage) -> &[UsageWindow] {
         UsageObservation::Available { windows, .. } => windows,
         UsageObservation::Unavailable { .. } => &[],
     }
+}
+
+/// Screen-reader text for a tile whose own face shows only bars.
+/// Give a Summary row its tile face: provider mark and the accessible description of every quota.
+fn decorate_tile(row: &mut UsageAccountRow, status: &str) {
+    row.brand = match row.provider_id.as_str() {
+        "anthropic" => UsageBrand::Anthropic,
+        "openai" | "openai-codex" => UsageBrand::Openai,
+        _ => UsageBrand::Generic,
+    };
+    row.monogram = row
+        .provider
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map_or_else(String::new, |character| character.to_uppercase().collect())
+        .into();
+    let mut summary = row.provider.to_string();
+    if !row.account.is_empty() {
+        write!(summary, ", {}", row.account).unwrap();
+    }
+    write!(summary, ". {status}").unwrap();
+    for window in row.windows.iter() {
+        write!(summary, ". {}: {}", window.label, window.amounts).unwrap();
+        match window.native_limit {
+            UsageLimitState::Limited => summary.push_str(", limited by provider"),
+            UsageLimitState::NotLimited => summary.push_str(", not limited"),
+            UsageLimitState::Unknown => {}
+        }
+    }
+    row.summary = summary.into();
 }
 
 fn display_account<'a>(
@@ -310,21 +376,26 @@ fn display_account<'a>(
         .map(|time| time.observed_at_ms)
         .min()
         .unwrap_or(usage.observed_at_ms);
+    let provider = if account.provider_name.is_empty() {
+        &account.provider_id
+    } else {
+        &account.provider_name
+    };
     (
         UsageAccountRow {
             provider_id: account.provider_id.as_str().into(),
-            provider: if account.provider_name.is_empty() {
-                &account.provider_id
-            } else {
-                &account.provider_name
-            }
-            .as_str()
-            .into(),
+            provider: provider.as_str().into(),
+            brand: UsageBrand::Generic,
+            monogram: Default::default(),
             account: label.into(),
+            accent: -1,
             source: provenance.into(),
             status: Default::default(),
             muted: !source.live,
             windows: ModelRc::new(VecModel::from(window_rows)),
+            summary: Default::default(),
+            sources_start: 0,
+            sources_count: 0,
         },
         AccountTimes {
             prefix,
@@ -342,18 +413,15 @@ pub fn usage_projection(
     now_ms: u64,
     thresholds: &UsageThresholds,
 ) -> UsageProjection {
-    let (accounts, times): (Vec<_>, Vec<_>) = snapshot
-        .providers
-        .iter()
-        .flat_map(|provider| {
-            provider
-                .summary
-                .iter()
-                .map(|group| (provider.multiple_accounts, group))
-        })
-        .map(|(multiple, group)| {
+    let mut accounts = Vec::new();
+    let mut times = Vec::new();
+    let mut details = Vec::new();
+    let mut detail_times = Vec::new();
+    for provider in &snapshot.providers {
+        let multiple = provider.multiple_accounts;
+        for (index, group) in provider.summary.iter().enumerate() {
             let (source, usage) = snapshot.report(group.selected);
-            display_account(
+            let (mut row, time) = display_account(
                 source,
                 usage,
                 (group.kind, multiple),
@@ -367,35 +435,34 @@ pub fn usage_projection(
                     (usage.window_sample_at_ms(window), window)
                 }),
                 thresholds,
-            )
-        })
-        .unzip();
-    let (details, detail_times): (Vec<_>, Vec<_>) = snapshot
-        .providers
-        .iter()
-        .flat_map(|provider| {
-            provider.details.iter().flat_map(move |group| {
-                group
-                    .reports
-                    .iter()
-                    .map(move |&reference| (provider.multiple_accounts, reference))
-            })
-        })
-        .map(|(multiple, reference)| {
-            let (source, usage) = snapshot.report(reference);
-            let kind = UsageGroupKind::from_account(source.harness, &usage.account);
-            display_account(
-                source,
-                usage,
-                (kind, multiple),
-                provenance(source),
-                observation_windows(usage)
-                    .iter()
-                    .map(|window| (usage.window_sample_at_ms(window), window)),
-                thresholds,
-            )
-        })
-        .unzip();
+            );
+            decorate_tile(&mut row, &time.prefix);
+            if multiple {
+                row.accent = index as i32;
+            }
+            // Every original observation that the daemon placed in this Summary group.
+            row.sources_start = details.len() as i32;
+            row.sources_count = group.reports.len() as i32;
+            for &reference in &group.reports {
+                let (source, usage) = snapshot.report(reference);
+                let kind = UsageGroupKind::from_account(source.harness, &usage.account);
+                let (detail, time) = display_account(
+                    source,
+                    usage,
+                    (kind, multiple),
+                    provenance(source),
+                    observation_windows(usage)
+                        .iter()
+                        .map(|window| (usage.window_sample_at_ms(window), window)),
+                    thresholds,
+                );
+                details.push(detail);
+                detail_times.push(time);
+            }
+            accounts.push(row);
+            times.push(time);
+        }
+    }
     let requirements = snapshot
         .sources
         .iter()
@@ -434,7 +501,7 @@ pub fn usage_projection(
             },
         ],
     };
-    projection.refresh_time(now_ms, false);
+    projection.refresh_time(now_ms, false, None);
     projection
 }
 
@@ -696,10 +763,11 @@ impl FixtureUsage {
             return;
         };
         let now_ms = display_now_ms();
-        let next = self
-            .projection
-            .borrow_mut()
-            .refresh_time(now_ms, view.get_usage_details_shown());
+        let next = self.projection.borrow_mut().refresh_time(
+            now_ms,
+            view.get_usage_details_shown(),
+            usize::try_from(view.get_usage_open()).ok(),
+        );
         if !self
             .view
             .upgrade()
@@ -769,6 +837,7 @@ pub(super) fn bind_fixture_usage(view: &AppWindow, thresholds: &UsageThresholds)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::UsageBrand;
     use bkpr_protocol::usage::UsageSnapshot;
     use bkpr_protocol::{
         HarnessKind,
@@ -935,6 +1004,83 @@ mod tests {
             })
             .collect();
         assert_eq!(original, [0.7, 0.1]);
+        assert_eq!((row.sources_start, row.sources_count), (0, 2));
+        assert_eq!(row.brand, UsageBrand::Anthropic);
+    }
+
+    #[test]
+    fn tiles_never_regroup_daemon_sections_and_describe_every_quota() {
+        let limited = UsageWindow {
+            label: "Code review".into(),
+            unit: UsageUnit::Requests {},
+            used: Some(17.0),
+            remaining: Some(3.0),
+            limit: Some(20.0),
+            limited: Some(true),
+            ..window("review", UsageUnit::Requests {})
+        };
+        let banked = UsageWindow {
+            label: "Banked".into(),
+            used: None,
+            limit: None,
+            remaining: Some(5.0),
+            ..window("banked", UsageUnit::Resets {})
+        };
+        let unknown = UsageWindow {
+            used: None,
+            remaining: None,
+            limit: None,
+            ..window("unknown", UsageUnit::Fraction {})
+        };
+        // Two display-equivalent reports that the daemon kept in separate Summary groups.
+        let mut view = fixture_view(vec![
+            source(
+                "one",
+                Some("same"),
+                "Same",
+                vec![
+                    window("daily", UsageUnit::Fraction {}),
+                    limited,
+                    banked,
+                    unknown,
+                ],
+            ),
+            source(
+                "two",
+                Some("same"),
+                "Same",
+                vec![window("daily", UsageUnit::Fraction {})],
+            ),
+        ]);
+        view.providers[0].multiple_accounts = true;
+        let projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+        let tiles: Vec<_> = projection.accounts().iter().collect();
+        assert_eq!(tiles.len(), 2, "the client follows the daemon's groups");
+        assert_eq!(
+            tiles
+                .iter()
+                .map(|tile| (tile.accent, tile.sources_start, tile.sources_count))
+                .collect::<Vec<_>>(),
+            [(0, 0, 1), (1, 1, 1)]
+        );
+        assert_eq!(projection.details().row_count(), 2);
+        let tile = &tiles[0];
+        assert_eq!(
+            (tile.brand, tile.monogram.as_str()),
+            (UsageBrand::Generic, "P")
+        );
+        let values: Vec<_> = tile.windows.iter().map(|window| window.value).collect();
+        assert_eq!(
+            values,
+            ["25%", "17 / 20 requests", "5 resets left", "Unknown"]
+        );
+        assert_eq!(
+            tile.summary,
+            "Provider, Same. Live source. daily: 25% used · 75% remaining · 100% limit. \
+             Code review: 17 requests used · 3 requests remaining · 20 requests limit, \
+             limited by provider. Banked: 5 resets remaining. \
+             unknown: Usage unknown"
+        );
     }
 
     #[test]
@@ -964,6 +1110,52 @@ mod tests {
     }
 
     #[test]
+    fn only_the_open_tile_schedules_or_reformats_its_clocks() {
+        let soon = source(
+            "a",
+            Some("first"),
+            "First",
+            vec![UsageWindow {
+                resets_at_ms: Some(NOW_MS + 1_000),
+                observed_at_ms: Some(NOW_MS),
+                ..window("daily", UsageUnit::Fraction {})
+            }],
+        );
+        let later = source(
+            "b",
+            Some("second"),
+            "Second",
+            vec![UsageWindow {
+                resets_at_ms: None,
+                observed_at_ms: Some(NOW_MS),
+                ..window("daily", UsageUnit::Fraction {})
+            }],
+        );
+        let view = fixture_view(vec![soon, later]);
+        let mut projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+        assert_eq!(projection.accounts().row_count(), 2);
+        assert_eq!(
+            projection.refresh_time(NOW_MS, false, Some(1)),
+            Some(NOW_MS + 60_000)
+        );
+        assert_eq!(
+            projection.refresh_time(NOW_MS, true, Some(1)),
+            Some(NOW_MS + 60_000)
+        );
+        let hidden = projection.accounts().row_data(0).unwrap().windows;
+        projection.refresh_time(NOW_MS + 2_000, false, Some(1));
+        assert_eq!(hidden.row_data(0).unwrap().reset, "Resets in <1m");
+        assert_eq!(
+            projection.refresh_time(NOW_MS + 2_000, false, Some(0)),
+            Some(NOW_MS + 60_000)
+        );
+        assert_eq!(
+            hidden.row_data(0).unwrap().reset,
+            "Reset due · awaiting update"
+        );
+    }
+
+    #[test]
     fn hidden_details_do_not_schedule_or_reformat_when_summary_is_visible() {
         let older = source(
             "a",
@@ -986,18 +1178,26 @@ mod tests {
             }],
         );
         let mut view = fixture_view(vec![older, newer]);
-        view.providers[0].summary.remove(0);
+        let newer = view.providers[0].summary.remove(1);
+        let group = &mut view.providers[0].summary[0];
+        group.reports.extend(newer.reports);
+        group.selected = newer.selected;
+        group.windows = newer.windows;
         let mut projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+        assert_eq!(projection.accounts().row_count(), 1);
         let details = projection.details().row_data(0).unwrap().windows;
         assert_eq!(
-            projection.refresh_time(NOW_MS, false),
+            projection.refresh_time(NOW_MS, false, None),
             Some(NOW_MS + 59_000)
         );
-        assert_eq!(projection.refresh_time(NOW_MS, true), Some(NOW_MS + 1_000));
+        assert_eq!(
+            projection.refresh_time(NOW_MS, true, None),
+            Some(NOW_MS + 1_000)
+        );
         assert_eq!(details.row_data(0).unwrap().reset, "Resets in <1m");
-        projection.refresh_time(NOW_MS + 2_000, false);
+        projection.refresh_time(NOW_MS + 2_000, false, None);
         assert_eq!(details.row_data(0).unwrap().reset, "Resets in <1m");
-        projection.refresh_time(NOW_MS + 2_000, true);
+        projection.refresh_time(NOW_MS + 2_000, true, None);
         assert_eq!(
             details.row_data(0).unwrap().reset,
             "Reset due · awaiting update"
@@ -1083,12 +1283,12 @@ mod tests {
         let accounts = projection.accounts();
         let windows = accounts.row_data(0).unwrap().windows;
         let original_amounts = windows.row_data(0).unwrap().amounts;
-        let deadline = projection.refresh_time(NOW_MS, false).unwrap();
-        projection.refresh_time(deadline - 1, false);
+        let deadline = projection.refresh_time(NOW_MS, false, None).unwrap();
+        projection.refresh_time(deadline - 1, false, None);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 20m");
-        projection.refresh_time(deadline, false);
+        projection.refresh_time(deadline, false, None);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 19m");
-        projection.refresh_time(1_320_000, false);
+        projection.refresh_time(1_320_000, false, None);
         assert_eq!(
             windows.row_data(0).unwrap().reset,
             "Reset due · awaiting update"
@@ -1102,7 +1302,7 @@ mod tests {
                 .status
                 .contains("Observed 21m ago")
         );
-        projection.refresh_time(60_000, false);
+        projection.refresh_time(60_000, false, None);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 21m");
     }
 
@@ -1136,7 +1336,7 @@ mod tests {
                 .status
                 .contains("Provider age unknown")
         );
-        projection.refresh_time(NOW_MS + 1, false);
+        projection.refresh_time(NOW_MS + 1, false, None);
         let status = accounts.row_data(0).unwrap().status;
         assert!(status.contains("Observation age unknown"));
         assert!(status.contains("Provider data <1m old"));
@@ -1363,7 +1563,7 @@ mod tests {
         };
         let mut projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
         assert_eq!(projection.accounts().row_count(), 0);
-        assert!(projection.refresh_time(NOW_MS, false).is_none());
+        assert!(projection.refresh_time(NOW_MS, false, None).is_none());
         let warning = projection.requirements().row_data(0).unwrap();
         assert!(warning.source.contains("Launch one"));
         assert!(warning.message.contains("Reported version: unknown"));
@@ -1493,7 +1693,7 @@ mod tests {
                 .iter()
                 .all(|row| row.reset.is_empty() && !row.show_gauge)
         );
-        projection.refresh_time(NOW_MS + 30_000, false);
+        projection.refresh_time(NOW_MS + 30_000, false, None);
         assert_eq!(
             windows.row_data(0).unwrap().expiry,
             "Next expiry elapsed · awaiting update"
@@ -1537,14 +1737,14 @@ mod tests {
         assert!(windows.row_data(0).unwrap().expiry.is_empty());
         assert!(windows.row_data(1).unwrap().reset.is_empty());
         assert_eq!(windows.row_data(1).unwrap().expiry, "Next expiry in <1m");
-        projection.refresh_time(NOW_MS + 30_000, false);
+        projection.refresh_time(NOW_MS + 30_000, false, None);
         assert_eq!(windows.row_data(0).unwrap().reset, "Resets in 9m");
         assert_eq!(
             windows.row_data(1).unwrap().expiry,
             "Next expiry elapsed · awaiting update"
         );
         assert_eq!(windows.row_data(1).unwrap().amounts, "5 resets remaining");
-        projection.refresh_time(NOW_MS + 600_000, false);
+        projection.refresh_time(NOW_MS + 600_000, false, None);
         assert_eq!(
             windows.row_data(0).unwrap().reset,
             "Reset due · awaiting update"
@@ -1623,7 +1823,7 @@ mod tests {
             "Quantity observation age unknown"
         );
         assert_eq!(windows.row_data(5).unwrap().age, "Quantity observed 1m ago");
-        projection.refresh_time(now + 30_000, false);
+        projection.refresh_time(now + 30_000, false, None);
         assert_eq!(
             windows.row_data(0).unwrap().age,
             "Quantity observed 10m ago"

@@ -1,0 +1,68 @@
+import { Palette } from "std-widgets.slint";
+import { UsageGrid, UsageDetails, UsageAccountRow, UsageRequirementRow } from "../../ui/components/usage.slint";
+export { UsageAccountRow, UsageRequirementRow, UsageWindowRow, UsageLevel, UsageLimitState, UsageBrand } from "../../ui/components/usage.slint";
+import { Appearance, Theme } from "../../ui/components/theme.slint";
+export { Appearance }
+
+// The usage grid above a following page card, with its details overlay over
+// the whole window, as on the Workspaces page.
+export component UsageFixture inherits Window {
+    in property <bool> dark;
+    init => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    in property <[UsageAccountRow]> accounts;
+    in property <[UsageAccountRow]> details;
+    in property <[UsageRequirementRow]> requirements;
+    in property <string> notice;
+    in property <bool> cached;
+    in-out property <int> open: -1;
+    in-out property <bool> showing-sources;
+    out property <int> closed-index: -1;
+    out property <length> origin-x: grid.origin-x;
+    out property <length> origin-y: grid.origin-y;
+    out property <length> tile-width: grid.anchor-width;
+    out property <length> tile-height: grid.anchor-height;
+    out property <int> columns: grid.columns;
+    out property <length> next-card-y: card.absolute-position.y;
+    out property <length> panel-x: details.panel-x;
+    out property <length> panel-y: details.panel-y;
+    out property <length> panel-width: details.panel-width;
+    out property <length> panel-height: details.panel-height;
+    out property <float> openness: details.openness;
+    out property <color> card-face: Theme.card-face;
+    out property <color> backdrop: Theme.backdrop;
+    out property <color> green: Theme.green;
+    out property <color> amber: Theme.amber;
+    out property <color> error: Theme.error;
+    out property <color> muted: Theme.muted;
+    preferred-width: 393px;
+    preferred-height: 852px;
+    background: Theme.backdrop;
+
+    VerticalLayout {
+        alignment: start;
+        padding: 16px; padding-top: 70px; spacing: 13px;
+        grid := UsageGrid {
+            accounts: root.accounts;
+            requirements: root.requirements;
+            notice: root.notice;
+            cached: root.cached;
+            enabled: root.open < 0;
+            open <=> root.open;
+        }
+        card := Rectangle {
+            height: 120px; border-radius: Theme.card-radius; background: Theme.card-face;
+        }
+    }
+    details := UsageDetails {
+        width: root.width; height: root.height;
+        accounts: root.accounts;
+        details: root.details;
+        cached: root.cached;
+        open <=> root.open;
+        showing-sources <=> root.showing-sources;
+        anchor-x: grid.anchor-x; anchor-y: grid.anchor-y;
+        anchor-width: grid.anchor-width; anchor-height: grid.anchor-height;
+        closed(index) => { root.closed-index = index; grid.focus-tile(index); }
+    }
+}

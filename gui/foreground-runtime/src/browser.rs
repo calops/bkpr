@@ -65,7 +65,6 @@ struct WorkspaceVisit {
     expanded: ModelRc<bool>,
     scroll: f32,
     usage: Option<Rc<RefCell<UsageProjection>>>,
-    usage_expanded: bool,
 }
 
 impl WorkspaceVisit {
@@ -74,16 +73,15 @@ impl WorkspaceVisit {
             Some(previous) => previous.expansion_for(&panes),
             None => rows(std::iter::repeat_n(false, panes.workspaces.len())),
         };
-        let previous_usage = previous.filter(|visit| visit.panes.session == panes.session);
-        let usage = previous_usage.and_then(|visit| visit.usage.clone());
-        let usage_expanded = previous_usage.is_some_and(|visit| visit.usage_expanded);
+        let usage = previous
+            .filter(|visit| visit.panes.session == panes.session)
+            .and_then(|visit| visit.usage.clone());
         Self {
             overview: workspace_cards(&panes),
             panes: Arc::new(panes),
             expanded,
             scroll: previous.map_or(0.0, |visit| visit.scroll),
             usage,
-            usage_expanded,
         }
     }
 
@@ -1139,7 +1137,6 @@ impl PaneBrowser {
         let endpoint = c.endpoint.clone();
         self.view.set_catalog_sessions(c.row.sessions.clone());
         let previous = c.visit_index(id).and_then(|index| c.visits.remove(index));
-        let usage_expanded = previous.as_ref().is_some_and(|visit| visit.usage_expanded);
         let warm = previous.as_ref().map(|visit| {
             self.publish_overview(visit);
             self.view.set_workspace_scroll(visit.scroll);
@@ -1152,7 +1149,7 @@ impl PaneBrowser {
         let host = c.row.id.clone();
         borrowed.selected = Some(host.clone());
         drop(borrowed);
-        self.view.set_usage_expanded(usage_expanded);
+        self.view.set_usage_open(-1);
 
         self.view.set_locate_workspace("".into());
         let requested_cached = if warm.is_some() {
@@ -1390,20 +1387,13 @@ impl PaneBrowser {
                 .workspaces
                 .iter()
                 .any(|workspace| workspace.workspace_id == requested.as_str());
-        let usage_expanded = if c.cache_workspaces(panes) {
+        if c.cache_workspaces(panes) {
             let visit = c.visits.front().expect("new workspace visit");
             let panes = visit.panes.clone();
-            let expanded = visit.usage_expanded;
             c.select_panes(Some(panes));
             self.publish_overview(c.visits.front().expect("new workspace visit"));
-            Some(expanded)
-        } else {
-            None
-        };
-        drop(borrowed);
-        if let Some(expanded) = usage_expanded {
-            self.view.set_usage_expanded(expanded);
         }
+        drop(borrowed);
         self.view.set_catalog_status(if requested_exists {
             "".into()
         } else {
@@ -1431,10 +1421,11 @@ impl PaneBrowser {
         self.view.set_expanded_workspaces(Default::default());
         self.view.set_workspace_scroll(0.0);
         self.view.set_locate_workspace("".into());
+        self.view.set_usage_open(-1);
         self.view.set_usage_accounts(Default::default());
+        self.view.set_usage_details(Default::default());
         self.view.set_usage_requirements(Default::default());
         self.view.set_usage_notice("Usage unknown".into());
-        self.view.set_usage_expanded(false);
         self.view.set_usage_cached(true);
     }
 

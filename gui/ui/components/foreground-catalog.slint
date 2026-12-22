@@ -6,7 +6,7 @@ import { SessionCard, SessionFixture, SessionWorkspace } from "session-card.slin
 import { Theme } from "theme.slint";
 import { RouteCard } from "route-card.slint";
 import { WorkspaceCard, WorkspaceFixture } from "workspaces.slint";
-import { UsageCard, UsageAccountRow, UsageRequirementRow } from "usage-card.slint";
+import { UsageGrid, UsageDetails, UsageAccountRow, UsageRequirementRow } from "usage.slint";
 
 export enum CatalogRoute { sessions, manage, settings, opening-session, workspaces, pane }
 
@@ -70,12 +70,14 @@ export component ForegroundCatalog inherits Rectangle {
     in property <[UsageAccountRow]> usage-accounts;
     in property <[UsageAccountRow]> usage-details;
     in property <[UsageRequirementRow]> usage-requirements;
-    in-out property <bool> usage-expanded;
+    // The Summary tile whose quota details are open, or -1.
+    in-out property <int> usage-open: -1;
     in-out property <bool> usage-details-shown;
-    callback toggle-usage(bool);
     in property <string> usage-notice;
     in property <bool> usage-cached;
-    out property <bool> usage-in-viewport;
+    in property <float> usage-back-openness: -1;
+    out property <float> usage-openness: usage-details.normal-openness;
+    public function close-usage() { usage-details.close(); }
     in property <[SavedRemote]> saved-hosts;
     in property <[ConnectedRemote]> connected-hosts;
     in property <[RemoteConnection]> host-connections;
@@ -522,7 +524,7 @@ export component ForegroundCatalog inherits Rectangle {
         workspace-list := SceneScroll {
             x: (parent.width - self.width) / 2;
             width: min(parent.width, 574px); height: parent.height;
-            enabled: root.browsing && root.enabled && !root.workspace-form-open && !root.creating;
+            enabled: root.browsing && root.enabled && !root.workspace-form-open && !root.creating && root.usage-open < 0;
             background: Theme.backdrop; clip: true;
             body-height: workspaces.preferred-height;
             scroll-y <=> root.workspace-scroll;
@@ -538,18 +540,15 @@ export component ForegroundCatalog inherits Rectangle {
                 if root.showing-opening || ((root.workspace-back-openness >= 0 || root.browsing) && root.message != ""): Text {
                     text: root.message; color: Theme.secondary; font-size: 15px; wrap: word-wrap;
                 }
-                if !root.showing-opening: UsageCard {
+                usage-grid := UsageGrid {
+                    visible: !root.showing-opening;
+                    height: root.showing-opening ? 0px : self.preferred-height;
                     accounts: root.usage-accounts;
-                    details: root.usage-details;
                     requirements: root.usage-requirements;
                     notice: root.usage-notice;
                     cached: root.usage-cached;
                     enabled: workspace-list.enabled;
-                    expanded <=> root.usage-expanded;
-                    showing-details <=> root.usage-details-shown;
-                    toggled(expanded) => { root.toggle-usage(expanded); }
-                    in-viewport: workspace-list.intersects(self.absolute-position.y, self.height);
-                    viewport-visibility-changed(visible) => { root.usage-in-viewport = visible; }
+                    open <=> root.usage-open;
                     reveal(y, height) => { workspace-list.reveal(y, height); }
                 }
                 if !root.showing-opening && root.overview.workspaces.length == 0: Text {
@@ -597,6 +596,18 @@ export component ForegroundCatalog inherits Rectangle {
             y: new-workspace.y - self.height - 8px;
             width: min(390px, max(0px, workspace-list.width - 2 * root.gutter));
             message: root.catalog-status;
+        }
+        usage-details := UsageDetails {
+            width: parent.width; height: parent.height;
+            accounts: root.usage-accounts;
+            details: root.usage-details;
+            cached: root.usage-cached;
+            open <=> root.usage-open;
+            showing-sources <=> root.usage-details-shown;
+            anchor-x: usage-grid.anchor-x; anchor-y: usage-grid.anchor-y;
+            anchor-width: usage-grid.anchor-width; anchor-height: usage-grid.anchor-height;
+            back-openness: root.usage-back-openness;
+            closed(index) => { usage-grid.focus-tile(index); }
         }
     }
 }

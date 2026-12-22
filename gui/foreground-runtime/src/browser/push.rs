@@ -1552,7 +1552,7 @@ impl PaneBrowser {
                 .last_mut()
                 .expect("notification visit admitted")
         };
-        let usage_expanded = if let Some(index) = catalog.visit_index(&panes.session.session_id) {
+        if let Some(index) = catalog.visit_index(&panes.session.session_id) {
             let visit = catalog
                 .visits
                 .remove(index)
@@ -1560,20 +1560,15 @@ impl PaneBrowser {
             self.publish_overview(&visit);
             self.view.set_workspace_scroll(visit.scroll);
             catalog.select_panes(Some(visit.panes.clone()));
-            let expanded = visit.usage_expanded;
             catalog.visits.push_front(visit);
-            Some(expanded)
         } else {
             self.clear_overview();
-            None
-        };
+        }
         self.view.set_catalog_sessions(catalog.row.sessions.clone());
         remotes.selected = Some(host.into());
         drop(remotes);
         drop(connections);
-        if let Some(expanded) = usage_expanded {
-            self.view.set_usage_expanded(expanded);
-        }
+        self.view.set_usage_open(-1);
         self.publish_remotes();
         self.view.set_notification_notice("".into());
         self.show(Page::FindingPanes);

@@ -55,6 +55,11 @@ fn main() {
                 "ComposerFixture, DraftEdit, DraftFileRow",
             ),
             (
+                "usage-fixture.slint",
+                "usage-fixture.rs",
+                "UsageFixture, Appearance, UsageAccountRow, UsageRequirementRow, UsageWindowRow, UsageLevel, UsageLimitState, UsageBrand",
+            ),
+            (
                 "glass-fixture.slint",
                 "glass-fixture.rs",
                 "GlassFixture, Appearance",
