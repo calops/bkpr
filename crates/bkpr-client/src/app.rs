@@ -8406,9 +8406,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let previewing_inferred = app.colors.truecolor
                 && app.theme == ThemeId::Terminal
                 && app.committed_theme() != ThemeId::Terminal;
-            let observed_ansi = previewing_inferred
-                .then(|| crate::themes::observed_ansi(&app.colors))
-                .flatten();
+            let observed_ansi = if preset.is_none() {
+                crate::themes::observed_ansi(&app.colors)
+            } else {
+                None
+            };
             crate::appearance::update_region_theme(&mut popover_theme, ui_colors, Region::Panel);
             // One presentation lock; input and Coordinator callbacks run only after release.
             let mut tree = shared_tree.lock().unwrap();
@@ -9537,38 +9539,17 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         surfaces.push(surface);
                         continue;
                     }
-                    let palette = if let Some(preset) = preset {
-                        Some(bkpr_tui_framework::PaletteOverride {
-                            foreground: Some(preset.foreground),
-                            background: Some(preset.background),
-                            palette: &preset.ansi,
-                            preserve_ansi: 0,
-                        })
-                    } else if previewing_inferred {
-                        let excluded = app
-                            .views
-                            .get(id)
-                            .and_then(|view| view.metadata.color_overrides)
-                            .unwrap_or_default();
-                        Some(bkpr_tui_framework::PaletteOverride {
-                            foreground: if excluded.foreground {
-                                None
-                            } else {
-                                app.colors.foreground
-                            },
-                            background: if excluded.background {
-                                None
-                            } else {
-                                app.colors.background
-                            },
-                            palette: observed_ansi
-                                .as_ref()
-                                .map_or(&[][..], |ansi| ansi.as_slice()),
-                            preserve_ansi: excluded.ansi_mask,
-                        })
-                    } else {
-                        None
-                    };
+                    let overrides = app
+                        .views
+                        .get(id)
+                        .and_then(|view| view.metadata.color_overrides)
+                        .or_else(|| previewing_inferred.then(Default::default));
+                    let palette = crate::themes::pane_palette(
+                        preset,
+                        &app.colors,
+                        observed_ansi.as_ref(),
+                        overrides,
+                    );
                     if let Some(frame) = app.views.get(id).and_then(|v| v.frame.as_ref()) {
                         let surface = Surface {
                             palette,
@@ -9608,7 +9589,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             id: "ui:images:feedback",
                             rect,
                             frame: &feedback.surface.frame,
-                            palette,
+                            // Without a chosen palette, unknown host defaults keep native ink.
+                            palette: palette.filter(|_| preset.is_some() || previewing_inferred),
                             content: SurfaceContent::Annotation(Rect {
                                 x: 0,
                                 y: 0,

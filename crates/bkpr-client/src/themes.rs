@@ -1,5 +1,6 @@
 //! Instance-local palettes for Bkpr chrome and native pane presentation.
-use bkpr_tui_framework::ColorProbe;
+use bkpr_protocol::PaneColorOverrides;
+use bkpr_tui_framework::{ColorProbe, PaletteOverride};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(usize)]
@@ -67,6 +68,37 @@ pub(crate) fn observed_ansi(probe: &ColorProbe) -> Option<[[u8; 3]; 16]> {
         *rgb = *probe.palette.get(&index)?;
     }
     Some(ansi)
+}
+
+/// Colors this client draws a pane's virtual defaults with.
+///
+/// The canonical scene carries whichever defaults the last size owner published,
+/// or none at all. Only a size owner may publish, so a passive or newly attached
+/// view must resolve defaults from its own host instead of waiting for a lease.
+/// A preset replaces every default and ANSI16 color. Otherwise `overrides`, the
+/// colors the application detectably set itself, stay canonical; `None` means they
+/// are unknown and the scene is left untouched.
+pub(crate) fn pane_palette<'a>(
+    preset: Option<&'a Preset>,
+    host: &ColorProbe,
+    ansi: Option<&'a [[u8; 3]; 16]>,
+    overrides: Option<PaneColorOverrides>,
+) -> Option<PaletteOverride<'a>> {
+    if let Some(preset) = preset {
+        return Some(PaletteOverride {
+            foreground: Some(preset.foreground),
+            background: Some(preset.background),
+            palette: &preset.ansi,
+            preserve_ansi: 0,
+        });
+    }
+    let overrides = overrides?;
+    Some(PaletteOverride {
+        foreground: host.foreground.filter(|_| !overrides.foreground),
+        background: host.background.filter(|_| !overrides.background),
+        palette: ansi.map_or(&[], |ansi| ansi.as_slice()),
+        preserve_ansi: overrides.ansi_mask,
+    })
 }
 
 /// Effective input to the existing appearance policy, not new host evidence.
@@ -354,6 +386,32 @@ mod tests {
         assert!(!palette.probe().palette.contains_key(&200));
         palette.update(&observed, ThemeId::Terminal);
         assert_probe_eq(palette.probe(), &observed);
+    }
+
+    #[test]
+    fn panes_use_this_hosts_defaults_except_colors_the_application_set() {
+        let host = host();
+        let ansi = [[1, 2, 3]; 16];
+        let project = |overrides| pane_palette(None, &host, Some(&ansi), overrides);
+
+        let passive = project(Some(PaneColorOverrides::default())).unwrap();
+        assert_eq!(passive.foreground, host.foreground);
+        assert_eq!(passive.background, host.background);
+        assert_eq!((passive.palette, passive.preserve_ansi), (&ansi[..], 0));
+
+        let application = project(Some(PaneColorOverrides {
+            foreground: false,
+            background: true,
+            ansi_mask: 1 << 4,
+        }))
+        .unwrap();
+        assert_eq!(application.foreground, host.foreground);
+        assert_eq!(application.background, None);
+        assert_eq!(application.preserve_ansi, 1 << 4);
+
+        assert!(project(None).is_none(), "unknown application colors");
+        let preset = pane_palette(Some(&MOCHA), &host, None, None).unwrap();
+        assert_eq!(preset.background, Some(MOCHA.background));
     }
 
     #[test]

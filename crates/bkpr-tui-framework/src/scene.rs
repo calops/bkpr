@@ -187,7 +187,8 @@ pub enum SurfaceContent<'a> {
     OptionalGraphics,
 }
 /// View-local default and indexed colors, leaving explicit RGB colors unchanged.
-/// Missing palette entries fall back to the canonical frame palette.
+/// Missing palette entries fall back to the canonical frame palette. Defaults equal
+/// to the host's observed defaults keep its native encoding.
 #[derive(Clone, Copy, Debug)]
 pub struct PaletteOverride<'a> {
     /// Replacement default foreground, or `None` to retain the frame color.
@@ -826,11 +827,17 @@ pub fn clear(frame: &mut Frame, rect: Rect) {
         }
     }
 }
+/// Surface colors the host already shows natively, prepared once per surface.
+struct NativeColors {
+    foreground: bool,
+    background: bool,
+    palette: [bool; 16],
+}
 fn effective_style(
     style: &Style,
     frame: &Frame,
     palette: PaletteOverride<'_>,
-    native_palette: &[bool; 16],
+    native: &NativeColors,
     native_background: Option<[u8; 3]>,
 ) -> Style {
     let entry = |index| palette.entry(frame, index).copied();
@@ -861,7 +868,8 @@ fn effective_style(
     let projected_source = |source| match source {
         ColorSource::Palette(index) => match entry(usize::from(index)) {
             Some(rgb)
-                if !native_palette
+                if !native
+                    .palette
                     .get(usize::from(index))
                     .copied()
                     .unwrap_or(false) =>
@@ -873,15 +881,22 @@ fn effective_style(
         _ => source,
     };
     // Unknown host defaults intentionally remain native for canonical frames.
-    // An explicit view override must instead take effect even without a probe.
+    // An explicit view override must instead take effect even without a probe,
+    // unless it names the host's own default, which stays native.
     result.foreground_source =
-        if palette.foreground.is_some() && style.foreground_source == ColorSource::Default {
+        if palette.foreground.is_some()
+            && !native.foreground
+            && style.foreground_source == ColorSource::Default
+        {
             ColorSource::Rgb(result.foreground)
         } else {
             projected_source(style.foreground_source)
         };
     result.background_source =
-        if palette.background.is_some() && style.background_source == ColorSource::Default {
+        if palette.background.is_some()
+            && !native.background
+            && style.background_source == ColorSource::Default
+        {
             ColorSource::Rgb(result.background)
         } else {
             projected_source(style.background_source)
@@ -986,12 +1001,16 @@ fn compose_cells(
         palette: &[],
         preserve_ansi: 0,
     });
-    // Prepare host/virtual palette equality once per surface, not per cell.
-    let native_palette = std::array::from_fn(|index| {
-        palette
-            .entry(surface.frame, index)
-            .is_some_and(|rgb| host.palette.get(&index) == Some(rgb))
-    });
+    // Prepare host/virtual color equality once per surface, not per cell.
+    let native = NativeColors {
+        foreground: palette.foreground == host.foreground,
+        background: palette.background == host.background,
+        palette: std::array::from_fn(|index| {
+            palette
+                .entry(surface.frame, index)
+                .is_some_and(|rgb| host.palette.get(&index) == Some(rgb))
+        }),
+    };
     // Kitty draws below-background images only through cells left on the
     // physical default background, so such panes cannot carry a card color.
     let native_background = (matches!(surface.content, SurfaceContent::All | SurfaceContent::AdaptivePopup { .. })
@@ -1011,7 +1030,7 @@ fn compose_cells(
         &blank.style,
         surface.frame,
         palette,
-        &native_palette,
+        &native,
         native_background,
     );
     blank_style.faint |= surface.faint;
@@ -1064,7 +1083,7 @@ fn compose_cells(
                             &cell.style,
                             surface.frame,
                             palette,
-                            &native_palette,
+                            &native,
                             native_background,
                         );
                         style.faint |= surface.faint;
@@ -2705,7 +2724,11 @@ mod scene_tests {
                 palette: &[],
                 preserve_ansi: 0,
             },
-            &[false; 16],
+            &NativeColors {
+                foreground: false,
+                background: false,
+                palette: [false; 16],
+            },
             None,
         )
     }
@@ -5671,6 +5694,67 @@ mod scene_tests {
             .enumerate()
         {
             assert_eq!(frame.rows[0].cells[index * 2].style.background, rgb);
+        }
+    }
+
+    #[test]
+    fn host_default_overrides_paint_unseeded_panes_natively_on_the_first_frame() {
+        let size = Size { cols: 6, rows: 1, cell_width: 8, cell_height: 16 };
+        let mut native = bkpr_terminal_engine::Terminal::new(size).unwrap();
+        native.feed(b"A\x1b[48;2;119;136;153mB").unwrap();
+        let frame = native.snapshot().unwrap();
+        assert_eq!(frame.background, [0; 3], "no size owner has seeded defaults");
+        for (foreground, background) in [([205, 214, 244], [30, 30, 46]), ([7, 54, 66], [253, 246, 227])] {
+            let host = ColorProbe {
+                truecolor: true,
+                foreground: Some(foreground),
+                background: Some(background),
+                ..ColorProbe::default()
+            };
+            let scene = Scene {
+                size,
+                surfaces: vec![Surface {
+                    id: "pane",
+                    rect: Rect { x: 0, y: 0, width: 6, height: 1 },
+                    frame: &frame,
+                    palette: Some(PaletteOverride {
+                        foreground: host.foreground,
+                        background: host.background,
+                        palette: &[],
+                        preserve_ansi: 0,
+                    }),
+                    content: SurfaceContent::All,
+                    selection: &[],
+                    search: &[],
+                    focused: false,
+                    faint: false,
+                }],
+            };
+            for matte in [None, Some([8, 9, 10])] {
+                let mut physical = bkpr_terminal_engine::Terminal::new(size).unwrap();
+                physical
+                    .set_theme_colors(Some(foreground), Some(background), None, None,
+                        |_| Ok::<_, bkpr_terminal_engine::Error>(()))
+                    .unwrap();
+                let mut terminal = terminal();
+                let mut bytes = Vec::new();
+                terminal
+                    .set_background(&mut bytes, matte.map(|matte| TerminalBackground { original: background, matte }))
+                    .unwrap();
+                Renderer::default().render(&mut bytes, &scene, &host, &mut terminal).unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&bytes).contains("\x1b[49m"),
+                    matte.is_none(),
+                    "host defaults stay native unless a matte replaces them"
+                );
+                physical.feed(&bytes).unwrap();
+                let shown = physical.snapshot().unwrap();
+                for (index, cell) in shown.rows[0].cells.iter().enumerate() {
+                    let expected = if index == 1 { [119, 136, 153] } else { background };
+                    assert_eq!(cell.style.background, expected, "cell {index}, matte {matte:?}");
+                    assert_eq!(cell.style.foreground, foreground);
+                }
+            }
         }
     }
 
