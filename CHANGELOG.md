@@ -1,3 +1,9 @@
+## [0.22.0](https://github.com/calops/bkpr/compare/v0.21.1...v0.22.0) (2026-12-22)
+
+### Features
+
+* **mobile:** show provider usage as a tile grid with anchored quota details ([#322](https://github.com/calops/bkpr/issues/322)) ([0d2b0eb](https://github.com/calops/bkpr/commit/0d2b0eb542bba762ec96c9f8d47c6a0569b8c4bd)), closes [#321](https://github.com/calops/bkpr/issues/321)
+
 ## [0.21.1](https://github.com/calops/bkpr/compare/v0.21.0...v0.21.1) (2026-12-21)
 
 ### Bug Fixes
