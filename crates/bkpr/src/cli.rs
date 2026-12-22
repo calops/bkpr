@@ -184,7 +184,12 @@ pub fn command() -> Command {
                 .about("Administer the local host daemon without opening sessions")
                 .subcommand_required(true)
                 .subcommand(Command::new("info").about("Inspect the current host daemon"))
-                .subcommand(Command::new("stop").about("Stop this host daemon and all its sessions")),
+                .subcommand(Command::new("stop").about("Stop this host daemon and all its sessions"))
+                .subcommand(
+                    Command::new("restart")
+                        .about("Restart the host daemon with the current bkprd and reopen its running sessions")
+                        .arg(shell()),
+                ),
         )
         .subcommand(
             Command::new("context")
@@ -396,6 +401,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ArgMatches> {
         self::command().try_get_matches_from(args)?
     };
     let name = matches.subcommand_name().unwrap_or("tui");
+    let restart = matches
+        .subcommand_matches("daemon")
+        .is_some_and(|daemon| daemon.subcommand_name() == Some("restart"));
     if matches!(name, "daemon" | "keys" | "completions") {
         let forbidden = [
             "session",
@@ -421,7 +429,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ArgMatches> {
         {
             bail!("{name} does not accept daemon target options");
         }
-        if name == "daemon" && matches.contains_id("state-root") {
+        if restart {
+            if matches.contains_id("socket") != matches.contains_id("state-root") {
+                bail!(
+                    "daemon restart selects a private namespace with both --socket and --state-root"
+                );
+            }
+        } else if name == "daemon" && matches.contains_id("state-root") {
             bail!("daemon administration selects only a host --socket, not --state-root");
         }
     }
@@ -459,12 +473,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ArgMatches> {
         if matches.get_flag("detach-others") && name != "remote" {
             bail!("--detach-others is only valid for an attachment");
         }
-        if matches.get_many::<OsString>("shell").is_some() {
-            bail!("shell arguments are only valid for a TUI attachment");
-        }
-        for option in ["cwd", "home", "bkprd"] {
-            if matches.contains_id(option) {
-                bail!("--{option} is only valid for a TUI attachment");
+        // A restart reopens sessions with the same current pane configuration as the TUI.
+        if !restart {
+            if matches.get_many::<OsString>("shell").is_some() {
+                bail!("shell arguments are only valid for a TUI attachment");
+            }
+            for option in ["cwd", "home", "bkprd"] {
+                if matches.contains_id(option) {
+                    bail!("--{option} is only valid for a TUI attachment");
+                }
             }
         }
         if matches.get_flag("read-only") || matches.contains_id("clipboard") {
@@ -572,7 +589,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ArgMatches> {
 }
 
 pub fn shell_arguments(matches: &ArgMatches) -> Result<Option<Vec<String>>> {
-    let source = matches.subcommand_matches("tui").unwrap_or(matches);
+    let source = matches
+        .subcommand_matches("tui")
+        .or_else(|| {
+            matches
+                .subcommand_matches("daemon")
+                .and_then(|daemon| daemon.subcommand_matches("restart"))
+        })
+        .unwrap_or(matches);
     source
         .get_many::<OsString>("shell")
         .map(|values| {
@@ -637,6 +661,33 @@ mod tests {
             assert!(parse(args(&["bkpr", "-s", "session", "daemon", action])).is_err());
             assert!(parse(args(&["bkpr", "daemon", action, "--forward-agent"])).is_err());
             assert!(parse(args(&["bkpr", "daemon", action, "--read-only"])).is_err());
+        }
+        let restart = |extra: &[&str]| {
+            let mut values = vec!["bkpr", "daemon", "restart"];
+            values.extend_from_slice(extra);
+            parse(args(&values))
+        };
+        assert!(restart(&[]).is_ok());
+        assert!(restart(&["--socket", "/tmp/p/d", "--state-root", "/tmp/p/state"]).is_ok());
+        assert!(restart(&["--bkprd", "/opt/bkprd", "--cwd", "/tmp", "--home", "/tmp"]).is_ok());
+        let parsed = restart(&["--", "/bin/sh", "-l"]).unwrap();
+        assert_eq!(
+            shell_arguments(&parsed).unwrap().unwrap(),
+            ["/bin/sh", "-l"]
+        );
+        for partial in [
+            &["--socket", "/tmp/p/d"][..],
+            &["--state-root", "/tmp/p/state"],
+        ] {
+            assert!(restart(partial).is_err());
+        }
+        for option in [
+            &["-s", "x"][..],
+            &["--pane", "x"],
+            &["--read-only"],
+            &["-d"],
+        ] {
+            assert!(restart(option).is_err());
         }
         for action in ["keys", "completions"] {
             let mut values = vec!["bkpr", action];

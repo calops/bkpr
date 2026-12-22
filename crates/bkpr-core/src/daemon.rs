@@ -120,7 +120,7 @@ impl HostDaemon {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(config.state_root.join("host.lock"))?;
+            .open(config.state_root.join(bkpr_protocol::HOST_LEASE_FILE))?;
         registry::check_file(&lease)?;
         ensure!(
             std::os::unix::fs::MetadataExt::nlink(&lease.metadata()?) == 1,

@@ -5,6 +5,16 @@ use serde::{Deserialize, Serialize};
 /// Session name selected when the caller supplies no explicit name.
 pub const DEFAULT_SESSION_NAME: &str = "bkpr";
 
+/// Host lease file, relative to the host state root; held exclusively by the live host.
+pub const HOST_LEASE_FILE: &str = "host.lock";
+
+/// Pending `bkpr daemon restart` intent, relative to the host state root.
+///
+/// Only the restart command reads it. A host started without the matching
+/// restart flag discards it after acquiring the host lease, so an ordinary cold
+/// start never revives an interrupted restart's session set.
+pub const RESTART_INTENT_FILE: &str = "restart-intent.json";
+
 /// Validate an exact UTF-8 session name without interpreting it as a path.
 ///
 /// Returns an error for an empty name or any control character.
