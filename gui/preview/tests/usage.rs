@@ -50,10 +50,40 @@ impl Harness {
     fn step(&mut self, frames: usize) {
         for _ in 0..frames {
             self.runtime.advance(16);
-            self.runtime.surface.draw_if_needed(|renderer| {
-                let _ = renderer.render(&mut self.pixels, self.width as usize);
-            });
+            self.draw();
         }
+    }
+
+    fn draw(&mut self) {
+        self.runtime.surface.draw_if_needed(|renderer| {
+            let _ = renderer.render(&mut self.pixels, self.width as usize);
+        });
+    }
+
+    /// How much of the page the details' face and its shadow cover, without advancing the motion.
+    ///
+    /// Swapping a black page for a white one shows how much of it comes through. The same
+    /// measurement beside the panel cancels the frosting over the whole page.
+    fn panel_coverage(&mut self) -> f32 {
+        let f = &self.fixture;
+        // The panel's empty left padding, and the page's bottom corner clear of the panel.
+        let inside = (
+            f.get_panel_x() + 5.0,
+            f.get_panel_y() + f.get_panel_height() / 2.0,
+        );
+        let beside = (5.0, self.height as f32 - 5.0);
+        assert!(beside.1 > f.get_panel_y() + f.get_panel_height() + 40.0);
+        let [black, white] = [0, 255].map(|level| {
+            self.fixture
+                .set_underlay(Color::from_rgb_u8(level, level, level));
+            self.draw();
+            [inside, beside].map(|(x, y)| f32::from(self.pixel(x, y).g))
+        });
+        self.fixture.set_underlay(Color::default());
+        self.draw();
+        let through = [0, 1].map(|probe| white[probe] - black[probe]);
+        assert!(through[1] > 20.0, "the page beside the panel is visible");
+        1.0 - through[0] / through[1]
     }
 
     fn click(&mut self, x: f32, y: f32) {
@@ -466,46 +496,41 @@ fn the_grid_starts_without_a_title() {
 
 /// The panel's face joins and leaves gradually whichever way the motion is driven.
 fn the_details_face_fades_with_the_motion() {
+    let follows = |harness: &mut Harness, motion: &str| {
+        let (openness, coverage) = (harness.fixture.get_openness(), harness.panel_coverage());
+        // The face alone covers `openness`. Its translucent shadow, drawn under it, adds less
+        // than a second layer of the same opacity would.
+        let bounds = openness - 0.02..=1.0 - (1.0 - openness).powi(2) + 0.02;
+        assert!(
+            bounds.contains(&coverage),
+            "{motion}: panel covers {coverage} at openness {openness}"
+        );
+    };
     for dark in [false, true] {
         let theme = if dark { "dark" } else { "light" };
         let mut harness = Harness::new(393, 852, dark);
-        let face = harness.fixture.get_card_face();
-        let face = [face.red(), face.green(), face.blue()].map(i32::from);
-        // How far the empty strip along the panel's lower edge still is from the solid face.
-        let distance = |harness: &Harness| {
-            let f = &harness.fixture;
-            let pixel = harness.pixel(
-                f.get_panel_x() + f.get_panel_width() / 2.0,
-                f.get_panel_y() + f.get_panel_height() - 4.0,
-            );
-            [pixel.r, pixel.g, pixel.b]
-                .into_iter()
-                .zip(face)
-                .map(|(channel, face)| (i32::from(channel) - face).abs())
-                .sum::<i32>()
-        };
         for (direction, open) in [("open", 1), ("close", -1)] {
             harness.fixture.set_open(open);
             let mut partial = 0;
             for frame in 0..40 {
                 harness.step(1);
                 let openness = harness.fixture.get_openness();
-                if openness > 0.05 && openness < 0.8 {
+                if openness > 0.1 && openness < 0.9 {
                     partial += 1;
-                    assert!(distance(&harness) > 0, "{direction} snapped at {openness}");
                     harness.dump(&format!("motion-{theme}-{direction}-{frame:02}"));
+                    follows(&mut harness, direction);
                 }
             }
             assert!(partial > 2, "{direction} motion was sampled");
         }
         harness.fixture.set_open(1);
         harness.settle();
-        assert_eq!(distance(&harness), 0, "fully open is solid");
+        follows(&mut harness, "fully open");
         for openness in [0.75, 0.5, 0.25] {
             harness.fixture.set_back_openness(openness);
             harness.step(1);
-            assert!(distance(&harness) > 0, "Back snapped at {openness}");
             harness.dump(&format!("motion-{theme}-back-{openness}"));
+            follows(&mut harness, "Back");
         }
     }
 }

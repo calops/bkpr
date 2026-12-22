@@ -19,6 +19,8 @@ export component UsageFixture inherits Window {
     in-out property <int> open: -1;
     in-out property <bool> showing-sources;
     in property <float> back-openness: -1;
+    // Covers the page under the details with a known color.
+    in property <color> underlay: transparent;
     out property <int> closed-index: -1;
     out property <length> origin-x: grid.origin-x;
     out property <length> origin-y: grid.origin-y;
@@ -57,6 +59,7 @@ export component UsageFixture inherits Window {
             height: 120px; border-radius: Theme.card-radius; background: Theme.card-face;
         }
     }
+    Rectangle { background: root.underlay; }
     details := UsageDetails {
         width: root.width; height: root.height;
         accounts: root.accounts;
