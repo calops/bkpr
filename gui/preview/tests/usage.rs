@@ -50,10 +50,40 @@ impl Harness {
     fn step(&mut self, frames: usize) {
         for _ in 0..frames {
             self.runtime.advance(16);
-            self.runtime.surface.draw_if_needed(|renderer| {
-                let _ = renderer.render(&mut self.pixels, self.width as usize);
-            });
+            self.draw();
         }
+    }
+
+    fn draw(&mut self) {
+        self.runtime.surface.draw_if_needed(|renderer| {
+            let _ = renderer.render(&mut self.pixels, self.width as usize);
+        });
+    }
+
+    /// How much of the page the details' face and its shadow cover, without advancing the motion.
+    ///
+    /// Swapping a black page for a white one shows how much of it comes through. The same
+    /// measurement beside the panel cancels the frosting over the whole page.
+    fn panel_coverage(&mut self) -> f32 {
+        let f = &self.fixture;
+        // The panel's empty left padding, and the page's bottom corner clear of the panel.
+        let inside = (
+            f.get_panel_x() + 5.0,
+            f.get_panel_y() + f.get_panel_height() / 2.0,
+        );
+        let beside = (5.0, self.height as f32 - 5.0);
+        assert!(beside.1 > f.get_panel_y() + f.get_panel_height() + 40.0);
+        let [black, white] = [0, 255].map(|level| {
+            self.fixture
+                .set_underlay(Color::from_rgb_u8(level, level, level));
+            self.draw();
+            [inside, beside].map(|(x, y)| f32::from(self.pixel(x, y).g))
+        });
+        self.fixture.set_underlay(Color::default());
+        self.draw();
+        let through = [0, 1].map(|probe| white[probe] - black[probe]);
+        assert!(through[1] > 20.0, "the page beside the panel is visible");
+        1.0 - through[0] / through[1]
     }
 
     fn click(&mut self, x: f32, y: f32) {
@@ -155,7 +185,7 @@ fn window(
 
 fn tile(
     provider: &str,
-    brand: UsageBrand,
+    brand: Brand,
     account: &str,
     accent: i32,
     windows: Vec<UsageWindowRow>,
@@ -184,7 +214,7 @@ fn tiles() -> Vec<UsageAccountRow> {
             sources_count: 2,
             ..tile(
                 "OpenAI",
-                UsageBrand::Openai,
+                Brand::Openai,
                 "",
                 -1,
                 vec![
@@ -202,18 +232,18 @@ fn tiles() -> Vec<UsageAccountRow> {
         },
         tile(
             "Anthropic",
-            UsageBrand::Anthropic,
+            Brand::Claude,
             "Personal",
             0,
             vec![window("Sonnet weekly", Some(0.24), Normal, Unknown)],
         ),
         UsageAccountRow {
             status: "Unavailable: Native harness has not reported limits · Live source".into(),
-            ..tile("Anthropic", UsageBrand::Anthropic, "Work", 1, Vec::new())
+            ..tile("Anthropic", Brand::Claude, "Work", 1, Vec::new())
         },
         tile(
             "Gemini",
-            UsageBrand::Generic,
+            Brand::None,
             "",
             -1,
             vec![
@@ -228,10 +258,21 @@ fn tiles() -> Vec<UsageAccountRow> {
         ),
         tile(
             "Zed",
-            UsageBrand::Generic,
+            Brand::None,
             "",
             -1,
             vec![window("Monthly", Some(0.55), Normal, Unknown)],
+        ),
+        tile(
+            "OpenCode Go",
+            Brand::Opencode,
+            "",
+            -1,
+            vec![
+                window("rolling", Some(0.34), Normal, NotLimited),
+                window("weekly", Some(0.62), Warning, NotLimited),
+                window("monthly", Some(0.12), Normal, NotLimited),
+            ],
         ),
     ]
 }
@@ -435,6 +476,65 @@ fn details_are_opaque_and_glass_off_hides_the_page_behind_them() {
     }
 }
 
+fn opencode_keeps_its_own_colors_and_dims_when_cached() {
+    for (dark, ink) in [
+        (false, Color::from_rgb_u8(0x1f, 0x1f, 0x1f)),
+        (true, Color::from_rgb_u8(0xee, 0xee, 0xee)),
+    ] {
+        let mut harness = Harness::new(393, 852, dark);
+        assert!(harness.tile_has(5, ink), "official mark, dark: {dark}");
+        harness.fixture.set_cached(true);
+        harness.settle();
+        assert!(!harness.tile_has(5, ink), "cached mark is dimmed");
+    }
+}
+
+fn the_grid_starts_without_a_title() {
+    let harness = Harness::new(393, 852, false);
+    assert_eq!(harness.fixture.get_origin_y(), 70.0, "the page's own inset");
+}
+
+/// The panel's face joins and leaves gradually whichever way the motion is driven.
+fn the_details_face_fades_with_the_motion() {
+    let follows = |harness: &mut Harness, motion: &str| {
+        let (openness, coverage) = (harness.fixture.get_openness(), harness.panel_coverage());
+        // The face alone covers `openness`. Its translucent shadow, drawn under it, adds less
+        // than a second layer of the same opacity would.
+        let bounds = openness - 0.02..=1.0 - (1.0 - openness).powi(2) + 0.02;
+        assert!(
+            bounds.contains(&coverage),
+            "{motion}: panel covers {coverage} at openness {openness}"
+        );
+    };
+    for dark in [false, true] {
+        let theme = if dark { "dark" } else { "light" };
+        let mut harness = Harness::new(393, 852, dark);
+        for (direction, open) in [("open", 1), ("close", -1)] {
+            harness.fixture.set_open(open);
+            let mut partial = 0;
+            for frame in 0..40 {
+                harness.step(1);
+                let openness = harness.fixture.get_openness();
+                if openness > 0.1 && openness < 0.9 {
+                    partial += 1;
+                    harness.dump(&format!("motion-{theme}-{direction}-{frame:02}"));
+                    follows(&mut harness, direction);
+                }
+            }
+            assert!(partial > 2, "{direction} motion was sampled");
+        }
+        harness.fixture.set_open(1);
+        harness.settle();
+        follows(&mut harness, "fully open");
+        for openness in [0.75, 0.5, 0.25] {
+            harness.fixture.set_back_openness(openness);
+            harness.step(1);
+            harness.dump(&format!("motion-{theme}-back-{openness}"));
+            follows(&mut harness, "Back");
+        }
+    }
+}
+
 // Slint's platform belongs to one thread, so the scenarios share one test.
 #[test]
 fn usage_grid_and_details() {
@@ -444,5 +544,8 @@ fn usage_grid_and_details() {
     outside_taps_and_the_close_button_dismiss_without_opening_another_tile();
     reopening_resets_the_original_observation_view();
     bars_use_severity_ink_and_unknown_or_unavailable_quotas_show_none();
+    opencode_keeps_its_own_colors_and_dims_when_cached();
+    the_grid_starts_without_a_title();
+    the_details_face_fades_with_the_motion();
     details_are_opaque_and_glass_off_hides_the_page_behind_them();
 }

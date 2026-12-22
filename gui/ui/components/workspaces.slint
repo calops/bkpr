@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { Brand, BrandMark } from "brand.slint";
 import { ActionSurface, Caps, CardDivider, CardReveal, Panel, PillButton } from "controls.slint";
 
 export enum Harness { codex, claude, shell, unknown, omp, agy, opencode, cursor, copilot, aider, cline, goose, pi }
@@ -71,15 +72,14 @@ export global PaneStyle {
     }
 }
 
-export component HarnessMark inherits Image {
+export component HarnessMark inherits BrandMark {
     in property <Harness> harness;
-    source: root.harness == Harness.shell ? @image-url("../icons/terminal.svg")
-        : root.harness == Harness.claude ? @image-url("../icons/claude.svg")
-        : root.harness == Harness.codex ? @image-url("../icons/openai.svg")
-        : root.harness == Harness.omp || root.harness == Harness.pi ? @image-url("../icons/pi.svg")
-        : @image-url("../../../crates/bkpr-client/assets/bee.svg");
-    colorize: Theme.secondary;
-    accessible-role: none;
+    brand: root.harness == Harness.shell ? Brand.terminal
+        : root.harness == Harness.claude ? Brand.claude
+        : root.harness == Harness.codex ? Brand.openai
+        : root.harness == Harness.opencode ? Brand.opencode
+        : root.harness == Harness.omp || root.harness == Harness.pi ? Brand.pi
+        : Brand.bkpr;
 }
 
 component PaneMark inherits Rectangle {
@@ -88,12 +88,11 @@ component PaneMark inherits Rectangle {
     in property <length> size: 15px;
     width: root.size;
     min-height: root.size;
-    if root.shell: HarnessMark { harness: Harness.shell; width: root.size; height: root.size; colorize: root.tint; }
-    if !root.shell: Image {
+    if root.shell: HarnessMark { harness: Harness.shell; width: root.size; height: root.size; ink: root.tint; }
+    if !root.shell: BrandMark {
         y: (parent.height - self.height) / 2;
         width: root.size; height: root.size;
-        source: @image-url("../../../crates/bkpr-client/assets/bee.svg");
-        colorize: root.tint;
+        brand: Brand.bkpr; ink: root.tint;
     }
 }
 

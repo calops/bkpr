@@ -183,22 +183,23 @@ def main():
                 left = x + width
                 crop = window.command('magick', args.out / f'{label}.png', '-crop',
                     f'{geometry["size"][0] - left - 10}x{height + 8}+{left}+{max(0, y - 4)}',
-                    '-resize', '400%', 'png:-',
+                    '-resize', '400%', '-bordercolor', 'white', '-border', '40', 'png:-',
                     deadline=time.monotonic() + 10).stdout
                 data = ['--tessdata-dir', os.environ['TESSDATA_PREFIX']] if os.environ.get('TESSDATA_PREFIX') else []
-                text = subprocess.run([tools['tesseract'], 'stdin', 'stdout', *data, '-l', 'eng', '--psm', '7',
+                text = subprocess.run([tools['tesseract'], 'stdin', 'stdout', *data, '-l', 'eng', '--psm', '13',
                     '-c', 'tessedit_char_whitelist=0123456789mago '],
                     input=crop, capture_output=True, env=client_env, check=True, timeout=10).stdout.decode()
                 require(''.join(text.split()) == f'{minutes}mago', f'Quantity age changed: {text}')
                 return {**observed, 'age_minutes': minutes}
 
-            def open_tile(label, present=()):
-                # Tiles carry no text: open the first one just below the grid heading, once no
-                # refresh notice sits between them.
-                heading = window.observe_label(ui, identifier, 'PROVIDER USAGE', f'{label}-grid',
-                    time.monotonic() + 30, present=present, absent=('Cached observations',))
+            def open_tile(label):
+                # Tiles carry no text: open the first one just below the page title, once no
+                # notice or version warning is left from before the observation.
+                heading = window.observe_label(ui, identifier, 'push-source', f'{label}-grid',
+                    time.monotonic() + 30,
+                    absent=('Cached observations', 'No usage reported', 'Usage requires', 'Manage sessions'))
                 x, y, _, height = heading['text_bounds']
-                window.command('xdotool', 'mousemove', '--window', identifier, x + 30, y + height + 36,
+                window.command('xdotool', 'mousemove', '--window', identifier, x + 30, y + height // 2 + 61,
                                'click', 1, deadline=time.monotonic() + 10)
                 return heading
 
@@ -214,7 +215,7 @@ def main():
             current = next(candidate for candidate in supported['sources'] if candidate['launch_id'] == source['launch_id'])
             require(len(current['report']['accounts'][0]['observation']['windows']) == 3,
                     'Backend lost an independently reported window')
-            proof['collapsed'] = open_tile('collapsed-usage', present=('Usage requires',))
+            proof['collapsed'] = open_tile('collapsed-usage')
             proof['live'] = window.observe_label(ui, identifier, '34% used', 'live-usage', time.monotonic() + 30,
                 present=('Fixture Provider', 'Five hour', 'Weekly',
                          'Applies only to coding models', 'code-large and code-small'),
@@ -230,7 +231,7 @@ def main():
             peer_cwd.mkdir(mode=0o700)
             peer_fifo = peer_cwd / 'commands'
             os.mkfifo(peer_fifo, 0o600)
-            peer_report = report(1, 0.19)
+            peer_report = report(1, 0.28)
             peer_account = peer_report['accounts'][0]
             peer_windows = peer_account['observation']['windows']
             peer_account['observation']['windows'] = peer_windows[:1]
@@ -250,11 +251,11 @@ def main():
             require(len(summary['reports']) == 2 and len(section['details']) == 2,
                     'Two live originals did not contribute to one account Summary')
             proof['curated_summary'] = window.observe_label(ui, identifier, '2 agents', 'curated-summary',
-                time.monotonic() + 20, present=('61% used',), absent=('19% used',))
+                time.monotonic() + 20, present=('61% used',), absent=('28% used',))
             window.click_label(ui, identifier, 'original observations', 'switch-details', time.monotonic() + 20)
             initial_launch = pair['sources'][section['details'][0]['reports'][0][0]]['launch_id']
-            first_amount = '19% used' if initial_launch == peer_launch else '61% used'
-            second_amount = '61% used' if initial_launch == peer_launch else '19% used'
+            first_amount = '28% used' if initial_launch == peer_launch else '61% used'
+            second_amount = '61% used' if initial_launch == peer_launch else '28% used'
             proof['first_original'] = window.observe_label(ui, identifier, first_amount, 'first-original',
                 time.monotonic() + 20)
             proof['second_original'] = window.observe_label(ui, identifier, second_amount, 'second-original',
@@ -269,7 +270,7 @@ def main():
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 20, 4,
                            deadline=time.monotonic() + 10)
             proof['details_withdrawal'] = window.observe_label(ui, identifier, '61% used', 'withdrawn-original',
-                time.monotonic() + 20, present=('Show summary',), absent=('19% used',))
+                time.monotonic() + 20, present=('Show summary',), absent=('28% used',))
             window.click_label(ui, identifier, 'Show summary', 'switch-summary', time.monotonic() + 20)
 
             countdown = report(4, 0.61)
@@ -291,11 +292,12 @@ def main():
             x, y, width, height = proof['overage']['text_bounds']
             geometry = window.geometry(identifier, time.monotonic() + 10)
             crop_width = geometry['size'][0] - x - 10
+            # Only the amount line: the limited bar's rim above it breaks up the recognized text.
             crop = window.command('magick', args.out / 'zero-limit-overage.png', '-crop',
-                f'{crop_width}x40+{x}+{y + height}', 'png:-',
+                f'{crop_width}x20+{x}+{y + height + 13}', '-resize', '300%', 'png:-',
                 deadline=time.monotonic() + 10).stdout
             data = ['--tessdata-dir', os.environ['TESSDATA_PREFIX']] if os.environ.get('TESSDATA_PREFIX') else []
-            amounts = subprocess.run([tools['tesseract'], 'stdin', 'stdout', *data, '-l', 'eng', '--psm', '6',
+            amounts = subprocess.run([tools['tesseract'], 'stdin', 'stdout', *data, '-l', 'eng', '--psm', '7',
                 '-c', 'tessedit_char_whitelist=0123456789abcdefghijklmnopqrstuvwxyz-. '],
                 input=crop, capture_output=True, env=client_env, check=True, timeout=10).stdout.decode()
             amounts = ' '.join(amounts.split())
@@ -333,25 +335,32 @@ def main():
                            deadline=time.monotonic() + 10)
             proof['older_quantity'] = quantity_age('Five hour', 10, 'older-quantity', present=('61% used',))
             close_details()
-            proof['closed'] = window.observe_label(ui, identifier, 'PROVIDER USAGE',
+            proof['closed'] = window.observe_label(ui, identifier, 'push-source',
                 'usage-closed', time.monotonic() + 10, absent=('Quantity observed',))
             wait_for(lambda: int(time.time() * 1000) >= old_quantity + 660_000,
                      'closed quantity display deadline')
             open_tile('reopened-usage')
             proof['reopened'] = quantity_age('Five hour', 11, 'usage-onscreen')
-            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
-                           deadline=time.monotonic() + 10)
-            proof['older_banked'] = quantity_age('Banked resets', 20, 'older-banked', present=('5 resets remaining',))
+            # Reported last, shown second: the shortest window comes first.
             proof['younger_daily'] = quantity_age('Daily', 1, 'younger-daily')
+            require(proof['reopened']['text_bounds'][1] < proof['younger_daily']['text_bounds'][1],
+                    'Daily quota is not listed after the five-hour one')
+            proof['daily_before_weekly'] = window.click_label(ui, identifier, 'Weekly', 'weekly-after-daily',
+                time.monotonic() + 10, below=('Daily', 260), observe_only=True)
+            # The elapsed-expiry line wraps before this age at phone width.
+            proof['older_banked'] = window.click_label(ui, identifier, '20m ago', 'older-banked',
+                time.monotonic() + 10, below=('Banked resets', 100), observe_only=True, present=('5 resets remaining',))
             measured = host.request(host.session_endpoint, 'usage', after=None, wait_ms=0, curated=True)
             measured = next(candidate for candidate in measured['sources'] if candidate['launch_id'] == source['launch_id'])
             require(measured['report']['accounts'][0]['observation']['windows'][0]['observed_at_ms'] == old_quantity,
                     'Daily-only publication changed the older quantity sample')
             close_details()
+            window.observe_label(ui, identifier, 'push-source', 'closed-before-leaving', time.monotonic() + 10,
+                absent=('Quantity observed',))
             window.command('xdotool', 'mousemove', '--window', identifier, 35, 35, 'click', 1,
                            deadline=time.monotonic() + 10)
             proof['paused'] = window.observe_label(ui, identifier, 'Manage sessions', 'paused-usage',
-                time.monotonic() + 10, absent=('PROVIDER USAGE',))
+                time.monotonic() + 10)
             inventory['sequence'] = 7
             bucket['remaining'] = 0.0
             bucket['next_expiry_at_ms'] = None
@@ -359,15 +368,12 @@ def main():
             publish(inventory, 'zero banked inventory receipt')
             window.click_label(ui, identifier, 'push-source', 'resume-session', time.monotonic() + 10)
             open_tile('resumed-usage')
-            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
-                           deadline=time.monotonic() + 10)
             proof['expiry_unknown'] = window.observe_label(ui, identifier, 'resets remaining', 'zero-banked',
                 time.monotonic() + 10, present=('Next expiry unknown',), absent=('Next expiry elapsed',))
             x, y, width, height = proof['expiry_unknown']['text_bounds']
-            geometry = window.geometry(identifier, time.monotonic() + 10)
             left = max(0, x - 24)
             crop = window.command('magick', args.out / 'zero-banked.png', '-crop',
-                f'{geometry["size"][0] - left - 10}x{height + 8}+{left}+{max(0, y - 4)}', 'png:-',
+                f'{x + width + 8 - left}x{height + 8}+{left}+{max(0, y - 4)}', 'png:-',
                 deadline=time.monotonic() + 10).stdout
             zero = subprocess.run([tools['tesseract'], 'stdin', 'stdout', *data, '-l', 'eng', '--psm', '7',
                 '-c', 'tessedit_char_whitelist=0123456789abcdefghijklmnopqrstuvwxyz '],

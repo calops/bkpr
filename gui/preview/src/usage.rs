@@ -1,5 +1,5 @@
 use crate::{
-    AppWindow, UsageAccountRow, UsageBrand, UsageLevel, UsageLimitState, UsageRequirementRow,
+    AppWindow, Brand, UsageAccountRow, UsageLevel, UsageLimitState, UsageRequirementRow,
     UsageWindowRow,
 };
 use bkpr_protocol::usage::{
@@ -298,13 +298,13 @@ fn observation_windows(usage: &AccountUsage) -> &[UsageWindow] {
     }
 }
 
-/// Screen-reader text for a tile whose own face shows only bars.
 /// Give a Summary row its tile face: provider mark and the accessible description of every quota.
 fn decorate_tile(row: &mut UsageAccountRow, status: &str) {
     row.brand = match row.provider_id.as_str() {
-        "anthropic" => UsageBrand::Anthropic,
-        "openai" | "openai-codex" => UsageBrand::Openai,
-        _ => UsageBrand::Generic,
+        "anthropic" => Brand::Claude,
+        "openai" | "openai-codex" => Brand::Openai,
+        "opencode" | "opencode-go" => Brand::Opencode,
+        _ => Brand::None,
     };
     row.monogram = row
         .provider
@@ -326,6 +326,30 @@ fn decorate_tile(row: &mut UsageAccountRow, status: &str) {
         }
     }
     row.summary = summary.into();
+}
+
+/// The period that places a quota among its account's others, shortest first.
+///
+/// OpenCode Go names its periods without always reporting a duration. The named values only
+/// order rows: a billing month has no fixed length, so none is ever displayed.
+fn ordering_period(provider_id: &str, window: &UsageWindow) -> Option<u64> {
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 24 * HOUR;
+    if window.duration_seconds.is_some() || provider_id != "opencode-go" {
+        return window.duration_seconds;
+    }
+    // Omp scopes an ID as a JSON array that starts with the native limit ID.
+    let id = window
+        .id
+        .strip_prefix("[\"")
+        .and_then(|scoped| scoped.split_once('"'))
+        .map_or(window.id.as_str(), |(id, _)| id);
+    match id {
+        "rolling" | "rolling-5h" | "5h" => Some(5 * HOUR),
+        "weekly" => Some(7 * DAY),
+        "monthly" => Some(30 * DAY),
+        _ => None,
+    }
 }
 
 fn display_account<'a>(
@@ -361,7 +385,13 @@ fn display_account<'a>(
     {
         write!(label, " · Credential {local_id}").unwrap();
     }
+    let mut windows: Vec<_> = windows.collect();
+    // Stable, so equal periods and quotas without one keep the daemon's order.
+    windows.sort_by_key(|(_, window)| {
+        ordering_period(&account.provider_id, window).unwrap_or(u64::MAX)
+    });
     let (window_times, window_rows): (Vec<_>, Vec<_>) = windows
+        .into_iter()
         .map(|(at_ms, window)| {
             (
                 WindowTimes {
@@ -402,7 +432,7 @@ fn display_account<'a>(
         UsageAccountRow {
             provider_id: account.provider_id.as_str().into(),
             provider: provider.as_str().into(),
-            brand: UsageBrand::Generic,
+            brand: Brand::None,
             monogram: Default::default(),
             account: label.into(),
             accent: -1,
@@ -454,7 +484,8 @@ pub fn usage_projection(
                 thresholds,
             );
             decorate_tile(&mut row, &time.prefix);
-            if multiple {
+            // Several native accounts can share one tile; a ring only tells tiles apart.
+            if provider.summary.len() > 1 {
                 row.accent = index as i32;
             }
             // Every original observation that the daemon placed in this Summary group.
@@ -854,7 +885,6 @@ pub(super) fn bind_fixture_usage(view: &AppWindow, thresholds: &UsageThresholds)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::UsageBrand;
     use bkpr_protocol::usage::UsageSnapshot;
     use bkpr_protocol::{
         HarnessKind,
@@ -1022,7 +1052,7 @@ mod tests {
             .collect();
         assert_eq!(original, [0.7, 0.1]);
         assert_eq!((row.sources_start, row.sources_count), (0, 2));
-        assert_eq!(row.brand, UsageBrand::Anthropic);
+        assert_eq!(row.brand, Brand::Claude);
     }
 
     #[test]
@@ -1082,10 +1112,7 @@ mod tests {
         );
         assert_eq!(projection.details().row_count(), 2);
         let tile = &tiles[0];
-        assert_eq!(
-            (tile.brand, tile.monogram.as_str()),
-            (UsageBrand::Generic, "P")
-        );
+        assert_eq!((tile.brand, tile.monogram.as_str()), (Brand::None, "P"));
         let values: Vec<_> = tile.windows.iter().map(|window| window.value).collect();
         assert_eq!(
             values,
@@ -1134,6 +1161,134 @@ mod tests {
                 assert_eq!(row.windows.row_data(0).unwrap().fraction, fraction);
             }
         }
+    }
+
+    #[test]
+    fn quotas_run_shortest_first_with_their_own_clocks() {
+        let timed = |id: &str, seconds, observed| UsageWindow {
+            duration_seconds: seconds,
+            observed_at_ms: Some(observed),
+            ..window(id, UsageUnit::Fraction {})
+        };
+        let banked = UsageWindow {
+            used: None,
+            limit: None,
+            resets_at_ms: None,
+            ..window("banked", UsageUnit::Resets {})
+        };
+        let snapshot = UsageSnapshot {
+            instance_id: "instance".into(),
+            revision: 1,
+            sources: vec![source(
+                "one",
+                Some("private"),
+                "Private",
+                vec![
+                    banked,
+                    timed("week-b", Some(604_800), NOW_MS),
+                    timed("unknown", None, NOW_MS),
+                    timed("week-a", Some(604_800), NOW_MS),
+                    timed("five-hour", Some(18_000), NOW_MS - 60_000),
+                    // Only OpenCode Go gives these names a period.
+                    timed("rolling", None, NOW_MS),
+                ],
+            )],
+        };
+        let mut projection = usage_projection(&snapshot, NOW_MS, &UsageThresholds::default());
+        projection.refresh_time(NOW_MS, true, None);
+        for rows in [projection.accounts(), projection.details()] {
+            let windows: Vec<_> = rows.row_data(0).unwrap().windows.iter().collect();
+            let labels: Vec<_> = windows.iter().map(|row| row.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "five-hour",
+                    "week-b",
+                    "week-a",
+                    "banked",
+                    "unknown",
+                    "rolling"
+                ]
+            );
+            assert_eq!(windows[0].age, "Quantity observed 1m ago");
+            assert_eq!(windows[3].expiry, "Next expiry unknown");
+            assert!(windows[3].reset.is_empty() && windows[4].expiry.is_empty());
+        }
+    }
+
+    #[test]
+    fn opencode_go_periods_order_rows_without_inventing_a_duration() {
+        let omp = |id: &str, period: &str| {
+            format!(r#"["{id}","opencode-go",null,null,null,null,null,true,"{period}","{period}"]"#)
+        };
+        let native = ["monthly", "weekly", "rolling"].map(|id| (id.to_owned(), None));
+        let omp = [
+            (omp("monthly", "monthly"), None),
+            (omp("weekly", "7d"), Some(604_800)),
+            (omp("rolling-5h", "5h"), Some(18_000)),
+        ];
+        for reported in [native, omp] {
+            let windows = reported
+                .iter()
+                .map(|(id, seconds)| UsageWindow {
+                    duration_seconds: *seconds,
+                    ..window(id, UsageUnit::Fraction {})
+                })
+                .collect();
+            let mut source = source("one", None, "Member", windows);
+            source.report.accounts[0].account.provider_id = "opencode-go".into();
+            let view = fixture_view(vec![source]);
+            let projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+            for rows in [projection.accounts(), projection.details()] {
+                let rows: Vec<_> = rows.row_data(0).unwrap().windows.iter().collect();
+                assert!(
+                    rows.iter()
+                        .map(|row| row.id.as_str())
+                        .eq(reported.iter().rev().map(|(id, _)| id.as_str()))
+                );
+                assert!(rows[2].duration.is_empty(), "a month has no fixed length");
+            }
+        }
+    }
+
+    #[test]
+    fn known_providers_have_marks_and_others_keep_a_monogram() {
+        for (id, brand) in [
+            ("anthropic", Brand::Claude),
+            ("openai", Brand::Openai),
+            ("openai-codex", Brand::Openai),
+            ("opencode", Brand::Opencode),
+            ("opencode-go", Brand::Opencode),
+            ("elsewhere", Brand::None),
+        ] {
+            let mut source = source("one", None, "Member", Vec::new());
+            source.report.accounts[0].account.provider_id = id.into();
+            let view = fixture_view(vec![source]);
+            let projection = super::usage_projection(&view, NOW_MS, &UsageThresholds::default());
+            let tile = projection.accounts().row_data(0).unwrap();
+            assert_eq!((tile.brand, tile.monogram.as_str()), (brand, "P"), "{id}");
+        }
+    }
+
+    #[test]
+    fn rings_only_tell_apart_several_visible_tiles() {
+        let accents = |view: &UsageView| -> Vec<_> {
+            super::usage_projection(view, NOW_MS, &UsageThresholds::default())
+                .accounts()
+                .iter()
+                .map(|tile| tile.accent)
+                .collect()
+        };
+        let member = |launch| source(launch, Some(launch), launch, Vec::new());
+        let mut view = fixture_view(vec![member("one"), member("two")]);
+        assert_eq!(accents(&view), [0, 1]);
+        // The daemon still reports several native accounts, collapsed into one group.
+        let summary = &mut view.providers[0].summary;
+        let folded = summary.pop().unwrap();
+        summary[0].accounts.extend(folded.accounts);
+        summary[0].reports.extend(folded.reports);
+        assert!(view.providers[0].multiple_accounts);
+        assert_eq!(accents(&view), [-1]);
     }
 
     #[test]

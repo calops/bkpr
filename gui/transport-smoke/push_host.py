@@ -135,7 +135,7 @@ class Host:
                 "Native session escaped the private runtime")
         self.fifo = root / "status"
         os.mkfifo(self.fifo, 0o600)
-        spec = {**defaults, "argv": [*defaults["argv"], "-c", "exec claude -- " + shlex.quote(str(self.fifo))],
+        spec = {**defaults, "argv": [*defaults["argv"], "-c", "exec bkpr run claude -- -- " + shlex.quote(str(self.fifo))],
                 "isolated_environment": False, "title": None,
                 "size": {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}}
         self.pane = self.request(self.session_endpoint, "workspace_create", name=WORKSPACE, initial=spec)["pane_id"]
