@@ -1,7 +1,7 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 import type { UsageReport } from '@oh-my-pi/pi-ai/usage';
 import type { NativeCallbacks } from '../shared/native.ts';
-import { createUsageCollector, type AccountObservation, type MeasuredCredentials, type UsageWindow } from '../shared/usage.ts';
+import { createUsageCollector, responseWindowKey, type AccountObservation, type SignedAccount, type SignedAccounts, type UsageWindow } from '../shared/usage.ts';
 import { createUsagePoller } from '../shared/usage-poll.ts';
 
 const quantity = (value: unknown, signed = false): number | null =>
@@ -78,6 +78,22 @@ function bankedResetInventory(provider: string, native: NonNullable<UsageReport[
   };
 }
 
+type NativeLimit = UsageReport['limits'][number];
+const limitAccount = (report: UsageReport, limit: NativeLimit): string | null =>
+  text(limit.scope.accountId) ?? text(report.metadata?.accountId);
+function durationSeconds(limit: NativeLimit): number | null {
+  const seconds = limit.window?.durationMs === undefined ? null : limit.window.durationMs / 1000;
+  return seconds !== null && Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null;
+}
+function limitWindowId(report: UsageReport, limit: NativeLimit): string {
+  const org = limit.scope.orgId ?? text(report.metadata?.orgId);
+  const windowId = limit.window?.id ?? limit.scope.windowId;
+  return org || limit.scope.projectId || limit.scope.modelId || limit.scope.tier || limit.scope.sharedGroup ||
+    windowId || limit.scope.windowId || limit.scope.shared !== undefined || limit.scope.provider !== report.provider
+    ? JSON.stringify([limit.id, limit.scope.provider, org, limit.scope.projectId, limit.scope.modelId, limit.scope.tier,
+      limit.scope.sharedGroup, limit.scope.shared, windowId, limit.scope.windowId]) : limit.id;
+}
+
 /** Project normalized native reports, never raw payloads or credential material. */
 export function ompAllowances(reports: readonly UsageReport[]): Map<string, AccountObservation[]> {
   if (reports.length > 32) throw new Error('native usage account capacity exceeded');
@@ -98,13 +114,9 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
       windows.push(value);
     };
     for (const limit of report.limits) {
-      const account = text(limit.scope.accountId) ?? text(metadata.accountId);
+      const account = limitAccount(report, limit);
       const org = limit.scope.orgId ?? text(metadata.orgId);
-      const windowId = limit.window?.id ?? limit.scope.windowId;
-      const id = org || limit.scope.projectId || limit.scope.modelId || limit.scope.tier || limit.scope.sharedGroup ||
-        windowId || limit.scope.windowId || limit.scope.shared !== undefined || limit.scope.provider !== provider
-        ? JSON.stringify([limit.id, limit.scope.provider, org, limit.scope.projectId, limit.scope.modelId, limit.scope.tier,
-          limit.scope.sharedGroup, limit.scope.shared, windowId, limit.scope.windowId]) : limit.id;
+      const id = limitWindowId(report, limit);
       const label = limit.label;
       if (!text(id) || !text(label)) throw new Error('native usage label exceeds capture bounds');
       const notes: string[] = [];
@@ -136,12 +148,11 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
       }
       const unit = fraction ? { kind: 'fraction' } : amount.unit === 'usd' ? { kind: 'currency', code: 'USD' } :
         ['tokens', 'requests', 'credits'].includes(amount.unit) ? { kind: amount.unit } : { kind: 'other', label: amount.unit };
-      const seconds = limit.window?.durationMs === undefined ? null : limit.window.durationMs / 1000;
       add(account, { id, label, unit, used, remaining, notes,
         limited: limit.status === 'exhausted' ? true : limit.status === 'ok' || limit.status === 'warning' ? false : null,
         limit: nativeLimit === null || (fraction && amount.unit !== 'percent') ? null : nativeLimit / scale,
         resets_at_ms: instant(limit.window?.resetsAt),
-        duration_seconds: seconds !== null && Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null });
+        duration_seconds: durationSeconds(limit) });
     }
     if (report.resetCredits) {
       const account = text(metadata.accountId) ?? (groups.size === 1 ? groups.keys().next().value! : null);
@@ -200,26 +211,43 @@ export function ompAllowances(reports: readonly UsageReport[]): Map<string, Acco
   return providers;
 }
 
-/** Credentials with exactly one measured native report; repeated IDs can come from different stores. */
-function measuredCredentials(reports: readonly UsageReport[]): MeasuredCredentials {
-  const measured = new Map<string, Set<string>>();
+/** The response window that Omp itself ingests as this native limit, if there is one. */
+function equivalentResponse(limit: NativeLimit): string | undefined {
+  const codex = /^openai-codex:(primary|secondary)$/.exec(limit.id);
+  if (codex) return responseWindowKey(codex[1], durationSeconds(limit));
+  const anthropic = /^anthropic:(5h|7d)$/.exec(limit.id);
+  if (anthropic) return responseWindowKey(`unified:${anthropic[1]}`, null);
+}
+
+/** Accounts whose credential has exactly one report with one account scope; anything else is ambiguous. */
+function signedAccounts(reports: readonly UsageReport[], snapshots: ReadonlyMap<string, readonly AccountObservation[]>): SignedAccounts {
+  const signed = new Map<string, Map<string, SignedAccount>>();
   const seen = new Set<string>();
   for (const report of reports) {
     const credential = credentialId(report.metadata?.credentialId);
     if (!credential) continue;
     const key = JSON.stringify([report.provider, credential]);
     if (seen.has(key)) {
-      measured.get(report.provider)?.delete(credential);
+      signed.get(report.provider)?.delete(credential);
       continue;
     }
     seen.add(key);
-    if (!report.limits.some(({ amount }) => quantity(amount.usedFraction) !== null || quantity(amount.used) !== null ||
-      quantity(amount.remainingFraction, true) !== null || quantity(amount.remaining, true) !== null)) continue;
-    let credentials = measured.get(report.provider);
-    if (!credentials) measured.set(report.provider, credentials = new Set());
-    credentials.add(credential);
+    const scopes = new Set(report.limits.map(limit => limitAccount(report, limit)));
+    if (scopes.size !== 1) continue;
+    const [account_id] = scopes;
+    const account = snapshots.get(report.provider)?.find(row => row.account.account_id === account_id &&
+      (account_id !== null || row.account.local_id === credential));
+    if (account?.observation.state !== 'available') continue;
+    const windows = new Map<string, string>();
+    for (const limit of report.limits) {
+      const response = equivalentResponse(limit);
+      if (response) windows.set(response, limitWindowId(report, limit));
+    }
+    let credentials = signed.get(report.provider);
+    if (!credentials) signed.set(report.provider, credentials = new Map());
+    credentials.set(credential, { account, windows });
   }
-  return measured;
+  return signed;
 }
 
 /** Supported native quota reads plus response-only fallback for older extension APIs. */
@@ -228,7 +256,7 @@ export interface OmpUsageCollector {
   observe(ctx: ExtensionContext): void;
   /**
    * Observe an existing root response and the native credential that signed it, when Omp
-   * supplies one. AuthStorage records those headers in the same credential's quota report.
+   * supplies one. Attribution also needs the request's own model in `ctx.model`.
    */
   response(headers: Record<string, string>, credential: unknown, ctx: ExtensionContext): void;
   /** Retire quota reads and publication. */
@@ -296,7 +324,7 @@ export function createOmpUsageCollector(native: NativeCallbacks, warn: () => voi
       if (credential && account_id) bindings.push({ provider: report.provider, credential, account_id });
     }
     latest = snapshots;
-    publisher.snapshot(snapshots, measuredCredentials(fetched ?? []));
+    publisher.snapshot(snapshots, signedAccounts(fetched ?? [], snapshots));
     if (context?.modelRegistry.authStorage.usage === api) select(context);
     return true;
   }, () => {
@@ -322,7 +350,7 @@ export function createOmpUsageCollector(native: NativeCallbacks, warn: () => voi
   return { observe, response(headers, credential, ctx) {
     observe(ctx);
     const signer = credentialId(credential);
-    const provider = ctx.model?.provider ?? currentProvider(ctx);
+    const provider = ctx.model?.provider;
     publisher.response(headers, signer && provider ? {
       provider: ctx.modelRegistry?.authStorage?.usage?.providerFor?.(provider)?.id ?? provider, credential: signer,
     } : undefined);

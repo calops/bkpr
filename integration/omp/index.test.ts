@@ -1106,48 +1106,97 @@ test('one native sticky credential cannot pick the first of conflicting known ac
   expect((fixture.usage.at(-1)!.accounts as { account: { account_id: string } }[]).map(row => row.account.account_id)).toEqual(['opaque-A', 'opaque-B']);
 }));
 
-test('a signed Omp response is withheld only while its own credential has a native report', async () => withFixture(async fixture => {
-  const report = (credentialId: number, accountId: string, limits = 1, measured = true): UsageReport => ({
-    provider: 'openai-codex', fetchedAt: 1234000, metadata: { credentialId, accountId },
-    limits: Array.from({ length: limits }, () => ({ id: 'weekly', label: 'Weekly', scope: { provider: 'openai-codex' },
-      amount: { unit: 'percent' as const, ...(measured ? { used: 3 } : {}) } })),
+type SignedRow = { account: { account_id: string | null }; observation: { state: string; windows: { label: string; used: number | null; limited?: boolean | null }[] } };
+
+async function withSignedCodex(run: (codex: {
+  report(credentialId: number, accountId: string, limits: UsageReport['limits'], fetchedAt?: number): UsageReport;
+  limit(slot: string, days: number, used: number | undefined, scope?: Record<string, unknown>): UsageReport['limits'][number];
+  native(reports: UsageReport[] | undefined): void;
+  model(provider: string | undefined): void;
+  respond(credentialId?: number, headers?: Record<string, string>): Promise<Record<string, Record<string, number | null>>>;
+  rows(): SignedRow[];
+}) => Promise<void>): Promise<void> {
+  await withFixture(async fixture => {
+    let reports: UsageReport[] | undefined;
+    let model: string | undefined = 'codex-alias';
+    fixture.provider = 'codex-alias';
+    fixture.authStorage = { usage: {
+      async reports() {
+        if (!reports) throw new Error('native quota query failed');
+        return reports;
+      },
+      providerFor: provider => ({ id: provider === 'codex-alias' ? 'openai-codex' : provider }),
+    }, sessions: { sticky: () => ({ credentialId: 17 }) } };
+    const context = fixture.context;
+    fixture.context = kind => ({ ...context(kind), model: model ? { provider: model } : undefined });
+    const rows = (): SignedRow[] => (fixture.usage.at(-1)!.accounts as SignedRow[]).filter(row => row.observation.state === 'available');
+    await run({
+      report: (credentialId, accountId, limits, fetchedAt = 1234000) => ({
+        provider: 'openai-codex', fetchedAt, metadata: { credentialId, accountId }, limits }),
+      limit: (slot, days, used, scope = {}) => ({ id: `openai-codex:${slot}`, label: `${days}d`,
+        scope: { provider: 'openai-codex', windowId: `${days}d`, shared: true, ...scope },
+        window: { id: `${days}d`, label: `${days} days`, durationMs: days * 86400000 },
+        amount: { unit: 'percent' as const, ...(used === undefined ? {} : { used }) }, status: 'exhausted' as const }),
+      native(value) { reports = value; },
+      model(value) { model = value; },
+      async respond(credentialId, headers = { 'x-codex-primary-used-percent': '3', 'x-codex-primary-window-minutes': '10080',
+        'x-codex-secondary-used-percent': '0', 'x-codex-secondary-window-minutes': '0' }) {
+        await fixture.emit('after_provider_response', { status: 200, credentialId, headers });
+        await settle();
+        return Object.fromEntries(rows().map(row => [String(row.account.account_id),
+          Object.fromEntries(row.observation.windows.map(window => [window.label, window.used]))]));
+      },
+      rows,
+    });
   });
-  let reports: UsageReport[] | undefined = [report(17, 'account-A')];
-  fixture.provider = 'codex-alias';
-  fixture.authStorage = { usage: {
-    async reports() {
-      if (!reports) throw new Error('native quota query failed');
-      return reports;
-    },
-    providerFor: () => ({ id: 'openai-codex' }),
-  }, sessions: { sticky: () => ({ credentialId: 17 }) } };
-  const respond = async (credentialId?: number): Promise<(string | null)[]> => {
-    await fixture.emit('after_provider_response', { status: 200, credentialId, headers: {
-      'x-codex-primary-used-percent': '3', 'x-codex-primary-window-minutes': '10080',
-      'x-codex-secondary-used-percent': '0', 'x-codex-secondary-window-minutes': '0' } });
-    await settle();
-    return (fixture.usage.at(-1)!.accounts as { account: { account_id: string | null }; observation: { state: string } }[])
-      .filter(row => row.observation.state === 'available').map(row => row.account.account_id);
-  };
-  await fixture.emit('session_start');
-  await settle();
-  expect(await respond(17)).toEqual(['account-A']);
-  expect(await respond(18)).toEqual(['account-A', null]);
-  expect(await respond(17)).toEqual(['account-A']);
+}
+
+test('an Omp response joins an account only when its signer has one unambiguous native report', async () => withSignedCodex(async codex => {
+  const weekly = [codex.limit('primary', 7, 3)];
+  const separate = { primary: 0.03 };
+  codex.native([codex.report(17, 'A', weekly)]);
+  expect(await codex.respond(17)).toEqual({ A: { '7d': 0.03 } });
+  expect(await codex.respond(18)).toEqual({ A: { '7d': 0.03 }, null: separate });
+  expect(await codex.respond(17)).toEqual({ A: { '7d': 0.03 } });
   // Older hooks omit the signer; the matching sticky credential is not evidence.
-  expect(await respond()).toEqual(['account-A', null]);
-  reports = [report(17, 'account-A'), report(18, 'account-B')];
-  expect(await respond(17)).toEqual(['account-A', 'account-B']);
-  expect(await respond(18)).toEqual(['account-A', 'account-B']);
-  expect(await respond(19)).toEqual(['account-A', 'account-B', null]);
-  reports = [report(17, 'account-A'), report(17, 'account-B')];
-  expect(await respond(17)).toEqual(['account-A', 'account-B', null]);
-  reports = [report(17, 'account-A', 0)];
-  expect(await respond(17)).toEqual([null]);
-  reports = [report(17, 'account-A', 1, false)];
-  expect(await respond(17)).toEqual(['account-A', null]);
-  reports = undefined;
-  expect(await respond(17)).toEqual([null]);
-  reports = [report(17, 'account-A')];
-  expect(await respond(17)).toEqual(['account-A']);
+  expect(await codex.respond()).toEqual({ A: { '7d': 0.03 }, null: separate });
+  // Without the request's own model, the current selection is not evidence either.
+  codex.model(undefined);
+  expect(await codex.respond(17)).toEqual({ A: { '7d': 0.03 }, null: separate });
+  codex.model('codex-alias');
+  codex.native([codex.report(17, 'A', weekly), codex.report(18, 'B', [codex.limit('primary', 7, 40)])]);
+  expect(await codex.respond(18)).toEqual({ A: { '7d': 0.03 }, B: { '7d': 0.03 } });
+  expect(await codex.respond(17)).toEqual({ A: { '7d': 0.03 }, B: { '7d': 0.4 } });
+  codex.native([codex.report(17, 'A', weekly), codex.report(17, 'B', weekly)]);
+  expect(await codex.respond(17)).toEqual({ A: { '7d': 0.03 }, B: { '7d': 0.03 }, null: separate });
+  codex.native([codex.report(17, 'A', [...weekly, codex.limit('extra', 7, 9, { accountId: 'B' })])]);
+  expect(await codex.respond(17)).toEqual({ A: { '7d': 0.03 }, B: { '7d': 0.09 }, null: separate });
+  codex.native([codex.report(17, 'A', [])]);
+  expect(await codex.respond(17)).toEqual({ null: separate });
+  codex.native(undefined);
+  expect(await codex.respond(17)).toEqual({ null: separate });
+}));
+
+test('a signed Omp response keeps every window and the newest measurement of each', async () => withSignedCodex(async codex => {
+  const headers = { 'x-codex-primary-used-percent': '21', 'x-codex-primary-window-minutes': '1440',
+    'x-codex-secondary-used-percent': '50', 'x-codex-secondary-window-minutes': '10080' };
+  const daily = codex.limit('primary', 1, 90);
+  const weekly = codex.limit('secondary', 7, 50);
+  const future = Date.now() + 3600000;
+  // Fully covered by a newer report.
+  codex.native([codex.report(17, 'A', [daily, weekly], future)]);
+  expect(await codex.respond(17, headers)).toEqual({ A: { '1d': 0.9, '7d': 0.5 } });
+  // Unchanged or throttled native report: the newer header value wins, and stale status goes with the old one.
+  codex.native([codex.report(17, 'A', [daily, weekly])]);
+  expect(await codex.respond(17, headers)).toEqual({ A: { '1d': 0.21, '7d': 0.5 } });
+  expect(codex.rows()[0].observation.windows.map(window => window.limited)).toEqual([null, true]);
+  // Incomplete report: the missing window is added.
+  codex.native([codex.report(17, 'A', [weekly], future)]);
+  expect(await codex.respond(17, headers)).toEqual({ A: { '7d': 0.5, primary: 0.21 } });
+  // The same slot with another duration is another window.
+  codex.native([codex.report(17, 'A', [codex.limit('primary', 7, 50)], future)]);
+  expect(await codex.respond(17, headers)).toEqual({ A: { '7d': 0.5, primary: 0.21, secondary: 0.5 } });
+  // A limit without a quantity takes the header's measurement.
+  codex.native([codex.report(17, 'A', [codex.limit('primary', 1, undefined), weekly], future)]);
+  expect(await codex.respond(17, headers)).toEqual({ A: { '1d': 0.21, '7d': 0.5 } });
 }));
