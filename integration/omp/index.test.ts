@@ -1196,6 +1196,21 @@ test('a signed Omp response keeps every window and the newest measurement of eac
   // The same slot with another duration is another window.
   codex.native([codex.report(17, 'A', [codex.limit('primary', 7, 50)], future)]);
   expect(await codex.respond(17, headers)).toEqual({ A: { '7d': 0.5, primary: 0.21, secondary: 0.5 } });
+  // Several or narrower scopes in one slot: neither window is updated and nothing is added to the account.
+  const first = { ...codex.limit('primary', 1, 90, { orgId: 'org-1' }), label: 'first' };
+  const second = { ...codex.limit('primary', 1, 10, { orgId: 'org-2' }), label: 'second' };
+  codex.native([codex.report(17, 'A', [first, second, weekly])]);
+  const separate = { primary: 0.21, secondary: 0.5 };
+  expect(await codex.respond(17, headers)).toEqual({ A: { first: 0.9, second: 0.1, '7d': 0.5 }, null: separate });
+  codex.native([codex.report(17, 'A', [daily, { ...daily, label: 'shared', scope: { ...daily.scope, shared: false } }])]);
+  expect(await codex.respond(17, headers)).toEqual({ A: { '1d': 0.9, shared: 0.9 }, null: separate });
+  codex.native([codex.report(17, 'A', [codex.limit('primary', 1, 90, { projectId: 'project-1' })])]);
+  expect(await codex.respond(17, headers)).toEqual({ A: { '1d': 0.9 }, null: separate });
+  // A real 0% window is a measurement; an empty slot is not.
+  codex.native([codex.report(17, 'A', [daily, weekly])]);
+  expect(await codex.respond(17, { ...headers, 'x-codex-primary-used-percent': '0' })).toEqual({ A: { '1d': 0, '7d': 0.5 } });
+  expect(await codex.respond(17, { ...headers, 'x-codex-primary-used-percent': '0', 'x-codex-primary-window-minutes': '0' }))
+    .toEqual({ A: { '1d': 0.9, '7d': 0.5 } });
   // A limit without a quantity takes the header's measurement.
   codex.native([codex.report(17, 'A', [codex.limit('primary', 1, undefined), weekly], future)]);
   expect(await codex.respond(17, headers)).toEqual({ A: { '1d': 0.21, '7d': 0.5 } });

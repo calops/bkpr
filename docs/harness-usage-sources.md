@@ -70,9 +70,10 @@ model requests, scrape credentials, parse PTYs, or invent missing windows.
   so the ID proves the account but not that its report has the measurement. When
   exactly one report has the ID, with one account scope, Bkpr adds the response to
   that account: a newer value updates the window with the same native limit ID and
-  duration, and other windows are added. Unsigned, conflicting or unreported
-  responses stay separate, unattributed rows. An unused Codex slot, sent as 0%
-  without a duration or reset, isn't a measurement; Codex's own client
+  duration, and missing windows are added. If that native window is repeated or has
+  a narrower scope, the whole response stays separate. Unsigned, conflicting or
+  unreported responses stay separate, unattributed rows. An unused Codex slot, sent
+  as 0% without a duration or reset, isn't a measurement; Codex's own client
   [ignores it](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/rate_limits.rs) too.
   Native [banked-reset details in 19.2.1](https://github.com/can1357/oh-my-pi/blob/v19.2.1/packages/ai/src/usage.ts#L74-L144)
   provide `availableCount` and per-credit `expiresAt`; redemption cooldown and

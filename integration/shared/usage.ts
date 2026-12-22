@@ -29,8 +29,11 @@ type State = {
   signed?: SignedAccounts;
   active: Json[]; retire?: () => void;
 };
-/** The one account measured by a credential, and its windows keyed by equivalent `responseWindowKey`. */
-export type SignedAccount = { account: AccountObservation; windows: ReadonlyMap<string, string> };
+/**
+ * The one account measured by a credential, and its windows keyed by equivalent `responseWindowKey`.
+ * `null` marks an equivalent whose native scope is ambiguous, unlike a missing window.
+ */
+export type SignedAccount = { account: AccountObservation; windows: ReadonlyMap<string, string | null> };
 /** Accounts in a snapshot by provider, then by the native credential that can sign their responses. */
 export type SignedAccounts = ReadonlyMap<string, ReadonlyMap<string, SignedAccount>>;
 type Selection = { account_id?: string | null; local_id?: string | null };
@@ -150,6 +153,7 @@ function projectResponse(target: SignedAccount, response: AccountObservation): A
   const windows = [...target.account.observation.windows as UsageWindow[]];
   for (const value of response.observation.windows as UsageWindow[]) {
     const native = target.windows.get(responseWindowKey(value.id, value.duration_seconds));
+    if (native === null) return;
     const index = native === undefined ? -1 : windows.findIndex(window => window.id === native);
     if (index < 0) {
       if (windows.length >= MAX_WINDOWS || windows.some(window => window.id === value.id)) return;

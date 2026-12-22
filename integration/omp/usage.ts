@@ -219,6 +219,12 @@ function equivalentResponse(limit: NativeLimit): string | undefined {
   if (anthropic) return responseWindowKey(`unified:${anthropic[1]}`, null);
 }
 
+/** Response headers name no narrower scope, so they can only measure an account-wide limit. */
+function accountWide(report: UsageReport, { scope }: NativeLimit): boolean {
+  return scope.provider === report.provider && !scope.projectId && !scope.modelId && !scope.tier && !scope.sharedGroup &&
+    (!scope.orgId || scope.orgId === text(report.metadata?.orgId));
+}
+
 /** Accounts whose credential has exactly one report with one account scope; anything else is ambiguous. */
 function signedAccounts(reports: readonly UsageReport[], snapshots: ReadonlyMap<string, readonly AccountObservation[]>): SignedAccounts {
   const signed = new Map<string, Map<string, SignedAccount>>();
@@ -238,10 +244,10 @@ function signedAccounts(reports: readonly UsageReport[], snapshots: ReadonlyMap<
     const account = snapshots.get(report.provider)?.find(row => row.account.account_id === account_id &&
       (account_id !== null || row.account.local_id === credential));
     if (account?.observation.state !== 'available') continue;
-    const windows = new Map<string, string>();
+    const windows = new Map<string, string | null>();
     for (const limit of report.limits) {
       const response = equivalentResponse(limit);
-      if (response) windows.set(response, limitWindowId(report, limit));
+      if (response) windows.set(response, windows.has(response) || !accountWide(report, limit) ? null : limitWindowId(report, limit));
     }
     let credentials = signed.get(report.provider);
     if (!credentials) signed.set(report.provider, credentials = new Map());
