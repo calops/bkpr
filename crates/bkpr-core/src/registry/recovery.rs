@@ -478,7 +478,7 @@ impl Registry {
                             expected_revision: Some(window.revision),
                             layout: Some(layout),
                             support: FULL_REPLY,
-                            agent: false,
+                            author: chat::Author::Unverified,
                         }
                     }
                 }

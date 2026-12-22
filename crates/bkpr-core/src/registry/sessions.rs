@@ -479,7 +479,12 @@ impl Registry {
             }
             operation @ (Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }) => {
                 Self::admit_user_client(&client)?;
-                self.request_for_client(Request::new(operation), Some(client), reply_support)
+                self.request_for_client(
+                    Request::new(operation),
+                    Some(client),
+                    reply_support,
+                    chat::Author::Unverified,
+                )
             }
             Operation::Client { .. }
             | Operation::ClientRegister { .. }
@@ -495,7 +500,13 @@ impl Registry {
                 bail!("operation is not available through a managed client")
             }
             operation => {
-                self.request_for_client(Request::new(operation), Some(client), reply_support)
+                let author = self.chat_author(&operation, || Self::admit_user_client(&client))?;
+                self.request_for_client(
+                    Request::new(operation),
+                    Some(client),
+                    reply_support,
+                    author,
+                )
             }
         }
     }

@@ -193,7 +193,7 @@ fn clients_without_chat_support_see_no_chat_and_cannot_discard_it() {
     let registry = &chats.fixture.registry;
     let native = |operation| {
         registry
-            .request_native(Request::new(operation), LEGACY)
+            .request_native(Request::new(operation), LEGACY, || Ok(()))
             .and_then(Payload::into_json)
     };
     let seen = native(Operation::Inspect).unwrap()["registry"].clone();
@@ -220,6 +220,14 @@ fn clients_without_chat_support_see_no_chat_and_cannot_discard_it() {
     })
     .unwrap_err();
     assert!(refused.to_string().contains("chat-pane-capable client"));
+    let refused = native(Operation::WindowClose {
+        workspace_id: chats.workspace.clone(),
+        window_id: window["id"].as_str().unwrap().into(),
+        expected_revision: window["revision"].as_u64().unwrap(),
+    })
+    .unwrap_err();
+    assert!(refused.to_string().contains("chat-pane-capable client"));
+    assert_eq!(chats.snapshot().panes.len(), 1, "nothing was closed");
     assert!(
         chats.windows()[0]
             .layout
@@ -312,28 +320,131 @@ fn a_workspace_left_with_only_displays_and_chat_is_not_saved() {
     );
 }
 
+/// Send as an author who can't speak for the user.
+fn send_as(chats: &Chats, author: chat::Author, operation: Operation) -> Result<Value> {
+    chats
+        .fixture
+        .registry
+        .request_for_client(Request::new(operation), None, FULL_REPLY, author)?
+        .into_json()
+}
+
 #[test]
-fn unregistered_chat_changes_are_recognized_for_the_external_caller_check() {
+fn only_the_user_changes_whether_the_chat_is_displayed() {
+    for author in [chat::Author::Agent, chat::Author::Unverified] {
+        let chats = Chats::new();
+        chats
+            .open(chats.beside(&chats.windows()[1], &chats.shell))
+            .unwrap();
+        let chat = chats.chat().id;
+        let shell = LayoutNode::Leaf {
+            pane_id: chats.shell.clone(),
+        };
+        let update = |layout: LayoutNode| {
+            let window = chats.windows().remove(0);
+            Operation::LayoutUpdate {
+                workspace_id: chats.workspace.clone(),
+                window_id: window.id,
+                expected_revision: window.revision,
+                layout: Some(layout),
+            }
+        };
+        let spawn = |name: &str, kept: SpawnLayoutNode| {
+            let window = chats.windows().remove(0);
+            Operation::PaneSpawn {
+                workspace_id: Some(chats.workspace.clone()),
+                window_id: Some(window.id),
+                expected_revision: Some(window.revision),
+                panes: vec![PaneSpawnEntry {
+                    reference: "new".into(),
+                    spec: spec(&chats.fixture.home(name)),
+                }],
+                layout: Some(SpawnLayoutNode::Split {
+                    axis: Axis::Horizontal,
+                    ratio: 500,
+                    first: Box::new(kept),
+                    second: Box::new(SpawnLayoutNode::New {
+                        reference: "new".into(),
+                    }),
+                }),
+            }
+        };
+        let existing = |id: &str| SpawnLayoutNode::Existing { pane_id: id.into() };
+        let both = SpawnLayoutNode::Split {
+            axis: Axis::Horizontal,
+            ratio: 500,
+            first: Box::new(existing(&chats.shell)),
+            second: Box::new(existing(&chat)),
+        };
+        let refuse = |operation: Operation| {
+            let before = json!(chats.windows());
+            let panes = chats.snapshot().panes.len();
+            assert!(send_as(&chats, author, operation).is_err());
+            assert_eq!(json!(chats.windows()), before);
+            assert_eq!(chats.snapshot().panes.len(), panes);
+        };
+        let shown = chats.windows()[0].layout.clone().unwrap();
+
+        refuse(update(shell.clone()));
+        refuse(spawn("hide", existing(&chats.shell)));
+        let window = chats.windows().remove(0);
+        refuse(Operation::WindowClose {
+            workspace_id: chats.workspace.clone(),
+            window_id: window.id,
+            expected_revision: window.revision,
+        });
+        refuse(Operation::ChatOpen {
+            workspace_id: chats.workspace.clone(),
+            placement: ChatPlacement::Window,
+        });
+        refuse(Operation::PaneTerminate {
+            pane_id: chat.clone(),
+        });
+        send_as(&chats, author, update(shown.clone())).unwrap();
+
+        // The user hides the chat; nobody else may bring it back.
+        send(&chats.fixture.registry, update(shell.clone()));
+        refuse(update(shown));
+        refuse(spawn("show", both.clone()));
+        send_as(&chats, author, update(shell)).unwrap();
+        chats.open(ChatPlacement::Current).unwrap();
+        assert_eq!(chats.chat().id, chat);
+
+        let shell_window = chats
+            .windows()
+            .into_iter()
+            .find(|window| window.id != chats.chat().window_id)
+            .unwrap();
+        chats
+            .open(chats.beside(&shell_window, &chats.shell))
+            .unwrap();
+        send_as(&chats, author, spawn("sibling", both)).unwrap();
+        assert_eq!(chats.snapshot().panes.len(), 2);
+    }
+}
+
+#[test]
+fn opening_a_chat_that_was_just_reopened_elsewhere_leaves_it_there() {
     let chats = Chats::new();
+    chats.close(&chats.chat().id);
     let registry = &chats.fixture.registry;
-    let chat = chats.chat();
-    let windows = chats.windows();
-    let terminate = |pane: &str| Operation::PaneTerminate {
-        pane_id: pane.into(),
-    };
-    let layout = |window: &Window, layout| Operation::LayoutUpdate {
-        workspace_id: chats.workspace.clone(),
-        window_id: window.id.clone(),
-        expected_revision: window.revision,
-        layout,
-    };
-    assert!(registry.moves_chat(&Operation::ChatOpen {
-        workspace_id: chats.workspace.clone(),
-        placement: ChatPlacement::Current,
-    }));
-    assert!(registry.moves_chat(&terminate(&chat.id)));
-    assert!(registry.moves_chat(&layout(&windows[0], None)));
-    assert!(!registry.moves_chat(&layout(&windows[0], windows[0].layout.clone())));
-    assert!(!registry.moves_chat(&layout(&windows[1], None)));
-    assert!(!registry.moves_chat(&terminate(&chats.shell)));
+    let placed = std::thread::scope(|scope| {
+        let transaction = registry.inner.transaction.lock().unwrap();
+        let opening = scope.spawn(|| chats.open(ChatPlacement::Current).unwrap());
+        // Let the opener reach the writer before another open commits. A slow
+        // opener sees the committed split too, so this can't fail spuriously.
+        std::thread::sleep(Duration::from_millis(50));
+        let target = chats.beside(&chats.windows()[0], &chats.shell);
+        chat::open(
+            &mut registry.inner.state.lock().unwrap().record.registry,
+            &chats.workspace,
+            target,
+        )
+        .unwrap();
+        let placed = json!(chats.windows());
+        drop(transaction);
+        opening.join().unwrap();
+        placed
+    });
+    assert_eq!(json!(chats.windows()), placed);
 }

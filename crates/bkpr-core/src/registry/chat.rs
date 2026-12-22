@@ -121,37 +121,90 @@ pub(super) fn validate(
     Ok(())
 }
 
-/// Refuse a layout replacement that would drop a displayed chat its author
-/// can't see, or that an agent has no authority to hide.
+/// Who asked for a change, as far as the workspace chat is concerned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Author {
+    /// The user, admitted for this request.
+    User,
+    /// A managed agent using its control grant.
+    Agent,
+    /// Nobody checked, because the request didn't affect a chat when it arrived.
+    Unverified,
+}
+
+impl Author {
+    fn authorize(self) -> Result<()> {
+        match self {
+            Self::User => Ok(()),
+            Self::Agent => bail!(
+                "opening, moving, hiding or closing the workspace chat requires user authority"
+            ),
+            Self::Unverified => {
+                bail!("the workspace chat changed while this request was starting; retry it")
+            }
+        }
+    }
+}
+
+fn in_window<'a>(registry: &'a RegistrySnapshot, window: &str) -> Option<&'a ChatPaneInfo> {
+    registry
+        .chat_panes
+        .iter()
+        .find(|pane| pane.window_id == window)
+}
+
+/// Whether a layout replacement would hide a displayed chat or show a hidden one.
+fn changes_visibility(
+    registry: &RegistrySnapshot,
+    window: &str,
+    keeps: impl Fn(&str) -> bool,
+) -> bool {
+    in_window(registry, window).is_some_and(|pane| {
+        let shown = registry
+            .workspaces
+            .iter()
+            .flat_map(|workspace| &workspace.windows)
+            .find(|entry| entry.id == window)
+            .and_then(|entry| entry.layout.as_ref())
+            .is_some_and(|layout| layout.contains(&pane.id));
+        shown != keeps(&pane.id)
+    })
+}
+
+/// Refuse a layout replacement that changes whether the chat is displayed,
+/// unless its author can see the chat and speaks for the user.
 pub(super) fn guard_layout(
     registry: &RegistrySnapshot,
     support: wire::ReplySupport,
-    agent: bool,
-    workspace: &str,
+    author: Author,
     window: &str,
     keeps: impl Fn(&str) -> bool,
 ) -> Result<()> {
-    let Some(pane) = of(registry, workspace).filter(|pane| pane.window_id == window) else {
-        return Ok(());
-    };
-    if !find_window(registry, workspace, window)?
-        .layout
-        .as_ref()
-        .is_some_and(|layout| layout.contains(&pane.id))
-        || keeps(&pane.id)
-    {
+    if !changes_visibility(registry, window, keeps) {
         return Ok(());
     }
     ensure!(
         support.chat_panes,
-        "this window shows the workspace chat; changing its layout requires a chat-pane-capable client"
+        "this window holds the workspace chat; changing its layout requires a chat-pane-capable client"
     );
+    author.authorize()
+}
+
+/// Refuse to close a window whose chat the author can't see or can't close.
+pub(super) fn guard_close(
+    registry: &RegistrySnapshot,
+    support: wire::ReplySupport,
+    author: Author,
+    window: &str,
+) -> Result<()> {
+    if in_window(registry, window).is_none() {
+        return Ok(());
+    }
     ensure!(
-        !agent,
-        "removing the workspace chat from its window requires user authority; keep chat pane {} in the layout",
-        pane.id
+        support.chat_panes,
+        "this window holds the workspace chat; closing it requires a chat-pane-capable client"
     );
-    Ok(())
+    author.authorize()
 }
 
 fn place_in_window(registry: &mut RegistrySnapshot, mut pane: ChatPaneInfo) -> Result<()> {
@@ -227,7 +280,11 @@ fn settled(registry: &RegistrySnapshot, id: &str, placement: &ChatPlacement) -> 
     }
 }
 
-fn open(registry: &mut RegistrySnapshot, id: &str, placement: ChatPlacement) -> Result<()> {
+pub(super) fn open(
+    registry: &mut RegistrySnapshot,
+    id: &str,
+    placement: ChatPlacement,
+) -> Result<()> {
     let current = of(registry, id).cloned();
     if let ChatPlacement::Beside {
         window_id,
@@ -301,53 +358,68 @@ fn open(registry: &mut RegistrySnapshot, id: &str, placement: ChatPlacement) -> 
 }
 
 impl Registry {
-    /// Whether an operation would open, move, hide or close a workspace chat.
-    /// Only a user outside the daemon's pane processes may do that unregistered.
-    pub(crate) fn moves_chat(&self, operation: &Operation) -> bool {
+    /// Settle who is asking before any lock is held. Only requests that affect a
+    /// chat pay for `admit`; the guards recheck the result against the snapshot
+    /// they change.
+    pub(super) fn chat_author(
+        &self,
+        operation: &Operation,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<Author> {
+        if !self.affects_chat(operation) {
+            return Ok(Author::Unverified);
+        }
+        admit()?;
+        Ok(Author::User)
+    }
+
+    fn affects_chat(&self, operation: &Operation) -> bool {
         let state = self.inner.state.lock().unwrap();
         let registry = &state.record.registry;
-        let drops = |window: &str, keeps: &dyn Fn(&str) -> bool| {
-            registry
-                .chat_panes
-                .iter()
-                .any(|pane| pane.window_id == window && !keeps(&pane.id))
-        };
         match operation {
             Operation::ChatOpen { .. } => true,
             Operation::PaneTerminate { pane_id } => {
                 registry.chat_panes.iter().any(|pane| pane.id == *pane_id)
             }
-            Operation::WindowClose { window_id, .. } => drops(window_id, &|_| false),
+            Operation::WindowClose { window_id, .. } => in_window(registry, window_id).is_some(),
             Operation::LayoutUpdate {
                 window_id, layout, ..
-            } => drops(window_id, &|chat| {
+            } => changes_visibility(registry, window_id, |chat| {
                 layout.as_ref().is_some_and(|layout| layout.contains(chat))
             }),
             Operation::PaneSpawn {
                 window_id: Some(window_id),
-                layout: Some(layout),
+                layout,
                 ..
-            } => drops(window_id, &|chat| spawn_layout_keeps(layout, chat)),
+            } => changes_visibility(registry, window_id, |chat| {
+                layout
+                    .as_ref()
+                    .is_some_and(|layout| spawn_layout_keeps(layout, chat))
+            }),
             _ => false,
         }
     }
 
-    pub(super) fn open_chat(&self, workspace: &str, placement: ChatPlacement) -> Result<Value> {
-        let shown = {
-            let state = self.inner.state.lock().unwrap();
-            healthy(&state)?;
-            settled(&state.record.registry, workspace, &placement)
-        };
-        if !shown {
-            self.mutate_inner(Some(workspace), None, |registry| {
-                open(registry, workspace, placement)
-            })?;
-        }
-        let state = self.inner.state.lock().unwrap();
-        let pane = of(&state.record.registry, workspace)
-            .context("workspace chat pane closed before the reply")?;
+    pub(super) fn open_chat(
+        &self,
+        workspace: &str,
+        placement: ChatPlacement,
+        author: Author,
+    ) -> Result<Value> {
+        author.authorize()?;
+        let mut pane = None;
+        let registry = self.mutate_record_if(Some(workspace), None, |record| {
+            let registry = &mut record.registry;
+            let changed = !settled(registry, workspace, &placement);
+            if changed {
+                open(registry, workspace, placement)?;
+            }
+            pane = of(registry, workspace).cloned();
+            Ok(changed)
+        })?;
+        let pane = pane.context("workspace has no chat pane")?;
         Ok(json!({
-            "registry": registry_snapshot(&state),
+            "registry": registry,
             "pane_id": pane.id,
             "workspace_id": pane.workspace_id,
             "window_id": pane.window_id,
@@ -355,7 +427,7 @@ impl Registry {
     }
 
     /// Close the chat view, or return `None` when `id` isn't a chat pane.
-    pub(super) fn close_chat(&self, id: &str) -> Result<Option<Value>> {
+    pub(super) fn close_chat(&self, id: &str, author: Author) -> Result<Option<Value>> {
         let _transaction = self.inner.transaction.lock().unwrap();
         let (mut next, pane) = {
             let state = self.inner.state.lock().unwrap();
@@ -370,6 +442,7 @@ impl Registry {
             else {
                 return Ok(None);
             };
+            author.authorize()?;
             ensure!(
                 !state.closing && !self.session_end_requested(),
                 SessionClosing("session is closing")

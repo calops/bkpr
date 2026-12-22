@@ -830,10 +830,12 @@ impl BoundSocket {
                                 if matches!(
                                     &operation,
                                     Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }
-                                ) || registry.moves_chat(&operation) {
+                                ) {
                                     ClientOwner::authenticate(&stream)?.ensure_external_to_daemon()?;
                                 }
-                                registry.request_native(Request::new(operation), reply_support)?
+                                registry.request_native(Request::new(operation), reply_support, || {
+                                    ClientOwner::authenticate(&stream)?.ensure_external_to_daemon()
+                                })?
                             }
                         };
                         subscription = requested_subscription.and_then(|(launch_id, receiver_id)| {

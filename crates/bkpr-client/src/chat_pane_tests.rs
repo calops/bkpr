@@ -308,6 +308,7 @@ fn removing_the_focused_chat_closes_it_and_its_key_reopens_it() {
     closed.chat_panes.clear();
     closed.workspaces[0].windows.remove(0);
     app.switch_window("chat-window".into());
+    app.layout_activation_pending = None;
 
     let operation = managed(&mut app, closed, |app| {
         physical_keys(app, b"\x02x").unwrap();
@@ -315,6 +316,10 @@ fn removing_the_focused_chat_closes_it_and_its_key_reopens_it() {
     assert!(matches!(operation, Operation::PaneTerminate { pane_id } if pane_id == "chat"));
     assert!(!app.chat.visible());
     assert_eq!(app.state.focused.as_deref(), Some("focused-pane"));
+    assert!(
+        app.layout_activation_pending.is_some(),
+        "the window behind the chat takes sizing and focus"
+    );
 
     let mut reopened = open;
     reopened.revision = app.registry.revision + 1;

@@ -303,6 +303,8 @@ struct ManagementIntent {
     selection: Option<management::Selection>,
     created_directory: Option<PathBuf>,
     opens_chat: bool,
+    /// Window presented when this client asked to close something.
+    closing_in: Option<String>,
     /// Message to reveal once a reopened chat pane is selected.
     jump: Option<chat::Jump>,
 }
@@ -2832,6 +2834,14 @@ impl App {
             }
             _ => None,
         };
+        let closing_in = matches!(
+            &command,
+            management::Command::Single(
+                Operation::PaneTerminate { .. } | Operation::WindowClose { .. }
+            )
+        )
+        .then(|| self.state.window.clone())
+        .flatten();
         let key = format!("manage:{scope}");
         let socket = self.socket.to_owned();
         self.jobs.submit(key.clone(), move || {
@@ -2847,6 +2857,7 @@ impl App {
                 selection,
                 created_directory,
                 opens_chat: false,
+                closing_in,
                 jump: None,
             },
         );
@@ -2926,6 +2937,14 @@ impl App {
             self.observe_resize(&result.registry);
             self.registry = result.registry;
             self.state.reconcile(&self.registry);
+        }
+        // Our own close brought another window forward, like navigating to it.
+        if let Some(intent) = &intent
+            && intent.epoch == self.selection_epoch
+            && intent.closing_in.is_some()
+            && intent.closing_in != self.state.window
+        {
+            self.activate_layout();
         }
         if let Some(intent) = intent
             && intent.epoch == self.selection_epoch
@@ -12588,6 +12607,7 @@ pub(super) mod tests {
                 selection: None,
                 created_directory: None,
                 opens_chat: false,
+                closing_in: None,
                 jump: None,
             };
             if epoch_changed {
@@ -14377,6 +14397,7 @@ pub(super) mod tests {
                 selection: None,
                 created_directory: None,
                 opens_chat: false,
+                closing_in: None,
                 jump: None,
             },
         );
@@ -14387,6 +14408,7 @@ pub(super) mod tests {
                 selection: None,
                 created_directory: None,
                 opens_chat: false,
+                closing_in: None,
                 jump: None,
             },
         );
@@ -17299,6 +17321,7 @@ pub(super) mod tests {
                     selection: None,
                     created_directory: Some(directory),
                     opens_chat: false,
+                    closing_in: None,
                     jump: None,
                 }),
             );
@@ -17315,6 +17338,7 @@ pub(super) mod tests {
                 selection: None,
                 created_directory: Some(PathBuf::from("/tmp/recent-3")),
                 opens_chat: false,
+                closing_in: None,
                 jump: None,
             }),
         );

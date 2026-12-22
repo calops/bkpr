@@ -365,7 +365,7 @@ enum SpawnTarget {
         expected_revision: Option<u64>,
         layout: Option<SpawnLayoutNode>,
         support: wire::ReplySupport,
-        agent: bool,
+        author: chat::Author,
     },
     Reopen {
         workspace_id: String,
@@ -422,7 +422,7 @@ impl SpawnTarget {
                 expected_revision,
                 layout,
                 support,
-                agent,
+                author,
             } => {
                 check_spawn_window(
                     r,
@@ -438,7 +438,7 @@ impl SpawnTarget {
                         window_id.as_deref(),
                     )?;
                     if let Some(window_id) = window_id {
-                        chat::guard_layout(r, *support, *agent, workspace_id, window_id, |chat| {
+                        chat::guard_layout(r, *support, *author, window_id, |chat| {
                             layout
                                 .as_ref()
                                 .is_some_and(|layout| spawn_layout_keeps(layout, chat))
@@ -1137,6 +1137,16 @@ impl Registry {
         control: Option<&control::ControlOrigin<'_>>,
         edit: impl FnOnce(&mut Record) -> Result<()>,
     ) -> Result<Value> {
+        self.mutate_record_if(workspace_id, control, |record| edit(record).map(|()| true))
+    }
+    /// Commits only when `edit` reports a change; otherwise nothing is written
+    /// and no revision advances.
+    fn mutate_record_if(
+        &self,
+        workspace_id: Option<&str>,
+        control: Option<&control::ControlOrigin<'_>>,
+        edit: impl FnOnce(&mut Record) -> Result<bool>,
+    ) -> Result<Value> {
         self.observe_control(control)?;
         let _transaction = self.inner.transaction.lock().unwrap();
         self.authorize_control(control)?;
@@ -1153,9 +1163,12 @@ impl Registry {
             }
             state.record.clone()
         };
-        edit(&mut next)?;
+        let changed = edit(&mut next)?;
         {
             let state = self.inner.state.lock().unwrap();
+            if !changed {
+                return Ok(serde_json::to_value(response_snapshot(&state, control))?);
+            }
             // Workspace-level metadata can advance independently, but a reserved
             // window's layout/revision/membership cannot change under its close.
             for workspace in &state.record.registry.workspaces {
@@ -1216,14 +1229,18 @@ impl Registry {
     /// Close conflicts may carry [`RegistryBusy`]. A failed lifecycle operation
     /// may already have changed executions; an error does not imply rollback.
     pub fn request(&self, request: Request) -> Result<Payload> {
-        self.request_for_client(request, None, FULL_REPLY)
+        self.request_native(request, FULL_REPLY, || Ok(()))
     }
+    /// Serve an unregistered caller. `admit` proves it may act for the user on
+    /// the workspace chat, and runs only when the request affects one.
     pub(crate) fn request_native(
         &self,
         request: Request,
         support: wire::ReplySupport,
+        admit: impl FnOnce() -> Result<()>,
     ) -> Result<Payload> {
-        self.request_for_client(request, None, support)
+        let author = self.chat_author(&request.operation, admit)?;
+        self.request_for_client(request, None, support, author)
     }
     pub(crate) fn request_channels(
         &self,
@@ -1396,8 +1413,9 @@ impl Registry {
         request: Request,
         client: Option<Arc<sessions::ClientLease>>,
         support: wire::ReplySupport,
+        author: chat::Author,
     ) -> Result<Payload> {
-        let mut result = self.request_for_origin(request, client, None, support)?;
+        let mut result = self.request_for_origin(request, client, None, support, author)?;
         if let Payload::Control(value) = &mut result {
             graphical::project_legacy_result(value, support);
         }
@@ -1409,6 +1427,7 @@ impl Registry {
         client: Option<Arc<sessions::ClientLease>>,
         control: Option<&control::ControlOrigin<'_>>,
         support: wire::ReplySupport,
+        author: chat::Author,
     ) -> Result<Payload> {
         ensure!(
             request.version == PROTOCOL_VERSION,
@@ -1575,7 +1594,7 @@ impl Registry {
             Operation::WorkspaceClose {
                 workspace_id,
                 expected_revision,
-            } => self.close_documents(&workspace_id, None, expected_revision, control, support),
+            } => self.close_documents(&workspace_id, None, expected_revision, control, support, author),
             Operation::WindowCreate {
                 workspace_id,
                 expected_revision,
@@ -1616,7 +1635,7 @@ impl Registry {
                 workspace_id,
                 window_id,
                 expected_revision,
-            } => self.close_documents(&workspace_id, Some(&window_id), expected_revision, control, support),
+            } => self.close_documents(&workspace_id, Some(&window_id), expected_revision, control, support, author),
             Operation::LayoutUpdate {
                 workspace_id,
                 window_id,
@@ -1625,7 +1644,7 @@ impl Registry {
             } => {
                 let registry = self.mutate_inner(Some(&workspace_id), control, |r| {
                     graphical::guard_graphical_window(r, support.graphical_panes, &workspace_id, Some(&window_id))?;
-                    chat::guard_layout(r, support, control.is_some(), &workspace_id, &window_id, |chat| {
+                    chat::guard_layout(r, support, author, &window_id, |chat| {
                         layout.as_ref().is_some_and(|layout| layout.contains(chat))
                     })?;
                     let w = r
@@ -1642,9 +1661,8 @@ impl Registry {
                 Ok(json!({"registry":registry}))
             }
             Operation::ChatOpen { workspace_id, placement } => {
-                ensure!(control.is_none(), "opening or moving the workspace chat requires user authority");
                 ensure!(support.chat_panes, "this operation requires a chat-pane-capable user client");
-                self.open_chat(&workspace_id, placement)
+                self.open_chat(&workspace_id, placement, author)
             }
             Operation::GraphicalAttach { spec } => {
                 ensure!(control.is_none(), "graphical registration requires user authority");
@@ -1676,7 +1694,7 @@ impl Registry {
                     expected_revision,
                     layout,
                     support,
-                    agent: control.is_some(),
+                    author,
                 },
                 panes,
                 None,
@@ -1752,7 +1770,7 @@ impl Registry {
                     if let Some(result) = self.close_graphical(&pane_id, support)? {
                         return Ok(Payload::Control(result));
                     }
-                    if let Some(result) = self.close_chat(&pane_id)? {
+                    if let Some(result) = self.close_chat(&pane_id, author)? {
                         return Ok(Payload::Control(result));
                     }
                 }
@@ -2546,6 +2564,7 @@ impl Registry {
         revision: u64,
         control: Option<&control::ControlOrigin<'_>>,
         support: wire::ReplySupport,
+        author: chat::Author,
     ) -> Result<Value> {
         self.observe_control(control)?;
         let (panes, graphical_sources, closing_documents, reserves_workspace) = {
@@ -2564,6 +2583,9 @@ impl Registry {
                 workspace_id,
                 window_id,
             )?;
+            if let Some(window_id) = window_id {
+                chat::guard_close(&state.record.registry, support, author, window_id)?;
+            }
             let w = state
                 .record
                 .registry

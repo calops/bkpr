@@ -93,7 +93,13 @@ impl Registry {
             self.authorize_control(Some(&origin))?;
         }
         let result = self
-            .request_for_origin(Request::new(operation), None, Some(&origin), support)?
+            .request_for_origin(
+                Request::new(operation),
+                None,
+                Some(&origin),
+                support,
+                chat::Author::Agent,
+            )?
             .into_json()?;
         let result = scope_control_result(result, origin.workspace.as_deref(), support);
         match reply {
