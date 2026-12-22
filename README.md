@@ -73,6 +73,18 @@ launch inside the first pane of a fresh sandbox. To run another harness in an ex
 attach and run `bkpr run HARNESS` in one of its panes. The sandbox keeps its
 matching binaries while its daemon is running. `just sandbox-stop chat` stops
 that daemon and deletes the sandbox's saved state.
+To keep your own logins and config out, create the sandbox with
+`BKPR_SANDBOX_PRIVATE=1`. Commands in its `private/bin` directory come first in
+`PATH`, so that's the place for fake harnesses. Recovery starts them again after
+a restart, and the real ones would run otherwise. To test an upgrade, start from
+the older pair and replace it in place, sessions included:
+
+```sh
+export BKPR_SANDBOX_PRIVATE=1
+BKPR_SANDBOX_BIN=/path/to/old/bin nix develop --command just sandbox upgrade
+nix develop --command just sandbox-upgrade upgrade
+```
+
 `just sandbox-clean` stops and deletes all development sandboxes in the current
 runtime directory. It leaves the normal daemon alone. Don't start a sandbox
 while cleanup is running.
