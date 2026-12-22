@@ -7,11 +7,15 @@
 #
 # A private sandbox doesn't search the caller's PATH either. Commands come from
 # DIR/private/bin (yours, such as fake harnesses), the sandbox's own pair, then
-# DIR/private/tools: a fixed list resolved once, when the sandbox is created.
-# Its shell is bash without startup files, which could replace PATH. This is not
-# an OS sandbox: absolute paths and the network still work.
+# DIR/private/tools: a fixed list resolved once through the caller's PATH, when
+# the sandbox is first run. Those tools are trusted as they are, so check where
+# the links lead if that PATH has wrappers. The shell is bash without startup
+# files, which could replace PATH. This is not a sandbox for credentials or
+# execution: any tool can still use absolute paths and the network.
 set -euo pipefail
 
+# The daemon must not keep the setup lock, see sandbox-lock.sh.
+exec 9>&-
 dir=${1:?}
 shift
 # The immutable pair, so an upgrade can't change it under this process.

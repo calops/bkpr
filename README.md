@@ -77,10 +77,12 @@ that daemon and deletes the sandbox's saved state.
 For acceptance checks, `BKPR_SANDBOX_PRIVATE=1` gives a new sandbox its own HOME
 and config. It ignores your `PATH` and shell startup files too: only commands in
 its `private/bin`, its own `bkpr`, and a fixed list of basic tools are found by
-name. Put fake harnesses in `private/bin` before opening it. Restarting the
+name. Those tools, such as `git`, are linked in `private/tools` from your `PATH`
+on the first run and trusted as they are, so check the links if you use
+wrappers. Put fake harnesses in `private/bin` before opening it. Restarting the
 daemon starts recovered harnesses again, and a missing fake then fails instead
-of running your real one. It isn't an OS sandbox: absolute paths and the network
-still work.
+of running your real one. This doesn't contain credentials or arbitrary programs:
+any tool can still use absolute paths and the network.
 
 This stages a fake, opens the sandbox on an older pair, then upgrades it in
 place with its sessions:

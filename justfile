@@ -129,7 +129,7 @@ sandbox-install dir profile source:
     source=$3
     if [[ -z "$source" ]]; then
         export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
-        just build "$2"
+        just build "$2" 9>&-  # a compiler cache server must not keep the setup lock
         source="${CARGO_TARGET_DIR:-$PWD/target}/$2"
     fi
     exec bash scripts/sandbox-install.sh "$1" "$source"

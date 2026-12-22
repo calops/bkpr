@@ -205,10 +205,30 @@ bash "$lock" "$envdir" bash -c 'echo in >> "$1"; echo out >> "$1"' _ "$root/orde
 wait "$first"
 check_eq "in out in out" "$(paste -sd' ' "$root/order")" "competing setups run one at a time"
 expect_status 3 "the lock keeps the command's status" bash "$lock" "$envdir" bash -c 'exit 3'
-sleep 0 & dead=$!; wait "$dead"
-ln -s "$dead" "$envdir/.setup-lock"
-expect_status 0 "a dead holder's lock is taken over" bash "$lock" "$envdir" true
-if [[ ! -L $envdir/.setup-lock ]]; then ok "the lock is released"; else fail "the lock is released"; fi
+
+# Many waiters behind a killed holder: its running child keeps the lock, then
+# exactly one waiter at a time gets in.
+section='mkdir "$1/busy" 2>/dev/null || : > "$1/overlap"; echo x >> "$1/entered"; sleep 0.05; rmdir "$1/busy"'
+bash "$lock" "$envdir" bash -c 'echo $$ > "$1"; exec sleep 60' _ "$root/child" & holder=$!
+until [[ -s $root/child ]]; do sleep 0.02; done
+waiters=()
+for _ in 1 2 3 4 5 6 7 8; do bash "$lock" "$envdir" bash -c "$section" _ "$root" 2>/dev/null & waiters+=($!); done
+sleep 0.3
+kill -9 "$holder"; wait "$holder" 2>/dev/null || true
+sleep 0.3
+if [[ ! -e $root/entered ]]; then ok "a killed wrapper's running setup keeps the lock"; else fail "a killed wrapper's running setup keeps the lock"; fi
+kill -9 "$(<"$root/child")"
+wait "${waiters[@]}"
+check_eq 8 "$(grep -c x "$root/entered")" "every waiter gets in after the holder dies"
+if [[ ! -e $root/overlap ]]; then ok "waiters never overlap after a holder's death"; else fail "waiters never overlap after a holder's death"; fi
+
+# What bkpr leaves running must not hold the lock.
+mkdir -p "$root/leak/bin"
+printf '#!%s\nsleep 60 >/dev/null 2>&1 &\necho $! > %s/daemon\n' "$bash_bin" "$root" > "$root/leak/bin/bkpr"
+chmod +x "$root/leak/bin/bkpr"
+bash "$lock" "$root/leak" bash "$repo/scripts/sandbox-exec.sh" "$root/leak" daemon restart
+expect_status 0 "a background daemon doesn't keep the lock" flock -n "$root/leak/.setup.lock" true
+if kill "$(<"$root/daemon")" 2>/dev/null; then ok "the background daemon was still running"; else fail "the background daemon was still running"; fi
 
 cleanrt="$root/clean"
 mkdir -p "$cleanrt/b-.abcdef1/bin" "$cleanrt/b-ok/bin" "$cleanrt/b-bad.name/bin"
