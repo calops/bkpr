@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import uuid
 
 from run import freeze, pair_versions, require, wait_for
 from runtime import digest, native
@@ -181,6 +182,14 @@ class Host:
             stream.write(state + "\n")
         wait_for(lambda: self.pane_state().get("title") == f"processed-{state}",
                  "Backend did not process actual PTY status")
+
+    def post_report(self, text):
+        """Post a user-attention report to #desk as the authenticated synthetic agent."""
+        self.emit("working")
+        request = {"method": "channel_post", "channel_id": "#desk", "intent": "report",
+                   "idempotency_key": f"fixture-{uuid.uuid4().hex}", "text": text}
+        self.fifo.with_name(self.fifo.name + ".post.json").write_text(json.dumps(request))
+        self.emit("post")
 
     def prepare_ssh(self, device_key, *, password=None):
         require(not any(Path(path).exists() for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc")),

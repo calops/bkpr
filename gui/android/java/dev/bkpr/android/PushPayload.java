@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -115,11 +116,13 @@ final class PushPayload {
         final String text;
         final String subText;
         final String bigText;
+        /** Styles shared by {@link #text} and {@link #bigText}. */
+        final List<NotificationMarkdown.Span> spans;
         final boolean chat;
 
         NotificationData(String destination, String workspaceId, String channelId,
                 String messageId, long messageSequence, String title, String text,
-                String subText, String bigText) {
+                String subText, String bigText, List<NotificationMarkdown.Span> spans) {
             this.destination = destination;
             this.workspaceId = workspaceId;
             this.channelId = channelId;
@@ -129,6 +132,7 @@ final class PushPayload {
             this.text = text;
             this.subText = subText;
             this.bigText = bigText;
+            this.spans = spans;
             this.chat = "chat".equals(destination);
         }
     }
@@ -183,18 +187,19 @@ final class PushPayload {
         if (workspace.isEmpty()) workspace = "Unknown workspace";
         String window = sanitize(optionalText(payload, "window_name"), MAX_SUBTEXT_CODE_POINTS);
         String channel = sanitize(optionalText(payload, "channel_name"), MAX_TITLE_CODE_POINTS);
-        String message = sanitize(messageText, MAX_BODY_CODE_POINTS);
+        NotificationMarkdown.Preview message = NotificationMarkdown.project(
+                messageText, MAX_BODY_CODE_POINTS);
         String who = agent.isEmpty() ? session : agent;
         String title = chat && !channel.isEmpty()
                 ? truncateCodePoints(who + " · " + channel, MAX_TITLE_CODE_POINTS)
                 : who;
-        String text = chat && !message.isEmpty() ? message : rawStatus;
-        text = truncateCodePoints(text, MAX_BODY_CODE_POINTS);
+        String text = message.text.isEmpty() ? rawStatus : message.text;
         String subText = aggregate
                 ? truncateCodePoints(session, MAX_SUBTEXT_CODE_POINTS)
                 : subText(session, workspace, chat ? null : window);
         return new NotificationData(destination, workspaceId, channelId, messageId,
-                messageSequence == null ? 0 : messageSequence, title, text, subText, text);
+                messageSequence == null ? 0 : messageSequence, title, text, subText, text,
+                message.spans);
     }
 
     static void addAlertDestination(JSONObject alert, NotificationData data) throws JSONException {
@@ -248,27 +253,47 @@ final class PushPayload {
 
     static String sanitize(String raw, int maxCodePoints) {
         if (raw == null || raw.isEmpty() || maxCodePoints <= 0) return "";
-        StringBuilder out = new StringBuilder();
-        boolean pendingSpace = false;
-        for (int index = 0; index < raw.length(); ) {
-            int code = raw.codePointAt(index);
-            index += Character.charCount(code);
-            if (Character.isWhitespace(code) || code == 0x2028 || code == 0x2029) {
-                if (out.length() > 0) pendingSpace = true;
-                continue;
+        DisplayText out = new DisplayText();
+        out.append(raw);
+        return truncateCodePoints(out.toString(), maxCodePoints);
+    }
+
+    /** Single-line display text without control or format characters, however it is assembled. */
+    static final class DisplayText {
+        private final StringBuilder out = new StringBuilder();
+        private boolean pendingSpace;
+
+        void append(String raw) {
+            for (int index = 0; index < raw.length(); ) {
+                int code = raw.codePointAt(index);
+                index += Character.charCount(code);
+                if (Character.isWhitespace(code) || Character.isSpaceChar(code)) {
+                    if (out.length() > 0) pendingSpace = true;
+                    continue;
+                }
+                if (Character.isISOControl(code) || Character.getType(code) == Character.FORMAT) {
+                    continue;
+                }
+                if (pendingSpace) {
+                    out.append(' ');
+                    pendingSpace = false;
+                }
+                out.appendCodePoint(code);
             }
-            if (Character.isISOControl(code) || Character.getType(code) == Character.FORMAT) {
-                continue;
-            }
-            if (pendingSpace) {
-                out.append(' ');
-                pendingSpace = false;
-            }
-            out.appendCodePoint(code);
         }
-        String value = out.toString();
-        while (value.endsWith(" ")) value = value.substring(0, value.length() - 1);
-        return truncateCodePoints(value, maxCodePoints);
+
+        /** Visible UTF-16 length, excluding a trailing space not yet followed by text. */
+        int length() { return out.length(); }
+
+        char charAt(int index) { return out.charAt(index); }
+
+        /** The last appended character, a space if one is pending, or an empty string. */
+        String lastCharacter() {
+            if (pendingSpace) return " ";
+            return out.length() == 0 ? "" : out.substring(out.length() - 1);
+        }
+
+        @Override public String toString() { return out.toString(); }
     }
 
     static String truncateCodePoints(String value, int maxCodePoints) {
