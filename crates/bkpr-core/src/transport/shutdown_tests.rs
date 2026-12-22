@@ -233,7 +233,7 @@ fn last_window_close_returns_truthful_success_and_stops_without_followup_request
         let _ = finished_tx.send(bound.serve(registry));
     });
     let workspace = &created["registry"]["workspaces"][0];
-    let window = &workspace["windows"][0];
+    let window = workspace["windows"].as_array().unwrap().last().unwrap();
     let response = wire(
         &socket,
         Request::new(Operation::WindowClose {

@@ -220,6 +220,7 @@ pub struct Endpoint {
     connector: Arc<dyn Connector>,
     lease: Arc<Lease>,
     graphical_panes: bool,
+    chat_panes: bool,
 }
 
 impl Endpoint {
@@ -247,6 +248,7 @@ impl Endpoint {
                 }),
             }),
             graphical_panes: false,
+            chat_panes: false,
         }
     }
 
@@ -255,13 +257,20 @@ impl Endpoint {
         self
     }
 
+    pub(crate) fn with_chat_panes(mut self) -> Self {
+        self.chat_panes = true;
+        self
+    }
+
     fn codec(&self) -> wire::Codec {
-        let codec = wire::Codec::new();
+        let mut codec = wire::Codec::new();
         if self.graphical_panes {
-            codec.with_graphical_panes()
-        } else {
-            codec
+            codec = codec.with_graphical_panes();
         }
+        if self.chat_panes {
+            codec = codec.with_chat_panes();
+        }
+        codec
     }
 
     /// Explicit no-backend state for an unattached UI. Every clone is revoked

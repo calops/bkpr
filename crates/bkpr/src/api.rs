@@ -106,7 +106,12 @@ fn execute(matches: &ArgMatches) -> Result<Value> {
     crate::session::validate_target(&paths)?;
     project_result(
         projection,
-        bkpr_client::transport::checked(&paths.socket, operation)?,
+        bkpr_client::transport::checked_payload_using(
+            &paths.socket,
+            operation,
+            bkpr_protocol::wire::Codec::new().with_chat_panes(),
+        )?
+        .into_json()?,
     )
 }
 

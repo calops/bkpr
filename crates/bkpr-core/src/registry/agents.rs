@@ -103,6 +103,7 @@ struct ContextFact {
     registry_revision: u64,
     workspace_revision: Option<u64>,
     window_revision: Option<u64>,
+    workspace_chat: Option<super::chat::Location>,
     pane_revision: Option<u64>,
     first_prompt_submitted_at_ms: Option<u64>,
     status: Value,
@@ -1026,6 +1027,9 @@ impl Registry {
                         registry_revision: state.record.registry.revision,
                         workspace_revision,
                         window_revision,
+                        workspace_chat: workspace.and_then(|workspace| {
+                            super::chat::Location::find(&state.record.registry, workspace)
+                        }),
                         pane_revision,
                         first_prompt_submitted_at_ms: launch.managed.first_prompt_submitted_at_ms,
                         status: status_summary(original.harness_status.as_ref()),
@@ -1124,7 +1128,7 @@ impl Registry {
         peer: &Peer,
         request: AgentRequest,
         is_connected: &dyn Fn() -> bool,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Payload> {
         self.admit_agent_callback(&mut launch, peer)?;
         #[cfg(test)]
@@ -1135,7 +1139,7 @@ impl Registry {
             }
             request => request,
         };
-        self.agent_request_value(launch, peer, request, is_connected, supports_graphical)
+        self.agent_request_value(launch, peer, request, is_connected, support)
             .map(Payload::Control)
     }
 
@@ -1145,7 +1149,7 @@ impl Registry {
         peer: &Peer,
         request: AgentRequest,
         is_connected: &dyn Fn() -> bool,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Value> {
         let id = &launch.grant.launch_id;
         match request {
@@ -1199,7 +1203,7 @@ impl Registry {
                     scope != AgentScope::Repository,
                     "repository-scoped control is not supported; explicitly select workspace or session scope"
                 );
-                let graphical = supports_graphical
+                let graphical = support.graphical_panes
                     && scope == AgentScope::Workspace
                     && launch.binding_guard.is_some()
                     && launch.managed.conversation.is_some();
@@ -1274,7 +1278,10 @@ impl Registry {
                         let result = super::control::scope_control_result(
                             result,
                             workspace.as_deref(),
-                            false,
+                            wire::ReplySupport {
+                                chat_panes: support.chat_panes,
+                                ..Default::default()
+                            },
                         );
                         match reply {
                             bkpr_protocol::control::ControlReply::Receipt => {
@@ -1286,7 +1293,15 @@ impl Registry {
                     operation => {
                         ensure!(is_connected(), "agent control caller disconnected");
                         self.request_for_control(
-                            operation, &launch, peer, workspace, reply, graphical,
+                            operation,
+                            &launch,
+                            peer,
+                            workspace,
+                            reply,
+                            wire::ReplySupport {
+                                graphical_panes: graphical,
+                                ..support
+                            },
                         )
                     }
                 }
@@ -1366,6 +1381,7 @@ impl Registry {
                 identity["session_id"] = json!(self.session_info().session_id);
                 identity["session_instance_id"] = json!(self.session_info().session_instance_id);
                 identity["binding_revision"] = json!(own.binding_revision);
+                identity["workspace_chat"] = json!(own.workspace_chat);
                 Ok(identity)
             }
             AgentRequest::DiscoverAgents {

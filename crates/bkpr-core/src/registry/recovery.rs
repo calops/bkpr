@@ -451,7 +451,7 @@ impl Registry {
                     if window
                         .layout
                         .as_ref()
-                        .is_some_and(|layout| layout_references(layout, source))
+                        .is_some_and(|layout| layout.contains(source))
                     {
                         SpawnTarget::Reopen {
                             workspace_id: workspace_id.clone(),
@@ -477,7 +477,8 @@ impl Registry {
                             window_id: Some(window_id.clone()),
                             expected_revision: Some(window.revision),
                             layout: Some(layout),
-                            supports_graphical: true,
+                            support: FULL_REPLY,
+                            agent: false,
                         }
                     }
                 }

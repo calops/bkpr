@@ -97,6 +97,8 @@ pub struct Codec {
 pub struct ReplySupport {
     /// The reply may contain graphical layout nodes and metadata.
     pub graphical_panes: bool,
+    /// The reply may contain workspace chat layout nodes and metadata.
+    pub chat_panes: bool,
     /// The reply may carry typed evidence of lost authority.
     pub authority_failure: bool,
 }
@@ -112,6 +114,15 @@ impl Codec {
     /// their support before presenting graphical pane operations.
     pub fn with_graphical_panes(mut self) -> Self {
         self.reply_support.graphical_panes = true;
+        self
+    }
+
+    /// Opt in to workspace chat layout nodes and metadata in replies to encoded requests.
+    ///
+    /// Older daemons ignore the advertisement; check `SessionInfo` for their
+    /// support before presenting chat pane operations.
+    pub fn with_chat_panes(mut self) -> Self {
+        self.reply_support.chat_panes = true;
         self
     }
 
@@ -143,6 +154,7 @@ impl Codec {
             operation,
             self.reply_support.graphical_panes,
             self.reply_support.authority_failure,
+            self.reply_support.chat_panes,
         );
         let bytes = self.builder.finish(root, None);
         ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
@@ -169,6 +181,7 @@ impl Codec {
             operation,
             self.reply_support.graphical_panes,
             self.reply_support.authority_failure,
+            self.reply_support.chat_panes,
         );
         let bytes = self.builder.finish(root, None);
         ensure!(bytes.len() <= MAX_REQUEST, "native request size limit");
@@ -325,6 +338,7 @@ fn decode_request_inner(
         ReplySupport {
             graphical_panes: root.supports_graphical_panes()?,
             authority_failure: root.supports_authority_failure()?,
+            chat_panes: root.supports_chat_panes()?,
         },
     ))
 }

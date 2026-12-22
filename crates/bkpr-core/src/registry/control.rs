@@ -9,7 +9,7 @@ pub(super) struct ControlOrigin<'a> {
     pub operation: Operation,
     pub lease: crate::ControlLease,
     pub reply: ControlReply,
-    supports_graphical: bool,
+    support: wire::ReplySupport,
 }
 
 impl Registry {
@@ -56,7 +56,7 @@ impl Registry {
             registry,
             &origin.operation,
             origin.workspace.as_deref(),
-            origin.supports_graphical,
+            origin.support,
         )
     }
 
@@ -67,7 +67,7 @@ impl Registry {
         peer: &crate::harness::Peer,
         workspace: Option<String>,
         reply: ControlReply,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Value> {
         bkpr_protocol::control::validate_native(&operation)?;
         // Pane authorization needs only the target, not a copy of input bytes.
@@ -85,7 +85,7 @@ impl Registry {
             operation: target,
             lease: launch.control_lease()?,
             reply,
-            supports_graphical,
+            support,
         };
         self.observe_control(Some(&origin))?;
         {
@@ -93,14 +93,9 @@ impl Registry {
             self.authorize_control(Some(&origin))?;
         }
         let result = self
-            .request_for_origin(
-                Request::new(operation),
-                None,
-                Some(&origin),
-                supports_graphical,
-            )?
+            .request_for_origin(Request::new(operation), None, Some(&origin), support)?
             .into_json()?;
-        let result = scope_control_result(result, origin.workspace.as_deref(), supports_graphical);
+        let result = scope_control_result(result, origin.workspace.as_deref(), support);
         match reply {
             ControlReply::Receipt => mutation_receipt(&origin.operation, result),
             ControlReply::Full => Ok(result),
@@ -111,7 +106,7 @@ impl Registry {
         &self,
         query: &InspectQuery,
         origin: Option<&ControlOrigin<'_>>,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Value> {
         self.observe_control(origin)?;
         let _transaction = self.inner.transaction.lock().unwrap();
@@ -122,7 +117,7 @@ impl Registry {
             &state,
             query,
             origin.and_then(|origin| origin.workspace.as_deref()),
-            supports_graphical,
+            support,
             &self.inner.session.session_instance_id,
         )
     }
@@ -302,11 +297,9 @@ impl Registry {
 pub(super) fn scope_control_result(
     mut result: Value,
     workspace: Option<&str>,
-    supports_graphical: bool,
+    support: wire::ReplySupport,
 ) -> Value {
-    if !supports_graphical {
-        graphical::project_legacy_result(&mut result);
-    }
+    graphical::project_legacy_result(&mut result, support);
     if let Some(workspace) = workspace
         && let Some(registry) = result.get_mut("registry")
     {
@@ -316,11 +309,10 @@ pub(super) fn scope_control_result(
         if let Some(panes) = registry.get_mut("panes").and_then(Value::as_array_mut) {
             panes.retain(|item| item["workspace_id"].as_str() == Some(workspace));
         }
-        if let Some(panes) = registry
-            .get_mut("graphical_panes")
-            .and_then(Value::as_array_mut)
-        {
-            panes.retain(|item| item["workspace_id"].as_str() == Some(workspace));
+        for key in ["graphical_panes", "chat_panes"] {
+            if let Some(panes) = registry.get_mut(key).and_then(Value::as_array_mut) {
+                panes.retain(|item| item["workspace_id"].as_str() == Some(workspace));
+            }
         }
     }
     result
@@ -515,7 +507,7 @@ fn inspect_page<'a>(
     state: &'a State,
     query: &InspectQuery,
     scope: Option<&str>,
-    supports_graphical: bool,
+    support: wire::ReplySupport,
     session_instance_id: &str,
 ) -> Result<Value> {
     query.validate()?;
@@ -534,6 +526,7 @@ fn inspect_page<'a>(
         Window(&'b Workspace, &'b Window),
         Pane(&'b PaneInfo),
         Graphical(&'b GraphicalPaneInfo),
+        Chat(&'b ChatPaneInfo),
     }
     let limit = query.limit.unwrap_or(10);
     let after = query.after.as_deref().map(|cursor| {
@@ -575,6 +568,9 @@ fn inspect_page<'a>(
             add(2, &workspace.id, Item::Workspace(workspace));
         }
         for window in &workspace.windows {
+            if !support.chat_panes && chat::sole_member(registry, &workspace.id, &window.id) {
+                continue;
+            }
             if query.window_id.as_ref().is_some_and(|id| id != &window.id) {
                 continue;
             }
@@ -601,7 +597,20 @@ fn inspect_page<'a>(
         }
         add(0, &pane.id, Item::Pane(pane));
     }
-    if supports_graphical {
+    if support.chat_panes {
+        for pane in &registry.chat_panes {
+            if workspace_visible(&pane.workspace_id)
+                && query
+                    .window_id
+                    .as_ref()
+                    .is_none_or(|id| id == &pane.window_id)
+                && query.pane_id.as_ref().is_none_or(|id| id == &pane.id)
+            {
+                add(0, &pane.id, Item::Chat(pane));
+            }
+        }
+    }
+    if support.graphical_panes {
         for pane in &registry.graphical_panes {
             if workspace_visible(&pane.workspace_id)
                 && query
@@ -631,11 +640,12 @@ fn inspect_page<'a>(
                 if query.detail {
                     value["name"] = json!(window.name);
                     value["layout"] = json!(window.layout);
-                    if !supports_graphical && !registry.graphical_panes.is_empty() {
-                        graphical::prune_wire_layout(&mut value["layout"]);
-                    }
+                    graphical::prune_wire_layout(&mut value["layout"], support);
                 }
                 value
+            }
+            Item::Chat(pane) => {
+                json!({"kind":"pane","id":pane.id,"pane_id":pane.id,"workspace_id":pane.workspace_id,"window_id":pane.window_id,"content":"workspace_chat"})
             }
             Item::Graphical(pane) => {
                 let mut value = json!({"kind":"pane","id":pane.id,"pane_id":pane.id,"workspace_id":pane.workspace_id,"window_id":pane.window_id});
@@ -707,7 +717,7 @@ fn validate_targets(
     registry: &RegistrySnapshot,
     operation: &Operation,
     scope: Option<&str>,
-    supports_graphical: bool,
+    support: wire::ReplySupport,
 ) -> Result<()> {
     let workspace = |id: &str| -> Result<()> {
         ensure!(
@@ -751,6 +761,10 @@ fn validate_targets(
         Ok(())
     };
     let pane = |id: &str, owner: Option<(&str, &str)>| -> Result<()> {
+        ensure!(
+            !registry.chat_panes.iter().any(|pane| pane.id == id),
+            "the workspace chat pane has no execution or terminal; closing or changing it requires user authority"
+        );
         let pane = registry
             .panes
             .iter()
@@ -792,9 +806,19 @@ fn validate_targets(
         }
         Ok(())
     };
+    let leaf = |id: &str, workspace: &str, window: &str| -> Result<()> {
+        if let Some(pane) = registry.chat_panes.iter().find(|pane| pane.id == id) {
+            ensure!(
+                pane.workspace_id == workspace && pane.window_id == window,
+                "layout pane belongs to another window"
+            );
+            return Ok(());
+        }
+        pane(id, Some((workspace, window)))
+    };
     fn layout(node: &LayoutNode, check: &impl Fn(&str) -> Result<()>) -> Result<()> {
         match node {
-            LayoutNode::Leaf { pane_id } => check(pane_id),
+            LayoutNode::Leaf { pane_id } | LayoutNode::Chat { pane_id } => check(pane_id),
             LayoutNode::Graphical { .. } => {
                 bail!("graphical layout editing requires user authority")
             }
@@ -845,7 +869,11 @@ fn validate_targets(
                 }
             }
             if let Some(id) = &query.pane_id {
-                if supports_graphical
+                if support.chat_panes
+                    && let Some(pane) = registry.chat_panes.iter().find(|pane| pane.id == *id)
+                {
+                    workspace(&pane.workspace_id)?;
+                } else if support.graphical_panes
                     && let Some(pane) = registry.graphical_panes.iter().find(|pane| pane.id == *id)
                 {
                     workspace(&pane.workspace_id)?;
@@ -875,7 +903,19 @@ fn validate_targets(
             workspace_id,
             window_id,
             ..
-        } => window(workspace_id, window_id),
+        } => {
+            window(workspace_id, window_id)?;
+            ensure!(
+                !matches!(operation, Operation::WindowClose { .. })
+                    || chat::of(registry, workspace_id)
+                        .is_none_or(|pane| pane.window_id != *window_id),
+                "this window holds the workspace chat; closing it requires user authority"
+            );
+            Ok(())
+        }
+        Operation::GraphicalLaunch { spec } if spec.placement.new_window => {
+            workspace(&spec.placement.workspace_id)
+        }
         Operation::GraphicalLaunch { spec } => {
             window(&spec.placement.workspace_id, &spec.placement.window_id)
         }
@@ -898,7 +938,7 @@ fn validate_targets(
                 (Some(workspace_id), Some(window_id)) => {
                     window(workspace_id, window_id)?;
                     if let Some(layout) = layout {
-                        spawn_layout(layout, &|id| pane(id, Some((workspace_id, window_id))))?;
+                        spawn_layout(layout, &|id| leaf(id, workspace_id, window_id))?;
                     }
                 }
                 (None, None) => {
@@ -923,7 +963,7 @@ fn validate_targets(
         } => {
             window(workspace_id, window_id)?;
             if let Some(node) = node {
-                layout(node, &|id| pane(id, Some((workspace_id, window_id))))?;
+                layout(node, &|id| leaf(id, workspace_id, window_id))?;
             }
             Ok(())
         }
@@ -988,13 +1028,15 @@ mod ci_scope_tests {
                 checked_ref: None,
             },
         };
-        assert!(validate_targets(&registry, &operation, Some("own"), false).is_ok());
-        assert!(validate_targets(&registry, &operation, Some("other"), false).is_err());
-        assert!(validate_targets(&registry, &operation, None, false).is_ok());
+        assert!(validate_targets(&registry, &operation, Some("own"), Default::default()).is_ok());
+        assert!(
+            validate_targets(&registry, &operation, Some("other"), Default::default()).is_err()
+        );
+        assert!(validate_targets(&registry, &operation, None, Default::default()).is_ok());
         let Operation::CiRefresh { target } = &mut operation else {
             unreachable!()
         };
         target.pane_id = "missing".into();
-        assert!(validate_targets(&registry, &operation, None, false).is_err());
+        assert!(validate_targets(&registry, &operation, None, Default::default()).is_err());
     }
 }

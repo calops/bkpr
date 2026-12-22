@@ -1426,6 +1426,7 @@ mod tests {
         };
         RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "w".into(),

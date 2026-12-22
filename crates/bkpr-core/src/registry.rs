@@ -4,6 +4,7 @@ use crate::{Pane, SpawnSpec};
 mod agents;
 mod automatic;
 mod capture;
+mod chat;
 mod ci;
 mod context;
 mod control;
@@ -33,7 +34,12 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-const STORAGE_VERSION: u32 = 4;
+const STORAGE_VERSION: u32 = 5;
+const FULL_REPLY: wire::ReplySupport = wire::ReplySupport {
+    graphical_panes: true,
+    chat_panes: true,
+    authority_failure: false,
+};
 const MAX_RECORD: u64 = 4 * 1024 * 1024;
 
 enum ChannelProjection {
@@ -112,6 +118,8 @@ struct DurableRegistry<'a> {
     revision: u64,
     workspaces: graphical::DurableWorkspaces<'a>,
     panes: DurablePanes<'a>,
+    #[serde(skip_serializing_if = "graphical::DurableChats::is_empty")]
+    chat_panes: graphical::DurableChats<'a>,
 }
 struct DurablePanes<'a>(&'a [PaneInfo]);
 #[derive(Serialize)]
@@ -356,7 +364,8 @@ enum SpawnTarget {
         window_id: Option<String>,
         expected_revision: Option<u64>,
         layout: Option<SpawnLayoutNode>,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
+        agent: bool,
     },
     Reopen {
         workspace_id: String,
@@ -412,7 +421,8 @@ impl SpawnTarget {
                 window_id,
                 expected_revision,
                 layout,
-                supports_graphical,
+                support,
+                agent,
             } => {
                 check_spawn_window(
                     r,
@@ -423,10 +433,17 @@ impl SpawnTarget {
                 if let Some(workspace_id) = workspace_id {
                     graphical::guard_graphical_window(
                         r,
-                        *supports_graphical,
+                        support.graphical_panes,
                         workspace_id,
                         window_id.as_deref(),
                     )?;
+                    if let Some(window_id) = window_id {
+                        chat::guard_layout(r, *support, *agent, workspace_id, window_id, |chat| {
+                            layout
+                                .as_ref()
+                                .is_some_and(|layout| spawn_layout_keeps(layout, chat))
+                        })?;
+                    }
                 }
                 ensure!(
                     layout.is_some() == workspace_id.is_some(),
@@ -469,7 +486,7 @@ impl SpawnTarget {
                     window
                         .layout
                         .as_ref()
-                        .is_some_and(|layout| layout_references(layout, pane_id)),
+                        .is_some_and(|layout| layout.contains(pane_id)),
                     "window layout does not reference pane"
                 );
                 Ok(())
@@ -850,6 +867,7 @@ impl Registry {
                 workspaces: Vec::new(),
                 panes: Vec::new(),
                 graphical_panes: Vec::new(),
+                chat_panes: Vec::new(),
             },
         });
         validate_record(&record)?;
@@ -1198,14 +1216,14 @@ impl Registry {
     /// Close conflicts may carry [`RegistryBusy`]. A failed lifecycle operation
     /// may already have changed executions; an error does not imply rollback.
     pub fn request(&self, request: Request) -> Result<Payload> {
-        self.request_for_client(request, None, true)
+        self.request_for_client(request, None, FULL_REPLY)
     }
     pub(crate) fn request_native(
         &self,
         request: Request,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Payload> {
-        self.request_for_client(request, None, supports_graphical)
+        self.request_for_client(request, None, support)
     }
     pub(crate) fn request_channels(
         &self,
@@ -1377,11 +1395,11 @@ impl Registry {
         &self,
         request: Request,
         client: Option<Arc<sessions::ClientLease>>,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Payload> {
-        let mut result = self.request_for_origin(request, client, None, supports_graphical)?;
-        if !supports_graphical && let Payload::Control(value) = &mut result {
-            graphical::project_legacy_result(value);
+        let mut result = self.request_for_origin(request, client, None, support)?;
+        if let Payload::Control(value) = &mut result {
+            graphical::project_legacy_result(value, support);
         }
         Ok(result)
     }
@@ -1390,7 +1408,7 @@ impl Registry {
         request: Request,
         client: Option<Arc<sessions::ClientLease>>,
         control: Option<&control::ControlOrigin<'_>>,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Payload> {
         ensure!(
             request.version == PROTOCOL_VERSION,
@@ -1427,6 +1445,7 @@ impl Registry {
                 "session": self.inner.session,
                 "spawn_defaults": self.inner.spawn_defaults.get(),
                 "supports_graphical_panes": true,
+                "supports_chat_panes": true,
             })),
             Operation::DaemonInfo | Operation::SessionOpen { .. } | Operation::DaemonShutdown { .. } => {
                 bail!("host operations require the host control endpoint")
@@ -1441,7 +1460,7 @@ impl Registry {
             }
             Operation::Inspect => Ok(json!({"registry":self.snapshot()?})),
             Operation::ControlInspect { query } => {
-                self.control_inspect(&query, control, supports_graphical)
+                self.control_inspect(&query, control, support)
             }
             Operation::ControlPaneRead { pane_id, query } => {
                 let pane = {
@@ -1494,7 +1513,7 @@ impl Registry {
                     .unwrap();
                 healthy(&state)?;
                 let gui_selection = client.as_ref()
-                    .filter(|client| supports_graphical && client.is_active())
+                    .filter(|client| support.graphical_panes && client.is_active())
                     .and_then(|client| client.gui_selection.lock().unwrap().as_ref()
                         .filter(|selection| selection.revision > after).cloned());
                 Ok(serde_json::to_value(RegistryUpdate {
@@ -1534,7 +1553,7 @@ impl Registry {
                         revision: 1,
                         windows: Vec::new(),
                     });
-                    Ok(())
+                    chat::provision(r, &id)
                 })?;
                 self.inner.channels.provision([id.as_str()]);
                 Ok(json!({"registry":registry,"workspace_id":id}))
@@ -1556,7 +1575,7 @@ impl Registry {
             Operation::WorkspaceClose {
                 workspace_id,
                 expected_revision,
-            } => self.close_documents(&workspace_id, None, expected_revision, control, supports_graphical),
+            } => self.close_documents(&workspace_id, None, expected_revision, control, support),
             Operation::WindowCreate {
                 workspace_id,
                 expected_revision,
@@ -1597,7 +1616,7 @@ impl Registry {
                 workspace_id,
                 window_id,
                 expected_revision,
-            } => self.close_documents(&workspace_id, Some(&window_id), expected_revision, control, supports_graphical),
+            } => self.close_documents(&workspace_id, Some(&window_id), expected_revision, control, support),
             Operation::LayoutUpdate {
                 workspace_id,
                 window_id,
@@ -1605,7 +1624,10 @@ impl Registry {
                 layout,
             } => {
                 let registry = self.mutate_inner(Some(&workspace_id), control, |r| {
-                    graphical::guard_graphical_window(r, supports_graphical, &workspace_id, Some(&window_id))?;
+                    graphical::guard_graphical_window(r, support.graphical_panes, &workspace_id, Some(&window_id))?;
+                    chat::guard_layout(r, support, control.is_some(), &workspace_id, &window_id, |chat| {
+                        layout.as_ref().is_some_and(|layout| layout.contains(chat))
+                    })?;
                     let w = r
                         .workspaces
                         .iter_mut()
@@ -1619,13 +1641,18 @@ impl Registry {
                 })?;
                 Ok(json!({"registry":registry}))
             }
+            Operation::ChatOpen { workspace_id, placement } => {
+                ensure!(control.is_none(), "opening or moving the workspace chat requires user authority");
+                ensure!(support.chat_panes, "this operation requires a chat-pane-capable user client");
+                self.open_chat(&workspace_id, placement)
+            }
             Operation::GraphicalAttach { spec } => {
                 ensure!(control.is_none(), "graphical registration requires user authority");
-                graphical::require_graphical_support(supports_graphical)?;
+                graphical::require_graphical_support(support.graphical_panes)?;
                 self.attach_external_graphical(spec, client.as_deref())
             }
             Operation::GraphicalLaunch { spec } => {
-                graphical::require_graphical_support(supports_graphical)?;
+                graphical::require_graphical_support(support.graphical_panes)?;
                 #[cfg(target_os = "linux")]
                 {
                     self.launch_managed_graphical(spec, client.as_deref(), control)
@@ -1648,7 +1675,8 @@ impl Registry {
                     window_id,
                     expected_revision,
                     layout,
-                    supports_graphical,
+                    support,
+                    agent: control.is_some(),
                 },
                 panes,
                 None,
@@ -1720,10 +1748,13 @@ impl Registry {
                 Ok(json!({"registry":registry}))
             }
             Operation::PaneTerminate { pane_id } => {
-                if control.is_none()
-                    && let Some(result) = self.close_graphical(&pane_id, supports_graphical)?
-                {
-                    return Ok(Payload::Control(result));
+                if control.is_none() {
+                    if let Some(result) = self.close_graphical(&pane_id, support)? {
+                        return Ok(Payload::Control(result));
+                    }
+                    if let Some(result) = self.close_chat(&pane_id)? {
+                        return Ok(Payload::Control(result));
+                    }
                 }
                 self.observe_control(control)?;
                 {
@@ -2324,7 +2355,7 @@ impl Registry {
                         !window
                             .layout
                             .as_ref()
-                            .is_some_and(|layout| layout_references(layout, id)),
+                            .is_some_and(|layout| layout.contains(id)),
                         "pane is still referenced by window {}; remove its layout references first",
                         window.id
                     );
@@ -2514,7 +2545,7 @@ impl Registry {
         window_id: Option<&str>,
         revision: u64,
         control: Option<&control::ControlOrigin<'_>>,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Value> {
         self.observe_control(control)?;
         let (panes, graphical_sources, closing_documents, reserves_workspace) = {
@@ -2529,7 +2560,7 @@ impl Registry {
             workspace_available(&state, workspace_id)?;
             graphical::guard_graphical_window(
                 &state.record.registry,
-                supports_graphical,
+                support.graphical_panes,
                 workspace_id,
                 window_id,
             )?;
@@ -2555,12 +2586,13 @@ impl Registry {
             }
             // The last available window owns the workspace/session transition.
             // Other window closes reserve only their own window and pane documents.
-            let reserves_workspace = window_id.is_none()
-                || w.windows
-                    .iter()
-                    .filter(|window| !state.closing_windows.contains(&window.id))
-                    .count()
-                    <= 1;
+            let reserves_workspace = window_id.is_none_or(|closing| {
+                !w.windows.iter().any(|window| {
+                    window.id != closing
+                        && !state.closing_windows.contains(&window.id)
+                        && !chat::sole_member(&state.record.registry, workspace_id, &window.id)
+                })
+            });
             if reserves_workspace {
                 ensure!(
                     !workspace_creation_pending(&state),
@@ -2616,6 +2648,11 @@ impl Registry {
                             pane.workspace_id == workspace_id
                                 && window_id.is_none_or(|id| pane.window_id == id)
                         })
+                        .map(|pane| pane.id.clone()),
+                )
+                .chain(
+                    chat::of(&state.record.registry, workspace_id)
+                        .filter(|pane| window_id.is_none_or(|id| pane.window_id == id))
                         .map(|pane| pane.id.clone()),
                 )
                 .collect::<BTreeSet<_>>();
@@ -2703,6 +2740,9 @@ impl Registry {
             next.registry
                 .graphical_panes
                 .retain(|pane| !closing_documents.contains(&pane.id));
+            next.registry
+                .chat_panes
+                .retain(|pane| !closing_documents.contains(&pane.id));
             if let Some(window_id) = window_id {
                 let w = next
                     .registry
@@ -2712,15 +2752,7 @@ impl Registry {
                     .context("workspace disappeared during close")?;
                 w.windows.retain(|w| w.id != window_id);
                 w.revision = next_revision(w.revision)?;
-                if w.windows.is_empty()
-                    && !next
-                        .registry
-                        .panes
-                        .iter()
-                        .any(|p| p.workspace_id.as_deref() == Some(workspace_id))
-                {
-                    next.registry.workspaces.retain(|w| w.id != workspace_id);
-                }
+                chat::retire_workspace(&mut next.registry, workspace_id);
             } else {
                 next.registry.workspaces.retain(|w| w.id != workspace_id);
             }
@@ -2974,26 +3006,28 @@ fn next_revision(revision: u64) -> Result<u64> {
     revision.checked_add(1).context("revision exhausted")
 }
 fn terminal_unavailable(state: &State, pane_id: &str) -> &'static str {
-    if state.graphical_sources.contains_key(pane_id) {
+    let chats = &state.record.registry.chat_panes;
+    if chats.iter().any(|pane| pane.id == pane_id) {
+        "workspace chat pane does not have a terminal, scrollback or terminal view"
+    } else if state.graphical_sources.contains_key(pane_id) {
         "graphical pane does not have a terminal, scrollback or terminal view"
     } else {
         "pane is stopped; terminal contents were not recovered"
     }
 }
-fn layout_references(layout: &LayoutNode, pane_id: &str) -> bool {
+fn spawn_layout_keeps(layout: &SpawnLayoutNode, id: &str) -> bool {
     match layout {
-        LayoutNode::Leaf { pane_id: leaf } | LayoutNode::Graphical { pane_id: leaf } => {
-            leaf == pane_id
-        }
-        LayoutNode::Split { first, second, .. } => {
-            layout_references(first, pane_id) || layout_references(second, pane_id)
+        SpawnLayoutNode::Existing { pane_id } => pane_id == id,
+        SpawnLayoutNode::New { .. } => false,
+        SpawnLayoutNode::Split { first, second, .. } => {
+            spawn_layout_keeps(first, id) || spawn_layout_keeps(second, id)
         }
     }
 }
 fn remove_layout_pane(layout: LayoutNode, pane_id: &str) -> Option<LayoutNode> {
     match layout {
-        LayoutNode::Leaf { pane_id: ref leaf } | LayoutNode::Graphical { pane_id: ref leaf } => {
-            (leaf != pane_id).then_some(layout)
+        LayoutNode::Leaf { .. } | LayoutNode::Graphical { .. } | LayoutNode::Chat { .. } => {
+            (layout.pane_id() != Some(pane_id)).then_some(layout)
         }
         LayoutNode::Split {
             axis,
@@ -3052,6 +3086,7 @@ fn spawn_record(
             revision: 1,
             windows: Vec::new(),
         });
+        chat::provision(&mut next.registry, workspace_id)?;
     }
     if let (Some(workspace_id), Some(window_id)) = (&info.workspace_id, &info.window_id) {
         let workspace = next
@@ -3070,7 +3105,11 @@ fn spawn_record(
             };
             let name = available_name(
                 requested,
-                "Window",
+                if matches!(target, SpawnTarget::CreateWorkspace { .. }) {
+                    "Shell"
+                } else {
+                    "Window"
+                },
                 workspace.windows.iter().map(|w| w.name.as_str()),
             )?;
             workspace.windows.push(Window {
@@ -3164,7 +3203,7 @@ fn replace_layout_pane(layout: &mut LayoutNode, old: &str, new: &str) {
                 *pane_id = new.to_owned();
             }
         }
-        LayoutNode::Graphical { .. } => {}
+        LayoutNode::Graphical { .. } | LayoutNode::Chat { .. } => {}
         LayoutNode::Split { first, second, .. } => {
             replace_layout_pane(first, old, new);
             replace_layout_pane(second, old, new);
@@ -3267,11 +3306,11 @@ fn valid_name(name: &str) -> Result<()> {
 }
 fn existing_spawn_layout(node: &LayoutNode) -> SpawnLayoutNode {
     match node {
-        LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => {
-            SpawnLayoutNode::Existing {
-                pane_id: pane_id.clone(),
-            }
-        }
+        LayoutNode::Leaf { pane_id }
+        | LayoutNode::Graphical { pane_id }
+        | LayoutNode::Chat { pane_id } => SpawnLayoutNode::Existing {
+            pane_id: pane_id.clone(),
+        },
         LayoutNode::Split {
             axis,
             ratio,
@@ -3362,6 +3401,10 @@ fn resolve_spawn_layout(
                     LayoutNode::Graphical {
                         pane_id: pane_id.clone(),
                     }
+                } else if registry.chat_panes.iter().any(|pane| &pane.id == pane_id) {
+                    LayoutNode::Chat {
+                        pane_id: pane_id.clone(),
+                    }
                 } else {
                     ensure!(
                         registry.panes.iter().any(|pane| &pane.id == pane_id),
@@ -3409,20 +3452,24 @@ fn resolve_spawn_layout(
     );
     Ok(layout)
 }
-fn validate_owned_layout(
-    node: &LayoutNode,
-    panes: &BTreeMap<&str, &PaneInfo>,
-    graphical: &BTreeMap<&str, &GraphicalPaneInfo>,
-    workspace_id: &str,
-    window_id: &str,
-) -> Result<()> {
-    fn walk<'a>(
-        node: &'a LayoutNode,
-        panes: &BTreeMap<&str, &PaneInfo>,
-        graphical: &BTreeMap<&str, &GraphicalPaneInfo>,
-        workspace_id: &str,
-        window_id: &str,
-        seen: &mut BTreeSet<&'a str>,
+/// The panes a window's layout may refer to.
+struct LayoutOwner<'a> {
+    panes: &'a BTreeMap<&'a str, &'a PaneInfo>,
+    graphical: &'a BTreeMap<&'a str, &'a GraphicalPaneInfo>,
+    chat: Option<&'a ChatPaneInfo>,
+    workspace_id: &'a str,
+    window_id: &'a str,
+}
+
+impl LayoutOwner<'_> {
+    fn validate(&self, node: &LayoutNode) -> Result<()> {
+        self.walk(node, &mut BTreeSet::new(), 0)
+    }
+
+    fn walk<'n>(
+        &self,
+        node: &'n LayoutNode,
+        seen: &mut BTreeSet<&'n str>,
         depth: usize,
     ) -> Result<()> {
         ensure!(depth <= MAX_LAYOUT_DEPTH, "layout depth limit");
@@ -3431,24 +3478,31 @@ fn validate_owned_layout(
         }
         match node {
             LayoutNode::Leaf { pane_id } => {
-                let pane = panes
+                let pane = self
+                    .panes
                     .get(pane_id.as_str())
                     .context("layout refers to unknown pane")?;
                 ensure!(
-                    pane.workspace_id.as_deref() == Some(workspace_id)
-                        && pane.window_id.as_deref() == Some(window_id),
+                    pane.workspace_id.as_deref() == Some(self.workspace_id)
+                        && pane.window_id.as_deref() == Some(self.window_id),
                     "layout pane belongs to another workspace/window"
                 );
             }
             LayoutNode::Graphical { pane_id } => {
-                let pane = graphical
+                let pane = self
+                    .graphical
                     .get(pane_id.as_str())
                     .context("layout refers to unknown graphical pane")?;
                 ensure!(
-                    pane.workspace_id == workspace_id && pane.window_id == window_id,
+                    pane.workspace_id == self.workspace_id && pane.window_id == self.window_id,
                     "layout pane belongs to another workspace/window"
                 );
             }
+            LayoutNode::Chat { pane_id } => ensure!(
+                self.chat
+                    .is_some_and(|pane| pane.id == *pane_id && pane.window_id == self.window_id),
+                "layout refers to another window's chat pane"
+            ),
             LayoutNode::Split {
                 ratio,
                 first,
@@ -3459,37 +3513,12 @@ fn validate_owned_layout(
                     (1..1000).contains(ratio),
                     "split ratio must be 1..999 thousandths"
                 );
-                walk(
-                    first,
-                    panes,
-                    graphical,
-                    workspace_id,
-                    window_id,
-                    seen,
-                    depth + 1,
-                )?;
-                walk(
-                    second,
-                    panes,
-                    graphical,
-                    workspace_id,
-                    window_id,
-                    seen,
-                    depth + 1,
-                )?;
+                self.walk(first, seen, depth + 1)?;
+                self.walk(second, seen, depth + 1)?;
             }
         }
         Ok(())
     }
-    walk(
-        node,
-        panes,
-        graphical,
-        workspace_id,
-        window_id,
-        &mut BTreeSet::new(),
-        0,
-    )
 }
 fn workspace_exists(state: &State, workspace_id: &str) -> bool {
     state
@@ -3530,31 +3559,18 @@ fn close_membership(r: &mut RegistrySnapshot, pane_id: &str) -> Result<bool> {
         .take()
         .and_then(|layout| remove_layout_pane(layout, pane_id));
     window.revision = next_revision(window.revision)?;
-    if !r.panes.iter().any(|p| {
-        p.workspace_id.as_deref() == Some(&workspace_id)
-            && p.window_id.as_deref() == Some(&window_id)
-    }) && !r
-        .graphical_panes
-        .iter()
-        .any(|p| p.workspace_id == workspace_id && p.window_id == window_id)
-    {
+    let occupied = chat::executes(r, &workspace_id, Some(&window_id))
+        || chat::of(r, &workspace_id).is_some_and(|pane| pane.window_id == window_id);
+    let w = r
+        .workspaces
+        .iter_mut()
+        .find(|w| w.id == workspace_id)
+        .context("unknown owning workspace")?;
+    if !occupied {
         w.windows.retain(|w| w.id != window_id);
     }
     w.revision = next_revision(w.revision)?;
-    if w.windows.is_empty()
-        && !r
-            .panes
-            .iter()
-            .any(|p| p.workspace_id.as_deref() == Some(&workspace_id))
-        && !r
-            .graphical_panes
-            .iter()
-            .any(|p| p.workspace_id == workspace_id)
-    {
-        r.workspaces.retain(|w| w.id != workspace_id);
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(chat::retire_workspace(r, &workspace_id))
 }
 fn validate_record(record: &Record) -> Result<()> {
     ensure!(
@@ -3652,7 +3668,14 @@ fn validate_record(record: &Record) -> Result<()> {
             );
             valid_name(&window.name)?;
             if let Some(node) = &window.layout {
-                validate_owned_layout(node, &panes, &graphical, &w.id, &window.id)?;
+                LayoutOwner {
+                    panes: &panes,
+                    graphical: &graphical,
+                    chat: chat::of(r, &w.id),
+                    workspace_id: &w.id,
+                    window_id: &window.id,
+                }
+                .validate(node)?;
             }
         }
         workspaces.insert(w.id.as_str(), window_ids);
@@ -3678,7 +3701,15 @@ fn validate_record(record: &Record) -> Result<()> {
             "unknown graphical window"
         );
     }
-    Ok(())
+    chat::validate(
+        r,
+        |id| panes.contains_key(id) || graphical.contains_key(id),
+        |workspace, window| {
+            workspaces
+                .get(workspace)
+                .is_some_and(|windows| windows.contains(window))
+        },
+    )
 }
 pub(crate) fn private_directory(root: &Path) -> Result<()> {
     if !root.exists() {
@@ -3725,6 +3756,7 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
         .context("decode registry (never discard unreadable metadata)")?;
     let legacy_binding = matches!(value["version"].as_u64(), Some(1 | 2));
     let upgraded = matches!(value["version"].as_u64(), Some(1..=3));
+    let predates_chat = matches!(value["version"].as_u64(), Some(1..=4));
     // LEGACY_COMPAT(next-major): one-shot v1 metadata upgrade, not a wire/runtime shim.
     // Window IDs reuse their workspace UUID in a distinct typed identity domain.
     if value["version"] == 1 {
@@ -3769,7 +3801,7 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
                             referenced.insert(pane_id.clone());
                             true
                         }
-                        LayoutNode::Graphical { .. } => false,
+                        LayoutNode::Graphical { .. } | LayoutNode::Chat { .. } => false,
                         LayoutNode::Split { first, second, .. } => {
                             owned(first, panes, id, referenced)
                                 && owned(second, panes, id, referenced)
@@ -3817,13 +3849,29 @@ fn read_record(root: &Path) -> Result<Option<Record>> {
         value["directories"] = json!({});
         value["automatic"] = json!({});
     }
-    let record: Record = serde_json::from_value(value).context("decode registry metadata")?;
+    // LEGACY_COMPAT(next-major): v4 had no chat panes. Add them once; from here
+    // on, a workspace without one means that its user closed it.
+    if predates_chat {
+        value["version"] = json!(STORAGE_VERSION);
+    }
+    let mut record: Record = serde_json::from_value(value).context("decode registry metadata")?;
+    if predates_chat {
+        let ids: Vec<_> = record
+            .registry
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        for id in ids {
+            chat::provision(&mut record.registry, &id)?;
+        }
+    }
     ensure!(
         record.registry.graphical_panes.is_empty(),
         "recovery records cannot contain graphical registrations"
     );
     validate_record(&record)?;
-    if upgraded {
+    if predates_chat {
         persist(root, &record)?;
     }
     Ok(Some(record))
@@ -3842,6 +3890,7 @@ fn durable_record(record: &Record) -> DurableRecord<'_> {
             revision: record.registry.revision,
             workspaces: graphical::DurableWorkspaces(record),
             panes: DurablePanes(&record.registry.panes),
+            chat_panes: graphical::DurableChats(record),
         },
     }
 }

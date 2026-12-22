@@ -6319,6 +6319,7 @@ mod tests {
         let query = std::str::from_utf8(&query).unwrap();
         let id = query.split("i=").nth(1).unwrap().split(',').next().unwrap();
         app.colors.feed(format!("graphics;Gi={id};OK").as_bytes());
+        crate::app::tests::show_chat(&mut app, "workspace");
         open_channel(&mut app.chat, 0);
         let size = size();
         let theme = Theme::default();
@@ -6480,6 +6481,7 @@ mod tests {
         let (mut app, input) = fixture();
         attach_fixture(&mut app);
         app.pane_padding = crate::appearance::FANCY_PANE_PADDING;
+        crate::app::tests::show_chat(&mut app, "workspace");
         open_channel(&mut app.chat, 2);
         let job = app.chat.next_job(false).unwrap().0;
         let job = app.chat.track(job);

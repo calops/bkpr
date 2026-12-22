@@ -791,6 +791,8 @@ impl App {
                                 selection: navigate.then_some(selection),
                             },
                             navigate.then_some(ManagementIntent {
+                                opens_chat: false,
+                                jump: None,
                                 epoch: self.selection_epoch,
                                 selection: None,
                                 created_directory: None,

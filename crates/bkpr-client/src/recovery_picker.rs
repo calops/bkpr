@@ -292,7 +292,7 @@ fn projections(layout: Option<&LayoutNode>, pane: &str) -> usize {
     match layout {
         None => 0,
         Some(LayoutNode::Leaf { pane_id }) => usize::from(pane_id == pane),
-        Some(LayoutNode::Graphical { .. }) => 0,
+        Some(LayoutNode::Graphical { .. } | LayoutNode::Chat { .. }) => 0,
         Some(LayoutNode::Split { first, second, .. }) => {
             projections(Some(first), pane) + projections(Some(second), pane)
         }
@@ -500,6 +500,7 @@ mod tests {
     fn started() -> Value {
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 10,
             workspaces: vec![Workspace {
                 id: "workspace".into(),

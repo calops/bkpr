@@ -638,6 +638,12 @@ fn initial_window<'a>(workspace: &'a Workspace, registry: &RegistrySnapshot) -> 
         .windows
         .iter()
         .find(|window| has_running_projection(window.layout.as_ref(), registry))
+        .or_else(|| {
+            workspace
+                .windows
+                .iter()
+                .find(|window| !matches!(window.layout, Some(LayoutNode::Chat { .. })))
+        })
         .or_else(|| workspace.windows.first())
 }
 
@@ -649,13 +655,7 @@ pub(crate) fn zoomable_layout(layout: Option<&LayoutNode>, pane: &str) -> bool {
 }
 
 pub(super) fn contains_leaf(layout: Option<&LayoutNode>, pane: &str) -> bool {
-    match layout {
-        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => pane_id == pane,
-        Some(LayoutNode::Split { first, second, .. }) => {
-            contains_leaf(Some(first), pane) || contains_leaf(Some(second), pane)
-        }
-        None => false,
-    }
+    layout.is_some_and(|layout| layout.contains(pane))
 }
 
 fn has_running_projection(layout: Option<&LayoutNode>, registry: &RegistrySnapshot) -> bool {
@@ -672,81 +672,112 @@ fn has_running_projection(layout: Option<&LayoutNode>, registry: &RegistrySnapsh
             has_running_projection(Some(first), registry)
                 || has_running_projection(Some(second), registry)
         }
-        None => false,
+        Some(LayoutNode::Chat { .. }) | None => false,
     }
+}
+
+/// An identified pane's authoritative placement, whatever it displays.
+pub(crate) struct OwnedPane<'a> {
+    pub workspace: &'a str,
+    pub window: &'a str,
+    /// Exact leaf to place in the owning window's layout.
+    pub leaf: LayoutNode,
+    /// The owning window's layout already contains it.
+    pub displayed: bool,
+}
+
+pub(crate) fn owned_pane<'a>(registry: &'a RegistrySnapshot, id: &str) -> Option<OwnedPane<'a>> {
+    let pane_id = id.to_owned();
+    let (workspace, window, leaf) =
+        if let Some(pane) = registry.panes.iter().find(|pane| pane.id == id) {
+            (
+                pane.workspace_id.as_ref()?,
+                pane.window_id.as_ref()?,
+                LayoutNode::Leaf { pane_id },
+            )
+        } else if let Some(pane) = registry.graphical_panes.iter().find(|pane| pane.id == id) {
+            (
+                &pane.workspace_id,
+                &pane.window_id,
+                LayoutNode::Graphical { pane_id },
+            )
+        } else {
+            let pane = registry.chat_panes.iter().find(|pane| pane.id == id)?;
+            (
+                &pane.workspace_id,
+                &pane.window_id,
+                LayoutNode::Chat { pane_id },
+            )
+        };
+    let displayed = registry
+        .workspaces
+        .iter()
+        .filter(|entry| entry.id == *workspace)
+        .flat_map(|entry| &entry.windows)
+        .any(|entry| entry.id == *window && contains_leaf(entry.layout.as_ref(), id));
+    Some(OwnedPane {
+        workspace,
+        window,
+        leaf,
+        displayed,
+    })
+}
+
+pub(crate) fn chat_pane<'a>(
+    registry: &'a RegistrySnapshot,
+    workspace: &str,
+) -> Option<&'a ChatPaneInfo> {
+    registry
+        .chat_panes
+        .iter()
+        .find(|pane| pane.workspace_id == workspace)
 }
 
 pub fn leaves(layout: Option<&LayoutNode>, result: &mut Vec<String>) {
     match layout {
-        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => {
-            result.push(pane_id.clone())
-        }
         Some(LayoutNode::Split { first, second, .. }) => {
             leaves(Some(first), result);
             leaves(Some(second), result);
         }
+        Some(leaf) => result.extend(leaf.pane_id().map(str::to_owned)),
         None => {}
     }
 }
-pub fn split_leaf(
-    layout: Option<LayoutNode>,
-    target: &str,
-    pane: &str,
-    axis: Axis,
-) -> Option<LayoutNode> {
-    split_owned_leaf(layout, target, pane, axis, false)
-}
 
-pub(crate) fn split_owned_leaf(
+/// Split `target` with an existing owned leaf, or place it in an empty layout.
+pub(crate) fn split_leaf(
     layout: Option<LayoutNode>,
     target: &str,
-    pane: &str,
+    leaf: LayoutNode,
     axis: Axis,
-    graphical: bool,
-) -> Option<LayoutNode> {
-    let leaf = || {
-        if graphical {
-            LayoutNode::Graphical {
-                pane_id: pane.into(),
-            }
-        } else {
-            LayoutNode::Leaf {
-                pane_id: pane.into(),
-            }
-        }
-    };
+) -> LayoutNode {
     match layout {
-        Some(node) if node.pane_id() == Some(target) => Some(LayoutNode::Split {
+        Some(node) if node.pane_id() == Some(target) => LayoutNode::Split {
             axis,
             ratio: 500,
             first: Box::new(node),
-            second: Box::new(leaf()),
-        }),
+            second: Box::new(leaf),
+        },
         Some(LayoutNode::Split {
             axis: old,
             ratio,
             first,
             second,
-        }) => Some(LayoutNode::Split {
-            axis: old,
-            ratio,
-            first: Box::new(split_owned_leaf(
-                Some(*first),
-                target,
-                pane,
-                axis,
-                graphical,
-            )?),
-            second: Box::new(split_owned_leaf(
-                Some(*second),
-                target,
-                pane,
-                axis,
-                graphical,
-            )?),
-        }),
-        None => Some(leaf()),
-        other => other,
+        }) => {
+            let (first, second) = if first.contains(target) {
+                (split_leaf(Some(*first), target, leaf, axis), *second)
+            } else {
+                (*first, split_leaf(Some(*second), target, leaf, axis))
+            };
+            LayoutNode::Split {
+                axis: old,
+                ratio,
+                first: Box::new(first),
+                second: Box::new(second),
+            }
+        }
+        Some(other) => other,
+        None => leaf,
     }
 }
 pub fn remove_leaf(layout: Option<LayoutNode>, target: &str) -> Option<LayoutNode> {
@@ -805,9 +836,6 @@ pub fn layout_rects(layout: Option<&LayoutNode>, rect: Rect, result: &mut Vec<(S
         return;
     }
     match layout {
-        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => {
-            result.push((pane_id.clone(), rect))
-        }
         Some(LayoutNode::Split {
             axis,
             ratio,
@@ -821,6 +849,7 @@ pub fn layout_rects(layout: Option<&LayoutNode>, rect: Rect, result: &mut Vec<(S
                 layout_rects(Some(first), rect, result);
             }
         }
+        Some(leaf) => result.extend(leaf.pane_id().map(|id| (id.to_owned(), rect))),
         None => {}
     }
 }
@@ -1205,8 +1234,6 @@ pub struct ChromeContext<'a> {
     pub size: Size,
     pub state: &'a Controller,
     pub rects: &'a [(String, Rect)],
-    /// The selected chat workspace's frame, which does not own a native pane.
-    pub chat_frame: Option<Rect>,
     /// Frame text is omitted only for material-ready rectangles.
     pub pane_graphics: &'a [Rect],
     /// Rows from the passive guide's top through the sidebar's bottom.
@@ -1218,25 +1245,15 @@ pub struct ChromeContext<'a> {
 impl ChromeContext<'_> {
     pub(crate) fn pane_frames(
         &self,
-    ) -> impl Iterator<Item = (Option<&str>, Rect, bkpr_tui_framework::window::PaneChrome)> + Clone + '_
-    {
-        self.rects
-            .iter()
-            .map(|(id, rect)| {
-                let chrome = pane_chrome(
-                    Some(id.as_str()),
-                    self.state.focused.as_deref(),
-                    self.hovered_pane,
-                );
-                (Some(id.as_str()), *rect, chrome)
-            })
-            .chain(self.chat_frame.map(|rect| {
-                (
-                    None,
-                    rect,
-                    pane_chrome(None, self.state.focused.as_deref(), self.hovered_pane),
-                )
-            }))
+    ) -> impl Iterator<Item = (Rect, bkpr_tui_framework::window::PaneChrome)> + Clone + '_ {
+        self.rects.iter().map(|(id, rect)| {
+            let chrome = pane_chrome(
+                Some(id.as_str()),
+                self.state.focused.as_deref(),
+                self.hovered_pane,
+            );
+            (*rect, chrome)
+        })
     }
 }
 
@@ -1252,24 +1269,32 @@ fn focused_tree_pane(
     session: &crate::tree::Session,
     active: crate::tree::Owner,
 ) -> bool {
-    if let crate::tree::Kind::Native(SidebarRowKind::Graphical { index, .. }) = entry.kind {
-        let pane = &session.registry.graphical_panes[index];
-        return entry.owner == active
-            && session.focused.as_ref() == Some(&pane.id)
-            && session.workspace.as_ref() == Some(&pane.workspace_id)
-            && session.window.as_ref() == Some(&pane.window_id);
-    }
-    let index = match entry.kind {
+    let registry = &session.registry;
+    let (pane, workspace, window) = match entry.kind {
+        crate::tree::Kind::Native(SidebarRowKind::Graphical { index, .. }) => {
+            let pane = &registry.graphical_panes[index];
+            (&pane.id, Some(&pane.workspace_id), Some(&pane.window_id))
+        }
+        crate::tree::Kind::Native(SidebarRowKind::Chat { index, .. }) => {
+            let pane = &registry.chat_panes[index];
+            (&pane.id, Some(&pane.workspace_id), Some(&pane.window_id))
+        }
         crate::tree::Kind::Native(
             SidebarRowKind::Pane { index, .. } | SidebarRowKind::Detail { index },
-        ) => index,
+        ) => {
+            let pane = &registry.panes[index];
+            (
+                &pane.id,
+                pane.workspace_id.as_ref(),
+                pane.window_id.as_ref(),
+            )
+        }
         _ => return false,
     };
-    let pane = &session.registry.panes[index];
     entry.owner == active
-        && session.focused.as_ref() == Some(&pane.id)
-        && session.workspace.as_ref() == pane.workspace_id.as_ref()
-        && session.window.as_ref() == pane.window_id.as_ref()
+        && session.focused.as_ref() == Some(pane)
+        && session.workspace.as_ref() == workspace
+        && session.window.as_ref() == window
 }
 
 fn selected_tree_row(
@@ -1294,7 +1319,8 @@ struct NativeRowContext<'a> {
     known: Option<&'a PaneSnapshot>,
     width: u16,
     status_width: u16,
-    workspace_chat: Option<char>,
+    /// The workspace's channels need attention and this row reports it.
+    attention: bool,
     row: u16,
     highlighted: bool,
 }
@@ -1389,13 +1415,21 @@ fn sidebar_status_column(row_width: u16) -> u16 {
     row_width.saturating_sub(1)
 }
 
-fn workspace_chat_column(entry: &crate::tree::TreeRow, row_width: u16) -> Option<u16> {
-    (entry.content_column() < row_width
-        && matches!(
-            entry.kind,
-            crate::tree::Kind::Native(SidebarRowKind::Workspace { .. })
-        ))
-    .then(|| sidebar_status_column(row_width))
+const CHAT: char = '\u{f0ede}';
+const CHAT_ATTENTION: char = '\u{f0b7a}';
+
+/// Where a row reports channel attention: the chat's own icon, or the status
+/// column of a workspace whose chat row isn't shown.
+fn channel_attention_column(entry: &crate::tree::TreeRow, row_width: u16) -> Option<u16> {
+    match entry.kind {
+        crate::tree::Kind::Native(SidebarRowKind::Workspace { .. }) => {
+            (entry.content_column() < row_width).then(|| sidebar_status_column(row_width))
+        }
+        crate::tree::Kind::Native(SidebarRowKind::Chat { .. }) => {
+            (entry.icon_column() < row_width).then(|| entry.icon_column())
+        }
+        _ => None,
+    }
 }
 
 /// Shared native formatting: the registry and row list always belong to one owner.
@@ -1412,7 +1446,7 @@ fn native_row_label(
         known,
         width,
         status_width,
-        workspace_chat,
+        attention,
         row,
         highlighted,
     } = context;
@@ -1428,13 +1462,9 @@ fn native_row_label(
                 .filter(|pane| pane.workspace_id.as_ref() == Some(&workspace.id))
                 .filter_map(|pane| pane.project.as_ref())
                 .filter_map(|project| project.ci.as_ref());
-            let available = if workspace_chat.is_some() {
-                status_width
-            } else {
-                width
-            }
-            .saturating_sub(entry.content_column());
-            let caption_width = if workspace_chat.is_some() {
+            let available =
+                if attention { status_width } else { width }.saturating_sub(entry.content_column());
+            let caption_width = if attention {
                 // Leave a word gap before the glyph when there is room. The
                 // glyph itself ends the text row, just like a pane status.
                 available.saturating_sub(2)
@@ -1458,10 +1488,10 @@ fn native_row_label(
             } else if suffix > 0 {
                 label.push_str(" ···");
             }
-            if let Some(glyph) = workspace_chat {
+            if attention {
                 let padding = available - 1 - name.width - suffix;
                 label.extend(std::iter::repeat_n(' ', usize::from(padding)));
-                label.push(glyph);
+                label.push(CHAT_ATTENTION);
             }
         }
         SidebarRowKind::Projects { index } => {
@@ -1569,6 +1599,12 @@ fn native_row_label(
             let display = &registry.graphical_panes[index];
             label.push_str(if projected { "▣ " } else { "□ " });
             SidebarCaptionPart::fit(&display.title, width.saturating_sub(entry.content_column()))
+                .push_to(&mut label);
+        }
+        SidebarRowKind::Chat { .. } => {
+            label.push(if attention { CHAT_ATTENTION } else { CHAT });
+            label.push(' ');
+            SidebarCaptionPart::fit("Chat", width.saturating_sub(entry.content_column()))
                 .push_to(&mut label);
         }
         SidebarRowKind::Detail { index } => {
@@ -1717,7 +1753,10 @@ fn render_chrome(
         let plate = highlighted
             && tree_popup.is_some_and(|(_, background)| matches!(background, ColorSource::Rgb(_)));
         let selected = tree.active && entry.target.is_some() && entry.target == tree.cursor;
-        let chat_column = workspace_chat_column(entry, status_width);
+        let attention = tree.channel_attention(entry);
+        let attention_column = attention
+            .then(|| channel_attention_column(entry, status_width))
+            .flatten();
         let (mut label, marker_x) = match entry.kind {
             crate::tree::Kind::Session => (
                 session_caption(
@@ -1743,13 +1782,7 @@ fn render_chrome(
                         known,
                         width: row_width,
                         status_width,
-                        workspace_chat: chat_column.map(|_| {
-                            if tree.channel_attention(entry) {
-                                '\u{f0b7a}'
-                            } else {
-                                '\u{f0ede}'
-                            }
-                        }),
+                        attention: attention_column.is_some(),
                         row,
                         highlighted,
                     },
@@ -1768,6 +1801,7 @@ fn render_chrome(
                             | SidebarRowKind::Window { .. }
                             | SidebarRowKind::Pane { .. }
                             | SidebarRowKind::Graphical { .. }
+                            | SidebarRowKind::Chat { .. }
                     )
             )
         {
@@ -1775,7 +1809,13 @@ fn render_chrome(
             cursor.y = row;
         }
         let row_selected = selected_tree_row(entry, tree, session, active) && !plate;
-        if row_selected && chat_column.is_none() {
+        if row_selected
+            && !(attention_column.is_some()
+                && matches!(
+                    entry.kind,
+                    crate::tree::Kind::Native(SidebarRowKind::Workspace { .. })
+                ))
+        {
             let columns = unicode_width::UnicodeWidthStr::width(label.as_str());
             label.extend(std::iter::repeat_n(
                 ' ',
@@ -1803,8 +1843,7 @@ fn render_chrome(
     }
     let borders: Vec<_> = context
         .pane_frames()
-        .filter(|(_, rect, _)| !pane_graphics.contains(rect))
-        .map(|(_, rect, chrome)| (rect, chrome))
+        .filter(|(rect, _)| !pane_graphics.contains(rect))
         .collect();
     bkpr_tui_framework::window::pane_border_rows(size, &borders, &mut lines);
     if let Some((rect, label)) = zoom_label(state, rects, pane_graphics) {
@@ -1976,7 +2015,9 @@ pub(crate) fn theme_tree_chrome(
         let role = match kind {
             SidebarRowKind::Workspace { .. } => Role::Title,
             SidebarRowKind::Window { .. } => Role::Base,
-            SidebarRowKind::Pane { .. } | SidebarRowKind::Graphical { .. } => {
+            SidebarRowKind::Pane { .. }
+            | SidebarRowKind::Graphical { .. }
+            | SidebarRowKind::Chat { .. } => {
                 if focused_tree_pane(entry, session, active) {
                     Role::Title
                 } else {
@@ -1991,8 +2032,8 @@ pub(crate) fn theme_tree_chrome(
             rect: row_rect,
             role,
         });
-        if let Some(column) = workspace_chat_column(entry, status_width)
-            && tree.channel_attention(entry)
+        if tree.channel_attention(entry)
+            && let Some(column) = channel_attention_column(entry, status_width)
         {
             spans.push(RoleSpan {
                 rect: Rect {
@@ -2186,9 +2227,9 @@ pub(crate) fn theme_tree_chrome(
         bkpr_tui_framework::window::PaneChrome::Hovered,
         bkpr_tui_framework::window::PaneChrome::Focused,
     ] {
-        for (_, rect, chrome) in context
+        for (rect, chrome) in context
             .pane_frames()
-            .filter(|(_, _, chrome)| *chrome == pane_chrome)
+            .filter(|(_, chrome)| *chrome == pane_chrome)
         {
             if pane_graphics.contains(&rect) {
                 // Main's decorate_characters fills rich frame cells with the
@@ -2331,7 +2372,6 @@ mod tests {
                 size: self.size,
                 state: self.state,
                 rects: self.rects,
-                chat_frame: None,
                 pane_graphics: self.pane_graphics,
                 guide_rows: self.guide_rows,
                 hovered_pane: None,
@@ -2524,57 +2564,6 @@ mod tests {
     }
 
     #[test]
-    fn chat_outer_frame_uses_native_outline_and_material_fallback() {
-        let session = session_fixture(FIXTURE_OWNER, "local");
-        let mut state = Controller::new(&session.registry);
-        let pane = session.registry.panes[0].id.clone();
-        state.focused = Some(pane.clone());
-        let mut tree = crate::tree::Tree::new();
-        tree.reconcile(vec![session], FIXTURE_OWNER);
-        let mut surface = capture_surface();
-        let size = surface.frame.size;
-        let (_, outer) = screen_geometry(size, tree.preferred_columns);
-        let mut theme = Theme::default();
-        crate::appearance::update_theme(&mut theme, &Default::default());
-        let paint = |surface: &mut UiSurface,
-                     rects: &[(String, Rect)],
-                     chat_frame,
-                     pane_graphics: &[Rect]| {
-            let context = || TreeChromeContext {
-                native: ChromeContext {
-                    size,
-                    state: &state,
-                    rects,
-                    chat_frame,
-                    pane_graphics,
-                    guide_rows: 0,
-                    hovered_pane: None,
-                },
-                tree: &tree,
-                active: FIXTURE_OWNER,
-                popup: None,
-            };
-            tree_chrome(surface, context(), &mut Vec::new(), &mut Vec::new());
-            theme_tree_chrome(
-                surface,
-                &theme,
-                context(),
-                &ProjectPalette::default(),
-                &[],
-                (&mut Vec::new(), &mut GuideProjection::default()),
-            );
-        };
-        let corner = usize::from(outer.x);
-        paint(&mut surface, &[(pane, outer)], None, &[]);
-        let native = surface.frame.rows[0].cells[corner].clone();
-        assert_eq!(native.text, "╭");
-        paint(&mut surface, &[], Some(outer), &[]);
-        assert_eq!(surface.frame.rows[0].cells[corner], native);
-        paint(&mut surface, &[], Some(outer), &[outer]);
-        assert_eq!(surface.frame.rows[0].cells[corner].text, " ");
-    }
-
-    #[test]
     fn sidebar_project_names_and_pane_icons_share_global_host_qualified_slots() {
         use crate::project_colors::ProjectHost;
         use crate::tree::{Owner, Tree};
@@ -2605,7 +2594,6 @@ mod tests {
                     size,
                     state: &state,
                     rects: &[],
-                    chat_frame: None,
                     pane_graphics: &[],
                     guide_rows: 0,
                     hovered_pane: None,
@@ -2666,7 +2654,6 @@ mod tests {
                     size,
                     state: &state,
                     rects: &[],
-                    chat_frame: None,
                     pane_graphics: &[],
                     guide_rows: 0,
                     hovered_pane: None,
@@ -2714,7 +2701,6 @@ mod tests {
                     size,
                     state: &state,
                     rects: &[],
-                    chat_frame: None,
                     pane_graphics: &[],
                     guide_rows: 0,
                     hovered_pane: None,
@@ -2775,12 +2761,10 @@ mod tests {
             .content_column()
             + 1;
         let scroll_guide_rows = size.rows - tree.rows.len() as u16 - 1;
-        for (columns, guide_rows, scrolled, attention, glyph) in [
-            (None, 0, false, false, "\u{f0ede}"),
-            (None, 0, false, true, "\u{f0b7a}"),
-            (None, scroll_guide_rows, true, false, "\u{f0ede}"),
-            (None, scroll_guide_rows, true, true, "\u{f0b7a}"),
-            (Some(narrow), 0, false, false, "\u{f0ede}"),
+        for (columns, guide_rows, scrolled) in [
+            (None, 0, false),
+            (None, scroll_guide_rows, true),
+            (Some(narrow), 0, false),
         ] {
             tree.preferred_columns = columns;
             let sidebar = screen_geometry(size, columns).0;
@@ -2791,13 +2775,7 @@ mod tests {
                 super::sidebar_scrollbar(&tree, available).is_some(),
                 scrolled
             );
-            tree.set_channel_attention(
-                FIXTURE_OWNER,
-                attention
-                    .then(|| workspace_id.clone())
-                    .into_iter()
-                    .collect(),
-            );
+            tree.set_channel_attention(FIXTURE_OWNER, [workspace_id.clone()].into());
             let hits = super::tree_chrome(
                 &mut surface,
                 super::TreeChromeContext {
@@ -2805,7 +2783,6 @@ mod tests {
                         size,
                         state: &state,
                         rects: &[],
-                        chat_frame: None,
                         pane_graphics: &[],
                         guide_rows,
                         hovered_pane: None,
@@ -2826,7 +2803,7 @@ mod tests {
             let col = usize::from(col);
             let row = usize::from(row);
             let cells = &surface.frame.rows;
-            assert_eq!(cells[row].cells[col].text, glyph);
+            assert_eq!(cells[row].cells[col].text, "\u{f0b7a}");
             assert_eq!(cells[row].cells[col].width, 1);
             let right = &cells[row].cells[col + 1];
             if columns.is_none() {
@@ -2847,6 +2824,155 @@ mod tests {
                 assert!(matches!(cells[row].cells[col + 2].text.as_str(), "┃" | "│"));
             }
         }
+    }
+
+    #[test]
+    fn a_chat_row_leads_its_workspace_with_its_own_icon_and_reports_attention() {
+        use crate::tree::{Node, Target, Tree};
+        let (pane, _) = capture_fixture();
+        let mut registry = capture_registry(&pane);
+        let workspace = registry.workspaces[0].id.clone();
+        registry.workspaces[0].windows.insert(
+            0,
+            window(
+                "chat-window",
+                Some(LayoutNode::Chat {
+                    pane_id: "chat".into(),
+                }),
+            ),
+        );
+        registry.chat_panes.push(ChatPaneInfo {
+            id: "chat".into(),
+            workspace_id: workspace.clone(),
+            window_id: "chat-window".into(),
+        });
+        let state = Controller::new(&registry);
+        assert_eq!(state.focused.as_ref(), Some(&pane.id));
+        let mut session = session_fixture(FIXTURE_OWNER, "local");
+        let model = std::sync::Arc::get_mut(&mut session).unwrap();
+        model.rows = state.sidebar.rows.clone().into();
+        model.registry = std::sync::Arc::new(registry);
+        let mut tree = Tree::new();
+        tree.reconcile(vec![session], FIXTURE_OWNER);
+        let mut surface = capture_surface();
+        let size = surface.frame.size;
+        let chat = Node::Native(SidebarTarget::Pane {
+            workspace: workspace.clone(),
+            pane: "chat".into(),
+        });
+        let shell = Node::Native(SidebarTarget::Pane {
+            workspace: workspace.clone(),
+            pane: pane.id.clone(),
+        });
+        let owner = Node::Native(SidebarTarget::Workspace(workspace.clone()));
+        let mut paint = |tree: &Tree| {
+            let hits = super::tree_chrome(
+                &mut surface,
+                super::TreeChromeContext {
+                    native: ChromeContext {
+                        size,
+                        state: &state,
+                        rects: &[],
+                        pane_graphics: &[],
+                        guide_rows: 0,
+                        hovered_pane: None,
+                    },
+                    tree,
+                    active: FIXTURE_OWNER,
+                    popup: None,
+                },
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+            let rows = &surface.frame.rows;
+            hits.into_iter()
+                .map(|(target, row)| {
+                    let text = rows[usize::from(row)]
+                        .cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>();
+                    (target.node, (row, text))
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let rows = paint(&tree);
+        let (chat_row, text) = rows[&chat].clone();
+        assert!(text.contains("\u{f0ede} Chat"), "{text}");
+        assert!(chat_row < rows[&shell].0);
+        assert!(
+            super::tree_artwork_rows(&tree, size, 0).all(|(_, _, _, row)| row != chat_row),
+            "a chat has no bee"
+        );
+
+        tree.set_channel_attention(FIXTURE_OWNER, [workspace].into());
+        let rows = paint(&tree);
+        assert!(rows[&chat].1.contains("\u{f0b7a} Chat"));
+        assert!(!rows[&owner].1.contains('\u{f0b7a}'));
+
+        tree.select(Target {
+            owner: FIXTURE_OWNER,
+            node: owner.clone(),
+        });
+        tree.fold(Some(true));
+        let rows = paint(&tree);
+        assert!(!rows.contains_key(&chat));
+        assert!(rows[&owner].1.contains('\u{f0b7a}'));
+    }
+
+    #[test]
+    fn a_split_chat_nests_with_its_sibling_under_their_window() {
+        use crate::tree::{Node, Tree};
+        let (pane, _) = capture_fixture();
+        let mut registry = capture_registry(&pane);
+        let workspace = registry.workspaces[0].id.clone();
+        let window_id = registry.workspaces[0].windows[0].id.clone();
+        let shared = &mut registry.workspaces[0].windows[0];
+        shared.layout = Some(split_leaf(
+            shared.layout.take(),
+            &pane.id,
+            LayoutNode::Chat {
+                pane_id: "chat".into(),
+            },
+            Axis::Horizontal,
+        ));
+        registry.workspaces[0].windows.push(window("empty", None));
+        registry.chat_panes.push(ChatPaneInfo {
+            id: "chat".into(),
+            workspace_id: workspace.clone(),
+            window_id: window_id.clone(),
+        });
+        let state = Controller::new(&registry);
+        let mut session = session_fixture(FIXTURE_OWNER, "local");
+        let model = std::sync::Arc::get_mut(&mut session).unwrap();
+        model.rows = state.sidebar.rows.clone().into();
+        model.registry = std::sync::Arc::new(registry);
+        let mut tree = Tree::new();
+        tree.reconcile(vec![session], FIXTURE_OWNER);
+        let place = |id: &str| {
+            let node = Node::Native(SidebarTarget::Pane {
+                workspace: workspace.clone(),
+                pane: id.into(),
+            });
+            tree.rows
+                .iter()
+                .find(|row| {
+                    row.target
+                        .as_ref()
+                        .is_some_and(|target| target.node == node)
+                })
+                .map(|row| (row.parent.clone().map(|parent| parent.node), row.depth))
+                .unwrap()
+        };
+        let (parent, depth) = place("chat");
+        assert_eq!(
+            parent,
+            Some(Node::Native(SidebarTarget::Window {
+                workspace: workspace.clone(),
+                window: window_id,
+            }))
+        );
+        assert_eq!(place(&pane.id), (parent, depth));
     }
 
     fn caption_group(name: &str, host: Option<&str>, status: SessionStatus) -> SessionGroup {
@@ -3041,12 +3167,7 @@ mod tests {
                     .unwrap();
                 let start = entry.content_column();
                 let width = start + budget;
-                let workspace_marker = if matches!(target, SidebarTarget::Workspace(_)) {
-                    2
-                } else {
-                    0
-                };
-                state.sidebar.preferred_columns = Some(width + workspace_marker);
+                state.sidebar.preferred_columns = Some(width);
                 let size = surface.frame.size;
                 let hits = paint_fixture(
                     &mut surface,
@@ -3954,6 +4075,7 @@ mod tests {
     fn passive_guide_reservation_bounds_items_and_hits() {
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: (0..20)
                 .map(|index| Workspace {
@@ -4099,6 +4221,7 @@ mod tests {
         live.window_id = Some("current-window".into());
         let mut registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![
                 Workspace {
@@ -4143,6 +4266,7 @@ mod tests {
         };
         RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![
                 Workspace {
@@ -4152,7 +4276,12 @@ mod tests {
                     windows: vec![
                         window(
                             "first",
-                            split_leaf(Some(leaf("a")), "a", "b", Axis::Horizontal),
+                            Some(split_leaf(
+                                Some(leaf("a")),
+                                "a",
+                                leaf("b"),
+                                Axis::Horizontal,
+                            )),
                         ),
                         window("history", Some(leaf("old"))),
                         window("second", Some(leaf("c"))),
@@ -4346,13 +4475,19 @@ mod tests {
 
     #[test]
     fn remove_layout_never_describes_termination() {
-        let tree = split_leaf(Some(leaf("a")), "a", "b", Axis::Horizontal);
+        let tree = Some(split_leaf(
+            Some(leaf("a")),
+            "a",
+            leaf("b"),
+            Axis::Horizontal,
+        ));
         assert_eq!(remove_leaf(tree, "a"), Some(leaf("b")));
     }
     #[test]
     fn modal_cancel_restores_focus() {
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 0,
             workspaces: Vec::new(),
             panes: Vec::new(),
@@ -4392,6 +4527,7 @@ mod tests {
         .collect();
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "work".into(),
@@ -4503,6 +4639,7 @@ mod tests {
     fn capture_registry(pane: &PaneInfo) -> RegistrySnapshot {
         RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "work".into(),
@@ -4574,8 +4711,12 @@ mod tests {
         for axis in [Axis::Horizontal, Axis::Vertical] {
             let mut registry = capture_registry(&first);
             registry.panes.push(second.clone());
-            registry.workspaces[0].windows[0].layout =
-                split_leaf(Some(leaf(&first.id)), &first.id, &second.id, axis);
+            registry.workspaces[0].windows[0].layout = Some(split_leaf(
+                Some(leaf(&first.id)),
+                &first.id,
+                leaf(&second.id),
+                axis,
+            ));
             let state = Controller::new(&registry);
             let mut surface = capture_surface();
             let size = surface.frame.size;
@@ -4719,8 +4860,12 @@ mod tests {
         for axis in [Axis::Horizontal, Axis::Vertical] {
             let mut registry = capture_registry(&first);
             registry.panes.push(second.clone());
-            registry.workspaces[0].windows[0].layout =
-                split_leaf(Some(leaf(&first.id)), &first.id, &second.id, axis);
+            registry.workspaces[0].windows[0].layout = Some(split_leaf(
+                Some(leaf(&first.id)),
+                &first.id,
+                leaf(&second.id),
+                axis,
+            ));
             let state = Controller::new(&registry);
             let mut surface = capture_surface();
             let size = surface.frame.size;
@@ -5277,6 +5422,7 @@ mod tests {
         };
         let registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "work".into(),
@@ -5578,7 +5724,7 @@ mod tests {
             let context = fixture.native_with_hovered(hovered);
             context
                 .pane_frames()
-                .map(|(_, _, chrome)| chrome)
+                .map(|(_, chrome)| chrome)
                 .collect::<Vec<_>>()
         };
         assert_eq!(

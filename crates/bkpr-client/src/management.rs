@@ -285,7 +285,14 @@ fn spawn(
         }
         validate_selection(&created.registry, &workspace.id, &window.id, &pane)?;
         let document = owned_window(&created.registry, &workspace.id, &window.id)?;
-        let expected = split_leaf(window.layout, target, &pane, axis);
+        let expected = Some(split_leaf(
+            window.layout,
+            target,
+            LayoutNode::Leaf {
+                pane_id: pane.clone(),
+            },
+            axis,
+        ));
         if document.layout != expected || window.revision.checked_add(1) != Some(document.revision)
         {
             bail!("pane creation did not confirm its exact final layout and window revision");
@@ -314,7 +321,11 @@ fn spawn_layout(
     };
     match layout {
         None => new(),
-        Some(LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id }) => {
+        Some(
+            LayoutNode::Leaf { pane_id }
+            | LayoutNode::Graphical { pane_id }
+            | LayoutNode::Chat { pane_id },
+        ) => {
             let existing = SpawnLayoutNode::Existing {
                 pane_id: pane_id.clone(),
             };
@@ -384,6 +395,31 @@ fn single(socket: &Endpoint, operation: Operation) -> Result<Completion> {
             selection: Some(selection),
         });
     }
+    if let Operation::ChatOpen { workspace_id, .. } = &expected {
+        let selection = (|| -> Result<Selection> {
+            let owned = result
+                .pane_id
+                .as_deref()
+                .and_then(|pane| crate::controller::owned_pane(registry, pane))
+                .context("missing opened chat pane")?;
+            anyhow::ensure!(
+                owned.displayed
+                    && owned.workspace == workspace_id
+                    && matches!(owned.leaf, LayoutNode::Chat { .. }),
+                "response did not confirm the workspace's displayed chat pane"
+            );
+            Ok(Selection {
+                workspace: workspace_id.clone(),
+                window: owned.window.into(),
+                pane: result.pane_id.clone().unwrap_or_default(),
+            })
+        })()
+        .map_err(transport::mark_outcome_unknown)?;
+        return Ok(Completion {
+            registry: result.registry,
+            selection: Some(selection),
+        });
+    }
     let confirmation = (|| -> Result<()> {
         match expected {
             Operation::LayoutUpdate {
@@ -401,22 +437,10 @@ fn single(socket: &Endpoint, operation: Operation) -> Result<Completion> {
                 let mut projected = Vec::new();
                 leaves(window.layout.as_ref(), &mut projected);
                 for pane in projected {
-                    if registry.graphical_panes.iter().any(|display| {
-                        display.id == pane
-                            && display.workspace_id == workspace_id
-                            && display.window_id == window_id
-                    }) {
-                        continue;
-                    }
-                    let pane = registry
-                        .panes
-                        .iter()
-                        .find(|entry| entry.id == pane)
+                    let owned = crate::controller::owned_pane(registry, &pane)
                         .context("layout response omitted a projected pane")?;
-                    if pane.workspace_id.as_ref() != Some(&workspace_id)
-                        || pane.window_id.as_ref() != Some(&window_id)
-                    {
-                        bail!("layout response projected a foreign terminal");
+                    if owned.workspace != workspace_id || owned.window != window_id {
+                        bail!("layout response projected a foreign pane");
                     }
                 }
             }
@@ -505,6 +529,7 @@ fn single(socket: &Endpoint, operation: Operation) -> Result<Completion> {
                     .graphical_panes
                     .iter()
                     .any(|pane| pane.id == pane_id)
+                    || registry.chat_panes.iter().any(|pane| pane.id == pane_id)
                 {
                     bail!("close response retained a running or owned target terminal");
                 }
@@ -572,6 +597,7 @@ mod tests {
     fn registry(revision: u64, workspace: Workspace, panes: &[&str]) -> RegistrySnapshot {
         RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision,
             workspaces: vec![workspace],
             panes: panes

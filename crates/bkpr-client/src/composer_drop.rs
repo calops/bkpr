@@ -363,7 +363,7 @@ mod tests {
     fn hover_and_release_require_the_topmost_painted_composer() {
         let (mut app, _) = fixture();
         app.state.sidebar.active = false;
-        app.chat.open("fixture-workspace".into());
+        crate::app::tests::show_chat(&mut app, "fixture-workspace");
         let channel = ChannelId("fixture-channel".into());
         app.chat.replace_catalog(HashMap::from([(
             channel.clone(),

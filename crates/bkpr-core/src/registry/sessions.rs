@@ -479,11 +479,7 @@ impl Registry {
             }
             operation @ (Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }) => {
                 Self::admit_user_client(&client)?;
-                self.request_for_client(
-                    Request::new(operation),
-                    Some(client),
-                    reply_support.graphical_panes,
-                )
+                self.request_for_client(Request::new(operation), Some(client), reply_support)
             }
             Operation::Client { .. }
             | Operation::ClientRegister { .. }
@@ -498,11 +494,9 @@ impl Registry {
             | Operation::Agent { .. } => {
                 bail!("operation is not available through a managed client")
             }
-            operation => self.request_for_client(
-                Request::new(operation),
-                Some(client),
-                reply_support.graphical_panes,
-            ),
+            operation => {
+                self.request_for_client(Request::new(operation), Some(client), reply_support)
+            }
         }
     }
     fn activate_client(

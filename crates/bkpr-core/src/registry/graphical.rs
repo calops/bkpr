@@ -61,7 +61,7 @@ impl GuiOrigin<'_> {
             window
                 .layout
                 .as_ref()
-                .is_some_and(|node| contains_leaf(node, &terminal.id)),
+                .is_some_and(|node| node.contains(&terminal.id)),
             "launching terminal is not displayed in its owning window"
         );
         Ok(())
@@ -93,9 +93,7 @@ impl GuiReplacement {
                 .find(|ws| ws.id == gui.workspace_id)
                 .and_then(|ws| ws.windows.iter().find(|win| win.id == gui.window_id))
                 .and_then(|win| win.layout.as_ref())
-                .is_some_and(|layout| {
-                    contains_leaf(layout, id) && !contains_leaf(layout, &self.shell_id)
-                })
+                .is_some_and(|layout| layout.contains(id) && !layout.contains(&self.shell_id))
     }
 
     fn can_restore(&self, state: &State, gui: &str) -> bool {
@@ -334,6 +332,7 @@ impl Registry {
                     window_id: window.id.clone(),
                     expected_revision: window.revision,
                     split,
+                    new_window: false,
                 },
                 workspace.revision,
             )
@@ -554,8 +553,17 @@ impl Registry {
             window_id,
             expected_revision,
             split,
+            new_window,
             ..
         } = placement;
+        check_new_window(
+            &next.registry,
+            &workspace_id,
+            &window_id,
+            expected_revision,
+            split.as_ref(),
+            new_window,
+        )?;
         let pane_id = Uuid::new_v4().to_string();
         let generation = next_revision(next.registry.revision)?;
         let owner = next
@@ -565,7 +573,7 @@ impl Registry {
             .find(|w| w.id == workspace_id)
             .context("unknown workspace")?;
         let (window, window_id) =
-            if origin.is_some_and(|origin| origin.mode == GuiPlacement::Window) {
+            if new_window || origin.is_some_and(|origin| origin.mode == GuiPlacement::Window) {
                 let name = available_name(
                     None,
                     "Graphical app",
@@ -605,29 +613,7 @@ impl Registry {
                 );
             }
             (None, None) => window.layout = Some(leaf),
-            (Some(layout), Some(split)) => {
-                ensure!(
-                    (1..1000).contains(&split.ratio),
-                    "split ratio must be 1..999 thousandths"
-                );
-                let target = find_leaf(layout, &split.pane_id)
-                    .context("split target is not a leaf of the owning window")?;
-                let first = match target {
-                    LayoutNode::Leaf { pane_id } => LayoutNode::Leaf {
-                        pane_id: std::mem::take(pane_id),
-                    },
-                    LayoutNode::Graphical { pane_id } => LayoutNode::Graphical {
-                        pane_id: std::mem::take(pane_id),
-                    },
-                    LayoutNode::Split { .. } => unreachable!("find_leaf returns only leaves"),
-                };
-                *target = LayoutNode::Split {
-                    axis: split.axis,
-                    ratio: split.ratio,
-                    first: Box::new(first),
-                    second: Box::new(leaf),
-                };
-            }
+            (Some(layout), Some(split)) => split_leaf(layout, &split, leaf)?,
             _ => bail!("select a split target exactly when the owning window has a layout"),
         }
         window.revision = next_revision(window.revision)?;
@@ -673,7 +659,16 @@ impl Registry {
                     });
                 }
             },
-            |state| json!({"registry": registry_snapshot(state), "pane_id": pane_id, "display_target": target}),
+            |state| {
+                let pane = state
+                    .record
+                    .registry
+                    .graphical_panes
+                    .last()
+                    .expect("registered display");
+                json!({"registry": registry_snapshot(state), "pane_id": pane_id, "display_target": target,
+                    "workspace_id": pane.workspace_id, "window_id": pane.window_id})
+            },
         )?;
         drop(transaction);
         #[cfg(target_os = "linux")]
@@ -687,7 +682,7 @@ impl Registry {
                         fresh: false,
                         lifecycle_owner: false,
                     };
-                    let _ = registry.close_graphical_inner(&pane_id, true, Some(&exact));
+                    let _ = registry.close_graphical_inner(&pane_id, FULL_REPLY, Some(&exact));
                 }
             });
         }
@@ -753,15 +748,15 @@ impl Registry {
     pub(super) fn close_graphical(
         &self,
         id: &str,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
     ) -> Result<Option<Value>> {
-        self.close_graphical_inner(id, supports_graphical, None)
+        self.close_graphical_inner(id, support, None)
     }
 
     fn close_graphical_inner(
         &self,
         id: &str,
-        supports_graphical: bool,
+        support: wire::ReplySupport,
         exact: Option<&Arc<GraphicalSource>>,
     ) -> Result<Option<Value>> {
         let transaction = self.inner.transaction.lock().unwrap();
@@ -791,7 +786,7 @@ impl Registry {
             }) {
                 return Ok(None);
             }
-            require_graphical_support(supports_graphical)?;
+            require_graphical_support(support.graphical_panes)?;
             ensure!(
                 !state.closing && !self.session_end_requested(),
                 SessionClosing("session is closing")
@@ -830,10 +825,10 @@ impl Registry {
                     .iter()
                     .find(|workspace| workspace.id == info.workspace_id)
                     .is_some_and(|workspace| {
-                        workspace
-                            .windows
-                            .iter()
-                            .any(|window| !state.closing_windows.contains(&window.id))
+                        workspace.windows.iter().any(|window| {
+                            !state.closing_windows.contains(&window.id)
+                                && !chat::sole_member(&next.registry, &workspace.id, &window.id)
+                        })
                     });
                 ensure!(
                     available_window_remains,
@@ -892,15 +887,54 @@ impl Registry {
         let mut retired = false;
         for (pane, source) in pending {
             retired |= self
-                .close_graphical_inner(&pane, true, Some(&source))?
+                .close_graphical_inner(&pane, FULL_REPLY, Some(&source))?
                 .is_some();
         }
         Ok(retired)
     }
 }
 
+fn check_new_window(
+    registry: &RegistrySnapshot,
+    workspace_id: &str,
+    window_id: &str,
+    expected_revision: u64,
+    split: Option<&GraphicalSplit>,
+    new_window: bool,
+) -> Result<()> {
+    if !new_window {
+        return Ok(());
+    }
+    ensure!(
+        window_id.is_empty() && split.is_none(),
+        "a new window takes neither window_id nor split"
+    );
+    let workspace = registry
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+        .context("unknown workspace")?;
+    ensure!(
+        workspace.revision == expected_revision,
+        "stale workspace revision for {workspace_id}: current {}",
+        workspace.revision
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn check_placement(registry: &RegistrySnapshot, placement: &GraphicalPlacement) -> Result<()> {
+    check_new_window(
+        registry,
+        &placement.workspace_id,
+        &placement.window_id,
+        placement.expected_revision,
+        placement.split.as_ref(),
+        placement.new_window,
+    )?;
+    if placement.new_window {
+        return Ok(());
+    }
     let window = registry
         .workspaces
         .iter()
@@ -922,7 +956,7 @@ fn check_placement(registry: &RegistrySnapshot, placement: &GraphicalPlacement) 
                 "split ratio must be 1..999 thousandths"
             );
             ensure!(
-                contains_leaf(layout, &split.pane_id),
+                layout.contains(&split.pane_id),
                 "split target is not a leaf of the owning window"
             );
             Ok(())
@@ -931,25 +965,35 @@ fn check_placement(registry: &RegistrySnapshot, placement: &GraphicalPlacement) 
     }
 }
 
-fn contains_leaf(layout: &LayoutNode, id: &str) -> bool {
-    match layout {
-        LayoutNode::Split { first, second, .. } => {
-            contains_leaf(first, id) || contains_leaf(second, id)
-        }
-        LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } => pane_id == id,
-    }
-}
-
 fn find_leaf<'a>(layout: &'a mut LayoutNode, id: &str) -> Option<&'a mut LayoutNode> {
     match layout {
         LayoutNode::Split { first, second, .. } => {
             find_leaf(first, id).or_else(|| find_leaf(second, id))
         }
-        LayoutNode::Leaf { pane_id } | LayoutNode::Graphical { pane_id } if pane_id == id => {
-            Some(layout)
-        }
-        _ => None,
+        leaf => (leaf.pane_id() == Some(id)).then_some(leaf),
     }
+}
+
+/// Split an existing leaf, placing `added` second.
+pub(super) fn split_leaf(
+    layout: &mut LayoutNode,
+    split: &GraphicalSplit,
+    added: LayoutNode,
+) -> Result<()> {
+    ensure!(
+        (1..1000).contains(&split.ratio),
+        "split ratio must be 1..999 thousandths"
+    );
+    let target = find_leaf(layout, &split.pane_id)
+        .context("split target is not a leaf of the owning window")?;
+    let first = target.clone();
+    *target = LayoutNode::Split {
+        axis: split.axis,
+        ratio: split.ratio,
+        first: Box::new(first),
+        second: Box::new(added),
+    };
+    Ok(())
 }
 
 pub(super) fn require_graphical_support(supported: bool) -> Result<()> {
@@ -990,12 +1034,11 @@ impl Serialize for DurableWorkspaces<'_> {
         }
         let mut sequence = serializer.serialize_seq(None)?;
         for workspace in &registry.workspaces {
-            if !registry
-                .graphical_panes
-                .iter()
-                .any(|pane| pane.workspace_id == workspace.id)
-            {
+            if !has_display(registry, &workspace.id) {
                 sequence.serialize_element(workspace)?;
+                continue;
+            }
+            if !retains_workspace(self.0, workspace) {
                 continue;
             }
             let windows = DurableWindows {
@@ -1004,16 +1047,66 @@ impl Serialize for DurableWorkspaces<'_> {
                 registry,
                 replacements: &self.0.gui_replacements,
             };
-            if windows.retained().next().is_some() {
-                sequence.serialize_element(&DurableWorkspace {
-                    id: &workspace.id,
-                    name: &workspace.name,
-                    revision: workspace.revision,
-                    windows,
-                })?;
-            }
+            sequence.serialize_element(&DurableWorkspace {
+                id: &workspace.id,
+                name: &workspace.name,
+                revision: workspace.revision,
+                windows,
+            })?;
         }
         sequence.end()
+    }
+}
+
+fn has_display(registry: &RegistrySnapshot, workspace: &str) -> bool {
+    registry
+        .graphical_panes
+        .iter()
+        .any(|pane| pane.workspace_id == workspace)
+}
+
+/// A workspace survives a restart without its displays only if something other
+/// than its chat remains in it.
+fn retains_workspace(record: &Record, workspace: &Workspace) -> bool {
+    let registry = &record.registry;
+    !has_display(registry, &workspace.id)
+        || DurableWindows {
+            workspace_id: &workspace.id,
+            windows: &workspace.windows,
+            registry,
+            replacements: &record.gui_replacements,
+        }
+        .retained()
+        .any(|(window, _)| {
+            chat::of(registry, &workspace.id).is_none_or(|pane| pane.window_id != window.id)
+                || registry
+                    .panes
+                    .iter()
+                    .any(|pane| pane.window_id.as_deref() == Some(&window.id))
+        })
+}
+
+pub(super) struct DurableChats<'a>(pub(super) &'a Record);
+
+impl DurableChats<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.registry.chat_panes.is_empty()
+    }
+}
+
+impl Serialize for DurableChats<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let registry = &self.0.registry;
+        serializer.collect_seq(registry.chat_panes.iter().filter(|pane| {
+            registry
+                .workspaces
+                .iter()
+                .find(|workspace| workspace.id == pane.workspace_id)
+                .is_some_and(|workspace| retains_workspace(self.0, workspace))
+        }))
     }
 }
 
@@ -1043,7 +1136,9 @@ impl<'a> DurableWindows<'a> {
                 || self.registry.panes.iter().any(|pane| {
                     pane.workspace_id.as_deref() == Some(self.workspace_id)
                         && pane.window_id.as_deref() == Some(&window.id)
-                }))
+                })
+                || chat::of(self.registry, self.workspace_id)
+                    .is_some_and(|pane| pane.window_id == window.id))
             .then_some((window, graphical))
         })
     }
@@ -1116,7 +1211,7 @@ fn terminal_layout<'a>(
                 kind: "leaf",
                 pane_id: &entry.shell_id,
             }),
-        LayoutNode::Leaf { .. } => Some(DurableLayout::Borrowed(node)),
+        LayoutNode::Leaf { .. } | LayoutNode::Chat { .. } => Some(DurableLayout::Borrowed(node)),
         LayoutNode::Split {
             axis,
             ratio,
@@ -1143,19 +1238,42 @@ fn terminal_layout<'a>(
     }
 }
 
-pub(super) fn project_legacy_result(result: &mut Value) {
+/// Remove layout nodes and metadata that the requester can't decode. A window
+/// holding nothing but an unsupported chat pane is omitted.
+pub(super) fn project_legacy_result(result: &mut Value, support: wire::ReplySupport) {
+    if support.graphical_panes && support.chat_panes {
+        return;
+    }
     let Some(registry) = result.get_mut("registry").and_then(Value::as_object_mut) else {
         return;
     };
-    if registry.remove("graphical_panes").is_none() {
-        return;
+    let mut chat_windows = Vec::new();
+    if !support.chat_panes
+        && let Some(Value::Array(chats)) = registry.remove("chat_panes")
+    {
+        chat_windows = chats
+            .into_iter()
+            .map(|mut pane| pane["window_id"].take())
+            .filter(|window| {
+                !["panes", "graphical_panes"].iter().any(|key| {
+                    registry
+                        .get(*key)
+                        .and_then(Value::as_array)
+                        .is_some_and(|panes| panes.iter().any(|pane| pane["window_id"] == *window))
+                })
+            })
+            .collect();
+    }
+    if !support.graphical_panes {
+        registry.remove("graphical_panes");
     }
     if let Some(workspaces) = registry.get_mut("workspaces").and_then(Value::as_array_mut) {
         for workspace in workspaces {
             if let Some(windows) = workspace.get_mut("windows").and_then(Value::as_array_mut) {
+                windows.retain(|window| !chat_windows.contains(&window["id"]));
                 for window in windows {
                     if let Some(layout) = window.get_mut("layout") {
-                        prune_wire_layout(layout);
+                        prune_wire_layout(layout, support);
                     }
                 }
             }
@@ -1163,12 +1281,13 @@ pub(super) fn project_legacy_result(result: &mut Value) {
     }
 }
 
-pub(super) fn prune_wire_layout(layout: &mut Value) {
+pub(super) fn prune_wire_layout(layout: &mut Value, support: wire::ReplySupport) {
     match layout["kind"].as_str() {
-        Some("graphical") => *layout = Value::Null,
+        Some("graphical") if !support.graphical_panes => *layout = Value::Null,
+        Some("chat") if !support.chat_panes => *layout = Value::Null,
         Some("split") => {
-            prune_wire_layout(&mut layout["first"]);
-            prune_wire_layout(&mut layout["second"]);
+            prune_wire_layout(&mut layout["first"], support);
+            prune_wire_layout(&mut layout["second"], support);
             if layout["first"].is_null() {
                 *layout = std::mem::take(&mut layout["second"]);
             } else if layout["second"].is_null() {

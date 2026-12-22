@@ -424,11 +424,12 @@ impl App {
             .chat_hover
             .take()
             .and_then(|point| self.chat.divider(point));
-        if self.chat.visible() {
-            self.resizing.hover = None;
+        let chat = position.and_then(|point| self.chat.divider(point));
+        let chat_changed = previous != chat;
+        if chat.is_some() {
             self.resizing.chat_hover = position;
-            return previous != position.and_then(|point| self.chat.divider(point));
         }
+        let position = position.filter(|_| chat.is_none());
         let area = self.screen_geometry(size).1;
         let context = position.and_then(|position| {
             let workspace = self.state.current(&self.registry)?;
@@ -436,11 +437,12 @@ impl App {
             Some((workspace, window, position))
         });
         let Some((workspace, window, position)) = context else {
-            return self
-                .resizing
-                .hover
-                .take()
-                .is_some_and(|hover| !hover.feedback.is_empty());
+            return chat_changed
+                | self
+                    .resizing
+                    .hover
+                    .take()
+                    .is_some_and(|hover| !hover.feedback.is_empty());
         };
         // Repeated refreshes/keys at the same pointer do no tree projection.
         // There is only one cache entry, including negative (non-frame) hits.
@@ -451,7 +453,7 @@ impl App {
                 && hover.area == area
                 && hover.position == position
         }) {
-            return false;
+            return chat_changed;
         }
         let feedback = window.layout.as_ref().map_or_else(Vec::new, |layout| {
             let targets = tiling::resize_targets(layout, area, position.0, position.1);
@@ -470,22 +472,19 @@ impl App {
             position,
             feedback,
         });
-        changed
+        changed | chat_changed
     }
 
     pub(super) fn resize_feedback(&self, size: Size) -> Vec<Rect> {
         if self.options.read_only || !self.host_focused || self.state.zoomed() {
             return Vec::new();
         }
-        if self.chat.visible() {
-            if let Some(rect) = self.chat.captured_divider() {
-                return vec![rect];
-            }
-            return self
-                .resizing
-                .chat_hover
-                .and_then(|point| self.chat.divider(point))
-                .map_or_else(Vec::new, |(rect, _)| vec![rect]);
+        let chat = self.chat.captured_divider().or_else(|| {
+            let point = self.resizing.chat_hover?;
+            self.chat.divider(point).map(|(rect, _)| rect)
+        });
+        if let Some(rect) = chat {
+            return vec![rect];
         }
         let area = self.screen_geometry(size).1;
         let Some(workspace) = self.state.current(&self.registry) else {
@@ -768,6 +767,7 @@ mod tests {
     fn registry(revision: u64, ratio: u16) -> RegistrySnapshot {
         RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 100,
             workspaces: vec![
                 Workspace {
@@ -965,6 +965,7 @@ mod double_click_tests {
         };
         app.registry = RegistrySnapshot {
             graphical_panes: Vec::new(),
+            chat_panes: Vec::new(),
             revision: 1,
             workspaces: vec![Workspace {
                 id: "workspace".into(),

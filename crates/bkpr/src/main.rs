@@ -90,7 +90,9 @@ fn main() -> Result<()> {
                 argv,
                 cwd: std::env::current_dir()?,
             },
-            bkpr_protocol::wire::Codec::new().with_graphical_panes(),
+            bkpr_protocol::wire::Codec::new()
+                .with_graphical_panes()
+                .with_chat_panes(),
         )?;
         return Ok(());
     }
@@ -276,7 +278,9 @@ fn run_request(matches: &clap::ArgMatches, roots: &session::Roots) -> Result<()>
         bkpr_client::transport::request_using(
             &paths.socket,
             &request,
-            bkpr_protocol::wire::Codec::new().with_graphical_panes(),
+            bkpr_protocol::wire::Codec::new()
+                .with_graphical_panes()
+                .with_chat_panes(),
         )?
     };
     println!("{}", serde_json::to_string(&response)?);

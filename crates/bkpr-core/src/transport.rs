@@ -699,7 +699,6 @@ impl BoundSocket {
                     let mut service = None;
                     let result = (|| -> Result<Option<Payload>> {
                         let (request, reply_support, request_buffer) = incoming?;
-                        let supports_graphical = reply_support.graphical_panes;
                         supports_authority_failure = reply_support.authority_failure;
                         pending_response = Some(reader.admit(&responses)?);
                         service = endpoint.upgrade();
@@ -825,7 +824,7 @@ impl BoundSocket {
                             operation @ (Operation::Context { .. } | Operation::HarnessBegin { .. } | Operation::HarnessEvent { .. }
                             | Operation::HarnessUsage { .. } | Operation::HarnessContext { .. } | Operation::Agent { .. } | Operation::PaneGuiLaunch { .. }) => {
                                 let peer = authenticated_peer(&stream)?;
-                                registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream), supports_graphical)?
+                                registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream), reply_support)?
                             }
                             operation => {
                                 if matches!(
@@ -834,7 +833,7 @@ impl BoundSocket {
                                 ) {
                                     ClientOwner::authenticate(&stream)?.ensure_external_to_daemon()?;
                                 }
-                                registry.request_native(Request::new(operation), supports_graphical)?
+                                registry.request_native(Request::new(operation), reply_support)?
                             }
                         };
                         subscription = requested_subscription.and_then(|(launch_id, receiver_id)| {

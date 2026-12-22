@@ -484,9 +484,16 @@ impl Job {
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Effect {
     None,
-    Native,
     Notify(&'static str),
     Submit(JobKind, Job),
+}
+
+/// An exact channel message to reveal.
+pub(super) struct Jump {
+    pub workspace: String,
+    pub channel: ChannelId,
+    pub message: MessageId,
+    pub sequence: u64,
 }
 
 /// A one-shot completion notification for the app that owns this chat.
@@ -780,13 +787,21 @@ impl Chat {
         }
     }
 
-    pub(super) fn jump(
-        &mut self,
-        workspace: String,
-        channel: ChannelId,
-        message: MessageId,
-        sequence: u64,
-    ) {
+    /// Drop the popups that belong to keyboard focus.
+    pub(super) fn dismiss_transients(&mut self) {
+        self.set_channel_chooser(false);
+        if self.picker.is_some() {
+            self.dismiss_picker();
+        }
+    }
+
+    pub(super) fn jump(&mut self, target: Jump) {
+        let Jump {
+            workspace,
+            channel,
+            message,
+            sequence,
+        } = target;
         self.open(workspace);
         self.select(channel.clone());
         let known_tail = self
@@ -1580,7 +1595,8 @@ impl Chat {
                 })
             }
             ChatAction::Choose => !self.ids.is_empty(),
-            ChatAction::ChannelChooser | ChatAction::Back => true,
+            ChatAction::ChannelChooser => true,
+            ChatAction::Back => self.context() != Context::Chat,
         }
     }
 
@@ -1950,8 +1966,6 @@ impl Chat {
                 } else if self.completing() {
                     self.draft().unwrap().completion = None;
                     self.redraw_composer();
-                } else {
-                    return Effect::Native;
                 }
             }
             Some(Action::Chat(ChatAction::Create)) => self.start_editor(true),

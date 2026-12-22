@@ -618,7 +618,7 @@ fn startup_defaults_are_authenticated_read_only_before_activation() {
         &server.socket,
         Operation::LayoutUpdate {
             workspace_id: workspace.id.clone(),
-            window_id: workspace.windows[0].id.clone(),
+            window_id: workspace.windows[1].id.clone(),
             expected_revision: workspace.revision,
             layout: None,
         },

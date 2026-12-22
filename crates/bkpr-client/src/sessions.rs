@@ -47,6 +47,7 @@ impl Attachment {
             Self::Remote(session) => session.endpoint(),
         }
         .with_graphical_panes()
+        .with_chat_panes()
     }
     fn info(&self) -> &SessionInfo {
         match self {
@@ -540,12 +541,8 @@ fn refresh_presentation(index: usize, session: &mut Session, empty: &EmptyMetada
                 statuses,
                 history,
                 app.state.workspace.as_ref(),
-                (!app.chat.visible())
-                    .then_some(app.state.window.as_ref())
-                    .flatten(),
-                (!app.chat.visible())
-                    .then_some(app.state.focused.as_ref())
-                    .flatten(),
+                app.state.window.as_ref(),
+                app.state.focused.as_ref(),
             )
         } else {
             (
@@ -628,6 +625,7 @@ fn refresh_presentation(index: usize, session: &mut Session, empty: &EmptyMetada
 fn empty_registry() -> RegistrySnapshot {
     RegistrySnapshot {
         graphical_panes: Vec::new(),
+        chat_panes: Vec::new(),
         revision: 0,
         workspaces: Vec::new(),
         panes: Vec::new(),
@@ -2055,6 +2053,7 @@ impl Coordinator {
                 && app.is_some_and(|app| {
                     app.chat.workspace() == Some(source.workspace_id.as_str())
                         && app.chat.is_attending()
+                        && app.chat_active()
                         && !app.state.sidebar.active
                         && !app.state.prefix
                         && app.session_navigation_allowed()
@@ -2249,14 +2248,19 @@ impl Coordinator {
         }
         let app = self.app_mut();
         let badges_changed = missing && summary.is_some_and(|summary| app.chat.upsert(summary));
-        app.open_chat(target.workspace_id.clone());
         app.leave_sidebar();
-        app.chat.jump(
-            target.workspace_id,
-            target.channel_id,
-            target.message_id,
-            target.sequence,
+        let opened = app.open_chat(
+            target.workspace_id.clone(),
+            Some(super::chat::Jump {
+                workspace: target.workspace_id,
+                channel: target.channel_id,
+                message: target.message_id,
+                sequence: target.sequence,
+            }),
         );
+        if let Err(error) = opened {
+            app.report_failure("Couldn't open the workspace chat.", &error);
+        }
         if badges_changed {
             self.publish_channel_attention(owner);
         }
@@ -2414,7 +2418,7 @@ impl Coordinator {
                     });
                     let mut destination = PasteDestination::Ignore;
                     if let Some(app) = self.device_owner(owner) {
-                        if app.chat.visible() {
+                        if app.chat_active() {
                             app.composer_paste_start(response, composer_busy || pane_busy);
                             destination = PasteDestination::Composer;
                         } else if composer_busy {
@@ -3066,12 +3070,13 @@ mod tests {
     }
 
     fn activate_composer(app: &mut App, channel: &ChannelId) {
-        app.chat.jump(
-            "workspace".into(),
-            channel.clone(),
-            bkpr_protocol::channels::MessageId("unused".into()),
-            0,
-        );
+        crate::app::tests::show_chat(app, "workspace");
+        app.chat.jump(crate::app::chat::Jump {
+            workspace: "workspace".into(),
+            channel: channel.clone(),
+            message: bkpr_protocol::channels::MessageId("unused".into()),
+            sequence: 0,
+        });
     }
 
     fn offer(
@@ -3442,7 +3447,19 @@ mod tests {
                 id: target.workspace_id.clone(),
                 name: "Owner workspace".into(),
                 revision: 1,
-                windows: Vec::new(),
+                windows: vec![Window {
+                    id: "channel-window".into(),
+                    name: "Chat".into(),
+                    revision: 1,
+                    layout: Some(LayoutNode::Chat {
+                        pane_id: "channel-chat".into(),
+                    }),
+                }],
+            });
+            app.registry.chat_panes.push(ChatPaneInfo {
+                id: "channel-chat".into(),
+                workspace_id: target.workspace_id.clone(),
+                window_id: "channel-window".into(),
             });
             session.owner = Some(Attachment::Local(client));
             coordinator.start_channel_activation(owner, target.clone());

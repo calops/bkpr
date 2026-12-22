@@ -110,6 +110,7 @@ fn schema_two_upgrade_does_not_promote_live_or_injected_recovery_facts() {
     let path = root.path().join("registry.json");
     let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     old["version"] = json!(2);
+    before_chat(&mut old);
     fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
     let registry = Registry::open(root.path()).unwrap();
     assert!(registry.recovery_candidates().unwrap().is_empty());

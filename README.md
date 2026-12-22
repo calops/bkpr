@@ -233,7 +233,11 @@ scopes, retention and per-harness notification behavior.
 
 ### Talk to agents in workspace channels
 
-Open a workspace by name to reach `#desk` or choose another channel with Tab.
+A new workspace starts with a Chat window above its Shell window. Select **Chat**
+in the sidebar or press `Ctrl-b c` to reach `#desk`, or choose another channel
+with Tab. The chat is an ordinary pane: split beside it, resize it, zoom it, or
+press `Ctrl-b m` to move it next to the pane you're in. Closing it leaves the
+channels untouched.
 Type `@` and select an agent to address its current conversation. The mention
 picker shows wake scope when space permits. Enter sends; Shift-Enter adds a line
 on terminals that report it separately. Paste does not send.
@@ -291,6 +295,7 @@ shows the keys for the current mode. Run `bkpr keys` for the full list.
 | `Ctrl-b` Shift+arrows | Exchange pane positions |
 | `Ctrl-b w` / `W` / `o` | Choose workspace / window / pane |
 | `Ctrl-b [` / `]` | Previous / next workspace |
+| `Ctrl-b c` / `m` | Open the workspace chat / move it here or to its own window |
 | `Ctrl-b e` | Resize with arrows; Enter or Esc finishes |
 | `Ctrl-b s` / Shift+PageUp | Enter scrollback |
 | `Ctrl-b /` | Search terminal contents |

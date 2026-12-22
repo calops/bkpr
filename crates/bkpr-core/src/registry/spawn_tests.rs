@@ -268,7 +268,7 @@ fn close_reserves_owned_documents_without_locking_unrelated_controls_or_starting
     let pane_id = spawn(registry, &fixture.home("pane"), Some(a.clone()), Some(1));
     let r = registry.snapshot().unwrap();
     let w = r.workspaces.iter().find(|w| w.id == a).unwrap();
-    let window_id = w.windows[0].id.clone();
+    let window_id = w.windows[1].id.clone();
     let pane = registry
         .inner
         .state
@@ -355,7 +355,7 @@ fn window_close_allows_other_windows_and_workspace_creation_but_reserves_its_tar
         .iter()
         .find(|workspace| workspace.id == workspace_id)
         .unwrap();
-    let closing = owner.windows[0].clone();
+    let closing = owner.windows[1].clone();
     let second = send(
         registry,
         Operation::WindowCreate {
@@ -455,8 +455,8 @@ fn window_close_allows_other_windows_and_workspace_creation_but_reserves_its_tar
         .iter()
         .find(|workspace| workspace.id == workspace_id)
         .unwrap();
-    assert_eq!(owner.windows.len(), 1);
-    assert_eq!(owner.windows[0].id, third["window_id"].as_str().unwrap());
+    assert_eq!(owner.windows.len(), 2);
+    assert_eq!(owner.windows[1].id, third["window_id"].as_str().unwrap());
 }
 
 #[test]
@@ -516,7 +516,7 @@ fn last_execution_completion_during_admitted_spawn_converges_after_reservation_r
             Some(1),
         );
         let r = registry.snapshot().unwrap();
-        let window_id = r.workspaces[0].windows[0].id.clone();
+        let window_id = r.workspaces[0].windows[1].id.clone();
         let (entered, rx) = std::sync::mpsc::sync_channel(1);
         let (resume, resume_rx) = std::sync::mpsc::sync_channel(1);
         *registry.inner.spawn_barrier.lock().unwrap() = Some(Arc::new(SpawnBarrier {
@@ -575,7 +575,7 @@ fn last_execution_completion_during_admitted_spawn_converges_after_reservation_r
             .unwrap();
         assert!(new.workspace_id.is_some() && new.window_id.is_some());
         assert_eq!(
-            r.workspaces[0].windows[0].layout,
+            r.workspaces[0].windows.last().unwrap().layout,
             Some(LayoutNode::Leaf {
                 pane_id: new.id.clone()
             })
@@ -595,7 +595,7 @@ fn graphical_retirement_does_not_cancel_admitted_workspace_creation() {
         Some(1),
     );
     let snapshot = registry.snapshot().unwrap();
-    let window = &snapshot.workspaces[0].windows[0];
+    let window = &snapshot.workspaces[0].windows[1];
     let socket = fixture.home("display.sock");
     let _source = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
@@ -606,6 +606,7 @@ fn graphical_retirement_does_not_cancel_admitted_workspace_creation() {
             Operation::GraphicalAttach {
                 spec: GraphicalAttachSpec {
                     placement: GraphicalPlacement {
+                        new_window: false,
                         session_instance_id: registry.inner.session.session_instance_id.clone(),
                         workspace_id: workspace_id.clone(),
                         window_id: window.id.clone(),
@@ -707,7 +708,7 @@ fn batch_operation(
         .iter()
         .find(|owned| owned.id == workspace)
         .unwrap();
-    let window = &owned.windows[0];
+    let window = &owned.windows[1];
     Operation::PaneSpawn {
         workspace_id: Some(workspace.into()),
         window_id: Some(window.id.clone()),
@@ -790,11 +791,11 @@ fn batch_publishes_exact_three_pane_layout_with_one_revision_per_document() {
         before.workspaces[0].revision + 1
     );
     assert_eq!(
-        after.workspaces[0].windows[0].revision,
-        before.workspaces[0].windows[0].revision + 1
+        after.workspaces[0].windows[1].revision,
+        before.workspaces[0].windows[1].revision + 1
     );
     assert_eq!(
-        after.workspaces[0].windows[0].layout,
+        after.workspaces[0].windows[1].layout,
         Some(LayoutNode::Split {
             axis: Axis::Horizontal,
             ratio: 600,
@@ -852,7 +853,7 @@ fn single_spawn_uses_requested_side_axis_ratio_and_can_hide_existing_panes() {
     let above = result.created_panes["above"].clone();
     assert_eq!(result.pane_id.as_deref(), Some(above.as_str()));
     assert_eq!(
-        result.registry.workspaces[0].windows[0].layout,
+        result.registry.workspaces[0].windows[1].layout,
         Some(LayoutNode::Split {
             axis: Axis::Vertical,
             ratio: 275,
@@ -872,7 +873,7 @@ fn single_spawn_uses_requested_side_axis_ratio_and_can_hide_existing_panes() {
         ),
     );
     assert_eq!(
-        hidden["registry"]["workspaces"][0]["windows"][0]["layout"]["pane_id"],
+        hidden["registry"]["workspaces"][0]["windows"][1]["layout"]["pane_id"],
         hidden["created_panes"]["only"]
     );
     let old = registry
@@ -1124,7 +1125,7 @@ fn later_filesystem_prerequisite_failure_never_executes_an_earlier_command() {
         let after = registry.snapshot().unwrap();
         assert_eq!(after.panes.len(), before.panes.len(), "case {case}");
         assert_eq!(
-            after.workspaces[0].windows[0].layout, before.workspaces[0].windows[0].layout,
+            after.workspaces[0].windows[1].layout, before.workspaces[0].windows[1].layout,
             "case {case}"
         );
     }
@@ -1155,12 +1156,12 @@ fn second_exec_failure_reaps_first_child_and_publishes_nothing() {
     let after = registry.snapshot().unwrap();
     assert_eq!(after.panes.len(), before.panes.len());
     assert_eq!(
-        after.workspaces[0].windows[0].layout,
-        before.workspaces[0].windows[0].layout
+        after.workspaces[0].windows[1].layout,
+        before.workspaces[0].windows[1].layout
     );
     assert_eq!(
-        after.workspaces[0].windows[0].revision,
-        before.workspaces[0].windows[0].revision
+        after.workspaces[0].windows[1].revision,
+        before.workspaces[0].windows[1].revision
     );
     assert_eq!(registry.inner.state.lock().unwrap().spawning, 0);
     send(
@@ -1209,14 +1210,14 @@ fn batch_reservation_rejects_same_workspace_layout_and_close_but_merges_unrelate
     for operation in [
         Operation::LayoutUpdate {
             workspace_id: workspace.clone(),
-            window_id: target.windows[0].id.clone(),
-            expected_revision: target.windows[0].revision,
+            window_id: target.windows[1].id.clone(),
+            expected_revision: target.windows[1].revision,
             layout: None,
         },
         Operation::WindowClose {
             workspace_id: workspace.clone(),
-            window_id: target.windows[0].id.clone(),
-            expected_revision: target.windows[0].revision,
+            window_id: target.windows[1].id.clone(),
+            expected_revision: target.windows[1].revision,
         },
         Operation::WorkspaceClose {
             workspace_id: workspace.clone(),
@@ -1268,7 +1269,7 @@ fn batch_reservation_rejects_same_workspace_layout_and_close_but_merges_unrelate
         .find(|owned| owned.id == unrelated)
         .unwrap();
     assert_eq!(unrelated.name, "merged during startup");
-    assert_eq!(unrelated.windows.len(), 1);
+    assert_eq!(unrelated.windows.len(), 2);
 }
 
 #[test]
@@ -1305,8 +1306,8 @@ fn batch_persist_failure_keeps_initial_layout_readable_then_reaps_all_and_poison
     let during = registry.snapshot().unwrap();
     assert_eq!(during.panes.len(), before.panes.len());
     assert_eq!(
-        during.workspaces[0].windows[0].layout,
-        before.workspaces[0].windows[0].layout
+        during.workspaces[0].windows[1].layout,
+        before.workspaces[0].windows[1].layout
     );
     let _: PaneSnapshot = serde_json::from_value(send(
         registry,
@@ -1326,8 +1327,8 @@ fn batch_persist_failure_keeps_initial_layout_readable_then_reaps_all_and_poison
     let state = registry.inner.state.lock().unwrap();
     assert_eq!(state.record.registry.panes.len(), before.panes.len());
     assert_eq!(
-        state.record.registry.workspaces[0].windows[0].layout,
-        before.workspaces[0].windows[0].layout
+        state.record.registry.workspaces[0].windows[1].layout,
+        before.workspaces[0].windows[1].layout
     );
     assert!(state.durability_error.is_some());
     assert_eq!(state.spawning, 0);
@@ -1393,7 +1394,7 @@ fn early_exit_before_batch_publication_follows_normal_completion_without_losing_
         .unwrap();
     assert_eq!(live.status, PaneStatus::Running);
     assert_eq!(
-        after.workspaces[0].windows[0].layout,
+        after.workspaces[0].windows[1].layout,
         Some(LayoutNode::Leaf {
             pane_id: live.id.clone()
         })
@@ -1428,7 +1429,7 @@ fn new_reference_equal_to_existing_id_keeps_both_namespaces_distinct() {
     let created = result.created_panes[&existing].clone();
     assert_ne!(created, existing);
     assert_eq!(
-        result.registry.workspaces[0].windows[0].layout,
+        result.registry.workspaces[0].windows[1].layout,
         Some(LayoutNode::Split {
             axis: Axis::Horizontal,
             ratio: 450,
@@ -1470,7 +1471,7 @@ fn failed_restore_commit_never_revokes_intent_owned_by_old_finished_handle() {
         next.automatic.insert(id.clone(), expected.clone());
         next.registry.revision = next_revision(next.registry.revision).unwrap();
         validate_record(&next).unwrap();
-        let window = next.registry.workspaces[0].windows[0].id.clone();
+        let window = next.registry.workspaces[0].windows[1].id.clone();
         commit(&registry.inner, next, |_| {}).unwrap();
         window
     };
@@ -1533,7 +1534,7 @@ fn commit_revalidates_window_revision_after_start_and_rolls_back_entire_batch() 
                 .record
                 .registry
                 .workspaces[0]
-                .windows[0]
+                .windows[1]
                 .revision += 1;
         }
     }));
@@ -1665,7 +1666,7 @@ fn new_windows_use_existing_names_without_a_document_count_ceiling() {
     );
     let snapshot = registry.snapshot().unwrap();
     let workspace = &snapshot.workspaces[0];
-    assert_eq!(workspace.windows.len(), 385);
+    assert_eq!(workspace.windows.len(), 386);
     assert_eq!(workspace.windows.last().unwrap().name, "Window 385");
     assert_eq!(snapshot.panes.len(), 1);
 }
