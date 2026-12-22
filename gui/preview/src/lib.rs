@@ -1235,78 +1235,158 @@ mod tests {
         }
     }
 
-    #[test]
-    fn usage_visibility_follows_the_real_scroll_viewport() {
-        struct Surface(Rc<MinimalSoftwareWindow>);
-        impl Platform for Surface {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-                Ok(self.0.clone())
+    /// A software surface with a manual clock, so animations settle deterministically.
+    struct Clocked {
+        surface: Rc<MinimalSoftwareWindow>,
+        now: Rc<Cell<Duration>>,
+    }
+
+    impl Platform for Clocked {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.surface.clone())
+        }
+        fn duration_since_start(&self) -> Duration {
+            self.now.get()
+        }
+    }
+
+    struct Frames {
+        surface: Rc<MinimalSoftwareWindow>,
+        now: Rc<Cell<Duration>>,
+        width: u32,
+        height: u32,
+        pixels: Vec<slint::Rgb8Pixel>,
+    }
+
+    impl Frames {
+        fn install(width: u32, height: u32) -> Self {
+            let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            let now = Rc::new(Cell::new(Duration::ZERO));
+            set_platform(Box::new(Clocked {
+                surface: surface.clone(),
+                now: now.clone(),
+            }))
+            .unwrap();
+            surface.set_size(slint::PhysicalSize::new(width, height));
+            Self {
+                surface,
+                now,
+                width,
+                height,
+                pixels: vec![slint::Rgb8Pixel::default(); (width * height) as usize],
             }
         }
-        let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        set_platform(Box::new(Surface(surface.clone()))).unwrap();
+
+        fn settle(&mut self) {
+            for _ in 0..40 {
+                self.now.set(self.now.get() + Duration::from_millis(16));
+                slint::platform::update_timers_and_animations();
+                self.surface.draw_if_needed(|renderer| {
+                    let _ = renderer.render(&mut self.pixels, self.width as usize);
+                });
+            }
+        }
+
+        /// Writes the frame as a PPM into `$BKPR_USAGE_SNAPSHOTS`, when set, for inspection.
+        fn dump(&self, name: &str) {
+            let Some(directory) = std::env::var_os("BKPR_USAGE_SNAPSHOTS") else {
+                return;
+            };
+            let mut out = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+            for pixel in &self.pixels {
+                out.extend([pixel.r, pixel.g, pixel.b]);
+            }
+            std::fs::write(
+                std::path::Path::new(&directory).join(format!("{name}.ppm")),
+                out,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn fixture_usage_details_close_with_back_and_escape_and_stay_on_the_overview() {
+        let mut frames = Frames::install(393, 852);
+        let app = offline_window(false, false).unwrap();
+        app.show().unwrap();
+        app.invoke_show_view(0, -1);
+        frames.settle();
+        let tiles = app.get_usage_accounts().row_data(0).unwrap();
+        assert_eq!(tiles.row_count(), 3, "one tile per daemon Summary group");
+        assert!(!app.get_usage_visible(), "collapsed tiles need no clock");
+        frames.dump("app-overview");
+
+        app.set_usage_open(2);
+        frames.settle();
+        assert!(app.get_usage_visible());
+        frames.dump("app-open");
+        app.invoke_back_invoked();
+        frames.settle();
+        assert_eq!(app.get_usage_open(), -1);
+        assert!(
+            app.get_handle_back(),
+            "Back closed the details, not the page"
+        );
+
+        app.set_usage_open(0);
+        frames.settle();
+        app.set_usage_details_shown(true);
+        frames.settle();
+        frames.dump("app-open-sources");
+        let text: SharedString = slint::platform::Key::Escape.into();
+        app.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: text.clone() });
+        app.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text });
+        frames.settle();
+        assert_eq!(app.get_usage_open(), -1);
+        app.set_usage_open(1);
+        frames.settle();
+        assert!(app.get_usage_visible(), "still on the overview");
+        app.invoke_show_view(0, 0);
+        frames.settle();
+        assert_eq!(
+            app.get_usage_open(),
+            -1,
+            "leaving the overview closes the details"
+        );
+    }
+
+    #[test]
+    fn foreground_usage_details_follow_the_workspaces_route() {
+        let mut frames = Frames::install(430, 700);
         let view = ForegroundPane::new().unwrap();
-        surface.set_size(slint::PhysicalSize::new(430, 500));
         view.set_manual_connection(true);
+        view.set_can_connect(true);
         view.set_route(CatalogRoute::Workspaces);
-        view.set_usage_expanded(true);
         view.set_usage_accounts(rows(vec![UsageAccountRow {
             provider: "Provider".into(),
             windows: rows(vec![UsageWindowRow {
                 label: "Quota".into(),
                 amounts: "25% used".into(),
-                age: "Quantity observed 1m ago".into(),
+                show_gauge: true,
+                fraction: 0.25,
+                level: UsageLevel::Normal,
                 ..Default::default()
             }]),
             ..Default::default()
         }]));
-        view.set_catalog_overview(CatalogOverview {
-            session_name: "Fixture".into(),
-            workspace_ids: rows(
-                (0..8)
-                    .map(|index| format!("workspace-{index}").into())
-                    .collect(),
-            ),
-            workspaces: rows(
-                (0..8)
-                    .map(|index| WorkspaceFixture {
-                        name: format!("Workspace {index}").into(),
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
-            rows: rows(vec![0; 8]),
-            pane_ids: rows(vec![ModelRc::<SharedString>::default(); 8]),
-            pane_windows: rows(vec![ModelRc::<SharedString>::default(); 8]),
-        });
         view.show().unwrap();
-        let mut pixels = vec![slint::Rgb8Pixel::default(); 430 * 500];
-        let mut render = || {
-            slint::platform::update_timers_and_animations();
-            surface.draw_if_needed(|renderer| {
-                let _ = renderer.render(&mut pixels, 430);
-            });
-        };
-        render();
-        assert!(view.get_usage_visible());
-        view.set_workspace_scroll(-600.0);
-        render();
+        frames.settle();
         assert!(!view.get_usage_visible());
-        assert_eq!(view.get_workspace_scroll(), -600.0);
-        view.set_workspace_scroll(0.0);
-        render();
+        view.set_usage_open(0);
+        frames.settle();
         assert!(view.get_usage_visible());
-        assert!(view.get_usage_expanded());
-        assert_eq!(
-            view.get_usage_accounts()
-                .row_data(0)
-                .unwrap()
-                .windows
-                .row_data(0)
-                .unwrap()
-                .amounts,
-            "25% used"
-        );
+        view.invoke_back_invoked();
+        frames.settle();
+        assert_eq!(view.get_usage_open(), -1);
+        assert_eq!(view.get_route(), CatalogRoute::Workspaces);
+        view.set_usage_open(0);
+        frames.settle();
+        view.set_route(CatalogRoute::Sessions);
+        frames.settle();
+        assert_eq!(view.get_usage_open(), -1);
+        assert!(!view.get_usage_visible());
     }
 
     #[test]
@@ -1342,23 +1422,11 @@ mod tests {
 
     #[test]
     fn terminal_composer_grows_scrolls_and_submits_with_one_action() {
-        struct Ticking {
-            surface: Rc<MinimalSoftwareWindow>,
-            clock: Rc<Cell<Duration>>,
-        }
-        impl Platform for Ticking {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-                Ok(self.surface.clone())
-            }
-            fn duration_since_start(&self) -> Duration {
-                self.clock.get()
-            }
-        }
         let surface = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         let clock = Rc::new(Cell::new(Duration::ZERO));
-        set_platform(Box::new(Ticking {
+        set_platform(Box::new(Clocked {
             surface: surface.clone(),
-            clock: clock.clone(),
+            now: clock.clone(),
         }))
         .unwrap();
         let view = ForegroundPane::new().unwrap();

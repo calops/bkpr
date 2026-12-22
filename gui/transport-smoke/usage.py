@@ -1,4 +1,4 @@
-"""Verify passive usage capture, SSH subscription and the shared native mobile card.
+"""Verify passive usage capture, SSH subscription and the shared native mobile usage grid.
 
 Requires matching native executables with the usage capture helper and the foreground
 lab. Run in the same loopback-only, same-UID namespace as the existing push fixture.
@@ -192,8 +192,20 @@ def main():
                 require(''.join(text.split()) == f'{minutes}mago', f'Quantity age changed: {text}')
                 return {**observed, 'age_minutes': minutes}
 
+            def open_tile(label, present=()):
+                # Tiles carry no text: open the first one just below the grid heading, once no
+                # refresh notice sits between them.
+                heading = window.observe_label(ui, identifier, 'PROVIDER USAGE', f'{label}-grid',
+                    time.monotonic() + 30, present=present, absent=('Cached observations',))
+                x, y, _, height = heading['text_bounds']
+                window.command('xdotool', 'mousemove', '--window', identifier, x + 30, y + height + 36,
+                               'click', 1, deadline=time.monotonic() + 10)
+                return heading
+
+            def close_details():
+                window.command('xdotool', 'key', '--window', identifier, 'Escape', deadline=time.monotonic() + 10)
+
             window.click_label(ui, identifier, 'push-source', 'home-ready', time.monotonic() + 30)
-            window.click_label(ui, identifier, 'Provider usage', 'usage-disclosure', time.monotonic() + 30)
             proof['unsupported'] = window.observe_label(ui, identifier, 'Usage requires Omp 99.0.0 or later',
                 'unsupported-native-version', time.monotonic() + 30,
                 present=('Reported version: unknown',), absent=('hidden@example.test', '0% used'))
@@ -202,8 +214,9 @@ def main():
             current = next(candidate for candidate in supported['sources'] if candidate['launch_id'] == source['launch_id'])
             require(len(current['report']['accounts'][0]['observation']['windows']) == 3,
                     'Backend lost an independently reported window')
+            proof['collapsed'] = open_tile('collapsed-usage', present=('Usage requires',))
             proof['live'] = window.observe_label(ui, identifier, '34% used', 'live-usage', time.monotonic() + 30,
-                present=('Fixture Provider', 'Five hour', 'Weekly', 'Not limited',
+                present=('Fixture Provider', 'Five hour', 'Weekly',
                          'Applies only to coding models', 'code-large and code-small'),
                 absent=('hidden@example.test', 'Usage requires'))
             update = report(3, 0.61)
@@ -238,7 +251,7 @@ def main():
                     'Two live originals did not contribute to one account Summary')
             proof['curated_summary'] = window.observe_label(ui, identifier, '2 agents', 'curated-summary',
                 time.monotonic() + 20, present=('61% used',), absent=('19% used',))
-            window.click_label(ui, identifier, 'Details', 'switch-details', time.monotonic() + 20)
+            window.click_label(ui, identifier, 'original observations', 'switch-details', time.monotonic() + 20)
             initial_launch = pair['sources'][section['details'][0]['reports'][0][0]]['launch_id']
             first_amount = '19% used' if initial_launch == peer_launch else '61% used'
             second_amount = '61% used' if initial_launch == peer_launch else '19% used'
@@ -256,8 +269,8 @@ def main():
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 20, 4,
                            deadline=time.monotonic() + 10)
             proof['details_withdrawal'] = window.observe_label(ui, identifier, '61% used', 'withdrawn-original',
-                time.monotonic() + 20, present=('Summary',), absent=('19% used',))
-            window.click_label(ui, identifier, 'Summary', 'switch-summary', time.monotonic() + 20)
+                time.monotonic() + 20, present=('Show summary',), absent=('19% used',))
+            window.click_label(ui, identifier, 'Show summary', 'switch-summary', time.monotonic() + 20)
 
             countdown = report(4, 0.61)
             countdown['accounts'][0]['observation']['windows'][0]['resets_at_ms'] = int(time.time() * 1000) + 4000
@@ -319,15 +332,13 @@ def main():
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 20, 4,
                            deadline=time.monotonic() + 10)
             proof['older_quantity'] = quantity_age('Five hour', 10, 'older-quantity', present=('61% used',))
-            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 12, 5,
-                           deadline=time.monotonic() + 10)
-            proof['offscreen'] = window.observe_label(ui, identifier, 'Destination',
-                'usage-offscreen', time.monotonic() + 10, absent=('Provider usage', 'Quantity observed',))
+            close_details()
+            proof['closed'] = window.observe_label(ui, identifier, 'PROVIDER USAGE',
+                'usage-closed', time.monotonic() + 10, absent=('Quantity observed',))
             wait_for(lambda: int(time.time() * 1000) >= old_quantity + 660_000,
-                     'offscreen quantity display deadline')
-            window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 20, 4,
-                           deadline=time.monotonic() + 10)
-            proof['onscreen'] = quantity_age('Five hour', 11, 'usage-onscreen')
+                     'closed quantity display deadline')
+            open_tile('reopened-usage')
+            proof['reopened'] = quantity_age('Five hour', 11, 'usage-onscreen')
             window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
                            deadline=time.monotonic() + 10)
             proof['older_banked'] = quantity_age('Banked resets', 20, 'older-banked', present=('5 resets remaining',))
@@ -336,18 +347,22 @@ def main():
             measured = next(candidate for candidate in measured['sources'] if candidate['launch_id'] == source['launch_id'])
             require(measured['report']['accounts'][0]['observation']['windows'][0]['observed_at_ms'] == old_quantity,
                     'Daily-only publication changed the older quantity sample')
+            close_details()
             window.command('xdotool', 'mousemove', '--window', identifier, 35, 35, 'click', 1,
                            deadline=time.monotonic() + 10)
             proof['paused'] = window.observe_label(ui, identifier, 'Manage sessions', 'paused-usage',
-                time.monotonic() + 10, absent=('Provider usage',))
+                time.monotonic() + 10, absent=('PROVIDER USAGE',))
             inventory['sequence'] = 7
             bucket['remaining'] = 0.0
             bucket['next_expiry_at_ms'] = None
             bucket['observed_at_ms'] = 0
             publish(inventory, 'zero banked inventory receipt')
             window.click_label(ui, identifier, 'push-source', 'resume-session', time.monotonic() + 10)
+            open_tile('resumed-usage')
+            window.command('xdotool', 'mousemove', '--window', identifier, 200, 600, 'click', '--repeat', 5, 5,
+                           deadline=time.monotonic() + 10)
             proof['expiry_unknown'] = window.observe_label(ui, identifier, 'resets remaining', 'zero-banked',
-                time.monotonic() + 10, present=('Next expiry unknown',), absent=('Next expiry elapsed', 'Provider usage'))
+                time.monotonic() + 10, present=('Next expiry unknown',), absent=('Next expiry elapsed',))
             x, y, width, height = proof['expiry_unknown']['text_bounds']
             geometry = window.geometry(identifier, time.monotonic() + 10)
             left = max(0, x - 24)
@@ -369,8 +384,6 @@ def main():
                     'Fixture launch disappeared before exit')
             with fifo.open('w') as stream:
                 stream.write(json.dumps({'kind': 'exit'}) + '\n')
-            window.command('xdotool', 'mousemove', '--window', identifier, 200, 400, 'click', '--repeat', 10, 4,
-                           deadline=time.monotonic() + 10)
             retired = host.request(host.session_endpoint, 'usage', wait_ms=5000, curated=True,
                                    after={key: prior[key] for key in ('instance_id', 'revision')})
             require(retired['instance_id'] == prior['instance_id']

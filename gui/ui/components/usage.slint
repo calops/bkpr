@@ -1,0 +1,480 @@
+import { ActionSurface, Caps, GlassSurface, Panel, PillButton, SceneScroll, SectionTitle, CardDivider } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export enum UsageLevel { unknown, normal, warning, danger }
+export enum UsageLimitState { unknown, limited, not-limited }
+// Provider marks with a bundled logo; other providers show their monogram.
+export enum UsageBrand { generic, anthropic, openai }
+
+export struct UsageRequirementRow {
+    source: string,
+    message: string,
+    muted: bool,
+}
+
+export struct UsageWindowRow {
+    id: string,
+    label: string,
+    // Compact headline amount for the detail row; `amounts` keeps every native value.
+    value: string,
+    amounts: string,
+    reset: string,
+    expiry: string,
+    age: string,
+    duration: string,
+    show-gauge: bool,
+    fraction: float,
+    // A banked-reset inventory with an exact count of whole resets left,
+    // drawn as one bar section each.
+    counted: bool,
+    sections: int,
+    level: UsageLevel,
+    native-limit: UsageLimitState,
+    scope: string,
+}
+
+export struct UsageAccountRow {
+    provider-id: string,
+    provider: string,
+    brand: UsageBrand,
+    monogram: string,
+    account: string,
+    // Account ring for a provider with several accounts, or -1.
+    accent: int,
+    source: string,
+    status: string,
+    muted: bool,
+    windows: [UsageWindowRow],
+    // Screen-reader description of the whole tile, including every amount.
+    summary: string,
+    // Original observations of a Summary tile, as a range of the Details rows.
+    sources-start: int,
+    sources-count: int,
+}
+
+export global UsageStyle {
+    public pure function ink(level: UsageLevel, limit: UsageLimitState, quiet: bool) -> color {
+        return quiet ? Theme.muted
+            : limit == UsageLimitState.limited || level == UsageLevel.danger ? Theme.error
+            : level == UsageLevel.warning ? Theme.amber
+            : level == UsageLevel.normal ? Theme.green : Theme.muted;
+    }
+
+    public pure function accent(index: int) -> color {
+        return Math.mod(index, 3) == 0 ? Theme.accent : Math.mod(index, 3) == 1 ? Theme.info : Theme.secondary;
+    }
+}
+
+component UsageLogo inherits Rectangle {
+    in property <UsageBrand> brand;
+    in property <string> monogram;
+    in property <int> accent: -1;
+    in property <color> ink: Theme.ink;
+    in property <length> size: 30px;
+    width: root.size;
+    height: root.size;
+    border-radius: self.width / 2;
+    border-width: root.accent >= 0 ? 2px : 0px;
+    border-color: root.accent >= 0 ? UsageStyle.accent(root.accent) : transparent;
+    if root.brand != UsageBrand.generic: Image {
+        width: root.size * (root.accent >= 0 ? 0.62 : 0.86);
+        height: self.width;
+        source: root.brand == UsageBrand.anthropic ? @image-url("../icons/claude.svg") : @image-url("../icons/openai.svg");
+        colorize: root.ink;
+        image-fit: contain;
+        accessible-role: none;
+    }
+    if root.brand == UsageBrand.generic: Text {
+        text: root.monogram;
+        color: root.ink;
+        font-size: root.size * 0.5;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// One quota as a bar: a filled gauge for a known share, one solid section per
+// banked reset left (an empty track for none), an outline without a known
+// share, and an error rim when the provider reports a limit.
+component UsageBar inherits Rectangle {
+    in property <UsageWindowRow> window;
+    in property <bool> quiet;
+    private property <bool> limited: root.window.native-limit == UsageLimitState.limited;
+    private property <bool> counted: root.window.counted;
+    private property <bool> track: root.window.show-gauge || root.counted;
+    private property <color> ink: UsageStyle.ink(root.window.level, root.window.native-limit, root.quiet);
+    private property <color> section-ink: root.quiet ? Theme.muted : root.limited ? Theme.error : Theme.info;
+    private property <length> section-gap: 2px;
+    private property <length> section-width: root.counted && root.window.sections > 0
+        ? (self.width - (root.window.sections - 1) * root.section-gap) / root.window.sections : 0px;
+    border-radius: self.height / 2;
+    background: root.track && !(root.counted && root.window.sections > 0) ? Theme.rule : transparent;
+    border-width: root.limited || !root.track ? 1px : 0px;
+    border-color: root.limited && !root.quiet ? Theme.error : Theme.muted;
+    accessible-role: none;
+    if !root.counted && root.window.show-gauge && root.window.fraction > 0: Rectangle {
+        x: 0px;
+        width: max(parent.height, parent.width * clamp(root.window.fraction, 0, 1));
+        height: parent.height;
+        border-radius: self.height / 2;
+        background: root.ink;
+    }
+    if root.counted && root.section-width >= 2px: Rectangle {
+        for index in root.window.sections: Rectangle {
+            x: index * (root.section-width + root.section-gap);
+            width: root.section-width;
+            height: parent.height;
+            border-radius: min(self.height, self.width) / 2;
+            background: root.section-ink;
+        }
+    }
+    // Too many sections to separate at this width: one solid line.
+    if root.counted && root.window.sections > 0 && root.section-width < 2px: Rectangle {
+        border-radius: self.height / 2;
+        background: root.section-ink;
+    }
+}
+
+// An account without reported windows: a dotted line instead of a gauge.
+component UsageGap inherits Rectangle {
+    private property <int> dots: max(1, self.width / 7px);
+    accessible-role: none;
+    for index in root.dots: Rectangle {
+        x: index * 7px;
+        width: 3px;
+        height: parent.height;
+        border-radius: self.height / 2;
+        background: Theme.muted;
+    }
+}
+
+component UsageTile inherits ActionSurface {
+    in property <UsageAccountRow> account;
+    in property <bool> quiet;
+    in property <bool> current;
+    in property <int> focus-serial;
+    private property <int> count: root.account.windows.length;
+    private property <length> inset: 11px;
+    private property <length> bar-gap: root.count > 4 ? 3px : 4px;
+    private property <length> bar-height: clamp(
+        (root.height - 2 * root.inset - (max(1, root.count) - 1) * root.bar-gap) / max(1, root.count), 2px, 6px);
+    label: root.account.summary;
+    border-radius: Theme.card-radius;
+    background: root.interaction-color(root.current ? Theme.hover : Theme.pill-tint, Theme.hover, Theme.pressed);
+    logo := UsageLogo {
+        x: root.inset;
+        y: (parent.height - self.height) / 2;
+        brand: root.account.brand; monogram: root.account.monogram; accent: root.account.accent;
+        ink: root.quiet || root.account.muted ? Theme.muted : Theme.ink;
+    }
+    bars := VerticalLayout {
+        x: logo.x + logo.width + 10px;
+        width: max(0px, parent.width - self.x - root.inset);
+        height: parent.height;
+        alignment: center;
+        spacing: root.bar-gap;
+        if root.count == 0: UsageGap { height: 4px; }
+        for window in root.account.windows: UsageBar {
+            height: root.bar-height;
+            window: window;
+            quiet: root.quiet || root.account.muted;
+        }
+    }
+}
+
+// Daemon Summary groups as a grid of compact tiles, with notices and version requirements.
+export component UsageGrid inherits VerticalLayout {
+    in property <[UsageAccountRow]> accounts;
+    in property <[UsageRequirementRow]> requirements;
+    in property <string> notice;
+    in property <bool> cached;
+    in property <bool> enabled: true;
+    // The tile whose details are open, or -1.
+    in-out property <int> open: -1;
+    callback reveal(length, length);
+
+    // The open tile, or the last one while its details close.
+    private property <int> last-open: -1;
+    private property <int> anchor: root.open >= 0 ? root.open : root.last-open;
+    changed open => { if (root.open >= 0) { root.last-open = root.open; } }
+    // Window geometry of the anchor tile (every tile has the same size), for the details overlay.
+    out property <length> anchor-x: grid.absolute-position.x + grid.column-x(root.anchor);
+    out property <length> anchor-y: grid.absolute-position.y + grid.row-y(root.anchor);
+    out property <length> anchor-width: grid.tile-width;
+    out property <length> anchor-height: grid.tile-height;
+    out property <int> columns: grid.columns;
+    // Window position of the first tile.
+    out property <length> origin-x: grid.absolute-position.x;
+    out property <length> origin-y: grid.absolute-position.y;
+
+    private property <int> focus-target: -1;
+    private property <int> focus-serial;
+    // Return keyboard focus to a tile after its details close, if it still exists.
+    public function focus-tile(index: int) {
+        if (index < 0 || index >= root.accounts.length) { return; }
+        root.focus-target = index;
+        root.focus-serial += 1;
+    }
+
+    spacing: 8px;
+    Caps { text: "PROVIDER USAGE"; }
+    if root.notice != "": Text {
+        text: root.notice; color: Theme.secondary; font-size: 13px;
+        wrap: word-wrap; min-width: 0px;
+    }
+    grid := Rectangle {
+        private property <length> gap: 8px;
+        out property <int> columns: max(2, min(4, (self.width + self.gap) / (112px + self.gap)));
+        out property <length> tile-width: max(0px, (self.width - (self.columns - 1) * self.gap) / self.columns);
+        out property <length> tile-height: 52px;
+        private property <int> rows: Math.ceil(root.accounts.length / self.columns);
+        pure function column-x(index: int) -> length {
+            return Math.mod(max(0, index), self.columns) * (self.tile-width + self.gap);
+        }
+        pure function row-y(index: int) -> length {
+            return Math.floor(max(0, index) / self.columns) * (self.tile-height + self.gap);
+        }
+        height: self.rows * self.tile-height + max(0, self.rows - 1) * self.gap;
+        visible: root.accounts.length > 0;
+        for account[index] in root.accounts: UsageTile {
+            x: grid.column-x(index);
+            y: grid.row-y(index);
+            width: grid.tile-width;
+            height: grid.tile-height;
+            account: account;
+            quiet: root.cached;
+            current: root.open == index;
+            enabled: root.enabled;
+            focus-serial: root.focus-serial;
+            changed focus-serial => { if (root.focus-target == index) { self.focus-action(); } }
+            focused => { root.reveal(self.absolute-position.y, self.height); }
+            activated => { root.open = index; }
+        }
+    }
+    for requirement in root.requirements: HorizontalLayout {
+        spacing: 8px;
+        Image {
+            width: 16px; height: 16px; y: 1px;
+            source: @image-url("../icons/warning.svg");
+            colorize: root.cached || requirement.muted ? Theme.muted : Theme.amber;
+            accessible-role: none;
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: requirement.message;
+                color: root.cached || requirement.muted ? Theme.muted : Theme.ink;
+                font-size: 13px; wrap: word-wrap; min-width: 0px;
+            }
+            Text {
+                text: requirement.source; color: Theme.muted; font-size: 11px;
+                wrap: char-wrap; min-width: 0px;
+            }
+        }
+    }
+}
+
+component UsageWindowDetail inherits VerticalLayout {
+    in property <UsageWindowRow> window;
+    in property <bool> quiet;
+    private property <string> clock: root.window.reset != "" ? root.window.reset : root.window.expiry;
+    spacing: 4px;
+    HorizontalLayout {
+        spacing: 10px;
+        Text {
+            text: root.window.label; color: Theme.ink; font-size: 15px; font-weight: 600;
+            wrap: word-wrap; min-width: 0px; horizontal-stretch: 1;
+        }
+        Text {
+            text: root.window.value;
+            color: root.quiet || !root.window.show-gauge ? Theme.secondary
+                : UsageStyle.ink(root.window.level, root.window.native-limit, false);
+            font-size: 15px; font-weight: 600; horizontal-alignment: right;
+        }
+    }
+    UsageBar { height: 6px; window: root.window; quiet: root.quiet; }
+    Text {
+        text: root.window.amounts; color: Theme.secondary; font-size: 12px;
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.clock != "" || root.window.age != "": Text {
+        text: root.clock != "" && root.window.age != "" ? root.clock + " · " + root.window.age : root.clock + root.window.age;
+        color: Theme.secondary; font-size: 12px; wrap: word-wrap; min-width: 0px;
+    }
+    if root.window.native-limit == UsageLimitState.limited: Text {
+        text: "Limited by provider"; color: root.quiet ? Theme.muted : Theme.error;
+        font-size: 12px; font-weight: 600; wrap: word-wrap; min-width: 0px;
+    }
+    if root.window.duration != "": Text {
+        text: root.window.duration; color: Theme.muted; font-size: 12px;
+        wrap: word-wrap; min-width: 0px;
+    }
+    if root.window.scope != "": Text {
+        text: root.window.scope; color: Theme.muted; font-size: 12px;
+        wrap: word-wrap; min-width: 0px;
+    }
+}
+
+component UsageAccountDetail inherits VerticalLayout {
+    in property <UsageAccountRow> account;
+    in property <bool> quiet;
+    in property <bool> heading;
+    spacing: 10px;
+    if root.heading: VerticalLayout {
+        spacing: 2px;
+        if root.account.account != "": Text {
+            text: root.account.account; color: Theme.ink; font-size: 14px; font-weight: 600;
+            wrap: word-wrap; min-width: 0px;
+        }
+        Text { text: root.account.source; color: Theme.muted; font-size: 12px; wrap: char-wrap; min-width: 0px; }
+    }
+    Text { text: root.account.status; color: Theme.secondary; font-size: 12px; wrap: word-wrap; min-width: 0px; }
+    for window in root.account.windows: UsageWindowDetail {
+        window: window;
+        quiet: root.quiet || root.account.muted;
+    }
+}
+
+// One Summary tile's quota names, amounts and deadlines, grown from the tile
+// over the page without moving it. Outside taps and the close button close it;
+// the host routes Back and Escape to `close()`.
+export component UsageDetails inherits Rectangle {
+    in property <[UsageAccountRow]> accounts;
+    in property <[UsageAccountRow]> details;
+    in property <bool> cached;
+    in-out property <int> open: -1;
+    in-out property <bool> showing-sources;
+    // Window geometry of the open tile.
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <length> anchor-width;
+    in property <length> anchor-height;
+    in property <float> back-openness: -1;
+    // Zero while a committed Back gesture has already carried the motion.
+    in property <duration> navigation-duration: Theme.navigation;
+    callback closed(int);
+
+    out property <float> normal-openness: root.open >= 0 ? 1 : 0;
+    animate normal-openness { duration: root.navigation-duration; easing: Theme.curve; }
+    out property <float> openness: root.back-openness < 0 ? root.normal-openness : root.back-openness;
+    // The tile shown while opening or closing.
+    private property <int> shown: -1;
+    private property <bool> engaged;
+    private property <UsageAccountRow> account: root.accounts[max(0, root.shown)];
+    out property <length> panel-x: panel.x;
+    out property <length> panel-y: panel.y;
+    out property <length> panel-width: panel.width;
+    out property <length> panel-height: panel.height;
+
+    public function close() { root.open = -1; }
+    // Opening resets the view; following the same account to another index keeps it.
+    changed open => {
+        if (root.open >= 0) {
+            if (!root.engaged) {
+                root.showing-sources = false;
+                body.scroll-y = 0px;
+                close-button.focus-action();
+            }
+            root.engaged = true;
+            root.shown = root.open;
+        } else if (root.engaged) {
+            root.engaged = false;
+            root.closed(root.shown);
+        }
+    }
+
+    visible: root.shown >= 0 && root.openness > 0;
+    // The static page behind frosts while details are open; glass off hides it.
+    GlassSurface {
+        width: parent.width; height: parent.height;
+        border-radius: 0px; border-width: 0px; drop-shadow-blur: 0px;
+        tint: Theme.backdrop;
+        opacity: root.openness;
+        tap-barrier: false;
+    }
+    TouchArea { enabled: root.open >= 0; clicked => { root.close(); } }
+
+    private property <length> margin: 14px;
+    private property <length> tile-x: root.anchor-x - root.absolute-position.x;
+    private property <length> tile-y: root.anchor-y - root.absolute-position.y;
+    private property <length> target-width: max(0px, min(380px, root.width - 2 * root.margin));
+    private property <length> target-height: min(content.preferred-height, max(0px, root.height - 2 * root.margin));
+    private property <length> target-x: clamp(root.tile-x, root.margin, max(root.margin, root.width - root.margin - root.target-width));
+    private property <length> target-y: clamp(root.tile-y, root.margin, max(root.margin, root.height - root.margin - root.target-height));
+
+    panel := Panel {
+        x: root.tile-x + (root.target-x - root.tile-x) * root.openness;
+        y: root.tile-y + (root.target-y - root.tile-y) * root.openness;
+        width: root.anchor-width + (root.target-width - root.anchor-width) * root.openness;
+        height: root.anchor-height + (root.target-height - root.anchor-height) * root.openness;
+        clip: true;
+        TouchArea {}
+        content := VerticalLayout {
+            x: 0px; y: 0px;
+            width: root.target-width;
+            height: root.target-height;
+            opacity: clamp((root.openness - 0.35) / 0.65, 0, 1);
+            padding: 14px; padding-top: 10px; spacing: 10px;
+            header := HorizontalLayout {
+                spacing: 10px;
+                UsageLogo {
+                    y: (parent.height - self.height) / 2;
+                    brand: root.account.brand; monogram: root.account.monogram; accent: root.account.accent;
+                    ink: root.cached || root.account.muted ? Theme.muted : Theme.ink;
+                }
+                VerticalLayout {
+                    alignment: center; spacing: 1px; horizontal-stretch: 1;
+                    SectionTitle { text: root.account.provider; }
+                    if !root.showing-sources && root.account.account != "": Text {
+                        text: root.account.account; color: Theme.secondary; font-size: 13px;
+                        wrap: word-wrap; min-width: 0px;
+                    }
+                }
+                close-button := PillButton {
+                    y: (parent.height - self.height) / 2;
+                    width: self.height; horizontal-stretch: 0;
+                    icon: @image-url("../icons/cancel.svg");
+                    label: "Close quota details";
+                    enabled: root.open >= 0;
+                    activated => { root.close(); }
+                }
+            }
+            if !root.showing-sources: Text {
+                text: root.account.source; color: Theme.muted; font-size: 12px; wrap: char-wrap; min-width: 0px;
+            }
+            body := SceneScroll {
+                body-height: rows.preferred-height;
+                preferred-height: rows.preferred-height;
+                min-height: 0px;
+                vertical-stretch: 1;
+                rows := VerticalLayout {
+                    width: parent.width - 10px;
+                    height: self.preferred-height;
+                    spacing: 12px;
+                    if !root.showing-sources: UsageAccountDetail { account: root.account; quiet: root.cached; }
+                    if root.showing-sources: VerticalLayout {
+                        spacing: 12px;
+                        for index in root.account.sources-count: VerticalLayout {
+                            spacing: 12px;
+                            if index > 0: CardDivider {}
+                            UsageAccountDetail {
+                                account: root.details[root.account.sources-start + index];
+                                quiet: root.cached;
+                                heading: true;
+                            }
+                        }
+                    }
+                }
+            }
+            if root.account.sources-count > 1 || root.showing-sources: PillButton {
+                height: 40px;
+                caption: root.showing-sources ? "Show summary" : "Show " + root.account.sources-count + " original observations";
+                label: self.caption;
+                enabled: root.open >= 0;
+                activated => { root.showing-sources = !root.showing-sources; body.scroll-y = 0px; }
+            }
+        }
+    }
+}
