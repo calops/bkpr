@@ -511,3 +511,46 @@ fn escape_leaves_a_zoomed_chat_that_offers_an_invitation() {
         .unwrap();
     assert!(!app.state.zoomed());
 }
+
+#[test]
+fn the_workspace_menu_opens_the_chat_pane() {
+    let (mut app, _capture) = fixture();
+    chat_layout(&mut app);
+    publish_test_tree(&mut app);
+    let target = SidebarTarget::Workspace("resize".into());
+    let choose = |app: &mut App| {
+        app.open_sidebar_menu(
+            Some(TreeTarget {
+                owner: app.tree_owner(),
+                node: TreeNode::Native(target.clone()),
+            }),
+            (0, 0),
+            size(),
+        );
+        let menu = app.sidebar_menu.as_mut().expect("workspace menu");
+        let listed = (0..16).any(|_| {
+            let found = menu.widget.selected() == Some(&crate::keyguide::Action::OpenChat);
+            if !found {
+                menu.widget.navigate(true);
+            }
+            found
+        });
+        assert!(listed, "the workspace menu can't open the chat");
+        app.key(key("Enter"), &mut Vec::new(), size(), &[]).unwrap();
+        let Some(SessionAction::Tree { action, .. }) = app.session_action.take() else {
+            panic!("the menu didn't dispatch");
+        };
+        app.dispatch_tree_action(Some(&target), action, size(), false)
+            .unwrap();
+    };
+    choose(&mut app);
+    assert!(app.chat_active(), "a displayed chat is focused");
+    assert!(app.management.is_empty());
+
+    app.registry.chat_panes.clear();
+    app.registry.workspaces[0].windows.remove(0);
+    app.switch_window("resize-window".into());
+    publish_test_tree(&mut app);
+    choose(&mut app);
+    assert!(!app.management.is_empty(), "a closed chat is reopened");
+}

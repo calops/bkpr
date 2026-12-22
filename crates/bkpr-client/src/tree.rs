@@ -70,7 +70,7 @@ impl TreeRow {
             Kind::Native(SidebarRowKind::Projects { .. }) => {
                 Prefix::secondary(self.depth, self.continuations, true)
             }
-            Kind::Native(SidebarRowKind::Detail { .. }) => {
+            Kind::Native(SidebarRowKind::Detail { .. } | SidebarRowKind::ChatDetail { .. }) => {
                 Prefix::secondary(self.depth, self.continuations, false)
             }
             _ => Prefix::node(self.depth, self.continuations, self.last_sibling),
@@ -102,12 +102,21 @@ pub(crate) struct Session {
     pub history: Arc<HashMap<String, (u64, u64)>>,
 }
 
+/// What a workspace's chat row reports on its second line.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChatLine {
+    /// The channel concerned, or empty when several need attention.
+    pub channel: String,
+    /// Unread attention, when there is any.
+    pub attention: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct Tree {
     navigation: Navigation<Target, TreeRow>,
     sessions: Vec<Arc<Session>>,
     collapsed: HashSet<Target>,
-    channel_attention: HashMap<Owner, HashSet<String>>,
+    chat_lines: HashMap<Owner, HashMap<String, ChatLine>>,
     projects: ProjectColors,
     pane_rows: HashMap<Owner, HashMap<String, usize>>,
     session_roots: bool,
@@ -130,20 +139,25 @@ impl Tree {
     pub fn session(&self, owner: Owner) -> Option<&Arc<Session>> {
         self.sessions.iter().find(|session| session.owner == owner)
     }
-    pub fn set_channel_attention(&mut self, owner: Owner, workspaces: HashSet<String>) {
-        if workspaces.is_empty() {
-            self.channel_attention.remove(&owner);
+    /// Replace the chat lines of every workspace in one session.
+    pub fn set_chat_lines(&mut self, owner: Owner, lines: HashMap<String, ChatLine>) {
+        if lines.is_empty() {
+            self.chat_lines.remove(&owner);
         } else {
-            self.channel_attention.insert(owner, workspaces);
+            self.chat_lines.insert(owner, lines);
         }
+    }
+    /// The chat line of the workspace that `row` belongs to.
+    pub fn chat_line(&self, row: &TreeRow) -> Option<&ChatLine> {
+        let Node::Native(target) = &row.target.as_ref()?.node else {
+            return None;
+        };
+        self.chat_lines.get(&row.owner)?.get(target.workspace())
     }
 
     /// Whether `row` should report unread channels: the workspace's chat row, or
     /// the workspace itself while that row is closed or folded away.
     pub fn channel_attention(&self, row: &TreeRow) -> bool {
-        let Some(workspaces) = self.channel_attention.get(&row.owner) else {
-            return false;
-        };
         let Some(Target {
             node: Node::Native(target),
             ..
@@ -151,7 +165,8 @@ impl Tree {
         else {
             return false;
         };
-        workspaces.contains(target.workspace())
+        self.chat_line(row)
+            .is_some_and(|line| line.attention.is_some())
             && match row.kind {
                 Kind::Native(SidebarRowKind::Chat { .. }) => true,
                 Kind::Native(SidebarRowKind::Workspace { .. }) => {
@@ -254,7 +269,7 @@ impl Tree {
             });
         self.sessions = sessions;
         if topology_changed {
-            self.channel_attention
+            self.chat_lines
                 .retain(|owner, _| self.sessions.iter().any(|session| session.owner == *owner));
         }
         if registry_changed {
@@ -505,6 +520,15 @@ impl Tree {
                         target.as_ref().and_then(|target| self.parent(target)),
                         1 + u16::from(multi),
                     ),
+                    SidebarRowKind::ChatDetail { .. } => {
+                        let grouped = target
+                            .as_ref()
+                            .and_then(|target| self.parent(target))
+                            .is_some_and(|target| {
+                                matches!(&target.node, Node::Native(SidebarTarget::Window { .. }))
+                            });
+                        (target.clone(), 2 + u16::from(grouped) + u16::from(multi))
+                    }
                     SidebarRowKind::Graphical { .. } | SidebarRowKind::Chat { .. } => {
                         let parent = target.as_ref().and_then(|target| self.parent(target));
                         let grouped = parent.as_ref().is_some_and(|target| {

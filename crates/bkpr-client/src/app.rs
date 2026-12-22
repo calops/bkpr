@@ -1350,6 +1350,13 @@ impl App {
             };
             actions.push(item(icon, label, Action::ToggleFoldSidebar));
         }
+        if let TreeNode::Native(SidebarTarget::Workspace(_)) = &target.node {
+            actions.push(item(
+                crate::controller::CHAT,
+                "Open chat pane",
+                Action::OpenChat,
+            ));
+        }
         if !self.options.read_only {
             match &target.node {
                 TreeNode::Session if session.group.status == SessionStatus::Online => {

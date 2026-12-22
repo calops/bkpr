@@ -1647,11 +1647,15 @@ the chat it gives the chat its own window again. Its position belongs to the
 workspace, so every attached client sees it. The selected channel, unsent drafts,
 scroll position and focus belong to each client.
 
+The second line of its sidebar row shows your last selected channel. When
+something needs attention, it shows how much and where instead, for example
+`#desk · 2 need attention`. An older daemon doesn't report counts.
+
 `Ctrl-b x`, or Close in the sidebar, closes the chat view. Channels, history,
-membership and drafts remain, and `Ctrl-b c` reopens it in its own window. A
-closed chat stays closed after a restart. Following a chat notification reopens
-it. The chat alone doesn't keep a workspace open: when the last terminal or
-display closes, so does the workspace.
+membership and drafts remain. `Ctrl-b c`, or **Open chat pane** in the workspace's
+right-click menu, reopens it in its own window. A closed chat stays closed after a
+restart. Following a chat notification reopens it. The chat alone doesn't keep a
+workspace open: when the last terminal or display closes, so does the workspace.
 
 Agents find the pane through `workspace_chat` in `whoami`. They can open terminals
 and displays beside it, but only you can close, hide or move it.

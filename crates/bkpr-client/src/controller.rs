@@ -1275,7 +1275,9 @@ fn focused_tree_pane(
             let pane = &registry.graphical_panes[index];
             (&pane.id, Some(&pane.workspace_id), Some(&pane.window_id))
         }
-        crate::tree::Kind::Native(SidebarRowKind::Chat { index, .. }) => {
+        crate::tree::Kind::Native(
+            SidebarRowKind::Chat { index, .. } | SidebarRowKind::ChatDetail { index },
+        ) => {
             let pane = &registry.chat_panes[index];
             (&pane.id, Some(&pane.workspace_id), Some(&pane.window_id))
         }
@@ -1321,6 +1323,7 @@ struct NativeRowContext<'a> {
     status_width: u16,
     /// The workspace's channels need attention and this row reports it.
     attention: bool,
+    chat: Option<&'a crate::tree::ChatLine>,
     row: u16,
     highlighted: bool,
 }
@@ -1415,8 +1418,8 @@ fn sidebar_status_column(row_width: u16) -> u16 {
     row_width.saturating_sub(1)
 }
 
-const CHAT: char = '\u{f0ede}';
-const CHAT_ATTENTION: char = '\u{f0b7a}';
+pub(crate) const CHAT: &str = "\u{f0ede}";
+const CHAT_ATTENTION: &str = "\u{f0b7a}";
 
 /// Where a row reports channel attention: the chat's own icon, or the status
 /// column of a workspace whose chat row isn't shown.
@@ -1430,6 +1433,36 @@ fn channel_attention_column(entry: &crate::tree::TreeRow, row_width: u16) -> Opt
         }
         _ => None,
     }
+}
+
+/// Append a chat line, shortening the channel name before the attention text.
+/// Returns the columns the attention text takes, relative to the line's start.
+fn chat_line_label(
+    line: &crate::tree::ChatLine,
+    width: u16,
+    label: &mut String,
+) -> Option<std::ops::Range<u16>> {
+    const SEPARATOR: &str = " · ";
+    const SEPARATOR_WIDTH: u16 = 3;
+    // Shorter names than this don't identify a channel.
+    const MIN_NAME: u16 = 4;
+    let Some(attention) = &line.attention else {
+        SidebarCaptionPart::fit(&line.channel, width).push_to(label);
+        return None;
+    };
+    let attention = SidebarCaptionPart::fit(attention, width);
+    let name = SidebarCaptionPart::fit(
+        &line.channel,
+        width.saturating_sub(attention.width + SEPARATOR_WIDTH),
+    );
+    let mut start = 0;
+    if name.width > 0 && (!name.ellipsis || name.width >= MIN_NAME) {
+        name.push_to(label);
+        label.push_str(SEPARATOR);
+        start = name.width + SEPARATOR_WIDTH;
+    }
+    attention.push_to(label);
+    Some(start..start + attention.width)
 }
 
 /// Shared native formatting: the registry and row list always belong to one owner.
@@ -1447,6 +1480,7 @@ fn native_row_label(
         width,
         status_width,
         attention,
+        chat,
         row,
         highlighted,
     } = context;
@@ -1491,7 +1525,7 @@ fn native_row_label(
             if attention {
                 let padding = available - 1 - name.width - suffix;
                 label.extend(std::iter::repeat_n(' ', usize::from(padding)));
-                label.push(CHAT_ATTENTION);
+                label.push_str(CHAT_ATTENTION);
             }
         }
         SidebarRowKind::Projects { index } => {
@@ -1602,10 +1636,19 @@ fn native_row_label(
                 .push_to(&mut label);
         }
         SidebarRowKind::Chat { .. } => {
-            label.push(if attention { CHAT_ATTENTION } else { CHAT });
+            label.push_str(if attention { CHAT_ATTENTION } else { CHAT });
             label.push(' ');
             SidebarCaptionPart::fit("Chat", width.saturating_sub(entry.content_column()))
                 .push_to(&mut label);
+        }
+        SidebarRowKind::ChatDetail { .. } => {
+            if let Some(chat) = chat {
+                chat_line_label(
+                    chat,
+                    width.saturating_sub(entry.content_column()),
+                    &mut label,
+                );
+            }
         }
         SidebarRowKind::Detail { index } => {
             let pane = &registry.panes[index];
@@ -1783,6 +1826,7 @@ fn render_chrome(
                         width: row_width,
                         status_width,
                         attention: attention_column.is_some(),
+                        chat: tree.chat_line(entry),
                         row,
                         highlighted,
                     },
@@ -2026,12 +2070,31 @@ pub(crate) fn theme_tree_chrome(
             }
             SidebarRowKind::Projects { .. }
             | SidebarRowKind::Detail { .. }
+            | SidebarRowKind::ChatDetail { .. }
             | SidebarRowKind::Spacer => Role::Muted,
         };
         spans.push(RoleSpan {
             rect: row_rect,
             role,
         });
+        if matches!(kind, SidebarRowKind::ChatDetail { .. })
+            && let Some(line) = tree.chat_line(entry)
+            && let Some(columns) = chat_line_label(
+                line,
+                row_width.saturating_sub(entry.content_column()),
+                &mut String::new(),
+            )
+        {
+            spans.push(RoleSpan {
+                rect: Rect {
+                    x: entry.content_column() + columns.start,
+                    y: row,
+                    width: columns.end - columns.start,
+                    height: 1,
+                },
+                role: Role::Warning,
+            });
+        }
         if tree.channel_attention(entry)
             && let Some(column) = channel_attention_column(entry, status_width)
         {
@@ -2775,7 +2838,14 @@ mod tests {
                 super::sidebar_scrollbar(&tree, available).is_some(),
                 scrolled
             );
-            tree.set_channel_attention(FIXTURE_OWNER, [workspace_id.clone()].into());
+            tree.set_chat_lines(
+                FIXTURE_OWNER,
+                [(
+                    workspace_id.clone(),
+                    needs_attention("#desk", "1 needs attention"),
+                )]
+                .into(),
+            );
             let hits = super::tree_chrome(
                 &mut surface,
                 super::TreeChromeContext {
@@ -2885,30 +2955,47 @@ mod tests {
                 &mut Vec::new(),
             );
             let rows = &surface.frame.rows;
-            hits.into_iter()
-                .map(|(target, row)| {
-                    let text = rows[usize::from(row)]
-                        .cells
-                        .iter()
-                        .map(|cell| cell.text.as_str())
-                        .collect::<String>();
-                    (target.node, (row, text))
-                })
-                .collect::<HashMap<_, _>>()
+            let mut painted = HashMap::<_, Vec<_>>::new();
+            for (target, row) in hits {
+                let text = rows[usize::from(row)]
+                    .cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>();
+                painted.entry(target.node).or_default().push((row, text));
+            }
+            painted
         };
+        let second = |rows: &HashMap<Node, Vec<(u16, String)>>| rows[&chat][1].1.clone();
+        tree.set_chat_lines(
+            FIXTURE_OWNER,
+            [(
+                workspace.clone(),
+                crate::tree::ChatLine {
+                    channel: "#desk".into(),
+                    attention: None,
+                },
+            )]
+            .into(),
+        );
         let rows = paint(&tree);
-        let (chat_row, text) = rows[&chat].clone();
+        let (chat_row, text) = rows[&chat][0].clone();
         assert!(text.contains("\u{f0ede} Chat"), "{text}");
-        assert!(chat_row < rows[&shell].0);
+        assert_eq!(chat_row + 2, rows[&shell][0].0, "the chat has two lines");
+        assert!(second(&rows).trim_end().ends_with("#desk"));
         assert!(
             super::tree_artwork_rows(&tree, size, 0).all(|(_, _, _, row)| row != chat_row),
             "a chat has no bee"
         );
 
-        tree.set_channel_attention(FIXTURE_OWNER, [workspace].into());
+        tree.set_chat_lines(
+            FIXTURE_OWNER,
+            [(workspace, needs_attention("#desk", "2 need attention"))].into(),
+        );
         let rows = paint(&tree);
-        assert!(rows[&chat].1.contains("\u{f0b7a} Chat"));
-        assert!(!rows[&owner].1.contains('\u{f0b7a}'));
+        assert!(second(&rows).contains("#desk · 2 need attention"));
+        assert!(rows[&chat][0].1.contains("\u{f0b7a} Chat"));
+        assert!(!rows[&owner][0].1.contains('\u{f0b7a}'));
 
         tree.select(Target {
             owner: FIXTURE_OWNER,
@@ -2917,7 +3004,39 @@ mod tests {
         tree.fold(Some(true));
         let rows = paint(&tree);
         assert!(!rows.contains_key(&chat));
-        assert!(rows[&owner].1.contains('\u{f0b7a}'));
+        assert!(rows[&owner][0].1.contains('\u{f0b7a}'));
+    }
+
+    fn needs_attention(channel: &str, attention: &str) -> crate::tree::ChatLine {
+        crate::tree::ChatLine {
+            channel: channel.into(),
+            attention: Some(attention.into()),
+        }
+    }
+
+    #[test]
+    fn a_narrow_chat_line_keeps_its_attention_longer_than_its_channel() {
+        use unicode_width::UnicodeWidthStr as _;
+        let line = needs_attention("#a-long-channel", "2 need attention");
+        for (width, expected) in [
+            (40, "#a-long-channel · 2 need attention"),
+            (24, "#a-l… · 2 need attention"),
+            (22, "2 need attention"),
+            (8, "2 need …"),
+            (0, ""),
+        ] {
+            let mut label = String::new();
+            let columns = super::chat_line_label(&line, width, &mut label).unwrap();
+            assert_eq!(label, expected);
+            assert_eq!(usize::from(columns.end), label.width());
+        }
+        let quiet = crate::tree::ChatLine {
+            channel: "#a-long-channel".into(),
+            attention: None,
+        };
+        let mut label = String::new();
+        assert_eq!(super::chat_line_label(&quiet, 6, &mut label), None);
+        assert_eq!(label, "#a-lo…");
     }
 
     #[test]

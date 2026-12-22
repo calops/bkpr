@@ -52,6 +52,10 @@ pub enum RowKind {
         index: usize,
         projected: bool,
     },
+    /// The second line of a chat row.
+    ChatDetail {
+        index: usize,
+    },
     Detail {
         index: usize,
     },
@@ -180,15 +184,20 @@ impl Sidebar {
                         });
                     }
                     if let Some((index, pane)) = chat {
+                        let target = SidebarTarget::Pane {
+                            workspace: workspace.id.clone(),
+                            pane: pane.id.clone(),
+                        };
                         self.rows.push(Row {
-                            target: Some(SidebarTarget::Pane {
-                                workspace: workspace.id.clone(),
-                                pane: pane.id.clone(),
-                            }),
+                            target: Some(target.clone()),
                             kind: RowKind::Chat {
                                 index,
                                 projected: projected.contains(pane.id.as_str()),
                             },
+                        });
+                        self.rows.push(Row {
+                            target: Some(target),
+                            kind: RowKind::ChatDetail { index },
                         });
                     }
                     for (index, pane, visible) in first.into_iter().chain(panes) {

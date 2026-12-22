@@ -2527,14 +2527,7 @@ impl Chat {
                 let summary = self.catalog.get(id);
                 let unread = summary.is_some_and(|summary| summary.unread_attention);
                 let lead = if unread { "!" } else { " " };
-                let name = match summary {
-                    Some(summary) if summary.role_thread.is_some_and(|thread| thread.archived) => {
-                        let short: String = id.as_ref().chars().take(6).collect();
-                        format!("Archive {}", safe_text(&short))
-                    }
-                    Some(summary) => channel_name(summary),
-                    None => "#coordinator".into(),
-                };
+                let name = channel_label(id, summary);
                 let full = format!("{lead}{name}");
                 let bounds = row(body.x, body.y + first_channel + line as u16, body.width);
                 let chosen = list_only && self.list_cursor == index;
@@ -4077,6 +4070,19 @@ fn check_copy_size(bytes: usize, limit: usize) -> anyhow::Result<()> {
         "Selection exceeds clipboard payload limit; nothing sent"
     );
     Ok(())
+}
+
+/// Name a channel in a list. A channel without a summary is the vacant
+/// coordinator thread.
+pub(super) fn channel_label(id: &ChannelId, summary: Option<&ChannelSummary>) -> String {
+    match summary {
+        Some(summary) if summary.role_thread.is_some_and(|thread| thread.archived) => {
+            let short: String = id.as_ref().chars().take(6).collect();
+            format!("Archive {}", safe_text(&short))
+        }
+        Some(summary) => channel_name(summary),
+        None => "#coordinator".into(),
+    }
 }
 
 fn channel_name(summary: &ChannelSummary) -> String {

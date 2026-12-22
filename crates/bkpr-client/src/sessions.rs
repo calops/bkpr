@@ -965,12 +965,12 @@ impl Coordinator {
             slot: index,
             generation: session.generation,
         });
-        self.tree.lock().unwrap().set_channel_attention(
+        self.tree.lock().unwrap().set_chat_lines(
             crate::tree::Owner {
                 slot: index,
                 generation: session.generation,
             },
-            HashSet::new(),
+            HashMap::new(),
         );
         session.notifications_attempted = false;
         let mut app = session.app.take();
@@ -1110,6 +1110,15 @@ impl Coordinator {
                 .unwrap_or_else(|error| error.into_inner())
                 .reconcile(sessions, owner);
             self.tree_owner = Some(owner);
+        }
+        for (slot, session) in self.sessions.iter_mut().enumerate() {
+            let owner = crate::tree::Owner {
+                slot,
+                generation: session.generation,
+            };
+            if let Some(lines) = session.app.as_mut().and_then(|app| app.chat.take_lines()) {
+                self.tree.lock().unwrap().set_chat_lines(owner, lines);
+            }
         }
     }
 
@@ -1746,38 +1755,15 @@ impl Coordinator {
         use crate::catalog_updates::Update;
         let session = &mut self.sessions[index];
         let Some(app) = &mut session.app else { return };
-        let owner = crate::tree::Owner {
-            slot: index,
-            generation: session.generation,
-        };
-        let replace_badges = match update {
-            Ok(Update::Snapshot(catalog)) => {
-                app.chat.replace_catalog(catalog);
-                true
-            }
-            Ok(Update::Reset) => {
-                app.chat.reset_catalog();
-                true
-            }
+        match update {
+            Ok(Update::Snapshot(catalog)) => app.chat.replace_catalog(catalog),
+            Ok(Update::Reset) => app.chat.reset_catalog(),
             Ok(Update::Changes(changes)) => app.chat.apply_catalog_changes(changes),
             Err(error) => {
                 session.catalog.take();
                 app.chat.catalog_error(&error);
-                true
             }
-        };
-        if replace_badges {
-            self.publish_channel_attention(owner);
         }
-    }
-
-    fn publish_channel_attention(&self, owner: crate::tree::Owner) {
-        let app = self.sessions[owner.slot].app.as_ref().unwrap();
-        let workspaces = app.chat.attention().map(str::to_owned).collect();
-        self.tree
-            .lock()
-            .unwrap()
-            .set_channel_attention(owner, workspaces);
     }
 
     pub fn append_poll_fds(&self, fds: &mut Vec<libc::pollfd>) {
@@ -2250,7 +2236,9 @@ impl Coordinator {
             return Ok(());
         }
         let app = self.app_mut();
-        let badges_changed = missing && summary.is_some_and(|summary| app.chat.upsert(summary));
+        if missing && let Some(summary) = summary {
+            app.chat.upsert(summary);
+        }
         app.leave_sidebar();
         let opened = app.open_chat(
             target.workspace_id.clone(),
@@ -2263,9 +2251,6 @@ impl Coordinator {
         );
         if let Err(error) = opened {
             app.report_failure("Couldn't open the workspace chat.", &error);
-        }
-        if badges_changed {
-            self.publish_channel_attention(owner);
         }
         Ok(())
     }

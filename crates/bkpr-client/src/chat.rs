@@ -6,6 +6,7 @@ use super::{
 use crate::attachment_desktop;
 use crate::download_paths;
 use crate::keyguide::{self, Action, ChatAction, Context, HistoryAction, Navigation};
+use crate::tree::ChatLine;
 use anyhow::{Result, bail, ensure};
 use bkpr_protocol::roles::{RoleGrant, RoleRequest, RoleResponse, WorkspaceRole};
 use bkpr_protocol::{KeyAction, KeyEvent, Operation, Payload, channels::*};
@@ -549,7 +550,8 @@ pub(super) struct Chat {
     waiting_attachment_send: Option<(DraftTarget, u64)>,
     catalog: HashMap<ChannelId, ChannelSummary>,
     catalog_ready: bool,
-    attention: HashMap<String, usize>,
+    /// The sidebar lines changed since they were last published.
+    lines_changed: bool,
     catalog_error: Option<String>,
     workspace: Option<String>,
     active: Option<Active>,
@@ -827,15 +829,9 @@ impl Chat {
     }
 
     pub(super) fn replace_catalog(&mut self, catalog: HashMap<ChannelId, ChannelSummary>) {
-        self.attention.clear();
+        self.lines_changed = true;
         for entry in catalog.values() {
             self.release_archived_draft_files(entry);
-            if entry.unread_attention {
-                *self
-                    .attention
-                    .entry(entry.workspace_id.clone())
-                    .or_default() += 1;
-            }
         }
         self.recent_history
             .retain(|(id, _)| catalog.contains_key(id));
@@ -854,37 +850,34 @@ impl Chat {
 
     pub(super) fn catalog_error(&mut self, error: &anyhow::Error) {
         self.catalog_error = Some(error_text(error));
-        self.attention.clear();
+        self.lines_changed = true;
         self.redraw();
     }
 
-    pub(super) fn upsert(&mut self, summary: ChannelSummary) -> bool {
-        let (badge_changed, rebuild, projected) = self.update_catalog_entry(summary);
+    pub(super) fn upsert(&mut self, summary: ChannelSummary) {
+        let (rebuild, projected) = self.update_catalog_entry(summary);
         self.refresh_catalog_projection(rebuild, projected);
-        badge_changed
     }
 
     /// Apply ordered catalog changes and refresh the channel projection once per page.
-    pub(super) fn apply_catalog_changes(&mut self, changes: Vec<ChannelCatalogChange>) -> bool {
-        let (mut badge_changed, mut rebuild, mut projected) = (false, false, false);
+    pub(super) fn apply_catalog_changes(&mut self, changes: Vec<ChannelCatalogChange>) {
+        let (mut rebuild, mut projected) = (false, false);
         for change in changes {
             match change {
                 ChannelCatalogChange::Upsert { channel } => {
-                    let (badge, list, visible) = self.update_catalog_entry(channel);
-                    badge_changed |= badge;
+                    let (list, visible) = self.update_catalog_entry(channel);
                     rebuild |= list;
                     projected |= visible;
                 }
                 ChannelCatalogChange::WorkspaceClosed { workspace_id } => {
-                    badge_changed |= self.workspace_closed(&workspace_id);
+                    self.workspace_closed(&workspace_id);
                 }
             }
         }
         self.refresh_catalog_projection(rebuild, projected);
-        badge_changed
     }
 
-    fn update_catalog_entry(&mut self, mut summary: ChannelSummary) -> (bool, bool, bool) {
+    fn update_catalog_entry(&mut self, mut summary: ChannelSummary) -> (bool, bool) {
         let old = self.catalog.get(&summary.id);
         if let Some(previous) = old {
             summary.last_sequence = summary.last_sequence.max(previous.last_sequence);
@@ -896,24 +889,11 @@ impl Chat {
                 || old.direct != summary.direct
                 || old.role_thread != summary.role_thread
         });
-        let before = old.is_some_and(|entry| entry.unread_attention);
-        let mut badge_changed = false;
-        if before != summary.unread_attention {
-            if summary.unread_attention {
-                let count = self
-                    .attention
-                    .entry(summary.workspace_id.clone())
-                    .or_default();
-                badge_changed = *count == 0;
-                *count += 1;
-            } else if let Some(count) = self.attention.get_mut(&summary.workspace_id) {
-                *count -= 1;
-                if *count == 0 {
-                    self.attention.remove(&summary.workspace_id);
-                    badge_changed = true;
-                }
-            }
-        }
+        self.lines_changed |= rebuild
+            || old.is_none_or(|old| {
+                old.unread_attention != summary.unread_attention
+                    || old.unread_attention_count != summary.unread_attention_count
+            });
         let projected = self.workspace() == Some(summary.workspace_id.as_str());
         if self
             .active
@@ -928,7 +908,7 @@ impl Chat {
         }
         self.release_archived_draft_files(&summary);
         self.catalog.insert(summary.id.clone(), summary);
-        (badge_changed, rebuild && projected, projected)
+        (rebuild && projected, projected)
     }
 
     fn release_archived_draft_files(&mut self, summary: &ChannelSummary) {
@@ -957,7 +937,7 @@ impl Chat {
         }
     }
 
-    pub(super) fn workspace_closed(&mut self, workspace: &str) -> bool {
+    pub(super) fn workspace_closed(&mut self, workspace: &str) {
         if self.workspace() == Some(workspace) {
             self.close();
         }
@@ -974,11 +954,85 @@ impl Chat {
         });
         self.catalog
             .retain(|_, entry| entry.workspace_id != workspace);
-        self.attention.remove(workspace).is_some()
+        self.lines_changed = true;
     }
 
-    pub(super) fn attention(&self) -> impl Iterator<Item = &str> {
-        self.attention.keys().map(String::as_str)
+    /// The sidebar line of every workspace with channels, if any changed since
+    /// the last call.
+    pub(super) fn take_lines(&mut self) -> Option<HashMap<String, ChatLine>> {
+        std::mem::take(&mut self.lines_changed).then(|| self.lines())
+    }
+
+    fn lines(&self) -> HashMap<String, ChatLine> {
+        #[derive(Default)]
+        struct Unread<'a> {
+            channels: usize,
+            posts: u64,
+            /// An older daemon reported attention without its count.
+            uncounted: bool,
+            channel: Option<&'a ChannelSummary>,
+            first: Option<&'a ChannelSummary>,
+        }
+        let mut workspaces = HashMap::<&str, Unread>::new();
+        for channel in self.catalog.values() {
+            let entry = workspaces.entry(&channel.workspace_id).or_default();
+            if entry
+                .first
+                .is_none_or(|first| channel_order(channel) < channel_order(first))
+            {
+                entry.first = Some(channel);
+            }
+            if channel.unread_attention {
+                entry.channels += 1;
+                entry.posts += u64::from(channel.unread_attention_count);
+                entry.uncounted |= channel.unread_attention_count == 0;
+                entry.channel = Some(channel);
+            }
+        }
+        workspaces
+            .into_iter()
+            .map(|(workspace, unread)| {
+                let line = if self.catalog_error.is_some() {
+                    ChatLine {
+                        channel: "Channels unavailable".into(),
+                        attention: None,
+                    }
+                } else if unread.channels > 1 {
+                    let channels = unread.channels;
+                    ChatLine {
+                        channel: String::new(),
+                        attention: Some(if unread.uncounted {
+                            format!("{channels} channels need attention")
+                        } else {
+                            format!("{} need attention · {channels} channels", unread.posts)
+                        }),
+                    }
+                } else if let Some(channel) = unread.channel {
+                    ChatLine {
+                        channel: view::channel_label(&channel.id, Some(channel)),
+                        attention: Some(match unread.posts {
+                            0 => "needs attention".into(),
+                            1 => "1 needs attention".into(),
+                            posts => format!("{posts} need attention"),
+                        }),
+                    }
+                } else {
+                    let selected = self
+                        .selected
+                        .get(workspace)
+                        .filter(|id| id.0.is_empty() || self.catalog.contains_key(*id));
+                    ChatLine {
+                        channel: match (selected, unread.first) {
+                            (Some(id), _) => view::channel_label(id, self.catalog.get(id)),
+                            (None, Some(first)) => view::channel_label(&first.id, Some(first)),
+                            (None, None) => String::new(),
+                        },
+                        attention: None,
+                    }
+                };
+                (workspace.to_owned(), line)
+            })
+            .collect()
     }
 
     fn vacant_id() -> ChannelId {
@@ -1051,7 +1105,9 @@ impl Chat {
         } else {
             id.clone()
         };
-        self.selected.insert(workspace.clone(), selection);
+        if self.selected.insert(workspace.clone(), selection.clone()) != Some(selection) {
+            self.lines_changed = true;
+        }
         self.retain_active_history();
         self.list_cursor = self
             .ids
@@ -4271,22 +4327,75 @@ pub(super) mod tests {
         let mut latest = channel("desk");
         latest.membership = MembershipMode::Explicit;
         latest.settings.attention_reports = !latest.settings.attention_reports;
-        assert!(
-            !chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert {
-                channel: latest.clone(),
-            }])
-        );
+        chat.take_lines();
+        chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert {
+            channel: latest.clone(),
+        }]);
+        assert!(chat.take_lines().is_none(), "policy isn't in the sidebar");
 
         let mut stale = channel("desk");
         stale.unread_attention = true;
         let receipt = Completion::Response(ChannelResponse::Channel { channel: stale });
         assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.catalog[&id], latest);
-        assert_eq!(chat.attention().count(), 0);
+        assert!(chat.take_lines().is_none());
 
         latest.unread_attention = true;
-        assert!(chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert { channel: latest }]));
-        assert_eq!(chat.attention().collect::<Vec<_>>(), ["workspace"]);
+        chat.apply_catalog_changes(vec![ChannelCatalogChange::Upsert { channel: latest }]);
+        assert!(chat.take_lines().unwrap()["workspace"].attention.is_some());
+    }
+
+    #[test]
+    fn the_sidebar_line_shows_the_last_channel_until_one_needs_attention() {
+        let mut chat = Chat::default();
+        let mut elsewhere = channel("elsewhere");
+        elsewhere.workspace_id = "other".into();
+        chat.replace_catalog(
+            [channel("desk"), channel("review"), elsewhere]
+                .into_iter()
+                .map(|entry| (entry.id.clone(), entry))
+                .collect(),
+        );
+        let line = |chat: &mut Chat| {
+            let lines = chat.take_lines().expect("the line changed");
+            assert_eq!(lines["other"].channel, "#elsewhere");
+            assert_eq!(lines["other"].attention, None);
+            let line = &lines["workspace"];
+            (line.channel.clone(), line.attention.clone())
+        };
+        let unread = |name: &str, count| {
+            let mut entry = channel(name);
+            entry.unread_attention = true;
+            entry.unread_attention_count = count;
+            entry
+        };
+        assert_eq!(line(&mut chat), ("#desk".into(), None));
+        assert!(chat.take_lines().is_none());
+
+        chat.open("workspace".into());
+        chat.select(channel("review").id);
+        chat.close();
+        assert_eq!(line(&mut chat), ("#review".into(), None));
+
+        for (count, text) in [
+            (1, "1 needs attention"),
+            (2, "2 need attention"),
+            // An older daemon only says that something is unread.
+            (0, "needs attention"),
+        ] {
+            chat.upsert(unread("desk", count));
+            assert_eq!(line(&mut chat), ("#desk".into(), Some(text.into())));
+        }
+        chat.upsert(unread("review", 1));
+        let several = "2 channels need attention";
+        assert_eq!(line(&mut chat), (String::new(), Some(several.into())));
+        chat.upsert(unread("desk", 2));
+        let several = "3 need attention · 2 channels";
+        assert_eq!(line(&mut chat), (String::new(), Some(several.into())));
+
+        chat.upsert(channel("desk"));
+        chat.upsert(channel("review"));
+        assert_eq!(line(&mut chat), ("#review".into(), None));
     }
 
     #[test]
@@ -4301,8 +4410,9 @@ pub(super) mod tests {
         });
         assert!(chat.complete(&key, Ok(receipt)).is_none());
         assert_eq!(chat.summary().map(|entry| &entry.id), Some(&created.id));
-        assert_eq!(chat.attention().count(), 0);
-        assert!(chat.upsert(created.clone()));
+        assert_eq!(chat.take_lines().unwrap()["workspace"].attention, None);
+        chat.upsert(created.clone());
+        assert!(chat.take_lines().unwrap()["workspace"].attention.is_some());
 
         chat.start_editor(true);
         let key = chat.track(JobKind::EditorWrite(chat.editor.as_ref().unwrap().token));
