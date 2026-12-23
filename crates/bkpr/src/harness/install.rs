@@ -1282,6 +1282,28 @@ pub(super) fn read_native_config(path: &Path) -> Result<Option<Vec<u8>>> {
     types::read_native(path)
 }
 
+/// Authenticated callback process for an installed hook. Binding the launch
+/// removes every inherited private value, so the callback's state directory is
+/// restored from the verified credentials file that lives in it.
+fn hook_command(
+    program: &Path,
+    capture: &super::Capture,
+    credentials: &Path,
+    callback: &str,
+) -> Result<std::process::Command> {
+    let mut command = std::process::Command::new(program);
+    capture.apply(&mut command);
+    command
+        .env(
+            "BKPR_CLAUDE_INBOX_DIR",
+            credentials
+                .parent()
+                .context("installed hook credentials have no parent")?,
+        )
+        .args(["capture", callback]);
+    Ok(command)
+}
+
 /// Route durable native commands through the same authenticated callbacks and MCP.
 pub(super) fn bridge(arguments: Vec<OsString>, hook: bool) -> Result<i32> {
     use clap::{Arg, Command};
@@ -1350,14 +1372,10 @@ pub(super) fn bridge(arguments: Vec<OsString>, hook: bool) -> Result<i32> {
             return super::assets::exec_mcp(&path, kind);
         }
         let capture = super::assets::read_credentials(&path, kind)?;
-        let mut command = std::process::Command::new(env::current_exe()?);
-        capture.apply(&mut command);
-        command.args([
-            "capture",
-            matches
-                .get_one::<String>("callback")
-                .context("missing installed hook callback")?,
-        ]);
+        let callback = matches
+            .get_one::<String>("callback")
+            .context("missing installed hook callback")?;
+        let mut command = hook_command(&env::current_exe()?, &capture, &path, callback)?;
         return Err(command.exec()).context("execute authenticated native hook");
     }
     if relay {

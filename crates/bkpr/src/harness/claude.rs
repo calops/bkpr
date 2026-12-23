@@ -1,4 +1,5 @@
 //! Launch-local native conversation hooks; Claude alone produces semantic status.
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
 use std::os::unix::fs::DirBuilderExt;
@@ -11,50 +12,104 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Capture, assets, claude_inbox, collaboration, install, passthrough, run_managed, scrub,
+    Capture, assets, claude_inbox, claude_wake, collaboration, install, passthrough, run_managed,
+    scrub,
 };
 
 const MAX_CALLBACK_BYTES: u64 = 1024 * 1024;
 
-/// Relative native usage plugin root shared by immutable and private bundles.
-pub(super) const USAGE_PLUGIN: &str = "usage-plugin";
+/// One launch-local native plugin; it adds no permissions or user settings.
+pub(super) struct NativeMod {
+    /// Plugin root relative to an immutable or private bundle.
+    pub directory: &'static str,
+    files: &'static [(&'static str, &'static [u8])],
+    module: &'static str,
+    register: &'static str,
+}
 
-/// Data-only native mod assets; no footer, permissions or user settings.
-pub(super) const USAGE_FILES: &[(&str, &[u8])] = &[
-    (
-        ".claude-plugin/plugin.json",
-        concat!(
-            r#"{"name":"bkpr-native-usage","version":""#,
-            env!("CARGO_PKG_VERSION"),
-            r#"","description":"Native Bkpr usage observations","license":"MIT"}"#
-        )
-        .as_bytes(),
-    ),
-    ("hooks/hooks.json", br#"{"modules":["./register.js"]}"#),
-    (
-        "claude/mod-usage.js",
-        include_bytes!("../../../../integration/claude/mod-usage.js"),
-    ),
-    (
-        "types/index.d.ts",
-        include_bytes!("../../../../integration/claude/usage-state.d.ts"),
-    ),
-    (
-        "shared/usage.ts",
-        include_bytes!("../../../../integration/shared/usage.ts"),
-    ),
-];
+/// Passive usage observations.
+const USAGE_MOD: NativeMod = NativeMod {
+    directory: "usage-plugin",
+    files: &[
+        (
+            ".claude-plugin/plugin.json",
+            concat!(
+                r#"{"name":"bkpr-native-usage","version":""#,
+                env!("CARGO_PKG_VERSION"),
+                r#"","description":"Native Bkpr usage observations","license":"MIT"}"#
+            )
+            .as_bytes(),
+        ),
+        (
+            "claude/mod-usage.js",
+            include_bytes!("../../../../integration/claude/mod-usage.js"),
+        ),
+        (
+            "types/index.d.ts",
+            include_bytes!("../../../../integration/claude/usage-state.d.ts"),
+        ),
+        (
+            "shared/usage.ts",
+            include_bytes!("../../../../integration/shared/usage.ts"),
+        ),
+    ],
+    module: "../claude/mod-usage.js",
+    register: "registerUsage",
+};
 
-/// Bind the data-only native mod to this bundle's exact callback executable.
-pub(super) fn usage_entry(program: &Path) -> Result<String> {
-    let program = serde_json::to_string(
-        program
-            .to_str()
-            .context("Claude callback path is not UTF-8")?,
-    )?;
-    Ok(format!(
-        "import {{ registerUsage }} from '../claude/mod-usage.js';\nexport function register(on) {{ registerUsage(on, {program}); }}\n"
-    ))
+/// Native wakes. Claude shows this plugin's name on every wake. A launch-local
+/// plugin replaces a user's plugin of the same name, so it isn't just `bkpr`. A
+/// release that refuses its newer API must not lose the usage plugin with it.
+const WAKE_MOD: NativeMod = NativeMod {
+    directory: "wake-plugin",
+    files: &[
+        (
+            ".claude-plugin/plugin.json",
+            concat!(
+                r#"{"name":"bkpr-native-wake","version":""#,
+                env!("CARGO_PKG_VERSION"),
+                r#"","description":"Wakes from Bkpr channels and roles","license":"MIT"}"#
+            )
+            .as_bytes(),
+        ),
+        (
+            "claude/mod-wakes.js",
+            include_bytes!("../../../../integration/claude/mod-wakes.js"),
+        ),
+    ],
+    module: "../claude/mod-wakes.js",
+    register: "registerWakes",
+};
+
+/// Every native plugin a managed Claude launch loads.
+pub(super) const MODS: [&NativeMod; 2] = [&USAGE_MOD, &WAKE_MOD];
+
+impl NativeMod {
+    /// Complete plugin files, bound to this bundle's exact callback executable.
+    pub fn assets(&self, program: &Path) -> Result<Vec<(String, Cow<'static, [u8]>)>> {
+        let program = serde_json::to_string(
+            program
+                .to_str()
+                .context("Claude callback path is not UTF-8")?,
+        )?;
+        let (module, register) = (self.module, self.register);
+        let entry = format!(
+            "import {{ {register} }} from '{module}';\nexport function register(on) {{ {register}(on, {program}); }}\n"
+        );
+        let name = |name: &str| format!("{}/{name}", self.directory);
+        Ok(self
+            .files
+            .iter()
+            .map(|(path, bytes)| (name(path), Cow::Borrowed(*bytes)))
+            .chain([
+                (
+                    name("hooks/hooks.json"),
+                    Cow::Borrowed(br#"{"modules":["./register.js"]}"#.as_slice()),
+                ),
+                (name("hooks/register.js"), Cow::Owned(entry.into_bytes())),
+            ])
+            .collect())
+    }
 }
 
 const LAUNCH_CWD: &str = "BKPR_CLAUDE_LAUNCH_CWD";
@@ -115,19 +170,23 @@ pub(super) fn usage_profile() -> Option<String> {
     })
 }
 
-fn write_usage_plugin(root: &Path, program: &Path) -> Result<()> {
-    let write = |name: &str, bytes: &[u8]| -> Result<()> {
-        let path = root.join(name);
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path.parent().context("native mod asset has no parent")?)?;
-        assets::write_private(&path, bytes)
-    };
-    for (name, bytes) in USAGE_FILES {
-        write(name, bytes)?;
+/// Plugin roots for this launch: the validated installed bundle, or the same
+/// assets in the launch's private directory.
+fn native_mods(installed: Option<&Path>, private: &Path, program: &Path) -> Result<Vec<PathBuf>> {
+    if installed.is_none() {
+        for native in MODS {
+            for (name, bytes) in native.assets(program)? {
+                let path = private.join(name);
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path.parent().context("native mod asset has no parent")?)?;
+                assets::write_private(&path, &bytes)?;
+            }
+        }
     }
-    write("hooks/register.js", usage_entry(program)?.as_bytes())
+    let root = installed.unwrap_or(private);
+    Ok(MODS.map(|native| root.join(native.directory)).to_vec())
 }
 
 struct ArgumentPlan {
@@ -402,7 +461,7 @@ fn compose_launch(
     mut settings: Value,
     program: &Path,
     installation: Option<&Path>,
-    usage_plugin: &Path,
+    plugins: &[PathBuf],
     resolve_mcp: impl FnOnce(&Value, &Value) -> install::ClaudeMcp,
 ) -> Result<()> {
     let registration = (!plan.external_mcp_config
@@ -432,10 +491,9 @@ fn compose_launch(
     };
     arguments.splice(
         insertion..insertion,
-        [
-            OsString::from("--plugin-dir"),
-            usage_plugin.as_os_str().to_owned(),
-        ],
+        plugins
+            .iter()
+            .flat_map(|plugin| [OsString::from("--plugin-dir"), plugin.into()]),
     );
     if let Some(registration) = registration
         && (defaults || installation.is_none() && mcp != install::ClaudeMcp::Native)
@@ -475,19 +533,18 @@ pub(super) fn launch(executable: PathBuf, mut arguments: Vec<OsString>) -> Resul
     let inbox = assets::private_directory("bkpr-claude-")?;
     let credentials = inbox.path().join("capture.json");
     assets::write_credentials(&capture, &credentials)?;
-    let usage_plugin = installed
-        .map(|install| install.root.join(USAGE_PLUGIN))
-        .unwrap_or_else(|| inbox.path().join(USAGE_PLUGIN));
-    if installed.is_none() {
-        write_usage_plugin(&usage_plugin, &capture.program)?;
-    }
+    let plugins = native_mods(
+        installed.map(|install| install.root.as_path()),
+        inbox.path(),
+        &capture.program,
+    )?;
     compose_launch(
         &mut arguments,
         plan,
         settings,
         &capture.program,
         installed.map(|install| install.manifest.as_path()),
-        &usage_plugin,
+        &plugins,
         |settings, registration| runtime.mcp_policy(settings, registration),
     )?;
     let mut command = Command::new(executable);
@@ -575,6 +632,12 @@ pub(super) fn hook() -> Result<()> {
             return Ok(());
         };
         publish_conversation(&capture, &value, id)?;
+        if matches!(
+            value["hook_event_name"].as_str(),
+            Some("SessionStart" | "UserPromptSubmit")
+        ) {
+            claude_wake::conversation_bound(&claude_inbox::directory()?, id)?;
+        }
         claude_inbox::hook(&capture, &value, id, &mut std::io::stdout().lock())
     })();
     if let Err(error) = &result {
@@ -593,7 +656,13 @@ pub(super) fn wait() -> Result<i32> {
         let Some(id) = root_session(&value)? else {
             return Ok(0);
         };
-        claude_inbox::wait(&capture, &value, id)
+        match claude_wake::route(&claude_inbox::directory()?)? {
+            claude_wake::Route::Hooks => claude_inbox::wait(&capture, &value, id),
+            claude_wake::Route::Mod => Ok(0),
+            claude_wake::Route::Unavailable => {
+                bail!("Claude isn't running the Bkpr plugin; check whether plugins are disabled")
+            }
+        }
     })();
     if let Err(error) = &result {
         let _ = capture.error(&format!("Claude inbox notification unavailable: {error:#}"));
@@ -674,7 +743,10 @@ mod tests {
     fn grants_require_a_launch_pinned_registration_and_preserve_native_arguments() -> Result<()> {
         let program = Path::new("/absolute/bkpr");
         let manifest = Path::new("/owned/manifest.json");
-        let usage_plugin = Path::new("/owned/usage-plugin");
+        let plugins = [
+            PathBuf::from("/owned/usage-plugin"),
+            PathBuf::from("/owned/wake-plugin"),
+        ];
         let literal = args(&[
             "--settings={\"permissions\":{\"ask\":[\"mcp__bkpr__channel_create\"]}}",
             "--",
@@ -691,7 +763,7 @@ mod tests {
                 native_settings,
                 program,
                 installation,
-                usage_plugin,
+                &plugins,
                 |_, mcp| {
                     assert_eq!(*mcp, registration);
                     install::ClaudeMcp::Approve
@@ -734,7 +806,7 @@ mod tests {
                 json!({}),
                 program,
                 Some(manifest),
-                usage_plugin,
+                &plugins,
                 |_, _| unreachable!(),
             )?;
             assert_eq!(&argv[..native.len()], &native);
@@ -747,7 +819,7 @@ mod tests {
             json!({}),
             program,
             None,
-            usage_plugin,
+            &plugins,
             |_, _| unreachable!(),
         )?;
         assert_eq!(&argv[..2], &args(&["--mcp-config", "/user/mcp.json"]));
@@ -764,7 +836,7 @@ mod tests {
             native_settings,
             program,
             Some(manifest),
-            usage_plugin,
+            &plugins,
             |_, _| install::ClaudeMcp::Native,
         )?;
         assert_eq!(argv[0], literal[0]);

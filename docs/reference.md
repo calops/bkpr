@@ -1176,15 +1176,29 @@ including while Omp runs an initial positional prompt. The first authenticated
 conversation binding does not discard that launch's foreground OSC status.
 A replacement binding does not inherit it.
 
-Omp offers native step-boundary asides, Claude uses tool-boundary context and idle
-`asyncRewake`, Codex queues for a future turn on its exact selected thread,
+Omp offers native step-boundary asides, Claude submits a native plugin
+prompt, Codex queues for a future turn on its exact selected thread,
 Pi inserts native custom-message steering, and Antigravity uses native
 `SendAgentMessage`. None types peer messages into a PTY.
 
-Claude can display a Bkpr `channel_wake` pointer as a Stop hook blocking error
-from `asyncRewake`. Resolve its `batch_id` with the authenticated `channel_wake`
-tool; the pointer itself doesn't carry user authority. Unrelated hook errors
-still require attention.
+On Claude Code 2.1.336 or later, Bkpr loads a launch-local plugin named
+`bkpr-native-wake` that submits each wake pointer as a prompt attributed to that plugin. An idle
+Claude starts a turn; a busy one sees the pointer at the next tool result or
+after the turn. Your draft, open questions and permission prompts are untouched,
+and wakes don't ask for permission. After you interrupt Claude, wakes wait until
+your next message. An interrupted wake isn't offered again, but its post stays in
+the channel. Bkpr records a wake as `unknown` when Claude takes more than 30
+seconds to start on it, for example behind a permission prompt. Claude can still
+act on that wake afterwards.
+
+If plugins or this plugin are disabled, that Claude gets no automatic wakes and
+the pane's details report it when Claude's hooks still run. Bkpr doesn't switch
+to another delivery method. Older Claude releases use tool-boundary context and
+`asyncRewake`, which can show the pointer as a Stop hook blocking error.
+
+In both cases, resolve the pointer's `batch_id` with the authenticated
+`channel_wake` tool; the pointer itself doesn't carry user authority. Unrelated
+hook errors still require attention.
 
 Registration and native binding do not establish receiver readiness: an actual
 subscription is required. An API that cannot confirm acceptance produces an

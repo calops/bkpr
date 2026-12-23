@@ -44,7 +44,19 @@ Quantity timestamps belong to each window: sparse/reset-only/sibling updates do 
 
 Codex's pinned `d87c8990222a2310c8bd40ab4b0af1976b561331` native `app-server-transport/src/outgoing_message.rs` and `app-server-protocol/src/rpc.rs` serialize success IDs before results, notifications with method before params, and errors before IDs. Route with bounded Serde scalar projections, not a whole-body metadata scan; bounded small-message fallback handles other key order. Capped quota bodies decode on the worker. Rare positively identified large settings retain the existing native frame bound and use one synchronous borrowed projection to compact thread/provider IDs; never retain their instructions/config or change forwarded bytes.
 
-Claude's data-only usage mod is packaged by `claude::USAGE_FILES` plus the generated helper entry. Both installation modes use native `--plugin-dir` and the validated private capture file; installed bundles retain their shared lease. Never register a global marketplace or footer wrapper for this collector. Native mod checkpoints stay volatile and generation-fenced across clear/reload.
+Claude's native mods are packaged by `claude::MODS` plus a generated entry each: the data-only usage mod and the wake mod. They stay separate plugins because a Claude release that refuses the wake mod's newer API must not lose usage. Both installation modes use native `--plugin-dir` and the validated private capture file; installed bundles retain their shared lease. Never register a global marketplace or footer wrapper for this collector. Native mod checkpoints stay volatile and generation-fenced across clear/reload.
+
+Claude wakes: `integration/claude/mod-wakes.js` holds one `capture claude-wake` helper (`harness/claude_wake.rs`) and hands its body-free pointers to `$.prompt.submit`. Invariants:
+
+- `claude_wake::route` picks the path from the lock the running helper holds on `wake-owner`, not from files, and checks on every prompt so a plugin turned off mid-session is reported. Only releases older than `FIRST_SUPPORTED` use the asyncRewake waiter; a current Claude whose mod didn't run gets a diagnostic and no wakes. Never add a hook fallback for a disabled mod, Stop, policy denial or uncertain submission.
+- The newest helper owns the launch through `wake-owner`. It registers its own PID, so its death retires the receiver and settles its claim as unknown instead of blocking later wakes.
+- Helpers register only in the launch's registration turn, after checking ownership, so a delayed one can't replace its successor's receiver. A helper retires as soon as another one owns the launch.
+- After each receipt the helper answers `settled` and claims nothing until the mod sends `next`. Stop can overtake a receipt in the pipe, so never let the receipt itself resume claims.
+- Revalidate a claim before offering it. The claim's 30-second lease can expire while Claude holds the prompt; the daemon then keeps `unknown`, even if Claude starts it later.
+- The daemon consumes a wake before the mod sees it. Report `accepted` only when Claude started the prompt, `failed` when it dropped it and `unknown` otherwise; never offer the same wake again.
+- Claude's Stop refuses plugin prompts until the user's own input. The mod releases its helper on Stop, so later work stays pending in Bkpr. A retired helper only reports its own receipt; it must not pause or close its successor.
+- Claude follows `$` only through functions declared at the top of a module. Run its own `claude plugin validate` on the generated plugin after changing a mod.
+- Installed hooks lose inherited private variables when they bind a launch; `install::hook_command` restores the state directory from the verified credentials path.
 
 `harness/agy_usage.rs` owns bounded, cancellable standalone quota utilities, joined on interactive exit. Require a parsed native version of at least 1.5.28 before `usage --json`; never use prompt mode or footer hooks. Retain the last good observation on refresh failure, without inventing account identity or selection.
 

@@ -4,6 +4,7 @@ mod agy;
 mod assets;
 mod claude;
 mod claude_inbox;
+mod claude_wake;
 mod codex;
 mod codex_usage;
 mod collaboration;
@@ -281,6 +282,19 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
         }
         Some(command) if command == "agent" => agent::cli(arguments.collect()),
         Some(command) if command == "agent-subscribe" => agent::subscribe(arguments.collect()),
+        Some(command) if command == "claude-wake" => {
+            let arguments: Vec<_> = arguments.collect();
+            let file = arguments.last().map(PathBuf::from);
+            let capture = capture_source(arguments.into_iter())?;
+            let file = file
+                .filter(|_| capture.grant.kind == HarnessKind::Claude)
+                .context("claude-wake needs a Claude --capture-file")?;
+            let result = claude_wake::run(&capture, &file);
+            if let Err(error) = &result {
+                let _ = capture.error(&format!("Claude native wakes stopped: {error:#}"));
+            }
+            result.map(|()| 0)
+        }
         Some(command) if command == "claude-wait" => {
             if arguments.next().is_some() {
                 bail!("capture claude-wait accepts no arguments");
