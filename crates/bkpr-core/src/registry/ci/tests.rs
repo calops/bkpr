@@ -36,7 +36,6 @@ impl Fixture {
             auth_sender,
             auth_overflow: Arc::new(AtomicBool::new(false)),
             outbox: events::Outbox::default(),
-            usage: usage::events::Tracker::default(),
             before_commit: None,
         };
         let fixture = Self {

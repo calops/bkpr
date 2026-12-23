@@ -730,15 +730,15 @@ fn request_channels(
     .unwrap()
 }
 
+fn unix_ms() -> u64 {
+    let now = std::time::SystemTime::now();
+    let elapsed = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+    u64::try_from(elapsed.as_millis()).unwrap()
+}
+
 /// Report one account's five-hour window, measured now.
 fn measure(agent: &Agent, account: &str, used: f64, resets_at_ms: u64) {
-    let now = u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap();
+    let now = unix_ms();
     let report = json!({
         "sequence": now,
         "accounts": [{
@@ -812,7 +812,7 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
         let reported = panes.iter().filter(|pane| pane.harness_status.is_some());
         (reported.count() == 4).then_some(())
     });
-    let reset = 4_000_000_000_000;
+    let reset = unix_ms() + 7_200_000;
     let settled = |agent: &Agent| {
         until("accepted usage", || {
             let accepted = fs::read(agent.home.join("measured")).ok()?;
@@ -825,8 +825,6 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
     }
     measure(other, "separate", 0.4, reset);
     settled(other);
-    // Reports waiting together are compared together, so let the baseline pass alone.
-    thread::sleep(Duration::from_millis(300));
 
     measure(busy, "shared", 0.8, reset);
     until("Coordinator wake", || {
@@ -843,9 +841,9 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
         (lead.woken_by() == twice && busy.woken_by() == ["usage.threshold"]).then_some(())
     });
 
-    // The next period starts with nothing used.
+    // A new five-hour period starts early, with nothing used.
     thread::sleep(Duration::from_millis(5));
-    measure(busy, "shared", 0.0, reset + 18_000_000);
+    measure(busy, "shared", 0.0, unix_ms() + 18_000_000);
     until("reset wake", || {
         (lead.woken_by() == [&twice[..], &["usage.reset"]].concat()).then_some(())
     });

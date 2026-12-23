@@ -11,7 +11,6 @@ use super::*;
 use crate::channels::{EventRoutes, NewEvent};
 use bkpr_protocol::channels::{EVENT_AGENT_BLOCKED, EVENT_AGENT_FAILED};
 use bkpr_protocol::roles::RoleGrant;
-use bkpr_protocol::usage::UsageSource;
 use std::sync::{MutexGuard, PoisonError};
 
 const MAX_QUEUED: usize = 256;
@@ -111,14 +110,18 @@ impl Inner {
         let _ = self.ci_wake.try_send(());
     }
 
-    /// Hand an admitted usage report to the event worker. A launch's newer report
-    /// replaces one still waiting, since each holds everything it observed.
-    pub(in crate::registry) fn queue_usage_report(&self, source: Arc<UsageSource>) {
-        self.usage_reports
-            .lock()
-            .unwrap()
-            .insert(source.launch_id.clone(), source);
-        let _ = self.ci_wake.try_send(());
+    pub(in crate::registry) fn pane_workspace(&self, pane_id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let mut panes = state.record.registry.panes.iter();
+        panes
+            .find(|pane| pane.id == pane_id)
+            .and_then(|pane| pane.workspace_id.clone())
+    }
+
+    /// When the next scheduled usage reset has to be reported.
+    pub(super) fn usage_due(&self) -> Option<Instant> {
+        let due = self.usage_events.lock().unwrap().next_due_ms()?;
+        Instant::now().checked_add(Duration::from_millis(due.saturating_sub(now_ms())))
     }
 }
 
@@ -340,27 +343,20 @@ impl Worker {
         }
     }
 
-    /// Compare new usage reports and queue what changed for the workspaces concerned.
+    /// Queue usage changes for the workspaces concerned.
     fn queue_usage(&mut self, inner: &Inner) {
-        let reports = std::mem::take(&mut *inner.usage_reports.lock().unwrap());
-        let mut notices = Vec::new();
-        for source in reports.values() {
-            let workspace = {
-                let state = inner.state.lock().unwrap();
-                let mut panes = state.record.registry.panes.iter();
-                panes
-                    .find(|pane| pane.id == source.pane_id)
-                    .and_then(|pane| pane.workspace_id.clone())
-            };
-            notices.extend(self.usage.observe(source, workspace.as_deref()));
+        let notices = inner.usage_events.lock().unwrap().take(now_ms());
+        if notices.is_empty() {
+            return;
         }
-        if !reports.is_empty() {
+        let open: BTreeSet<_> = {
             let state = inner.state.lock().unwrap();
-            self.usage
-                .retain_workspaces(|workspace| workspace_exists(&state, workspace));
-        }
-        // After the reports, so that a reading which confirms a reset comes first.
-        notices.extend(self.usage.due(now_ms()));
+            let workspaces = state.record.registry.workspaces.iter();
+            workspaces.map(|workspace| workspace.id.clone()).collect()
+        };
+        let mut events = inner.usage_events.lock().unwrap();
+        events.retain_workspaces(|workspace| open.contains(workspace));
+        drop(events);
         for notice in notices {
             let Notice {
                 quota,
@@ -392,12 +388,6 @@ impl Worker {
                 }
             }
         }
-    }
-
-    /// When the next scheduled usage reset has to be reported.
-    pub(super) fn usage_due(&self) -> Option<Instant> {
-        let wait = self.usage.next_due_ms()?.saturating_sub(now_ms());
-        Instant::now().checked_add(Duration::from_millis(wait))
     }
 
     pub(super) fn publish_events(&mut self, inner: &Arc<Inner>) {

@@ -6,10 +6,7 @@ use super::super::ci::escape;
 use crate::channels::NewEvent;
 use bkpr_protocol::HarnessKind;
 use bkpr_protocol::channels::{EVENT_USAGE_RESET, EVENT_USAGE_RESET_DUE, EVENT_USAGE_THRESHOLD};
-use bkpr_protocol::usage::{
-    AccountUsage, UsageGroupKind, UsageObservation, UsageSelection, UsageSource, UsageUnit,
-    UsageWindow,
-};
+use bkpr_protocol::usage::{AccountUsage, UsageObservation, UsageSource, UsageWindow};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,58 +20,111 @@ const RESET_GRACE_MS: u64 = 60_000;
 const RESET_JITTER_MS: u64 = 5 * 60_000;
 const MAX_ACCOUNTS: usize = 128;
 const MAX_WINDOWS: usize = 128;
+const MAX_PENDING: usize = 256;
 
-/// An allowance whose identity holds across launches: a native provider account, or the
-/// Claude configuration directory that holds its login.
+/// A native provider account, and the organization whose allowance it uses when the
+/// harness names one. A local profile or credential is never proof of an account.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::registry) struct Quota {
     provider_id: String,
-    kind: QuotaKind,
-    id: String,
+    account_id: String,
+    org: Org,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum QuotaKind {
-    Account,
-    ClaudeProfile,
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Org {
+    Unnamed,
+    Named(String),
+    /// One account reported with several, so nothing tells which one an agent uses.
+    Mixed,
+}
+
+/// Scope that Omp encodes in a window ID (`limitWindowId` in `integration/omp/usage.ts`).
+struct OmpScope {
+    limit: String,
+    org: Option<String>,
+    /// No project, model, tier or shared group, and the account's own provider.
+    whole_account: bool,
+}
+
+impl OmpScope {
+    fn parse(provider_id: &str, id: &str) -> Option<Self> {
+        if !id.starts_with('[') {
+            // Omp adds the scope whenever there is any.
+            return Some(Self {
+                limit: id.to_owned(),
+                org: None,
+                whole_account: true,
+            });
+        }
+        let parts: Vec<serde_json::Value> = serde_json::from_str(id).ok()?;
+        let [limit, provider, org, project, model, tier, group, _, _, _] = parts.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            limit: limit.as_str()?.to_owned(),
+            org: org.as_str().map(str::to_owned),
+            whole_account: provider == provider_id
+                && [project, model, tier, group]
+                    .iter()
+                    .all(|scope| scope.is_null()),
+        })
+    }
 }
 
 impl Quota {
-    /// Nothing when only this launch could tell which account it is.
+    /// Nothing without a native account ID.
     fn of(harness: HarnessKind, usage: &AccountUsage) -> Option<Self> {
-        let account = &usage.account;
-        let (kind, id) = match UsageGroupKind::from_account(harness, account) {
-            UsageGroupKind::Account => (QuotaKind::Account, account.account_id.as_ref()?),
-            UsageGroupKind::LocalProfile => (QuotaKind::ClaudeProfile, account.local_id.as_ref()?),
-            UsageGroupKind::Unverified => return None,
-        };
+        let account_id = usage.account.account_id.clone()?;
+        let provider_id = usage.account.provider_id.clone();
+        let mut org = Org::Unnamed;
+        if harness == HarnessKind::Omp
+            && let UsageObservation::Available { windows, .. } = &usage.observation
+        {
+            let mut named = windows
+                .iter()
+                .filter_map(|window| OmpScope::parse(&provider_id, &window.id)?.org);
+            if let Some(first) = named.next() {
+                org = if named.all(|other| other == first) {
+                    Org::Named(first)
+                } else {
+                    Org::Mixed
+                };
+            }
+        }
         Some(Self {
-            provider_id: account.provider_id.clone(),
-            kind,
-            id: id.clone(),
+            provider_id,
+            account_id,
+            org,
         })
     }
 
     /// Whether the launch reports this allowance as the one it currently uses.
     pub(super) fn selected_by(&self, source: &UsageSource) -> bool {
-        let selected = |selection: &UsageSelection| {
+        let selected = source.report.active.iter().any(|selection| {
             selection.provider_id == self.provider_id
-                && match self.kind {
-                    QuotaKind::Account => selection.account_id.as_ref() == Some(&self.id),
-                    QuotaKind::ClaudeProfile => {
-                        source.harness == HarnessKind::Claude
-                            && selection.account_id.is_none()
-                            && selection.local_id.as_ref() == Some(&self.id)
-                    }
-                }
-        };
-        source.live && source.report.active.iter().any(selected)
+                && selection.account_id.as_ref() == Some(&self.account_id)
+        });
+        let accounts = &source.report.accounts;
+        source.live
+            && selected
+            && accounts
+                .iter()
+                .any(|usage| Self::of(source.harness, usage).as_ref() == Some(self))
     }
 
     /// Stable event identity that doesn't publish the native account ID.
     fn event_id(&self, kind: &str, windows: &[String]) -> String {
         let mut digest = Sha256::new();
-        for part in std::iter::once(&self.id).chain(windows) {
+        let org = match &self.org {
+            Org::Named(org) => org.as_str(),
+            Org::Unnamed | Org::Mixed => "",
+        };
+        let account = [self.account_id.as_str(), org];
+        for part in account
+            .into_iter()
+            .chain(windows.iter().map(String::as_str))
+        {
             digest.update(part.as_bytes());
             digest.update([0]);
         }
@@ -130,9 +180,17 @@ struct Account {
     sampled_at_ms: u64,
 }
 
-/// Bounded baselines, kept while their launches come and go.
+/// Bounded baselines, kept while their launches come and go, and the notices that the
+/// event worker hasn't taken yet.
+///
+/// Every admitted report is compared in its admission order, so a short peak isn't lost
+/// when a later report arrives before the worker runs.
 #[derive(Default)]
-pub(in crate::registry) struct Tracker(BTreeMap<Quota, Account>);
+pub(in crate::registry) struct Tracker {
+    accounts: BTreeMap<Quota, Account>,
+    pending: Vec<Notice>,
+    overflowing: bool,
+}
 
 fn level(fraction: f64) -> Option<usize> {
     // Sums and percentages of the same amount can differ in the last bits.
@@ -153,73 +211,80 @@ fn instant(at_ms: u64) -> Option<String> {
     ))
 }
 
-/// Whether a window limits everything done on its account. The backend doesn't know which
-/// model, tier or project an agent uses, so a narrower window can't select agents.
-fn covers_account(harness: HarnessKind, window: &UsageWindow) -> bool {
-    let id = window.id.as_str();
-    match harness {
-        HarnessKind::Claude => matches!(id, "five_hour" | "seven_day" | "spend_limit"),
-        HarnessKind::Codex => id.starts_with("codex:"),
-        HarnessKind::Omp => {
-            let scoped = |note: &String| {
-                ["Model: ", "Tier: ", "Project: ", "Shared quota: "]
-                    .iter()
-                    .any(|scope| note.starts_with(scope))
-            };
-            !window.notes.iter().any(scoped)
-                && (!id.starts_with("unified:") || matches!(id, "unified:5h" | "unified:7d"))
+/// Name of a window known to limit everything done on its account, the same from every
+/// harness. Anything else may be narrower, and the backend doesn't know which model, tier
+/// or project an agent uses.
+fn account_window(harness: HarnessKind, provider_id: &str, id: &str) -> Option<&'static str> {
+    match (harness, provider_id) {
+        (HarnessKind::Codex, "openai-codex") => match id {
+            "codex:primary" => Some("codex:primary"),
+            "codex:secondary" => Some("codex:secondary"),
+            _ => None,
+        },
+        (HarnessKind::Omp, _) => {
+            let scope = OmpScope::parse(provider_id, id).filter(|scope| scope.whole_account)?;
+            match (provider_id, scope.limit.as_str()) {
+                ("openai-codex", "openai-codex:primary") => Some("codex:primary"),
+                ("openai-codex", "openai-codex:secondary") => Some("codex:secondary"),
+                ("anthropic", "anthropic:5h") => Some("anthropic:5h"),
+                ("anthropic", "anthropic:7d") => Some("anthropic:7d"),
+                _ => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
-/// Identity of a window within its account. Harnesses name the same account-wide window
-/// differently, so its length identifies it unless the report has two of that length.
-fn window_key(harness: HarnessKind, windows: &[UsageWindow], window: &UsageWindow) -> String {
-    let length = |window: &UsageWindow| {
-        (covers_account(harness, window) && window.unit == UsageUnit::Fraction {})
-            .then_some(window.duration_seconds)
-            .flatten()
-    };
-    match length(window) {
-        Some(seconds)
-            if windows
-                .iter()
-                .filter(|other| length(other) == Some(seconds))
-                .count()
-                == 1 =>
-        {
-            format!("{seconds}s")
-        }
-        _ => format!("={}", window.id),
+/// Identity of a window within its account. It never depends on the other windows of the
+/// report. A named slot can change length, which makes it another window.
+fn window_key(harness: HarnessKind, provider_id: &str, window: &UsageWindow) -> String {
+    match (
+        account_window(harness, provider_id, &window.id),
+        window.duration_seconds,
+    ) {
+        (Some(name), Some(seconds)) => format!("{name}/{seconds}"),
+        _ => format!("{harness:?}={}", window.id),
     }
 }
 
 impl Window {
-    /// Whether a newer sample belongs to a later period than this one.
-    fn ended(&self, fraction: f64, resets_at_ms: Option<u64>, sampled_at_ms: u64) -> bool {
+    /// Whether a newer sample proves a later period than this one. A lower amount alone can
+    /// be a correction, and a passed or missing reset time says nothing about the next one.
+    fn ended(&self, sample: &Sample<'_>) -> bool {
         let moved = self
             .resets_at_ms
-            .zip(resets_at_ms)
+            .zip(sample.resets_at_ms)
             .is_some_and(|(old, new)| new > old.saturating_add(RESET_JITTER_MS));
-        let elapsed = self
-            .resets_at_ms
-            .is_some_and(|reset| sampled_at_ms >= reset);
-        let dropped = fraction < self.peak;
+        let elapsed = self.resets_at_ms.is_some_and(|reset| sample.at_ms >= reset);
         // A reset can also come early, for example when a banked one is used.
-        (elapsed && (dropped || moved)) || (moved && dropped && level(fraction).is_none())
+        moved && (elapsed || self.started_since(sample))
+    }
+
+    /// Whether the sample's period began after the last sample, with less used.
+    fn started_since(&self, sample: &Sample<'_>) -> bool {
+        sample.fraction < self.peak
+            && sample
+                .resets_at_ms
+                .zip(sample.window.duration_seconds)
+                .and_then(|(reset, seconds)| reset.checked_sub(seconds.checked_mul(1000)?))
+                .is_some_and(|start| {
+                    let latest = sample.at_ms.saturating_add(RESET_JITTER_MS);
+                    (self.sampled_at_ms..=latest).contains(&start)
+                })
     }
 }
 
 impl Tracker {
     /// Compare one admitted report with the previous samples of its accounts.
-    pub(in crate::registry) fn observe(
-        &mut self,
-        source: &UsageSource,
-        workspace: Option<&str>,
-    ) -> Vec<Notice> {
-        let mut notices = Vec::new();
+    pub(in crate::registry) fn observe(&mut self, source: &UsageSource, workspace: Option<&str>) {
         for usage in &source.report.accounts {
+            // The baseline stays too, so a later report can still show the same change.
+            if self.pending.len() >= MAX_PENDING {
+                if !std::mem::replace(&mut self.overflowing, true) {
+                    eprintln!("bkprd: usage events are full; skipping new readings");
+                }
+                return;
+            }
             let UsageObservation::Available { windows, .. } = &usage.observation else {
                 continue;
             };
@@ -237,7 +302,7 @@ impl Tracker {
                         return None;
                     }
                     Some(Sample {
-                        key: window_key(source.harness, windows, window),
+                        key: window_key(source.harness, &quota.provider_id, window),
                         window,
                         fraction: window.used_fraction()?,
                         at_ms: sampled_at_ms,
@@ -248,47 +313,61 @@ impl Tracker {
             if fresh.is_empty() {
                 continue;
             }
-            if self.0.len() >= MAX_ACCOUNTS
-                && !self.0.contains_key(&quota)
+            if self.accounts.len() >= MAX_ACCOUNTS
+                && !self.accounts.contains_key(&quota)
                 && let Some(oldest) = self
-                    .0
+                    .accounts
                     .iter()
                     .min_by_key(|(_, account)| account.sampled_at_ms)
                     .map(|(quota, _)| quota.clone())
             {
-                self.0.remove(&oldest);
+                self.accounts.remove(&oldest);
             }
             let selected = quota.selected_by(source);
-            let account = self.0.entry(quota.clone()).or_insert_with(|| Account {
-                provider_name: usage.account.provider_name.clone(),
-                label: None,
-                workspaces: BTreeSet::new(),
-                windows: BTreeMap::new(),
-                sampled_at_ms: 0,
-            });
+            let account = self
+                .accounts
+                .entry(quota.clone())
+                .or_insert_with(|| Account {
+                    provider_name: usage.account.provider_name.clone(),
+                    label: None,
+                    workspaces: BTreeSet::new(),
+                    windows: BTreeMap::new(),
+                    sampled_at_ms: 0,
+                });
             account.label.clone_from(&usage.account.account_label);
             if let Some(workspace) = workspace.filter(|_| selected) {
                 account.workspaces.insert(workspace.to_owned());
             }
-            let change = account.compare(source, &fresh);
+            let change = account.compare(&fresh, |id| {
+                quota.org != Org::Mixed
+                    && account_window(source.harness, &quota.provider_id, id).is_some()
+            });
             if let Some((kind, audience, parts, title, lines)) = change {
-                notices.push(self.notice(quota, kind, audience, &parts, &title, &lines));
+                let notice = self.notice(quota, kind, audience, &parts, &title, &lines);
+                self.pending.push(notice);
             }
         }
+    }
+
+    /// Take what changed since the last call, then the resets that are due.
+    pub(in crate::registry) fn take(&mut self, now_ms: u64) -> Vec<Notice> {
+        let mut notices = std::mem::take(&mut self.pending);
+        self.overflowing = false;
+        notices.extend(self.due(now_ms));
         notices
     }
 
     /// Drop closed workspaces.
     pub(in crate::registry) fn retain_workspaces(&mut self, open: impl Fn(&str) -> bool) {
-        for account in self.0.values_mut() {
+        for account in self.accounts.values_mut() {
             account.workspaces.retain(|workspace| open(workspace));
         }
     }
 
     /// Report the scheduled resets that no sample has confirmed in time.
-    pub(in crate::registry) fn due(&mut self, now_ms: u64) -> Vec<Notice> {
+    fn due(&mut self, now_ms: u64) -> Vec<Notice> {
         let mut found = Vec::new();
-        for (quota, account) in &mut self.0 {
+        for (quota, account) in &mut self.accounts {
             let mut parts = Vec::new();
             let mut lines = Vec::new();
             for (id, window) in &mut account.windows {
@@ -326,7 +405,7 @@ impl Tracker {
 
     /// Next time [`Self::due`] has something to report, in Unix milliseconds.
     pub(in crate::registry) fn next_due_ms(&self) -> Option<u64> {
-        self.0
+        self.accounts
             .values()
             .flat_map(|account| account.windows.values())
             .filter_map(Window::due)
@@ -342,9 +421,9 @@ impl Tracker {
         title: &str,
         lines: &[String],
     ) -> Notice {
-        let account = &self.0[&quota];
+        let account = &self.accounts[&quota];
         let shared = self
-            .0
+            .accounts
             .keys()
             .filter(|other| other.provider_id == quota.provider_id)
             .count()
@@ -375,7 +454,11 @@ impl Tracker {
 type Change = (&'static str, Audience, Vec<String>, String, Vec<String>);
 
 impl Account {
-    fn compare(&mut self, source: &UsageSource, fresh: &[Sample<'_>]) -> Option<Change> {
+    fn compare(
+        &mut self,
+        fresh: &[Sample<'_>],
+        whole_account: impl Fn(&str) -> bool,
+    ) -> Option<Change> {
         let mut parts = Vec::new();
         let mut lines = Vec::new();
         let mut highest = None;
@@ -390,12 +473,11 @@ impl Account {
             if sampled_at_ms <= window.sampled_at_ms {
                 continue;
             }
-            window.sampled_at_ms = sampled_at_ms;
             let label = escape(&sample.window.label);
             let used = percent(fraction);
-            let ended = window.ended(fraction, sample.resets_at_ms, sampled_at_ms);
+            let ended = window.ended(sample);
             let before = if ended {
-                if level(window.peak).is_some() {
+                if window.peak > 0.0 {
                     parts.push(format!("{}@{sampled_at_ms}", sample.key));
                     lines.push(format!("{label}: reset, now {used}% used"));
                     if !window.due_reported {
@@ -407,11 +489,8 @@ impl Account {
                 window.peak = fraction;
                 None
             } else {
-                if window.resets_at_ms.is_none()
-                    && sample.resets_at_ms.is_some()
-                    && fraction < window.peak
-                {
-                    // Its period is known only now, so the old peak may be from an earlier one.
+                if window.resets_at_ms.is_none() && window.started_since(sample) {
+                    // The old period had no known end, so this isn't a confirmed reset.
                     window.peak = fraction;
                 }
                 let before = level(window.peak);
@@ -419,6 +498,7 @@ impl Account {
                 window.peak = window.peak.max(fraction);
                 before
             };
+            window.sampled_at_ms = sampled_at_ms;
             let reached = level(fraction);
             if reached > before
                 && let Some(reached) = reached
@@ -437,9 +517,7 @@ impl Account {
                         .map_or_else(String::new, |at| format!(", resets {at}"))
                 ));
                 audience = audience.max(
-                    if LEVELS[reached] >= AGENT_LEVEL
-                        && covers_account(source.harness, sample.window)
-                    {
+                    if LEVELS[reached] >= AGENT_LEVEL && whole_account(&sample.window.id) {
                         Audience::Agents
                     } else {
                         Audience::Coordinator
@@ -485,7 +563,7 @@ impl Account {
 
 impl Window {
     fn due(&self) -> Option<u64> {
-        (!self.due_reported && level(self.peak).is_some())
+        (!self.due_reported && self.peak > 0.0)
             .then_some(self.resets_at_ms?)?
             .checked_add(RESET_GRACE_MS)
     }

@@ -57,7 +57,6 @@ struct Worker {
     auth_overflow: Arc<AtomicBool>,
     notify_wake: crossbeam_channel::Sender<()>,
     outbox: events::Outbox,
-    usage: usage::events::Tracker,
     /// Runs after an event batch is written and before its commit is admitted.
     #[cfg(test)]
     before_commit: Option<Box<dyn Fn() + Send>>,
@@ -91,7 +90,6 @@ impl Registry {
                     auth_sender,
                     auth_overflow: Arc::new(AtomicBool::new(true)),
                     outbox: events::Outbox::default(),
-                    usage: usage::events::Tracker::default(),
                     #[cfg(test)]
                     before_commit: None,
                 }
@@ -192,7 +190,7 @@ impl Worker {
                 .filter_map(|binding| binding.retry)
                 .chain(self.auth_retry)
                 .chain(self.outbox.due())
-                .chain(self.usage_due())
+                .chain(inner.usage_due())
                 .min();
             let deadline = (provider >= 0)
                 .then(|| Instant::now() + Duration::from_millis(provider as u64))

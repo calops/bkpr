@@ -1368,11 +1368,13 @@ is back. If a reading confirms it later, that is recorded without a second wake.
 - One reading makes at most one event per account, with every window that changed.
 - Each level is reported once per window period. The first reading after a daemon start is
   a silent baseline, and a reading that isn't newer than the last one is ignored.
-- A reset is reported only for a window that had reached 50%.
-- The account must be identified by its provider, or by the Claude configuration directory
-  that holds its login. Other accounts make no usage events.
-- A window for one model, tier or project wakes only the Coordinator at any level, since
-  Bkpr doesn't know which agents it limits.
+- A reset is reported when the window had any use and its next reset time shows a later
+  period. A lower amount alone can be a correction, so it isn't one.
+- The account must have an ID from its provider. A local profile or credential isn't
+  enough, so accounts without an ID make no usage events. Claude Code reports none today.
+- Agents are woken only for the main Codex windows, and for the five-hour and weekly
+  windows that Omp reports for a whole Codex or Anthropic account. Any other window wakes
+  only the Coordinator at every level, since Bkpr doesn't know which agents it limits.
 - Every workspace with an agent on the account gets the event.
 
 Events never raise user attention. If you restrict the channel's

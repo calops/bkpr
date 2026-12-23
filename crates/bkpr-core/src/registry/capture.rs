@@ -95,13 +95,18 @@ impl Registry {
                     report,
                 })?;
                 let source = prepared.source();
+                let workspace = self.inner.pane_workspace(&source.pane_id);
                 let captures = self.inner.captures.lock().unwrap();
                 captures.authorize(&launch)?;
                 ensure!(lifetime.is_alive(), "usage reporting launch exited");
                 let replaced = captures.usage.publish(prepared)?;
+                // Taken before captures is released, so readings compare in this order.
+                let mut events = self.inner.usage_events.lock().unwrap();
                 drop(captures);
+                events.observe(&source, workspace.as_deref());
+                drop(events);
                 drop(replaced);
-                self.inner.queue_usage_report(source);
+                let _ = self.inner.ci_wake.try_send(());
                 Ok(json!({"accepted":true}))
             }
             Operation::Context {

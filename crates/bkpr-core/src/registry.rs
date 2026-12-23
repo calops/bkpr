@@ -292,8 +292,8 @@ struct Inner {
     ci_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     ci_refresh: Mutex<Vec<CiRefreshTarget>>,
     agent_troubles: Mutex<Vec<notification_capture::AgentTrouble>>,
-    /// Latest admitted report of each launch that the event worker hasn't compared yet.
-    usage_reports: Mutex<BTreeMap<String, Arc<bkpr_protocol::usage::UsageSource>>>,
+    /// Acquired after captures; nothing else is locked while holding it.
+    usage_events: Mutex<usage::events::Tracker>,
     ci_inputs: Mutex<BTreeMap<PathBuf, u64>>,
     ci_input_generation: std::sync::atomic::AtomicU64,
     public_handles: std::sync::atomic::AtomicUsize,
@@ -977,7 +977,7 @@ impl Registry {
                 ci_worker: Mutex::new(None),
                 ci_refresh: Mutex::new(Vec::new()),
                 agent_troubles: Mutex::new(Vec::new()),
-                usage_reports: Mutex::new(BTreeMap::new()),
+                usage_events: Mutex::new(usage::events::Tracker::default()),
                 ci_inputs: Mutex::new(BTreeMap::new()),
                 ci_input_generation: std::sync::atomic::AtomicU64::new(0),
                 public_handles: std::sync::atomic::AtomicUsize::new(1),
