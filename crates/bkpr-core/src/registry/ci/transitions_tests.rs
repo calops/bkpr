@@ -146,66 +146,6 @@ fn a_job_that_succeeds_is_reported_once_per_attempt() {
     assert!(observer.see(partial).is_empty());
 }
 
-/// GitHub returns the jobs a partial rerun didn't run again under new check IDs.
-#[test]
-fn jobs_copied_by_a_partial_rerun_are_not_new_attempts() {
-    let job = |id: &str, name: &str, conclusion: &str, minute: u8| {
-        let mut job = check(id, "COMPLETED", json!(conclusion));
-        job["name"] = json!(name);
-        job["detailsUrl"] = json!(format!(
-            "https://github.com/owner/repo/actions/runs/7/job/{id}"
-        ));
-        job["startedAt"] = json!("2026-12-22T14:00:00Z");
-        job["completedAt"] = json!(format!("2026-12-22T14:{minute:02}:00Z"));
-        job
-    };
-    let first = || {
-        vec![
-            job("1", "lint", "SUCCESS", 1),
-            job("2", "unit", "FAILURE", 2),
-            job("3", "macos", "FAILURE", 3),
-        ]
-    };
-    let mut observer = Observer::new();
-    observer.see(observed(
-        vec![],
-        vec![running("1"), running("2"), running("3")],
-    ));
-    let recorded: Vec<_> = observer
-        .see(observed(vec![], first()))
-        .into_iter()
-        .map(|event| event.event.id)
-        .collect();
-    assert_eq!(recorded.len(), 3);
-    let copies = |last| {
-        vec![
-            job("11", "lint", "SUCCESS", 1),
-            job("12", "unit", "FAILURE", 2),
-            last,
-        ]
-    };
-    assert!(
-        observer
-            .see(observed(vec![], copies(running("13"))))
-            .is_empty()
-    );
-    // The job that did run again is new, with the same result or another.
-    let rerun = observer.see(observed(vec![], copies(job("13", "macos", "FAILURE", 9))));
-    assert_eq!(rerun.len(), 1);
-    assert!(!recorded.contains(&rerun[0].event.id));
-
-    // A checkout that only ever saw the copies can't tell them from new jobs.
-    let mut late = Observer::new();
-    late.see(observed(vec![], vec![]));
-    let ids: Vec<_> = late
-        .see(observed(vec![], copies(running("13"))))
-        .into_iter()
-        .map(|event| event.event.id)
-        .collect();
-    assert_eq!(ids.len(), 2);
-    assert!(ids.iter().all(|id| !recorded.contains(id)));
-}
-
 /// Matrix jobs can share a name and start and finish within the same second.
 #[test]
 fn identical_looking_jobs_are_each_reported_once_under_their_check_id() {
@@ -245,10 +185,12 @@ fn identical_looking_jobs_are_each_reported_once_under_their_check_id() {
     observer.see(observed(vec![], vec![]));
     assert_eq!(see(&mut observer, vec![job("a")]), [a]);
     assert_eq!(see(&mut observer, vec![job("b"), job("a")]), [b]);
-    // One known result explains one copy, not a second job that finished meanwhile.
-    let mut observer = started();
-    assert_eq!(see(&mut observer, vec![job("a"), running("b")]), [a]);
-    assert_eq!(see(&mut observer, vec![job("c"), job("d")]).len(), 1);
+    // GitHub can return an unchanged job of a partial rerun under a new ID. Nothing tells
+    // it from a second job like the first, even once the first is gone.
+    let c = "ci.job_passed:github.com:c";
+    assert_eq!(see(&mut observer, vec![job("c")]), [c]);
+    assert!(see(&mut observer, vec![job("c")]).is_empty());
+    assert!(see(&mut observer, vec![job("a"), job("b"), job("c")]).is_empty());
 }
 
 #[test]

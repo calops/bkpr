@@ -111,8 +111,6 @@ pub(super) enum JobResult {
 pub(super) struct Outcome {
     pub(super) attempt: String,
     pub(super) result: JobResult,
-    /// What a copy of this attempt under another check ID would share with it.
-    pub(super) execution: Option<String>,
 }
 
 /// One returned check with the identities the presentation snapshot omits.
@@ -241,24 +239,6 @@ pub(super) struct Tracks {
 }
 
 impl Track {
-    /// Known results no longer returned under their own check ID, by what a copy of them
-    /// would share. A check still returned can't explain a second one like it.
-    fn replaced(&self, returned: &[CheckEvidence]) -> BTreeMap<String, usize> {
-        let gone = self
-            .checks
-            .iter()
-            .filter(|(slot, _)| !returned.iter().any(|check| check.slot == **slot))
-            .filter_map(|(_, outcome)| outcome.as_ref());
-        let mut replaced = BTreeMap::new();
-        for execution in gone
-            .chain(&self.past)
-            .filter_map(|known| known.execution.clone())
-        {
-            *replaced.entry(execution).or_default() += 1;
-        }
-        replaced
-    }
-
     fn remember(&mut self, outcome: Outcome) {
         if !self.past.contains(&outcome) {
             if self.past.len() == MAX_PAST_OUTCOMES {
@@ -399,7 +379,6 @@ impl Tracks {
         };
 
         let open = current.as_ref().filter(|request| request.open());
-        let mut replaced = track.replaced(&evidence.checks);
         for check in &evidence.checks {
             let Some(outcome) = &check.outcome else {
                 continue;
@@ -408,19 +387,7 @@ impl Tracks {
                 Some(previous) => {
                     previous.as_ref().map(|previous| previous.result) != Some(outcome.result)
                 }
-                None if track.past.contains(outcome) => false,
-                None => {
-                    let copies = outcome
-                        .execution
-                        .as_ref()
-                        .and_then(|execution| replaced.get_mut(execution))
-                        .filter(|copies| **copies > 0);
-                    let copied = copies.is_some();
-                    if let Some(copies) = copies {
-                        *copies -= 1;
-                    }
-                    track.complete && !commit.truncated && !copied
-                }
+                None => track.complete && !commit.truncated && !track.past.contains(outcome),
             };
             if new {
                 self.pending.push(Transition {

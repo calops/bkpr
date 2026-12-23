@@ -12,7 +12,6 @@ use bkpr_protocol::{
 use bkpr_protocol::{ForgeProvider, ForgeRepository, channels::MAX_EVENT_URL_BYTES};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub(crate) fn repository(url: &str) -> Option<ForgeRepository> {
@@ -353,29 +352,6 @@ fn job_result(node: &Value) -> Option<JobResult> {
     }
 }
 
-/// What GitHub keeps when it copies a finished job under a new check ID, as it does for
-/// the jobs a partial rerun leaves alone. Different jobs of one run can share all of it,
-/// so this never identifies a job.
-fn execution(node: &Value) -> Option<String> {
-    let (run, _) = node["detailsUrl"].as_str()?.split_once("/job/")?;
-    if !run.contains("/actions/runs/") {
-        return None;
-    }
-    let parts = [
-        run,
-        node["name"].as_str()?,
-        node["conclusion"].as_str()?,
-        node["startedAt"].as_str()?,
-        node["completedAt"].as_str()?,
-    ];
-    let mut digest = Sha256::new();
-    for part in parts {
-        digest.update(part.as_bytes());
-        digest.update([0]);
-    }
-    Some(format!("{:x}", digest.finalize()))
-}
-
 /// Identities behind a parsed snapshot. An older or partial reply yields less evidence,
 /// never invented evidence.
 fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) -> Evidence {
@@ -420,7 +396,6 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                     outcome: result.map(|result| Outcome {
                         attempt: slot.clone(),
                         result,
-                        execution: execution(node).filter(|_| !status),
                     }),
                     id: id.to_owned(),
                     slot,
