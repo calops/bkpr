@@ -44,7 +44,14 @@ let
     url = "https://raw.githubusercontent.com/simdutf/simdutf/v9.0.0/LICENSE-MIT";
     sha256 = "fc8dbc04e03ad4efc08a647ffe7f995b811a95bc04c0e85a56d5277c6593fa5f";
   };
+  # The archive contains Zig's compiler runtime and standard library. Not every
+  # Zig package installs its license, so fetch the release's own copy.
+  zigLicense = fetchurl {
+    url = "https://codeberg.org/ziglang/zig/raw/tag/0.17.0/LICENSE";
+    sha256 = "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177";
+  };
 in
+assert lib.assertMsg (zig.version == "0.17.0") "Update zigLicense for Zig ${zig.version}";
 stdenv.mkDerivation {
   pname = "libghostty-vt";
   version = "0-93967b7-offer-source-v1";
@@ -105,6 +112,7 @@ stdenv.mkDerivation {
     cp -R "$TMPDIR/ghostty-install/include" "$out/"
     install -m444 LICENSE "$out/share/licenses/libghostty-vt/LICENSE"
     install -m444 ${simdutfLicense} "$out/share/licenses/libghostty-vt/simdutf-MIT"
+    install -m444 ${zigLicense} "$out/share/licenses/libghostty-vt/zig-LICENSE"
     # Retain the bundled source's additional third-party copyright notices.
     install -m444 pkg/simdutf/vendor/simdutf.h "$out/share/licenses/libghostty-vt/simdutf-notices.h"
     find zig-packages -maxdepth 2 -type f \

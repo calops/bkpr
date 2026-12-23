@@ -5,6 +5,9 @@
 # Files are relative to the repository root, or to a directory the build passes as
 # --root NAME=DIRECTORY when written NAME:PATH. A pinned dependency's notice must come
 # from that exact version; licenses/texts/SOURCES records where each copy was taken.
+#
+# symbols: names check.py looks for in the binaries. A binary that contains one fails the
+# check unless the component is in its notices.
 
 [bkpr]
 name = "Bkpr"
@@ -79,7 +82,7 @@ version = "0.17.0"
 outputs = ["native"]
 license = "MIT"
 source = "https://ziglang.org"
-files = ["licenses/texts/zig-LICENSE"]
+files = ["engine:zig-LICENSE"]
 
 [libghostty-rs]
 name = "libghostty-rs"
@@ -159,6 +162,23 @@ source = "https://freetype.org"
 statement = "Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved."
 files = ["licenses/texts/skia-freetype-LICENSE.TXT", "licenses/texts/skia-freetype-FTL.TXT"]
 
+[skia-freetype-fthash]
+name = "FreeType hash table from xmbdfed (in Skia)"
+version = "37515cf56ba3349656049edbed89ffc6f6466f2d"
+outputs = ["android", "android-foreground"]
+license = "MIT, as worded in its notice"
+source = "https://freetype.org"
+symbols = ["ft_hash_num_"]
+files = ["licenses/texts/skia-freetype-fthash-NOTICE"]
+
+[skia-freetype-harfbuzz]
+name = "HarfBuzz declarations in FreeType (in Skia)"
+version = "37515cf56ba3349656049edbed89ffc6f6466f2d"
+outputs = ["android", "android-foreground"]
+license = "MIT-Modern-Variant"
+source = "https://freetype.org"
+files = ["licenses/texts/skia-freetype-harfbuzz-NOTICE"]
+
 [skia-libjpeg-turbo]
 name = "libjpeg-turbo (in Skia)"
 version = "640f254ad0fa03f6b1f29f89b7dd9366f2f6e533"
@@ -196,9 +216,18 @@ files = ["licenses/texts/skia-wuffs-LICENSE"]
 name = "zlib, Chromium version (in Skia)"
 version = "456ae730017b9b4bd3371927abc82627fd51feef"
 outputs = ["android", "android-foreground"]
-license = "Zlib AND BSD-3-Clause"
+license = "Zlib"
 source = "https://chromium.googlesource.com/chromium/src/third_party/zlib"
 files = ["licenses/texts/skia-zlib-LICENSE"]
+
+[skia-zlib-chromium]
+name = "Chromium additions to zlib (in Skia)"
+version = "456ae730017b9b4bd3371927abc82627fd51feef"
+outputs = ["android", "android-foreground"]
+license = "BSD-3-Clause"
+source = "https://chromium.googlesource.com/chromium/src/third_party/zlib"
+symbols = ["Cr_z_adler32_simd_", "Cr_z_cpu_check_features"]
+files = ["licenses/texts/skia-zlib-chromium-NOTICES", "licenses/texts/skia-chromium-LICENSE"]
 
 # Android fonts and artwork
 

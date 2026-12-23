@@ -1,5 +1,5 @@
-sec1_decode is distributed without a license file. Its Cargo.toml declares the
-MIT license and names Andrew Ealovega as the author.
+sec1_decode is distributed without a license file. Its Cargo.toml declares
+"Apache-2.0 OR MIT" and names Andrew Ealovega as the author. Bkpr uses it under MIT.
 
 MIT License
 

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import tomllib
 
+import table
+
 HERE = Path(__file__).resolve().parent
 # Attribution files that cargo-about does not report because they are not license texts.
 ATTRIBUTION = re.compile(r"(notice|copyright|authors|patents|third[-_]?party)([-_.].*)?", re.I)
@@ -29,6 +31,15 @@ def digest(data):
 def read_text(path):
     text = path.read_text(encoding="utf-8", errors="replace")
     return "\n".join(line.rstrip() for line in text.splitlines()).strip("\n") + "\n"
+
+
+def source_header(path):
+    """Return the first comment of a source file that holds a copyright notice."""
+    text = read_text(path)
+    for comment in re.findall(r"/\*.*?\*/|(?:^[ \t]*//[^\n]*\n)+", text, re.M | re.S):
+        if "copyright" in comment.lower():
+            return comment.strip("\n") + "\n"
+    sys.exit(f"{path}: no copyright header")
 
 
 def crate_id(package):
@@ -98,7 +109,14 @@ def collect_crates(reports, supplements, accepted):
                 # First-party and vendored crates have a component entry instead.
                 if record["source"] and not extra and (not found or TEMPLATE in entry["text"]):
                     missing.add(f"{crate}: {entry['id']}")
+    reviewed = {crate.rpartition("-")[0] for crate, entry in supplements.items()
+                if "headers" in entry}
     for crate, record in crates.items():
+        headers = supplements.get(crate, {}).get("headers", [])
+        if record["name"] in reviewed and not headers:
+            missing.add(f"{crate}: review the source headers listed for another version")
+        for name in headers:
+            add(source_header(record["root"] / name), crate, name)
         # cargo-about omits LicenseRef identifiers; REUSE packages carry their text.
         record["selected"].update(
             name for name in re.findall(r"LicenseRef-[\w.-]+", record["declared"])
@@ -157,28 +175,17 @@ def render(output, target, crates, components, texts):
 def collect_components(output, roots, destination):
     """Copy the notices of everything Cargo cannot see."""
     result = []
-    table = tomllib.loads((HERE / "components.toml").read_text(encoding="utf-8"))
-    for key, component in sorted(table.items()):
-        if output not in component["outputs"]:
-            continue
-        files = []
-        for name in component["files"]:
-            root, _, relative = name.rpartition(":")
+    for key, (record, origins) in table.expected(table.load(), output).items():
+        for name, (root, relative) in origins.items():
             if root and root not in roots:
                 sys.exit(f"{key}: pass --root {root}=DIRECTORY")
             source = (roots[root] if root else HERE.parent) / relative
             if not source.is_file():
                 sys.exit(f"{key}: missing notice {source}")
-            copy = destination / "components" / key / source.name
-            if copy.exists():
-                sys.exit(f"{key}: two notices are named {source.name}")
+            copy = destination / name
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, copy)
-            files.append(copy.relative_to(destination).as_posix())
-        result.append({"id": key, "name": component["name"],
-                       "version": component.get("version", ""), "license": component["license"],
-                       "source": component["source"],
-                       "statement": component.get("statement", ""), "files": files})
+        result.append(record)
     return result
 
 

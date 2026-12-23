@@ -2774,6 +2774,8 @@ toolchain.
 
 Every package carries the notices of the third-party code it contains, under
 `share/licenses/bkpr/third-party`. See [license notices](../licenses/README.md).
+The recipe's default source predates these notices, so a copied recipe only
+includes them once that pin is updated.
 
 The two package folders can be copied outside this repository and built without
 flake-specific arguments or access to its vendor tree. This is packaging

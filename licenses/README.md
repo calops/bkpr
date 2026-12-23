@@ -36,6 +36,11 @@ cargo-about substitutes a generic text when a crate ships none, which would lose
 source revision, and record its address in [`texts/SOURCES`](texts/SOURCES). It also copies the `NOTICE`,
 `COPYRIGHT` and vendored license files that cargo-about leaves out.
 
+Some crates contain files under a separate grant to other authors, for example the BoringSSL code in
+`ring`. A `headers` entry in `crates.toml` names those files, and `collect.py` copies their copyright
+comments from the locked crate. When such a crate changes version, the build fails until its headers are
+reviewed again.
+
 `cargo-deny` checks a license policy but does not produce notices, so it is not used here.
 
 ## Everything else
@@ -44,6 +49,11 @@ Add native libraries, fonts, icons, Java archives and generated files to
 [`components.toml`](components.toml), with the outputs that contain them. Take the notice from the exact
 version shipped, never from a `main` branch. When updating Skia, the NDK, the terminal engine, a font or
 a Maven archive, update its entry and texts in the same change.
+
+`check.py` derives the required files, versions and licenses from this table, not from the package's own
+inventory. `symbols` names functions of a component, so a binary that contains them fails without the
+notice. The crate paths in a binary are also compared with the inventory. That is a partial check: a crate
+that leaves no path in the binary isn't detected.
 
 A new shipped helper or output uses the same files: give it a name in `outputs`, call `collect.py` from
 its build, and run `check.py` on the result in CI.
