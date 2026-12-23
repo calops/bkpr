@@ -2840,11 +2840,10 @@ mod tests {
             );
             tree.set_chat_lines(
                 FIXTURE_OWNER,
-                [(
+                chat_lines([(
                     workspace_id.clone(),
                     needs_attention("#desk", "1 needs attention"),
-                )]
-                .into(),
+                )]),
             );
             let hits = super::tree_chrome(
                 &mut surface,
@@ -2969,14 +2968,13 @@ mod tests {
         let second = |rows: &HashMap<Node, Vec<(u16, String)>>| rows[&chat][1].1.clone();
         tree.set_chat_lines(
             FIXTURE_OWNER,
-            [(
+            chat_lines([(
                 workspace.clone(),
                 crate::tree::ChatLine {
                     channel: "#desk".into(),
-                    attention: None,
+                    ..Default::default()
                 },
-            )]
-            .into(),
+            )]),
         );
         let rows = paint(&tree);
         let (chat_row, text) = rows[&chat][0].clone();
@@ -2990,7 +2988,7 @@ mod tests {
 
         tree.set_chat_lines(
             FIXTURE_OWNER,
-            [(workspace, needs_attention("#desk", "2 need attention"))].into(),
+            chat_lines([(workspace, needs_attention("#desk", "2 need attention"))]),
         );
         let rows = paint(&tree);
         assert!(second(&rows).contains("#desk · 2 need attention"));
@@ -3011,6 +3009,16 @@ mod tests {
         crate::tree::ChatLine {
             channel: channel.into(),
             attention: Some(attention.into()),
+            ..Default::default()
+        }
+    }
+
+    fn chat_lines<const N: usize>(
+        workspaces: [(String, crate::tree::ChatLine); N],
+    ) -> crate::tree::ChatLines {
+        crate::tree::ChatLines {
+            catalog: crate::tree::ChatCatalog::Ready,
+            workspaces: workspaces.into(),
         }
     }
 
@@ -3032,7 +3040,7 @@ mod tests {
         }
         let quiet = crate::tree::ChatLine {
             channel: "#a-long-channel".into(),
-            attention: None,
+            ..Default::default()
         };
         let mut label = String::new();
         assert_eq!(super::chat_line_label(&quiet, 6, &mut label), None);
@@ -5261,7 +5269,7 @@ mod tests {
             let mut popover = crate::popover::Popover::new(size);
             let tree = fixture_tree(&context, |_| None, |_| Some(&snapshot), |_| None);
             popover
-                .paint_tree(&tree, Some(&target), 2, 24, size)
+                .paint_tree(&tree, Some(&target), 2..3, 24, size)
                 .unwrap();
             let recognized = painted_text(&popover.surface);
             assert!(
@@ -5272,7 +5280,7 @@ mod tests {
             snapshot.program_identity = None;
             let tree = fixture_tree(&context, |_| None, |_| Some(&snapshot), |_| None);
             popover
-                .paint_tree(&tree, Some(&target), 2, 24, size)
+                .paint_tree(&tree, Some(&target), 2..3, 24, size)
                 .unwrap();
             let retired = painted_text(&popover.surface);
             assert!(

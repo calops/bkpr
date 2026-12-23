@@ -110,15 +110,29 @@ impl ButtonAction {
     }
 }
 
+/// How a trailing field competes with the text before it for a narrow line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trailing {
+    /// Clip to at most half of the line.
+    Clip,
+    /// Shorten the text first, but not to nothing: below two cells of it, show a
+    /// marker instead of the field.
+    Whole,
+    /// Omit unless the text and field both fit.
+    Omit,
+}
+
 pub(crate) struct Paragraph {
     pub text: String,
     pub role: Role,
     spans: Vec<(Range<usize>, Ink)>,
     right: Vec<(String, Role)>,
+    trailing: Trailing,
     suffix: Vec<(String, Role)>,
     link: Option<String>,
     button: Option<ButtonAction>,
     truncate: bool,
+    whole_numbers: bool,
 }
 pub(crate) struct PreviewLine {
     pub text: String,
@@ -136,10 +150,12 @@ impl Paragraph {
             role,
             spans: Vec::new(),
             right: Vec::new(),
+            trailing: Trailing::Clip,
             suffix: Vec::new(),
             link: None,
             button: None,
             truncate: false,
+            whole_numbers: false,
         }
     }
     pub(crate) fn project(text: impl AsRef<str>, role: Role, slot: Option<u32>) -> Self {
@@ -158,6 +174,16 @@ impl Paragraph {
         self.right.push((clean(text.as_ref()), role));
         self.truncate = true;
     }
+    /// Add a trailing field that is never partly shown, at the expense of the text.
+    pub(crate) fn right_whole(&mut self, text: impl AsRef<str>, role: Role) {
+        self.right(text, role);
+        self.trailing = Trailing::Whole;
+    }
+    /// Add a trailing field that yields to the text when they don't both fit.
+    pub(crate) fn right_or_omit(&mut self, text: impl AsRef<str>, role: Role) {
+        self.right(text, role);
+        self.trailing = Trailing::Omit;
+    }
     pub(crate) fn suffix(&mut self, text: impl AsRef<str>, role: Role) {
         self.suffix.push((clean(text.as_ref()), role));
         self.truncate = true;
@@ -168,6 +194,11 @@ impl Paragraph {
     }
     pub(crate) fn single_line(mut self) -> Self {
         self.truncate = true;
+        self
+    }
+    /// Elide a number wider than the line instead of breaking it across lines.
+    pub(crate) fn whole_numbers(mut self) -> Self {
+        self.whole_numbers = true;
         self
     }
     /// Reserve a refresh control without authorizing a loading target.
@@ -565,6 +596,18 @@ fn append_span(line: &mut PreviewLine, text: &str, role: Role) {
     }
 }
 
+/// Stands in for content that cannot fit the line.
+fn elided_line(role: Role) -> PreviewLine {
+    PreviewLine {
+        text: "…".into(),
+        role,
+        spans: Vec::new(),
+        projects: Vec::new(),
+        link: None,
+        button: None,
+    }
+}
+
 fn body_line(paragraph: &Paragraph, range: Range<usize>) -> PreviewLine {
     let text = &paragraph.text[range.clone()];
     let mut line = PreviewLine {
@@ -599,10 +642,14 @@ fn body_line(paragraph: &Paragraph, range: Range<usize>) -> PreviewLine {
 
 fn truncate(paragraph: &Paragraph, columns: usize) -> PreviewLine {
     let right_width = paragraph.right_width();
-    let right = if paragraph.button.is_some() && right_width > columns / 2 {
-        0
-    } else {
-        right_width.min(columns / 2)
+    let elided = paragraph.trailing == Trailing::Whole && right_width + 3 > columns;
+    let right = match paragraph.trailing {
+        Trailing::Whole if elided => 1,
+        Trailing::Whole => right_width,
+        Trailing::Omit if paragraph.preferred_width() > columns => 0,
+        Trailing::Omit => right_width,
+        Trailing::Clip if paragraph.button.is_some() && right_width > columns / 2 => 0,
+        Trailing::Clip => right_width.min(columns / 2),
     };
     let suffix_width = paragraph
         .suffix
@@ -642,6 +689,10 @@ fn truncate(paragraph: &Paragraph, columns: usize) -> PreviewLine {
                 ' ',
                 columns.saturating_sub(right + width(&line.text)),
             ));
+            if elided {
+                append_span(&mut line, "…", Role::Muted);
+                return line;
+            }
             let mut remaining = right;
             for (text, role) in &paragraph.right {
                 let end = prefix(text, remaining);
@@ -676,20 +727,21 @@ pub(crate) fn wrap(paragraphs: &[Paragraph], columns: u16, lines: &mut Vec<Previ
                     .find(wrapped.as_ref())
                     .expect("textwrap does not insert metadata characters");
             let end = start + wrapped.len();
+            offset = end;
+            if paragraph.whole_numbers
+                && end - start > columns
+                && wrapped.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                lines.push(elided_line(paragraph.role));
+                continue;
+            }
             let mut byte = start;
             while byte < end {
                 let length = prefix(&paragraph.text[byte..end], columns);
                 if length == 0 {
                     // A two-cell grapheme cannot occupy a one-cell body.
                     let glyph = paragraph.text[byte..end].graphemes(true).next().unwrap();
-                    lines.push(PreviewLine {
-                        text: "…".into(),
-                        role: paragraph.role,
-                        spans: Vec::new(),
-                        projects: Vec::new(),
-                        link: None,
-                        button: None,
-                    });
+                    lines.push(elided_line(paragraph.role));
                     byte += glyph.len();
                 } else {
                     lines.push(body_line(paragraph, byte..byte + length));
@@ -699,7 +751,6 @@ pub(crate) fn wrap(paragraphs: &[Paragraph], columns: u16, lines: &mut Vec<Previ
             if start == end {
                 lines.push(body_line(paragraph, start..end));
             }
-            offset = end;
         }
     }
 }

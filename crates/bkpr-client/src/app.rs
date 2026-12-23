@@ -1055,7 +1055,7 @@ impl App {
             if layer.policy.modal {
                 return true;
             }
-            if layer.policy.pointer && layer.placement.outer.contains(x, y) {
+            if layer.policy.pointer && layer.covers(x, y) {
                 let rim = !layer.placement.content.contains(x, y)
                     && ((layer.id == crate::popover::SURFACE_ID && x == layer.placement.outer.x)
                         || (matches!(layer.id, "ui:guide" | crate::usage::SURFACE_ID)
@@ -7133,7 +7133,7 @@ impl App {
             ) && self
                 .overlays
                 .layer(crate::popover::SURFACE_ID)
-                .is_some_and(|layer| layer.placement.outer.contains(mouse.x, mouse.y));
+                .is_some_and(|layer| layer.covers(mouse.x, mouse.y));
             let preserves_tree_pointer =
                 over_popover || (inside_sidebar && matches!(&route, PointerRoute::Pass));
             if !preserves_tree_pointer {
@@ -9158,12 +9158,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             } else {
                 app.overlays.remove("ui:diagnostics");
             }
-            let anchor = tooltip_target.and_then(|target| {
-                workspace_hits
-                    .iter()
-                    .find(|(candidate, _)| candidate == target)
-                    .map(|(_, row)| *row)
-            });
             let item_band = tooltip_target.and_then(|target| {
                 let mut rows = workspace_hits
                     .iter()
@@ -9179,10 +9173,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     height: last.saturating_sub(first).saturating_add(1),
                 })
             });
+            let anchor = item_band.map_or(0..0, |item| item.y..item.y + item.height);
             let tooltip = app.popover.paint_tree(
                 &tree,
-                tooltip_target.filter(|_| anchor.is_some()),
-                anchor.unwrap_or(0),
+                tooltip_target.filter(|_| item_band.is_some()),
+                anchor.clone(),
                 sidebar.width,
                 size,
             );
@@ -9210,13 +9205,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
                 let rim = (!popover_graphical).then_some(window::PopupRim::Outline);
                 if app.popover.set_rim(rim) {
-                    app.popover.paint_tree(
-                        &tree,
-                        tooltip_target,
-                        anchor.unwrap_or(0),
-                        sidebar.width,
-                        size,
-                    );
+                    app.popover
+                        .paint_tree(&tree, tooltip_target, anchor, sidebar.width, size);
                 }
                 app.popover.apply_theme(&popover_theme, &project_palette);
                 app.popover.surface.frame.images.clear();
@@ -10110,7 +10100,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                 } else {
                                     SurfaceContent::AdaptivePopup {
                                         fill: popover_theme.background(Role::Panel, false),
-                                        title_cols: crate::popover::TITLE.len() as u16,
                                         attachment: item_band,
                                     }
                                 },
@@ -10429,13 +10418,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                         }
                     }
                 }
-                let ready_hits = (hits.is_none() || renderer.pixel_view_hits_changed())
-                    .then(|| renderer.hit_map(&scene));
+                let ready_hits =
+                    (hits.is_none() || renderer.hits_changed()).then(|| renderer.hit_map(&scene));
                 app.external_warning_presented = external_warning_visible
                     && app.image_viewer.is_none()
                     && !app.diagnostic_active();
                 if let Some(ready_hits) = ready_hits {
                     app.settle_display_focus();
+                    app.overlays.presented(&ready_hits);
                     hits = Some(ready_hits);
                     if chat_rect.is_some() {
                         app.chat.attend(
@@ -11364,7 +11354,7 @@ pub(super) mod tests {
             history: Arc::new(HashMap::new()),
         })
     }
-    fn publish_test_tree(app: &mut App) {
+    pub(super) fn publish_test_tree(app: &mut App) {
         let owner = app.tree_owner();
         let metadata = metadata_session(app, owner, SessionStatus::Online);
         app.tree.lock().unwrap().reconcile(vec![metadata], owner);
@@ -16429,7 +16419,7 @@ pub(super) mod tests {
             tree.hover(Some(&target));
             let rect = app
                 .popover
-                .paint_tree(&tree, Some(&target), 3, 24, size())
+                .paint_tree(&tree, Some(&target), 3..4, 24, size())
                 .unwrap();
             assert!(app.popover.refresh_available(&tree));
             rect
@@ -16476,7 +16466,7 @@ pub(super) mod tests {
             let rect = {
                 let tree = app.tree.lock().unwrap();
                 app.popover
-                    .paint_tree(&tree, tree.hover.as_ref(), 3, 24, size)
+                    .paint_tree(&tree, tree.hover.as_ref(), 3..4, 24, size)
                     .unwrap()
             };
             app.overlays.present(

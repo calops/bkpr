@@ -965,13 +965,13 @@ impl Coordinator {
             slot: index,
             generation: session.generation,
         });
-        self.tree.lock().unwrap().set_chat_lines(
-            crate::tree::Owner {
+        self.tree
+            .lock()
+            .unwrap()
+            .clear_chat_lines(crate::tree::Owner {
                 slot: index,
                 generation: session.generation,
-            },
-            HashMap::new(),
-        );
+            });
         session.notifications_attempted = false;
         let mut app = session.app.take();
         if let Some(app) = &mut app {
@@ -1381,6 +1381,7 @@ impl Coordinator {
             app.withdraw_pending_harness_hints();
             app.backgrounded = true;
             app.chat.hide_previews();
+            app.popover.hide();
             app.role_activity(Some(false), false);
             let host_focused = app.host_focused;
             app.host_focused = false;
@@ -2864,7 +2865,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{attach_fixture, fixture, hint_pane, key, paint_test_toasts, size};
+    use super::super::tests::{
+        attach_fixture, fixture, hint_pane, key, paint_test_toasts, publish_test_tree, size,
+    };
     use super::*;
 
     fn coordinator_fixture() -> (Coordinator, [updates::Capture; 2]) {
@@ -2947,7 +2950,34 @@ mod tests {
         app.state = Controller::new(&app.registry);
         app.toggle_zoom().unwrap();
         assert!(app.state.zoomed());
+        // A chat popup shares the catalog revision it was painted from.
+        let owner = app.tree_owner();
+        app.registry.chat_panes = vec![bkpr_protocol::ChatPaneInfo {
+            id: "chat".into(),
+            workspace_id: "workspace".into(),
+            window_id: "window".into(),
+        }];
+        publish_test_tree(app);
+        let revision = {
+            let mut tree = app.tree.lock().unwrap();
+            tree.set_chat_lines(owner, Default::default());
+            let target = crate::tree::Target {
+                owner,
+                node: crate::tree::Node::Native(crate::controller::SidebarTarget::Pane {
+                    workspace: "workspace".into(),
+                    pane: "chat".into(),
+                }),
+            };
+            app.popover
+                .paint_tree(&tree, Some(&target), 3..5, 24, size())
+                .unwrap();
+            let revision = Arc::downgrade(tree.chat_lines(owner).unwrap());
+            tree.clear_chat_lines(owner);
+            revision
+        };
+        assert!(revision.upgrade().is_some());
         coordinator.select(1, size()).unwrap();
+        assert!(revision.upgrade().is_none(), "a background popup kept it");
         assert_eq!(
             coordinator.sessions[0]
                 .app

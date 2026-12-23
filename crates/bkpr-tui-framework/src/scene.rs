@@ -122,9 +122,15 @@ impl ScaledGlyph {
     }
 }
 
+fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    (x < right && y < bottom).then(|| Rect { x, y, width: right - x, height: bottom - y })
+}
+
 fn intersects(a: Rect, b: Rect) -> bool {
-    a.x.max(b.x) < (a.x + a.width).min(b.x + b.width)
-        && a.y.max(b.y) < (a.y + a.height).min(b.y + b.height)
+    intersection(a, b).is_some()
 }
 
 #[path = "popup_perimeter.rs"]
@@ -142,13 +148,12 @@ pub enum SurfaceContent<'a> {
     /// Opaque live pixels. Composition may retain the last complete submission
     /// while the current fit is being retiled within the shared graphics budget.
     LivePixels(crate::pixel_view::Live<'a>),
-    /// Opaque popup with a rounded outline. Omit the outline when the composed
-    /// backgrounds around its exposed edges distinguish its fill.
+    /// Opaque popup with a rounded outline. When the composed backgrounds around its
+    /// exposed edges distinguish its fill, omit the outline and show the surfaces
+    /// below through the top and bottom rows.
     AdaptivePopup {
         /// Explicit popup background; unknown colors retain the outline.
         fill: ColorSource,
-        /// Columns reserved for the title after the top-left corner.
-        title_cols: u16,
         /// Screen cells intentionally joined to the popup, excluded from comparison.
         attachment: Option<Rect>,
     },
@@ -353,19 +358,48 @@ impl Scene<'_> {
     /// Capture cell geometry without submitting it. Live pixels are blocked
     /// until [`Renderer::hit_map`] confirms their admission.
     pub fn hit_map(&self) -> HitMap {
-        self.capture_hits(|_| false)
+        self.capture_hits(|_| false, |_| false)
     }
 
-    fn capture_hits(&self, pixel_presented: impl Fn(usize) -> bool) -> HitMap {
+    /// Cells of one surface that no later layer covers, optionally as if `without`
+    /// were absent.
+    fn uncovered(&self, index: usize, area: Rect, without: Option<usize>) -> Vec<Rect> {
+        let mut visible: Vec<_> = self.surfaces[index]
+            .cell_rect()
+            .and_then(|rect| intersection(rect, area))
+            .into_iter()
+            .collect();
+        for (upper_index, upper) in self.surfaces.iter().enumerate().skip(index + 1) {
+            if matches!(upper.content, SurfaceContent::Annotation(_)) || without == Some(upper_index) {
+                continue;
+            }
+            let Some(cover) = upper.cell_rect() else {
+                continue;
+            };
+            visible = visible
+                .into_iter()
+                .flat_map(|rect| subtract(rect, cover))
+                .collect();
+        }
+        visible
+    }
+
+    fn capture_hits(
+        &self,
+        pixel_presented: impl Fn(usize) -> bool,
+        reduced: impl Fn(usize) -> bool,
+    ) -> HitMap {
         HitMap {
             regions: self
                 .surfaces
                 .iter()
                 .enumerate()
                 .filter_map(|(index, s)| {
+                    let reduced = reduced(index);
                     s.cell_rect().map(|rect| HitRegion {
                         id: s.id.to_owned(),
-                        rect,
+                        rect: if reduced { popup_perimeter::kept(rect) } else { rect },
+                        reduced,
                         interactive: s.interactive(),
                         blocked: matches!(s.content, SurfaceContent::LivePixels(_))
                             && !pixel_presented(index),
@@ -382,10 +416,20 @@ pub struct HitMap {
 struct HitRegion {
     id: String,
     rect: Rect,
+    /// An adaptive popup that gave its outline rows back.
+    reduced: bool,
     interactive: bool,
     blocked: bool,
 }
 impl HitMap {
+    /// The remaining cells of an adaptive popup that gave its outline rows back.
+    pub(crate) fn reduced(&self, id: &str) -> Option<Rect> {
+        self.regions
+            .iter()
+            .find(|region| region.reduced && region.id == id)
+            .map(|region| region.rect)
+    }
+
     /// Return the topmost captured interactive cell surface at the point.
     pub fn hit_test(&self, x: u16, y: u16) -> Option<&str> {
         self.regions
@@ -995,6 +1039,9 @@ fn compose_cells(
     host: &ColorProbe,
     physical_background: Option<[u8; 3]>,
 ) {
+    if visible.is_empty() {
+        return;
+    }
     let palette = surface.palette.unwrap_or(PaletteOverride {
         foreground: None,
         background: None,
@@ -1505,7 +1552,9 @@ pub struct Renderer {
     visible: Vec<Vec<Rect>>,
     presented_pixels: Vec<usize>,
     pixel_scratch: Vec<usize>,
-    pixel_hits_changed: bool,
+    /// Adaptive popups that gave their outline rows back.
+    reduced: Vec<usize>,
+    hits_changed: bool,
     scaled: Vec<ScaledGlyph>,
 }
 impl Renderer {
@@ -1527,7 +1576,10 @@ impl Renderer {
     /// Capture the last successfully rendered scene's hits, excluding live
     /// views that were not admitted. Pass the same scene that was rendered.
     pub fn hit_map(&self, scene: &Scene<'_>) -> HitMap {
-        scene.capture_hits(|index| self.pixel_view_presented(index))
+        scene.capture_hits(
+            |index| self.pixel_view_presented(index),
+            |index| self.reduced.contains(&index),
+        )
     }
 
     /// Whether this layer index had visible live pixels in the last successful
@@ -1536,10 +1588,11 @@ impl Renderer {
         self.presented_pixels.binary_search(&index).is_ok()
     }
 
-    /// Whether admitted live layer indices changed on the last successful draw.
+    /// Whether the last successful draw changed admitted live layers or the rows an
+    /// adaptive popup keeps.
     /// Use the current scene to rebuild hits if the indices or layout changed.
-    pub fn pixel_view_hits_changed(&self) -> bool {
-        self.pixel_hits_changed
+    pub fn hits_changed(&self) -> bool {
+        self.hits_changed
     }
 
     /// Compose layers and emit text damage, image changes and cursor state through `out`.
@@ -1618,26 +1671,9 @@ impl Renderer {
                     )
                 })
                 .collect();
-            self.visible = scene
-                .surfaces
-                .iter()
-                .enumerate()
-                .map(|(index, surface)| {
-                    let mut visible: Vec<_> = surface.cell_rect().into_iter().collect();
-                    for upper in &scene.surfaces[index + 1..] {
-                        if matches!(upper.content, SurfaceContent::Annotation(_)) {
-                            continue;
-                        }
-                        let Some(cover) = upper.cell_rect() else {
-                            continue;
-                        };
-                        visible = visible
-                            .into_iter()
-                            .flat_map(|rect| subtract(rect, cover))
-                            .collect();
-                    }
-                    visible
-                })
+            let screen = Rect { x: 0, y: 0, width: scene.size.cols, height: scene.size.rows };
+            self.visible = (0..scene.surfaces.len())
+                .map(|index| scene.uncovered(index, screen, None))
                 .collect();
         }
         let canvas = self.canvas.get_or_insert_with(|| blank(scene.size));
@@ -1679,6 +1715,8 @@ impl Renderer {
             resource_alias(&mut self.aliases, &mut self.next_alias, scoped)
         };
         let mut live_pixels = Vec::new();
+        let mut adaptive = Vec::new();
+        let mut cursor_owner = None;
         // Native image depth is pane-local. Preserve each Kitty text/background
         // band, but rank images by scene layer before their local depth so a
         // pane cannot paint over a later transparent effect with an extreme z.
@@ -1706,6 +1744,11 @@ impl Renderer {
                 }
             }
             if let Some(cover) = surface.cell_rect() {
+                if matches!(surface.content, SurfaceContent::AdaptivePopup { .. })
+                    && !popup_perimeter::covers_image(scene, index, &prepared.placements)
+                {
+                    adaptive.push(index);
+                }
                 if matches!(surface.content, SurfaceContent::CellsWithUnderlay(_)) {
                     clip_projections(&mut prepared.placements, cover, scene.size, true)?;
                 } else {
@@ -1733,11 +1776,9 @@ impl Renderer {
                     canvas.cursor.clone_from(cursor);
                     canvas.cursor.x = x;
                     canvas.cursor.y = y;
-                    canvas.cursor.visible &= !scene.surfaces[index + 1..]
-                        .iter()
-                        .filter_map(Surface::interaction_rect)
-                        .any(|rect| rect.contains(x, y));
+                    cursor_owner = Some(index);
                 } else {
+                    cursor_owner = None;
                     canvas.cursor.visible = false;
                     canvas.cursor.x = scene.size.cols;
                     canvas.cursor.y = scene.size.rows;
@@ -1849,8 +1890,38 @@ impl Renderer {
                 },
             )?;
         }
-        for (index, surface) in scene.surfaces.iter().enumerate() {
-            popup_perimeter::adapt(canvas, surface, &self.visible[index], &prepared.placements, host);
+        let mut reduced = Vec::new();
+        for index in adaptive {
+            if popup_perimeter::adapt(
+                canvas,
+                &scene.surfaces[index],
+                &self.visible[index],
+                &prepared.placements,
+                host,
+                |canvas, y| {
+                    let row = Rect { x: 0, y, width: scene.size.cols, height: 1 };
+                    clear(canvas, row);
+                    for (lower, surface) in scene.surfaces.iter().enumerate() {
+                        if lower != index {
+                            let clips = scene.uncovered(lower, row, Some(index));
+                            compose_cells(canvas, surface, &clips, host, terminal.background.surface());
+                        }
+                    }
+                },
+            ) {
+                reduced.push(index);
+            }
+        }
+        if let Some(owner) = cursor_owner {
+            let (x, y) = (canvas.cursor.x, canvas.cursor.y);
+            canvas.cursor.visible &= !scene.surfaces.iter().enumerate().skip(owner + 1).any(
+                |(index, surface)| {
+                    surface.interaction_rect().is_some_and(|rect| {
+                        if reduced.contains(&index) { popup_perimeter::kept(rect) } else { rect }
+                            .contains(x, y)
+                    })
+                },
+            );
         }
         if has_live_pixels && prepared.images.len() > geometry::MAX_IMAGES {
             // Keep occluded resources warm while they fit, but never let
@@ -1901,7 +1972,8 @@ impl Renderer {
             }
             view.set_pressure(pressure);
         }
-        self.pixel_hits_changed = self.presented_pixels != presented_pixels;
+        self.hits_changed = self.presented_pixels != presented_pixels || self.reduced != reduced;
+        self.reduced = reduced;
         self.pixel_scratch = std::mem::replace(&mut self.presented_pixels, presented_pixels);
         Ok(())
     }
@@ -1910,6 +1982,8 @@ impl Renderer {
 #[cfg(test)]
 mod scene_tests {
     use super::*;
+    use crate::overlay::{PointerPhase, PointerRoute};
+    use bkpr_protocol::MouseButton;
 
     #[test]
     fn live_pixels_are_admitted_whole_after_terminal_graphics_and_recover() {
@@ -2801,6 +2875,37 @@ mod scene_tests {
     }
 
     #[test]
+    fn an_image_under_a_popup_edge_keeps_the_outline() {
+        let size = Size { cols: 12, rows: 5, cell_width: 8, cell_height: 16 };
+        let card = Rect { x: 2, y: 1, width: 7, height: 3 };
+        let fill = ColorSource::Rgb([120; 3]);
+        let mut pane = blank(size);
+        let mut popup = crate::UiSurface::new(card.size(size));
+        popup.paint(card.size(size), crate::window::PopupRim::Outline.rows(card.size(size), ""), None);
+        popup.frame.background = [120; 3];
+        pane.images.push(Arc::new(Image {
+            id: 1, generation: 1, width: 8, height: 16, format: PixelFormat::Rgba,
+            pixels: vec![255; 8 * 16 * 4], source: None,
+        }));
+        pane.placements.push(Placement {
+            image_id: 1, generation: 1, placement_id: 1, col: 4, row: 1, offset_x: 0, offset_y: 0,
+            width: 8, height: 16, source_x: 0, source_y: 0, source_width: 8, source_height: 16,
+            layer: ImageLayer::AboveText, z: 0,
+        });
+        let host = ColorProbe { truecolor: true, background: Some(pane.background), ..Default::default() };
+        let mut renderer = Renderer::default();
+        let scene = Scene { size, surfaces: vec![
+            Surface { id: "pane", rect: Rect { x: 0, y: 0, width: 12, height: 5 }, frame: &pane, palette: None,
+                content: SurfaceContent::All, selection: &[], search: &[], focused: true, faint: false },
+            Surface { id: "popup", rect: card, frame: &popup.frame, palette: None,
+                content: SurfaceContent::AdaptivePopup { fill, attachment: None },
+                selection: &[], search: &[], focused: false, faint: false },
+        ] };
+        renderer.render(&mut Vec::new(), &scene, &host, &mut terminal()).unwrap();
+        assert_eq!(renderer.canvas.as_ref().unwrap().rows[1].cells[2].text, "╭");
+    }
+
+    #[test]
     fn stationary_popup_regains_its_outline_when_one_visible_neighbor_changes() {
         let size = Size { cols: 12, rows: 5, cell_width: 8, cell_height: 16 };
         let area = Rect { x: 0, y: 0, width: 12, height: 5 };
@@ -2808,12 +2913,23 @@ mod scene_tests {
         let fill = ColorSource::Rgb([120; 3]);
         let mut pane = blank(size);
         let mut popup = crate::UiSurface::new(card.size(size));
-        popup.paint(card.size(size), crate::window::PopupRim::Outline.rows(card.size(size), "│"), None);
+        popup.paint(card.size(size), crate::window::PopupRim::Outline.rows(card.size(size), ""), None);
         popup.frame.background = [120; 3];
+        // Wide glyphs cross both sides of the card in the revealed rows.
+        text(&mut pane, 0, 1, "a界b界cd界ef", false);
+        text(&mut pane, 0, 3, "more content", false);
+        pane.cursor.visible = true;
+        pane.cursor.x = 4;
+        pane.cursor.y = 1;
+        let mut overlays = crate::overlay::OverlayStack::<()>::default();
         let host = ColorProbe { truecolor: true, background: Some(pane.background), ..Default::default() };
         let mut renderer = Renderer::default();
         let mut terminal = terminal();
-        for (inverse, corner) in [(false, " "), (true, "╭"), (false, " ")] {
+        for (inverse, top, bottom) in [
+            (false, "a界b界cd界ef", "more content"),
+            (true, "a ╭─────╮ ef", "mo╰─────╯ent"),
+            (false, "a界b界cd界ef", "more content"),
+        ] {
             let neighbor = &mut pane.rows[2].cells[9].style;
             neighbor.foreground_source = fill;
             neighbor.inverse = inverse;
@@ -2821,13 +2937,36 @@ mod scene_tests {
                 Surface { id: "pane", rect: area, frame: &pane, palette: None, content: SurfaceContent::All,
                     selection: &[], search: &[], focused: true, faint: false },
                 Surface { id: "popup", rect: card, frame: &popup.frame, palette: None,
-                    content: SurfaceContent::AdaptivePopup { fill, title_cols: 1, attachment: None },
+                    content: SurfaceContent::AdaptivePopup { fill, attachment: None },
                     selection: &[], search: &[], focused: false, faint: false },
             ] };
             renderer.render(&mut Vec::new(), &scene, &host, &mut terminal).unwrap();
-            let cells = &renderer.canvas.as_ref().unwrap().rows[1].cells;
-            assert_eq!(cells[2].text, corner);
-            assert_eq!(cells[3].text, "│");
+            let rows = &renderer.canvas.as_ref().unwrap().rows;
+            let line = |row: usize| rows[row].cells.iter().map(|cell| cell.text.as_str()).collect::<String>();
+            assert_eq!(line(1), top);
+            assert_eq!(line(3), bottom);
+            // Pointer input follows the cells: what shows the pane belongs to it.
+            overlays.present("popup", crate::overlay::Placement::framed(card, size), crate::overlay::Policy::PASSIVE, None);
+            let hits = renderer.hit_map(&scene);
+            assert!(renderer.hits_changed());
+            overlays.presented(&hits);
+            for y in [1, 2, 3] {
+                let popup = inverse || y == 2;
+                assert_eq!(hits.hit_test(4, y), Some(if popup { "popup" } else { "pane" }), "row {y}");
+                assert_eq!(
+                    overlays.route_pointer(4, y, PointerPhase::Wheel, MouseButton::WheelDown),
+                    if popup {
+                        PointerRoute::Target { id: "popup", content: y == 2 }
+                    } else {
+                        PointerRoute::Pass
+                    },
+                    "row {y}"
+                );
+            }
+            assert_eq!(renderer.canvas.as_ref().unwrap().cursor.visible, !inverse);
+            // The sides keep the fill, so the text never touches the pane.
+            assert_eq!(rows[2].cells[2].text, if inverse { "│" } else { " " });
+            assert_eq!(rows[2].cells[2].style.background, [120; 3]);
         }
     }
 
