@@ -37,6 +37,7 @@ pkgs.mkShell (
         ];
       })
       pkgs.cargo-ndk
+      pkgs.cargo-about
       pkgs.android-tools
       pkgs.jdk17
       pkgs.librsvg

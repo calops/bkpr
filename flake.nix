@@ -55,6 +55,7 @@
           ./Cargo.lock
           ./LICENSE
           ./crates
+          ./licenses
           ./vendor/libghostty-rs
           ./vendor/vnc-rs
           ./integration

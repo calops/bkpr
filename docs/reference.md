@@ -2772,6 +2772,11 @@ only overrides the product source/version and locked Cargo dependencies for the
 checkout being built; package builds use nixpkgs' Rust platform, not the devshell
 toolchain.
 
+Every package carries the notices of the third-party code it contains, under
+`share/licenses/bkpr/third-party`. See [license notices](../licenses/README.md).
+The recipe's default source predates these notices, so a copied recipe only
+includes them once that pin is updated.
+
 The two package folders can be copied outside this repository and built without
 flake-specific arguments or access to its vendor tree. This is packaging
 structure, not a claim of nixpkgs acceptance: the official prebuilt Zig fallback,

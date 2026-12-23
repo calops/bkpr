@@ -33,6 +33,11 @@ On Apple Silicon, download `bkpr-macos-arm64-unsigned-<tag>.pkg` (for example,
 Nix. The installer is unsigned and may require Gatekeeper approval. Once
 installed, run `bkpr` in a new terminal.
 
+The Android app is an early ARM64 build for sideloading: download
+`bkpr-mobile-phone-test-arm64-v8a-<tag>.apk` from the same page.
+
+<a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/v1.19.1/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="160"></a>
+
 ### Install with Nix
 
 ```sh
@@ -447,4 +452,5 @@ See the [delivery plan](gui/implementation-plan.md) for Android lifecycle, chat 
   [native runtime evidence](docs/pane-first-mux/engine-proof.md).
 - [Changelog](CHANGELOG.md) and [packaging/release policy](docs/reference.md#packaging-and-releases).
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](LICENSE). Every package also includes the
+[notices of its third-party components](licenses/README.md).

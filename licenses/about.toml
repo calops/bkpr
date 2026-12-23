@@ -1,0 +1,21 @@
+# License policy for the Rust crates in shipped builds; see README.md.
+# A crate offering several licenses gets the first one listed here that satisfies its expression.
+accepted = [
+    "MIT",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "CC0-1.0",
+    "Unlicense",
+    "WTFPL",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MPL-2.0",
+    # The Android app uses Slint's royalty-free grant, not its GPL or paid licenses.
+    "LicenseRef-Slint-Royalty-free-2.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

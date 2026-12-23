@@ -59,6 +59,10 @@ jobs:
             if [ "$flavor" = offline ]; then package=preview; fi
             apk="target/gui-android/bkpr-mobile-$package-$ABI-$suffix.apk"
             tools="$ANDROID_HOME/build-tools/35.0.0"
+            notices=android
+            if [ "$flavor" = foreground ]; then notices=android-foreground; fi
+            python3 licenses/check.py --output-name "$notices" --target aarch64-linux-android \
+              --notices assets/licenses --binary "lib/$ABI/libbkpr_mobile_android.so" "$apk"
             unzip -p "$apk" "lib/$ABI/libbkpr_mobile_android.so" > "$RUNNER_TEMP/preview.so"
             readelf --dyn-syms --wide "$RUNNER_TEMP/preview.so" > "$RUNNER_TEMP/preview-symbols"
             grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ +ANativeActivity_onCreate$' "$RUNNER_TEMP/preview-symbols"
