@@ -542,8 +542,7 @@ impl App {
                         Err(_) if unknown => JoinOutcome::Unknown,
                         Err(_) => JoinOutcome::Rejected,
                     };
-                    self.chat
-                        .join_finished(&join.channel_id, &join.participant, outcome);
+                    self.chat.join_finished(join.participant, outcome);
                 }
                 if let Err(error) = result {
                     self.report_failure("Couldn't confirm your answer.", &error);
