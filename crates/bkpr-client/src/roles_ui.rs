@@ -2,8 +2,8 @@ use super::{App, Background, jobs};
 use crate::transport::{self, Endpoint};
 use anyhow::{Result, anyhow};
 use bkpr_protocol::roles::{
-    APPROVAL_TIMEOUT_MS, JoinApproval, RoleApproval, RoleRequest, RoleRequestId, RoleResponse,
-    WorkspaceRole,
+    APPROVAL_TIMEOUT_MS, Approval as Prompt, RoleApproval, RoleRequest, RoleRequestId,
+    RoleResponse, WorkspaceRole,
 };
 use bkpr_protocol::{MouseAction, MouseButton, Operation, Payload, Size};
 use bkpr_tui_framework::button::{Choice, ChoiceLabels, ChoiceRow, State as ButtonState};
@@ -25,36 +25,6 @@ const OBSERVATION_BACKOFF: [Duration; 3] = [
     Duration::from_millis(350),
     Duration::from_secs(1),
 ];
-
-/// A request waiting for this user's answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Prompt {
-    Role(RoleApproval),
-    Join(JoinApproval),
-}
-
-impl Prompt {
-    fn id(&self) -> &RoleRequestId {
-        match self {
-            Self::Role(approval) => &approval.id,
-            Self::Join(approval) => &approval.id,
-        }
-    }
-
-    fn decision_generation(&self) -> u64 {
-        match self {
-            Self::Role(approval) => approval.decision_generation,
-            Self::Join(approval) => approval.decision_generation,
-        }
-    }
-
-    fn expires_at_ms(&self) -> u64 {
-        match self {
-            Self::Role(approval) => approval.expires_at_ms,
-            Self::Join(approval) => approval.expires_at_ms,
-        }
-    }
-}
 
 #[derive(Default)]
 struct Retry {
@@ -299,11 +269,6 @@ impl State {
                     id == approval.id() && *generation == approval.decision_generation()
                 })
         });
-        approvals.sort_unstable_by(|a, b| {
-            a.expires_at_ms()
-                .cmp(&b.expires_at_ms())
-                .then_with(|| a.id().0.cmp(&b.id().0))
-        });
         if self.approvals.first() != approvals.first() {
             self.reset_view();
         }
@@ -395,25 +360,7 @@ impl State {
 
     pub(super) fn decision(&self, approve: bool) -> Option<RoleRequest> {
         let prompt = self.prompt().filter(|_| self.presented)?;
-        Some(match prompt {
-            Prompt::Role(approval) => RoleRequest::Decide {
-                request_id: approval.id.clone(),
-                decision_generation: approval.decision_generation,
-                requester: approval.requester.clone(),
-                expected_holder: approval
-                    .prior_holder
-                    .as_ref()
-                    .map(|holder| holder.id.clone()),
-                approve,
-            },
-            Prompt::Join(approval) => RoleRequest::DecideJoin {
-                request_id: approval.id.clone(),
-                decision_generation: approval.decision_generation,
-                requester: approval.requester.clone(),
-                channel_id: approval.channel_id.clone(),
-                approve,
-            },
-        })
+        Some(prompt.decision(approve))
     }
 
     pub(super) fn decision_started(&mut self, approve: bool) {
@@ -574,11 +521,7 @@ impl App {
                     join_approvals,
                     ..
                 }) => {
-                    let prompts = approvals
-                        .into_iter()
-                        .map(Prompt::Role)
-                        .chain(join_approvals.into_iter().map(Prompt::Join))
-                        .collect();
+                    let prompts = Prompt::from_snapshot(approvals, join_approvals);
                     self.roles.apply_snapshot(revision, prompts);
                 }
                 result if self.roles.snapshot_failed() => {
@@ -862,7 +805,7 @@ mod tests {
     use bkpr_protocol::channels::{
         ChannelId, ChannelMentionBinding, Participant, ParticipantId, ParticipantKind,
     };
-    use bkpr_protocol::roles::{RoleGrant, RoleGrantId, RoleOrigin};
+    use bkpr_protocol::roles::{JoinApproval, RoleGrant, RoleGrantId, RoleOrigin};
 
     fn binding(id: &str) -> ChannelMentionBinding {
         ChannelMentionBinding {

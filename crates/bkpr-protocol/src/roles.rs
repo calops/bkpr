@@ -150,6 +150,95 @@ pub struct JoinApproval {
     pub expires_at_ms: u64,
 }
 
+/// One exact pending question assigned to a registered attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Approval {
+    /// Grant or replace a workspace role.
+    Role(RoleApproval),
+    /// Add a session to a channel.
+    Join(JoinApproval),
+}
+
+impl Approval {
+    /// Unique request identity across both kinds of approval.
+    pub fn id(&self) -> &RoleRequestId {
+        match self {
+            Self::Role(prompt) => &prompt.id,
+            Self::Join(prompt) => &prompt.id,
+        }
+    }
+
+    /// The exact launch and conversation binding displayed for this request.
+    pub fn requester(&self) -> &ChannelMentionBinding {
+        match self {
+            Self::Role(prompt) => &prompt.requester,
+            Self::Join(prompt) => &prompt.requester,
+        }
+    }
+
+    /// Owning workspace of the request.
+    pub fn workspace_id(&self) -> &str {
+        match self {
+            Self::Role(prompt) => &prompt.workspace_id,
+            Self::Join(prompt) => &prompt.workspace_id,
+        }
+    }
+
+    /// Display deadline in Unix milliseconds. The backend enforces expiry.
+    pub fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::Role(prompt) => prompt.expires_at_ms,
+            Self::Join(prompt) => prompt.expires_at_ms,
+        }
+    }
+
+    /// Generation required for a decision on this displayed prompt.
+    pub fn decision_generation(&self) -> u64 {
+        match self {
+            Self::Role(prompt) => prompt.decision_generation,
+            Self::Join(prompt) => prompt.decision_generation,
+        }
+    }
+
+    /// Combine the two snapshot lists in deadline order, breaking ties by request ID.
+    pub fn from_snapshot(roles: Vec<RoleApproval>, joins: Vec<JoinApproval>) -> Vec<Self> {
+        let mut prompts: Vec<_> = roles
+            .into_iter()
+            .map(Self::Role)
+            .chain(joins.into_iter().map(Self::Join))
+            .collect();
+        prompts.sort_unstable_by(|a, b| {
+            a.expires_at_ms()
+                .cmp(&b.expires_at_ms())
+                .then_with(|| a.id().0.cmp(&b.id().0))
+        });
+        prompts
+    }
+
+    /// Build a decision bound to the displayed requester, generation and prior holder or channel.
+    pub fn decision(&self, approve: bool) -> RoleRequest {
+        match self {
+            Self::Role(approval) => RoleRequest::Decide {
+                request_id: approval.id.clone(),
+                decision_generation: approval.decision_generation,
+                requester: approval.requester.clone(),
+                expected_holder: approval
+                    .prior_holder
+                    .as_ref()
+                    .map(|holder| holder.id.clone()),
+                approve,
+            },
+            Self::Join(approval) => RoleRequest::DecideJoin {
+                request_id: approval.id.clone(),
+                decision_generation: approval.decision_generation,
+                requester: approval.requester.clone(),
+                channel_id: approval.channel_id.clone(),
+                approve,
+            },
+        }
+    }
+}
+
 /// Registered-session user operations. Agent tools cannot dispatch these operations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]

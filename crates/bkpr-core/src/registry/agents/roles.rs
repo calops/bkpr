@@ -3,9 +3,9 @@ use super::*;
 use crate::registry::sessions::ClientLease;
 use bkpr_protocol::channels::{ChannelId, ChannelMentionBinding, Participant, ParticipantId};
 use bkpr_protocol::roles::{
-    APPROVAL_TIMEOUT_MS, JoinApproval, JoinWake, JoinWakeChange, RoleApproval, RoleEvent,
-    RoleEventKind, RoleGrant, RoleGrantId, RoleOrigin, RoleRequest, RoleRequestId, RoleResponse,
-    RoleWake, RoleWakeChange, WorkspaceRole,
+    APPROVAL_TIMEOUT_MS, Approval as Prompt, JoinApproval, JoinWake, JoinWakeChange, RoleApproval,
+    RoleEvent, RoleEventKind, RoleGrant, RoleGrantId, RoleOrigin, RoleRequest, RoleRequestId,
+    RoleResponse, RoleWake, RoleWakeChange, WorkspaceRole,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,56 +73,6 @@ impl Subject {
 /// Requesting launch and what it asked for.
 type RequestKey = (String, Subject);
 
-#[derive(Clone)]
-enum Prompt {
-    Role(RoleApproval),
-    Join(JoinApproval),
-}
-
-impl Prompt {
-    fn id(&self) -> &RoleRequestId {
-        match self {
-            Self::Role(prompt) => &prompt.id,
-            Self::Join(prompt) => &prompt.id,
-        }
-    }
-
-    fn requester(&self) -> &ChannelMentionBinding {
-        match self {
-            Self::Role(prompt) => &prompt.requester,
-            Self::Join(prompt) => &prompt.requester,
-        }
-    }
-
-    fn workspace_id(&self) -> &str {
-        match self {
-            Self::Role(prompt) => &prompt.workspace_id,
-            Self::Join(prompt) => &prompt.workspace_id,
-        }
-    }
-
-    fn expires_at_ms(&self) -> u64 {
-        match self {
-            Self::Role(prompt) => prompt.expires_at_ms,
-            Self::Join(prompt) => prompt.expires_at_ms,
-        }
-    }
-
-    fn decision_generation(&self) -> u64 {
-        match self {
-            Self::Role(prompt) => prompt.decision_generation,
-            Self::Join(prompt) => prompt.decision_generation,
-        }
-    }
-
-    fn decision_generation_mut(&mut self) -> &mut u64 {
-        match self {
-            Self::Role(prompt) => &mut prompt.decision_generation,
-            Self::Join(prompt) => &mut prompt.decision_generation,
-        }
-    }
-}
-
 struct Pending {
     prompt: Prompt,
     deadline: Instant,
@@ -144,7 +94,10 @@ impl Pending {
     }
 
     fn advance_decision_generation(&mut self) {
-        let generation = self.prompt.decision_generation_mut();
+        let generation = match &mut self.prompt {
+            Prompt::Role(prompt) => &mut prompt.decision_generation,
+            Prompt::Join(prompt) => &mut prompt.decision_generation,
+        };
         *generation = generation
             .checked_add(1)
             .expect("role decision generation exhausted");
