@@ -1769,7 +1769,8 @@ Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
 and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
 Inviting a session whose join request is still open answers that request and
-wakes it.
+wakes it. So does saving a member list that includes the session, or making the
+channel workspace-wide.
 
 **Posted files.** Attach inserts an inline `[Image N]` or `[File N]` at the
 caret. Arrow keys move over it; deleting it removes the pending file. The
@@ -2921,6 +2922,7 @@ produces a `Membership` change and invalidates the roster without replacing
 other members. Workspace-wide channels, direct threads and role tenure threads
 do not accept invites. Inviting a session whose join request is still open
 answers that request and wakes it. Otherwise an invite doesn't wake the agent.
+A `SetMembership` that lets such a session in does the same.
 
 Direct threads are read-only for the session user. Their agent participants
 post with the same channel tools as for ordinary channels.
@@ -3118,7 +3120,9 @@ The receipt has one of three states:
 
 A request expires after two minutes, without a wake. A session can have four
 join requests open at once. Requests and refusals are kept in memory only, so a
-daemon restart drops them.
+daemon restart drops them. The daemon keeps at most 256 of them and never drops
+a standing refusal for a new request. When they fill the list, new requests fail
+until a session with refusals ends or changes conversation.
 
 The user's answer sends a `join_wake` with `workspace_id`, `channel_id` and
 `change`, either `joined` or `refused`. The wake doesn't prove current access:

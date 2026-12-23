@@ -1367,6 +1367,11 @@ impl Store {
         ))
     }
 
+    /// Whether the channel's current membership covers this participant of its workspace.
+    pub(crate) fn is_member(&self, id: &ChannelId, participant: &ParticipantId) -> Result<bool> {
+        Ok(self.stored_channel(id)?.workspace_wide || self.explicit_member(id, participant)?)
+    }
+
     /// The channel, if an agent of `workspace` may ask to join it. Every other case is
     /// the same access loss, so an answer never tells which private channels exist.
     fn joinable(&self, id: &ChannelId, workspace: &str) -> Result<StoredChannel> {

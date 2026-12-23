@@ -104,6 +104,10 @@ fn explicit_members(registry: &Registry, id: &ChannelId) -> Vec<ParticipantId> {
     members
 }
 
+fn channels_db(root: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(root.join("state/channels.sqlite3")).unwrap()
+}
+
 fn invite(registry: &Registry, id: &ChannelId, launch: &Launch) {
     channel(
         registry,
@@ -2000,12 +2004,93 @@ fn inviting_a_waiting_session_settles_its_request() {
     let sent = Instant::now();
     registry.maintain_roles_at(sent + timeout);
     assert!(join_prompts(&registry, &client).is_empty());
-    registry.settle_join_request(&racing, &binding(&second), sent + timeout);
+    let settle = |sent| {
+        registry
+            .inner
+            .channels
+            .with_channel_store(&|| false, |store| {
+                registry.settle_admitted_joins(store, &racing, sent);
+                Ok(())
+            })
+            .unwrap();
+    };
+    settle(sent);
     assert!(subscribe(&registry, &second, &receiver).is_null());
-    registry.settle_join_request(&racing, &binding(&second), sent);
+    channels_db(root.path())
+        .execute(
+            "INSERT INTO members VALUES(?1,?2,?3)",
+            rusqlite::params![
+                racing.as_ref(),
+                binding(&second).participant_id.as_ref(),
+                registry.snapshot().unwrap().workspaces[0].id
+            ],
+        )
+        .unwrap();
+    settle(sent + timeout);
+    assert!(subscribe(&registry, &second, &receiver).is_null());
+    settle(sent);
     assert_eq!(
         take_join_wake(&registry, &second, &receiver)["change"],
         "joined"
+    );
+}
+
+#[test]
+fn a_membership_change_settles_requests_of_the_sessions_it_admits() {
+    let root = private_root();
+    let (registry, _server, first, second) = open_channel_pair(root.path());
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let receiver = receiver(&registry, &second);
+    let set = |id: &ChannelId, membership, members| {
+        channel(
+            &registry,
+            None,
+            ChannelRequest::SetMembership {
+                channel_id: id.clone(),
+                membership,
+                members,
+            },
+        )
+        .unwrap();
+    };
+    let member = binding(&second).participant_id;
+    let private = private_channel(&registry, "private", &[]);
+    for (membership, members) in [
+        (MembershipMode::WorkspaceWide, vec![]),
+        (MembershipMode::Explicit, vec![member]),
+    ] {
+        assert_eq!(
+            agent(&registry, &second, join(&private))["state"],
+            "pending"
+        );
+        let prompt = join_prompts(&registry, &client).pop().unwrap();
+        set(
+            &private,
+            MembershipMode::Explicit,
+            vec![binding(&first).participant_id],
+        );
+        assert_eq!(
+            join_prompts(&registry, &client),
+            std::slice::from_ref(&prompt)
+        );
+        assert!(subscribe(&registry, &second, &receiver).is_null());
+
+        set(&private, membership, members.clone());
+        assert!(join_prompts(&registry, &client).is_empty());
+        for approve in [false, true] {
+            assert!(user(&registry, &client, answer(&prompt, approve)).is_err());
+        }
+        assert_eq!(
+            take_join_wake(&registry, &second, &receiver)["change"],
+            "joined"
+        );
+        assert_eq!(explicit_members(&registry, &private), members);
+        set(&private, MembershipMode::Explicit, vec![]);
+    }
+    assert_eq!(
+        agent(&registry, &second, join(&private))["state"],
+        "pending"
     );
 }
 
@@ -2093,8 +2178,7 @@ fn failed_join_keeps_the_request_open() {
     activity(&registry, &client, true);
     agent(&registry, &second, join(&private));
     let prompt = join_prompts(&registry, &client).pop().unwrap();
-    rusqlite::Connection::open(root.path().join("state/channels.sqlite3"))
-        .unwrap()
+    channels_db(root.path())
         .execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?3)
              INSERT INTO members SELECT ?1,'filler-'||i,?2 FROM n",

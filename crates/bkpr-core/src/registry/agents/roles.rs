@@ -108,6 +108,16 @@ impl Pending {
         self.state == RequestState::Pending && (self.deciding || clock < self.deadline)
     }
 
+    /// Without an answer, and not yet expired at `clock`.
+    fn unanswered_at(&self, clock: Instant) -> bool {
+        clock < self.deadline
+            && match self.state {
+                RequestState::Pending => !self.deciding,
+                RequestState::Expired => true,
+                _ => false,
+            }
+    }
+
     /// A refusal that still answers repeated join requests from the same binding.
     fn is_refusal(&self) -> bool {
         self.state == RequestState::Denied && matches!(self.prompt, Prompt::Join(_))
@@ -195,12 +205,14 @@ impl Approvals {
     }
 
     /// Drop the oldest spent receipt of this kind if a new key would pass its bound.
-    fn make_room(&mut self, key: &RequestKey, clock: Instant) {
+    /// False if every receipt still has to answer for its request.
+    #[must_use]
+    fn make_room(&mut self, key: &RequestKey, clock: Instant) -> bool {
         let same_kind = |other: &RequestKey| other.1.same_kind(&key.1);
         if self.requests.contains_key(key)
             || self.requests.keys().filter(|key| same_kind(key)).count() < MAX_RECEIPTS
         {
-            return;
+            return true;
         }
         let spent = self
             .requests
@@ -208,24 +220,7 @@ impl Approvals {
             .filter(|(key, r)| same_kind(key) && !r.is_open(clock) && !r.is_refusal())
             .min_by_key(|(_, r)| r.deadline)
             .map(|(key, _)| key.clone());
-        if let Some(spent) = spent {
-            self.requests.remove(&spent);
-        }
-    }
-
-    /// The unanswered request that an invitation received at `sent` settles.
-    fn invited(
-        &mut self,
-        key: &RequestKey,
-        target: &ChannelMentionBinding,
-        sent: Instant,
-    ) -> Option<&mut Pending> {
-        self.requests.get_mut(key).filter(|r| {
-            r.prompt.requester() == target
-                && sent < r.deadline
-                && (r.state == RequestState::Expired
-                    || r.state == RequestState::Pending && !r.deciding)
-        })
+        spent.is_some_and(|spent| self.requests.remove(&spent).is_some())
     }
 }
 
@@ -894,41 +889,62 @@ impl Registry {
         self.approvals_changed();
     }
 
-    /// Settle a join request that was open when the user added its session directly at `sent`.
-    pub(in crate::registry) fn settle_join_request(
+    /// Settle the join requests for `channel` whose sessions a membership change let in. The
+    /// change arrived at `sent`; a request that expired since then still gets its answer.
+    /// Runs under the channel writer that committed it, so no other change can intervene.
+    pub(in crate::registry) fn settle_admitted_joins(
         &self,
+        store: &crate::channels::Store,
         channel: &ChannelId,
-        target: &ChannelMentionBinding,
         sent: Instant,
     ) {
         let approvals = &self.inner.roles.approvals;
-        let key = (target.launch_id.clone(), Subject::Join(channel.clone()));
-        let Some(workspace) = approvals
+        let subject = Subject::Join(channel.clone());
+        let waiting: Vec<_> = approvals
             .lock()
             .unwrap()
-            .invited(&key, target, sent)
-            .map(|r| r.prompt.workspace_id().to_owned())
-        else {
-            return;
-        };
-        let Ok(binding) = self.fence_user_mentions(&workspace, std::slice::from_ref(target)) else {
-            return;
-        };
-        {
-            let mut approvals = approvals.lock().unwrap();
-            let Some(pending) = approvals.invited(&key, target, sent) else {
-                return;
+            .requests
+            .iter()
+            .filter(|(key, r)| key.1 == subject && r.unanswered_at(sent))
+            .map(|(key, r)| {
+                let prompt = &r.prompt;
+                (
+                    key.clone(),
+                    prompt.workspace_id().to_owned(),
+                    prompt.requester().clone(),
+                )
+            })
+            .collect();
+        let mut settled = false;
+        for (key, workspace, target) in waiting {
+            if !store
+                .is_member(channel, &target.participant_id)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(_binding) = self.fence_user_mentions(&workspace, std::slice::from_ref(&target))
+            else {
+                continue;
             };
-            pending.state = RequestState::Approved;
+            approvals
+                .lock()
+                .unwrap()
+                .requests
+                .get_mut(&key)
+                .expect("the channel writer admits join requests")
+                .state = RequestState::Approved;
+            self.queue_join_wake(
+                &target.launch_id,
+                workspace,
+                channel.clone(),
+                JoinWakeChange::Joined,
+            );
+            settled = true;
         }
-        self.queue_join_wake(
-            &target.launch_id,
-            workspace,
-            channel.clone(),
-            JoinWakeChange::Joined,
-        );
-        drop(binding);
-        self.approvals_changed();
+        if settled {
+            self.approvals_changed();
+        }
     }
 
     fn require_role_client(
@@ -1177,7 +1193,10 @@ impl Registry {
             open().count() < MAX_PENDING,
             "too many open requests; try again later"
         );
-        approvals.make_room(&key, clock);
+        ensure!(
+            approvals.make_room(&key, clock),
+            "too many refused join requests are on record; try again after another session ends"
+        );
         self.select_role_recipient(&mut approvals);
         let pending = Pending {
             prompt: prompt(
@@ -1498,9 +1517,9 @@ mod tests {
                 .insert(join(n), receipt(&join(n), state, deadline));
         }
 
-        approvals.make_room(&join(1), clock);
+        assert!(approvals.make_room(&join(1), clock));
         assert_eq!(approvals.requests.len(), MAX_RECEIPTS + 1);
-        approvals.make_room(&join(MAX_RECEIPTS), clock);
+        assert!(approvals.make_room(&join(MAX_RECEIPTS), clock));
         assert_eq!(approvals.requests.len(), MAX_RECEIPTS);
         assert!(!approvals.requests.contains_key(&join(1)));
         assert!(approvals.requests.contains_key(&join(0)));
@@ -1514,7 +1533,14 @@ mod tests {
             refused.clone(),
             receipt(&refused, RequestState::Denied, start),
         );
-        approvals.make_room(&join(MAX_RECEIPTS + 1), clock);
+        let next = join(MAX_RECEIPTS + 1);
+        assert!(!approvals.make_room(&next, clock));
         assert_eq!(approvals.requests.len(), MAX_RECEIPTS + 1);
+        assert!(approvals.make_room(&refused, clock));
+        assert!(approvals.make_room(&("launch-other".into(), Subject::Role), clock));
+
+        approvals.requests.get_mut(&refused).unwrap().state = RequestState::Retired;
+        assert!(approvals.make_room(&next, clock));
+        assert!(!approvals.requests.contains_key(&refused));
     }
 }

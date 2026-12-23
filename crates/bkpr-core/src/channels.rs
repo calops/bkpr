@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use store::Store;
 pub(crate) use store::catalog::CatalogRead;
 pub use store::files::{FileAccess, FileUpload, FileUploadStart, FileUploadStatus};
 mod artifacts;
@@ -445,6 +446,7 @@ impl ChannelEngine {
         .map(|(response, _)| response)
     }
 
+    #[cfg(test)]
     pub(crate) fn request_routed(
         &self,
         request: ChannelRequest,
@@ -452,6 +454,20 @@ impl ChannelEngine {
         workspace_open: impl Fn(&str) -> bool,
         cancelled: impl Fn() -> bool,
         routes: ChannelRoutes<'_>,
+    ) -> Result<(ChannelResponse, bool)> {
+        self.request_observed(request, admit, workspace_open, cancelled, routes, |_, _| {})
+    }
+
+    /// Like `request_routed`, but call `members_changed` under the channel writer once a
+    /// change to a channel's members or membership mode has committed.
+    pub(crate) fn request_observed(
+        &self,
+        request: ChannelRequest,
+        admit: impl Fn(&str, RosterScope<'_>) -> Result<ChannelAuthority>,
+        workspace_open: impl Fn(&str) -> bool,
+        cancelled: impl Fn() -> bool,
+        routes: ChannelRoutes<'_>,
+        members_changed: impl FnOnce(&Store, &ChannelId),
     ) -> Result<(ChannelResponse, bool)> {
         request.validate()?;
         if let ChannelRequest::Subscribe {
@@ -587,6 +603,11 @@ impl ChannelEngine {
         } else {
             with_store_admission(Instant::now() + STORE_WAIT)?
         };
+        let membership = match &request {
+            ChannelRequest::SetMembership { channel_id, .. }
+            | ChannelRequest::InviteUser { channel_id, .. } => Some(channel_id.clone()),
+            _ => None,
+        };
         writer.run(&workspace_open, |store| {
             let (response, changed) = store.request(
                 request,
@@ -600,6 +621,9 @@ impl ChannelEngine {
             )?;
             if changed {
                 self.invalidate();
+                if let Some(channel) = &membership {
+                    members_changed(store, channel);
+                }
             }
             if changed
                 && matches!(

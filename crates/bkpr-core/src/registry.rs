@@ -1384,13 +1384,8 @@ impl Registry {
             ChannelRequest::Post { post, .. } if post.acknowledge_reply => caller,
             _ => None,
         };
-        let invited = match &request {
-            ChannelRequest::InviteUser { channel_id, target } => {
-                Some((channel_id.clone(), target.clone(), Instant::now()))
-            }
-            _ => None,
-        };
-        let (response, changed) = self.inner.channels.request_routed(
+        let sent = Instant::now();
+        let (response, changed) = self.inner.channels.request_observed(
             request,
             admit,
             workspace_open,
@@ -1410,12 +1405,10 @@ impl Registry {
                     Ok(guard)
                 },
             },
+            |store, channel| self.settle_admitted_joins(store, channel, sent),
         )?;
         if changed && roster_mutation {
             self.role_roster_changed();
-        }
-        if let Some((channel_id, target, sent)) = invited {
-            self.settle_join_request(&channel_id, &target, sent);
         }
         Ok(Payload::Channels(response))
     }
