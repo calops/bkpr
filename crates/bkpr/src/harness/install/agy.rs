@@ -33,7 +33,7 @@ fn definition_at(paths: &Paths, file: PathBuf) -> Result<Definition> {
         manifest
     ]);
     let mut blockers = Vec::new();
-    if let Some(bytes) = read_native(&file)? {
+    if let Some(bytes) = read_native(&file)?.filter(|bytes| !bytes.is_empty()) {
         let config: Value = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("invalid native Antigravity JSON configuration"))?;
         let object = config
