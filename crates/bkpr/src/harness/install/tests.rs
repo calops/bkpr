@@ -350,6 +350,23 @@ fn foreign_registration_and_modified_owned_hooks_are_never_replaced() -> Result<
     Ok(())
 }
 
+#[test]
+fn agy_installs_over_the_empty_file_its_first_start_leaves() -> Result<()> {
+    let (_root, paths) = fixture()?;
+    let config = paths.home.join(".gemini/config/mcp_config.json");
+    directory(config.parent().unwrap(), true)?;
+    fs::write(&config, "")?;
+    apply(&paths, &agy::definition(&paths)?, &[], Mode::Install)?;
+    let value: Value = serde_json::from_slice(&fs::read(&config)?)?;
+    assert_eq!(
+        value["mcpServers"]["bkpr"]["command"].as_str(),
+        Some("/fixture/bkpr-a")
+    );
+    fs::write(&config, "{")?;
+    assert!(agy::definition(&paths).is_err());
+    Ok(())
+}
+
 fn two_documents(paths: &Paths, suffix: &str) -> Result<Definition> {
     let mut definition = agy::definition(paths)?;
     definition.entries = vec![
