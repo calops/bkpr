@@ -4,6 +4,7 @@
 use crate::controller::SidebarTarget;
 use crate::metadata::{self, Paragraph, ProjectSpan};
 use crate::project_colors::{ProjectPalette, ProjectSlots};
+use crate::tree::{ChatCatalog, ChatLines, attention_posts};
 use bkpr_protocol::{CiRefreshTarget, PaneSnapshot, RegistrySnapshot, Size};
 use bkpr_tui_framework::button::State as ButtonState;
 use bkpr_tui_framework::overlay::Placement;
@@ -11,6 +12,7 @@ use bkpr_tui_framework::{
     ForegroundSpan, Rect, Role, RoleSpan, Theme, UiSurface,
     window::{self, PopupRim},
 };
+use std::sync::Arc;
 
 pub const SURFACE_ID: &str = "ui:tooltip";
 pub(crate) const TITLE: &str = " Details ";
@@ -246,17 +248,74 @@ pub fn build_content<'a>(
     Some(Content { rows })
 }
 
+/// Whether `target` is the chat pane of a workspace in `registry`.
+fn is_chat(registry: &RegistrySnapshot, target: &SidebarTarget) -> bool {
+    matches!(target, SidebarTarget::Pane { workspace, pane }
+        if registry
+            .chat_panes
+            .iter()
+            .any(|chat| chat.id == *pane && chat.workspace_id == *workspace))
+}
+
+/// Project the cached attention of one workspace's channels.
+fn chat_content(chat: Option<&ChatLines>, workspace: &str) -> Content {
+    let mut rows = vec![Paragraph::new(
+        format!("{} Chat", crate::controller::CHAT),
+        Role::Title,
+    )];
+    match chat.map(|chat| (&chat.catalog, chat.workspaces.get(workspace))) {
+        None | Some((ChatCatalog::Loading, _)) => {
+            rows.push(Paragraph::new("Loading channels…", Role::Muted));
+        }
+        Some((ChatCatalog::Unavailable(error), _)) => {
+            rows.push(Paragraph::new("Channels unavailable", Role::Error));
+            rows.push(Paragraph::new(error, Role::Muted));
+        }
+        Some((ChatCatalog::Ready, None)) => {
+            rows.push(Paragraph::new("No channels", Role::Muted));
+        }
+        Some((ChatCatalog::Ready, Some(line))) if line.channels.is_empty() => {
+            rows.push(Paragraph::new("Nothing needs attention", Role::Muted));
+        }
+        Some((ChatCatalog::Ready, Some(line))) => {
+            let channels = line.channels.len();
+            let posts = attention_posts(&line.channels);
+            if posts.is_some() && channels > 1 {
+                rows[0].right(format!("{channels} channels"), Role::Muted);
+            }
+            let summary = match (posts, channels) {
+                (Some(1), _) => "1 post needs attention".to_owned(),
+                (Some(posts), _) => format!("{posts} posts need attention"),
+                (None, 1) => "1 channel needs attention".to_owned(),
+                (None, _) => format!("{channels} channels need attention"),
+            };
+            rows.push(Paragraph::new(summary, Role::Warning));
+            rows.push(Paragraph::new("", Role::Panel));
+            rows.extend(line.channels.iter().map(|channel| {
+                let mut row = Paragraph::new(&channel.name, Role::Panel);
+                match channel.posts {
+                    Some(posts) => row.right(posts.to_string(), Role::Warning),
+                    None => row.right("uncounted", Role::Muted),
+                }
+                row
+            }));
+        }
+    }
+    Content { rows }
+}
+
 struct Source<'a> {
     owner: crate::tree::Owner,
     registry: &'a RegistrySnapshot,
     projects: &'a ProjectSlots,
 }
 
-#[derive(Clone, PartialEq, Eq)]
 struct ContentKey {
     owner: crate::tree::Owner,
     target: Option<SidebarTarget>,
     group: Option<crate::controller::SessionGroup>,
+    /// The catalog revision behind a chat pane's rows, compared by allocation.
+    chat: Option<Arc<ChatLines>>,
     registry_revision: u64,
     snapshots: Vec<(String, Option<SnapshotKey>)>,
 }
@@ -429,6 +488,32 @@ impl Popover {
             return None;
         };
         match &target.node {
+            crate::tree::Node::Native(native) if is_chat(&session.registry, native) => {
+                let chat = tree.chat_lines(target.owner);
+                let current = self
+                    .content_key
+                    .as_ref()
+                    .filter(|key| key.owner == target.owner && key.target.as_ref() == Some(native));
+                let same_target = current.is_some();
+                let unchanged = current
+                    .is_some_and(|key| key.chat.as_ref().map(Arc::as_ptr) == chat.map(Arc::as_ptr));
+                if !unchanged {
+                    if !same_target {
+                        self.scroll = 0;
+                    }
+                    self.content = Some(chat_content(chat.map(Arc::as_ref), native.workspace()));
+                    self.content_key = Some(ContentKey {
+                        owner: target.owner,
+                        target: Some(native.clone()),
+                        group: None,
+                        chat: chat.cloned(),
+                        registry_revision: session.registry.revision,
+                        snapshots: Vec::new(),
+                    });
+                    self.paint_key = None;
+                }
+                self.layout(anchor_row, sidebar_width, screen)
+            }
             crate::tree::Node::Native(native) => self.paint_owned(
                 Source {
                     owner: target.owner,
@@ -473,6 +558,7 @@ impl Popover {
                         owner: target.owner,
                         target: None,
                         group: Some(session.group.clone()),
+                        chat: None,
                         registry_revision: session.registry.revision,
                         snapshots: Vec::new(),
                     });
@@ -557,6 +643,7 @@ impl Popover {
                 owner,
                 target: Some(target.clone()),
                 group: None,
+                chat: None,
                 registry_revision: registry.revision,
                 snapshots,
             });
@@ -1140,6 +1227,183 @@ mod tests {
                 .unwrap();
             assert!(!popup.projects.is_empty());
             assert!(popup.projects.iter().all(|span| span.slot == Some(1)));
+        }
+    }
+    #[test]
+    fn a_chat_row_lists_only_its_own_workspace_attention() {
+        use crate::controller::{Controller, SessionGroup, SessionStatus};
+        use crate::tree::{
+            ChannelAttention, ChatCatalog, ChatLine, ChatLines, Node, Owner, Session, Target, Tree,
+        };
+        use std::sync::Arc;
+        let owner = |slot| Owner {
+            slot,
+            generation: 1,
+        };
+        let mut registry = registry();
+        registry.chat_panes.push(bkpr_protocol::ChatPaneInfo {
+            id: "chat".into(),
+            workspace_id: "work".into(),
+            window_id: "one".into(),
+        });
+        let state = Controller::new(&registry);
+        let registry = Arc::new(registry);
+        let session = |owner| {
+            Arc::new(Session {
+                owner,
+                can_stop: true,
+                project_host: Default::default(),
+                group: SessionGroup {
+                    name: "Session".into(),
+                    host: None,
+                    status: SessionStatus::Online,
+                    detail: String::new(),
+                },
+                registry: Arc::clone(&registry),
+                rows: state.sidebar.rows.clone().into(),
+                workspace: None,
+                window: None,
+                focused: None,
+                snapshots: Default::default(),
+                statuses: Default::default(),
+                history: Default::default(),
+            })
+        };
+        let mut tree = Tree::new();
+        tree.reconcile(vec![session(owner(0)), session(owner(1))], owner(0));
+        let screen = Size {
+            cols: 120,
+            rows: 40,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let target = |workspace: &str, pane: &str| Target {
+            owner: owner(0),
+            node: Node::Native(SidebarTarget::Pane {
+                workspace: workspace.into(),
+                pane: pane.into(),
+            }),
+        };
+        let chat = target("work", "chat");
+        let mut popup = Popover::new(screen);
+        fn body(popup: &Popover, outer: Rect) -> Vec<String> {
+            let body = popup.body_rect().unwrap();
+            popup.surface.frame.rows[usize::from(body.y - outer.y)..][..usize::from(body.height)]
+                .iter()
+                .map(|row| {
+                    row.cells[usize::from(body.x - outer.x)..][..usize::from(body.width)]
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect()
+        }
+        let paint = |popup: &mut Popover, tree: &Tree, sidebar, screen| {
+            let outer = popup
+                .paint_tree(tree, Some(&chat), 3, sidebar, screen)
+                .expect("the chat row has a popup");
+            body(popup, outer)
+        };
+        let lines = |channels: &[(&str, u32)]| ChatLines {
+            catalog: ChatCatalog::Ready,
+            workspaces: [(
+                "work".to_owned(),
+                ChatLine {
+                    channels: channels
+                        .iter()
+                        .map(|(name, posts)| ChannelAttention {
+                            name: (*name).into(),
+                            posts: std::num::NonZeroU32::new(*posts),
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        };
+
+        assert_eq!(
+            paint(&mut popup, &tree, 24, screen)[1],
+            "Loading channels…",
+            "nothing arrived yet"
+        );
+        tree.set_chat_lines(owner(1), lines(&[("#foreign", 4)]));
+        assert_eq!(paint(&mut popup, &tree, 24, screen)[1], "Loading channels…");
+
+        tree.set_chat_lines(owner(0), lines(&[("#desk", 2), ("#review", 12)]));
+        let rows = paint(&mut popup, &tree, 24, screen);
+        assert!(rows[0].ends_with(" 2 channels"), "{rows:?}");
+        assert_eq!(rows[1], "14 posts need attention");
+        assert_eq!(rows[2], "");
+        assert!(rows[3].starts_with("#desk ") && rows[3].ends_with(" 2"));
+        assert!(rows[4].starts_with("#review ") && rows[4].ends_with(" 12"));
+        assert_eq!(rows[3].len(), rows[4].len(), "counts share a right edge");
+        let count = popup.roles.iter().rfind(|span| span.role == Role::Warning);
+        assert_eq!(count.unwrap().rect.width, 2);
+
+        // The same revision keeps its content; a new one replaces it.
+        let kept = popup.content.as_ref().unwrap().rows.as_ptr();
+        paint(&mut popup, &tree, 24, screen);
+        assert_eq!(popup.content.as_ref().unwrap().rows.as_ptr(), kept);
+
+        for (channels, summary, last) in [
+            (&[("#desk", 1)][..], "1 post needs attention", "1"),
+            (&[("#desk", 3)], "3 posts need attention", "3"),
+            (&[("#desk", 0)], "1 channel needs attention", "uncounted"),
+            (
+                &[("#desk", 3), ("#team", 0)],
+                "2 channels need attention",
+                "uncounted",
+            ),
+        ] {
+            tree.set_chat_lines(owner(0), lines(channels));
+            let rows = paint(&mut popup, &tree, 24, screen);
+            assert_eq!(rows[1], summary);
+            assert!(rows.last().unwrap().ends_with(last), "{rows:?}");
+        }
+
+        // A narrow card shortens the name and keeps the count.
+        tree.set_chat_lines(
+            owner(0),
+            lines(&[("#a-rather-long-channel-name", 12), ("#desk", 0)]),
+        );
+        let narrow = Size { cols: 48, ..screen };
+        let rows = paint(&mut popup, &tree, 24, narrow);
+        let long = rows.iter().find(|row| row.starts_with("#a-")).unwrap();
+        assert!(long.contains('…') && long.ends_with(" 12"), "{long}");
+        assert!(rows.iter().any(|row| row.ends_with("uncounted")));
+
+        tree.set_chat_lines(
+            owner(0),
+            ChatLines {
+                catalog: ChatCatalog::Ready,
+                ..Default::default()
+            },
+        );
+        assert_eq!(paint(&mut popup, &tree, 24, screen)[1], "No channels");
+        tree.set_chat_lines(owner(0), lines(&[]));
+        assert_eq!(
+            paint(&mut popup, &tree, 24, screen)[1],
+            "Nothing needs attention"
+        );
+        tree.set_chat_lines(
+            owner(0),
+            ChatLines {
+                catalog: ChatCatalog::Unavailable("stream closed".into()),
+                ..Default::default()
+            },
+        );
+        let rows = paint(&mut popup, &tree, 24, screen);
+        assert_eq!(rows[1..], ["Channels unavailable", "stream closed"]);
+
+        for stale in [target("other", "chat"), target("work", "closed-chat")] {
+            assert!(
+                popup
+                    .paint_tree(&tree, Some(&stale), 3, 24, screen)
+                    .is_none()
+            );
         }
     }
     #[test]

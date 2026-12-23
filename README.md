@@ -333,8 +333,9 @@ Mouse users can activate sidebar items, drag dividers and select terminal text.
 Hovering a sidebar pane row highlights the matching visible pane with a sidebar
 link bar and corner brackets on a secondary pane, without changing focus or
 input; a focused or zoomed pane keeps its own indicator, and a visible terminal
-pane's metadata popover still opens. Double-click a divider to balance its two
-sides.
+pane's metadata popover still opens. Hovering a chat row lists the channels that
+need your attention, without opening the chat or marking anything as read.
+Double-click a divider to balance its two sides.
 Mouse-aware applications retain their own gestures; host terminals may reserve
 selection shortcuts.
 See [copy and selection](docs/reference.md#selection-and-copy).

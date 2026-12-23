@@ -8,6 +8,7 @@ use bkpr_tui_framework::{
     tree_guides::{FocusEdge, Prefix},
 };
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,6 +110,41 @@ pub(crate) struct ChatLine {
     pub channel: String,
     /// Unread attention, when there is any.
     pub attention: Option<String>,
+    /// The channels behind `attention`, in channel order.
+    pub channels: Vec<ChannelAttention>,
+}
+
+/// One channel with unread posts that need the user's attention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChannelAttention {
+    pub name: String,
+    /// `None` when an older daemon reported attention without its count.
+    pub posts: Option<NonZeroU32>,
+}
+
+/// The posts that need attention across `channels`, unless one is uncounted.
+pub(crate) fn attention_posts(channels: &[ChannelAttention]) -> Option<u64> {
+    channels
+        .iter()
+        .map(|channel| channel.posts.map(|posts| u64::from(posts.get())))
+        .sum()
+}
+
+/// Whether one session's channel catalog can be trusted to be complete.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ChatCatalog {
+    #[default]
+    Loading,
+    Ready,
+    /// The reason the catalog stopped updating.
+    Unavailable(String),
+}
+
+/// One revision of a session's chat lines, by workspace.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChatLines {
+    pub catalog: ChatCatalog,
+    pub workspaces: HashMap<String, ChatLine>,
 }
 
 #[derive(Default)]
@@ -116,7 +152,7 @@ pub(crate) struct Tree {
     navigation: Navigation<Target, TreeRow>,
     sessions: Vec<Arc<Session>>,
     collapsed: HashSet<Target>,
-    chat_lines: HashMap<Owner, HashMap<String, ChatLine>>,
+    chat_lines: HashMap<Owner, Arc<ChatLines>>,
     projects: ProjectColors,
     pane_rows: HashMap<Owner, HashMap<String, usize>>,
     session_roots: bool,
@@ -140,19 +176,26 @@ impl Tree {
         self.sessions.iter().find(|session| session.owner == owner)
     }
     /// Replace the chat lines of every workspace in one session.
-    pub fn set_chat_lines(&mut self, owner: Owner, lines: HashMap<String, ChatLine>) {
-        if lines.is_empty() {
-            self.chat_lines.remove(&owner);
-        } else {
-            self.chat_lines.insert(owner, lines);
-        }
+    pub fn set_chat_lines(&mut self, owner: Owner, lines: ChatLines) {
+        self.chat_lines.insert(owner, Arc::new(lines));
+    }
+    /// Forget the chat lines of a retired session.
+    pub fn clear_chat_lines(&mut self, owner: Owner) {
+        self.chat_lines.remove(&owner);
+    }
+    /// The current chat lines of one session. A new revision is a new allocation.
+    pub fn chat_lines(&self, owner: Owner) -> Option<&Arc<ChatLines>> {
+        self.chat_lines.get(&owner)
     }
     /// The chat line of the workspace that `row` belongs to.
     pub fn chat_line(&self, row: &TreeRow) -> Option<&ChatLine> {
         let Node::Native(target) = &row.target.as_ref()?.node else {
             return None;
         };
-        self.chat_lines.get(&row.owner)?.get(target.workspace())
+        self.chat_lines
+            .get(&row.owner)?
+            .workspaces
+            .get(target.workspace())
     }
 
     /// Whether `row` should report unread channels: the workspace's chat row, or

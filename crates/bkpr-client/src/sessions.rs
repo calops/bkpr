@@ -965,13 +965,13 @@ impl Coordinator {
             slot: index,
             generation: session.generation,
         });
-        self.tree.lock().unwrap().set_chat_lines(
-            crate::tree::Owner {
+        self.tree
+            .lock()
+            .unwrap()
+            .clear_chat_lines(crate::tree::Owner {
                 slot: index,
                 generation: session.generation,
-            },
-            HashMap::new(),
-        );
+            });
         session.notifications_attempted = false;
         let mut app = session.app.take();
         if let Some(app) = &mut app {
