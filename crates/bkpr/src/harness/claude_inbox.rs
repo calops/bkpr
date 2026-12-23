@@ -24,7 +24,7 @@ impl Drop for Lock {
         }
     }
 }
-fn directory() -> Result<PathBuf> {
+pub(super) fn directory() -> Result<PathBuf> {
     let path = PathBuf::from(
         std::env::var_os("BKPR_CLAUDE_INBOX_DIR").context("missing Claude inbox directory")?,
     );
@@ -105,7 +105,7 @@ fn save(file: &mut File, value: &Value) -> Result<()> {
     file.set_len(bytes.len() as u64)?;
     file.sync_data().context("persist Claude pointer state")
 }
-fn pointer_text(pointer: &Value) -> Result<String> {
+pub(super) fn pointer_text(pointer: &Value) -> Result<String> {
     let id = pointer["notification_id"]
         .as_str()
         .context("missing notification ID")?;
@@ -144,11 +144,19 @@ fn hook_in(
             Err(e) => return Err(e.into()),
         }
     }
-    let Some(mut file) = lock(&directory.join("state"))? else {
-        return Ok(());
+    let binding = matches!(event, "SessionStart" | "UserPromptSubmit");
+    // The waiter depends on this binding and only holds the lock briefly, so a
+    // collision must not lose it. A tool boundary can leave its pointer for later.
+    let mut file = if binding {
+        wait_lock(&directory.join("state"))?
+    } else {
+        let Some(file) = lock(&directory.join("state"))? else {
+            return Ok(());
+        };
+        file
     };
     let mut state = state(&mut file.0)?;
-    if event == "SessionStart" || event == "UserPromptSubmit" {
+    if binding {
         if state["session_id"] != session {
             state = json!({"session_id":session});
             save(&mut file.0, &state)?;
@@ -822,5 +830,36 @@ mod tests {
         let saved: Value = serde_json::from_slice(&fs::read(inbox.join("state")).unwrap()).unwrap();
         assert_eq!(saved["pointer"]["outcome"]["state"], "accepted");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_binding_hook_waits_for_the_state_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let held = wait_lock(&root.path().join("state")).unwrap();
+        let directory = root.path().to_owned();
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        let hook = std::thread::spawn(move || {
+            let capture = Capture {
+                grant: bkpr_protocol::CaptureGrant {
+                    launch_id: "launch-1".into(),
+                    token: "token-1".into(),
+                    pane_id: "pane-1".into(),
+                    kind: bkpr_protocol::HarnessKind::Claude,
+                },
+                program: PathBuf::from("/unused/bkpr"),
+                socket: directory.join("unused.sock"),
+                revoke_on_drop: false,
+                ended: std::sync::atomic::AtomicBool::new(false),
+            };
+            let value = json!({"hook_event_name":"SessionStart", "session_id":"one"});
+            let result = hook_in(&capture, &value, "one", &mut Vec::new(), &directory);
+            let _ = done.send(result);
+        });
+        assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(held);
+        result.recv().unwrap().unwrap();
+        hook.join().unwrap();
+        let mut file = wait_lock(&root.path().join("state")).unwrap();
+        assert_eq!(state(&mut file.0).unwrap()["session_id"], "one");
     }
 }

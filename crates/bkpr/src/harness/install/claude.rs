@@ -403,16 +403,18 @@ fn definition_at(
             }).collect::<Vec<_>>()
         }))?,
     )];
-    let plugin = super::super::claude::USAGE_PLUGIN;
-    files.extend(
-        super::super::claude::USAGE_FILES
-            .iter()
-            .map(|(name, bytes)| Asset::borrowed(&format!("{plugin}/{name}"), bytes)),
-    );
-    files.push(Asset::text(
-        &format!("{plugin}/hooks/register.js"),
-        super::super::claude::usage_entry(&paths.program)?,
-    ));
+    for native in super::super::claude::MODS {
+        files.extend(
+            native
+                .assets(&paths.program)?
+                .into_iter()
+                .map(|(name, bytes)| Asset {
+                    path: name.into(),
+                    bytes,
+                    executable: false,
+                }),
+        );
+    }
     let bundle = Bundle::new(paths, HarnessKind::Claude, files)?;
     Ok(Definition {
         kind: HarnessKind::Claude,
@@ -422,7 +424,7 @@ fn definition_at(
         removals: Vec::new(),
         blockers,
         notes: vec![
-            "Start a new managed Claude session to load the configured MCP, hooks and data-only usage mod; existing sessions are unchanged.".into(),
+            "Start a new managed Claude session to load the configured MCP, hooks and plugins; existing sessions are unchanged.".into(),
             "Installation does not grant tool approval or workspace trust. Update or uninstall removes unchanged allow rules owned by older Bkpr installs.".into(),
         ],
     })

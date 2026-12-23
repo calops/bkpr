@@ -151,7 +151,7 @@ blocked storage may leave pending records.
 | I06 — abbreviated IDs | Exact IDs required, bounded in-scope candidate hints; never auto-resolve/replay. |
 | I07 — retired ownership/history | Explicit retired/unowned errors, excluded from default inspection. Destructive history expiry deliberately not introduced. |
 | I08 — combined processed acks/batch hints | Explicit prior-read `ack_ids`; body-free batch and unread counts captured at durable claim creation. |
-| I09 — Claude idle wake appears as hook error | Concise truthful `asyncRewake` wording; native exit-2 wake mechanism intentionally retained rather than falsely reporting success. |
+| I09 — Claude idle wake appears as hook error | Concise truthful `asyncRewake` wording; native exit-2 wake mechanism intentionally retained rather than falsely reporting success. Since superseded by a native plugin prompt on Claude 2.1.336 and later. |
 | I10 — quiet delivery | Superseded by the mandatory-wake contract: direct sends have no delivery/wake choice; obsolete parameters are rejected. Historical quiet outcomes remain diagnostics only. |
 | I11 — repeated inbox bodies | Unread-only default; explicit revisiting and complete body expansion. |
 | I12 — timed-out claim blocks later wakes | Release expired claim slot; later distinct messages can wake without replaying old ambiguous effects. |

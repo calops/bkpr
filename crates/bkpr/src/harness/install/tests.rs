@@ -705,3 +705,32 @@ fn launch_only_omp_respects_profile_denylist_and_extension_disable() -> Result<(
     assert_eq!(fs::read_to_string(native)?, disabled);
     Ok(())
 }
+
+#[test]
+fn installed_hooks_keep_the_launch_state_directory() -> Result<()> {
+    let capture = super::super::Capture {
+        grant: bkpr_protocol::CaptureGrant {
+            launch_id: "launch".into(),
+            token: "token".into(),
+            pane_id: "pane".into(),
+            kind: HarnessKind::Claude,
+        },
+        program: PathBuf::from("/unused/bkpr"),
+        socket: PathBuf::from("/unused/socket"),
+        revoke_on_drop: false,
+        ended: std::sync::atomic::AtomicBool::new(false),
+    };
+    let command = hook_command(
+        Path::new("/bkpr"),
+        &capture,
+        Path::new("/private/launch/capture.json"),
+        "claude-wait",
+    )?;
+    let directory = command
+        .get_envs()
+        .find(|(name, _)| *name == "BKPR_CLAUDE_INBOX_DIR")
+        .and_then(|(_, value)| value);
+    assert_eq!(directory, Some("/private/launch".as_ref()));
+    assert!(command.get_args().eq(["capture", "claude-wait"]));
+    Ok(())
+}
