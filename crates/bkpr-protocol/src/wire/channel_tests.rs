@@ -41,6 +41,8 @@ fn summary() -> ChannelSummary {
             agent_wake: WakePolicy::AddressedOnly,
             attention_questions: true,
             attention_reports: false,
+            attention_notes: true,
+            agent_wake_coordinator: true,
         },
         last_sequence: 9,
         read_through: 4,
@@ -342,7 +344,7 @@ fn legacy_channel_requests_cannot_receive_or_replace_unknown_settings() {
         let mut budget = Budget::new(MAX_REQUEST);
         let inner = channels::write_request(&mut b, &request, &mut budget, 0).unwrap();
         // False omits the capability field, as in the pre-feature wrapper.
-        let wrapper = g::OperationChannels::create(&mut b, inner, false);
+        let wrapper = g::OperationChannels::create(&mut b, inner, false, false);
         let operation = g::Operation::create_operation_channels(&mut b, wrapper);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
         let decoded = decode_request(b.finish(root, None));
@@ -355,6 +357,61 @@ fn legacy_channel_requests_cannot_receive_or_replace_unknown_settings() {
             };
             assert_eq!(decoded, request);
         }
+    }
+}
+
+#[test]
+fn agent_post_defaults_reject_lossy_settings_writes_without_blocking_older_readers() {
+    let write = |settings| ChannelRequest::SetSettings {
+        channel_id: channel(),
+        settings,
+    };
+    let list = ChannelRequest::List {
+        workspace_id: "workspace".into(),
+        after: None,
+        limit: 1,
+    };
+    for (request, allowed) in [(list, true), (write(ChannelSettings::default()), false)] {
+        let mut b = Builder::new();
+        let mut budget = Budget::new(MAX_REQUEST);
+        let inner = channels::write_request(&mut b, &request, &mut budget, 0).unwrap();
+        // A client that knows Coordinator first but not the newer fields.
+        let wrapper = g::OperationChannels::create(&mut b, inner, true, false);
+        let operation = g::Operation::create_operation_channels(&mut b, wrapper);
+        let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
+        let decoded = decode_request(b.finish(root, None));
+        assert_eq!(decoded.is_ok(), allowed);
+        if let Err(error) = decoded {
+            assert!(error.to_string().starts_with("upgrade the Bkpr client"));
+        }
+    }
+
+    let mut codec = Codec::new();
+    for (settings, required) in [
+        (ChannelSettings::default(), 0),
+        (
+            ChannelSettings {
+                attention_notes: true,
+                ..Default::default()
+            },
+            framing::CAP_CHANNEL_AGENT_POST_DEFAULTS,
+        ),
+        (
+            ChannelSettings {
+                agent_wake_coordinator: true,
+                ..Default::default()
+            },
+            framing::CAP_CHANNEL_AGENT_POST_DEFAULTS,
+        ),
+    ] {
+        let request = Request::new(Operation::Channels {
+            request: write(settings),
+        });
+        let payload = codec.encode_request(&request).unwrap();
+        let frame = encode_frame(Kind::Request, payload).unwrap();
+        let capabilities = u64::from_le_bytes(frame[16..HEADER_LEN].try_into().unwrap());
+        assert_eq!(capabilities, SUPPORTED_CAPABILITIES | required);
+        assert!(frame_payload_len(&frame[..HEADER_LEN], Kind::Request, MAX_REQUEST).is_ok());
     }
 }
 
@@ -1030,6 +1087,8 @@ fn native_channel_summary_rejects_inconsistent_unread_attention_counts() {
             g::WakePolicy::AddressedOnly,
             true,
             false,
+            false,
+            false,
         );
         let summary_offset = g::ChannelSummary::create(
             &mut b,
@@ -1366,7 +1425,7 @@ fn channel_source_requires_only_two_exact_bounded_ids() {
         );
         let post = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, post);
-        let channels = g::OperationChannels::create(&mut b, request, false);
+        let channels = g::OperationChannels::create(&mut b, request, false, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
         assert!(decode_request(b.finish(root, None)).is_err());
@@ -1386,7 +1445,7 @@ fn malformed_native_channel_vectors_fail_before_expansion() {
         members,
     );
     let request = g::ChannelRequest::create_channel_request_set_membership(&mut b, membership);
-    let channels = g::OperationChannels::create(&mut b, request, true);
+    let channels = g::OperationChannels::create(&mut b, request, true, true);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
     assert_eq!(operation.tag(), 36);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
@@ -1432,7 +1491,7 @@ fn native_fenced_user_post_rejects_missing_generation_without_becoming_legacy_po
     let post = g::ChannelRequestPostUser::create(&mut b, channel, post, bindings);
     let request = g::ChannelRequest::create_channel_request_post_user(&mut b, post);
     assert_eq!(request.tag(), 18);
-    let channels = g::OperationChannels::create(&mut b, request, false);
+    let channels = g::OperationChannels::create(&mut b, request, false, false);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
     let error = decode_request(b.finish(root, None)).unwrap_err();
@@ -1499,7 +1558,7 @@ fn legacy_channel_byte_paths_reject_bulk_files() {
         bytes,
     );
     let request = g::ChannelRequest::create_channel_request_upload_attachment(&mut b, request);
-    let operation = g::OperationChannels::create(&mut b, request, false);
+    let operation = g::OperationChannels::create(&mut b, request, false, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
     assert!(
@@ -1783,7 +1842,7 @@ fn resolve_attachment_appends_an_observational_native_request() {
     let request = g::ChannelRequestResolveAttachment::create(&mut b, channel, attachment);
     let request = g::ChannelRequest::create_channel_request_resolve_attachment(&mut b, request);
     assert_eq!(request.tag(), 21);
-    let operation = g::OperationChannels::create(&mut b, request, false);
+    let operation = g::OperationChannels::create(&mut b, request, false, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
     let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
@@ -1809,7 +1868,7 @@ fn thumbnail_request_appends_an_observational_native_request() {
     let request =
         g::ChannelRequest::create_channel_request_get_attachment_thumbnail(&mut b, request);
     assert_eq!(request.tag(), 25);
-    let operation = g::OperationChannels::create(&mut b, request, false);
+    let operation = g::OperationChannels::create(&mut b, request, false, false);
     let operation = g::Operation::create_operation_channels(&mut b, operation);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
     let Operation::Channels { request } = decode_request(b.finish(root, None)).unwrap().operation
@@ -2386,7 +2445,7 @@ fn native_post_rejects_malformed_mention_spans() {
         );
         let request = g::ChannelRequestPost::create(&mut b, channel, post);
         let request = g::ChannelRequest::create_channel_request_post(&mut b, request);
-        let channels = g::OperationChannels::create(&mut b, request, false);
+        let channels = g::OperationChannels::create(&mut b, request, false, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
         let error = decode_request(b.finish(root, None))

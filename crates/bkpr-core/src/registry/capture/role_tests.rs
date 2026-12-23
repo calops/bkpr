@@ -1682,7 +1682,7 @@ fn workspace_role_delegation_does_not_replay_or_share_private_history() {
 }
 
 #[test]
-fn direct_desk_report_and_question_wake_only_the_mentioned_coordinator() {
+fn default_desk_agent_posts_wake_only_the_coordinator_without_a_mention() {
     let root = private_root();
     let (registry, _server, producer, coordinator) = open_channel_pair(root.path());
     let bystander = add_channel_peer(&registry, launch_spec(root.path(), "third", "third"));
@@ -1707,28 +1707,10 @@ fn direct_desk_report_and_question_wake_only_the_mentioned_coordinator() {
     let wake = subscribe(&registry, &coordinator, coordinator_receiver);
     settle_wake(&registry, &coordinator, coordinator_receiver, &wake);
 
-    let roster = agent_channel(
-        &registry,
-        &producer,
-        ChannelRequest::ListMembers {
-            channel_id: desk.clone(),
-            after: None,
-            limit: 10,
-        },
-    )
-    .unwrap();
-    let mention = roster["participants"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|entry| entry["role"]["role"] == "coordinator")
-        .unwrap()["mention_id"]
-        .as_str()
-        .unwrap();
-
     for (text, intent) in [
         ("here is the result", PostIntent::Report),
         ("which one do you want?", PostIntent::Question),
+        ("for your information", PostIntent::Note),
     ] {
         let ChannelRequest::Post {
             channel_id,
@@ -1738,7 +1720,6 @@ fn direct_desk_report_and_question_wake_only_the_mentioned_coordinator() {
             unreachable!()
         };
         direct.reply_to = Some(request.id.clone());
-        direct.mentions.push(ParticipantId(mention.into()));
         let receipt = agent_channel(
             &registry,
             &producer,

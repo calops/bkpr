@@ -379,6 +379,8 @@ table ChannelSettings {
   agent_wake:WakePolicy;
   attention_questions:bool;
   attention_reports:bool;
+  attention_notes:bool;
+  agent_wake_coordinator:bool;
 }
 table ChannelSource {
   channel_id:string (required);
@@ -568,6 +570,7 @@ union ChannelRequest {
 table OperationChannels {
   request:ChannelRequest (required);
   supports_coordinator_first:bool;
+  supports_agent_post_defaults:bool;
 }
 enum WorkspaceRole:ubyte { Coordinator = 1 }
 enum RoleOrigin:ubyte { Approval = 1, Command = 2 }

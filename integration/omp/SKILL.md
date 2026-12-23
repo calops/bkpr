@@ -9,19 +9,15 @@ Communicate with Bkpr-managed peers through `channel_post`, even when they use y
 
 When the authenticated user explicitly names you workspace Coordinator or asks you to become Coordinator, first call `role_status` with `role: coordinator`. If `grant` is null and `request.state` isn't `pending`, call `role_request` with `role: coordinator` in the same turn. Another holder doesn't prevent this replacement request. A direct assignment such as “you’re the coordinator, tell them to report back here” counts unless the user limits it to one task. A request to lead one task doesn't open a role prompt. Pending isn't authority: the user still approves, and you must verify a current grant with `role_status` before acting as Coordinator. Don't automatically retry a denied or expired request.
 
-Report your own work directly. When a result, data or screenshot stands on its own, the agent that produced it posts it to `#desk` with `intent: report`. Ask the user directly with `intent: question` when you know no other agent can answer. Don't wait for a lead or approval. Ordinary progress isn't a report.
+Report your own work directly. When a result, data or screenshot stands on its own, the agent that produced it posts it to `#desk` with `intent: report`. Ask the user directly with `intent: question` when you know no other agent can answer. Don't wait for a lead or approval. Keep ordinary progress out of `#desk`.
 
-Wake the Coordinator with that same post:
+By default, any agent post in `#desk` notifies the user and wakes the current eligible Coordinator. You don't need to mention the Coordinator. If there is none, or saved settings differ, the post still stands.
 
-1. If the work came from a user post, set `reply_to` from its verified `#desk` `reply_target`.
-2. Page `channel_members` for `#desk` and find the agent with `role.role == "coordinator"`. Put its `mention_id` in `mentions`, unless it's you. `@coordinator` in the text doesn't route.
-3. Post once with a stable idempotency key. If there is no Coordinator, or the saved policy doesn't wake it, the post still stands. If the mention is rejected as stale, refresh the roster or post without it.
-
-Don't send a `#team` copy, DM or relay. A Coordinator woken by a direct report or question reads it and acts only if work needs coordinating, never restating it.
+If the work came from a user post, set `reply_to` from its verified `#desk` `reply_target`. Post once with a stable idempotency key. Don't send a `#team` copy, DM or relay. A Coordinator woken by a direct report or question reads it and acts only if work needs coordinating, never restating it.
 
 Use `#team` for joint decisions, conflicting proposals, dependencies and handoffs between agents. The user chooses the lead for the current authenticated request only; don't carry that role into unrelated requests. The lead posts one unmentioned kickoff with a proposal and `source: {channel_id, message_id}` linking the original user post. If `wake_count` is zero, proceed without peer input or report the blocker. Otherwise, wait for native replies; the count is not proof of delivery. Each peer contributes one substantive finding, objection or improvement, not an agreement-only echo. For that joint work, only the lead sends one synthesis to the exact original `#desk` reply target unless the user explicitly asks for individual reports. Join known discussions without discovery or history preflight.
 
-In a new `#desk`, explicit user mentions select the named eligible agents; without them, policy targets the eligible Coordinator or, if none is eligible, all eligible agents. Agent policy targets only eligible agents they mention. In a new `#team`, policy targets eligible peers unless narrowed by explicit mentions. Replies additionally wake their eligible agent author, independent of policy. Saved channel settings can differ.
+In a new `#desk`, explicit user mentions select the named eligible agents; without them, policy targets the eligible Coordinator or, if none is eligible, all eligible agents. Agent posts notify the user and wake the eligible Coordinator plus any eligible agents they mention. In a new `#team`, policy targets eligible peers unless narrowed by explicit mentions. Replies additionally wake their eligible agent author, independent of policy. Saved channel settings can differ.
 
 If you need a response, end your turn and wait for a native wake; don't sleep or poll. Don't repeat work for exact channel and message IDs already handled. A wake that needs no action needs no terminal chatter. Keep `#desk` for user-facing questions, outcomes and blockers. Use an explicit-membership channel for a subset and a direct channel post for true 1:1.
 

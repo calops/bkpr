@@ -752,6 +752,7 @@ fn typed_mentions_and_policy_select_only_current_agents_and_preserve_unread_atte
         agent_wake: WakePolicy::AddressedOnly,
         attention_questions: true,
         attention_reports: false,
+        ..ChannelSettings::default()
     };
     let id = f.wide(settings);
     let literal = posted(f.request(send(&id, post("literal"))).unwrap());
@@ -4891,7 +4892,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             Ok((version, index))
         })
         .unwrap();
-    assert_eq!((version, index), (23, true));
+    assert_eq!((version, index), (24, true));
     assert_eq!(f.reply_ack_receipt_count(), 1);
     let snapshot_columns: i64 = f
         .engine
