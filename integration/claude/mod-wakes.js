@@ -8,7 +8,10 @@ const userInput = new Set(['composer', 'bridge', 'sdk']);
 async function release($, state, helper) {
   helper.closing = true;
   if (state.current === helper) state.current = undefined;
-  if (helper.token && !helper.offering) await $.process.end({ token: helper.token }).catch(() => {});
+  if (!helper.token || helper.offering) return;
+  // Leave to claim more work can already be on its way, so don't queue behind it.
+  if (helper.resuming) await $.process.close({ token: helper.token }).catch(() => {});
+  else await $.process.end({ token: helper.token }).catch(() => {});
 }
 
 // A retired helper reports its own receipt but no longer speaks for the launch.
@@ -30,6 +33,15 @@ async function submit($, state, helper, wake) {
   return { state: 'failed', reason: `Claude did not take the wake: ${result.drop}` };
 }
 
+async function tell($, helper, message) {
+  try {
+    await $.process.send({ token: helper.token, text: `${JSON.stringify(message)}\n` });
+  } catch {
+    // The helper would wait forever for this line. Bkpr keeps an unreported wake as unknown.
+    await $.process.close({ token: helper.token }).catch(() => {});
+  }
+}
+
 async function offer($, state, helper, wake) {
   helper.offering = true;
   let outcome;
@@ -39,18 +51,20 @@ async function offer($, state, helper, wake) {
     block(state, helper);
     outcome = { state: 'unknown', reason: 'Claude did not confirm whether it took the wake' };
   }
-  // A final receipt keeps the helper from claiming more work before its input closes.
-  const final = helper.closing || state.blocked;
-  try {
-    await $.process.send({
-      token: helper.token, text: `${JSON.stringify({ id: wake.id, outcome, final })}\n`,
-    });
-  } catch {
-    // The helper would wait forever for this receipt. Bkpr keeps the wake as unknown.
-    await $.process.close({ token: helper.token }).catch(() => {});
-  }
+  await tell($, helper, { receipt: { id: wake.id, outcome } });
+}
+
+// The helper recorded its receipt and claims nothing more until told to. A Stop
+// that overtook the receipt is therefore seen here, before the next claim.
+async function resume($, state, helper, id) {
   helper.offering = false;
-  if (state.blocked || helper.closing) await release($, state, helper);
+  if (state.blocked || helper.closing) {
+    await release($, state, helper);
+    return;
+  }
+  helper.resuming = true;
+  await tell($, helper, { next: id });
+  helper.resuming = false;
 }
 
 async function serve($, state, helper) {
@@ -74,13 +88,14 @@ async function serve($, state, helper) {
       const message = JSON.parse(line);
       if (message.ready) helper.ready = true;
       else if (message.wake) void offer($, state, helper, message.wake);
+      else if (message.settled) void resume($, state, helper, message.settled);
     }
   }
 }
 
 async function supervise($, state) {
   while (state.started && !state.blocked && !state.current) {
-    const helper = { closing: false, offering: false, ready: false };
+    const helper = { closing: false, offering: false, resuming: false, ready: false };
     state.current = helper;
     try {
       await serve($, state, helper);

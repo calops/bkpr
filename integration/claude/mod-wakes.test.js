@@ -17,7 +17,7 @@ function fixture(submit = async ({ text }) => ({ text })) {
       prompt: { submit: (args) => { prompts.push(args); return submit(args); } },
       process: {
         open: async ({ argv }) => {
-          const child = { argv, sent: [], ended: false, queue: [], waiting: [] };
+          const child = { argv, sent: [], resumed: [], ended: false, queue: [], waiting: [] };
           child.push = (piece) => {
             const waiter = child.waiting.shift();
             if (waiter) waiter(piece); else child.queue.push(piece);
@@ -29,7 +29,14 @@ function fixture(submit = async ({ text }) => ({ text })) {
         },
         read: async ({ token }) => token.queue.shift()
           ?? new Promise((resolve) => token.waiting.push(resolve)),
-        send: async ({ token, text }) => { token.sent.push(JSON.parse(text)); },
+        send: async ({ token, text }) => {
+          const { receipt, next } = JSON.parse(text);
+          if (next) token.resumed.push(next);
+          else {
+            token.sent.push(receipt);
+            token.line({ settled: receipt.id });
+          }
+        },
         end: async ({ token }) => { token.ended = true; token.exit(); },
         close: async ({ token }) => { token.ended = true; token.closed = true; token.exit(); },
       },
@@ -60,7 +67,8 @@ test('a wake enters the native queue as this plugin and reports its own receipt'
   ]);
   await run.wake(run.children[0], 'a');
   expect(run.prompts).toEqual([{ text: 'pointer a', wait: false }]);
-  expect(run.children[0].sent).toEqual([{ id: 'a', outcome: { state: 'accepted' }, final: false }]);
+  expect(run.children[0].sent).toEqual([{ id: 'a', outcome: { state: 'accepted' } }]);
+  expect(run.children[0].resumed).toEqual(['a']);
   expect(run.children[0].ended).toBe(false);
 });
 
@@ -73,7 +81,7 @@ test('Stop reports the dropped wake and holds later ones until the user types', 
   expect(run.children[0].ended).toBe(false);
   drop({ drop: 'removed' });
   await settle();
-  expect(run.children[0].sent[0]).toMatchObject({ outcome: { state: 'failed' }, final: true });
+  expect(run.children[0].sent[0]).toMatchObject({ outcome: { state: 'failed' } });
   expect(run.children[0].ended).toBe(true);
   await run.raise('turn.complete');
   await run.raise('prompt.submit', { origin: { kind: 'plugin', name: 'other' } });
@@ -101,10 +109,46 @@ for (const [late, state] of [['drop', 'failed'], ['error', 'unknown']]) {
     await run.wake(run.children[1], 'b');
     pending[1].resolve({ text: 'pointer b' });
     await settle();
-    expect(run.children[1].sent).toEqual([{ id: 'b', outcome: { state: 'accepted' }, final: false }]);
+    expect(run.children[1].sent).toEqual([{ id: 'b', outcome: { state: 'accepted' } }]);
     expect(run.children[1].ended).toBe(false);
   });
 }
+
+test('Stop overtaking an accepted receipt keeps the helper from claiming more', async () => {
+  const run = fixture();
+  await run.raise('session.start');
+  const { send } = run.host.$.process;
+  let deliver;
+  run.host.$.process.send = async (args) => {
+    await new Promise((resolve) => { deliver = resolve; });
+    return send(args);
+  };
+  await run.wake(run.children[0], 'a');
+  await run.raise('session.stop');
+  expect(run.children[0].ended).toBe(false);
+  deliver();
+  await settle();
+  expect(run.children[0].sent).toEqual([{ id: 'a', outcome: { state: 'accepted' } }]);
+  expect(run.children[0].resumed).toEqual([]);
+  expect(run.children[0].ended).toBe(true);
+  expect(run.children).toHaveLength(1);
+  await run.raise('prompt.submit', typed);
+  expect(run.children).toHaveLength(2);
+});
+
+test('Stop overtaking the leave to continue closes the helper at once', async () => {
+  const run = fixture();
+  await run.raise('session.start');
+  const { send } = run.host.$.process;
+  run.host.$.process.send = (args) => (
+    JSON.parse(args.text).next ? new Promise(() => {}) : send(args)
+  );
+  await run.wake(run.children[0], 'a');
+  expect(run.children[0].ended).toBe(false);
+  await run.raise('session.stop');
+  expect(run.children[0].closed).toBe(true);
+  expect(run.children).toHaveLength(1);
+});
 
 test('an offer retired while checking the conversation never reaches Claude', async () => {
   const run = fixture();

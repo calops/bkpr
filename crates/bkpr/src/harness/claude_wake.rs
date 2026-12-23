@@ -31,6 +31,8 @@ const MAX_REASON: usize = 400;
 /// The newest helper of this launch. That helper keeps the file locked while it
 /// runs, so the lock, not the file, proves the mod is serving.
 const OWNER: &str = "wake-owner";
+/// How long one wait for an ownership change lasts before it starts over.
+const OWNER_WAIT: Duration = Duration::from_secs(3600);
 /// Orders receiver registrations of this launch's helpers.
 const REGISTRATION: &str = "wake-registration";
 /// The conversation most recently bound by Claude's own hook.
@@ -217,8 +219,16 @@ fn route_for(directory: &Path, agent: Option<&str>, timeout: Duration) -> Result
 struct Settlement {
     id: String,
     outcome: AgentWakeOutcome,
-    /// The mod is retiring this helper, so it must not claim another wake.
-    r#final: bool,
+}
+
+/// One line from the mod.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Message {
+    /// What Claude did with the offered wake.
+    Receipt(Settlement),
+    /// The wake named here is settled and the mod still wants more.
+    Next(String),
 }
 
 #[derive(Default)]
@@ -247,11 +257,39 @@ fn bounded(outcome: AgentWakeOutcome) -> AgentWakeOutcome {
     }
 }
 
-fn settlements(
+/// End the helper now if it is idle, or right after its outstanding receipt.
+fn retire(phase: &Mutex<Phase>, close: &impl Fn()) {
+    let mut phase = phase.lock().expect("wake phase lock");
+    phase.closed = true;
+    if !phase.offering {
+        close();
+    }
+}
+
+/// Retire this helper as soon as another one owns the launch. Its subscription
+/// blocks in the daemon, so checking between claims would be too late.
+fn follow_ownership(
+    directory: &Path,
+    owner: String,
+    phase: Arc<Mutex<Phase>>,
+    close: Arc<impl Fn() + Send + Sync + 'static>,
+) -> Result<()> {
+    let changes = Changes::watch(directory)?;
+    let directory = directory.to_owned();
+    std::thread::spawn(move || {
+        while let Ok(None) = changes.wait(OWNER_WAIT, || {
+            Ok((read(&directory, OWNER)?.as_deref() != Some(&owner)).then_some(()))
+        }) {}
+        retire(&phase, &*close);
+    });
+    Ok(())
+}
+
+fn messages(
     input: impl Read + Send + 'static,
     phase: Arc<Mutex<Phase>>,
-    close: impl FnOnce() + Send + 'static,
-) -> Receiver<Settlement> {
+    close: Arc<impl Fn() + Send + Sync + 'static>,
+) -> Receiver<Message> {
     let (sender, receiver) = sync_channel(1);
     std::thread::spawn(move || {
         let mut input = BufReader::new(input);
@@ -261,20 +299,16 @@ fn settlements(
             if !matches!(count, Ok(1..)) || line.last() != Some(&b'\n') {
                 break;
             }
-            let Ok(settlement) = serde_json::from_slice(&line) else {
+            let Ok(message) = serde_json::from_slice(&line) else {
                 break;
             };
-            if sender.send(settlement).is_err() {
+            if sender.send(message).is_err() {
                 break;
             }
         }
         // A settlement already sent is still reported before the helper exits.
         drop(sender);
-        let mut phase = phase.lock().expect("wake phase lock");
-        phase.closed = true;
-        if !phase.offering {
-            close();
-        }
+        retire(&phase, &*close);
     });
     receiver
 }
@@ -300,13 +334,15 @@ fn serve(
     directory: &Path,
     input: impl Read + Send + 'static,
     output: &mut impl Write,
-    close: impl FnOnce() + Send + 'static,
+    close: impl Fn() + Send + Sync + 'static,
 ) -> Result<()> {
     let changes = Changes::watch(directory)?;
     let phase = Arc::new(Mutex::new(Phase::default()));
-    let settlements = settlements(input, Arc::clone(&phase), close);
+    let close = Arc::new(close);
+    let messages = messages(input, Arc::clone(&phase), Arc::clone(&close));
     let owner = uuid::Uuid::new_v4().to_string();
     let _serving = take_ownership(directory, &owner)?;
+    follow_ownership(directory, owner.clone(), Arc::clone(&phase), close)?;
     let owned = || Ok::<_, anyhow::Error>(read(directory, OWNER)?.as_deref() == Some(&owner));
     let mut send = |value: Value| -> Result<()> {
         writeln!(output, "{value}")?;
@@ -323,7 +359,7 @@ fn serve(
             directory,
             &session,
             &phase,
-            &settlements,
+            &messages,
             &owned,
             &mut send,
             &mut rejected,
@@ -358,7 +394,7 @@ fn receive(
     directory: &Path,
     session: &str,
     phase: &Mutex<Phase>,
-    settlements: &Receiver<Settlement>,
+    messages: &Receiver<Message>,
     owned: &impl Fn() -> Result<bool>,
     send: &mut impl FnMut(Value) -> Result<()>,
     rejected: &mut bool,
@@ -378,6 +414,7 @@ fn receive(
         .context("receiver registration omitted ID")?;
     send(json!({"ready":session}))?;
     loop {
+        ensure!(owned()?, "a newer Claude wake helper owns this launch");
         let event = agent::call_request_retrying_busy(
             capture,
             &json!({"method":"receiver_subscribe","receiver_id":receiver,"wait_ms":25000}),
@@ -410,17 +447,12 @@ fn receive(
         // The daemon has already consumed this work and calls it unknown unless
         // we report otherwise, so a crash after this write can't replay it.
         send(json!({"wake":{"id":id,"session_id":session,"text":text}}))?;
-        let (outcome, last) = match settlements.recv() {
-            Ok(settlement) if settlement.id == id => {
-                (bounded(settlement.outcome), settlement.r#final)
-            }
+        let outcome = match messages.recv() {
+            Ok(Message::Receipt(settlement)) if settlement.id == id => bounded(settlement.outcome),
             Ok(_) => bail!("Claude wake mod answered for a different wake"),
-            Err(_) => (
-                AgentWakeOutcome::Unknown {
-                    reason: "the Claude wake mod ended before Claude confirmed the wake".into(),
-                },
-                true,
-            ),
+            Err(_) => AgentWakeOutcome::Unknown {
+                reason: "the Claude wake mod ended before Claude confirmed the wake".into(),
+            },
         };
         // The daemon answers `recorded: false` once the claim's lease has expired.
         // It has already kept the wake as unknown, which stays its outcome.
@@ -433,10 +465,18 @@ fn receive(
             phase.offering = false;
             phase.closed
         };
-        reported?;
-        if closed || last {
-            return Ok(());
+        if closed {
+            return reported.map(drop);
         }
+        // Stop can overtake the receipt, so only the mod knows whether to go on.
+        // This also precedes registering again after a failed report.
+        send(json!({"settled":id}))?;
+        match messages.recv() {
+            Ok(Message::Next(settled)) if settled == id => {}
+            Ok(_) => bail!("Claude wake mod continued from a different wake"),
+            Err(_) => return Ok(()),
+        }
+        reported?;
     }
 }
 
@@ -628,18 +668,14 @@ mod tests {
             writeln!(
                 self.input.as_mut().unwrap(),
                 "{}",
-                json!({"id":id,"outcome":outcome,"final":false})
+                json!({"receipt":{"id":id,"outcome":outcome}})
             )
             .unwrap();
         }
 
-        fn settle_last(&mut self, id: &str, outcome: Value) {
-            writeln!(
-                self.input.as_mut().unwrap(),
-                "{}",
-                json!({"id":id,"outcome":outcome,"final":true})
-            )
-            .unwrap();
+        fn proceed(&mut self, id: &str) {
+            assert_eq!(self.line(), json!({"settled":id}));
+            writeln!(self.input.as_mut().unwrap(), "{}", json!({"next":id})).unwrap();
         }
     }
 
@@ -660,6 +696,7 @@ mod tests {
         );
         helper.settle("a", json!({"state":"accepted"}));
         assert_eq!(daemon.call(), "a accepted");
+        helper.proceed("a");
         assert_eq!(helper.line()["wake"]["id"], "b");
         helper.settle("b", json!({"state":"failed","reason":"dropped\u{1b}"}));
         assert_eq!(daemon.call(), "b failed");
@@ -747,21 +784,50 @@ mod tests {
     }
 
     #[test]
-    fn a_final_receipt_ends_the_helper_before_it_claims_another_wake() {
+    fn a_wake_pending_at_stop_is_left_for_the_next_helper() {
         let daemon = Daemon::start();
         conversation_bound(daemon.root.path(), "one").unwrap();
-        let mut helper = daemon.helper();
-        helper.line();
+        let mut stopped = daemon.helper();
+        stopped.line();
         daemon.call();
         daemon.wakes.send("a").unwrap();
         daemon.wakes.send("b").unwrap();
-        helper.line();
-        helper.settle_last("a", json!({"state":"failed","reason":"stopped"}));
-        assert_eq!(daemon.call(), "a failed");
-        // The input is still open here: the receipt alone retires the helper.
-        helper.result.recv_timeout(WAIT).unwrap().unwrap();
+        stopped.line();
+        stopped.settle("a", json!({"state":"accepted"}));
+        assert_eq!(daemon.call(), "a accepted");
+        assert_eq!(stopped.line(), json!({"settled":"a"}));
+        drop(stopped.input.take());
+        stopped.result.recv_timeout(WAIT).unwrap().unwrap();
+        let mut next = daemon.helper();
+        next.line();
+        assert_eq!(next.line()["wake"]["id"], "b");
+    }
+
+    #[test]
+    fn a_successor_cancels_an_idle_subscription_and_the_next_claim() {
+        let daemon = Daemon::start();
+        conversation_bound(daemon.root.path(), "one").unwrap();
+        let mut idle = daemon.helper();
+        idle.line();
+        daemon.call();
+        let _successor = take_ownership(daemon.root.path(), "newer").unwrap();
+        idle.idle_close.recv_timeout(WAIT).unwrap();
+
+        let daemon = Daemon::start();
+        conversation_bound(daemon.root.path(), "one").unwrap();
+        let mut busy = daemon.helper();
+        busy.line();
+        daemon.call();
+        daemon.wakes.send("a").unwrap();
+        daemon.wakes.send("b").unwrap();
+        busy.line();
+        let _successor = take_ownership(daemon.root.path(), "newer").unwrap();
+        busy.settle("a", json!({"state":"accepted"}));
+        assert_eq!(daemon.call(), "a accepted");
+        // The mod may still send leave to go on, but the helper no longer owns the launch.
+        let _ = writeln!(busy.input.as_mut().unwrap(), "{}", json!({"next":"a"}));
+        busy.result.recv_timeout(WAIT).unwrap().unwrap();
         assert!(daemon.calls.try_recv().is_err());
-        assert!(helper.input.is_some());
     }
 
     #[test]
@@ -777,6 +843,7 @@ mod tests {
         assert_eq!(helper.line()["wake"]["id"], "expired");
         helper.settle("expired", json!({"state":"accepted"}));
         assert_eq!(daemon.call(), "expired accepted");
+        helper.proceed("expired");
         assert_eq!(helper.line()["wake"]["id"], "next");
     }
 

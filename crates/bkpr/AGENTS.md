@@ -50,7 +50,8 @@ Claude wakes: `integration/claude/mod-wakes.js` holds one `capture claude-wake` 
 
 - `claude_wake::route` picks the path from the lock the running helper holds on `wake-owner`, not from files, and checks on every prompt so a plugin turned off mid-session is reported. Only releases older than `FIRST_SUPPORTED` use the asyncRewake waiter; a current Claude whose mod didn't run gets a diagnostic and no wakes. Never add a hook fallback for a disabled mod, Stop, policy denial or uncertain submission.
 - The newest helper owns the launch through `wake-owner`. It registers its own PID, so its death retires the receiver and settles its claim as unknown instead of blocking later wakes.
-- Helpers register only in the launch's registration turn, after checking ownership, so a delayed one can't replace its successor's receiver. A receipt marked `final` ends a helper before it subscribes again.
+- Helpers register only in the launch's registration turn, after checking ownership, so a delayed one can't replace its successor's receiver. A helper retires as soon as another one owns the launch.
+- After each receipt the helper answers `settled` and claims nothing until the mod sends `next`. Stop can overtake a receipt in the pipe, so never let the receipt itself resume claims.
 - Revalidate a claim before offering it. The claim's 30-second lease can expire while Claude holds the prompt; the daemon then keeps `unknown`, even if Claude starts it later.
 - The daemon consumes a wake before the mod sees it. Report `accepted` only when Claude started the prompt, `failed` when it dropped it and `unknown` otherwise; never offer the same wake again.
 - Claude's Stop refuses plugin prompts until the user's own input. The mod releases its helper on Stop, so later work stays pending in Bkpr. A retired helper only reports its own receipt; it must not pause or close its successor.
