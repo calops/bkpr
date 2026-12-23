@@ -44,11 +44,11 @@ pub struct Style {
     pub emphasis: Emphasis,
     /// A code language label or table column label.
     pub label: bool,
-    /// A generated layout marker, including structural list/quote prefixes.
+    /// A generated layout marker, such as a list prefix.
     pub marker: bool,
     /// A generated table edge or rule, using the shared border ink.
     pub border: bool,
-    /// Text within a block quote, including its marker.
+    /// Text within a block quote.
     pub quote: bool,
     /// A link label or its inert, displayed destination.
     pub link: bool,
@@ -71,8 +71,10 @@ pub struct Run<'a> {
 /// One display row, in left-to-right paint order.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Row<'a> {
-    /// Printable text runs, already laid out in order without splitting graphemes.
+    /// Printable text runs after the quote gutter, without split graphemes.
     pub runs: Vec<Run<'a>>,
+    /// Cells reserved before the runs for decorative quote rails and spacing.
+    pub quote_columns: usize,
     /// Cell width of the layout-only prefix omitted when copying continuation rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap to the next row of this logical line.
@@ -85,7 +87,6 @@ pub struct Row<'a> {
 /// Width-specific row ranges. Build once and borrow runs only for requested rows.
 #[derive(Debug, Default)]
 pub struct Layout {
-    columns: usize,
     rows: Vec<LayoutRow>,
     cells: Vec<table::Cell>,
     illustrations: Vec<IllustrationBlock>,
@@ -110,9 +111,47 @@ impl Layout {
 
 #[derive(Debug)]
 enum LayoutRow {
-    Text(RowRange),
-    Table(Range<usize>),
-    Illustration,
+    Text(RowRange, TextLayout),
+    Table(Range<usize>, QuoteLayout),
+    Illustration(QuoteLayout),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct QuoteLayout {
+    active: bool,
+    rails: u8,
+    gap: bool,
+}
+
+impl QuoteLayout {
+    fn fit(depth: usize, budget: usize) -> Self {
+        let rails = depth
+            .min(MAX_INDENT)
+            .min(budget.saturating_sub(1).max(1))
+            .min(budget);
+        Self {
+            active: depth != 0,
+            rails: rails as u8,
+            gap: rails != 0 && rails < budget,
+        }
+    }
+
+    fn columns(self) -> usize {
+        usize::from(self.rails) + usize::from(self.gap)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TextLayout {
+    quote: QuoteLayout,
+    indent: u8,
+    marker: u8,
+}
+
+impl TextLayout {
+    fn list_columns(self) -> usize {
+        usize::from(self.indent) + usize::from(self.marker)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +177,9 @@ pub struct RowView<'a, 'layout> {
     line: Option<LineView<'a>>,
     document: &'a Document,
     cells: &'layout [table::Cell],
-    /// Cell width of the layout-only prefix omitted when copying continuation rows.
+    quote: QuoteLayout,
+    copy_quote: &'static str,
+    /// Cell width of the list prefix omitted when copying continuation rows.
     pub continuation_prefix: usize,
     /// Spaces hidden by the soft wrap; `None` ends the logical line.
     pub join_spaces: Option<usize>,
@@ -156,45 +197,78 @@ impl<'a, 'layout> RowView<'a, 'layout> {
         )
     }
 
-    /// Fill a code row's complete rectangle using the shared recessed panel style.
-    /// Non-code rows are unchanged. This adds no text, padding or copyable markers.
+    /// Normalized quote marker to include when copying a full logical row.
+    /// Decorative rails and soft-wrap continuation rows do not contribute text.
+    pub fn copy_quote_prefix(&self) -> &'static str {
+        self.copy_quote
+    }
+
+    /// Paint the row's quote face, rails and code face. Returns the bounds for text
+    /// after the decorative gutter. Code retains its own background within those bounds.
     pub fn paint_background(
         &self,
         frame: &mut bkpr_protocol::Frame,
         theme: &crate::Theme,
         bounds: crate::Rect,
-    ) {
-        if self
+    ) -> crate::Rect {
+        use bkpr_protocol::ColorSource;
+
+        let gutter = (self.quote.columns() as u16).min(bounds.width);
+        let content = crate::Rect {
+            x: bounds.x.saturating_add(gutter),
+            width: bounds.width - gutter,
+            ..bounds
+        };
+        let code = self
             .line
             .as_ref()
-            .is_none_or(|line| !self.document.lines[line.range.line].verbatim)
-        {
-            return;
+            .is_some_and(|line| self.document.lines[line.range.line].verbatim)
+            .then(|| theme.panel_style(crate::Role::Base));
+        if !self.quote.active && code.is_none() {
+            return content;
         }
-        let style = theme.panel_style(crate::Role::Base);
-        for row in frame
-            .rows
-            .iter_mut()
-            .skip(usize::from(bounds.y))
-            .take(usize::from(bounds.height))
-        {
-            for cell in row
+        for y in bounds.y..bounds.y.saturating_add(bounds.height) {
+            let Some(row) = frame.rows.get_mut(usize::from(y)) else {
+                break;
+            };
+            let face = self
+                .quote
+                .active
+                .then(|| row.cells.get(usize::from(bounds.x)))
+                .flatten()
+                .and_then(|cell| theme.markdown_quote_background(cell.style.background_source));
+            let cells = row
                 .cells
                 .iter_mut()
                 .skip(usize::from(bounds.x))
-                .take(usize::from(bounds.width))
-            {
-                cell.style.background = style.background;
-                cell.style.background_source = style.background_source;
+                .take(usize::from(bounds.width));
+            let ink = theme.style(crate::Role::Secondary);
+            for (offset, cell) in cells.enumerate() {
+                if let Some(code) = code.filter(|_| offset >= usize::from(gutter)) {
+                    cell.style.background = code.background;
+                    cell.style.background_source = code.background_source;
+                } else if let Some(rgb) = face {
+                    cell.style.background = rgb;
+                    cell.style.background_source = ColorSource::Rgb(rgb);
+                }
+                if offset < usize::from(self.quote.rails).min(usize::from(gutter)) {
+                    cell.text.clear();
+                    cell.text.push('▎');
+                    cell.width = 1;
+                    cell.hyperlink = None;
+                    cell.style.foreground = ink.foreground;
+                    cell.style.foreground_source = ink.foreground_source;
+                }
             }
         }
+        content
     }
 }
 
 struct LineView<'a> {
     document: &'a Document,
     range: RowRange,
-    prefix: [&'a str; 3],
+    prefix: [&'a str; 2],
 }
 
 impl<'a> LineView<'a> {
@@ -203,7 +277,7 @@ impl<'a> LineView<'a> {
         let prefix_style = Style {
             marker: true,
             fenced_code: line.verbatim,
-            quote: line.prefix.quote,
+            quote: line.prefix.quote_depth != 0,
             ..Style::default()
         };
         let spans = &self.document.spans[line.spans.clone()];
@@ -341,6 +415,7 @@ impl Document {
         for index in 0..layout.len() {
             let row = self.row(&layout, index).expect("laid out row");
             rows.push(Row {
+                quote_columns: row.quote.columns(),
                 continuation_prefix: row.continuation_prefix,
                 join_spaces: row.join_spaces,
                 code_header: row.code_header,
@@ -373,7 +448,6 @@ impl Document {
         layout: &mut Layout,
         mut image: impl FnMut(usize) -> Option<IllustrationImage>,
     ) {
-        layout.columns = columns;
         layout.rows.clear();
         layout.cells.clear();
         layout.illustrations.clear();
@@ -382,7 +456,6 @@ impl Document {
         }
         layout.rows.reserve(self.lines.len());
         let viewport = u16::try_from(columns).unwrap_or(u16::MAX);
-        let illustration = Illustration::new(viewport, cells.0, cells.1, images_supported);
         let mut table_index = 0;
         let mut line = 0;
         let mut image_index = 0;
@@ -391,41 +464,47 @@ impl Document {
                 && link.lines.start == line
             {
                 if let Some(first) = image(image_index) {
+                    let depth = self.lines[line].prefix.quote_depth;
+                    let quote = QuoteLayout::fit(depth, usize::from(viewport.saturating_sub(2)));
+                    let gutter = quote.columns() as u16;
+                    let width = viewport - gutter;
+                    let illustration = Illustration::new(width, cells.0, cells.1, images_supported);
                     let height = illustration.height();
                     let mut row_active = false;
                     let mut row_first_block = 0usize;
                     let mut row_blocks = 0usize;
                     let mut row_rows = 0..0usize;
-                    let mut cursor = 0u16;
+                    let mut cursor = gutter;
                     let mut item_index = image_index;
                     let mut item = first;
                     let end_line = loop {
-                        let (width, fitted) = illustration.slot(item);
-                        let width = width.max(1).min(viewport);
+                        let (slot, fitted) = illustration.slot(item);
+                        let slot = slot.max(1).min(width);
                         let place = if row_active {
                             cursor
                                 .checked_add(1)
-                                .and_then(|start| start.checked_add(width).map(|end| (start, end)))
+                                .and_then(|start| start.checked_add(slot).map(|end| (start, end)))
                                 .filter(|&(_, end)| end <= viewport)
                         } else {
-                            Some((0, width))
+                            Some((gutter, gutter + slot))
                         };
                         let (left, right) = match place {
                             Some(columns) => columns,
                             None => {
                                 if row_blocks == 1 {
-                                    layout.illustrations[row_first_block].columns = 0..viewport;
+                                    layout.illustrations[row_first_block].columns =
+                                        gutter..viewport;
                                 }
                                 row_active = false;
                                 row_blocks = 0;
-                                (0, width)
+                                (gutter, gutter + slot)
                             }
                         };
                         if !row_active {
                             let start = layout.rows.len();
                             layout
                                 .rows
-                                .extend((0..height).map(|_| LayoutRow::Illustration));
+                                .extend((0..height).map(|_| LayoutRow::Illustration(quote)));
                             row_rows = start..layout.rows.len();
                             row_first_block = layout.illustrations.len();
                             row_active = true;
@@ -448,8 +527,9 @@ impl Document {
                             break end_line;
                         };
                         if next.lines.start < end_line
+                            || self.lines[next.lines.start].prefix.quote_depth != depth
                             || self.table_between(end_line, next.lines.start)
-                            || !(end_line..next.lines.start).all(|gap| self.blank_gap(gap))
+                            || !(end_line..next.lines.start).all(|gap| self.blank_gap(gap, depth))
                         {
                             break end_line;
                         }
@@ -460,7 +540,7 @@ impl Document {
                         item = next_source;
                     };
                     if row_blocks == 1 {
-                        layout.illustrations[row_first_block].columns = 0..viewport;
+                        layout.illustrations[row_first_block].columns = gutter..viewport;
                     }
                     image_index = item_index + 1;
                     line = end_line;
@@ -475,8 +555,10 @@ impl Document {
                 line = table.lines.end;
                 table_index += 1;
             } else {
-                self.reflow_line(line, columns, |range| {
-                    layout.rows.push(LayoutRow::Text(range))
+                let prefix = self.text_layout(&self.lines[line], columns);
+                let body = columns - prefix.quote.columns() - prefix.list_columns();
+                self.reflow_line(line, body, |range| {
+                    layout.rows.push(LayoutRow::Text(range, prefix));
                 });
                 line += 1;
             }
@@ -490,49 +572,62 @@ impl Document {
         index: usize,
     ) -> Option<RowView<'a, 'layout>> {
         match layout.rows.get(index)? {
-            LayoutRow::Text(range) => {
+            LayoutRow::Text(range, prefix) => {
                 let join_spaces = match layout.rows.get(index + 1) {
-                    Some(LayoutRow::Text(next)) if next.line == range.line => {
+                    Some(LayoutRow::Text(next, _)) if next.line == range.line => {
                         Some(range.join_spaces(next.start))
                     }
                     _ => None,
                 };
                 let line = &self.lines[range.line];
                 let first = range.start == line.text.start;
-                let mut prefix = self.prefix(line, layout.columns);
-                if !first || !line.prefix.show_marker {
-                    prefix[2] = &SPACES[..prefix[2].len()];
-                }
-                let continuation_prefix = if first {
-                    0
+                let marker_len = usize::from(prefix.marker);
+                let marker = if first && line.prefix.show_marker && marker_len != 0 {
+                    let full = self.list_marker(&line.prefix);
+                    if marker_len == full.len() { full } else { "- " }
                 } else {
-                    prefix.iter().map(|text| crate::text_width(text)).sum()
+                    &SPACES[..marker_len]
+                };
+                let copy_quote = if first && !line.gap {
+                    match prefix.quote.columns() {
+                        0 => "",
+                        1 => ">",
+                        _ => "> ",
+                    }
+                } else {
+                    ""
                 };
                 Some(RowView {
                     line: Some(LineView {
                         document: self,
                         range: *range,
-                        prefix,
+                        prefix: [&SPACES[..usize::from(prefix.indent)], marker],
                     }),
                     document: self,
                     cells: &[],
-                    continuation_prefix,
+                    quote: prefix.quote,
+                    copy_quote,
+                    continuation_prefix: if first { 0 } else { prefix.list_columns() },
                     join_spaces,
                     code_header: line.code_header,
                 })
             }
-            LayoutRow::Table(cells) => Some(RowView {
+            LayoutRow::Table(cells, quote) => Some(RowView {
                 line: None,
                 document: self,
                 cells: &layout.cells[cells.clone()],
+                quote: *quote,
+                copy_quote: "",
                 continuation_prefix: 0,
                 join_spaces: None,
                 code_header: false,
             }),
-            LayoutRow::Illustration => Some(RowView {
+            LayoutRow::Illustration(quote) => Some(RowView {
                 line: None,
                 document: self,
                 cells: &[],
+                quote: *quote,
+                copy_quote: "",
                 continuation_prefix: 0,
                 join_spaces: None,
                 code_header: false,
@@ -552,11 +647,11 @@ impl Document {
             .is_some_and(|table| table.lines.start < end)
     }
 
-    fn blank_gap(&self, index: usize) -> bool {
+    fn blank_gap(&self, index: usize, depth: usize) -> bool {
         self.lines.get(index).is_some_and(|line| {
             !line.verbatim
                 && !line.code_header
-                && !line.prefix.quote
+                && line.prefix.quote_depth == depth
                 && line.prefix.item.is_none()
                 && line.prefix.indent == 0
                 && self
@@ -566,10 +661,8 @@ impl Document {
         })
     }
 
-    fn reflow_line(&self, line_index: usize, columns: usize, mut emit: impl FnMut(RowRange)) {
+    fn reflow_line(&self, line_index: usize, body_columns: usize, mut emit: impl FnMut(RowRange)) {
         let line = &self.lines[line_index];
-        let prefix = self.prefix(line, columns);
-        let body_columns = columns - prefix.iter().map(|text| text.len()).sum::<usize>();
         let mut start = line.text.start;
         loop {
             let (range, next) = self.cut_line(line_index, start, body_columns);
@@ -613,33 +706,33 @@ impl Document {
             .unwrap_or(0)
     }
 
-    fn prefix<'a>(&'a self, line: &Line, columns: usize) -> [&'a str; 3] {
-        let prefix = &line.prefix;
-        if !prefix.quote && prefix.indent == 0 && prefix.item.is_none() {
-            return [""; 3];
+    fn list_marker(&self, prefix: &Prefix) -> &str {
+        match &prefix.item {
+            Some(Marker::Bullet) => "- ",
+            Some(Marker::Ordered(range)) => &self.markers[range.clone()],
+            None => "",
         }
-        let atom_width = self.atom_width(&line.text, columns);
-        let budget = columns.saturating_sub(atom_width.max(2));
-        let marker = prefix.item.as_ref().map_or("", |item| {
-            let marker = match item {
-                Marker::Bullet => "- ",
-                Marker::Ordered(range) => &self.markers[range.clone()],
-            };
-            if marker.len() <= budget {
-                marker
-            } else if budget >= 2 {
-                "- "
-            } else {
-                ""
-            }
-        });
-        let quote = match (prefix.quote, budget - marker.len()) {
-            (true, 2..) => "> ",
-            (true, 1) if atom_width > 2 => ">",
-            _ => "",
+    }
+
+    fn text_layout(&self, line: &Line, columns: usize) -> TextLayout {
+        let prefix = &line.prefix;
+        if prefix.quote_depth == 0 && prefix.indent == 0 && prefix.item.is_none() {
+            return TextLayout::default();
+        }
+        let budget = columns.saturating_sub(self.atom_width(&line.text, columns).max(2));
+        let marker = self.list_marker(prefix).len();
+        let marker = if marker <= budget {
+            marker
+        } else {
+            usize::from(budget >= 2) * 2
         };
-        let indent = prefix.indent.min(budget - marker.len() - quote.len());
-        [quote, &SPACES[..indent], marker]
+        let quote = QuoteLayout::fit(prefix.quote_depth, budget - marker);
+        let indent = prefix.indent.min(budget - marker - quote.columns());
+        TextLayout {
+            quote,
+            indent: indent as u8,
+            marker: marker as u8,
+        }
     }
 
     fn row_runs<'a>(
@@ -746,13 +839,14 @@ struct Line {
     text: Range<usize>,
     spans: Range<usize>,
     prefix: Prefix,
+    gap: bool,
     verbatim: bool,
     code_header: bool,
 }
 
 #[derive(Debug)]
 struct Prefix {
-    quote: bool,
+    quote_depth: usize,
     indent: usize,
     item: Option<Marker>,
     show_marker: bool,
@@ -883,7 +977,7 @@ struct Builder<'a> {
     emitted_atoms: Vec<bool>,
     next_omitted: usize,
     open: Option<Line>,
-    block_gap: bool,
+    block_gap: Option<usize>,
     strong: usize,
     italic: usize,
     headings: usize,
@@ -1046,6 +1140,7 @@ impl<'a> Builder<'a> {
             TagEnd::BlockQuote(_) => {
                 self.end_block();
                 self.quotes -= 1;
+                self.block_gap = self.block_gap.map(|_| self.quotes);
             }
             TagEnd::CodeBlock => {
                 self.end_block();
@@ -1056,7 +1151,9 @@ impl<'a> Builder<'a> {
             TagEnd::List(_) => {
                 self.finish_line(false);
                 self.lists.pop();
-                self.block_gap |= self.lists.is_empty() && !self.doc.lines.is_empty();
+                if self.lists.is_empty() && !self.doc.lines.is_empty() {
+                    self.block_gap = Some(self.quotes);
+                }
             }
             TagEnd::Item => {
                 self.finish_item_line();
@@ -1099,7 +1196,7 @@ impl<'a> Builder<'a> {
                     .expect("open table")
                     .finish(self.doc.lines.len());
                 self.doc.tables.push(table);
-                self.block_gap = true;
+                self.block_gap = Some(self.quotes);
             }
             _ => (),
         }
@@ -1110,7 +1207,7 @@ impl<'a> Builder<'a> {
             return;
         }
         let mut prefix = Prefix {
-            quote: self.quotes != 0,
+            quote_depth: self.quotes,
             indent: self.lists.len().saturating_sub(1).min(MAX_INDENT / 2) * 2,
             item: None,
             show_marker: false,
@@ -1123,16 +1220,17 @@ impl<'a> Builder<'a> {
         self.tab_column = 0;
         self.tab_start = start;
         let spans = self.doc.spans.len();
-        if std::mem::take(&mut self.block_gap) {
+        if let Some(depth) = self.block_gap.take() {
             self.doc.lines.push(Line {
                 text: start..start,
                 spans: spans..spans,
                 prefix: Prefix {
-                    quote: false,
+                    quote_depth: depth.min(self.quotes),
                     indent: 0,
                     item: None,
                     show_marker: false,
                 },
+                gap: true,
                 verbatim: false,
                 code_header: false,
             });
@@ -1141,6 +1239,7 @@ impl<'a> Builder<'a> {
             text: start..start,
             spans: spans..spans,
             prefix,
+            gap: false,
             verbatim: self.code_block,
             code_header: self.code_header,
         });
@@ -1148,7 +1247,7 @@ impl<'a> Builder<'a> {
 
     fn end_block(&mut self) {
         self.finish_line(false);
-        self.block_gap = !self.doc.lines.is_empty();
+        self.block_gap = (!self.doc.lines.is_empty()).then_some(self.quotes);
     }
 
     fn finish_line(&mut self, force: bool) {
@@ -1457,7 +1556,6 @@ pub fn paint_run(
                 Emphasis::Heading => Role::MarkdownHeading,
                 Emphasis::Strong => Role::MarkdownStrong,
                 Emphasis::None if style.label => Role::Accent,
-                Emphasis::None if style.quote => Role::Muted,
                 Emphasis::None => Role::Base,
             }
         }
@@ -1528,9 +1626,9 @@ mod tests {
             .collect();
         assert_eq!(
             text(&rows[0]),
-            "> 3. ping équipe @agent & run (https://example.test)"
+            "3. ping équipe @agent & run (https://example.test)"
         );
-        assert_eq!(text(&rows[1]), "> 4. next");
+        assert_eq!(text(&rows[1]), "4. next");
         assert_eq!(
             rows[2..].iter().map(text).collect::<Vec<_>>(),
             ["", "  code", "", "  more"]
@@ -1615,9 +1713,9 @@ mod tests {
                 "- tight one",
                 "- tight two",
                 "",
-                "> quoted one",
+                "quoted one",
                 "",
-                "> quoted two",
+                "quoted two",
                 "",
                 "code one",
                 "",
@@ -1787,9 +1885,10 @@ mod tests {
         let source = format!("{}**e**\u{301}界x", "> ".repeat(512));
         let doc = Document::parse(&source);
         let wide = doc.wrap(12);
-        assert_eq!(wide[0].runs[1].text, "e\u{301}");
-        assert!(wide[0].runs[1].style.bold);
-        assert_eq!(wide[0].runs[1].source, None);
+        assert_eq!(wide[0].runs[0].text, "e\u{301}");
+        assert!(wide[0].runs[0].style.bold);
+        assert_eq!(wide[0].runs[0].source, None);
+        assert!(wide[0].quote_columns + text_width(&text(&wide[0])) <= 12);
         let narrow = doc.wrap(1);
         assert_eq!(
             narrow.iter().map(text).collect::<Vec<_>>(),
@@ -2398,6 +2497,145 @@ mod tests {
     }
 
     #[test]
+    fn quote_face_underlies_matching_rails_but_not_the_code_body() {
+        use crate::{ColorProbe, Rect, Role, Theme, ThemeStyles};
+        use bkpr_protocol::{ColorSource, Size};
+
+        let background = [24, 28, 38];
+        let code = [11, 13, 19];
+        let mut theme = Theme::default();
+        for truecolor in [false, true] {
+            theme.update(
+                &ColorProbe {
+                    truecolor,
+                    background: Some(background),
+                    foreground: Some([226, 232, 247]),
+                    ..Default::default()
+                },
+                0,
+                |_| {
+                    let base = std::array::from_fn(|_| crate::default_style());
+                    let mut panel = base.clone();
+                    panel[Role::Base as usize].background = code;
+                    panel[Role::Base as usize].background_source = ColorSource::Rgb(code);
+                    ThemeStyles {
+                        selected: base.clone(),
+                        base,
+                        panel,
+                    }
+                },
+            );
+            let doc = Document::parse(
+                "> outer words wrap around here\n>\n> > inner\n>\n> ```text\n> code()\n> ```\n\noutside",
+            );
+            let mut layout = Layout::default();
+            doc.layout(16, &mut layout);
+            let mut frame = crate::blank(Size {
+                cols: 20,
+                rows: layout.len() as u16,
+                cell_width: 10,
+                cell_height: 20,
+            });
+            let outer = doc.row(&layout, 0).unwrap();
+            let inner = (0..layout.len())
+                .find(|&index| {
+                    doc.row(&layout, index)
+                        .unwrap()
+                        .runs()
+                        .any(|run| run.text == "inner")
+                })
+                .unwrap();
+            let fenced = (inner..layout.len())
+                .find(|&index| {
+                    doc.row(&layout, index)
+                        .unwrap()
+                        .runs()
+                        .any(|run| run.text == "code()")
+                })
+                .unwrap();
+            assert!(outer.join_spaces.is_some());
+            for index in 0..layout.len() {
+                let row = doc.row(&layout, index).unwrap();
+                let content = row.paint_background(
+                    &mut frame,
+                    &theme,
+                    Rect {
+                        x: 2,
+                        y: index as u16,
+                        width: 16,
+                        height: 1,
+                    },
+                );
+                let mut x = content.x;
+                for run in row.runs() {
+                    x += paint_run(&mut frame, &theme, x, content.y, run, None);
+                }
+            }
+
+            let tint = frame.rows[0].cells[2].style.background_source;
+            if truecolor {
+                assert!(matches!(tint, ColorSource::Rgb(rgb) if rgb != background));
+            } else {
+                assert_eq!(tint, ColorSource::Default);
+            }
+            for index in 0..=fenced {
+                let cells = &frame.rows[index].cells;
+                assert_eq!(cells[2].text, "▎", "outer rail missing on row {index}");
+                assert_eq!(cells[2].style.background_source, tint);
+                assert_eq!(cells[3].style.background_source, tint);
+                assert_eq!(cells[19].style.background_source, ColorSource::Default);
+            }
+            let cells = &frame.rows[inner].cells;
+            assert_eq!(cells[3].text, "▎");
+            assert_eq!(
+                cells[3].style.foreground_source,
+                cells[2].style.foreground_source
+            );
+            assert_eq!(cells[5].text, "i");
+            assert_eq!(cells[5].style.background_source, tint);
+            let cells = &frame.rows[fenced].cells;
+            assert_eq!(cells[4].text, "c");
+            assert!(
+                cells[4..18]
+                    .iter()
+                    .all(|cell| cell.style.background_source == ColorSource::Rgb(code))
+            );
+            let outside = &frame.rows.last().unwrap().cells;
+            assert_eq!(outside[2].text, "o");
+            assert_eq!(outside[2].style.background_source, ColorSource::Default);
+        }
+    }
+
+    #[test]
+    fn quote_images_fit_and_pack_only_inside_the_same_container() {
+        let doc = Document::parse(
+            "> ![one](attachment:one)\n>\n> ![two](attachment:two)\n\n> ![three](attachment:three)\n\n![four](attachment:four)",
+        );
+        let mut layout = Layout::default();
+        doc.layout_illustrations(24, (10, 20), true, &mut layout, |_| {
+            Some(IllustrationImage::Sized {
+                width: 60,
+                height: 100,
+            })
+        });
+        let [one, two, three, four] = layout.illustrations() else {
+            panic!("expected four image slots");
+        };
+        assert_eq!(one.rows, two.rows);
+        assert!(one.columns.start == 2 && one.columns.end < two.columns.start);
+        assert!(two.rows.end < three.rows.start);
+        assert!(three.rows.end < four.rows.start);
+        assert_eq!(three.columns, 2..24);
+        assert_eq!(four.columns, 0..24);
+
+        doc.layout_illustrations(24, (10, 20), false, &mut layout, |_| {
+            Some(IllustrationImage::Pending)
+        });
+        assert_eq!(layout.illustrations()[0].columns, 2..24);
+        assert_eq!(layout.illustrations()[0].rows.len(), 1);
+    }
+
+    #[test]
     fn code_background_covers_blank_rows_and_padding_without_changing_prose() {
         use crate::{ColorProbe, Rect, Role, Theme, ThemeStyles};
         use bkpr_protocol::{ColorSource, Size};
@@ -2439,17 +2677,18 @@ mod tests {
                 .line
                 .as_ref()
                 .is_some_and(|line| document.lines[line.range.line].verbatim);
-            row.paint_background(
-                &mut frame,
-                &theme,
-                Rect {
-                    x: 2,
-                    y: index as u16,
-                    width: 16,
-                    height: 1,
-                },
-            );
-            let mut x = 2;
+            let mut x = row
+                .paint_background(
+                    &mut frame,
+                    &theme,
+                    Rect {
+                        x: 2,
+                        y: index as u16,
+                        width: 16,
+                        height: 1,
+                    },
+                )
+                .x;
             for run in row.runs() {
                 x += paint_run(&mut frame, &theme, x, index as u16, run, None);
             }

@@ -249,6 +249,24 @@ impl Theme {
         }
     }
 
+    /// Gently distinguish a quote from its actual underlay only with confirmed colors.
+    pub(crate) fn markdown_quote_background(&self, face: ColorSource) -> Option<[u8; 3]> {
+        if !self.evidence.truecolor {
+            return None;
+        }
+        let face = self.known_color(face, self.evidence.background)?;
+        let ink = self.known_color(self.ink(Role::Base, false), self.evidence.foreground)?;
+        Some(
+            palette::Mix::mix(
+                palette::Srgb::from(face).into_format::<f64>(),
+                palette::Srgb::from(ink).into_format::<f64>(),
+                0.055,
+            )
+            .into_format::<u8>()
+            .into(),
+        )
+    }
+
     /// Resolve catalog/native palette ink only with positive truecolor and known colors.
     pub(crate) fn icon_ink(&self, source: ColorSource, face: ColorSource) -> Option<[u8; 3]> {
         if !self.evidence.truecolor {
