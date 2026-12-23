@@ -48,10 +48,10 @@ Claude's native mods are packaged by `claude::MODS` plus a generated entry each:
 
 Claude wakes: `integration/claude/mod-wakes.js` holds one `capture claude-wake` helper (`harness/claude_wake.rs`) and hands its body-free pointers to `$.prompt.submit`. Invariants:
 
-- `claude_wake::route` picks the path from the helper's published start, not from files. Only releases older than `FIRST_SUPPORTED` use the asyncRewake waiter; a current Claude whose mod didn't run gets a diagnostic and no wakes. Never add a hook fallback for a disabled mod, Stop, policy denial or uncertain submission.
+- `claude_wake::route` picks the path from the lock the running helper holds on `wake-owner`, not from files, and checks on every prompt so a plugin turned off mid-session is reported. Only releases older than `FIRST_SUPPORTED` use the asyncRewake waiter; a current Claude whose mod didn't run gets a diagnostic and no wakes. Never add a hook fallback for a disabled mod, Stop, policy denial or uncertain submission.
 - The newest helper owns the launch through `wake-owner`. It registers its own PID, so its death retires the receiver and settles its claim as unknown instead of blocking later wakes.
 - The daemon consumes a wake before the mod sees it. Report `accepted` only when Claude started the prompt, `failed` when it dropped it and `unknown` otherwise; never offer the same wake again.
-- Claude's Stop refuses plugin prompts until the user's own input. The mod releases its helper on Stop, so later work stays pending in Bkpr.
+- Claude's Stop refuses plugin prompts until the user's own input. The mod releases its helper on Stop, so later work stays pending in Bkpr. A retired helper only reports its own receipt; it must not pause or close its successor.
 - Claude follows `$` only through functions declared at the top of a module. Run its own `claude plugin validate` on the generated plugin after changing a mod.
 - Installed hooks lose inherited private variables when they bind a launch; `install::hook_command` restores the state directory from the verified credentials path.
 

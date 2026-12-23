@@ -38,6 +38,7 @@ function fixture(submit = async ({ text }) => ({ text })) {
   registerWakes((event, ...rest) => { hooks[event] = rest.at(-1); }, '/bkpr');
   return {
     host, children, prompts,
+    start: (event, e, next) => hooks[event](host.$, e, next),
     raise: async (event, e = {}, result = {}) => {
       const answer = await hooks[event](host.$, e, async () => result);
       await settle();
@@ -81,6 +82,60 @@ test('Stop reports the dropped wake and holds later ones until the user types', 
   await run.raise('prompt.submit', typed);
   expect(run.children).toHaveLength(2);
   expect(run.prompts).toHaveLength(1);
+});
+
+for (const [late, state] of [['drop', 'failed'], ['error', 'unknown']]) {
+  test(`a retired helper's late ${late} leaves its successor open`, async () => {
+    const pending = [];
+    const run = fixture(() => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+    await run.raise('session.start');
+    await run.wake(run.children[0], 'a');
+    await run.raise('session.stop');
+    await run.raise('prompt.submit', typed);
+    expect(run.children).toHaveLength(2);
+    if (late === 'drop') pending[0].resolve({ drop: 'removed' });
+    else pending[0].reject(new Error('lost'));
+    await settle();
+    expect(run.children[0].sent[0].outcome.state).toBe(state);
+    expect(run.children[0].ended).toBe(true);
+    await run.wake(run.children[1], 'b');
+    pending[1].resolve({ text: 'pointer b' });
+    await settle();
+    expect(run.children[1].sent).toEqual([{ id: 'b', outcome: { state: 'accepted' } }]);
+    expect(run.children[1].ended).toBe(false);
+  });
+}
+
+test('an offer retired while checking the conversation never reaches Claude', async () => {
+  const run = fixture();
+  await run.raise('session.start');
+  let answer;
+  run.host.$.session.id = () => new Promise((resolve) => { answer = resolve; });
+  await run.wake(run.children[0], 'a');
+  await run.raise('session.stop');
+  await run.raise('prompt.submit', typed);
+  answer('one');
+  await settle();
+  expect(run.prompts).toEqual([]);
+  expect(run.children[0].sent[0].outcome.state).toBe('failed');
+  expect(run.children[0].ended).toBe(true);
+  expect(run.children).toHaveLength(2);
+  expect(run.children[1].ended).toBe(false);
+});
+
+test('input entered before Stop does not lift it when it settles later', async () => {
+  const run = fixture();
+  await run.raise('session.start');
+  let finish;
+  const input = run.start('prompt.submit', typed, () => new Promise((resolve) => { finish = resolve; }));
+  await run.raise('session.stop');
+  finish({});
+  await input;
+  await settle();
+  expect(run.children).toHaveLength(1);
+  expect(run.children[0].ended).toBe(true);
+  await run.raise('prompt.submit', typed);
+  expect(run.children).toHaveLength(2);
 });
 
 test('an uncertain submission is unknown, never offered again and waits for the user', async () => {

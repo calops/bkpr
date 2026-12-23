@@ -10,7 +10,7 @@ use notify::{RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs::{self, File, TryLockError},
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     sync::{
@@ -27,7 +27,8 @@ const REBIND: Duration = Duration::from_secs(3);
 const MAX_LINE: u64 = 8192;
 const MAX_REASON: usize = 400;
 
-/// The helper that currently serves this launch; its presence proves the mod ran.
+/// The newest helper of this launch. That helper keeps the file locked while it
+/// runs, so the lock, not the file, proves the mod is serving.
 const OWNER: &str = "wake-owner";
 /// The conversation most recently bound by Claude's own hook.
 const SESSION: &str = "wake-session";
@@ -42,11 +43,31 @@ fn read(directory: &Path, name: &str) -> Result<Option<String>> {
 
 /// Replace a launch-private value atomically, so readers need no lock.
 fn publish(directory: &Path, name: &str, value: &str) -> Result<()> {
+    replace(directory, name, value, false).map(drop)
+}
+
+fn replace(directory: &Path, name: &str, value: &str, locked: bool) -> Result<File> {
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
     file.write_all(value.as_bytes())?;
+    if locked {
+        file.as_file().try_lock()?;
+    }
     file.persist(directory.join(name))
-        .context("publish Claude wake state")?;
-    Ok(())
+        .context("publish Claude wake state")
+}
+
+/// Whether a helper is running for this launch now.
+fn serving(directory: &Path) -> Result<bool> {
+    let file = match File::open(directory.join(OWNER)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("open Claude wake owner"),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error).context("check Claude wake owner"),
+    }
 }
 
 /// Record the conversation the daemon has just bound for this launch.
@@ -116,9 +137,9 @@ impl Changes {
 pub(super) enum Route {
     /// This Claude predates the mod API, so its hooks remain the native path.
     Hooks,
-    /// The wake mod has started a helper in this launch.
+    /// The wake mod's helper is running in this launch.
     Mod,
-    /// This Claude supports the mod but did not run it.
+    /// This Claude supports the mod but isn't running it.
     Unavailable,
 }
 
@@ -144,7 +165,8 @@ fn supported(agent: Option<&str>) -> bool {
     }
 }
 
-/// Select the wake path from the mod's actual start, not from installed files.
+/// Select the wake path from the mod's running helper, not from installed files.
+/// Every prompt checks again, so a plugin turned off later is noticed too.
 pub(super) fn route(directory: &Path) -> Result<Route> {
     route_for(
         directory,
@@ -154,17 +176,18 @@ pub(super) fn route(directory: &Path) -> Result<Route> {
 }
 
 fn route_for(directory: &Path, agent: Option<&str>, timeout: Duration) -> Result<Route> {
-    let owner = || read(directory, OWNER);
-    if owner()?.is_some() {
+    if serving(directory)? {
         return Ok(Route::Mod);
     }
     if !supported(agent) {
         return Ok(Route::Hooks);
     }
-    Ok(match Changes::watch(directory)?.wait(timeout, owner)? {
-        Some(_) => Route::Mod,
-        None => Route::Unavailable,
-    })
+    Ok(
+        match Changes::watch(directory)?.wait(timeout, || Ok(serving(directory)?.then_some(())))? {
+            Some(_) => Route::Mod,
+            None => Route::Unavailable,
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -259,7 +282,7 @@ fn serve(
     let phase = Arc::new(Mutex::new(Phase::default()));
     let settlements = settlements(input, Arc::clone(&phase), close);
     let owner = uuid::Uuid::new_v4().to_string();
-    publish(directory, OWNER, &owner)?;
+    let _serving = replace(directory, OWNER, &owner, true)?;
     let owned = || Ok::<_, anyhow::Error>(read(directory, OWNER)?.as_deref() == Some(&owner));
     let mut send = |value: Value| -> Result<()> {
         writeln!(output, "{value}")?;
@@ -654,7 +677,10 @@ mod tests {
         ] {
             assert_eq!(route(Some(current)), Route::Unavailable, "{current}");
         }
-        publish(root.path(), OWNER, "helper").unwrap();
-        assert_eq!(route(Some("claude-code_2-1-357_harness")), Route::Mod);
+        let current = || route(Some("claude-code_2-1-357_harness"));
+        let helper = replace(root.path(), OWNER, "helper", true).unwrap();
+        assert_eq!(current(), Route::Mod);
+        drop(helper);
+        assert_eq!(current(), Route::Unavailable);
     }
 }

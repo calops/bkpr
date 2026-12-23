@@ -663,7 +663,7 @@ pub(super) fn wait() -> Result<i32> {
             claude_wake::Route::Hooks => claude_inbox::wait(&capture, &value, id),
             claude_wake::Route::Mod => Ok(0),
             claude_wake::Route::Unavailable => {
-                bail!("Claude did not run the Bkpr plugin; check whether plugins are disabled")
+                bail!("Claude isn't running the Bkpr plugin; check whether plugins are disabled")
             }
         }
     })();

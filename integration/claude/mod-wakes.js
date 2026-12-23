@@ -11,16 +11,22 @@ async function release($, state, helper) {
   if (helper.token && !helper.offering) await $.process.end({ token: helper.token }).catch(() => {});
 }
 
+// A retired helper reports its own receipt but no longer speaks for the launch.
+function block(state, helper) {
+  if (state.current === helper) state.blocked = true;
+}
+
 async function submit($, state, helper, wake) {
+  const session = await $.session.id();
   if (helper.closing) {
     return { state: 'failed', reason: 'Claude stopped before the wake was offered' };
   }
-  if (await $.session.id() !== wake.session_id) {
+  if (session !== wake.session_id) {
     return { state: 'failed', reason: 'Claude changed conversations before the wake was offered' };
   }
   const result = await $.prompt.submit({ text: wake.text, wait: false });
   if (result?.drop === undefined) return { state: 'accepted' };
-  state.blocked = true;
+  block(state, helper);
   return { state: 'failed', reason: `Claude did not take the wake: ${result.drop}` };
 }
 
@@ -30,7 +36,7 @@ async function offer($, state, helper, wake) {
   try {
     outcome = await submit($, state, helper, wake);
   } catch {
-    state.blocked = true;
+    block(state, helper);
     outcome = { state: 'unknown', reason: 'Claude did not confirm whether it took the wake' };
   }
   await $.process.send({
@@ -93,7 +99,9 @@ async function supervise($, state) {
  * prompt to this plugin and decides whether and when it enters a turn.
  */
 export function registerWakes(on, program) {
-  const state = { program, current: undefined, started: false, blocked: false, mayReopen: true };
+  const state = {
+    program, current: undefined, started: false, blocked: false, mayReopen: true, stops: 0,
+  };
 
   on('session.start', ($, e, next) => {
     if (state.current) void release($, state, state.current);
@@ -105,12 +113,15 @@ export function registerWakes(on, program) {
     // Claude now refuses plugin prompts until the user's next input. Dropping
     // the subscription leaves later work pending in Bkpr until then.
     state.blocked = true;
+    state.stops += 1;
     if (state.current) void release($, state, state.current);
     return next(e);
   });
   on('prompt.submit', async ($, e, next) => {
+    const { stops } = state;
     const result = await next(e);
-    if (userInput.has(e.origin?.kind) && result?.drop === undefined) {
+    // Input that a Stop overtook doesn't count as input after that Stop.
+    if (stops === state.stops && userInput.has(e.origin?.kind) && result?.drop === undefined) {
       state.blocked = false;
       state.mayReopen = true;
       void supervise($, state).catch(() => {});
