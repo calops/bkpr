@@ -6,6 +6,7 @@ use bkpr_protocol::roles::{
 };
 use bkpr_protocol::{MouseAction, MouseButton, Operation, Payload, Size};
 use bkpr_tui_framework::button::{Choice, ChoiceLabels, ChoiceRow, State as ButtonState};
+use bkpr_tui_framework::window::wrap_cells;
 use bkpr_tui_framework::{Rect, Role, Theme, UiSurface, safe_text, scrollbar_thumb};
 use std::time::{Duration, Instant};
 
@@ -607,11 +608,8 @@ impl Paint {
         }
         self.wrapped_width = width;
         self.lines.clear();
-        self.lines.extend(
-            textwrap::wrap(&self.question, usize::from(width.saturating_sub(1)).max(1))
-                .into_iter()
-                .map(std::borrow::Cow::into_owned),
-        );
+        self.lines
+            .extend(wrap_cells(&self.question, width.saturating_sub(1).max(1)));
         self.clear();
     }
 
@@ -1050,6 +1048,46 @@ mod tests {
                 ButtonState::Pressed,
             ],
         );
+    }
+
+    #[test]
+    fn hyphenated_workspace_name_moves_whole_to_the_next_row() {
+        let mut state = State::default();
+        let mut prompt = prompt();
+        prompt.prior_holder = None;
+        prompt.workspace_name = "release-planning".into();
+        let size = Size {
+            cols: 51,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut surface = UiSurface::new(size);
+        let body = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let view = state.view();
+        Paint::default().paint(
+            &mut surface,
+            (body, size),
+            &Theme::default(),
+            &prompt,
+            view,
+            (
+                &mut state.choices,
+                |_: &mut bkpr_protocol::Frame, _, _, _| false,
+            ),
+        );
+        let row = |y: usize| -> String {
+            let cells = &surface.frame.rows[y].cells;
+            let text: String = cells.iter().map(|cell| cell.text.as_str()).collect();
+            text.trim_end().into()
+        };
+        assert_eq!(row(0), "Make Twin (requeste) the Coordinator for");
+        assert_eq!(row(1), "release-planning?");
     }
 
     #[test]
