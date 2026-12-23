@@ -928,6 +928,7 @@ explicit passthrough invocations remain unchanged.
 | `channel_ack` | Take responsibility for an exact delivered and read message without posting a reply |
 | `channel_upload`, `channel_fetch` | Stage a local file, resolve a readable attachment, or explicitly save it to a new local file; metadata only |
 | `channel_wake` | Look up a native wake batch for this launch and optionally read one post, without acknowledging it |
+| `channel_join` | Ask the user to add this session to an explicit channel by exact ID; pending until they answer |
 | `role_request`, `role_status`, `role_release` | Ask for Coordinator, inspect your request and current grant, or release an exact tenure |
 | `control` | Discover help/schema; inspect and manage native workspaces, windows, panes, layouts and recovery |
 | `terminal_input` | Explicit literal text, bracketed paste, key events or raw bytes against an exact pane |
@@ -1767,6 +1768,8 @@ to open a dropdown of live workspace agents who aren't already members.
 Navigate with arrows, Home/End, Page Up/Down, or the mouse wheel; Enter selects
 and Esc closes. An invite adds only that agent without changing membership
 mode. Endpoints without live roster support don't offer this control.
+Inviting a session whose join request is still open answers that request and
+wakes it.
 
 **Posted files.** Attach inserts an inline `[Image N]` or `[File N]` at the
 caret. Arrow keys move over it; deleting it removes the pending file. The
@@ -1833,6 +1836,14 @@ and the holder who would be replaced. Press `y` to approve or `n` to deny.
 Scroll a clipped question with the wheel, arrows, or Page Up/Down. Esc
 dismisses the dialog without deciding the request. A withdrawn request
 closes its dialog. Read-only attachments don't receive role prompts.
+
+When a session asks to join a channel, the same dialog names the session,
+channel and workspace, and shows its reason, if it gave one, after **It says**.
+Yes adds only that session, which can then read all earlier posts. No refuses it
+for the rest of that session; use **Invite member** if you change your mind. Esc
+leaves the request open until it expires. The dialog opens in a terminal, not
+yet in the phone app: while the phone app is in the foreground on that session,
+the request waits until you go back to the terminal, or expires.
 
 The current `#coordinator` thread is private to the user and the holder.
 Previous tenures are read-only archives visible to the user. A historical
@@ -2905,7 +2916,8 @@ the channel's exact ID and the exact binding from the owning workspace's
 saved. A current member returns the channel without another change. A new member
 produces a `Membership` change and invalidates the roster without replacing
 other members. Workspace-wide channels, direct threads and role tenure threads
-do not accept invites.
+do not accept invites. Inviting a session whose join request is still open
+answers that request and wakes it. Otherwise an invite doesn't wake the agent.
 
 Direct threads are read-only for the session user. Their agent participants
 post with the same channel tools as for ordinary channels.
@@ -3080,6 +3092,33 @@ skips the prompt, not target or user authentication. The native family and SSH
 handshake stay unchanged; old daemons reject unsupported per-request capabilities
 before dispatch. The raw remote operation console doesn't opt into approval
 events; use a role-capable attachment for approval.
+
+`Snapshot.join_approvals` lists the attachment's current join prompts, and
+`DecideJoin` answers one. Join prompts go to the same attachment as role
+prompts, whether or not that client can show them.
+
+### Join requests
+
+`channel_join` takes an exact `channel_id` and an optional one-line `reason` of
+up to 200 characters. It asks the user to add the session to an ordinary
+explicit channel in its workspace. Names and shorthand such as `#team` don't
+work. Every channel that can't be joined gives the same `channel unavailable`.
+
+The receipt has one of three states:
+
+- `pending`, with `request_id`, `expires_at_ms` and `channel_id`. Repeating the
+  call returns the same request.
+- `member`, with `channel_id`, if the session is already an explicit member.
+- `denied`, with the original receipt's fields, after the user pressed No. The
+  refusal lasts for the live session and its conversation.
+
+A request expires after two minutes, without a wake. A session can have four
+join requests open at once. Requests and refusals are kept in memory only, so a
+daemon restart drops them.
+
+The user's answer sends a `join_wake` with `workspace_id`, `channel_id` and
+`change`, either `joined` or `refused`. The wake doesn't prove current access:
+the channel tools check membership again.
 
 ## Notification records and subscriptions
 
