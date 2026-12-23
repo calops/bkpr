@@ -666,7 +666,7 @@ fn job_finished(
 }
 
 /// Provider text is untrusted: keep it on one line and inert as Markdown.
-pub(super) fn escape(text: &str) -> String {
+pub(in crate::registry) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars().take(MAX_LABEL_CHARS) {
         if c.is_control() {

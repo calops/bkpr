@@ -94,12 +94,14 @@ impl Registry {
                     live: true,
                     report,
                 })?;
+                let source = prepared.source();
                 let captures = self.inner.captures.lock().unwrap();
                 captures.authorize(&launch)?;
                 ensure!(lifetime.is_alive(), "usage reporting launch exited");
                 let replaced = captures.usage.publish(prepared)?;
                 drop(captures);
                 drop(replaced);
+                self.inner.queue_usage_report(source);
                 Ok(json!({"accepted":true}))
             }
             Operation::Context {

@@ -123,6 +123,7 @@ pub(crate) struct ChannelRoutes<'a> {
 }
 
 /// Backend-derived event, before a workspace assigns it a post.
+#[derive(Clone, Debug)]
 pub(crate) struct NewEvent {
     pub(crate) kind: &'static str,
     /// Stable identity of the observed fact, at most one post per workspace.

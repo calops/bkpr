@@ -1310,8 +1310,8 @@ own 1 MiB work allowance without dropping unselected subscribers.
 #### Workspace events
 
 Every workspace has an `#events` channel that all its members can read. The daemon
-posts there as **Bkpr** when the refreshes above, or an agent's own status, show one of
-these changes:
+posts there as **Bkpr** when the refreshes above, an agent's own status or the usage it
+reports show one of these changes:
 
 | Event kind | Recorded when |
 | --- | --- |
@@ -1322,6 +1322,9 @@ these changes:
 | `ci.job_failed` | A job newly reports failure, timeout or startup failure, or a commit status reports failure or error |
 | `agent.blocked` | A managed agent reports that it's waiting for a permission, an answer or authentication |
 | `agent.failed` | A managed agent reports an error |
+| `usage.threshold` | An account's usage reaches 50%, 75%, 95% or 100% of any of its windows |
+| `usage.reset` | A new reading confirms that a window reset |
+| `usage.reset_due` | A window's scheduled reset passed a minute ago without a new reading |
 
 Each event has a stable identity and is posted at most once per workspace, however
 many panes, worktrees or refreshes observe it. A rerun is a new attempt and can be
@@ -1355,12 +1358,29 @@ it is the Coordinator's own status. Bkpr takes it from the agent's reported stat
 from its output. The same status is not reported again until the agent reports another
 one, even if its connection drops in between.
 
+Usage events come from the readings that agents already report, without any extra provider
+call. 50% and 75% wake only the Coordinator. 95% and 100% also wake every agent that
+currently uses that account and reports an unfinished status: working, blocked or error. Idle
+and finished agents, and agents that report no status, are left alone. A reset wakes only
+the Coordinator, and nothing is resumed for it. `usage.reset_due` doesn't say that capacity
+is back. If a reading confirms it later, that is recorded without a second wake.
+
+- One reading makes at most one event per account, with every window that changed.
+- Each level is reported once per window period. The first reading after a daemon start is
+  a silent baseline, and a reading that isn't newer than the last one is ignored.
+- A reset is reported only for a window that had reached 50%.
+- The account must be identified by its provider, or by the Claude configuration directory
+  that holds its login. Other accounts make no usage events.
+- A window for one model, tier or project wakes only the Coordinator at any level, since
+  Bkpr doesn't know which agents it limits.
+- Every workspace with an agent on the account gets the event.
+
 Events never raise user attention. If you restrict the channel's
 members, events wake only matching members. Workspaces that already had an `#events`
 channel keep it with its members and settings. This includes one stored as `events`,
 which is displayed the same way; if both exist, events go to the one named `#events`.
 
-Events follow the CI refresh and add no polling of their own. Once every check and run
+Pull request and CI events follow the CI refresh and add no polling of their own. Once every check and run
 has completed, a later merge or rerun is not seen until a push, source change, auth
 change or manual refresh. The first observation after a daemon start or auth change
 is a silent baseline, so changes made in between are not reported. An event that

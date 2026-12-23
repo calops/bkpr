@@ -1,20 +1,44 @@
-//! Records forge transitions and agent troubles in the workspaces that observed them.
+//! Records forge transitions, agent troubles and usage changes in the workspaces that
+//! observed them.
 //!
 //! Runs on the CI worker, never on input, render or registry paths. Undelivered events
 //! are retained in memory only: a daemon crash before commit loses them, and the next
 //! run starts from a new baseline rather than claiming they were recorded.
-use super::super::notification_capture::AgentTrouble;
+use super::super::notification_capture::{AgentTrouble, now_ms};
+use super::super::usage::events::{Audience, Notice, Quota};
 use super::transitions::{RequestKey, Target, Transition, escape};
 use super::*;
 use crate::channels::{EventRoutes, NewEvent};
 use bkpr_protocol::channels::{EVENT_AGENT_BLOCKED, EVENT_AGENT_FAILED};
 use bkpr_protocol::roles::RoleGrant;
+use bkpr_protocol::usage::UsageSource;
 use std::sync::{MutexGuard, PoisonError};
 
 const MAX_QUEUED: usize = 256;
 const MAX_ATTEMPTS: u32 = 8;
 /// Longest one turn waits for the channel store before returning to provider work.
 const TURN_BUDGET: Duration = Duration::from_secs(2);
+
+/// What an event is about, which decides whom it can wake.
+#[derive(Clone)]
+enum Subject {
+    /// Agents tied to its requests.
+    Forge,
+    /// Launch whose own report this is. It concerns the Coordinator, unless that's the
+    /// launch itself.
+    Agent(String),
+    Usage(Quota, Audience),
+}
+
+impl Subject {
+    fn concerns_coordinator(&self, launch: Option<&String>) -> bool {
+        match self {
+            Self::Forge => false,
+            Self::Agent(reporter) => launch != Some(reporter),
+            Self::Usage(_, audience) => *audience != Audience::Nobody,
+        }
+    }
+}
 
 /// One event with its own retry schedule, so newer ones neither delay nor exhaust it.
 #[derive(Clone)]
@@ -23,9 +47,7 @@ struct Queued {
     /// Every request this event was observed for. A check can belong to several, or be
     /// seen without one from another checkout.
     requests: Vec<RequestKey>,
-    /// Launch whose own report this is. It concerns the Coordinator, unless that's the
-    /// launch itself.
-    reporter: Option<String>,
+    subject: Subject,
     /// Directories whose credentials read this evidence.
     origins: BTreeSet<PathBuf>,
     attempts: u32,
@@ -88,6 +110,39 @@ impl Inner {
         drop(troubles);
         let _ = self.ci_wake.try_send(());
     }
+
+    /// Hand an admitted usage report to the event worker. A launch's newer report
+    /// replaces one still waiting, since each holds everything it observed.
+    pub(in crate::registry) fn queue_usage_report(&self, source: Arc<UsageSource>) {
+        self.usage_reports
+            .lock()
+            .unwrap()
+            .insert(source.launch_id.clone(), source);
+        let _ = self.ci_wake.try_send(());
+    }
+}
+
+fn managed_launch(pane: &PaneInfo) -> Option<&String> {
+    Some(&pane.harness.as_ref()?.managed.as_ref()?.launch_id)
+}
+
+impl Registry {
+    /// Eligible agents of a workspace that use this allowance and report unfinished work.
+    fn agents_working_on(
+        &self,
+        workspace: &str,
+        quota: &Quota,
+    ) -> Result<Vec<crate::channels::WorkspaceParticipant>> {
+        let service = Arc::clone(&self.inner.captures.lock().unwrap().usage);
+        let launches = service.launches_on(quota);
+        let agents = self.channel_agents_in(workspace, &|pane| {
+            let status = pane.harness_status.as_ref()?;
+            (matches!(status.state.as_str(), "working" | "blocked" | "error")
+                && launches.contains(managed_launch(pane)?))
+            .then_some(0)
+        })?;
+        Ok(agents.into_iter().map(|(_, agent)| agent).collect())
+    }
 }
 
 fn agent_trouble(trouble: &AgentTrouble) -> NewEvent {
@@ -114,21 +169,22 @@ impl Outbox {
     /// Drop evidence read with forge credentials that changed.
     pub(super) fn retire_auth(&mut self) {
         self.0.retain(|_, queue| {
-            queue.retain(|queued| queued.reporter.is_some());
+            queue.retain(|queued| !matches!(queued.subject, Subject::Forge));
             !queue.is_empty()
         });
     }
 
-    fn push_trouble(&mut self, trouble: AgentTrouble) {
-        let queue = self.0.entry(trouble.workspace_id.clone()).or_default();
+    /// Queue an event that no forge credential vouches for.
+    fn push_local(&mut self, workspace: String, subject: Subject, event: NewEvent) {
+        let queue = self.0.entry(workspace).or_default();
         if queue.len() < MAX_QUEUED {
             queue.push(Queued {
                 transition: Arc::new(Transition {
                     request: None,
-                    event: agent_trouble(&trouble),
+                    event,
                 }),
                 requests: Vec::new(),
-                reporter: Some(trouble.launch_id),
+                subject,
                 origins: BTreeSet::new(),
                 attempts: 0,
                 due: Instant::now(),
@@ -170,7 +226,7 @@ impl Outbox {
         } else if queue.len() < MAX_QUEUED {
             queue.push(Queued {
                 requests: transition.request.iter().cloned().collect(),
-                reporter: None,
+                subject: Subject::Forge,
                 origins: BTreeSet::from([origin.to_owned()]),
                 transition,
                 attempts: 0,
@@ -284,10 +340,76 @@ impl Worker {
         }
     }
 
+    /// Compare new usage reports and queue what changed for the workspaces concerned.
+    fn queue_usage(&mut self, inner: &Inner) {
+        let reports = std::mem::take(&mut *inner.usage_reports.lock().unwrap());
+        let mut notices = Vec::new();
+        for source in reports.values() {
+            let workspace = {
+                let state = inner.state.lock().unwrap();
+                let mut panes = state.record.registry.panes.iter();
+                panes
+                    .find(|pane| pane.id == source.pane_id)
+                    .and_then(|pane| pane.workspace_id.clone())
+            };
+            notices.extend(self.usage.observe(source, workspace.as_deref()));
+        }
+        if !reports.is_empty() {
+            let state = inner.state.lock().unwrap();
+            self.usage
+                .retain_workspaces(|workspace| workspace_exists(&state, workspace));
+        }
+        // After the reports, so that a reading which confirms a reset comes first.
+        notices.extend(self.usage.due(now_ms()));
+        for notice in notices {
+            let Notice {
+                quota,
+                audience,
+                event,
+                workspaces,
+            } = notice;
+            let service = Arc::clone(&inner.captures.lock().unwrap().usage);
+            let launches = service.launches_on(&quota);
+            let state = inner.state.lock().unwrap();
+            let current: BTreeSet<_> = state
+                .record
+                .registry
+                .panes
+                .iter()
+                .filter(|pane| managed_launch(pane).is_some_and(|id| launches.contains(id)))
+                .filter_map(|pane| pane.workspace_id.clone())
+                .collect();
+            // Everyone may have stopped by the time an allowance resets.
+            let wanted = if current.is_empty() {
+                workspaces
+            } else {
+                current
+            };
+            for workspace in wanted {
+                if workspace_exists(&state, &workspace) {
+                    let subject = Subject::Usage(quota.clone(), audience);
+                    self.outbox.push_local(workspace, subject, event.clone());
+                }
+            }
+        }
+    }
+
+    /// When the next scheduled usage reset has to be reported.
+    pub(super) fn usage_due(&self) -> Option<Instant> {
+        let wait = self.usage.next_due_ms()?.saturating_sub(now_ms());
+        Instant::now().checked_add(Duration::from_millis(wait))
+    }
+
     pub(super) fn publish_events(&mut self, inner: &Arc<Inner>) {
         for trouble in std::mem::take(&mut *inner.agent_troubles.lock().unwrap()) {
-            self.outbox.push_trouble(trouble);
+            let event = agent_trouble(&trouble);
+            self.outbox.push_local(
+                trouble.workspace_id,
+                Subject::Agent(trouble.launch_id),
+                event,
+            );
         }
+        self.queue_usage(inner);
         // Changed credentials either retire this queue or prove unrelated on the next turn.
         if self.auth.changed() {
             return;
@@ -389,39 +511,47 @@ impl Worker {
             }
             let coordinator = match coordinator {
                 Some(grant)
-                    if indexes
-                        .iter()
-                        .any(|index| queued[*index].reporter.is_some()) =>
+                    if indexes.iter().any(|index| {
+                        let launch = Some(&grant.holder.launch_id);
+                        queued[*index].subject.concerns_coordinator(launch)
+                    }) =>
                 {
                     registry
                         .channel_agents_in(workspace, &|pane| {
-                            let managed = pane.harness.as_ref()?.managed.as_ref()?;
-                            (managed.launch_id == grant.holder.launch_id).then_some(0)
+                            (*managed_launch(pane)? == grant.holder.launch_id).then_some(0)
                         })?
                         .pop()
                         .map(|(_, agent)| agent)
                 }
                 _ => None,
             };
-            Ok(wanted
+            wanted
                 .into_iter()
                 .zip(indexes)
                 .map(|(wanted, index)| {
+                    let subject = &queued[*index].subject;
+                    let working = match subject {
+                        Subject::Usage(quota, Audience::Agents) => {
+                            registry.agents_working_on(workspace, quota)?
+                        }
+                        _ => Vec::new(),
+                    };
                     let coordinator = coordinator.iter().filter(|agent| {
-                        queued[*index]
-                            .reporter
-                            .as_ref()
-                            .is_some_and(|reporter| agent.launch_id.as_ref() != Some(reporter))
+                        subject.concerns_coordinator(agent.launch_id.as_ref())
+                            && !working
+                                .iter()
+                                .any(|other| other.launch_id == agent.launch_id)
                     });
                     // An agent is tied to one request, so groups never overlap.
-                    wanted
+                    Ok(wanted
                         .into_iter()
                         .flat_map(|group| &groups[group])
                         .chain(coordinator)
+                        .chain(&working)
                         .cloned()
-                        .collect()
+                        .collect())
                 })
-                .collect())
+                .collect()
         };
         let events: Vec<_> = queued.iter().map(|item| &item.transition.event).collect();
         let stopped = || self.cancel.load(Ordering::Acquire) || self.auth.changed();

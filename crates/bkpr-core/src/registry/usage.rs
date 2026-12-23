@@ -1,4 +1,5 @@
 mod curation;
+pub(super) mod events;
 
 use super::*;
 use bkpr_protocol::usage::*;
@@ -70,7 +71,22 @@ impl Default for Service {
         }
     }
 }
+impl Prepared {
+    pub(crate) fn source(&self) -> Arc<UsageSource> {
+        Arc::clone(&self.source)
+    }
+}
 impl Service {
+    /// Launches whose latest report selects this allowance.
+    pub(super) fn launches_on(&self, quota: &events::Quota) -> BTreeSet<String> {
+        let state = self.state.lock().unwrap();
+        let sources = state.sources.values().map(|(source, _)| source);
+        sources
+            .filter(|source| quota.selected_by(source))
+            .map(|source| source.launch_id.clone())
+            .collect()
+    }
+
     /// Validate and measure outside capture authority locks.
     pub(crate) fn prepare(source: UsageSource) -> Result<Prepared> {
         source.report.validate()?;
