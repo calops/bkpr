@@ -975,6 +975,21 @@ impl Store {
         Ok(Some(lookup(&self.connection)?.context(ChannelAccessLost)?))
     }
 
+    fn stored_channel(&self, id: &ChannelId) -> Result<StoredChannel> {
+        self.connection
+            .query_row(
+                "SELECT c.workspace_id,COALESCE(d.display_name,c.name),c.workspace_wide,
+                    c.settings,c.last_sequence,c.change_sequence,
+                    d.channel_id IS NOT NULL,r.channel_id IS NOT NULL
+             FROM channels c LEFT JOIN direct_channels d ON d.channel_id=c.id
+               LEFT JOIN role_threads r ON r.channel_id=c.id WHERE c.id=?1",
+                [id.as_ref()],
+                |row| StoredChannel::read(row, 0),
+            )
+            .optional()?
+            .context(ChannelAccessLost)
+    }
+
     fn access(
         &self,
         id: &ChannelId,
@@ -996,19 +1011,7 @@ impl Store {
         caller_workspace: Option<&str>,
         defer_post_roster: bool,
     ) -> Result<(StoredChannel, ChannelAuthority)> {
-        let channel = self
-            .connection
-            .query_row(
-                "SELECT c.workspace_id,COALESCE(d.display_name,c.name),c.workspace_wide,
-                    c.settings,c.last_sequence,c.change_sequence,
-                    d.channel_id IS NOT NULL,r.channel_id IS NOT NULL
-             FROM channels c LEFT JOIN direct_channels d ON d.channel_id=c.id
-               LEFT JOIN role_threads r ON r.channel_id=c.id WHERE c.id=?1",
-                [id.as_ref()],
-                |row| StoredChannel::read(row, 0),
-            )
-            .optional()?
-            .context(ChannelAccessLost)?;
+        let channel = self.stored_channel(id)?;
         // Direct membership is session-owned. An agent proves its binding in its
         // own workspace; the creator's workspace only groups the user's discovery.
         let workspace = if channel.direct {
@@ -1350,33 +1353,42 @@ impl Store {
         );
         let through = read_position(&self.connection, &id, &user.id)?;
         let unread_attention_count = unread_attention_count(&self.connection, &id, through)?;
-        let changed = !self.explicit_member(&id, &target.participant_id)?;
-        if changed {
-            let count: usize = self.connection.query_row(
-                "SELECT count(*) FROM members WHERE channel_id=?1",
-                [id.as_ref()],
-                |row| row.get(0),
-            )?;
-            ensure!(count < MAX_MEMBERS, "channel member limit reached");
-        }
         let _binding = fence(&channel.workspace_id, std::slice::from_ref(target))?;
-        if changed {
-            let tx = self.connection.transaction()?;
-            insert_members(
-                &tx,
-                &id,
-                &channel.workspace_id,
-                std::slice::from_ref(&target.participant_id),
-            )?;
-            add_change(&tx, &id, ChannelChangeKind::Membership, None)?;
-            tx.commit()?;
-        }
+        let changed = self.add_explicit_member(&id, &channel, &target.participant_id)?;
         Ok((
             ChannelResponse::Channel {
                 channel: channel.summary(id, through, unread_attention_count, true, false),
             },
             changed,
         ))
+    }
+
+    /// Add one explicit member; false if it already was one. The caller holds its binding fence.
+    fn add_explicit_member(
+        &mut self,
+        id: &ChannelId,
+        channel: &StoredChannel,
+        participant: &ParticipantId,
+    ) -> Result<bool> {
+        if self.explicit_member(id, participant)? {
+            return Ok(false);
+        }
+        let count: usize = self.connection.query_row(
+            "SELECT count(*) FROM members WHERE channel_id=?1",
+            [id.as_ref()],
+            |row| row.get(0),
+        )?;
+        ensure!(count < MAX_MEMBERS, "channel member limit reached");
+        let tx = self.connection.transaction()?;
+        insert_members(
+            &tx,
+            id,
+            &channel.workspace_id,
+            std::slice::from_ref(participant),
+        )?;
+        add_change(&tx, id, ChannelChangeKind::Membership, None)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     fn members_if_explicit(
@@ -3101,22 +3113,28 @@ impl StoredChannel {
         })
     }
 
+    fn display_name(&self) -> String {
+        let mut name = self.name.clone();
+        if !self.direct && !self.role_thread && role_threads::reserved_name(&name) {
+            name.push_str(" (legacy)");
+        }
+        name
+    }
+
     fn summary(
-        mut self,
+        self,
         id: ChannelId,
         read_through: u64,
         unread_attention_count: u32,
         user: bool,
         archived: bool,
     ) -> ChannelSummary {
-        if !self.direct && !self.role_thread && role_threads::reserved_name(&self.name) {
-            self.name.push_str(" (legacy)");
-        }
+        let name = self.display_name();
         let unread_attention_count = if user { unread_attention_count } else { 0 };
         ChannelSummary {
             id,
             workspace_id: self.workspace_id,
-            name: self.name,
+            name,
             membership: if self.workspace_wide {
                 MembershipMode::WorkspaceWide
             } else {
