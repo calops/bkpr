@@ -4,7 +4,7 @@
 //! Claude's prompt queue. This side owns the daemon receiver, follows the bound
 //! conversation and records what Claude answered. Nothing here offers a wake twice.
 use super::{Capture, agent, claude_inbox};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::AgentWakeOutcome;
 use notify::{RecursiveMode, Watcher};
 use serde::Deserialize;
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, TryLockError},
     io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -30,6 +31,8 @@ const MAX_REASON: usize = 400;
 /// The newest helper of this launch. That helper keeps the file locked while it
 /// runs, so the lock, not the file, proves the mod is serving.
 const OWNER: &str = "wake-owner";
+/// Orders receiver registrations of this launch's helpers.
+const REGISTRATION: &str = "wake-registration";
 /// The conversation most recently bound by Claude's own hook.
 const SESSION: &str = "wake-session";
 
@@ -54,6 +57,25 @@ fn replace(directory: &Path, name: &str, value: &str, locked: bool) -> Result<Fi
     }
     file.persist(directory.join(name))
         .context("publish Claude wake state")
+}
+
+/// Hold the launch's registration turn. Ownership only changes in such a turn, so
+/// a helper that checks it here can't register after its successor.
+fn registration_turn(directory: &Path) -> Result<File> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(directory.join(REGISTRATION))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Make `owner` this launch's only helper until another one takes over.
+fn take_ownership(directory: &Path, owner: &str) -> Result<File> {
+    let _turn = registration_turn(directory)?;
+    replace(directory, OWNER, owner, true)
 }
 
 /// Whether a helper is running for this launch now.
@@ -195,6 +217,8 @@ fn route_for(directory: &Path, agent: Option<&str>, timeout: Duration) -> Result
 struct Settlement {
     id: String,
     outcome: AgentWakeOutcome,
+    /// The mod is retiring this helper, so it must not claim another wake.
+    r#final: bool,
 }
 
 #[derive(Default)]
@@ -282,7 +306,7 @@ fn serve(
     let phase = Arc::new(Mutex::new(Phase::default()));
     let settlements = settlements(input, Arc::clone(&phase), close);
     let owner = uuid::Uuid::new_v4().to_string();
-    let _serving = replace(directory, OWNER, &owner, true)?;
+    let _serving = take_ownership(directory, &owner)?;
     let owned = || Ok::<_, anyhow::Error>(read(directory, OWNER)?.as_deref() == Some(&owner));
     let mut send = |value: Value| -> Result<()> {
         writeln!(output, "{value}")?;
@@ -296,6 +320,7 @@ fn serve(
     loop {
         let result = receive(
             capture,
+            directory,
             &session,
             &phase,
             &settlements,
@@ -327,8 +352,10 @@ fn serve(
 }
 
 /// Hold one receiver for one conversation. Returns `Ok` only when the mod closed.
+#[allow(clippy::too_many_arguments)]
 fn receive(
     capture: &Capture,
+    directory: &Path,
     session: &str,
     phase: &Mutex<Phase>,
     settlements: &Receiver<Settlement>,
@@ -338,10 +365,14 @@ fn receive(
 ) -> Result<()> {
     // Registering this process, not Claude, retires the receiver and its unsettled
     // claim with the helper instead of holding later wakes until the claim expires.
-    let registered = agent::call_request_retrying_busy(
-        capture,
-        &json!({"method":"receiver_register","session_id":session,"mode":"active_turn","pid":std::process::id()}),
-    )?;
+    let registered = agent::retry_busy(|| {
+        let _turn = registration_turn(directory)?;
+        ensure!(owned()?, "a newer Claude wake helper owns this launch");
+        agent::call_request(
+            capture,
+            json!({"method":"receiver_register","session_id":session,"mode":"active_turn","pid":std::process::id()}),
+        )
+    })?;
     let receiver = registered["receiver_id"]
         .as_str()
         .context("receiver registration omitted ID")?;
@@ -360,9 +391,15 @@ fn receive(
         let id = pointer["notification_id"]
             .as_str()
             .context("missing notification ID")?;
-        if !owned()? {
-            bail!("a newer Claude wake helper owns this launch");
+        // The claim can be revoked between the daemon's answer and this offer.
+        let valid = agent::call_request_retrying_busy(
+            capture,
+            &json!({"method":"wake_validate","receiver_id":receiver,"notification_id":id,"generation":pointer["generation"]}),
+        )?;
+        if valid["current"] != true {
+            continue;
         }
+        ensure!(owned()?, "a newer Claude wake helper owns this launch");
         {
             let mut phase = phase.lock().expect("wake phase lock");
             if phase.closed {
@@ -373,13 +410,20 @@ fn receive(
         // The daemon has already consumed this work and calls it unknown unless
         // we report otherwise, so a crash after this write can't replay it.
         send(json!({"wake":{"id":id,"session_id":session,"text":text}}))?;
-        let outcome = match settlements.recv() {
-            Ok(settlement) if settlement.id == id => bounded(settlement.outcome),
+        let (outcome, last) = match settlements.recv() {
+            Ok(settlement) if settlement.id == id => {
+                (bounded(settlement.outcome), settlement.r#final)
+            }
             Ok(_) => bail!("Claude wake mod answered for a different wake"),
-            Err(_) => AgentWakeOutcome::Unknown {
-                reason: "the Claude wake mod ended before Claude confirmed the wake".into(),
-            },
+            Err(_) => (
+                AgentWakeOutcome::Unknown {
+                    reason: "the Claude wake mod ended before Claude confirmed the wake".into(),
+                },
+                true,
+            ),
         };
+        // The daemon answers `recorded: false` once the claim's lease has expired.
+        // It has already kept the wake as unknown, which stays its outcome.
         let reported = agent::call_request_retrying_busy(
             capture,
             &json!({"method":"wake_outcome","receiver_id":receiver,"notification_id":id,"generation":pointer["generation"],"outcome":outcome}),
@@ -390,7 +434,7 @@ fn receive(
             phase.closed
         };
         reported?;
-        if closed {
+        if closed || last {
             return Ok(());
         }
     }
@@ -420,6 +464,7 @@ mod tests {
         wakes: Sender<&'static str>,
         calls: Receiver<String>,
         revoked: Arc<AtomicBool>,
+        busy: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         server: Option<std::thread::JoinHandle<()>>,
     }
@@ -433,7 +478,9 @@ mod tests {
             let (log, calls) = channel();
             let revoked = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(AtomicBool::new(false));
+            let busy = Arc::new(AtomicBool::new(false));
             let (revoke, stopped) = (Arc::clone(&revoked), Arc::clone(&stop));
+            let refuse = Arc::clone(&busy);
             let server = std::thread::spawn(move || {
                 let mut codec = wire::Codec::new();
                 while !stopped.load(Ordering::Acquire) {
@@ -449,7 +496,20 @@ mod tests {
                     let Operation::Agent { request, .. } = request.operation else {
                         panic!("unexpected fixture operation");
                     };
+                    let mut failure = None;
                     let result = match request {
+                        AgentRequest::ReceiverRegister { .. } if refuse.load(Ordering::Acquire) => {
+                            log.send("busy".into()).unwrap();
+                            failure = Some(bkpr_protocol::RequestFailure::Busy {
+                                target_id: "fixture".into(),
+                            });
+                            None
+                        }
+                        // A wake named "revoked" loses its claim before the offer; one
+                        // named "expired" outlives its lease.
+                        AgentRequest::WakeValidate {
+                            notification_id, ..
+                        } => Some(json!({"current": notification_id != "revoked"})),
                         AgentRequest::ReceiverRegister {
                             session_id, pid, ..
                         } => {
@@ -480,7 +540,7 @@ mod tests {
                                 outcome["state"].as_str().unwrap()
                             ))
                             .unwrap();
-                            Some(json!({"recorded":true}))
+                            Some(json!({"recorded": notification_id != "expired"}))
                         }
                         _ => panic!("unexpected fixture request"),
                     };
@@ -489,7 +549,7 @@ mod tests {
                         ok: result.is_some(),
                         error: result.is_none().then(|| "receiver revoked".into()),
                         result: result.map(Into::into),
-                        failure: None,
+                        failure,
                     };
                     let bytes = codec.encode_response(&response).unwrap();
                     let _ = wire::write_frame(&mut stream, wire::Kind::Response, bytes);
@@ -500,6 +560,7 @@ mod tests {
                 wakes,
                 calls,
                 revoked,
+                busy,
                 stop,
                 server: Some(server),
             }
@@ -567,7 +628,16 @@ mod tests {
             writeln!(
                 self.input.as_mut().unwrap(),
                 "{}",
-                json!({"id":id,"outcome":outcome})
+                json!({"id":id,"outcome":outcome,"final":false})
+            )
+            .unwrap();
+        }
+
+        fn settle_last(&mut self, id: &str, outcome: Value) {
+            writeln!(
+                self.input.as_mut().unwrap(),
+                "{}",
+                json!({"id":id,"outcome":outcome,"final":true})
             )
             .unwrap();
         }
@@ -660,6 +730,54 @@ mod tests {
         daemon.revoked.store(true, Ordering::Release);
         old.result.recv_timeout(WAIT).unwrap().unwrap();
         assert!(daemon.calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_replaced_helper_cannot_register_after_its_successor() {
+        let daemon = Daemon::start();
+        conversation_bound(daemon.root.path(), "one").unwrap();
+        daemon.busy.store(true, Ordering::Release);
+        let old = daemon.helper();
+        assert_eq!(daemon.call(), "busy");
+        let _successor = take_ownership(daemon.root.path(), "newer").unwrap();
+        while daemon.calls.try_recv().is_ok() {}
+        daemon.busy.store(false, Ordering::Release);
+        old.result.recv_timeout(WAIT).unwrap().unwrap();
+        assert!(daemon.calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_final_receipt_ends_the_helper_before_it_claims_another_wake() {
+        let daemon = Daemon::start();
+        conversation_bound(daemon.root.path(), "one").unwrap();
+        let mut helper = daemon.helper();
+        helper.line();
+        daemon.call();
+        daemon.wakes.send("a").unwrap();
+        daemon.wakes.send("b").unwrap();
+        helper.line();
+        helper.settle_last("a", json!({"state":"failed","reason":"stopped"}));
+        assert_eq!(daemon.call(), "a failed");
+        // The input is still open here: the receipt alone retires the helper.
+        helper.result.recv_timeout(WAIT).unwrap().unwrap();
+        assert!(daemon.calls.try_recv().is_err());
+        assert!(helper.input.is_some());
+    }
+
+    #[test]
+    fn a_revoked_claim_is_never_offered_and_an_expired_one_never_repeated() {
+        let daemon = Daemon::start();
+        conversation_bound(daemon.root.path(), "one").unwrap();
+        let mut helper = daemon.helper();
+        helper.line();
+        daemon.call();
+        for wake in ["revoked", "expired", "next"] {
+            daemon.wakes.send(wake).unwrap();
+        }
+        assert_eq!(helper.line()["wake"]["id"], "expired");
+        helper.settle("expired", json!({"state":"accepted"}));
+        assert_eq!(daemon.call(), "expired accepted");
+        assert_eq!(helper.line()["wake"]["id"], "next");
     }
 
     #[test]

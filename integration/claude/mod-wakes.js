@@ -39,9 +39,16 @@ async function offer($, state, helper, wake) {
     block(state, helper);
     outcome = { state: 'unknown', reason: 'Claude did not confirm whether it took the wake' };
   }
-  await $.process.send({
-    token: helper.token, text: `${JSON.stringify({ id: wake.id, outcome })}\n`,
-  }).catch(() => {});
+  // A final receipt keeps the helper from claiming more work before its input closes.
+  const final = helper.closing || state.blocked;
+  try {
+    await $.process.send({
+      token: helper.token, text: `${JSON.stringify({ id: wake.id, outcome, final })}\n`,
+    });
+  } catch {
+    // The helper would wait forever for this receipt. Bkpr keeps the wake as unknown.
+    await $.process.close({ token: helper.token }).catch(() => {});
+  }
   helper.offering = false;
   if (state.blocked || helper.closing) await release($, state, helper);
 }

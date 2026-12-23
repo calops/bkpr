@@ -31,7 +31,7 @@ function fixture(submit = async ({ text }) => ({ text })) {
           ?? new Promise((resolve) => token.waiting.push(resolve)),
         send: async ({ token, text }) => { token.sent.push(JSON.parse(text)); },
         end: async ({ token }) => { token.ended = true; token.exit(); },
-        close: async ({ token }) => { token.ended = true; },
+        close: async ({ token }) => { token.ended = true; token.closed = true; token.exit(); },
       },
     },
   };
@@ -60,7 +60,7 @@ test('a wake enters the native queue as this plugin and reports its own receipt'
   ]);
   await run.wake(run.children[0], 'a');
   expect(run.prompts).toEqual([{ text: 'pointer a', wait: false }]);
-  expect(run.children[0].sent).toEqual([{ id: 'a', outcome: { state: 'accepted' } }]);
+  expect(run.children[0].sent).toEqual([{ id: 'a', outcome: { state: 'accepted' }, final: false }]);
   expect(run.children[0].ended).toBe(false);
 });
 
@@ -73,7 +73,7 @@ test('Stop reports the dropped wake and holds later ones until the user types', 
   expect(run.children[0].ended).toBe(false);
   drop({ drop: 'removed' });
   await settle();
-  expect(run.children[0].sent[0].outcome.state).toBe('failed');
+  expect(run.children[0].sent[0]).toMatchObject({ outcome: { state: 'failed' }, final: true });
   expect(run.children[0].ended).toBe(true);
   await run.raise('turn.complete');
   await run.raise('prompt.submit', { origin: { kind: 'plugin', name: 'other' } });
@@ -101,7 +101,7 @@ for (const [late, state] of [['drop', 'failed'], ['error', 'unknown']]) {
     await run.wake(run.children[1], 'b');
     pending[1].resolve({ text: 'pointer b' });
     await settle();
-    expect(run.children[1].sent).toEqual([{ id: 'b', outcome: { state: 'accepted' } }]);
+    expect(run.children[1].sent).toEqual([{ id: 'b', outcome: { state: 'accepted' }, final: false }]);
     expect(run.children[1].ended).toBe(false);
   });
 }
@@ -136,6 +136,21 @@ test('input entered before Stop does not lift it when it settles later', async (
   expect(run.children[0].ended).toBe(true);
   await run.raise('prompt.submit', typed);
   expect(run.children).toHaveLength(2);
+});
+
+test('a helper that cannot receive its receipt is replaced without another offer', async () => {
+  const run = fixture();
+  await run.raise('session.start');
+  run.children[0].line({ ready: 'one' });
+  const { send } = run.host.$.process;
+  run.host.$.process.send = async () => { throw new Error('closed pipe'); };
+  await run.wake(run.children[0], 'a');
+  run.host.$.process.send = send;
+  expect(run.children[0].closed).toBe(true);
+  expect(run.children).toHaveLength(2);
+  expect(run.prompts).toHaveLength(1);
+  await run.wake(run.children[1], 'b');
+  expect(run.children[1].sent[0]).toMatchObject({ id: 'b', outcome: { state: 'accepted' } });
 });
 
 test('an uncertain submission is unknown, never offered again and waits for the user', async () => {

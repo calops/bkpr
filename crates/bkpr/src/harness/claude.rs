@@ -57,15 +57,16 @@ const USAGE_MOD: NativeMod = NativeMod {
     register: "registerUsage",
 };
 
-/// Native wakes. Claude shows this plugin's name on every wake, and a release
-/// that refuses its newer API must not lose the usage plugin with it.
+/// Native wakes. Claude shows this plugin's name on every wake. A launch-local
+/// plugin replaces a user's plugin of the same name, so it isn't just `bkpr`. A
+/// release that refuses its newer API must not lose the usage plugin with it.
 const WAKE_MOD: NativeMod = NativeMod {
     directory: "wake-plugin",
     files: &[
         (
             ".claude-plugin/plugin.json",
             concat!(
-                r#"{"name":"bkpr","version":""#,
+                r#"{"name":"bkpr-native-wake","version":""#,
                 env!("CARGO_PKG_VERSION"),
                 r#"","description":"Wakes from Bkpr channels and roles","license":"MIT"}"#
             )
@@ -169,16 +170,11 @@ pub(super) fn usage_profile() -> Option<String> {
     })
 }
 
-/// Plugin roots for this launch. An installed bundle from an older Bkpr can lack
-/// a newer plugin, which then comes from the launch's own private directory.
+/// Plugin roots for this launch: the validated installed bundle, or the same
+/// assets in the launch's private directory.
 fn native_mods(installed: Option<&Path>, private: &Path, program: &Path) -> Result<Vec<PathBuf>> {
-    MODS.iter()
-        .map(|native| {
-            if let Some(root) = installed.map(|root| root.join(native.directory))
-                && root.is_dir()
-            {
-                return Ok(root);
-            }
+    if installed.is_none() {
+        for native in MODS {
             for (name, bytes) in native.assets(program)? {
                 let path = private.join(name);
                 std::fs::DirBuilder::new()
@@ -187,9 +183,10 @@ fn native_mods(installed: Option<&Path>, private: &Path, program: &Path) -> Resu
                     .create(path.parent().context("native mod asset has no parent")?)?;
                 assets::write_private(&path, &bytes)?;
             }
-            Ok(private.join(native.directory))
-        })
-        .collect()
+        }
+    }
+    let root = installed.unwrap_or(private);
+    Ok(MODS.map(|native| root.join(native.directory)).to_vec())
 }
 
 struct ArgumentPlan {
@@ -740,24 +737,6 @@ mod tests {
                     .contains(&json!(format!("mcp__bkpr__{tool}")))
             );
         }
-    }
-
-    #[test]
-    fn an_older_installed_bundle_still_gets_the_wake_plugin() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let (installed, private) = (root.path().join("installed"), root.path().join("private"));
-        std::fs::create_dir_all(installed.join(USAGE_MOD.directory))?;
-        let plugins = native_mods(Some(&installed), &private, Path::new("/absolute/bkpr"))?;
-        assert_eq!(
-            plugins,
-            [
-                installed.join(USAGE_MOD.directory),
-                private.join(WAKE_MOD.directory)
-            ]
-        );
-        let entry = std::fs::read_to_string(plugins[1].join("hooks/register.js"))?;
-        assert!(entry.contains("\"/absolute/bkpr\""));
-        Ok(())
     }
 
     #[test]
