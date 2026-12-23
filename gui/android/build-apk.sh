@@ -57,10 +57,7 @@ mkdir -p "$CARGO_TARGET_DIR"
 stage=$(mktemp -d "$CARGO_TARGET_DIR/apk.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
-mkdir -p "$stage/classes" "$stage/assets/licenses" "$stage/res/drawable-nodpi"
-cp ../preview/JetBrainsMono-NerdFont-{OFL.txt,NOTICE} \
-    ../../crates/bkpr-client/assets/{NOTICE,MaterialDesign-LICENSE,Apache-2.0.txt} \
-    "$stage/assets/licenses/"
+mkdir -p "$stage/classes" "$stage/assets" "$stage/res/drawable-nodpi"
 cp -R res/. "$stage/res/"
 manifest="$stage/AndroidManifest.xml"
 python3 - "$manifest" "$profile" <<'PY'
@@ -99,7 +96,6 @@ if [[ $flavor == foreground ]]; then
                 ;;
         esac
     done < unifiedpush-maven.lock
-    cp unifiedpush-NOTICE.txt unifiedpush-maven.lock "$stage/assets/licenses/"
     python3 - "$manifest" "$stage/connector/AndroidManifest.xml" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -147,6 +143,15 @@ PY
     rsvg-convert --width=72 --height=72 \
         --output="$stage/res/drawable-nodpi/notification_bee.png" ../../crates/bkpr-client/assets/bee.svg
 fi
+
+# D8 can add its own support methods to the app, so ship the notice of the one in use.
+unzip -q "$ANDROID_D8_JAR" LICENSE -d "$stage/d8"
+notices=android
+if [[ $flavor == foreground ]]; then notices=android-foreground; fi
+cargo fetch --locked  # collect.py reads the crates offline
+python3 ../../licenses/collect.py --output-name "$notices" --target "$triple" \
+    --manifest Cargo.toml "${features[@]}" --root d8="$stage/d8" --root ndk="$ANDROID_NDK_HOME" \
+    --root rust="$(rustc --print sysroot)/share/doc/rust" "$stage/assets/licenses"
 
 # Keep the canonical bee inside an adaptive icon's 66dp safe zone on its 108dp canvas.
 rsvg-convert --width=248 --height=248 --page-width=432 --page-height=432 \

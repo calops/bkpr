@@ -1,0 +1,257 @@
+# Redistributed code, data and artwork that Cargo cannot see, by shipped output.
+# native: the Nix package and the macOS installer. android: both Android flavors.
+# android-foreground: only the connected app.
+#
+# Files are relative to the repository root, or to a directory the build passes as
+# --root NAME=DIRECTORY when written NAME:PATH. A pinned dependency's notice must come
+# from that exact version; licenses/texts/SOURCES records where each copy was taken.
+
+[bkpr]
+name = "Bkpr"
+outputs = ["native", "android", "android-foreground"]
+license = "MIT"
+source = "https://github.com/calops/bkpr"
+files = ["LICENSE"]
+
+[rust-std]
+name = "Rust standard library"
+outputs = ["native", "android", "android-foreground"]
+license = "MIT OR Apache-2.0, with the exceptions listed in its notice"
+source = "https://github.com/rust-lang/rust"
+files = ["rust:COPYRIGHT-library.html"]
+
+[material-design-icons]
+name = "Material Design Icons"
+outputs = ["native", "android", "android-foreground"]
+license = "Apache-2.0"
+source = "https://github.com/Templarian/MaterialDesign"
+files = [
+    "crates/bkpr-client/assets/NOTICE",
+    "crates/bkpr-client/assets/MaterialDesign-LICENSE",
+    "crates/bkpr-client/assets/Apache-2.0.txt",
+]
+
+# Native package and macOS installer
+
+[ghostty]
+name = "Ghostty terminal engine and terminfo"
+version = "93967b7f9478e94dcbb42125c8a90f34feb40d75"
+outputs = ["native"]
+license = "MIT"
+source = "https://github.com/ghostty-org/ghostty"
+files = ["engine:LICENSE"]
+
+[ghostty-simdutf]
+name = "simdutf"
+version = "9.0.0"
+outputs = ["native"]
+license = "MIT"
+source = "https://github.com/simdutf/simdutf"
+files = ["engine:simdutf-MIT", "engine:simdutf-notices.h"]
+
+[ghostty-highway]
+name = "Highway"
+version = "66486a10623fa0d72fe91260f96c892e41aceb06"
+outputs = ["native"]
+license = "BSD-3-Clause"
+source = "https://github.com/google/highway"
+files = ["engine:zig-packages/N-V-__8AAGmZhABbsPJLfbqrh6JTHsXhY6qCaLAQyx25e0XE/LICENSE-BSD3"]
+
+[ghostty-wuffs]
+name = "Wuffs"
+version = "7411f488fe2e2c205c3d3b3d28638b7356522930"
+outputs = ["native"]
+license = "MIT"
+source = "https://github.com/google/wuffs-mirror-release-c"
+files = ["engine:zig-packages/N-V-__8AAP5JWgCGP_AD0teWpa4krRvE9VPZzvviGdbmN4jI/LICENSE-MIT"]
+
+[ghostty-uucode]
+name = "uucode"
+version = "0.2.0"
+outputs = ["native"]
+license = "MIT, with Unicode data"
+source = "https://github.com/jacobsandlund/uucode"
+files = ["engine:zig-packages/uucode-0.2.0-ZZjBPoGFVgCiflJNFc6Io8xzC67B6PA5bUkk4LT0kCxg/LICENSE.md"]
+
+[zig]
+name = "Zig standard library and compiler runtime"
+version = "0.17.0"
+outputs = ["native"]
+license = "MIT"
+source = "https://ziglang.org"
+files = ["licenses/texts/zig-LICENSE"]
+
+[libghostty-rs]
+name = "libghostty-rs"
+outputs = ["native"]
+license = "MIT"
+source = "https://github.com/calops/bkpr/tree/main/vendor/libghostty-rs"
+files = ["vendor/libghostty-rs/LICENSE"]
+
+[vnc-rs]
+name = "vnc-rs"
+version = "0.6.1"
+outputs = ["native"]
+license = "MIT"
+source = "https://github.com/HsuJv/vnc-rs"
+statement = "Notices of its DES and zlib sources are in share/licenses/vnc-rs."
+files = ["vendor/vnc-rs/LICENSE-MIT"]
+
+[sqlite]
+name = "SQLite"
+outputs = ["native"]
+license = "Public domain"
+source = "https://sqlite.org/copyright.html"
+files = []
+
+# Android native library
+
+[android-llvm]
+name = "Android NDK LLVM runtimes (libc++, libc++abi, libunwind, compiler-rt)"
+version = "r30"
+outputs = ["android", "android-foreground"]
+license = "Apache-2.0 WITH LLVM-exception, with the exceptions listed in its notice"
+source = "https://developer.android.com/ndk"
+files = ["ndk:toolchains/llvm/prebuilt/linux-x86_64/NOTICE"]
+
+[android-sysroot]
+name = "Android NDK startup objects and headers"
+version = "r30"
+outputs = ["android", "android-foreground"]
+license = "Apache-2.0 and BSD, as listed in its notice"
+source = "https://developer.android.com/ndk"
+files = ["ndk:toolchains/llvm/prebuilt/linux-x86_64/sysroot/NOTICE"]
+
+[android-cpufeatures]
+name = "Android NDK cpufeatures (in Skia)"
+version = "r30"
+outputs = ["android", "android-foreground"]
+license = "BSD-2-Clause"
+source = "https://developer.android.com/ndk"
+files = ["ndk:sources/android/cpufeatures/NOTICE"]
+
+[skia]
+name = "Skia, with skcms and the Vulkan headers"
+version = "m157.2"
+outputs = ["android", "android-foreground"]
+license = "BSD-3-Clause"
+source = "https://github.com/rust-skia/skia"
+files = [
+    "licenses/texts/skia-LICENSE",
+    "licenses/texts/skia-skcms-LICENSE",
+    "licenses/texts/skia-vulkan-LICENSE",
+]
+
+[skia-expat]
+name = "Expat (in Skia)"
+version = "a70841d9ffa64ddde29ab824ed6305035ebe4c47"
+outputs = ["android", "android-foreground"]
+license = "MIT"
+source = "https://github.com/libexpat/libexpat"
+files = ["licenses/texts/skia-expat-COPYING"]
+
+[skia-freetype]
+name = "FreeType (in Skia)"
+version = "37515cf56ba3349656049edbed89ffc6f6466f2d"
+outputs = ["android", "android-foreground"]
+license = "FTL"
+source = "https://freetype.org"
+statement = "Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved."
+files = ["licenses/texts/skia-freetype-LICENSE.TXT", "licenses/texts/skia-freetype-FTL.TXT"]
+
+[skia-libjpeg-turbo]
+name = "libjpeg-turbo (in Skia)"
+version = "640f254ad0fa03f6b1f29f89b7dd9366f2f6e533"
+outputs = ["android", "android-foreground"]
+license = "IJG AND BSD-3-Clause"
+source = "https://libjpeg-turbo.org"
+statement = "This software is based in part on the work of the Independent JPEG Group."
+files = ["licenses/texts/skia-libjpeg-turbo-LICENSE.md", "licenses/texts/skia-libjpeg-turbo-README.ijg"]
+
+[skia-libpng]
+name = "libpng (in Skia)"
+version = "3061454d980de7d53608f594194cfac722721d2a"
+outputs = ["android", "android-foreground"]
+license = "libpng-2.0"
+source = "http://www.libpng.org/pub/png/libpng.html"
+files = ["licenses/texts/skia-libpng-LICENSE"]
+
+[skia-vulkan-memory-allocator]
+name = "Vulkan Memory Allocator (in Skia)"
+version = "eb744ea7a2b17040121b4bbb4d6f9e8a77e3cae7"
+outputs = ["android", "android-foreground"]
+license = "MIT"
+source = "https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator"
+files = ["licenses/texts/skia-vma-LICENSE.txt"]
+
+[skia-wuffs]
+name = "Wuffs (in Skia)"
+version = "7411f488fe2e2c205c3d3b3d28638b7356522930"
+outputs = ["android", "android-foreground"]
+license = "MIT"
+source = "https://github.com/google/wuffs-mirror-release-c"
+files = ["licenses/texts/skia-wuffs-LICENSE"]
+
+[skia-zlib]
+name = "zlib, Chromium version (in Skia)"
+version = "456ae730017b9b4bd3371927abc82627fd51feef"
+outputs = ["android", "android-foreground"]
+license = "Zlib AND BSD-3-Clause"
+source = "https://chromium.googlesource.com/chromium/src/third_party/zlib"
+files = ["licenses/texts/skia-zlib-LICENSE"]
+
+# Android fonts and artwork
+
+[dejavu-sans-mono]
+name = "DejaVu Sans Mono"
+version = "2.37"
+outputs = ["android", "android-foreground"]
+license = "Bitstream Vera and Arev"
+source = "https://dejavu-fonts.github.io"
+files = ["licenses/texts/dejavu-LICENSE"]
+
+[jetbrains-mono-nerd-font]
+name = "JetBrainsMono Nerd Font"
+version = "3.5.0"
+outputs = ["android", "android-foreground"]
+license = "OFL-1.1; bundled icon sets as listed in its notice"
+source = "https://github.com/ryanoasis/nerd-fonts"
+files = ["gui/preview/JetBrainsMono-NerdFont-NOTICE", "gui/preview/JetBrainsMono-NerdFont-OFL.txt"]
+
+[codicons]
+name = "Visual Studio Code Codicons, Copyright (c) Microsoft Corporation"
+version = "cb0b06467280994329327722bc71dcd5ffda27e5"
+outputs = ["android", "android-foreground"]
+license = "CC-BY-4.0"
+source = "https://github.com/microsoft/vscode-codicons"
+statement = "Bkpr recolors the icons to match its theme."
+files = ["licenses/texts/codicons-LICENSE"]
+
+[opencode-logo]
+name = "OpenCode logo, a trademark of Anomaly"
+version = "2c1ecf7ecb26da7f02de8993a211f57bd636bb97"
+outputs = ["android", "android-foreground"]
+license = "MIT"
+source = "https://github.com/anomalyco/opencode"
+files = ["licenses/texts/opencode-LICENSE"]
+
+# Android Java code
+
+[r8]
+name = "D8 and R8 support code added to classes.dex"
+outputs = ["android", "android-foreground"]
+license = "BSD-3-Clause, with the exceptions listed in its notice"
+source = "https://r8.googlesource.com/r8"
+files = ["d8:LICENSE"]
+
+[unifiedpush]
+name = "UnifiedPush connector and its Java dependencies"
+outputs = ["android-foreground"]
+license = "Apache-2.0, BSD-3-Clause and BSD-2-Clause, as listed in its notice"
+source = "https://codeberg.org/UnifiedPush/android-connector"
+files = [
+    "gui/android/unifiedpush-NOTICE.txt",
+    "gui/android/unifiedpush-maven.lock",
+    "licenses/texts/kotlin-COPYRIGHT.txt",
+    "licenses/texts/kotlin-NOTICE.txt",
+]

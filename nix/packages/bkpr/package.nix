@@ -13,6 +13,8 @@
   openssh,
   openssl,
   pkg-config,
+  cargo-about,
+  python3,
   libghostty-vt,
 }:
 stdenvNoCC.mkDerivation (
@@ -20,6 +22,8 @@ stdenvNoCC.mkDerivation (
   let
     rustc = rustPlatform.rust.rustc;
     unwrappedRustc = rustc.unwrapped or rustc;
+    # Copied from the compiler that links its standard library into the binaries.
+    rustDocs = lib.getOutput "doc" unwrappedRustc;
     buildOnlyDependencies = [
       rustc
       unwrappedRustc
@@ -94,7 +98,7 @@ stdenvNoCC.mkDerivation (
         cargoHash
         cargoDeps
         ;
-      nativeBuildInputs = [ installShellFiles pkg-config ];
+      nativeBuildInputs = [ installShellFiles pkg-config cargo-about python3 ];
       buildInputs = [ openssl ] ++ lib.optionals stdenvNoCC.hostPlatform.isLinux [ glib ];
       BKPR_GHOSTTY_VT_DIR = libghostty-vt;
       GHOSTTY_INSTALL_DIR = libghostty-vt;
@@ -143,6 +147,15 @@ stdenvNoCC.mkDerivation (
               ' "vendor/vnc-rs/src/$source" > "$notice"
               chmod 444 "$notice"
             done
+          fi
+          if [ -d licenses ]; then
+            rust_notice=$(find ${rustDocs}/share/doc -maxdepth 2 -name COPYRIGHT-library.html -print -quit)
+            python3 licenses/collect.py --output-name native \
+              --target ${stdenvNoCC.hostPlatform.rust.rustcTarget} \
+              --manifest crates/bkpr/Cargo.toml --manifest crates/bkpr-server/Cargo.toml \
+              --root rust="$(dirname "$rust_notice")" \
+              --root engine=${libghostty-vt}/share/licenses/libghostty-vt \
+              "$out/share/licenses/bkpr/third-party"
           fi
         ''
         + lib.optionalString (stdenvNoCC.buildPlatform.canExecute stdenvNoCC.hostPlatform) ''

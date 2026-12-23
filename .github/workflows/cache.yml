@@ -96,6 +96,19 @@ jobs:
           package=$(nix path-info .#bkpr)
           "$package/bin/bkpr" --help
           "$package/bin/bkprd" --help
+      - name: Check packaged license notices
+        run: |
+          case "$(uname -sm)" in
+            "Linux x86_64") target=x86_64-unknown-linux-gnu ;;
+            "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
+            "Darwin arm64") target=aarch64-apple-darwin ;;
+          esac
+          python3 licenses/test_notices.py
+          binaries=$(nix path-info .#bkpr.binaries)
+          # The public package links the notices of the binaries it wraps.
+          diff -r "$(nix path-info .#bkpr)/share/licenses/bkpr" "$binaries/share/licenses/bkpr"
+          python3 licenses/check.py --output-name native --target "$target" \
+            --notices share/licenses/bkpr/third-party --binary bin/bkpr --binary bin/bkprd "$binaries"
       - name: Build standalone Apple Silicon installer
         if: runner.os == 'macOS'
         run: |
@@ -150,6 +163,12 @@ jobs:
           test ! -d /nix/store
           sudo installer -pkg "$RUNNER_TEMP/bkpr-macos-arm64-unsigned.pkg" -target /
           python3 .github/scripts/smoke-macos-package.py
+      - name: Check installed license notices
+        run: |
+          python3 licenses/check.py --output-name native --target aarch64-apple-darwin \
+            --notices share/licenses/bkpr/third-party \
+            --binary lib/bkpr/bin/bkpr --binary lib/bkpr/bin/bkprd \
+            --require share/licenses/openssl/LICENSE.txt /usr/local
   promote-unstable:
     if: >-
       always() && !cancelled() && github.ref_type == 'tag' && needs.prepare.outputs.release == 'true' &&

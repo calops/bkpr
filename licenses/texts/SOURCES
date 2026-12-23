@@ -1,0 +1,35 @@
+# Exact origin of each file in this directory.
+MPL-2.0.txt https://www.mozilla.org/media/MPL/2.0/index.txt
+RustCrypto-der-LICENSE-MIT https://raw.githubusercontent.com/RustCrypto/formats/4214bd5c420215ce9063fa6e7c3049183f6c2eb7/der/LICENSE-MIT
+blake2_simd-LICENSE https://raw.githubusercontent.com/oconnor663/blake2_simd/47714dc3c424e82213d7f2eb4a833e3843017be5/LICENSE
+codicons-LICENSE https://raw.githubusercontent.com/microsoft/vscode-codicons/cb0b06467280994329327722bc71dcd5ffda27e5/LICENSE
+dejavu-LICENSE https://raw.githubusercontent.com/dejavu-fonts/dejavu-fonts/version_2_37/LICENSE
+delegate-LICENSE-MIT https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-MIT
+jni-rs-LICENSE-MIT https://raw.githubusercontent.com/jni-rs/jni-rs/5ae9458a4ec44c5318f37ddc7569c1d4ae8a69e7/LICENSE-MIT
+jni-sys-LICENSE-MIT https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-MIT
+kotlin-COPYRIGHT.txt https://raw.githubusercontent.com/JetBrains/kotlin/v2.2.10/license/COPYRIGHT.txt
+kotlin-NOTICE.txt https://raw.githubusercontent.com/JetBrains/kotlin/v2.2.10/license/NOTICE.txt
+lyon-LICENSE-MIT https://raw.githubusercontent.com/nical/lyon/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT
+ndk-LICENSE-MIT https://raw.githubusercontent.com/rust-mobile/ndk/49bbbba16c58ff63cb8a0ad0eca5a9fb7ecaec25/LICENSE-MIT
+objc2-LICENSE.md https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md
+opencode-LICENSE https://raw.githubusercontent.com/anomalyco/opencode/2c1ecf7ecb26da7f02de8993a211f57bd636bb97/LICENSE
+russh-LICENSE.txt https://raw.githubusercontent.com/warp-tech/russh/4977b1afba8802137ac93f3e2c8bf916c35f437c/LICENSE.txt
+rust-skia-LICENSE https://raw.githubusercontent.com/rust-skia/rust-skia/30669978c3f39a73e8a7ac74eead8d414eb1891d/LICENSE
+sec1_decode-MIT.txt Written for Bkpr: neither the crate nor its repository has a license file. Cargo.toml declares MIT.
+skia-LICENSE https://raw.githubusercontent.com/rust-skia/skia/m157.2/LICENSE
+skia-expat-COPYING https://chromium.googlesource.com/external/github.com/libexpat/libexpat.git/+/a70841d9ffa64ddde29ab824ed6305035ebe4c47/expat/COPYING
+skia-freetype-FTL.TXT https://chromium.googlesource.com/chromium/src/third_party/freetype2.git/+/37515cf56ba3349656049edbed89ffc6f6466f2d/docs/FTL.TXT
+skia-freetype-LICENSE.TXT https://chromium.googlesource.com/chromium/src/third_party/freetype2.git/+/37515cf56ba3349656049edbed89ffc6f6466f2d/LICENSE.TXT
+skia-libjpeg-turbo-LICENSE.md https://chromium.googlesource.com/chromium/deps/libjpeg_turbo.git/+/640f254ad0fa03f6b1f29f89b7dd9366f2f6e533/LICENSE.md
+skia-libjpeg-turbo-README.ijg https://chromium.googlesource.com/chromium/deps/libjpeg_turbo.git/+/640f254ad0fa03f6b1f29f89b7dd9366f2f6e533/README.ijg
+skia-libpng-LICENSE https://skia.googlesource.com/third_party/libpng.git/+/3061454d980de7d53608f594194cfac722721d2a/LICENSE
+skia-skcms-LICENSE https://raw.githubusercontent.com/rust-skia/skia/m157.2/modules/skcms/LICENSE
+skia-vma-LICENSE.txt https://chromium.googlesource.com/external/github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/+/eb744ea7a2b17040121b4bbb4d6f9e8a77e3cae7/LICENSE.txt
+skia-vulkan-LICENSE https://raw.githubusercontent.com/rust-skia/skia/m157.2/include/third_party/vulkan/LICENSE
+skia-wuffs-LICENSE https://skia.googlesource.com/external/github.com/google/wuffs-mirror-release-c.git/+/7411f488fe2e2c205c3d3b3d28638b7356522930/LICENSE
+skia-zlib-LICENSE https://chromium.googlesource.com/chromium/src/third_party/zlib/+/456ae730017b9b4bd3371927abc82627fd51feef/LICENSE
+slint-helpers-COPYRIGHT The header of every source file in const-field-offset 0.2.1 and vtable 0.5.1.
+taffy-LICENSE https://raw.githubusercontent.com/DioxusLabs/taffy/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a/LICENSE
+wezterm-LICENSE.md https://raw.githubusercontent.com/wez/wezterm/edeae72b5fc55c7fa4aa1d08bbefd08c5493f757/LICENSE.md
+yamux-LICENSE-MIT https://raw.githubusercontent.com/paritytech/yamux/cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d/LICENSE-MIT
+zig-LICENSE LICENSE in https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
