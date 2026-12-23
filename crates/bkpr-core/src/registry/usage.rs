@@ -52,9 +52,22 @@ pub(crate) struct Replaced {
 }
 
 #[derive(Debug)]
-struct Revision {
+pub(crate) struct Revision {
     sources: Arc<[Arc<UsageSource>]>,
+    summaries: OnceLock<curation::Summaries>,
     curated: OnceLock<UsageView>,
+}
+impl Revision {
+    fn summaries(&self) -> &curation::Summaries {
+        self.summaries
+            .get_or_init(|| curation::summarize(&self.sources))
+    }
+}
+impl Replaced {
+    /// Previous report of the same launch.
+    pub(crate) fn source(&self) -> Option<Arc<UsageSource>> {
+        self._source.as_ref().map(|(source, _)| Arc::clone(source))
+    }
 }
 impl Default for Service {
     fn default() -> Self {
@@ -69,6 +82,22 @@ impl Default for Service {
             changed: Condvar::new(),
             waiters: Semaphore::new(MAX_WAITERS),
         }
+    }
+}
+impl State {
+    fn capture(&mut self) -> Arc<Revision> {
+        let sources = &self.sources;
+        let captured = self.captured.get_or_insert_with(|| {
+            Arc::new(Revision {
+                sources: sources
+                    .values()
+                    .map(|(source, _)| Arc::clone(source))
+                    .collect(),
+                summaries: OnceLock::new(),
+                curated: OnceLock::new(),
+            })
+        });
+        Arc::clone(captured)
     }
 }
 impl Prepared {
@@ -195,19 +224,12 @@ impl Service {
         if unchanged(&state) {
             return Ok((revision, None));
         }
-        let State {
-            sources, captured, ..
-        } = &mut *state;
-        let snapshot = captured.get_or_insert_with(|| {
-            Arc::new(Revision {
-                sources: sources
-                    .values()
-                    .map(|(source, _)| Arc::clone(source))
-                    .collect(),
-                curated: OnceLock::new(),
-            })
-        });
-        Ok((revision, Some(Arc::clone(snapshot))))
+        Ok((revision, Some(state.capture())))
+    }
+
+    /// Current sources, whose grouping is shared with subscribers of the same revision.
+    pub(super) fn revision(&self) -> Arc<Revision> {
+        self.state.lock().unwrap().capture()
     }
 
     fn curated<'a>(&self, revision: u64, snapshot: &'a Revision) -> &'a UsageView {
@@ -216,6 +238,7 @@ impl Service {
                 self.instance_id.clone(),
                 revision,
                 Arc::clone(&snapshot.sources),
+                snapshot.summaries(),
             )
         })
     }
@@ -240,6 +263,27 @@ impl Service {
     }
 }
 impl Registry {
+    /// Compare the Summary groups of each accepted revision, in publication order and
+    /// without holding a lock that reports or panes need while grouping.
+    pub(super) fn compare_usage_rows(&self) {
+        let _order = self.inner.usage_rows.lock().unwrap();
+        loop {
+            let update = self.inner.usage_events.lock().unwrap().next_update();
+            let Some(update) = update else {
+                return;
+            };
+            let workspaces = {
+                let state = self.inner.state.lock().unwrap();
+                let panes = state.record.registry.panes.iter();
+                panes
+                    .filter_map(|pane| Some((pane.id.clone(), pane.workspace_id.clone()?)))
+                    .collect()
+            };
+            let rows = update.rows(&workspaces);
+            self.inner.usage_events.lock().unwrap().observe_rows(&rows);
+        }
+    }
+
     /// Read or wait for a usage revision without holding registry locks.
     pub(crate) fn request_usage(
         &self,

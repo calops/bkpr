@@ -6,6 +6,7 @@ use bkpr_protocol::{HarnessKind, usage::*};
 use grouping::{DeadlinePrecision, ReportKey};
 use std::{
     collections::{BTreeMap, HashMap},
+    ops::Range,
     sync::Arc,
 };
 
@@ -178,11 +179,9 @@ fn agents(reports: &[UsageReportRef]) -> u16 {
     reports.chunk_by(|left, right| left.0 == right.0).count() as u16
 }
 
-fn provider(inputs: &Inputs<'_>, offset: u16, groups: &[Vec<UsageReportRef>]) -> UsageProvider {
+fn summary(inputs: &Inputs<'_>, offset: u16, groups: &[Vec<UsageReportRef>]) -> Vec<UsageSummary> {
     let mut summary: Vec<UsageSummary> = Vec::new();
-    let mut details: Vec<UsageDetail> = Vec::new();
     let mut summary_classes = HashMap::new();
-    let mut detail_classes = HashMap::new();
     for (index, reports) in groups.iter().enumerate() {
         let account = offset + index as u16;
         let first = reports[0];
@@ -217,7 +216,33 @@ fn provider(inputs: &Inputs<'_>, offset: u16, groups: &[Vec<UsageReportRef>]) ->
                 agents: 0,
             });
         }
+    }
 
+    for group in &mut summary {
+        let profile = group.kind == UsageGroupKind::LocalProfile;
+        group.selected = *group
+            .reports
+            .iter()
+            .max_by_key(|&&reference| inputs.report_rank(reference))
+            .unwrap();
+        // A Claude profile can change logins. Keep the winning measured report whole.
+        let samples = if profile {
+            std::slice::from_ref(&group.selected)
+        } else {
+            &group.reports
+        };
+        group.windows = inputs.select_windows(samples);
+        group.reports.sort_unstable();
+        group.agents = agents(&group.reports);
+    }
+    summary
+}
+
+fn details(inputs: &Inputs<'_>, offset: u16, groups: &[Vec<UsageReportRef>]) -> Vec<UsageDetail> {
+    let mut details: Vec<UsageDetail> = Vec::new();
+    let mut detail_classes = HashMap::new();
+    for (index, reports) in groups.iter().enumerate() {
+        let account = offset + index as u16;
         for &reference in reports {
             let (source, usage) = inputs.report(reference);
             let section = if !windows(usage).is_empty() && separate_unverified(source, usage) {
@@ -251,42 +276,25 @@ fn provider(inputs: &Inputs<'_>, offset: u16, groups: &[Vec<UsageReportRef>]) ->
             }
         }
     }
-
-    for group in &mut summary {
-        let profile = group.kind == UsageGroupKind::LocalProfile;
-        group.selected = *group
-            .reports
-            .iter()
-            .max_by_key(|&&reference| inputs.report_rank(reference))
-            .unwrap();
-        // A Claude profile can change logins. Keep the winning measured report whole.
-        let samples = if profile {
-            std::slice::from_ref(&group.selected)
-        } else {
-            &group.reports
-        };
-        group.windows = inputs.select_windows(samples);
-        group.reports.sort_unstable();
-        group.agents = agents(&group.reports);
-    }
     for detail in &mut details {
         detail.reports.sort_unstable();
         detail.agents = agents(&detail.reports);
     }
-    UsageProvider {
-        multiple_accounts: groups.len() > 1,
-        summary,
-        details,
-    }
+    details
 }
 
-/// Produce one immutable view from the sources captured in the same store revision.
-pub(super) fn project(
-    instance_id: String,
-    revision: u64,
-    sources: Arc<[Arc<UsageSource>]>,
-) -> UsageView {
-    let inputs = Inputs { sources: &sources };
+/// Compact groups of one revision, shared by every client's Summary and by usage events.
+#[derive(Debug)]
+pub(super) struct Summaries {
+    /// Reports of each account in canonical order.
+    groups: Vec<Vec<UsageReportRef>>,
+    /// Range of accounts and Summary groups of each provider.
+    providers: Vec<(Range<usize>, Vec<UsageSummary>)>,
+}
+
+/// Group one revision the way Summary displays it, without building Details.
+pub(super) fn summarize(sources: &[Arc<UsageSource>]) -> Summaries {
+    let inputs = Inputs { sources };
     let mut orders = BTreeMap::<UsageAccountKey<'_>, Vec<UsageReportRef>>::new();
     for (index, source) in sources.iter().enumerate() {
         for (account, usage) in source.report.accounts.iter().enumerate() {
@@ -296,27 +304,84 @@ pub(super) fn project(
                 .push(UsageReportRef(index as u16, account as u8));
         }
     }
-    let mut provider_counts = HashMap::<&str, usize>::new();
-    let mut positions = HashMap::with_capacity(orders.len());
-    let mut anchors = Vec::with_capacity(orders.len());
-    let mut groups = Vec::with_capacity(orders.len());
-    let mut providers = Vec::new();
+    let ids: Vec<_> = orders.keys().map(|key| key.provider_id).collect();
+    let groups: Vec<_> = orders.into_values().collect();
     let mut start = 0;
-    let mut previous = None;
-    for (key, reports) in orders {
-        if previous.is_some_and(|id| id != key.provider_id) {
-            providers.push(provider(&inputs, start as u16, &groups[start..]));
-            start = anchors.len();
-        }
-        previous = Some(key.provider_id);
+    let providers = ids
+        .chunk_by(|left, right| left == right)
+        .map(|accounts| {
+            let range = start..start + accounts.len();
+            start = range.end;
+            let summary = summary(&inputs, range.start as u16, &groups[range.clone()]);
+            (range, summary)
+        })
+        .collect();
+    Summaries { groups, providers }
+}
+
+/// One displayed Summary group without a verified account.
+pub(super) struct UnverifiedRow<'a> {
+    pub(super) reports: Vec<(&'a UsageSource, &'a AccountUsage)>,
+    /// Exact samples that the group displays.
+    pub(super) windows: Vec<(&'a UsageSource, &'a AccountUsage, &'a UsageWindow)>,
+}
+
+impl Summaries {
+    pub(super) fn unverified<'a>(
+        &'a self,
+        sources: &'a [Arc<UsageSource>],
+    ) -> impl Iterator<Item = UnverifiedRow<'a>> {
+        self.providers
+            .iter()
+            .flat_map(|(_, summary)| summary)
+            .filter(|group| group.kind != UsageGroupKind::Account)
+            .map(move |group| {
+                let report = |&reference: &UsageReportRef| {
+                    let UsageReportRef(source, account) = reference;
+                    let source: &UsageSource = &sources[usize::from(source)];
+                    (source, &source.report.accounts[usize::from(account)])
+                };
+                UnverifiedRow {
+                    reports: group.reports.iter().map(report).collect(),
+                    windows: group
+                        .windows
+                        .iter()
+                        .map(|UsageWindowRef(reference, index)| {
+                            let (source, usage) = report(reference);
+                            (source, usage, &windows(usage)[usize::from(*index)])
+                        })
+                        .collect(),
+                }
+            })
+    }
+}
+
+/// Produce one immutable view from the sources captured in the same store revision.
+pub(super) fn project(
+    instance_id: String,
+    revision: u64,
+    sources: Arc<[Arc<UsageSource>]>,
+    summaries: &Summaries,
+) -> UsageView {
+    let inputs = Inputs { sources: &sources };
+    let Summaries { groups, providers } = summaries;
+    let anchors: Vec<_> = groups.iter().map(|reports| reports[0]).collect();
+    let mut provider_counts = HashMap::<&str, usize>::new();
+    let mut positions = HashMap::with_capacity(anchors.len());
+    for (index, &anchor) in anchors.iter().enumerate() {
+        let (source, usage) = inputs.report(anchor);
+        let key = account_group_key(source, usage);
         *provider_counts.entry(key.provider_id).or_default() += 1;
-        positions.insert(key, anchors.len() as u16);
-        anchors.push(reports[0]);
-        groups.push(reports);
+        positions.insert(key, index as u16);
     }
-    if start < anchors.len() {
-        providers.push(provider(&inputs, start as u16, &groups[start..]));
-    }
+    let providers = providers
+        .iter()
+        .map(|(range, summary)| UsageProvider {
+            multiple_accounts: range.len() > 1,
+            summary: summary.clone(),
+            details: details(&inputs, range.start as u16, &groups[range.clone()]),
+        })
+        .collect();
 
     let focus = sources
         .iter()

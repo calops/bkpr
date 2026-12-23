@@ -100,11 +100,14 @@ impl Registry {
                 captures.authorize(&launch)?;
                 ensure!(lifetime.is_alive(), "usage reporting launch exited");
                 let replaced = captures.usage.publish(prepared)?;
+                let update = super::usage::events::RowUpdate::new(&captures.usage, &source, replaced.source());
                 // Taken before captures is released, so readings compare in this order.
                 let mut events = self.inner.usage_events.lock().unwrap();
                 drop(captures);
                 events.observe(&source, workspace.as_deref());
+                events.queue_update(update);
                 drop(events);
+                self.compare_usage_rows();
                 drop(replaced);
                 let _ = self.inner.ci_wake.try_send(());
                 Ok(json!({"accepted":true}))

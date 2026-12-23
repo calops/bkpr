@@ -741,6 +741,8 @@ const FIVE_HOURS: u64 = 18_000_000;
 /// Report one account's five-hour window. Returns once the daemon accepted it.
 fn measure(agent: &Agent, account: (&str, &str), used: f64, at_ms: u64, resets_at_ms: u64) {
     let (provider, account) = account;
+    // No name stands for a report without a native account ID.
+    let account = (!account.is_empty()).then_some(account);
     let previous = agent.json("usage").map(|report| report["sequence"].clone());
     let sequence = previous.and_then(|it| it.as_u64()).unwrap_or(0) + 1;
     let report = json!({
@@ -820,7 +822,7 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
             channel_id: channel_id.clone(),
             before: None,
             after: None,
-            limit: 10,
+            limit: 16,
             supports_file_attachments: true,
             supports_attachment_spans: true,
             supports_events: true,
@@ -861,6 +863,12 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
     // Due, but without a Coordinator to hear it.
     let events = recorded(1);
     assert_eq!(events[0].0, "usage.reset_due");
+    // Both agents share one row in the Usage Summary, without a verified account.
+    let assumed = ("opencode-go", "");
+    let reset = now + FIVE_HOURS / 2;
+    measure(busy, assumed, 0.4, now - 600_000, reset);
+    measure(unknown, assumed, 0.6, now - 590_000, reset);
+    recorded(2);
     appoint(
         &daemon,
         &endpoint.socket,
@@ -879,10 +887,26 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
     woken.push("usage.reset_due");
     until("due wake", || (lead.woken_by() == woken).then_some(()));
     measure(other, heard, 0.0, now - 50_000, elapsed + FIVE_HOURS);
-    recorded(4);
+    recorded(5);
+
+    // One event for the row, whoever reports it, and only for the Coordinator.
+    measure(busy, assumed, 0.96, now - 580_000, reset);
+    measure(unknown, assumed, 0.97, now - 570_000, reset);
+    woken.push("usage.threshold");
+    until("row wake", || (lead.woken_by() == woken).then_some(()));
+    // Two rows, so one event for each of them.
+    let separate = ("anthropic", "");
+    for (agent, at) in [(busy, 560_000), (unknown, 550_000)] {
+        measure(agent, separate, 0.4, now - at, reset);
+        measure(agent, separate, 0.96, now - at + 1_000, reset);
+        woken.push("usage.threshold");
+        until("separate wake", || (lead.woken_by() == woken).then_some(()));
+    }
+    let events = recorded(8);
+    assert!(events[5].1.contains("unverified account"), "{events:?}");
+    assert!(busy.wakes().is_empty());
 
     let shared = ("anthropic", "shared");
-    let reset = now + FIVE_HOURS / 2;
     for (agent, at) in [(busy, 500_000), (resting, 490_000), (unknown, 480_000)] {
         measure(agent, shared, 0.4, now - at, reset);
     }
@@ -910,21 +934,26 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
     for agent in [resting, unknown, other] {
         assert!(agent.wakes().is_empty());
     }
-    let events = recorded(7);
+    let events = recorded(11);
     let kinds: Vec<_> = events.iter().map(|(kind, _)| kind.as_str()).collect();
     assert_eq!(
         kinds,
         [
             "usage.reset_due",
+            "usage.threshold",
             "usage.reset",
             "usage.reset_due",
             "usage.reset",
             "usage.threshold",
             "usage.threshold",
+            "usage.threshold",
+            "usage.threshold",
+            "usage.threshold",
             "usage.reset",
         ]
     );
-    assert_eq!(event_kinds(&other.history()).len(), 7);
+    // An agent reads the same record, up to its page limit.
+    assert_eq!(event_kinds(&other.history()).len(), 10);
     drop(_lifetime);
     daemon.shutdown_host();
 }

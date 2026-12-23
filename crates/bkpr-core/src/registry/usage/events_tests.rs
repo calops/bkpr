@@ -847,3 +847,280 @@ fn a_length_that_comes_without_a_new_amount_corrects_the_schedule() {
     assert!(!feed.0.is_current(advisory));
     assert_eq!(feed.0.next_due_ms(), None);
 }
+
+/// Reports without a verified account, grouped by the real Summary.
+#[derive(Default)]
+struct Summary {
+    service: Service,
+    tracker: Tracker,
+    sequence: u64,
+}
+
+/// Identity of a report: provider, account and local ID.
+type Login<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+
+const PROFILE: Login<'static> = ("anthropic", None, Some("claude-profile:default"));
+const CODEX: Login<'static> = ("openai-codex", None, None);
+const GO: Login<'static> = ("opencode-go", None, Some("snapshot:1"));
+
+impl Summary {
+    fn send(
+        &mut self,
+        (harness, launch): (HarnessKind, &str),
+        (provider, account_id, local_id): Login<'_>,
+        at_ms: u64,
+        used: f64,
+        reset: Option<u64>,
+    ) -> Vec<Notice> {
+        let windows = vec![window("five_hour", used, reset, Some(18_000))];
+        let mut source = report(harness, account_id, local_id, at_ms, windows);
+        self.sequence += 1;
+        source.launch_id = launch.into();
+        source.pane_id = format!("pane-{launch}");
+        source.report.sequence = self.sequence;
+        source.report.accounts[0].account.provider_id = provider.into();
+        source.report.accounts[0].account.account_label = None;
+        source.report.active.clear();
+        self.publish(source)
+    }
+
+    fn publish(&mut self, source: UsageSource) -> Vec<Notice> {
+        let prepared = Service::prepare(source).unwrap();
+        let source = prepared.source();
+        let replaced = self.service.publish(prepared).unwrap();
+        self.tracker.observe(&source, Some("home"));
+        let update = RowUpdate::new(&self.service, &source, replaced.source());
+        self.tracker.queue_update(update);
+        while let Some(update) = self.tracker.next_update() {
+            // One workspace per launch.
+            let sources = update.revision.sources.iter();
+            let workspaces = sources
+                .map(|source| (source.pane_id.clone(), format!("home-{}", source.launch_id)))
+                .collect();
+            let rows = update.rows(&workspaces);
+            self.tracker.observe_rows(&rows);
+        }
+        std::mem::take(&mut self.tracker.pending)
+    }
+}
+
+fn homes(launches: &[&str]) -> BTreeSet<String> {
+    launches.iter().map(|it| format!("home-{it}")).collect()
+}
+
+const CLAUDE_A: (HarnessKind, &str) = (HarnessKind::Claude, "a");
+const CLAUDE_B: (HarnessKind, &str) = (HarnessKind::Claude, "b");
+const CODEX_A: (HarnessKind, &str) = (HarnessKind::Codex, "a");
+const CODEX_B: (HarnessKind, &str) = (HarnessKind::Codex, "b");
+const CODEX_C: (HarnessKind, &str) = (HarnessKind::Codex, "c");
+
+#[test]
+fn one_claude_profile_makes_one_set_of_events() {
+    let mut feed = Summary::default();
+    let end = Some(RESET);
+    assert!(feed.send(CLAUDE_A, PROFILE, T0, 0.4, end).is_empty());
+    assert!(feed.send(CLAUDE_B, PROFILE, T0 + 1, 0.41, end).is_empty());
+    let notices = feed.send(CLAUDE_B, PROFILE, T0 + 2, 0.96, end);
+    let [notice] = &notices[..] else {
+        panic!("{notices:?}");
+    };
+    // Nothing says whose allowance it is, so no agent is woken even here.
+    assert_eq!(notice.audience, Audience::Coordinator);
+    assert_eq!(notice.workspaces, homes(&["a", "b"]));
+    assert!(notice.held);
+    assert!(
+        notice.event.text.starts_with(
+            "**Usage reached 95%:** Provider, local profile\n\n- five\\_hour: 96% used"
+        ),
+        "{}",
+        notice.event.text
+    );
+    assert!(!notice.event.id.contains("default"));
+
+    // The other launch catches up, repeats itself, reports late and exits.
+    assert!(feed.send(CLAUDE_A, PROFILE, T0 + 3, 0.97, end).is_empty());
+    assert!(feed.send(CLAUDE_A, PROFILE, T0 + 3, 0.97, end).is_empty());
+    assert!(feed.send(CLAUDE_B, PROFILE, T0 + 1, 0.3, end).is_empty());
+    feed.service.retire("a");
+    assert!(feed.send(CLAUDE_B, PROFILE, T0 + 4, 0.98, end).is_empty());
+    let new = (HarnessKind::Claude, "new");
+    assert!(feed.send(new, PROFILE, T0 + 5, 0.99, end).is_empty());
+    assert_eq!(feed.send(new, PROFILE, T0 + 6, 1.0, end).len(), 1);
+
+    // Due once, then confirmed once.
+    let due = feed.tracker.take(RESET + RESET_GRACE_MS);
+    assert_eq!(due.iter().map(who).collect::<Vec<_>>(), [Who::Due]);
+    feed.tracker.release(Vec::new());
+    let next = Some(RESET + 5 * HOUR);
+    let confirmed = feed.send(new, PROFILE, RESET + HOUR, 0.1, next);
+    assert_eq!(confirmed.iter().map(who).collect::<Vec<_>>(), [Who::Reset]);
+    let later = feed.send(CLAUDE_B, PROFILE, RESET + HOUR + 1, 0.2, next);
+    assert!(later.is_empty());
+}
+
+#[test]
+fn another_login_in_a_claude_profile_is_a_new_baseline() {
+    let mut feed = Summary::default();
+    feed.send(CLAUDE_A, PROFILE, T0, 0.4, Some(RESET));
+    // Its period overlaps the known one, so it can't be the next one.
+    let other = Some(RESET + 2 * HOUR);
+    let sampled = T0 + 3 * HOUR;
+    assert!(
+        feed.send(CLAUDE_A, PROFILE, sampled, 0.96, other)
+            .is_empty()
+    );
+    let due = feed.tracker.take(RESET + RESET_GRACE_MS);
+    assert!(due.is_empty(), "{due:?}");
+    feed.tracker.release(Vec::new());
+    let full = feed.send(CLAUDE_A, PROFILE, sampled + 1, 1.0, other);
+    assert_eq!(full.len(), 1);
+}
+
+#[test]
+fn equal_reports_split_and_join_without_repeating_an_event() {
+    let mut feed = Summary::default();
+    // Shown as one row: the deadlines are in the same second.
+    feed.send(CODEX_A, CODEX, T0, 0.4, Some(RESET + 1));
+    feed.send(CODEX_B, CODEX, T0, 0.4, Some(RESET + 900));
+    let first = feed.send(CODEX_A, CODEX, T0 + 1, 0.51, Some(RESET + 1));
+    assert_eq!(first.len(), 1);
+    // The stale row belongs to the same period, so it isn't told apart later.
+    assert_eq!(first[0].workspaces, homes(&["a", "b"]));
+    let end = Some(RESET);
+    // It joins, then moves ahead.
+    assert!(feed.send(CODEX_B, CODEX, T0 + 2, 0.51, end).is_empty());
+    assert!(feed.send(CODEX_B, CODEX, T0 + 3, 0.52, end).is_empty());
+    let second = feed.send(CODEX_B, CODEX, T0 + 4, 0.8, end);
+    assert_eq!(second.len(), 1);
+    assert!(feed.send(CODEX_A, CODEX, T0 + 5, 0.81, end).is_empty());
+
+    // One advisory for both, and one confirmation.
+    let due = feed.tracker.take(RESET + 1 + RESET_GRACE_MS);
+    let [notice] = &due[..] else {
+        panic!("{due:?}");
+    };
+    let Audience::Due(advisory) = notice.audience else {
+        panic!("{notice:?}");
+    };
+    assert_eq!(notice.workspaces, homes(&["a", "b"]));
+    feed.tracker.release(Vec::new());
+    assert!(feed.tracker.is_current(advisory));
+    let next = Some(RESET + 5 * HOUR);
+    let confirmed = feed.send(CODEX_B, CODEX, RESET + HOUR, 0.1, next);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(confirmed[0].audience, Audience::Reset(vec![advisory]));
+    assert!(!feed.tracker.is_current(advisory));
+    assert!(
+        feed.send(CODEX_A, CODEX, RESET + HOUR + 1, 0.2, next)
+            .is_empty()
+    );
+    // The levels of the new period count again.
+    let again = feed.send(CODEX_A, CODEX, RESET + HOUR + 2, 0.6, next);
+    assert_eq!(again.len(), 1);
+}
+
+#[test]
+fn a_confirmed_reset_is_not_due_for_a_stale_member() {
+    let mut feed = Summary::default();
+    for launch in [CODEX_A, CODEX_B] {
+        feed.send(launch, CODEX, T0, 0.4, Some(RESET));
+    }
+    let next = Some(RESET + 5 * HOUR);
+    let confirmed = feed.send(CODEX_A, CODEX, RESET + 1, 0.0, next);
+    assert_eq!(confirmed.len(), 1);
+    let due = feed.tracker.take(RESET + RESET_GRACE_MS);
+    assert!(due.is_empty(), "{due:?}");
+}
+
+#[test]
+fn joining_a_row_only_repeats_what_it_never_reported() {
+    let end = Some(RESET);
+    // That row crossed the level, so joining it is no news.
+    let mut feed = Summary::default();
+    feed.send(CODEX_A, CODEX, T0, 0.4, end);
+    feed.send(CODEX_B, CODEX, T0, 0.3, end);
+    assert_eq!(feed.send(CODEX_A, CODEX, T0 + 1, 0.96, end).len(), 1);
+    assert!(feed.send(CODEX_B, CODEX, T0 + 2, 0.96, end).is_empty());
+    assert!(feed.send(CODEX_B, CODEX, T0 + 3, 0.97, end).is_empty());
+
+    // This one was first seen above it, silently.
+    let mut feed = Summary::default();
+    feed.send(CODEX_A, CODEX, T0, 0.4, end);
+    assert!(feed.send(CODEX_C, CODEX, T0 + 1, 0.96, end).is_empty());
+    assert_eq!(feed.send(CODEX_A, CODEX, T0 + 2, 0.96, end).len(), 1);
+    assert!(feed.send(CODEX_C, CODEX, T0 + 3, 0.97, end).is_empty());
+}
+
+#[test]
+fn separate_rows_make_separate_events() {
+    // Omp credentials are never shown together.
+    let mut feed = Summary::default();
+    let (a, b) = ((HarnessKind::Omp, "a"), (HarnessKind::Omp, "b"));
+    let login = ("anthropic", None, Some("1"));
+    for launch in [a, b] {
+        feed.send(launch, login, T0, 0.4, Some(RESET));
+    }
+    let first = feed.send(a, login, T0 + 1, 0.96, Some(RESET));
+    let second = feed.send(b, login, T0 + 2, 0.96, Some(RESET));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert_eq!(first[0].workspaces, homes(&["a"]));
+    assert_ne!(first[0].event.id, second[0].event.id);
+
+    // Equal by chance and without a period to compare, then told apart by their amounts.
+    let mut feed = Summary::default();
+    for launch in [CODEX_A, CODEX_B] {
+        feed.send(launch, CODEX, T0, 0.0, None);
+    }
+    assert_eq!(feed.send(CODEX_A, CODEX, T0 + 1, 0.6, None).len(), 1);
+    assert_eq!(feed.send(CODEX_B, CODEX, T0 + 2, 0.7, None).len(), 1);
+    // But joining the other row again is no news.
+    assert_eq!(feed.send(CODEX_A, CODEX, T0 + 3, 0.8, None).len(), 1);
+    assert!(feed.send(CODEX_B, CODEX, T0 + 4, 0.8, None).is_empty());
+}
+
+#[test]
+fn omp_opencode_go_reports_share_one_row() {
+    let mut feed = Summary::default();
+    let (a, b) = ((HarnessKind::Omp, "a"), (HarnessKind::Omp, "b"));
+    let end = Some(RESET);
+    feed.send(a, GO, T0, 0.4, end);
+    assert_eq!(feed.send(b, GO, T0 + 1, 0.6, end).len(), 1);
+    assert!(feed.send(a, GO, T0 + 2, 0.61, end).is_empty());
+    // An older measurement than the one shown.
+    assert!(feed.send(b, GO, T0 + 1, 0.99, end).is_empty());
+}
+
+#[test]
+fn signing_in_replaces_the_row_silently() {
+    let mut feed = Summary::default();
+    feed.send(CODEX_A, CODEX, T0, 0.4, Some(RESET));
+    let account = ("openai-codex", Some("account"), None);
+    let sampled = T0 + 1;
+    assert!(
+        feed.send(CODEX_A, account, sampled, 0.96, Some(RESET))
+            .is_empty()
+    );
+    // Only the verified account is still due.
+    let due = feed.tracker.take(RESET + RESET_GRACE_MS);
+    assert_eq!(due.len(), 1);
+    assert!(due[0].quota.is_verified());
+    feed.tracker.release(Vec::new());
+    // And signing out starts over.
+    assert!(
+        feed.send(CODEX_A, CODEX, RESET, 0.97, Some(RESET + HOUR))
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unverified_peak_survives_a_report_without_amounts() {
+    let mut feed = Summary::default();
+    feed.send(CLAUDE_A, PROFILE, T0, 0.4, Some(RESET));
+    let mut source = report(HarnessKind::Claude, None, PROFILE.2, T0 + 1, Vec::new());
+    source.launch_id = "a".into();
+    source.report.sequence = 100;
+    assert!(feed.publish(source).is_empty());
+    feed.sequence = 100;
+    let notices = feed.send(CLAUDE_A, PROFILE, T0 + 2, 0.96, Some(RESET));
+    assert_eq!(notices.len(), 1);
+}

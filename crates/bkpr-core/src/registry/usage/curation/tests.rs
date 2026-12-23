@@ -55,7 +55,8 @@ fn source(
 fn view(sources: impl IntoIterator<Item = UsageSource>) -> UsageView {
     let mut sources: Vec<_> = sources.into_iter().map(Arc::new).collect();
     sources.sort_unstable_by(|a, b| a.launch_id.cmp(&b.launch_id));
-    let view = project("one".into(), 1, sources.into());
+    let summaries = summarize(&sources);
+    let view = project("one".into(), 1, sources.into(), &summaries);
     view.validate().unwrap();
     view
 }

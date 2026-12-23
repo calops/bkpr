@@ -1322,7 +1322,7 @@ reports show one of these changes:
 | `ci.job_failed` | A job newly reports failure, timeout or startup failure, or a commit status reports failure or error |
 | `agent.blocked` | A managed agent reports that it's waiting for a permission, an answer or authentication |
 | `agent.failed` | A managed agent reports an error |
-| `usage.threshold` | An account's usage reaches 50%, 75%, 95% or 100% of any of its windows |
+| `usage.threshold` | The usage of an account, or of a Usage Summary row without one, reaches 50%, 75%, 95% or 100% of any of its windows |
 | `usage.reset` | A new reading confirms that a window reset |
 | `usage.reset_due` | A window's scheduled reset passed a minute ago without a new reading |
 
@@ -1366,14 +1366,21 @@ the Coordinator, and nothing is resumed for it. `usage.reset_due` doesn't say th
 is back. If a reading confirms it later, that is recorded without a second wake where the
 Coordinator was already woken for it.
 
-- One reading makes at most one event per account, with every window that changed.
+- One reading makes at most one event per account or row, with every window that changed.
 - Each level is reported once per window period. The first reading after a daemon start is
   a silent baseline. Readings are compared in the order they arrive, and one that was
   measured before the last one is ignored, even if it comes from another agent.
 - A reset is reported when the window had any use and its next reset time shows a later
   period. A lower amount alone can be a correction, so it isn't one.
-- The account must have an ID from its provider. A local profile or credential isn't
-  enough, so accounts without an ID make no usage events. Claude Code reports none today.
+- Without an account ID from the provider, events follow the Usage Summary: one row there
+  makes one set of events, however many agents report it. For Claude Code, that's one per
+  configuration directory. These events wake only the Coordinator, at every level, and
+  go to the workspaces of the row's agents.
+- Agents can share such a row and then differ for a while, because they don't all report
+  at once. A level or reset that one of them made an event of isn't repeated by the others
+  in the same period. Without a reset time, that only holds while they share a row.
+- Without an account ID, a new reset time whose period overlaps the known one can come from
+  another login. It starts a new baseline instead of an event.
 - Agents are woken only for the main Codex windows, and for the five-hour and weekly
   windows that Omp reports for a whole Codex or Anthropic account. Their own latest
   report must show that window. If it shows several organizations, they aren't woken. Any
