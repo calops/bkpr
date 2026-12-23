@@ -443,7 +443,7 @@ mod tests {
             let mut tree = app.tree.lock().unwrap();
             tree.hover = Some(source.clone());
             app.popover
-                .paint_tree(&tree, Some(&source), 3, 24, size)
+                .paint_tree(&tree, Some(&source), 3..4, 24, size)
                 .unwrap()
         };
         let mut buttons = Vec::new();

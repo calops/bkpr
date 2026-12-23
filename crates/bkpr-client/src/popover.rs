@@ -12,6 +12,7 @@ use bkpr_tui_framework::{
     ForegroundSpan, Rect, Role, RoleSpan, Theme, UiSurface,
     window::{self, PopupRim},
 };
+use std::ops::Range;
 use std::sync::Arc;
 
 pub const SURFACE_ID: &str = "ui:tooltip";
@@ -280,7 +281,7 @@ fn chat_content(chat: Option<&ChatLines>, workspace: &str) -> Content {
             let channels = line.channels.len();
             let posts = attention_posts(&line.channels);
             if posts.is_some() && channels > 1 {
-                rows[0].right(format!("{channels} channels"), Role::Muted);
+                rows[0].right_or_omit(format!("{channels} channels"), Role::Muted);
             }
             let summary = match (posts, channels) {
                 (Some(1), _) => "1 post needs attention".to_owned(),
@@ -293,8 +294,8 @@ fn chat_content(chat: Option<&ChatLines>, workspace: &str) -> Content {
             rows.extend(line.channels.iter().map(|channel| {
                 let mut row = Paragraph::new(&channel.name, Role::Panel);
                 match channel.posts {
-                    Some(posts) => row.right(posts.to_string(), Role::Warning),
-                    None => row.right("uncounted", Role::Muted),
+                    Some(posts) => row.right_whole(posts.to_string(), Role::Warning),
+                    None => row.right_whole("uncounted", Role::Muted),
                 }
                 row
             }));
@@ -348,7 +349,7 @@ impl SnapshotKey {
 struct PaintKey {
     screen: Size,
     sidebar_width: u16,
-    anchor_row: u16,
+    anchor: Range<u16>,
     scroll: usize,
 }
 
@@ -474,7 +475,7 @@ impl Popover {
         &mut self,
         tree: &crate::tree::Tree,
         target: Option<&crate::tree::Target>,
-        anchor_row: u16,
+        anchor: Range<u16>,
         sidebar_width: u16,
         screen: Size,
     ) -> Option<Rect> {
@@ -511,7 +512,7 @@ impl Popover {
                     });
                     self.paint_key = None;
                 }
-                self.layout(anchor_row, sidebar_width, screen)
+                self.layout(anchor, sidebar_width, screen)
             }
             crate::tree::Node::Native(native) => self.paint_owned(
                 Source {
@@ -520,7 +521,7 @@ impl Popover {
                     projects: tree.project_slots(target.owner),
                 },
                 Some(native),
-                anchor_row,
+                anchor,
                 sidebar_width,
                 screen,
                 |id| session.snapshots.get(id),
@@ -563,7 +564,7 @@ impl Popover {
                     });
                     self.paint_key = None;
                 }
-                self.layout(anchor_row, sidebar_width, screen)
+                self.layout(anchor, sidebar_width, screen)
             }
         }
     }
@@ -572,7 +573,7 @@ impl Popover {
         &mut self,
         source: Source<'_>,
         target: Option<&SidebarTarget>,
-        anchor_row: u16,
+        anchor: Range<u16>,
         sidebar_width: u16,
         screen: Size,
         snapshot: impl Fn(&str) -> Option<&'a PaneSnapshot>,
@@ -648,14 +649,14 @@ impl Popover {
             });
             self.paint_key = None;
         }
-        self.layout(anchor_row, sidebar_width, screen)
+        self.layout(anchor, sidebar_width, screen)
     }
 
-    fn layout(&mut self, anchor_row: u16, sidebar_width: u16, screen: Size) -> Option<Rect> {
+    fn layout(&mut self, anchor: Range<u16>, sidebar_width: u16, screen: Size) -> Option<Rect> {
         let key = PaintKey {
             screen,
             sidebar_width,
-            anchor_row,
+            anchor: anchor.clone(),
             scroll: self.scroll,
         };
         if self.paint_key.as_ref() == Some(&key) {
@@ -673,13 +674,14 @@ impl Popover {
             .saturating_add(4)
             .clamp(24, 64) as u16;
         // Align the first content row, not the card's framing row, with the item.
-        // Tiny-screen above/below placement still excludes the actual source row.
-        let popup_row = if screen.cols.saturating_sub(sidebar_width) >= 4 {
-            anchor_row.saturating_sub(1)
+        // Tiny-screen above/below placement still excludes every source row.
+        let anchor = if screen.cols.saturating_sub(sidebar_width) >= 4 {
+            anchor.start.saturating_sub(1)..anchor.end
         } else {
-            anchor_row
+            anchor
         };
-        let probe = Placement::beside(screen, sidebar_width, popup_row, preferred_width, 24)?.outer;
+        let probe =
+            Placement::beside(screen, sidebar_width, anchor.clone(), preferred_width, 24)?.outer;
         let local = Size {
             cols: probe.width,
             rows: probe.height,
@@ -700,7 +702,7 @@ impl Popover {
         let rect = Placement::beside(
             screen,
             sidebar_width,
-            popup_row,
+            anchor,
             preferred_width,
             desired_height,
         )?
@@ -1211,7 +1213,7 @@ mod tests {
                 node: Node::Native(native),
             };
             popup
-                .paint_tree(&tree, Some(&target), 3, 28, screen)
+                .paint_tree(&tree, Some(&target), 3..4, 28, screen)
                 .unwrap();
             assert!(!popup.projects.is_empty());
             assert!(popup.projects.iter().all(|span| span.slot == Some(1)));
@@ -1290,7 +1292,7 @@ mod tests {
         }
         let paint = |popup: &mut Popover, tree: &Tree, sidebar, screen| {
             let outer = popup
-                .paint_tree(tree, Some(&chat), 3, sidebar, screen)
+                .paint_tree(tree, Some(&chat), 3..4, sidebar, screen)
                 .expect("the chat row has a popup");
             body(popup, outer)
         };
@@ -1359,9 +1361,32 @@ mod tests {
         );
         let narrow = Size { cols: 48, ..screen };
         let rows = paint(&mut popup, &tree, 24, narrow);
+        assert!(!rows[0].contains("channe"), "a clipped heading: {rows:?}");
         let long = rows.iter().find(|row| row.starts_with("#a-")).unwrap();
         assert!(long.contains('…') && long.ends_with(" 12"), "{long}");
         assert!(rows.iter().any(|row| row.ends_with("uncounted")));
+
+        // Seven body cells still hold a whole count, but not "uncounted".
+        tree.set_chat_lines(
+            owner(0),
+            lines(&[("#review", 1234), ("#team", 1_234_567), ("#desk", 0)]),
+        );
+        let rows = paint(&mut popup, &tree, 24, Size { cols: 35, ..screen });
+        let tail = &rows[rows.len() - 3..];
+        assert_eq!(tail, ["#… 1234", "1234567", "#desk …"]);
+
+        // Without room beside the sidebar, both chat rows stay visible.
+        for anchor in [3..5, 10..12] {
+            let tiny = Size {
+                cols: 30,
+                rows: 14,
+                ..screen
+            };
+            let outer = popup
+                .paint_tree(&tree, Some(&chat), anchor.clone(), 28, tiny)
+                .unwrap();
+            assert!(outer.y >= anchor.end || outer.y + outer.height <= anchor.start);
+        }
 
         tree.set_chat_lines(
             owner(0),
@@ -1389,7 +1414,7 @@ mod tests {
         for stale in [target("other", "chat"), target("work", "closed-chat")] {
             assert!(
                 popup
-                    .paint_tree(&tree, Some(&stale), 3, 24, screen)
+                    .paint_tree(&tree, Some(&stale), 3..4, 24, screen)
                     .is_none()
             );
         }
@@ -1449,7 +1474,7 @@ mod tests {
             };
             assert!(
                 popup
-                    .paint_tree(&tree, Some(&target), 3, 38, screen)
+                    .paint_tree(&tree, Some(&target), 3..4, 38, screen)
                     .is_some()
             );
             let rows = &popup.content.as_ref().unwrap().rows;
@@ -1464,7 +1489,7 @@ mod tests {
         };
         assert!(
             popup
-                .paint_tree(&tree, Some(&session_target), 2, 38, screen)
+                .paint_tree(&tree, Some(&session_target), 2..3, 38, screen)
                 .is_some()
         );
         let rows = &popup.content.as_ref().unwrap().rows;
@@ -1479,7 +1504,7 @@ mod tests {
         };
         assert!(
             popup
-                .paint_tree(&tree, Some(&stale), 2, 38, screen)
+                .paint_tree(&tree, Some(&stale), 2..3, 38, screen)
                 .is_none()
         );
     }
@@ -1716,7 +1741,7 @@ mod tests {
                     projects: &ProjectSlots::default(),
                 },
                 Some(&target),
-                2,
+                2..3,
                 24,
                 screen,
                 |_| Some(&snapshot),
@@ -1734,7 +1759,7 @@ mod tests {
                     projects: &ProjectSlots::default(),
                 },
                 Some(&target),
-                2,
+                2..3,
                 24,
                 screen,
                 |_| Some(&snapshot),
@@ -1771,7 +1796,7 @@ mod tests {
                         projects: &ProjectSlots::default(),
                     },
                     Some(&target),
-                    anchor,
+                    anchor..anchor + 1,
                     cols,
                     screen,
                     |_| Some(&snapshot),
@@ -1895,7 +1920,7 @@ mod tests {
                         projects: &ProjectSlots::default(),
                     },
                     Some(&target),
-                    anchor,
+                    anchor..anchor + 1,
                     24,
                     screen,
                     |_| None,
@@ -1920,7 +1945,7 @@ mod tests {
                     projects: &ProjectSlots::default(),
                 },
                 Some(&target),
-                3,
+                3..4,
                 3,
                 tiny,
                 |_| None,
@@ -1961,7 +1986,7 @@ mod tests {
                         projects: &ProjectSlots::default(),
                     },
                     Some(&target),
-                    4,
+                    4..5,
                     24,
                     screen,
                     |_| None,
@@ -2058,11 +2083,11 @@ mod tests {
         tree.hover = Some(target.clone());
         let mut popup = Popover::new(screen);
         popup
-            .paint_tree(&tree, Some(&target), 3, 28, screen)
+            .paint_tree(&tree, Some(&target), 3..4, 28, screen)
             .unwrap();
         popup.scroll_by(i32::MAX);
         let card = popup
-            .paint_tree(&tree, Some(&target), 3, 28, screen)
+            .paint_tree(&tree, Some(&target), 3..4, 28, screen)
             .unwrap();
         let mut button = None;
         popup.paint_buttons(&Theme::default(), None, None, true, |_, rect, state| {
@@ -2095,7 +2120,7 @@ mod tests {
         assert!(popup.refresh_at(&tree).is_none());
         assert!(popup.release_button(&tree, point, armed, true).is_none());
         popup
-            .paint_tree(&tree, Some(&target), 3, 28, screen)
+            .paint_tree(&tree, Some(&target), 3..4, 28, screen)
             .unwrap();
         let armed = popup.button_at(&tree, point, true).unwrap();
         assert!(
@@ -2134,7 +2159,7 @@ mod tests {
         tree.hover = Some(target.clone());
         assert!(popup.button_at(&tree, point, true).is_none());
         popup
-            .paint_tree(&tree, Some(&target), 3, 28, screen)
+            .paint_tree(&tree, Some(&target), 3..4, 28, screen)
             .unwrap();
         assert!(
             popup
@@ -2169,7 +2194,7 @@ mod tests {
         tree.reconcile(vec![session(registry.clone(), owner)], owner);
         tree.hover = Some(target.clone());
         popup
-            .paint_tree(&tree, Some(&target), 3, 28, screen)
+            .paint_tree(&tree, Some(&target), 3..4, 28, screen)
             .unwrap();
         assert!(
             !popup
@@ -2190,7 +2215,7 @@ mod tests {
         tree.hover = Some(target.clone());
         assert!(popup.button_at(&tree, point, true).is_none());
         popup
-            .paint_tree(&tree, Some(&target), 3, 28, screen)
+            .paint_tree(&tree, Some(&target), 3..4, 28, screen)
             .unwrap();
         assert!(popup.button_at(&tree, point, true).is_some());
         assert!(popup.release_button(&tree, point, armed, true).is_none());

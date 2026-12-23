@@ -110,11 +110,23 @@ impl ButtonAction {
     }
 }
 
+/// How a trailing field competes with the text before it for a narrow line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trailing {
+    /// Clip to at most half of the line.
+    Clip,
+    /// Shorten the text first; show a marker when the field alone is too wide.
+    Whole,
+    /// Omit unless the text and field both fit.
+    Omit,
+}
+
 pub(crate) struct Paragraph {
     pub text: String,
     pub role: Role,
     spans: Vec<(Range<usize>, Ink)>,
     right: Vec<(String, Role)>,
+    trailing: Trailing,
     suffix: Vec<(String, Role)>,
     link: Option<String>,
     button: Option<ButtonAction>,
@@ -136,6 +148,7 @@ impl Paragraph {
             role,
             spans: Vec::new(),
             right: Vec::new(),
+            trailing: Trailing::Clip,
             suffix: Vec::new(),
             link: None,
             button: None,
@@ -157,6 +170,16 @@ impl Paragraph {
     pub(crate) fn right(&mut self, text: impl AsRef<str>, role: Role) {
         self.right.push((clean(text.as_ref()), role));
         self.truncate = true;
+    }
+    /// Add a trailing field that is never partly shown, at the expense of the text.
+    pub(crate) fn right_whole(&mut self, text: impl AsRef<str>, role: Role) {
+        self.right(text, role);
+        self.trailing = Trailing::Whole;
+    }
+    /// Add a trailing field that yields to the text when they don't both fit.
+    pub(crate) fn right_or_omit(&mut self, text: impl AsRef<str>, role: Role) {
+        self.right(text, role);
+        self.trailing = Trailing::Omit;
     }
     pub(crate) fn suffix(&mut self, text: impl AsRef<str>, role: Role) {
         self.suffix.push((clean(text.as_ref()), role));
@@ -599,10 +622,18 @@ fn body_line(paragraph: &Paragraph, range: Range<usize>) -> PreviewLine {
 
 fn truncate(paragraph: &Paragraph, columns: usize) -> PreviewLine {
     let right_width = paragraph.right_width();
-    let right = if paragraph.button.is_some() && right_width > columns / 2 {
-        0
-    } else {
-        right_width.min(columns / 2)
+    let elided = [("…".to_owned(), Role::Muted)];
+    let mut trailing = paragraph.right.as_slice();
+    let right = match paragraph.trailing {
+        Trailing::Whole if right_width > columns => {
+            trailing = &elided;
+            1
+        }
+        Trailing::Whole => right_width,
+        Trailing::Omit if paragraph.preferred_width() > columns => 0,
+        Trailing::Omit => right_width,
+        Trailing::Clip if paragraph.button.is_some() && right_width > columns / 2 => 0,
+        Trailing::Clip => right_width.min(columns / 2),
     };
     let suffix_width = paragraph
         .suffix
@@ -643,7 +674,7 @@ fn truncate(paragraph: &Paragraph, columns: usize) -> PreviewLine {
                 columns.saturating_sub(right + width(&line.text)),
             ));
             let mut remaining = right;
-            for (text, role) in &paragraph.right {
+            for (text, role) in trailing {
                 let end = prefix(text, remaining);
                 append_span(&mut line, &text[..end], *role);
                 remaining = remaining.saturating_sub(width(&text[..end]));

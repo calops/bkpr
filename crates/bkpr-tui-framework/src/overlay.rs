@@ -4,13 +4,14 @@
 //! Submit their frames through `Scene` in `layers()` order after base surfaces.
 use crate::{Rect, window};
 use bkpr_protocol::{MouseButton, Size};
+use std::ops::Range;
 
 /// Input ownership and owner-handled dismissal rules for a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     /// Claims keyboard input and blocks pointer input to lower layers.
     pub modal: bool,
-    /// Enables pointer targeting within the outer rectangle.
+    /// Enables pointer targeting within the presented cells.
     pub pointer: bool,
     /// Allows Escape to request dismissal when this is the top modal layer.
     pub dismiss_on_escape: bool,
@@ -65,8 +66,15 @@ impl Placement {
         Self::framed(window::centered(screen, width, height), screen)
     }
     /// Places a framed layer beside a sidebar, or returns no usable placement.
-    pub fn beside(screen: Size, sidebar: u16, row: u16, width: u16, height: u16) -> Option<Self> {
-        window::beside(screen, sidebar, row, width, height).map(|outer| Self::framed(outer, screen))
+    pub fn beside(
+        screen: Size,
+        sidebar: u16,
+        anchor: Range<u16>,
+        width: u16,
+        height: u16,
+    ) -> Option<Self> {
+        window::beside(screen, sidebar, anchor, width, height)
+            .map(|outer| Self::framed(outer, screen))
     }
     /// Clips outer bounds and derives the standard window content inset.
     pub fn framed(outer: Rect, screen: Size) -> Self {
@@ -118,7 +126,15 @@ pub struct Layer<F> {
     pub placement: Placement,
     /// Input ownership and dismissal rules.
     pub policy: Policy,
+    /// Outer bounds less any rows the last presentation gave back.
+    painted: Rect,
     return_focus: Option<F>,
+}
+impl<F> Layer<F> {
+    /// Whether the layer occupies the cell in the last presentation.
+    pub fn covers(&self, x: u16, y: u16) -> bool {
+        self.painted.contains(x, y)
+    }
 }
 /// Pointer lifecycle phase supplied by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +204,7 @@ impl<F> OverlayStack<F> {
             let layer = &mut self.layers[index];
             let order_changed = layer.policy.rank() != policy.rank();
             layer.placement = placement;
+            layer.painted = placement.outer;
             layer.policy = policy;
             if !order_changed {
                 return;
@@ -198,6 +215,7 @@ impl<F> OverlayStack<F> {
                 id,
                 placement,
                 policy,
+                painted: placement.outer,
                 return_focus: focus,
             }
         };
@@ -245,10 +263,22 @@ impl<F> OverlayStack<F> {
             .filter(|layer| layer.policy.dismiss_on_escape)
             .map(|layer| layer.id)
     }
+    /// Limits each layer's pointer bounds to the cells `hits` says it kept.
+    /// Call after every presentation that changed the hit geometry.
+    pub fn presented(&mut self, hits: &crate::HitMap) {
+        for layer in &mut self.layers {
+            layer.painted = hits
+                .reduced(layer.id)
+                .map_or(layer.placement.outer, |rect| {
+                    intersect(rect, layer.placement.outer)
+                });
+        }
+    }
     /// Clips existing bounds without restoring space lost to earlier resizes.
     pub fn resize(&mut self, screen: Size) {
         for layer in &mut self.layers {
             layer.placement.outer = clip(layer.placement.outer, screen);
+            layer.painted = intersect(layer.painted, layer.placement.outer);
             layer.placement.content =
                 intersect(clip(layer.placement.content, screen), layer.placement.outer);
         }
@@ -293,7 +323,7 @@ impl<F> OverlayStack<F> {
                 });
         }
         for layer in self.layers.iter().rev() {
-            if layer.policy.pointer && layer.placement.outer.contains(x, y) {
+            if layer.policy.pointer && layer.covers(x, y) {
                 if phase == PointerPhase::Press {
                     self.captured = Some(Capture {
                         button,

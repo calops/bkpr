@@ -5269,7 +5269,7 @@ mod tests {
             let mut popover = crate::popover::Popover::new(size);
             let tree = fixture_tree(&context, |_| None, |_| Some(&snapshot), |_| None);
             popover
-                .paint_tree(&tree, Some(&target), 2, 24, size)
+                .paint_tree(&tree, Some(&target), 2..3, 24, size)
                 .unwrap();
             let recognized = painted_text(&popover.surface);
             assert!(
@@ -5280,7 +5280,7 @@ mod tests {
             snapshot.program_identity = None;
             let tree = fixture_tree(&context, |_| None, |_| Some(&snapshot), |_| None);
             popover
-                .paint_tree(&tree, Some(&target), 2, 24, size)
+                .paint_tree(&tree, Some(&target), 2..3, 24, size)
                 .unwrap();
             let retired = painted_text(&popover.surface);
             assert!(

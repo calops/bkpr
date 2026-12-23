@@ -3,6 +3,7 @@
 use crate::{Rect, Role, RoleSpan, text};
 use bkpr_protocol::{ColorSource, Frame, Size, Style};
 use palette::{FromColor, Oklab, Srgb};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Local text rectangle, content, and selection flag for surface painting.
@@ -273,12 +274,12 @@ pub fn centered(screen: Size, width: u16, height: u16) -> Rect {
 }
 
 /// Prefer the area right of the sidebar. On tiny screens use a band strictly
-/// above/below the source row; never hide the row which explains the popup.
+/// above/below the `anchor` rows; never hide the item which explains the popup.
 /// No usable band means no popup, rather than an out-of-bounds/opaque screen.
 pub fn beside(
     screen: Size,
     sidebar_width: u16,
-    anchor_row: u16,
+    anchor: Range<u16>,
     width: u16,
     height: u16,
 ) -> Option<Rect> {
@@ -286,7 +287,8 @@ pub fn beside(
         || screen.rows == 0
         || width == 0
         || height == 0
-        || anchor_row >= screen.rows
+        || anchor.is_empty()
+        || anchor.start >= screen.rows
     {
         return None;
     }
@@ -296,15 +298,16 @@ pub fn beside(
         let height = height.min(screen.rows);
         return Some(Rect {
             x,
-            y: anchor_row.min(screen.rows - height),
+            y: anchor.start.min(screen.rows - height),
             width: width.min(available),
             height,
         });
     }
-    let below = screen.rows - anchor_row - 1;
-    let above = anchor_row;
+    let end = anchor.end.min(screen.rows);
+    let below = screen.rows - end;
+    let above = anchor.start;
     let (y, available) = if below >= above {
-        (anchor_row + 1, below)
+        (end, below)
     } else {
         (0, above)
     };
@@ -312,11 +315,7 @@ pub fn beside(
         return None;
     }
     let height = height.min(available);
-    let y = if below >= above {
-        y
-    } else {
-        anchor_row - height
-    };
+    let y = if below >= above { y } else { above - height };
     Some(Rect {
         x: 0,
         y,
@@ -1339,7 +1338,7 @@ mod tests {
     }
     #[test]
     fn placement_does_not_occlude_sidebar_or_source_row_when_possible() {
-        let right = beside(size(80, 24), 25, 23, 60, 15).unwrap();
+        let right = beside(size(80, 24), 25, 23..24, 60, 15).unwrap();
         assert_eq!(
             right,
             Rect {
@@ -1349,7 +1348,7 @@ mod tests {
                 height: 15
             }
         );
-        let below = beside(size(10, 5), 10, 1, 50, 10).unwrap();
+        let below = beside(size(10, 5), 10, 1..2, 50, 10).unwrap();
         assert_eq!(
             below,
             Rect {
@@ -1360,7 +1359,13 @@ mod tests {
             }
         );
         assert!(!below.contains(0, 1));
-        assert_eq!(beside(size(1, 1), 1, 0, 10, 10), None);
+        assert_eq!(beside(size(1, 1), 1, 0..1, 10, 10), None);
+        // An item of several rows stays visible as a whole.
+        let rows = |anchor| beside(size(10, 8), 10, anchor, 50, 10).map(|r| r.y..r.y + r.height);
+        assert_eq!(rows(2..4), Some(4..8));
+        assert_eq!(rows(5..7), Some(0..5));
+        assert_eq!(rows(3..12), Some(0..3));
+        assert_eq!(rows(0..8), None);
     }
     #[test]
     fn zoom_label_uses_the_top_rim_and_omits_tiny_frames() {
