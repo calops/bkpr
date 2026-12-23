@@ -753,7 +753,7 @@ impl Registry {
     pub(super) fn channel_agents_in(
         &self,
         workspace: &str,
-        classify: &dyn Fn(&PaneInfo) -> Option<usize>,
+        classify: &dyn Fn(&PaneInfo, &crate::harness::Captures) -> Option<usize>,
     ) -> Result<Vec<(usize, crate::channels::WorkspaceParticipant)>> {
         let state = self.inner.state.lock().unwrap();
         let agents = self.inner.agents.state.lock().unwrap();
@@ -766,7 +766,7 @@ impl Registry {
             .iter()
             .filter(|pane| pane.workspace_id.as_deref() == Some(workspace))
             .filter_map(|pane| {
-                let class = classify(pane)?;
+                let class = classify(pane, &captures)?;
                 let (launch, agent) =
                     live_channel_agent(&state, pane, workspace, &agents, &captures, None)?;
                 Some((

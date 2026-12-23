@@ -1,5 +1,5 @@
 use super::*;
-use bkpr_protocol::usage::{UsageAccount, UsageReport, UsageSelection, UsageUnit};
+use bkpr_protocol::usage::{UsageAccount, UsageReport, UsageSelection};
 
 const T0: u64 = 1_800_000_000_000;
 const MINUTE: u64 = 60_000;
@@ -27,6 +27,24 @@ fn provider(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::Claude => "anthropic",
         _ => "openai-codex",
+    }
+}
+
+/// Whom a change concerns, without the windows and advisories.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Who {
+    Coordinator,
+    Agents,
+    Due,
+    Reset,
+}
+
+fn who(notice: &Notice) -> Who {
+    match notice.audience {
+        Audience::Coordinator => Who::Coordinator,
+        Audience::Agents(_) => Who::Agents,
+        Audience::Due(_) => Who::Due,
+        Audience::Reset(_) => Who::Reset,
     }
 }
 
@@ -95,14 +113,14 @@ fn omp_id(org: Option<&str>, model: Option<&str>) -> String {
 struct Feed(Tracker);
 
 impl Feed {
-    fn at(&mut self, at_ms: u64, used: f64, reset: Option<u64>) -> Vec<(String, Audience)> {
+    fn at(&mut self, at_ms: u64, used: f64, reset: Option<u64>) -> Vec<(String, Who)> {
         self.windows(
             at_ms,
             vec![window("codex:primary", used, reset, Some(18_000))],
         )
     }
 
-    fn windows(&mut self, at_ms: u64, windows: Vec<UsageWindow>) -> Vec<(String, Audience)> {
+    fn windows(&mut self, at_ms: u64, windows: Vec<UsageWindow>) -> Vec<(String, Who)> {
         let source = report(HarnessKind::Codex, Some("account"), None, at_ms, windows);
         summary(observe(&mut self.0, &source))
     }
@@ -112,24 +130,25 @@ fn feed() -> Feed {
     Feed(Tracker::default())
 }
 
-fn summary(notices: Vec<Notice>) -> Vec<(String, Audience)> {
+fn summary(notices: Vec<Notice>) -> Vec<(String, Who)> {
     notices
         .into_iter()
         .map(|notice| {
             let title = notice.event.text.lines().next().unwrap().to_owned();
             assert!(!notice.event.id.contains("account"), "{}", notice.event.id);
             assert_eq!(notice.workspaces, BTreeSet::from(["workspace".to_owned()]));
-            (title, notice.audience)
+            let who = who(&notice);
+            (title, who)
         })
         .collect()
 }
 
-fn reached(level: u32, audience: Audience) -> Vec<(String, Audience)> {
-    vec![(format!("**Usage reached {level}%:** Provider"), audience)]
+fn reached(level: u32, who: Who) -> Vec<(String, Who)> {
+    vec![(format!("**Usage reached {level}%:** Provider"), who)]
 }
 
-fn reset(audience: Audience) -> Vec<(String, Audience)> {
-    vec![("**Usage reset:** Provider".into(), audience)]
+fn reset() -> Vec<(String, Who)> {
+    vec![("**Usage reset:** Provider".into(), Who::Reset)]
 }
 
 #[test]
@@ -141,14 +160,14 @@ fn each_level_is_reported_once_per_period() {
         feed.at(at, used, Some(RESET))
     };
     assert_eq!(next(0.49), []);
-    assert_eq!(next(0.5), reached(50, Audience::Coordinator));
+    assert_eq!(next(0.5), reached(50, Who::Coordinator));
     assert_eq!(next(0.74), []);
     // A provider can revise an amount down and up again.
     assert_eq!(next(0.49), []);
     assert_eq!(next(0.51), []);
-    assert_eq!(next(0.75), reached(75, Audience::Coordinator));
-    assert_eq!(next(0.95), reached(95, Audience::Agents));
-    assert_eq!(next(1.0), reached(100, Audience::Agents));
+    assert_eq!(next(0.75), reached(75, Who::Coordinator));
+    assert_eq!(next(0.95), reached(95, Who::Agents));
+    assert_eq!(next(1.0), reached(100, Who::Agents));
     assert_eq!(next(1.2), []);
 }
 
@@ -167,7 +186,7 @@ fn the_first_sample_is_a_baseline_and_only_newer_ones_count() {
     assert_eq!(feed.windows(T0 + MINUTE, vec![unknown]), []);
     assert_eq!(
         feed.at(T0 + MINUTE, 0.96, Some(RESET)),
-        reached(95, Audience::Agents)
+        reached(95, Who::Agents)
     );
 }
 
@@ -192,7 +211,7 @@ fn one_sample_makes_one_event_for_all_levels_and_windows() {
     let [notice] = notices.as_slice() else {
         panic!("{notices:?}");
     };
-    assert_eq!(notice.audience, Audience::Agents);
+    assert_eq!(who(notice), Who::Agents);
     assert_eq!(notice.event.kind, EVENT_USAGE_THRESHOLD);
     assert_eq!(
         notice.event.text,
@@ -208,31 +227,25 @@ fn a_confirmed_reset_starts_a_new_period() {
     feed.at(T0, 0.4, Some(RESET));
     assert_eq!(
         feed.at(T0 + MINUTE, 0.6, Some(RESET)),
-        reached(50, Audience::Coordinator)
+        reached(50, Who::Coordinator)
     );
     // The reset time itself moves by seconds between samples.
     assert_eq!(feed.at(T0 + 2 * MINUTE, 0.6, Some(RESET + 3_000)), []);
     let next = RESET + 5 * HOUR;
-    assert_eq!(
-        feed.at(RESET + 10_000, 0.02, Some(next)),
-        reset(Audience::Coordinator)
-    );
+    assert_eq!(feed.at(RESET + 10_000, 0.02, Some(next)), reset());
     assert_eq!(
         feed.at(RESET + MINUTE, 0.55, Some(next)),
-        reached(50, Audience::Coordinator)
+        reached(50, Who::Coordinator)
     );
     // Early, for example with a banked reset.
-    assert_eq!(
-        feed.at(RESET + HOUR, 0.0, Some(RESET + 6 * HOUR)),
-        reset(Audience::Coordinator)
-    );
+    assert_eq!(feed.at(RESET + HOUR, 0.0, Some(RESET + 6 * HOUR)), reset());
     // Nothing was used in that one.
     assert_eq!(feed.at(RESET + 7 * HOUR, 0.0, Some(RESET + 12 * HOUR)), []);
     // Any use makes the next one worth reporting.
     assert_eq!(feed.at(RESET + 8 * HOUR, 0.1, Some(RESET + 12 * HOUR)), []);
     assert_eq!(
         feed.at(RESET + 12 * HOUR, 0.0, Some(RESET + 17 * HOUR)),
-        reset(Audience::Coordinator)
+        reset()
     );
 }
 
@@ -249,7 +262,7 @@ fn a_correction_is_not_a_reset() {
     assert_eq!(feed.at(after + MINUTE, 0.0, None), []);
     assert_eq!(
         feed.at(after + 2 * MINUTE, 0.0, Some(after + 5 * HOUR)),
-        reset(Audience::Coordinator)
+        reset()
     );
 }
 
@@ -260,7 +273,7 @@ fn a_period_without_a_known_end_is_replaced_silently() {
     assert_eq!(feed.at(T0 + HOUR, 0.1, Some(T0 + 6 * HOUR)), []);
     assert_eq!(
         feed.at(T0 + 2 * HOUR, 0.8, Some(T0 + 6 * HOUR)),
-        reached(75, Audience::Coordinator)
+        reached(75, Who::Coordinator)
     );
 }
 
@@ -271,22 +284,19 @@ fn a_scheduled_reset_is_only_due_until_a_sample_confirms_it() {
     assert_eq!(feed.0.next_due_ms(), None);
     feed.at(T0 + MINUTE, 1.0, Some(RESET));
     assert_eq!(feed.0.next_due_ms(), Some(RESET + RESET_GRACE_MS));
-    assert!(feed.0.due(RESET + RESET_GRACE_MS - 1).is_empty());
-    let due = feed.0.due(RESET + RESET_GRACE_MS);
+    assert!(feed.0.take(RESET + RESET_GRACE_MS - 1).is_empty());
+    let due = feed.0.take(RESET + RESET_GRACE_MS);
     assert_eq!(due[0].event.kind, EVENT_USAGE_RESET_DUE);
     assert_eq!(
         due[0].event.text,
         "**Usage reset due:** Provider\n\
-         \n- codex:primary: reset was due at 2027-01-15 13:00 UTC, no new reading yet"
+         \n- codex:primary: reset was due at 2027-01-15 13:00 UTC, no reading confirms it yet"
     );
-    assert_eq!(due[0].audience, Audience::Coordinator);
-    assert!(feed.0.due(RESET + HOUR).is_empty());
+    assert_eq!(who(&due[0]), Who::Due);
+    assert!(feed.0.take(RESET + HOUR).is_empty());
     assert_eq!(feed.0.next_due_ms(), None);
     // The Coordinator heard about this one already.
-    assert_eq!(
-        feed.at(RESET + HOUR, 0.0, Some(RESET + 5 * HOUR)),
-        reset(Audience::Nobody)
-    );
+    assert_eq!(feed.at(RESET + HOUR, 0.0, Some(RESET + 5 * HOUR)), reset());
 }
 
 #[test]
@@ -307,7 +317,7 @@ fn a_new_period_can_reach_a_level_in_its_first_sample() {
     );
     let notices = observe(&mut feed.0, &source);
     assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].audience, Audience::Agents);
+    assert_eq!(who(&notices[0]), Who::Agents);
     assert!(notices[0].event.text.contains("reset, now 97% used"));
 }
 
@@ -317,7 +327,7 @@ fn harnesses_on_one_account_share_its_windows() {
     feed.at(T0, 0.9, Some(RESET));
     assert_eq!(
         feed.at(T0 + MINUTE, 0.95, Some(RESET)),
-        reached(95, Audience::Agents)
+        reached(95, Who::Agents)
     );
     let omp = report(
         HarnessKind::Omp,
@@ -344,7 +354,7 @@ fn a_narrower_window_concerns_only_the_coordinator() {
             T0 + MINUTE,
             vec![window("spark:primary", 1.0, Some(RESET), Some(18_000))]
         ),
-        reached(100, Audience::Coordinator)
+        reached(100, Who::Coordinator)
     );
 }
 
@@ -361,7 +371,7 @@ fn a_peak_survives_a_later_report_that_arrives_before_the_worker() {
     send(T0 + 2 * MINUTE, 0.6);
     assert_eq!(
         summary(tracker.take(T0 + 3 * MINUTE)),
-        reached(95, Audience::Agents)
+        reached(95, Who::Agents)
     );
     assert!(tracker.take(T0 + 3 * MINUTE).is_empty());
 }
@@ -378,18 +388,11 @@ fn a_full_queue_keeps_the_baseline() {
     let notice = feed.0.pending.pop().unwrap();
     let mut feed = self::feed();
     feed.at(T0, 0.4, Some(RESET));
-    feed.0.pending = std::iter::repeat_with(|| Notice {
-        quota: notice.quota.clone(),
-        audience: notice.audience,
-        event: notice.event.clone(),
-        workspaces: notice.workspaces.clone(),
-    })
-    .take(MAX_PENDING)
-    .collect();
+    feed.0.pending = vec![notice; MAX_PENDING];
     feed.0.observe(&source(T0 + MINUTE), Some("workspace"));
     assert_eq!(feed.0.take(T0).len(), MAX_PENDING);
     feed.0.observe(&source(T0 + 2 * MINUTE), Some("workspace"));
-    assert_eq!(summary(feed.0.take(T0)), reached(50, Audience::Coordinator));
+    assert_eq!(summary(feed.0.take(T0)), reached(50, Who::Coordinator));
 }
 
 #[test]
@@ -400,7 +403,7 @@ fn a_window_keeps_its_identity_whatever_else_is_reported() {
     feed.windows(T0, vec![main(0.4)]);
     assert_eq!(
         feed.windows(T0 + MINUTE, vec![main(0.6), spark]),
-        reached(50, Audience::Coordinator)
+        reached(50, Who::Coordinator)
     );
     assert_eq!(feed.windows(T0 + 2 * MINUTE, vec![main(0.6)]), []);
 }
@@ -425,7 +428,7 @@ fn only_a_native_account_id_is_tracked() {
         for notice in notices {
             assert!(!notice.event.text.contains("secret"));
             // An unrecognized window is no evidence about which agents it limits.
-            assert_eq!(notice.audience, Audience::Coordinator);
+            assert_eq!(who(&notice), Who::Coordinator);
         }
     }
 }
@@ -440,26 +443,256 @@ fn omp_scopes_decide_which_agents_a_window_concerns() {
         report(HarnessKind::Omp, Some("account"), Some("7"), at, windows)
     };
     let (mine, theirs) = (omp_id(Some("mine"), None), omp_id(Some("theirs"), None));
-    for (ids, audience) in [
-        (vec![omp_id(None, None)], Audience::Agents),
-        (vec![mine.clone()], Audience::Agents),
-        (vec![omp_id(None, Some("model"))], Audience::Coordinator),
-        (vec![mine.clone(), theirs.clone()], Audience::Coordinator),
+    let plain = omp_id(None, None);
+    for (reported, agent, limits) in [
+        (vec![plain.clone()], vec![plain.clone()], true),
+        (vec![mine.clone()], vec![mine.clone()], true),
+        (vec![mine.clone()], vec![theirs.clone()], false),
+        // It could be working under either.
+        (
+            vec![mine.clone()],
+            vec![mine.clone(), theirs.clone()],
+            false,
+        ),
     ] {
         let mut tracker = Tracker::default();
-        observe(&mut tracker, &source(&ids, T0, 0.1));
-        let notices = observe(&mut tracker, &source(&ids, T0 + MINUTE, 0.96));
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].audience, audience, "{ids:?}");
-        let selected = |id: &String| {
-            notices[0]
-                .quota
-                .selected_by(&source(std::slice::from_ref(id), T0, 0.1))
+        observe(&mut tracker, &source(&reported, T0, 0.1));
+        let notices = observe(&mut tracker, &source(&reported, T0 + MINUTE, 0.96));
+        let Audience::Agents(windows) = &notices[0].audience else {
+            panic!("{notices:?}");
         };
-        assert_eq!(selected(&mine), ids == [mine.clone()]);
-        assert!(!selected(&theirs));
-        let mut inactive = source(&ids, T0, 0.1);
-        inactive.report.active.clear();
-        assert!(!notices[0].quota.selected_by(&inactive));
+        let mut agent = source(&agent, T0, 0.1);
+        assert_eq!(
+            notices[0].quota.limits(&agent, windows),
+            limits,
+            "{agent:?}"
+        );
+        agent.report.active.clear();
+        assert!(!notices[0].quota.limits(&agent, windows));
+        assert!(!notices[0].quota.used_by(&agent, windows));
     }
+    // A window for one model is never known to limit an agent.
+    let ids = [omp_id(None, Some("model"))];
+    let mut tracker = Tracker::default();
+    observe(&mut tracker, &source(&ids, T0, 0.1));
+    let notices = observe(&mut tracker, &source(&ids, T0 + MINUTE, 0.96));
+    assert_eq!(who(&notices[0]), Who::Coordinator);
+}
+
+/// Nothing is fabricated from two organizations' amounts, and one that appears later
+/// doesn't restart the other.
+#[test]
+fn organizations_on_one_account_are_compared_separately() {
+    let mut tracker = Tracker::default();
+    let mut send = |at, windows: &[(&str, f64)]| {
+        let windows = windows
+            .iter()
+            .map(|(org, used)| window(&omp_id(Some(org), None), *used, Some(RESET), Some(18_000)))
+            .collect();
+        let source = report(HarnessKind::Omp, Some("account"), Some("7"), at, windows);
+        summary(observe(&mut tracker, &source))
+    };
+    assert_eq!(send(T0, &[("a", 0.4)]), []);
+    assert_eq!(send(T0 + MINUTE, &[("a", 0.41), ("b", 0.96)]), []);
+    assert_eq!(
+        send(T0 + 2 * MINUTE, &[("a", 0.6), ("b", 0.96)]),
+        reached(50, Who::Coordinator)
+    );
+}
+
+#[test]
+fn metadata_that_arrives_later_keeps_the_baseline() {
+    let mut feed = feed();
+    let sample = |used, reset, duration| vec![window("codex:primary", used, reset, duration)];
+    assert_eq!(feed.windows(T0, sample(0.4, None, None)), []);
+    assert_eq!(
+        feed.windows(T0 + MINUTE, sample(0.96, Some(RESET), Some(18_000))),
+        reached(95, Who::Agents)
+    );
+    // Sparse again.
+    assert_eq!(feed.windows(T0 + 2 * MINUTE, sample(0.97, None, None)), []);
+    // Another length is another window.
+    assert_eq!(
+        feed.windows(T0 + 3 * MINUTE, sample(1.0, Some(RESET), Some(604_800))),
+        []
+    );
+}
+
+#[test]
+fn a_date_alone_does_not_rearm_a_level() {
+    let mut feed = feed();
+    feed.at(T0, 0.94, None);
+    assert_eq!(feed.at(T0 + MINUTE, 0.96, None), reached(95, Who::Agents));
+    assert_eq!(feed.at(T0 + 2 * MINUTE, 0.94, Some(RESET)), []);
+    assert_eq!(feed.at(T0 + 3 * MINUTE, 0.96, Some(RESET)), []);
+}
+
+#[test]
+fn a_corrected_deadline_is_not_a_reset() {
+    let mut feed = feed();
+    feed.at(T0, 0.9, Some(RESET));
+    feed.at(RESET - MINUTE, 0.96, Some(RESET));
+    // Just past the old deadline, still in the old period.
+    assert_eq!(feed.at(RESET + 1_000, 0.95, Some(RESET + 3_000)), []);
+    // By more than the usual variation, but with no room for another period.
+    assert_eq!(feed.at(RESET + 5_000, 0.95, Some(RESET + 10 * MINUTE)), []);
+    assert_eq!(
+        feed.0.next_due_ms(),
+        Some(RESET + 10 * MINUTE + RESET_GRACE_MS)
+    );
+}
+
+/// Codex and Omp can send a new deadline while the amount keeps its measurement time.
+#[test]
+fn a_deadline_without_a_new_amount_only_moves_the_timer() {
+    let mut feed = feed();
+    let mut send = |received, reset: u64| {
+        let windows = vec![window("codex:primary", 0.9, Some(reset), Some(18_000))];
+        let mut source = report(
+            HarnessKind::Codex,
+            Some("account"),
+            None,
+            T0 + MINUTE,
+            windows,
+        );
+        source.observed_at_ms = received;
+        summary(observe(&mut feed.0, &source));
+        feed.0.next_due_ms()
+    };
+    assert_eq!(send(T0 + 2 * MINUTE, RESET), Some(RESET + RESET_GRACE_MS));
+    let revised = RESET - HOUR;
+    assert_eq!(
+        send(T0 + 3 * MINUTE, revised),
+        Some(revised + RESET_GRACE_MS)
+    );
+    // The next period's deadline, before the end of this one: nothing is due anymore.
+    let next = T0 + 2 * HOUR + 5 * HOUR;
+    assert_eq!(send(T0 + 2 * HOUR + MINUTE, next), None);
+    assert_eq!(send(T0 + 2 * HOUR + 2 * MINUTE, next), None);
+    // Its first amount still shows the reset.
+    assert_eq!(feed.at(T0 + 3 * HOUR, 0.1, Some(next)), reset());
+}
+
+#[test]
+fn a_due_reset_stays_due_while_only_the_deadline_moved_on() {
+    let mut feed = feed();
+    feed.at(T0, 0.9, Some(RESET));
+    let next = RESET + 5 * HOUR;
+    let windows = vec![window("codex:primary", 0.9, Some(next), Some(18_000))];
+    let mut source = report(HarnessKind::Codex, Some("account"), None, T0, windows);
+    source.observed_at_ms = RESET + 1_000;
+    observe(&mut feed.0, &source);
+    let due = feed.0.take(RESET + RESET_GRACE_MS);
+    assert_eq!(who(&due[0]), Who::Due);
+    assert_eq!(feed.at(RESET + HOUR, 0.1, Some(next)), reset());
+}
+
+#[test]
+fn an_advisory_is_current_until_confirmed_or_rescheduled() {
+    let next = RESET + 5 * HOUR;
+    for (used, deadline, current) in [
+        // Neither a confirmation nor another schedule.
+        (0.9, None, true),
+        (0.8, Some(RESET), true),
+        (0.9, Some(RESET + 3_000), true),
+        (0.9, Some(RESET + 30 * MINUTE), false),
+        (0.1, Some(next), false),
+    ] {
+        let mut feed = feed();
+        feed.at(T0, 0.9, Some(RESET));
+        let due = feed.0.take(RESET + RESET_GRACE_MS);
+        let [
+            Notice {
+                audience: Audience::Due(advisory),
+                ..
+            },
+        ] = due[..]
+        else {
+            panic!("{due:?}");
+        };
+        assert!(feed.0.is_current(advisory));
+        feed.at(RESET + 2 * MINUTE, used, deadline);
+        assert_eq!(feed.0.is_current(advisory), current, "{used} {deadline:?}");
+    }
+}
+
+#[test]
+fn a_reset_is_known_only_where_its_advisory_woke_the_coordinator() {
+    let mut feed = feed();
+    feed.at(T0, 0.9, Some(RESET));
+    let due = feed.0.take(RESET + RESET_GRACE_MS);
+    let Audience::Due(advisory) = due[0].audience else {
+        panic!("{due:?}");
+    };
+    feed.0.advised(advisory, "told");
+    let windows = vec![window("codex:primary", 0.0, Some(RESET + 5 * HOUR), None)];
+    let source = report(
+        HarnessKind::Codex,
+        Some("account"),
+        None,
+        RESET + HOUR,
+        windows,
+    );
+    let notices = observe(&mut feed.0, &source);
+    let Audience::Reset(advisories) = &notices[0].audience else {
+        panic!("{notices:?}");
+    };
+    assert!(feed.0.was_advised(advisories, "told"));
+    assert!(!feed.0.was_advised(advisories, "workspace"));
+}
+
+/// Comparison follows admission, and an amount never goes back in time.
+#[test]
+fn samples_from_several_launches_are_compared_in_admission_order() {
+    let send = |tracker: &mut Tracker, launch: &str, at, used| {
+        let windows = vec![window("codex:primary", used, Some(RESET), Some(18_000))];
+        let mut source = report(HarnessKind::Codex, Some("account"), None, at, windows);
+        source.launch_id = launch.into();
+        source.observed_at_ms = T0 + HOUR;
+        tracker.observe(&source, Some("workspace"));
+    };
+    let mut tracker = Tracker::default();
+    send(&mut tracker, "z", T0, 0.4);
+    send(&mut tracker, "a", T0 + MINUTE, 0.96);
+    // Then the same launch has nothing to report.
+    let mut lost = report(HarnessKind::Codex, Some("account"), None, T0, Vec::new());
+    lost.report.accounts[0].observation = UsageObservation::Unavailable {
+        reason: "fixture".into(),
+    };
+    tracker.observe(&lost, Some("workspace"));
+    assert_eq!(summary(tracker.take(T0)), reached(95, Who::Agents));
+
+    // A delayed older amount neither moves the baseline nor reports the past.
+    let mut tracker = Tracker::default();
+    send(&mut tracker, "a", T0 + MINUTE, 0.96);
+    send(&mut tracker, "z", T0, 0.4);
+    send(&mut tracker, "a", T0 + 2 * MINUTE, 0.97);
+    assert!(tracker.take(T0).is_empty());
+}
+
+#[test]
+fn events_are_bounded() {
+    let mut tracker = Tracker::default();
+    let long = "é".repeat(128);
+    let mut send = |at, used| {
+        let windows = (0..64)
+            .map(|index| {
+                let mut window = window(&format!("{index}"), used, Some(RESET), None);
+                window.label = "*".repeat(256);
+                window
+            })
+            .collect();
+        let mut source = report(HarnessKind::Omp, Some(&long), None, at, windows);
+        let account = &mut source.report.accounts[0].account;
+        account.provider_id.clone_from(&long);
+        account.provider_name = "*".repeat(256);
+        source.report.validate().unwrap();
+        observe(&mut tracker, &source)
+    };
+    send(T0, 0.1);
+    let notices = send(T0 + MINUTE, 0.96);
+    let event = &notices[0].event;
+    assert!(event.id.len() <= bkpr_protocol::channels::MAX_ID_BYTES);
+    assert!(event.text.len() <= bkpr_protocol::channels::MAX_POST_BYTES);
+    assert!(event.text.ends_with("- and 56 more"));
 }

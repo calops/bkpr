@@ -78,23 +78,29 @@ impl Store {
             )
             .context("read workspace events channel")?;
         let mut fresh = Vec::new();
+        let mut woken = Vec::new();
         for (index, event) in events.iter().enumerate() {
             let key = request_key(workspace, &event.id);
             let recorded = self
                 .connection
                 .query_row(
-                    "SELECT 1 FROM posts WHERE author_id=?1 AND request_key=?2",
+                    "SELECT wake_count FROM posts WHERE author_id=?1 AND request_key=?2",
                     [AUTHOR_ID, &key],
-                    |_| Ok(()),
+                    |row| row.get::<_, u32>(0),
                 )
-                .optional()?
-                .is_some();
-            if !recorded && !fresh.iter().any(|(_, _, other)| *other == key) {
+                .optional()?;
+            if recorded.is_some_and(|wakes| wakes > 0) {
+                woken.push(index);
+            }
+            if recorded.is_none() && !fresh.iter().any(|(_, _, other)| *other == key) {
                 fresh.push((index, *event, key));
             }
         }
         if fresh.is_empty() {
-            return Ok(PublishedEvents::default());
+            return Ok(PublishedEvents {
+                woken,
+                ..PublishedEvents::default()
+            });
         }
         let members = self.members_if_explicit(&id, &channel)?;
         let indexes: Vec<_> = fresh.iter().map(|(index, _, _)| *index).collect();
@@ -106,6 +112,7 @@ impl Store {
                 return Ok(PublishedEvents {
                     posts: 0,
                     deferred: indexes,
+                    woken,
                 });
             };
             let mut recipients = (routes.recipients)(&indexes, self.active_role_grant(workspace))?;
@@ -148,7 +155,7 @@ impl Store {
         let posted_at_ms = unix_time_ms()?;
         let tx = self.connection.transaction()?;
         let mut published = Vec::new();
-        for (offset, ((_, event, key), selected)) in fresh.iter().zip(&recipients).enumerate() {
+        for (offset, ((index, event, key), selected)) in fresh.iter().zip(&recipients).enumerate() {
             let wakes: Vec<_> = selected.iter().map(wake_target).collect();
             let message = MessageSummary {
                 id: MessageId(new_id()),
@@ -187,6 +194,9 @@ impl Store {
                 (u32::try_from(wakes.len())?, false, None),
             )?;
             insert_wakes(&tx, &id, &message, &wakes, true)?;
+            if !wakes.is_empty() {
+                woken.push(*index);
+            }
             published.extend(wakes);
         }
         let admitted = (routes.commit)()?;
@@ -199,6 +209,7 @@ impl Store {
         Ok(PublishedEvents {
             posts: fresh.len(),
             deferred,
+            woken,
         })
     }
 }

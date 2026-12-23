@@ -736,23 +736,31 @@ fn unix_ms() -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap()
 }
 
-/// Report one account's five-hour window, measured now.
-fn measure(agent: &Agent, account: &str, used: f64, resets_at_ms: u64) {
-    let now = unix_ms();
+const FIVE_HOURS: u64 = 18_000_000;
+
+/// Report one account's five-hour window. Returns once the daemon accepted it.
+fn measure(agent: &Agent, account: (&str, &str), used: f64, at_ms: u64, resets_at_ms: u64) {
+    let (provider, account) = account;
+    let previous = agent.json("usage").map(|report| report["sequence"].clone());
+    let sequence = previous.and_then(|it| it.as_u64()).unwrap_or(0) + 1;
     let report = json!({
-        "sequence": now,
+        "sequence": sequence,
         "accounts": [{
-            "account": {"provider_id":"anthropic","provider_name":"Anthropic",
+            "account": {"provider_id":provider,"provider_name":"Provider",
                 "account_id":account,"account_label":"owner@example.invalid","local_id":"1"},
-            "observed_at_ms": now,
-            "observation": {"state":"available","source_at_ms":now,"windows":[{
+            "observed_at_ms": at_ms,
+            "observation": {"state":"available","source_at_ms":at_ms,"windows":[{
                 "id":"anthropic:5h","label":"5 hours","unit":{"kind":"fraction"},"used":used,
                 "remaining":null,"limit":null,"resets_at_ms":resets_at_ms,
-                "duration_seconds":18000}]}
+                "duration_seconds":FIVE_HOURS / 1000}]}
         }],
-        "active": [{"provider_id":"anthropic","account_id":account,"local_id":"1"}],
+        "active": [{"provider_id":provider,"account_id":account,"local_id":"1"}],
     });
     write_atomic(&agent.home.join("usage"), &report);
+    let sent = fs::read(agent.home.join("usage")).unwrap();
+    until("accepted usage", || {
+        (fs::read(agent.home.join("measured")).ok()? == sent).then_some(())
+    });
 }
 
 #[test]
@@ -784,24 +792,53 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
     };
     let (_lifetime, authority) = register_channel_client(&endpoint);
     activate_channel_client(&endpoint, &authority);
-    let listed = request_channels(
-        &endpoint.socket,
-        &authority,
-        ChannelRequest::List {
-            workspace_id: workspace,
-            after: None,
-            limit: 8,
-        },
-    );
-    let Some(Payload::Channels(ChannelResponse::Listed { channels, .. })) = listed.result else {
+    let channels = |request| match request_channels(&endpoint.socket, &authority, request) {
+        Response {
+            result: Some(Payload::Channels(response)),
+            ..
+        } => response,
+        other => panic!("expected channel response: {other:?}"),
+    };
+    let ChannelResponse::Listed {
+        channels: listed, ..
+    } = channels(ChannelRequest::List {
+        workspace_id: workspace,
+        after: None,
+        limit: 8,
+    })
+    else {
         panic!("expected channel list");
     };
-    let channel_id = channels
+    let channel_id = listed
         .into_iter()
         .find(|channel| channel.name == "#events")
         .unwrap()
         .id;
-    appoint(&daemon, &endpoint.socket, &authority, channel_id, lead);
+    // The user's typed history, oldest first.
+    let history = || {
+        let ChannelResponse::History { mut messages, .. } = channels(ChannelRequest::History {
+            channel_id: channel_id.clone(),
+            before: None,
+            after: None,
+            limit: 10,
+            supports_file_attachments: true,
+            supports_attachment_spans: true,
+            supports_events: true,
+        }) else {
+            panic!("expected event history");
+        };
+        messages.sort_by_key(|entry| entry.message.sequence);
+        messages
+            .into_iter()
+            .map(|entry| (entry.message.event.unwrap().kind, entry.text))
+            .collect::<Vec<_>>()
+    };
+    let recorded = |count| {
+        until("recorded events", || {
+            let events = history();
+            (events.len() == count).then_some(events)
+        })
+    };
 
     lead.report("state=idle");
     busy.report("state=working");
@@ -812,48 +849,82 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
         let reported = panes.iter().filter(|pane| pane.harness_status.is_some());
         (reported.count() == 4).then_some(())
     });
-    let reset = unix_ms() + 7_200_000;
-    let settled = |agent: &Agent| {
-        until("accepted usage", || {
-            let accepted = fs::read(agent.home.join("measured")).ok()?;
-            (accepted == fs::read(agent.home.join("usage")).unwrap()).then_some(())
-        });
-    };
-    for agent in [busy, resting, unknown] {
-        measure(agent, "shared", 0.4, reset);
-        settled(agent);
-    }
-    measure(other, "separate", 0.4, reset);
-    settled(other);
 
-    measure(busy, "shared", 0.8, reset);
+    // Every time below is in the past, so nothing here waits for one.
+    let now = unix_ms();
+    let elapsed = now - 120_000;
+    let long_provider = "p".repeat(256);
+    let unheard = (long_provider.as_str(), "unheard");
+    measure(other, unheard, 0.4, now - 600_000, now + 3_600_000);
+    // The provider moves the reset to a time that has already passed.
+    measure(other, unheard, 0.4, now - 500_000, elapsed);
+    // Due, but without a Coordinator to hear it.
+    let events = recorded(1);
+    assert_eq!(events[0].0, "usage.reset_due");
+    appoint(
+        &daemon,
+        &endpoint.socket,
+        &authority,
+        channel_id.clone(),
+        lead,
+    );
+    measure(other, unheard, 0.0, now - 50_000, elapsed + FIVE_HOURS);
+    let mut woken = vec!["usage.reset"];
+    until("reset wake", || (lead.woken_by() == woken).then_some(()));
+
+    // Heard as due, so the confirmation is only recorded.
+    let heard = ("anthropic", "heard");
+    measure(other, heard, 0.4, now - 600_000, now + 3_600_000);
+    measure(other, heard, 0.4, now - 500_000, elapsed);
+    woken.push("usage.reset_due");
+    until("due wake", || (lead.woken_by() == woken).then_some(()));
+    measure(other, heard, 0.0, now - 50_000, elapsed + FIVE_HOURS);
+    recorded(4);
+
+    let shared = ("anthropic", "shared");
+    let reset = now + FIVE_HOURS / 2;
+    for (agent, at) in [(busy, 500_000), (resting, 490_000), (unknown, 480_000)] {
+        measure(agent, shared, 0.4, now - at, reset);
+    }
+    measure(busy, shared, 0.8, now - 400_000, reset);
+    woken.push("usage.threshold");
     until("Coordinator wake", || {
-        (lead.woken_by() == ["usage.threshold"]).then_some(())
+        (lead.woken_by() == woken).then_some(())
     });
     assert!(busy.woken_by().is_empty());
 
     // Every agent on the account reports the same level.
-    for agent in [busy, resting, unknown] {
-        measure(agent, "shared", 0.96, reset);
+    for (agent, at) in [(busy, 300_000), (resting, 290_000), (unknown, 280_000)] {
+        measure(agent, shared, 0.96, now - at, reset);
     }
-    let twice = ["usage.threshold"; 2];
+    woken.push("usage.threshold");
     until("agents and Coordinator", || {
-        (lead.woken_by() == twice && busy.woken_by() == ["usage.threshold"]).then_some(())
+        (lead.woken_by() == woken && busy.woken_by() == ["usage.threshold"]).then_some(())
     });
 
     // A new five-hour period starts early, with nothing used.
-    thread::sleep(Duration::from_millis(5));
-    measure(busy, "shared", 0.0, unix_ms() + 18_000_000);
-    until("reset wake", || {
-        (lead.woken_by() == [&twice[..], &["usage.reset"]].concat()).then_some(())
-    });
+    measure(busy, shared, 0.0, now - 100_000, now - 100_000 + FIVE_HOURS);
+    woken.push("usage.reset");
+    until("reset wake", || (lead.woken_by() == woken).then_some(()));
     assert_eq!(busy.woken_by(), ["usage.threshold"]);
     for agent in [resting, unknown, other] {
         assert!(agent.wakes().is_empty());
     }
-    let history = other.history();
-    assert_eq!(event_kinds(&history).len(), 3, "{history}");
-    assert!(!history.to_string().contains("shared"), "{history}");
+    let events = recorded(7);
+    let kinds: Vec<_> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "usage.reset_due",
+            "usage.reset",
+            "usage.reset_due",
+            "usage.reset",
+            "usage.threshold",
+            "usage.threshold",
+            "usage.reset",
+        ]
+    );
+    assert_eq!(event_kinds(&other.history()).len(), 7);
     drop(_lifetime);
     daemon.shutdown_host();
 }

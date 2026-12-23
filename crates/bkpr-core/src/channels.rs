@@ -140,6 +140,9 @@ pub(crate) struct PublishedEvents {
     /// Indexes of events left unrecorded because their wakes didn't fit or the workspace
     /// is closing. Closing can fail and leave the workspace open.
     pub(crate) deferred: Vec<usize>,
+    /// Indexes of recorded events with at least one durable wake, including events that
+    /// an earlier attempt had already recorded.
+    pub(crate) woken: Vec<usize>,
 }
 
 /// Live context for committing backend events to one workspace.
@@ -657,7 +660,7 @@ impl ChannelEngine {
 
     /// Commit backend events and their wakes off every registry lock. Success means the
     /// events are durable or were already recorded, not that any agent received them.
-    /// Returns the indexes of events to retry. A workspace that no longer exists drops them.
+    /// A workspace that no longer exists drops them.
     pub(crate) fn publish_events(
         &self,
         workspace: &str,
@@ -665,7 +668,7 @@ impl ChannelEngine {
         cancelled: &impl Fn() -> bool,
         workspace_open: &impl Fn(&str) -> bool,
         routes: &EventRoutes<'_>,
-    ) -> Result<Vec<usize>> {
+    ) -> Result<PublishedEvents> {
         let published = self.with_wake_delivery_store(cancelled, workspace_open, |store| {
             if workspace_open(workspace) {
                 store.publish_events(workspace, events, routes)
@@ -676,7 +679,7 @@ impl ChannelEngine {
         if published.posts != 0 {
             self.invalidate();
         }
-        Ok(published.deferred)
+        Ok(published)
     }
 
     pub(crate) fn with_delivery_store<T>(

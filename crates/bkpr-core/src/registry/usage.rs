@@ -77,14 +77,11 @@ impl Prepared {
     }
 }
 impl Service {
-    /// Launches whose latest report selects this allowance.
-    pub(super) fn launches_on(&self, quota: &events::Quota) -> BTreeSet<String> {
+    /// Test the latest report of a launch, false without one.
+    pub(super) fn reports(&self, launch_id: &str, test: impl FnOnce(&UsageSource) -> bool) -> bool {
         let state = self.state.lock().unwrap();
-        let sources = state.sources.values().map(|(source, _)| source);
-        sources
-            .filter(|source| quota.selected_by(source))
-            .map(|source| source.launch_id.clone())
-            .collect()
+        let source = state.sources.get(launch_id);
+        source.is_some_and(|(source, _)| test(source))
     }
 
     /// Validate and measure outside capture authority locks.

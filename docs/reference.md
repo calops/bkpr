@@ -1363,19 +1363,24 @@ call. 50% and 75% wake only the Coordinator. 95% and 100% also wake every agent 
 currently uses that account and reports an unfinished status: working, blocked or error. Idle
 and finished agents, and agents that report no status, are left alone. A reset wakes only
 the Coordinator, and nothing is resumed for it. `usage.reset_due` doesn't say that capacity
-is back. If a reading confirms it later, that is recorded without a second wake.
+is back. If a reading confirms it later, that is recorded without a second wake where the
+Coordinator was already woken for it.
 
 - One reading makes at most one event per account, with every window that changed.
 - Each level is reported once per window period. The first reading after a daemon start is
-  a silent baseline, and a reading that isn't newer than the last one is ignored.
+  a silent baseline. Readings are compared in the order they arrive, and one that was
+  measured before the last one is ignored, even if it comes from another agent.
 - A reset is reported when the window had any use and its next reset time shows a later
   period. A lower amount alone can be a correction, so it isn't one.
 - The account must have an ID from its provider. A local profile or credential isn't
   enough, so accounts without an ID make no usage events. Claude Code reports none today.
 - Agents are woken only for the main Codex windows, and for the five-hour and weekly
-  windows that Omp reports for a whole Codex or Anthropic account. Any other window wakes
-  only the Coordinator at every level, since Bkpr doesn't know which agents it limits.
-- Every workspace with an agent on the account gets the event.
+  windows that Omp reports for a whole Codex or Anthropic account. Their own latest
+  report must show that window. If it shows several organizations, they aren't woken. Any
+  other window wakes only the Coordinator at every level, since Bkpr doesn't know which
+  agents it limits.
+- Every workspace with an agent using that window gets the event. A reset also goes to
+  the open workspaces that used the account before.
 
 Events never raise user attention. If you restrict the channel's
 members, events wake only matching members. Workspaces that already had an `#events`

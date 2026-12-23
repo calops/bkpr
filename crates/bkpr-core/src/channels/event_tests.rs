@@ -30,7 +30,7 @@ impl Fixture {
         let lock = Mutex::new(());
         let commit = Mutex::new(());
         let woken = std::cell::RefCell::new(Vec::new());
-        let deferred = self
+        let published = self
             .engine
             .publish_events(
                 workspace,
@@ -68,7 +68,7 @@ impl Fixture {
                 },
             )
             .unwrap();
-        (woken.into_inner(), deferred, scans.get())
+        (woken.into_inner(), published.deferred, scans.get())
     }
 
     fn events(&self) -> ChannelSummary {
@@ -352,7 +352,7 @@ fn a_closing_workspace_defers_events_until_the_closure_is_decided() {
     let f = Fixture::new();
     let lock = Mutex::new(());
     let merged = event("pr-12");
-    let deferred = f
+    let published = f
         .engine
         .publish_events(
             WORKSPACE,
@@ -368,7 +368,7 @@ fn a_closing_workspace_defers_events_until_the_closure_is_decided() {
             },
         )
         .unwrap();
-    assert_eq!(deferred, [0]);
+    assert_eq!(published.deferred, [0]);
     // The closure failed, so the workspace still gets its event.
     assert_eq!(
         f.publish(WORKSPACE, &[&merged], &["launch-a"]),
