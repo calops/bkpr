@@ -339,8 +339,11 @@ fn each_closure_without_a_merge_is_reported_once_by_the_exact_lookup() {
         }
         value
     };
-    // The branch lookup alone doesn't use up the transition.
+    // Neither the branch lookup nor an undated closure uses up the transition.
     assert!(observer.see(closed(None)).is_empty());
+    let mut undated = closed(Some(""));
+    undated["data"]["p0"]["pullRequest"]["closedAt"] = Value::Null;
+    assert!(observer.see(undated).is_empty());
     let events = observer.see(closed(Some("2026-12-22T14:00:00Z")));
     let [first] = events.as_slice() else {
         panic!("one closure")

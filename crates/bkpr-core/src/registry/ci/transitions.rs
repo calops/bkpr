@@ -394,8 +394,11 @@ impl Tracks {
         else {
             return;
         };
+        // Only a dated closure can be told from an earlier one of a reopened request.
+        // Without its date, the request stays open here until a later reply has it.
         let exact = evidence.request.as_ref().filter(|exact| {
-            exact.number == tracked.key.number
+            (exact.state != ChangeRequestState::Closed || exact.closed_at.is_some())
+                && exact.number == tracked.key.number
                 && exact
                     .path
                     .eq_ignore_ascii_case(&tracked.key.repository.path)
@@ -411,7 +414,6 @@ impl Tracks {
                 base: exact.base.clone(),
             };
         } else if let Some(current) =
-            // Only the exact lookup dates a closure. Without it, wait for the next one.
             current.filter(|current| current.state != ChangeRequestState::Closed)
         {
             tracked.state = current.state;
