@@ -353,11 +353,9 @@ fn job_result(node: &Value) -> Option<JobResult> {
     }
 }
 
-/// Identity of one finished GitHub Actions job execution.
-///
-/// Rerunning part of a workflow copies its other jobs under new check IDs, keeping their
-/// run, name, result and times. Jobs of one run can share all of these, so callers also
-/// count how many have the same identity.
+/// What GitHub keeps when it copies a finished job under a new check ID, as it does for
+/// the jobs a partial rerun leaves alone. Different jobs of one run can share all of it,
+/// so this never identifies a job.
 fn execution(node: &Value) -> Option<String> {
     let (run, _) = node["detailsUrl"].as_str()?.split_once("/job/")?;
     if !run.contains("/actions/runs/") {
@@ -387,7 +385,6 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
     } else {
         &repository["object"]
     };
-    let mut executions = BTreeMap::<String, usize>::new();
     Evidence {
         request: (|| {
             Some(RequestEvidence {
@@ -419,20 +416,13 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                     id.to_owned()
                 };
                 let result = job_result(node);
-                let execution = result
-                    .filter(|_| !status)
-                    .and_then(|_| execution(node))
-                    .map(|execution| {
-                        let twins = executions.entry(execution.clone()).or_default();
-                        *twins += 1;
-                        format!("{execution}-{twins}")
-                    });
                 Some(CheckEvidence {
                     outcome: result.map(|result| Outcome {
-                        attempt: execution.clone().unwrap_or_else(|| slot.clone()),
+                        attempt: slot.clone(),
                         result,
+                        execution: execution(node).filter(|_| !status),
                     }),
-                    id: execution.unwrap_or_else(|| id.to_owned()),
+                    id: id.to_owned(),
                     slot,
                     name: check.name.clone(),
                     // The snapshot's copy may be cut short, which would link elsewhere.

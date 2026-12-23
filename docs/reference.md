@@ -1319,7 +1319,9 @@ posts there as **Bkpr** when the refreshes above observe one of these changes:
 Each event has a stable identity and is posted at most once per workspace, however
 many panes, worktrees or refreshes observe it. Each job is reported by itself, not the
 overall result. A rerun is a new attempt and can be reported again; the jobs GitHub only
-copies into a partial rerun are not. Cancelled, skipped, neutral, stale and approval-gated
+copies into a partial rerun are not, unless Bkpr hadn't seen the original result in that
+checkout. GitHub gives those copies new identities, so they can then be posted, and wake
+agents, a second time. Cancelled, skipped, neutral, stale and approval-gated
 jobs are neither passed nor failed, and a provider or authentication error is never
 reported as a result.
 

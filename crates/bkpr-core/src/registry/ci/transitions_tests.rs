@@ -194,7 +194,7 @@ fn jobs_copied_by_a_partial_rerun_are_not_new_attempts() {
     assert_eq!(rerun.len(), 1);
     assert!(!recorded.contains(&rerun[0].event.id));
 
-    // A checkout that only ever saw the copies names the same attempts.
+    // A checkout that only ever saw the copies can't tell them from new jobs.
     let mut late = Observer::new();
     late.see(observed(vec![], vec![]));
     let ids: Vec<_> = late
@@ -202,15 +202,15 @@ fn jobs_copied_by_a_partial_rerun_are_not_new_attempts() {
         .into_iter()
         .map(|event| event.event.id)
         .collect();
-    assert_eq!(ids, recorded[..2]);
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|id| !recorded.contains(id)));
 }
 
 /// Matrix jobs can share a name and start and finish within the same second.
 #[test]
-fn identical_looking_jobs_of_one_run_are_separate_results() {
-    let job = |id: &str, conclusion: &str| {
-        let mut job = check(id, "COMPLETED", json!(conclusion));
-        job["name"] = json!("test");
+fn identical_looking_jobs_are_each_reported_once_under_their_check_id() {
+    let job = |id: &str| {
+        let mut job = check(id, "COMPLETED", json!("SUCCESS"));
         job["detailsUrl"] = json!(format!(
             "https://github.com/owner/repo/actions/runs/7/job/{id}"
         ));
@@ -218,29 +218,37 @@ fn identical_looking_jobs_of_one_run_are_separate_results() {
         job["completedAt"] = json!("2026-12-22T14:01:00Z");
         job
     };
+    let see = |observer: &mut Observer, checks| -> Vec<_> {
+        observer
+            .see(observed(vec![], checks))
+            .into_iter()
+            .map(|event| event.event.id)
+            .collect()
+    };
+    let started = || {
+        let mut observer = Observer::new();
+        observer.see(observed(vec![], vec![running("a"), running("b")]));
+        observer
+    };
+    let (a, b) = ("ci.job_passed:github.com:a", "ci.job_passed:github.com:b");
+    // The second completion shows up later, listed before the first.
+    let mut observer = started();
+    assert_eq!(see(&mut observer, vec![job("a"), running("b")]), [a]);
+    assert_eq!(see(&mut observer, vec![job("b"), job("a")]), [b]);
+    assert!(see(&mut observer, vec![job("a"), job("b")]).is_empty());
+    // Another checkout, or this one after a reset, names them the same way.
+    let mut observer = started();
+    assert_eq!(see(&mut observer, vec![running("a"), job("b")]), [b]);
+    assert_eq!(see(&mut observer, vec![job("a"), job("b")]), [a]);
+    // Neither check had been listed before.
     let mut observer = Observer::new();
-    observer.see(observed(vec![], ["1", "2", "3", "4"].map(running).to_vec()));
-    let results = vec![
-        job("1", "SUCCESS"),
-        job("2", "SUCCESS"),
-        job("3", "FAILURE"),
-        job("4", "FAILURE"),
-    ];
-    let events: std::collections::BTreeSet<_> = observer
-        .see(observed(vec![], results))
-        .into_iter()
-        .map(|event| event.event.id)
-        .collect();
-    assert_eq!(events.len(), 4);
-
-    // One failed job runs again; the other three are copies, returned in another order.
-    let copies = vec![
-        job("14", "FAILURE"),
-        running("13"),
-        job("12", "SUCCESS"),
-        job("11", "SUCCESS"),
-    ];
-    assert!(observer.see(observed(vec![], copies)).is_empty());
+    observer.see(observed(vec![], vec![]));
+    assert_eq!(see(&mut observer, vec![job("a")]), [a]);
+    assert_eq!(see(&mut observer, vec![job("b"), job("a")]), [b]);
+    // One known result explains one copy, not a second job that finished meanwhile.
+    let mut observer = started();
+    assert_eq!(see(&mut observer, vec![job("a"), running("b")]), [a]);
+    assert_eq!(see(&mut observer, vec![job("c"), job("d")]).len(), 1);
 }
 
 #[test]
