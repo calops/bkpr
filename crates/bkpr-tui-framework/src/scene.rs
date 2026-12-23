@@ -1039,6 +1039,9 @@ fn compose_cells(
     host: &ColorProbe,
     physical_background: Option<[u8; 3]>,
 ) {
+    if visible.is_empty() {
+        return;
+    }
     let palette = surface.palette.unwrap_or(PaletteOverride {
         foreground: None,
         background: None,

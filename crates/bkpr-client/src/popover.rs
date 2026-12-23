@@ -289,7 +289,7 @@ fn chat_content(chat: Option<&ChatLines>, workspace: &str) -> Content {
                 (None, 1) => "1 channel needs attention".to_owned(),
                 (None, _) => format!("{channels} channels need attention"),
             };
-            rows.push(Paragraph::new(summary, Role::Warning));
+            rows.push(Paragraph::new(summary, Role::Warning).whole_numbers());
             rows.push(Paragraph::new("", Role::Panel));
             rows.extend(line.channels.iter().map(|channel| {
                 let mut row = Paragraph::new(&channel.name, Role::Panel);
@@ -1373,7 +1373,15 @@ mod tests {
         );
         let rows = paint(&mut popup, &tree, 24, Size { cols: 35, ..screen });
         let tail = &rows[rows.len() - 3..];
-        assert_eq!(tail, ["#… 1234", "1234567", "#desk …"]);
+        assert_eq!(tail, ["#… 1234", "#team …", "#desk …"]);
+
+        // A total wider than the body is elided, never split.
+        tree.set_chat_lines(owner(0), lines(&[("#review", 1234)]));
+        for (cols, total) in [(32, "1234"), (31, "…")] {
+            let rows = paint(&mut popup, &tree, 24, Size { cols, ..screen });
+            assert!(rows.iter().any(|row| row == total), "{rows:?}");
+            assert!(rows.last().unwrap().ends_with("… …"), "{rows:?}");
+        }
 
         // Without room beside the sidebar, both chat rows stay visible.
         for anchor in [3..5, 10..12] {
