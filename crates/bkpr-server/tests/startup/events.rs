@@ -386,6 +386,21 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
         (elsewhere.wakes().len() == 1).then_some(())
     });
 
+    // Only the success counts among the results of the next attempt.
+    let mut passed = open_request("topic", 12, job("COMPLETED", json!("SUCCESS")));
+    let checks = &mut passed["r0"]["object"]["target"]["statusCheckRollup"]["contexts"]["nodes"];
+    checks[0]["id"] = json!("CR_2");
+    for conclusion in ["SKIPPED", "NEUTRAL", "CANCELLED"] {
+        let mut other = job("COMPLETED", json!(conclusion));
+        other["id"] = json!(conclusion);
+        checks.as_array_mut().unwrap().push(other);
+    }
+    answer(&topic, passed);
+    refresh(&daemon, &author);
+    until("job success wakes", || {
+        (author.wakes().len() == 2 && sibling.wakes().len() == 2).then_some(())
+    });
+
     // Merged with its branch deleted, so only the exact lookup still reports it.
     let merged = json!({
         "r0":{"object":null,"b0":null,"c0":{"nodes":[]}},
@@ -396,14 +411,15 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
     answer(&topic, merged);
     refresh(&daemon, &author);
     until("merge wakes", || {
-        (author.wakes().len() == 2 && sibling.wakes().len() == 2).then_some(())
+        (author.wakes().len() == 3 && sibling.wakes().len() == 3).then_some(())
     });
     refresh(&daemon, &unrelated);
 
     // Every member can read the record, including agents it did not wake.
     let kinds = event_kinds(&stranger.history());
-    assert_eq!(kinds.len(), 2, "{kinds:?}");
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
     assert!(kinds.contains(&"ci.job_failed".into()));
+    assert!(kinds.contains(&"ci.job_passed".into()));
     assert!(kinds.contains(&"pull_request.merged".into()));
     assert_eq!(event_kinds(&elsewhere.history()), ["ci.job_failed"]);
     unrelated.history();

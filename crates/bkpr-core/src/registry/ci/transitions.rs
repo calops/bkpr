@@ -5,7 +5,7 @@
 use super::monitor::{CiSource, github::MAX_TEXT_CHARS};
 use crate::channels::NewEvent;
 use bkpr_protocol::channels::{
-    EVENT_CI_JOB_FAILED, EVENT_PULL_REQUEST_MERGED, MAX_EVENT_URL_BYTES,
+    EVENT_CI_JOB_FAILED, EVENT_CI_JOB_PASSED, EVENT_PULL_REQUEST_MERGED, MAX_EVENT_URL_BYTES,
 };
 use bkpr_protocol::{ChangeRequest, ChangeRequestState, CiSnapshot, ForgeRepository};
 use std::{
@@ -16,8 +16,8 @@ use std::{
 
 /// Keep a baseline across rediscovery, a branch round trip or an agent restart.
 const UNSUBSCRIBED_GRACE: Duration = Duration::from_secs(300);
-/// Failed attempts remembered after they leave a target's latest result.
-const MAX_PAST_FAILURES: usize = 256;
+/// Finished attempts remembered after they leave a target's latest result.
+const MAX_PAST_OUTCOMES: usize = 1024;
 /// Check slots remembered for one target while the provider returns only part of them.
 const MAX_KNOWN_CHECKS: usize = 1024;
 const MAX_LABEL_CHARS: usize = 200;
@@ -98,17 +98,31 @@ pub(super) struct RequestEvidence {
     pub(super) base: Option<String>,
 }
 
+/// How a job ended by itself. Cancelled, skipped, neutral, stale and approval-gated
+/// checks have no such result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JobResult {
+    Passed,
+    Failed,
+}
+
+/// One finished attempt, recognizable after its check changes slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Outcome {
+    pub(super) attempt: String,
+    pub(super) result: JobResult,
+}
+
 /// One returned check with the identities the presentation snapshot omits.
 #[derive(Clone, Debug)]
 pub(super) struct CheckEvidence {
     /// What occupies the same slot across observations: a run, or a status context.
     pub(super) slot: String,
-    /// Provider identity of this exact attempt.
+    /// Identity of the event this result would record.
     pub(super) id: String,
     pub(super) name: String,
     pub(super) url: Option<String>,
-    /// The job itself failed. Excludes cancelled, stale and approval-gated results.
-    pub(super) failed: bool,
+    pub(super) outcome: Option<Outcome>,
 }
 
 /// Provider facts used only to recognize transitions, never published as metadata.
@@ -201,10 +215,10 @@ impl TrackedRequest {
 struct Track {
     /// Provider commit the checks belong to.
     head: String,
-    checks: BTreeMap<String, bool>,
-    /// Known failures no longer returned, such as those of a commit pushed over. Seeing
-    /// one again after the branch moves back is not a new failure.
-    past_failures: VecDeque<String>,
+    checks: BTreeMap<String, Option<Outcome>>,
+    /// Known results no longer returned, such as those of a commit pushed over. Seeing
+    /// one again after the branch moves back is not a new result.
+    past: VecDeque<Outcome>,
     /// Every check was returned, so an unknown slot in the next result is new.
     complete: bool,
     request: Option<TrackedRequest>,
@@ -222,6 +236,22 @@ pub(super) struct Transition {
 pub(super) struct Tracks {
     tracks: BTreeMap<Target, Track>,
     pending: Vec<Transition>,
+}
+
+impl Track {
+    /// Rerunning part of a workflow returns its other jobs again under new identities.
+    fn knows(&self, outcome: &Outcome) -> bool {
+        self.past.contains(outcome) || self.checks.values().flatten().any(|known| known == outcome)
+    }
+
+    fn remember(&mut self, outcome: Outcome) {
+        if !self.past.contains(&outcome) {
+            if self.past.len() == MAX_PAST_OUTCOMES {
+                self.past.pop_front();
+            }
+            self.past.push_back(outcome);
+        }
+    }
 }
 
 impl Tracks {
@@ -336,7 +366,7 @@ impl Tracks {
         let checks = evidence
             .checks
             .iter()
-            .map(|check| (check.slot.clone(), check.failed))
+            .map(|check| (check.slot.clone(), check.outcome.clone()))
             .collect();
         let Some(track) = self.tracks.get_mut(&target) else {
             self.tracks.insert(
@@ -344,7 +374,7 @@ impl Tracks {
                 Track {
                     head: commit.head,
                     checks,
-                    past_failures: VecDeque::new(),
+                    past: VecDeque::new(),
                     complete: !commit.truncated && !commit.missing,
                     request: current,
                     unsubscribed: None,
@@ -354,19 +384,20 @@ impl Tracks {
         };
 
         let open = current.as_ref().filter(|request| request.open());
-        for check in evidence.checks.iter().filter(|check| check.failed) {
+        for check in &evidence.checks {
+            let Some(outcome) = &check.outcome else {
+                continue;
+            };
             let new = match track.checks.get(&check.slot) {
-                Some(failed) => !failed,
-                None => {
-                    track.complete
-                        && !commit.truncated
-                        && !track.past_failures.contains(&check.slot)
+                Some(previous) => {
+                    previous.as_ref().map(|previous| previous.result) != Some(outcome.result)
                 }
+                None => track.complete && !commit.truncated && !track.knows(outcome),
             };
             if new {
                 self.pending.push(Transition {
                     request: open.map(|request| request.key.clone()),
-                    event: job_failed(source, &commit.head, check, open),
+                    event: job_finished(source, &commit.head, check, outcome.result, open),
                 });
             }
         }
@@ -377,17 +408,14 @@ impl Tracks {
             // A partial result only omits checks; what they last showed still holds.
             let omitted = commit.truncated && track.head == commit.head;
             track.head = commit.head;
-            for (slot, failed) in previous {
+            for (slot, outcome) in previous {
                 if track.checks.contains_key(&slot) {
                     continue;
                 }
                 if omitted && track.checks.len() < MAX_KNOWN_CHECKS {
-                    track.checks.insert(slot, failed);
-                } else if failed && !track.past_failures.contains(&slot) {
-                    if track.past_failures.len() == MAX_PAST_FAILURES {
-                        track.past_failures.pop_front();
-                    }
-                    track.past_failures.push_back(slot);
+                    track.checks.insert(slot, outcome);
+                } else if let Some(outcome) = outcome {
+                    track.remember(outcome);
                 }
             }
         }
@@ -441,12 +469,17 @@ fn merged(request: &TrackedRequest) -> NewEvent {
     }
 }
 
-fn job_failed(
+fn job_finished(
     source: &CiSource,
     head: &str,
     check: &CheckEvidence,
+    result: JobResult,
     request: Option<&TrackedRequest>,
 ) -> NewEvent {
+    let (kind, verb) = match result {
+        JobResult::Passed => (EVENT_CI_JOB_PASSED, "passed"),
+        JobResult::Failed => (EVENT_CI_JOB_FAILED, "failed"),
+    };
     let url = check.url.as_deref().and_then(safe_url);
     let subject = request.map_or_else(|| escape(&source.repository.path), TrackedRequest::link);
     let commit = code(&head.chars().take(9).collect::<String>());
@@ -455,14 +488,11 @@ fn job_failed(
         |branch| format!("Branch {} at {commit}", code(&branch.name)),
     );
     NewEvent {
-        kind: EVENT_CI_JOB_FAILED,
-        id: format!(
-            "{EVENT_CI_JOB_FAILED}:{}:{}",
-            source.repository.host, check.id
-        ),
+        kind,
+        id: format!("{kind}:{}:{}", source.repository.host, check.id),
         url: url.map(str::to_owned),
         text: format!(
-            "**CI job failed:** {}\n\n{subject}\n\n{place}",
+            "**CI job {verb}:** {}\n\n{subject}\n\n{place}",
             link(&check.name, url)
         ),
     }

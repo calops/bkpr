@@ -105,15 +105,155 @@ fn first_observation_is_silent_and_each_failed_attempt_is_reported_once() {
 }
 
 #[test]
-fn only_job_failures_count_and_reposted_statuses_do_not_repeat() {
+fn a_job_that_succeeds_is_reported_once_per_attempt() {
+    let mut observer = Observer::new();
+    let passed = |id: &str| check(id, "COMPLETED", json!("SUCCESS"));
+    let see = |observer: &mut Observer, checks| -> Vec<_> {
+        let events = observer.see(observed(vec![pr("OPEN")], checks));
+        assert!(
+            events
+                .iter()
+                .all(|event| event.request.as_ref().unwrap().number() == 12)
+        );
+        events.into_iter().map(|event| event.event).collect()
+    };
+    assert!(see(&mut observer, vec![passed("baseline"), running("job")]).is_empty());
+    let events = see(&mut observer, vec![passed("baseline"), passed("job")]);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EVENT_CI_JOB_PASSED);
+    assert_eq!(events[0].id, "ci.job_passed:github.com:job");
+    assert!(
+        events[0]
+            .text
+            .starts_with("**CI job passed:** [test](<https://")
+    );
+    assert!(see(&mut observer, vec![passed("job")]).is_empty());
+    // Pushed over, then moved back.
+    assert!(see(&mut observer, vec![running("next")]).is_empty());
+    assert!(see(&mut observer, vec![passed("job"), running("next")]).is_empty());
+    // It both started and passed between two observations, then failed when rerun.
+    assert_eq!(
+        see(&mut observer, vec![passed("job"), passed("quick")]).len(),
+        1
+    );
+    let events = see(&mut observer, vec![failed("rerun")]);
+    assert_eq!(events[0].kind, EVENT_CI_JOB_FAILED);
+
+    // A partial result can't tell a new success from one it left out before.
+    let mut partial = observed(vec![pr("OPEN")], vec![passed("unseen")]);
+    partial["data"]["r0"]["object"]["target"]["statusCheckRollup"]["contexts"]["pageInfo"]["hasNextPage"] =
+        json!(true);
+    assert!(observer.see(partial).is_empty());
+}
+
+/// GitHub returns the jobs a partial rerun didn't run again under new check IDs.
+#[test]
+fn jobs_copied_by_a_partial_rerun_are_not_new_attempts() {
+    let job = |id: &str, name: &str, conclusion: &str, minute: u8| {
+        let mut job = check(id, "COMPLETED", json!(conclusion));
+        job["name"] = json!(name);
+        job["detailsUrl"] = json!(format!(
+            "https://github.com/owner/repo/actions/runs/7/job/{id}"
+        ));
+        job["startedAt"] = json!("2026-12-22T14:00:00Z");
+        job["completedAt"] = json!(format!("2026-12-22T14:{minute:02}:00Z"));
+        job
+    };
+    let first = || {
+        vec![
+            job("1", "lint", "SUCCESS", 1),
+            job("2", "unit", "FAILURE", 2),
+            job("3", "macos", "FAILURE", 3),
+        ]
+    };
+    let mut observer = Observer::new();
+    observer.see(observed(
+        vec![],
+        vec![running("1"), running("2"), running("3")],
+    ));
+    let recorded: Vec<_> = observer
+        .see(observed(vec![], first()))
+        .into_iter()
+        .map(|event| event.event.id)
+        .collect();
+    assert_eq!(recorded.len(), 3);
+    let copies = |last| {
+        vec![
+            job("11", "lint", "SUCCESS", 1),
+            job("12", "unit", "FAILURE", 2),
+            last,
+        ]
+    };
+    assert!(
+        observer
+            .see(observed(vec![], copies(running("13"))))
+            .is_empty()
+    );
+    // The job that did run again is new, with the same result or another.
+    let rerun = observer.see(observed(vec![], copies(job("13", "macos", "FAILURE", 9))));
+    assert_eq!(rerun.len(), 1);
+    assert!(!recorded.contains(&rerun[0].event.id));
+
+    // A checkout that only ever saw the copies names the same attempts.
+    let mut late = Observer::new();
+    late.see(observed(vec![], vec![]));
+    let ids: Vec<_> = late
+        .see(observed(vec![], copies(running("13"))))
+        .into_iter()
+        .map(|event| event.event.id)
+        .collect();
+    assert_eq!(ids, recorded[..2]);
+}
+
+/// Matrix jobs can share a name and start and finish within the same second.
+#[test]
+fn identical_looking_jobs_of_one_run_are_separate_results() {
+    let job = |id: &str, conclusion: &str| {
+        let mut job = check(id, "COMPLETED", json!(conclusion));
+        job["name"] = json!("test");
+        job["detailsUrl"] = json!(format!(
+            "https://github.com/owner/repo/actions/runs/7/job/{id}"
+        ));
+        job["startedAt"] = json!("2026-12-22T14:00:00Z");
+        job["completedAt"] = json!("2026-12-22T14:01:00Z");
+        job
+    };
+    let mut observer = Observer::new();
+    observer.see(observed(vec![], ["1", "2", "3", "4"].map(running).to_vec()));
+    let results = vec![
+        job("1", "SUCCESS"),
+        job("2", "SUCCESS"),
+        job("3", "FAILURE"),
+        job("4", "FAILURE"),
+    ];
+    let events: std::collections::BTreeSet<_> = observer
+        .see(observed(vec![], results))
+        .into_iter()
+        .map(|event| event.event.id)
+        .collect();
+    assert_eq!(events.len(), 4);
+
+    // One failed job runs again; the other three are copies, returned in another order.
+    let copies = vec![
+        job("14", "FAILURE"),
+        running("13"),
+        job("12", "SUCCESS"),
+        job("11", "SUCCESS"),
+    ];
+    assert!(observer.see(observed(vec![], copies)).is_empty());
+}
+
+#[test]
+fn only_a_jobs_own_result_counts_and_reposted_statuses_do_not_repeat() {
     let mut observer = Observer::new();
     observer.see(observed(vec![], vec![]));
     for conclusion in [
         "CANCELLED",
         "SKIPPED",
+        "NEUTRAL",
         "ACTION_REQUIRED",
         "STALE",
-        "SUCCESS",
+        "FUTURE_CONCLUSION",
     ] {
         assert!(
             observer
@@ -125,15 +265,20 @@ fn only_job_failures_count_and_reposted_statuses_do_not_repeat() {
             "{conclusion}"
         );
     }
-    let events = observer.see(observed(vec![], vec![context("one", "FAILURE")]));
-    assert_eq!(events.len(), 1);
-    assert!(events[0].request.is_none(), "no pull request means no wake");
-    assert_eq!(events[0].event.url, None);
-    assert!(
-        observer
-            .see(observed(vec![], vec![context("reposted", "FAILURE")]))
-            .is_empty()
-    );
+    let mut see = |id: &str, state: &str| {
+        let events = observer.see(observed(vec![], vec![context(id, state)]));
+        assert!(events.iter().all(|event| event.request.is_none()));
+        events
+            .into_iter()
+            .map(|event| event.event.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(see("one", "FAILURE"), ["ci.job_failed:github.com:one"]);
+    assert!(see("reposted", "FAILURE").is_empty());
+    assert!(see("again", "PENDING").is_empty());
+    assert_eq!(see("two", "SUCCESS"), ["ci.job_passed:github.com:two"]);
+    assert!(see("reposted", "SUCCESS").is_empty());
+    assert_eq!(see("three", "ERROR"), ["ci.job_failed:github.com:three"]);
 }
 
 #[test]

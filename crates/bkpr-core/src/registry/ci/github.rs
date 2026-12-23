@@ -1,7 +1,9 @@
 //! GitHub transport and response normalization; no provider protocol escapes this module.
 //! Provider query/parsing retained from pre-native-rewrite e9ee402, using gh for
 //! maintained active-account authentication and scraper for canonical HTML links.
-use super::super::transitions::{CheckEvidence, Evidence, RequestEvidence, Tracks};
+use super::super::transitions::{
+    CheckEvidence, Evidence, JobResult, Outcome, RequestEvidence, Tracks,
+};
 use super::{BatchResponse, CiSource, FetchError, RetryPolicy, empty, same_target};
 use bkpr_protocol::{
     ChangeRequest, ChangeRequestBase, ChangeRequestState, CiCheck, CiFetchState, CiSnapshot,
@@ -10,6 +12,7 @@ use bkpr_protocol::{
 use bkpr_protocol::{ForgeProvider, ForgeRepository, channels::MAX_EVENT_URL_BYTES};
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 pub(crate) fn repository(url: &str) -> Option<ForgeRepository> {
@@ -332,6 +335,49 @@ fn change_request_state(node: &Value) -> Option<ChangeRequestState> {
     })
 }
 
+/// Only an explicit success or the job's own failure counts as a result.
+fn job_result(node: &Value) -> Option<JobResult> {
+    let result = if node["__typename"] == "StatusContext" {
+        &node["state"]
+    } else if node["status"] == "COMPLETED" {
+        &node["conclusion"]
+    } else {
+        return None;
+    };
+    match (result.as_str()?, node["__typename"] == "StatusContext") {
+        ("SUCCESS", _) => Some(JobResult::Passed),
+        ("FAILURE", _) | ("ERROR", true) | ("TIMED_OUT" | "STARTUP_FAILURE", false) => {
+            Some(JobResult::Failed)
+        }
+        _ => None,
+    }
+}
+
+/// Identity of one finished GitHub Actions job execution.
+///
+/// Rerunning part of a workflow copies its other jobs under new check IDs, keeping their
+/// run, name, result and times. Jobs of one run can share all of these, so callers also
+/// count how many have the same identity.
+fn execution(node: &Value) -> Option<String> {
+    let (run, _) = node["detailsUrl"].as_str()?.split_once("/job/")?;
+    if !run.contains("/actions/runs/") {
+        return None;
+    }
+    let parts = [
+        run,
+        node["name"].as_str()?,
+        node["conclusion"].as_str()?,
+        node["startedAt"].as_str()?,
+        node["completedAt"].as_str()?,
+    ];
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    Some(format!("{:x}", digest.finalize()))
+}
+
 /// Identities behind a parsed snapshot. An older or partial reply yields less evidence,
 /// never invented evidence.
 fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) -> Evidence {
@@ -341,6 +387,7 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
     } else {
         &repository["object"]
     };
+    let mut executions = BTreeMap::<String, usize>::new();
     Evidence {
         request: (|| {
             Some(RequestEvidence {
@@ -365,14 +412,28 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
             .filter_map(|(snapshot, node, check)| {
                 let id = node["id"].as_str().filter(|id| id.len() <= 200)?;
                 let status = node["__typename"] == "StatusContext";
+                // Services repost a status under a new ID without a new attempt.
+                let slot = if status {
+                    format!("{}:{}", snapshot.head_sha, check.name)
+                } else {
+                    id.to_owned()
+                };
+                let result = job_result(node);
+                let execution = result
+                    .filter(|_| !status)
+                    .and_then(|_| execution(node))
+                    .map(|execution| {
+                        let twins = executions.entry(execution.clone()).or_default();
+                        *twins += 1;
+                        format!("{execution}-{twins}")
+                    });
                 Some(CheckEvidence {
-                    // Services repost a status under a new ID without a new attempt.
-                    slot: if status {
-                        format!("{}:{}", snapshot.head_sha, check.name)
-                    } else {
-                        id.to_owned()
-                    },
-                    id: id.to_owned(),
+                    outcome: result.map(|result| Outcome {
+                        attempt: execution.clone().unwrap_or_else(|| slot.clone()),
+                        result,
+                    }),
+                    id: execution.unwrap_or_else(|| id.to_owned()),
+                    slot,
                     name: check.name.clone(),
                     // The snapshot's copy may be cut short, which would link elsewhere.
                     url: node["detailsUrl"]
@@ -380,15 +441,6 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                         .or_else(|| node["targetUrl"].as_str())
                         .filter(|url| url.len() <= MAX_EVENT_URL_BYTES)
                         .map(str::to_owned),
-                    failed: if status {
-                        matches!(node["state"].as_str(), Some("FAILURE" | "ERROR"))
-                    } else {
-                        node["status"] == "COMPLETED"
-                            && matches!(
-                                node["conclusion"].as_str(),
-                                Some("FAILURE" | "TIMED_OUT" | "STARTUP_FAILURE")
-                            )
-                    },
                 })
             })
             .collect(),

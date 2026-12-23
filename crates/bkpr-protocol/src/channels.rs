@@ -795,6 +795,8 @@ pub enum ChannelCatalogChange {
 pub const EVENT_PULL_REQUEST_MERGED: &str = "pull_request.merged";
 /// Kind of the event recording that one CI job or commit status failed.
 pub const EVENT_CI_JOB_FAILED: &str = "ci.job_failed";
+/// Kind of the event recording that one CI job or commit status succeeded.
+pub const EVENT_CI_JOB_PASSED: &str = "ci.job_passed";
 
 /// Backend-stamped identity of a workspace event, never accepted from a caller.
 ///
