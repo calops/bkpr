@@ -11,8 +11,8 @@ use bkpr_protocol::channels::{
     ChannelChangeKind, ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage,
     ChannelPost, ChannelReplyAck, ChannelRequest, ChannelResolvedMentionSpan, ChannelResponse,
     ChannelRosterEntry, ChannelSettings, ChannelSummary, MAX_ATTACHMENT_BYTES, MAX_HISTORY_BYTES,
-    MAX_MEMBERS, MAX_MENTIONS, MembershipMode, MessageId, MessageSummary, Participant,
-    ParticipantId, ParticipantKind, PostIntent, WakePolicy,
+    MAX_MEMBERS, MAX_MENTIONS, MAX_NAME_BYTES, MembershipMode, MessageId, MessageSummary,
+    Participant, ParticipantId, ParticipantKind, PostIntent, WakePolicy,
 };
 use bkpr_protocol::roles::{RoleGrant, RoleGrantId, RoleThread, WorkspaceRole};
 use rusqlite::{
@@ -1086,7 +1086,11 @@ impl Store {
         Ok(())
     }
 
-    fn explicit_member(&self, channel: &ChannelId, participant: &ParticipantId) -> Result<bool> {
+    pub(crate) fn explicit_member(
+        &self,
+        channel: &ChannelId,
+        participant: &ParticipantId,
+    ) -> Result<bool> {
         exists(
             &self.connection,
             "SELECT EXISTS(SELECT 1 FROM members WHERE channel_id=?1 AND participant_id=?2)",
@@ -1361,6 +1365,42 @@ impl Store {
             },
             changed,
         ))
+    }
+
+    /// The channel, if an agent of `workspace` may ask to join it. Every other case is
+    /// the same access loss, so an answer never tells which private channels exist.
+    fn joinable(&self, id: &ChannelId, workspace: &str) -> Result<StoredChannel> {
+        let channel = self.stored_channel(id)?;
+        ensure!(
+            channel.workspace_id == workspace
+                && !channel.workspace_wide
+                && !channel.direct
+                && !channel.role_thread,
+            ChannelAccessLost
+        );
+        Ok(channel)
+    }
+
+    /// Display name of a joinable channel, without the legacy mark if it would not fit.
+    pub(crate) fn joinable_name(&self, id: &ChannelId, workspace: &str) -> Result<String> {
+        let channel = self.joinable(id, workspace)?;
+        let name = channel.display_name();
+        Ok(if name.len() <= MAX_NAME_BYTES {
+            name
+        } else {
+            channel.name
+        })
+    }
+
+    /// Add one approved session. False if it already was a member.
+    pub(crate) fn join(
+        &mut self,
+        id: &ChannelId,
+        workspace: &str,
+        participant: &ParticipantId,
+    ) -> Result<bool> {
+        let channel = self.joinable(id, workspace)?;
+        self.add_explicit_member(id, &channel, participant)
     }
 
     /// Add one explicit member; false if it already was one. The caller holds its binding fence.

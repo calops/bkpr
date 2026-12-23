@@ -189,6 +189,14 @@ pub enum AgentRequest {
         /// Display action; agents cannot grant, revoke or take control.
         request: Box<crate::display::DisplayRequest>,
     },
+    /// Ask the user to add this session to an ordinary explicit channel in its workspace.
+    ChannelJoin {
+        /// Exact channel ID; names and shorthand are unavailable.
+        channel_id: ChannelId,
+        /// One line shown to the user as the session's own words. Never authority.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 #[cfg(test)]

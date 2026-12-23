@@ -1073,7 +1073,7 @@ impl Registry {
                 lane.revision = lane.revision.wrapping_add(1);
             }
             if let Some(lane) = state.role_lanes.get_mut(launch_id) {
-                lane.release_dispatch();
+                lane.rebind();
             }
             state.revision = state.revision.wrapping_add(1);
             service.changed.notify_all();
@@ -1161,6 +1161,9 @@ impl Registry {
             }
             AgentRequest::RoleStatus { role } => {
                 self.agent_role_status(&launch, role, is_connected)
+            }
+            AgentRequest::ChannelJoin { channel_id, reason } => {
+                self.agent_channel_join(&launch, channel_id, reason, is_connected)
             }
             AgentRequest::ChannelDirectPost { launch_id, post } => {
                 self.agent_channel_direct_post(&launch, launch_id, *post, is_connected)

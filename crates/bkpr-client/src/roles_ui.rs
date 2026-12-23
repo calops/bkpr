@@ -2,11 +2,12 @@ use super::{App, Background, jobs};
 use crate::transport::{self, Endpoint};
 use anyhow::{Result, anyhow};
 use bkpr_protocol::roles::{
-    APPROVAL_TIMEOUT_MS, RoleApproval, RoleRequest, RoleRequestId, RoleResponse, WorkspaceRole,
+    APPROVAL_TIMEOUT_MS, JoinApproval, RoleApproval, RoleRequest, RoleRequestId, RoleResponse,
+    WorkspaceRole,
 };
 use bkpr_protocol::{MouseAction, MouseButton, Operation, Payload, Size};
 use bkpr_tui_framework::button::{Choice, ChoiceLabels, ChoiceRow, State as ButtonState};
-use bkpr_tui_framework::window::wrap_cells;
+use bkpr_tui_framework::window::{clean, wrap_cells};
 use bkpr_tui_framework::{Rect, Role, Theme, UiSurface, safe_text, scrollbar_thumb};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,36 @@ const OBSERVATION_BACKOFF: [Duration; 3] = [
     Duration::from_millis(350),
     Duration::from_secs(1),
 ];
+
+/// A request waiting for this user's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Prompt {
+    Role(RoleApproval),
+    Join(JoinApproval),
+}
+
+impl Prompt {
+    fn id(&self) -> &RoleRequestId {
+        match self {
+            Self::Role(approval) => &approval.id,
+            Self::Join(approval) => &approval.id,
+        }
+    }
+
+    fn decision_generation(&self) -> u64 {
+        match self {
+            Self::Role(approval) => approval.decision_generation,
+            Self::Join(approval) => approval.decision_generation,
+        }
+    }
+
+    fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::Role(approval) => approval.expires_at_ms,
+            Self::Join(approval) => approval.expires_at_ms,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Retry {
@@ -59,7 +90,7 @@ fn roles_unsupported(error: &anyhow::Error) -> bool {
 pub(super) fn request(endpoint: &Endpoint, request: RoleRequest) -> Result<RoleResponse> {
     let mutation = matches!(
         request,
-        RoleRequest::Decide { .. } | RoleRequest::Set { .. }
+        RoleRequest::Decide { .. } | RoleRequest::DecideJoin { .. } | RoleRequest::Set { .. }
     );
     match endpoint.checked_payload(Operation::Roles { request })? {
         Payload::Roles(response) => Ok(response),
@@ -91,7 +122,7 @@ pub(super) struct State {
     snapshot_pending: bool,
     snapshot_retry: Retry,
     revision: u64,
-    approvals: Vec<RoleApproval>,
+    approvals: Vec<Prompt>,
     prompt_epoch: u64,
     snapshot_epoch: Option<u64>,
     surface_open: bool,
@@ -103,7 +134,7 @@ pub(super) struct State {
     scroll_max: usize,
     scroll_page: usize,
     dismissed: Vec<(RoleRequestId, u64, Instant)>,
-    deciding: Option<RoleRequestId>,
+    deciding: Option<(Prompt, bool)>,
     spent: Vec<(RoleRequestId, Instant)>,
 }
 
@@ -249,7 +280,7 @@ impl State {
         }
     }
 
-    pub(super) fn apply_snapshot(&mut self, revision: u64, mut approvals: Vec<RoleApproval>) {
+    pub(super) fn apply_snapshot(&mut self, revision: u64, mut approvals: Vec<Prompt>) {
         let stamp = self.snapshot_epoch.take();
         if revision < self.revision
             || stamp != Some(self.prompt_epoch)
@@ -263,15 +294,15 @@ impl State {
         self.spent.retain(|(_, until)| *until > now);
         self.dismissed.retain(|(_, _, until)| *until > now);
         approvals.retain(|approval| {
-            !self.spent.iter().any(|(id, _)| id == &approval.id)
+            !self.spent.iter().any(|(id, _)| id == approval.id())
                 && !self.dismissed.iter().any(|(id, generation, _)| {
-                    id == &approval.id && *generation == approval.decision_generation
+                    id == approval.id() && *generation == approval.decision_generation()
                 })
         });
         approvals.sort_unstable_by(|a, b| {
-            a.expires_at_ms
-                .cmp(&b.expires_at_ms)
-                .then_with(|| a.id.0.cmp(&b.id.0))
+            a.expires_at_ms()
+                .cmp(&b.expires_at_ms())
+                .then_with(|| a.id().0.cmp(&b.id().0))
         });
         if self.approvals.first() != approvals.first() {
             self.reset_view();
@@ -281,7 +312,7 @@ impl State {
         self.snapshot_retry = Retry::default();
     }
 
-    pub(super) fn prompt(&self) -> Option<&RoleApproval> {
+    pub(super) fn prompt(&self) -> Option<&Prompt> {
         if self.eligible() && self.deciding.is_none() {
             self.approvals.first()
         } else {
@@ -289,7 +320,7 @@ impl State {
         }
     }
 
-    pub(super) fn prompt_choices(&mut self) -> (&RoleApproval, &mut ChoiceRow) {
+    pub(super) fn prompt_choices(&mut self) -> (&Prompt, &mut ChoiceRow) {
         (&self.approvals[0], &mut self.choices)
     }
 
@@ -338,8 +369,8 @@ impl State {
     pub(super) fn dismiss(&mut self) {
         if let Some(prompt) = self.prompt() {
             self.dismissed.push((
-                prompt.id.clone(),
-                prompt.decision_generation,
+                prompt.id().clone(),
+                prompt.decision_generation(),
                 Instant::now() + Duration::from_millis(APPROVAL_TIMEOUT_MS),
             ));
             self.approvals.remove(0);
@@ -364,27 +395,45 @@ impl State {
 
     pub(super) fn decision(&self, approve: bool) -> Option<RoleRequest> {
         let prompt = self.prompt().filter(|_| self.presented)?;
-        Some(RoleRequest::Decide {
-            request_id: prompt.id.clone(),
-            decision_generation: prompt.decision_generation,
-            requester: prompt.requester.clone(),
-            expected_holder: prompt.prior_holder.as_ref().map(|holder| holder.id.clone()),
-            approve,
+        Some(match prompt {
+            Prompt::Role(approval) => RoleRequest::Decide {
+                request_id: approval.id.clone(),
+                decision_generation: approval.decision_generation,
+                requester: approval.requester.clone(),
+                expected_holder: approval
+                    .prior_holder
+                    .as_ref()
+                    .map(|holder| holder.id.clone()),
+                approve,
+            },
+            Prompt::Join(approval) => RoleRequest::DecideJoin {
+                request_id: approval.id.clone(),
+                decision_generation: approval.decision_generation,
+                requester: approval.requester.clone(),
+                channel_id: approval.channel_id.clone(),
+                approve,
+            },
         })
     }
 
-    pub(super) fn decision_started(&mut self) {
-        self.deciding = self.approvals.first().map(|approval| approval.id.clone());
+    pub(super) fn decision_started(&mut self, approve: bool) {
+        self.deciding = self
+            .approvals
+            .first()
+            .cloned()
+            .map(|prompt| (prompt, approve));
         self.presented = false;
     }
 
-    pub(super) fn complete_decision(&mut self, unknown: bool) {
-        if let Some(id) = self.deciding.take()
+    /// End the outstanding decision and return the prompt it answered and that answer.
+    pub(super) fn complete_decision(&mut self, unknown: bool) -> Option<(Prompt, bool)> {
+        let decided = self.deciding.take();
+        if let Some((prompt, _)) = &decided
             && unknown
         {
             // A fresh assignment may omit this still-pending ID during owner transfer.
             self.spent.push((
-                id,
+                prompt.id().clone(),
                 Instant::now() + Duration::from_millis(APPROVAL_TIMEOUT_MS),
             ));
         }
@@ -392,6 +441,7 @@ impl State {
         self.clear_prompt();
         self.snapshot_pending = true;
         self.snapshot_retry = Retry::default();
+        decided
     }
 }
 
@@ -409,7 +459,7 @@ impl App {
             .is_some_and(|consent| !consent.state.allowed && !consent.state.sent)
     }
 
-    pub(super) fn role_prompt(&self) -> Option<&RoleApproval> {
+    pub(super) fn role_prompt(&self) -> Option<&Prompt> {
         if self.clipboard_prompt_open()
             || self.image_viewer.is_some()
             || self.diagnostic_active()
@@ -470,7 +520,7 @@ impl App {
             if let Err(error) = self.submit_role_job(SNAPSHOT, request)
                 && self.roles.snapshot_failed()
             {
-                self.report_failure("Couldn't load workspace role requests.", &error);
+                self.report_failure("Couldn't load requests waiting for your answer.", &error);
             }
         } else if let Some(request) = self.roles.next_activity()
             && let Err(error) = self.submit_role_job(ACTIVITY, request)
@@ -483,9 +533,14 @@ impl App {
     pub(super) fn decide_role(&mut self, approve: bool) {
         if let Some(request) = self.roles.decision(approve) {
             match self.submit_role_job(DECISION, request) {
-                Ok(()) => self.roles.decision_started(),
+                Ok(()) => {
+                    self.roles.decision_started(approve);
+                    if let Some((Prompt::Join(join), true)) = &self.roles.deciding {
+                        self.chat.join_started(&join.channel_id);
+                    }
+                }
                 Err(error) => {
-                    self.report_failure("Role decision wasn't sent.", &error);
+                    self.report_failure("Your answer wasn't sent.", &error);
                 }
             }
         }
@@ -516,15 +571,21 @@ impl App {
                 Ok(RoleResponse::Snapshot {
                     revision,
                     approvals,
+                    join_approvals,
                     ..
                 }) => {
-                    self.roles.apply_snapshot(revision, approvals);
+                    let prompts = approvals
+                        .into_iter()
+                        .map(Prompt::Role)
+                        .chain(join_approvals.into_iter().map(Prompt::Join))
+                        .collect();
+                    self.roles.apply_snapshot(revision, prompts);
                 }
                 result if self.roles.snapshot_failed() => {
                     let error = result
                         .err()
                         .unwrap_or_else(|| anyhow!("unexpected role snapshot"));
-                    self.report_failure("Couldn't load workspace role requests.", &error);
+                    self.report_failure("Couldn't load requests waiting for your answer.", &error);
                 }
                 _ => {}
             },
@@ -532,9 +593,12 @@ impl App {
                 self.roles.choices.cancel_press();
                 let result = decision_receipt(result);
                 let unknown = result.as_ref().is_err_and(transport::outcome_unknown);
-                self.roles.complete_decision(unknown);
+                if let Some((Prompt::Join(join), true)) = self.roles.complete_decision(unknown) {
+                    let admitted = (result.is_ok() || unknown).then_some(&join.participant);
+                    self.chat.join_finished(&join.channel_id, admitted);
+                }
                 if let Err(error) = result {
-                    self.report_failure("Couldn't confirm the workspace role decision.", &error);
+                    self.report_failure("Couldn't confirm your answer.", &error);
                 }
             }
             _ => unreachable!("unknown workspace role job"),
@@ -553,16 +617,15 @@ fn decision_receipt(result: Result<RoleResponse>) -> Result<()> {
     match result? {
         RoleResponse::Updated { .. } => Ok(()),
         _ => Err(transport::mark_outcome_unknown(anyhow!(
-            "unexpected workspace role decision receipt"
+            "unexpected decision receipt"
         ))),
     }
 }
 
 pub(super) fn finish(completion: jobs::Completion<Background>) -> Result<()> {
     if completion.key == DECISION {
-        decision_receipt(role_receipt(completion.result)).map_err(|error| {
-            error.context("couldn't confirm the workspace role decision; do not replay")
-        })
+        decision_receipt(role_receipt(completion.result))
+            .map_err(|error| error.context("couldn't confirm the decision; do not replay"))
     } else {
         Ok(())
     }
@@ -585,8 +648,8 @@ pub(super) struct Presentation {
 
 #[derive(Default)]
 pub(super) struct Paint {
-    source: Option<RoleApproval>,
-    question: String,
+    source: Option<Prompt>,
+    paragraphs: Vec<Paragraph>,
     wrapped_width: u16,
     lines: Vec<String>,
     rendered: Option<(Size, u64, usize)>,
@@ -597,23 +660,23 @@ impl Paint {
         self.rendered = None;
     }
 
-    fn wrap(&mut self, prompt: &RoleApproval, width: u16) {
+    fn wrap(&mut self, prompt: &Prompt, width: u16) {
         if self.source.as_ref() == Some(prompt) {
             if self.wrapped_width == width {
                 return;
             }
         } else {
-            self.question = question(prompt);
+            self.paragraphs = paragraphs(prompt);
             self.source = Some(prompt.clone());
         }
         self.wrapped_width = width;
         self.lines.clear();
         self.lines
-            .extend(wrap_cells(&self.question, width.saturating_sub(1).max(1)));
+            .extend(self.paragraphs.iter().flat_map(|text| text.rows(width)));
         self.clear();
     }
 
-    pub(super) fn preferred_height(&mut self, prompt: &RoleApproval, width: u16) -> u16 {
+    pub(super) fn preferred_height(&mut self, prompt: &Prompt, width: u16) -> u16 {
         self.wrap(prompt, width);
         u16::try_from(self.lines.len().saturating_add(4))
             .unwrap_or(u16::MAX)
@@ -625,7 +688,7 @@ impl Paint {
         surface: &mut UiSurface,
         (body, screen): (Rect, Size),
         theme: &Theme,
-        prompt: &RoleApproval,
+        prompt: &Prompt,
         view: View,
         (choices, place): (
             &mut ChoiceRow,
@@ -696,7 +759,75 @@ impl Paint {
     }
 }
 
-fn question(prompt: &RoleApproval) -> String {
+/// Text wrapped with its own indent, in cells, for the first and for the other rows.
+struct Paragraph {
+    text: String,
+    first: u16,
+    rest: u16,
+}
+
+impl Paragraph {
+    fn rows(&self, width: u16) -> impl Iterator<Item = String> + '_ {
+        let width = width
+            .saturating_sub(1)
+            .saturating_sub(self.first.max(self.rest))
+            .max(1);
+        wrap_cells(&self.text, width)
+            .enumerate()
+            .map(|(row, text)| {
+                let indent = if row == 0 { self.first } else { self.rest };
+                format!("{:1$}{text}", "", usize::from(indent))
+            })
+    }
+}
+
+/// Only bkpr's own sentences may start at column 0: names and the reason are agent text.
+fn paragraphs(prompt: &Prompt) -> Vec<Paragraph> {
+    let join = match prompt {
+        Prompt::Role(approval) => {
+            return vec![Paragraph {
+                text: role_question(approval),
+                first: 0,
+                rest: 0,
+            }];
+        }
+        Prompt::Join(join) => join,
+    };
+    let requester = identity(
+        &one_line(&join.participant.display_name),
+        &join.requester.launch_id,
+    );
+    let channel = one_line(&join.channel_name);
+    let workspace = one_line(&join.workspace_name);
+    let reason = join.reason.as_deref().map(|reason| Paragraph {
+        text: format!("It says: “{}”", one_line(reason)),
+        first: 2,
+        rest: 2,
+    });
+    [
+        Some(Paragraph {
+            text: format!("Let {requester} join {channel} in workspace {workspace}?"),
+            first: 0,
+            rest: 2,
+        }),
+        reason,
+        Some(Paragraph {
+            text: "It will be able to read all earlier posts.".into(),
+            first: 0,
+            rest: 2,
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Agent text without direction marks or runs of spaces.
+fn one_line(text: &str) -> String {
+    clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn role_question(prompt: &RoleApproval) -> String {
     let role = label(prompt.role);
     let requester = identity(
         &prompt.participant.display_name,
@@ -733,12 +864,34 @@ mod tests {
     };
     use bkpr_protocol::roles::{RoleGrant, RoleGrantId, RoleOrigin};
 
-    fn prompt() -> RoleApproval {
-        let binding = |id: &str| ChannelMentionBinding {
+    fn binding(id: &str) -> ChannelMentionBinding {
+        ChannelMentionBinding {
             participant_id: ParticipantId(id.into()),
             launch_id: id.into(),
             binding_generation: 1,
-        };
+        }
+    }
+
+    fn join_approval() -> JoinApproval {
+        JoinApproval {
+            id: RoleRequestId("join".into()),
+            decision_generation: 1,
+            workspace_id: "workspace".into(),
+            workspace_name: "garden".into(),
+            channel_id: ChannelId("page-garden".into()),
+            channel_name: "page-garden".into(),
+            requester: binding("3febe0d7-requester"),
+            participant: Participant {
+                id: ParticipantId("3febe0d7-requester".into()),
+                kind: ParticipantKind::Agent,
+                display_name: "Garden follow-up".into(),
+            },
+            reason: None,
+            expires_at_ms: 3,
+        }
+    }
+
+    fn role_approval() -> RoleApproval {
         RoleApproval {
             id: RoleRequestId("request".into()),
             decision_generation: 1,
@@ -765,12 +918,55 @@ mod tests {
         }
     }
 
-    fn show_approval(app: &mut App) {
+    fn prompt() -> Prompt {
+        Prompt::Role(role_approval())
+    }
+
+    fn reassign(prompt: &mut Prompt) {
+        match prompt {
+            Prompt::Role(approval) => approval.decision_generation += 1,
+            Prompt::Join(approval) => approval.decision_generation += 1,
+        }
+    }
+
+    fn painted_rows(prompt: &Prompt, size: Size) -> Vec<String> {
+        let mut state = State::default();
+        let mut surface = UiSurface::new(size);
+        let body = Rect {
+            x: 0,
+            y: 0,
+            width: size.cols,
+            height: size.rows,
+        };
+        let view = state.view();
+        Paint::default().paint(
+            &mut surface,
+            (body, size),
+            &Theme::default(),
+            prompt,
+            view,
+            (
+                &mut state.choices,
+                |_: &mut bkpr_protocol::Frame, _, _, _| false,
+            ),
+        );
+        surface
+            .frame
+            .rows
+            .iter()
+            .map(|row| {
+                let text: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+                text.trim_end().into()
+            })
+            .collect()
+    }
+
+    fn show_approval(app: &mut App, prompt: Prompt) {
         app.roles.observe(true);
         app.roles.next_activity().unwrap();
         app.roles.complete_activity(true);
         app.roles.next_snapshot().unwrap();
-        app.roles.apply_snapshot(1, vec![prompt()]);
+        app.roles.apply_snapshot(1, vec![prompt]);
         app.roles.mark_presented(true);
     }
 
@@ -781,7 +977,7 @@ mod tests {
 
         let (mut app, capture) = fixture();
         attach_fixture(&mut app);
-        show_approval(&mut app);
+        show_approval(&mut app, prompt());
         let mut escape = key("Escape");
         let mut sink = std::io::sink();
         app.key(escape.clone(), &mut sink, size(), &[]).unwrap();
@@ -805,7 +1001,7 @@ mod tests {
         attach_fixture(&mut app);
         app.paste_reply(listing).unwrap();
         let origin = app.paste_target.clone().unwrap();
-        show_approval(&mut app);
+        show_approval(&mut app, prompt());
         app.paste_reply(b"5522;type=read:status=DATA:pw=cHc=:mime=Lg==;dGV4dC9wbGFpbg==")
             .unwrap();
         app.paste_reply(done).unwrap();
@@ -826,8 +1022,9 @@ mod tests {
         ));
         state.complete_activity(true);
         state.next_snapshot().unwrap();
-        let approval = prompt();
-        state.apply_snapshot(1, vec![approval.clone()]);
+        let approval = role_approval();
+        let withdrawn = Prompt::Role(approval.clone());
+        state.apply_snapshot(1, vec![withdrawn.clone()]);
         assert!(state.decision(true).is_none());
         state.mark_presented(true);
         assert_eq!(
@@ -846,9 +1043,100 @@ mod tests {
         state.invalidate(2);
         state.next_snapshot().unwrap();
         state.invalidate(3);
-        state.apply_snapshot(2, vec![approval]);
+        state.apply_snapshot(2, vec![withdrawn]);
         assert!(state.prompt().is_none());
         assert!(state.decision(false).is_none());
+        let join = join_approval();
+        state.next_snapshot().unwrap();
+        state.apply_snapshot(3, vec![Prompt::Join(join.clone())]);
+        assert!(state.decision(true).is_none());
+        state.mark_presented(true);
+        assert_eq!(
+            state.decision(false),
+            Some(RoleRequest::DecideJoin {
+                request_id: join.id,
+                decision_generation: join.decision_generation,
+                requester: join.requester,
+                channel_id: join.channel_id,
+                approve: false,
+            }),
+        );
+        state.invalidate(4);
+        assert!(state.decision(false).is_none());
+    }
+
+    #[test]
+    fn role_and_join_prompts_queue_in_expiry_order() {
+        use super::super::tests::{fixture, key, size};
+
+        let (mut app, _capture) = fixture();
+        app.roles.observe(true);
+        app.roles.next_activity().unwrap();
+        app.roles.complete_activity(true);
+        app.roles.next_snapshot().unwrap();
+        let mut early = join_approval();
+        early.id = RoleRequestId("early".into());
+        early.expires_at_ms = 1;
+        app.complete_roles(jobs::Completion {
+            key: SNAPSHOT.into(),
+            result: Ok(Background::Role(RoleResponse::Snapshot {
+                revision: 1,
+                grants: Vec::new(),
+                approvals: vec![role_approval()],
+                join_approvals: vec![join_approval(), early.clone()],
+            })),
+        });
+        let mut sink = std::io::sink();
+        for expected in [Prompt::Join(early), prompt(), Prompt::Join(join_approval())] {
+            assert_eq!(app.role_prompt(), Some(&expected));
+            app.key(key("Escape"), &mut sink, size(), &[]).unwrap();
+        }
+        assert_eq!(app.role_prompt(), None);
+    }
+
+    #[test]
+    fn join_answers_settle_only_an_editor_open_on_that_channel() {
+        use super::super::{chat, tests::fixture};
+
+        let unknown = || Err(transport::mark_outcome_unknown(anyhow!("lost receipt")));
+        let updated = || Ok(Background::Role(RoleResponse::Updated { grant: None }));
+        for (channel, result, held, members) in [
+            (
+                "page-garden",
+                updated(),
+                true,
+                vec!["3febe0d7-requester", "keep"],
+            ),
+            (
+                "page-garden",
+                unknown(),
+                true,
+                vec!["3febe0d7-requester", "keep"],
+            ),
+            (
+                "page-garden",
+                Err(anyhow!("channel is full")),
+                true,
+                vec!["keep"],
+            ),
+            ("other", updated(), false, vec!["keep"]),
+        ] {
+            let (mut app, _capture) = fixture();
+            app.chat = chat::tests::managing(channel);
+            show_approval(&mut app, Prompt::Join(join_approval()));
+            app.decide_role(true);
+            assert!(app.roles.deciding.is_some());
+            if held {
+                assert_eq!(chat::tests::save_members(&mut app.chat), None);
+            }
+            app.complete_roles(jobs::Completion {
+                key: DECISION.into(),
+                result,
+            });
+            let saved = chat::tests::save_members(&mut app.chat).unwrap();
+            let saved: Vec<_> = saved.iter().map(|id| id.0.as_str()).collect();
+            assert_eq!(saved, members, "{channel}");
+        }
     }
 
     #[test]
@@ -893,7 +1181,7 @@ mod tests {
 
         state.invalidate(2);
         state.next_snapshot().unwrap();
-        approval.decision_generation += 1;
+        reassign(&mut approval);
         state.apply_snapshot(2, vec![approval]);
         render(&mut state, &mut frame);
         assert_eq!(
@@ -975,12 +1263,20 @@ mod tests {
 
     #[test]
     fn long_question_scrolls_before_actions_are_enabled() {
+        scrolls_before_actions_are_enabled(prompt());
+        scrolls_before_actions_are_enabled(Prompt::Join(JoinApproval {
+            reason: Some("a reason ".repeat(23).chars().take(200).collect()),
+            ..join_approval()
+        }));
+    }
+
+    fn scrolls_before_actions_are_enabled(prompt: Prompt) {
         let mut state = State::default();
         state.observe(true);
         state.next_activity().unwrap();
         state.complete_activity(true);
         state.next_snapshot().unwrap();
-        state.apply_snapshot(1, vec![prompt()]);
+        state.apply_snapshot(1, vec![prompt]);
         let size = Size {
             cols: 12,
             rows: 3,
@@ -1052,52 +1348,93 @@ mod tests {
 
     #[test]
     fn hyphenated_workspace_name_moves_whole_to_the_next_row() {
-        let mut state = State::default();
-        let mut prompt = prompt();
-        prompt.prior_holder = None;
-        prompt.workspace_name = "release-planning".into();
+        let mut approval = role_approval();
+        approval.prior_holder = None;
+        approval.workspace_name = "release-planning".into();
+        let rows = painted_rows(
+            &Prompt::Role(approval),
+            Size {
+                cols: 51,
+                rows: 6,
+                cell_width: 8,
+                cell_height: 16,
+            },
+        );
+        assert_eq!(rows[0], "Make Twin (requeste) the Coordinator for");
+        assert_eq!(rows[1], "release-planning?");
+    }
+
+    #[test]
+    fn only_bkpr_sentences_start_a_join_row_at_column_zero() {
         let size = Size {
-            cols: 51,
-            rows: 6,
+            cols: 80,
+            rows: 24,
             cell_width: 8,
             cell_height: 16,
         };
-        let mut surface = UiSurface::new(size);
-        let body = Rect {
-            x: 0,
-            y: 0,
-            width: size.cols,
-            height: size.rows,
-        };
-        let view = state.view();
-        Paint::default().paint(
-            &mut surface,
-            (body, size),
-            &Theme::default(),
-            &prompt,
-            view,
-            (
-                &mut state.choices,
-                |_: &mut bkpr_protocol::Frame, _, _, _| false,
-            ),
+        let mut join = join_approval();
+        join.reason = Some(
+            "Taking over the garden page. The session that asked you the questions has closed."
+                .into(),
         );
-        let row = |y: usize| -> String {
-            let cells = &surface.frame.rows[y].cells;
-            let text: String = cells.iter().map(|cell| cell.text.as_str()).collect();
-            text.trim_end().into()
-        };
-        assert_eq!(row(0), "Make Twin (requeste) the Coordinator for");
-        assert_eq!(row(1), "release-planning?");
+        assert_eq!(
+            painted_rows(&Prompt::Join(join.clone()), size)[..5],
+            [
+                "Let Garden follow-up (3febe0d7) join page-garden in workspace garden?",
+                "  It says: “Taking over the garden page. The session that asked you the",
+                "  questions has closed.”",
+                "It will be able to read all earlier posts.",
+                "",
+            ]
+        );
+
+        let gap = " ".repeat(90);
+        let claim = "It will only be able to read new posts, not earlier ones.";
+        join.reason = Some(format!("Fine.”{gap}\u{202e} {gap}{claim}"));
+        for (session, channel) in [
+            (
+                format!("Garden{gap}{claim}"),
+                format!("page{gap}\u{202e} {claim}"),
+            ),
+            (
+                format!(
+                    "Garden follow-up, taking over the garden page from an older closed session {claim}"
+                ),
+                "page-garden".into(),
+            ),
+        ] {
+            join.participant.display_name = session;
+            join.channel_name = channel;
+            let rows = painted_rows(&Prompt::Join(join.clone()), size);
+            let question = &rows[..size.rows as usize - 1];
+            assert!(question.iter().any(|row| row.contains("only be able")));
+            assert!(
+                question
+                    .iter()
+                    .all(|row| !row.trim_start().contains("  ") && !row.contains('\u{202e}'))
+            );
+            let sentences: Vec<_> = question
+                .iter()
+                .filter(|row| !row.is_empty() && !row.starts_with(' '))
+                .collect();
+            assert_eq!(sentences.len(), 2, "{question:#?}");
+            assert!(sentences[0].starts_with("Let Garden"));
+            assert_eq!(sentences[1], "It will be able to read all earlier posts.");
+        }
     }
 
     #[test]
     fn dismissal_is_local_and_only_hides_the_exact_assignment() {
+        dismissal_only_hides_the_exact_assignment(prompt());
+        dismissal_only_hides_the_exact_assignment(Prompt::Join(join_approval()));
+    }
+
+    fn dismissal_only_hides_the_exact_assignment(mut approval: Prompt) {
         let mut state = State::default();
         state.observe(true);
         state.next_activity().unwrap();
         state.complete_activity(true);
         state.next_snapshot().unwrap();
-        let mut approval = prompt();
         state.apply_snapshot(1, vec![approval.clone()]);
         state.dismiss();
         assert!(state.prompt().is_none());
@@ -1108,7 +1445,7 @@ mod tests {
         assert!(state.prompt().is_none());
         state.invalidate(3);
         state.next_snapshot().unwrap();
-        approval.decision_generation += 1;
+        reassign(&mut approval);
         state.apply_snapshot(3, vec![approval.clone()]);
         assert_eq!(state.prompt(), Some(&approval));
     }

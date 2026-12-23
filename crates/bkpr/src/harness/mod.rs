@@ -16,7 +16,7 @@ mod status;
 
 use anyhow::{Context, Result, bail};
 use bkpr_protocol::channels::{ChannelWake, MAX_ID_BYTES};
-use bkpr_protocol::roles::RoleWake;
+use bkpr_protocol::roles::{JoinWake, RoleWake};
 use bkpr_protocol::{
     CaptureEvent, CaptureGrant, ConversationSource, HarnessKind, Operation, Payload, RUN_SELECTORS,
 };
@@ -54,18 +54,23 @@ enum NativeWake {
     Channel(ChannelWake),
     #[serde(rename = "role_wake")]
     Role(RoleWake),
+    #[serde(rename = "join_wake")]
+    Join(JoinWake),
 }
 
 impl NativeWake {
+    /// Notification keys carrying a wake pointer; exactly one is present.
+    const KEYS: [&'static str; 3] = ["channel_wake", "role_wake", "join_wake"];
+
     fn parse(notification: &serde_json::Value) -> Result<Self> {
         let valid_id = |id: &str| {
             !id.is_empty() && id.len() <= MAX_ID_BYTES && !id.chars().any(char::is_control)
         };
-        match (
-            notification.get("channel_wake"),
-            notification.get("role_wake"),
-        ) {
-            (Some(value), None) => {
+        let mut present = Self::KEYS
+            .into_iter()
+            .filter_map(|key| notification.get(key).map(|value| (key, value)));
+        match (present.next(), present.next()) {
+            (Some(("channel_wake", value)), None) => {
                 let wake =
                     ChannelWake::deserialize(value).context("invalid native channel wake")?;
                 anyhow::ensure!(
@@ -80,12 +85,17 @@ impl NativeWake {
                 );
                 Ok(Self::Channel(wake))
             }
-            (None, Some(value)) => {
+            (Some(("role_wake", value)), None) => {
                 let wake = RoleWake::deserialize(value).context("invalid native role wake")?;
                 wake.validate().context("invalid native role wake")?;
                 Ok(Self::Role(wake))
             }
-            _ => bail!("expected exactly one native channel or role wake"),
+            (Some(("join_wake", value)), None) => {
+                let wake = JoinWake::deserialize(value).context("invalid native join wake")?;
+                wake.validate().context("invalid native join wake")?;
+                Ok(Self::Join(wake))
+            }
+            _ => bail!("expected exactly one native channel, role or join wake"),
         }
     }
 

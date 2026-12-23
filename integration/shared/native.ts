@@ -24,12 +24,19 @@ type RoleWake = {
   change: 'granted' | 'revoked';
 };
 
+/** Body-free answer to a request to join a channel. */
+type JoinWake = {
+  workspace_id: string;
+  channel_id: string;
+  change: 'joined' | 'refused';
+};
+
 /** Body-free, generation-specific reference to a native inbox notification. */
 export type InboxPointer = {
   notification_id: string;
   generation: number;
   session_id: string;
-} & ({ channel_wake: ChannelWake } | { role_wake: RoleWake });
+} & ({ channel_wake: ChannelWake } | { role_wake: RoleWake } | { join_wake: JoinWake });
 
 /** Launch-private calls to the native capture executable. */
 export interface NativeCallbacks {
@@ -95,10 +102,19 @@ function parseRoleWake(value: unknown): RoleWake {
   return { workspace_id: item.workspace_id, role: item.role, grant_id: item.grant_id, change: item.change };
 }
 
+function parseJoinWake(value: unknown): JoinWake {
+  const item = object(value);
+  if (!validWakeId(item.workspace_id) || !validWakeId(item.channel_id) ||
+      (item.change !== 'joined' && item.change !== 'refused')) {
+    throw new Error('invalid native join wake');
+  }
+  return { workspace_id: item.workspace_id, channel_id: item.channel_id, change: item.change };
+}
+
 /** Present a parsed wake without prose, peer text or transport metadata. */
 export function formatInboxWake(pointer: InboxPointer): string {
-  return JSON.stringify('role_wake' in pointer
-    ? { role_wake: pointer.role_wake }
+  return JSON.stringify('role_wake' in pointer ? { role_wake: pointer.role_wake }
+    : 'join_wake' in pointer ? { join_wake: pointer.join_wake }
     : { channel_wake: pointer.channel_wake });
 }
 
@@ -113,11 +129,11 @@ export function parseInboxPointer(value: unknown): InboxPointer {
     throw new Error('invalid native inbox pointer');
   }
   const pointer = { notification_id: item.notification_id, generation: item.generation, session_id: item.session_id };
-  const hasChannelWake = Object.hasOwn(item, 'channel_wake');
-  const hasRoleWake = Object.hasOwn(item, 'role_wake');
-  if (hasChannelWake === hasRoleWake) throw new Error('expected exactly one native channel or role wake');
-  return hasRoleWake
-    ? { ...pointer, role_wake: parseRoleWake(item.role_wake) }
+  const [kind, ...others] = (['channel_wake', 'role_wake', 'join_wake'] as const)
+    .filter(key => Object.hasOwn(item, key));
+  if (!kind || others.length) throw new Error('expected exactly one native channel, role or join wake');
+  return kind === 'role_wake' ? { ...pointer, role_wake: parseRoleWake(item.role_wake) }
+    : kind === 'join_wake' ? { ...pointer, join_wake: parseJoinWake(item.join_wake) }
     : { ...pointer, channel_wake: parseChannelWake(item.channel_wake) };
 }
 

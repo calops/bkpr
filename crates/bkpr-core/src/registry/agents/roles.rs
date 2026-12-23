@@ -1,15 +1,19 @@
+use super::role_wakes::LaneWake;
 use super::*;
 use crate::registry::sessions::ClientLease;
 use bkpr_protocol::channels::{ChannelId, ChannelMentionBinding, Participant, ParticipantId};
 use bkpr_protocol::roles::{
-    APPROVAL_TIMEOUT_MS, RoleApproval, RoleEvent, RoleEventKind, RoleGrant, RoleGrantId,
-    RoleOrigin, RoleRequest, RoleRequestId, RoleResponse, RoleWake, RoleWakeChange, WorkspaceRole,
+    APPROVAL_TIMEOUT_MS, JoinApproval, JoinWake, JoinWakeChange, RoleApproval, RoleEvent,
+    RoleEventKind, RoleGrant, RoleGrantId, RoleOrigin, RoleRequest, RoleRequestId, RoleResponse,
+    RoleWake, RoleWakeChange, WorkspaceRole,
 };
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+// Both bounds apply to role and join requests separately, so neither kind crowds the other.
 const MAX_PENDING: usize = 64;
 const MAX_RECEIPTS: usize = 256;
+const MAX_OPEN_JOINS: usize = 4;
 const ROLE_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -54,8 +58,73 @@ enum RequestState {
     Superseded,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Subject {
+    Role,
+    Join(ChannelId),
+}
+
+impl Subject {
+    fn same_kind(&self, other: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+}
+
+/// Requesting launch and what it asked for.
+type RequestKey = (String, Subject);
+
+#[derive(Clone)]
+enum Prompt {
+    Role(RoleApproval),
+    Join(JoinApproval),
+}
+
+impl Prompt {
+    fn id(&self) -> &RoleRequestId {
+        match self {
+            Self::Role(prompt) => &prompt.id,
+            Self::Join(prompt) => &prompt.id,
+        }
+    }
+
+    fn requester(&self) -> &ChannelMentionBinding {
+        match self {
+            Self::Role(prompt) => &prompt.requester,
+            Self::Join(prompt) => &prompt.requester,
+        }
+    }
+
+    fn workspace_id(&self) -> &str {
+        match self {
+            Self::Role(prompt) => &prompt.workspace_id,
+            Self::Join(prompt) => &prompt.workspace_id,
+        }
+    }
+
+    fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::Role(prompt) => prompt.expires_at_ms,
+            Self::Join(prompt) => prompt.expires_at_ms,
+        }
+    }
+
+    fn decision_generation(&self) -> u64 {
+        match self {
+            Self::Role(prompt) => prompt.decision_generation,
+            Self::Join(prompt) => prompt.decision_generation,
+        }
+    }
+
+    fn decision_generation_mut(&mut self) -> &mut u64 {
+        match self {
+            Self::Role(prompt) => &mut prompt.decision_generation,
+            Self::Join(prompt) => &mut prompt.decision_generation,
+        }
+    }
+}
+
 struct Pending {
-    prompt: RoleApproval,
+    prompt: Prompt,
     deadline: Instant,
     state: RequestState,
     deciding: bool,
@@ -63,22 +132,47 @@ struct Pending {
 
 impl Pending {
     fn receipt(&self) -> Value {
-        json!({"request_id": self.prompt.id, "state": self.state, "expires_at_ms": self.prompt.expires_at_ms})
+        self.receipt_as(self.state)
+    }
+
+    fn receipt_as(&self, state: RequestState) -> Value {
+        let mut receipt = json!({"request_id": self.prompt.id(), "state": state, "expires_at_ms": self.prompt.expires_at_ms()});
+        if let Prompt::Join(prompt) = &self.prompt {
+            receipt["channel_id"] = json!(prompt.channel_id);
+        }
+        receipt
     }
 
     fn advance_decision_generation(&mut self) {
-        self.prompt.decision_generation = self
-            .prompt
-            .decision_generation
+        let generation = self.prompt.decision_generation_mut();
+        *generation = generation
             .checked_add(1)
             .expect("role decision generation exhausted");
     }
+
+    /// Undecided and within its deadline, or reserved by a decision in progress.
+    fn is_open(&self, clock: Instant) -> bool {
+        self.state == RequestState::Pending && (self.deciding || clock < self.deadline)
+    }
+
+    /// A refusal that still answers repeated join requests from the same binding.
+    fn is_refusal(&self) -> bool {
+        self.state == RequestState::Denied && matches!(self.prompt, Prompt::Join(_))
+    }
+}
+
+/// The prompt a user answers, exactly as their attachment displayed it.
+struct Answer<'a> {
+    request_id: &'a RoleRequestId,
+    decision_generation: u64,
+    requester: &'a ChannelMentionBinding,
+    approve: bool,
 }
 
 #[derive(Default)]
 struct Approvals {
-    // One latest receipt per exact launch. Terminal receipts cannot be decided again.
-    requests: BTreeMap<String, Pending>,
+    // One latest receipt per launch and subject. Terminal receipts cannot be decided again.
+    requests: BTreeMap<RequestKey, Pending>,
     activity: BTreeMap<String, u64>,
     activity_order: u64,
     recipient: Option<String>,
@@ -128,20 +222,57 @@ impl Approvals {
         for pending in self
             .requests
             .values_mut()
-            .filter(|r| r.state == RequestState::Pending && r.prompt.workspace_id == workspace)
+            .filter(|r| r.state == RequestState::Pending)
         {
-            if pending.prompt.prior_holder.as_ref().map(|g| &g.id) == current.map(|g| &g.id) {
+            let Prompt::Role(prompt) = &mut pending.prompt else {
+                continue;
+            };
+            if prompt.workspace_id != workspace
+                || prompt.prior_holder.as_ref().map(|g| &g.id) == current.map(|g| &g.id)
+            {
                 continue;
             }
-            pending.advance_decision_generation();
-            if current
-                .is_some_and(|grant| grant.holder.launch_id == pending.prompt.requester.launch_id)
-            {
+            if current.is_some_and(|grant| grant.holder.launch_id == prompt.requester.launch_id) {
                 pending.state = RequestState::Approved;
             } else {
-                pending.prompt.prior_holder = current.cloned();
+                prompt.prior_holder = current.cloned();
             }
+            pending.advance_decision_generation();
         }
+    }
+
+    /// Drop the oldest spent receipt of this kind if a new key would pass its bound.
+    fn make_room(&mut self, key: &RequestKey, clock: Instant) {
+        let same_kind = |other: &RequestKey| other.1.same_kind(&key.1);
+        if self.requests.contains_key(key)
+            || self.requests.keys().filter(|key| same_kind(key)).count() < MAX_RECEIPTS
+        {
+            return;
+        }
+        let spent = self
+            .requests
+            .iter()
+            .filter(|(key, r)| same_kind(key) && !r.is_open(clock) && !r.is_refusal())
+            .min_by_key(|(_, r)| r.deadline)
+            .map(|(key, _)| key.clone());
+        if let Some(spent) = spent {
+            self.requests.remove(&spent);
+        }
+    }
+
+    /// The unanswered request that an invitation received at `sent` settles.
+    fn invited(
+        &mut self,
+        key: &RequestKey,
+        target: &ChannelMentionBinding,
+        sent: Instant,
+    ) -> Option<&mut Pending> {
+        self.requests.get_mut(key).filter(|r| {
+            r.prompt.requester() == target
+                && sent < r.deadline
+                && (r.state == RequestState::Expired
+                    || r.state == RequestState::Pending && !r.deciding)
+        })
     }
 }
 
@@ -457,6 +588,12 @@ impl Registry {
         }
     }
 
+    fn approvals_changed(&self) {
+        let recipient = self.inner.roles.approvals.lock().unwrap().recipient.clone();
+        self.publish_approval_event(recipient.as_deref());
+        self.inner.roles.signal();
+    }
+
     fn select_role_recipient(&self, approvals: &mut Approvals) -> bool {
         let recipient = {
             let clients = self.inner.clients.lock().unwrap();
@@ -553,20 +690,18 @@ impl Registry {
                         let approvals = roles.approvals.lock().unwrap();
                         let selected = approvals.recipient.as_deref() == Some(&client.id);
                         let now = Instant::now();
-                        let prompts = if selected {
-                            approvals
-                                .requests
-                                .values()
-                                .filter(|r| {
-                                    r.state == RequestState::Pending
-                                        && !r.deciding
-                                        && now < r.deadline
-                                })
-                                .map(|r| r.prompt.clone())
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
+                        let (mut role_prompts, mut join_prompts) = (Vec::new(), Vec::new());
+                        for pending in approvals.requests.values().filter(|r| {
+                            selected
+                                && r.state == RequestState::Pending
+                                && !r.deciding
+                                && now < r.deadline
+                        }) {
+                            match &pending.prompt {
+                                Prompt::Role(prompt) => role_prompts.push(prompt.clone()),
+                                Prompt::Join(prompt) => join_prompts.push(prompt.clone()),
+                            }
+                        }
                         drop(approvals);
                         Ok(RoleResponse::Snapshot {
                             revision,
@@ -575,7 +710,8 @@ impl Registry {
                                 true,
                                 RoleGrant::clone,
                             ),
-                            approvals: prompts,
+                            approvals: role_prompts,
+                            join_approvals: join_prompts,
                         })
                     }
                     RoleRequest::Set {
@@ -639,91 +775,47 @@ impl Registry {
                         expected_holder,
                         approve,
                     } => {
-                        let workspace = {
-                            let approvals = roles.approvals.lock().unwrap();
-                            approvals
-                                .requests
-                                .get(&requester.launch_id)
-                                .filter(|r| r.prompt.id == request_id)
-                                .map(|r| r.prompt.workspace_id.clone())
-                                .context("role approval is no longer pending")?
-                        };
+                        let key = (requester.launch_id.clone(), Subject::Role);
+                        let workspace = self.decision_workspace(&key, &request_id)?;
                         let binding =
                             self.fence_user_mentions(&workspace, std::slice::from_ref(&requester))?;
                         let prior = store
                             .role_grant(&workspace)
-                            .filter(|g| self.role_holder_alive(g));
-                        let (role, label, prior) = {
-                            let mut approvals = roles.approvals.lock().unwrap();
-                            ensure!(
-                                connected() && approvals.recipient.as_deref() == Some(&client.id),
-                                "role approval is assigned to another attachment"
-                            );
-                            let pending = approvals
-                                .requests
-                                .get_mut(&requester.launch_id)
-                                .context("role approval is no longer pending")?;
-                            ensure!(
-                                pending.state == RequestState::Pending
-                                    && !pending.deciding
-                                    && Instant::now() < pending.deadline
-                                    && pending.prompt.id == request_id
-                                    && pending.prompt.decision_generation == decision_generation
-                                    && pending.prompt.requester == requester
-                                    && pending.prompt.prior_holder.as_ref().map(|g| &g.id)
-                                        == expected_holder.as_ref()
-                                    && prior.map(|g| &g.id) == expected_holder.as_ref(),
-                                "role approval changed or expired; refresh before deciding"
-                            );
-                            if approve {
-                                pending.deciding = true;
-                            } else {
-                                pending.state = RequestState::Denied;
-                            }
-                            (
-                                pending.prompt.role,
-                                pending.prompt.participant.display_name.clone(),
-                                prior.cloned(),
-                            )
+                            .filter(|g| self.role_holder_alive(g))
+                            .cloned();
+                        let expected = expected_holder.as_ref();
+                        let answer = Answer {
+                            request_id: &request_id,
+                            decision_generation,
+                            requester: &requester,
+                            approve,
+                        };
+                        let prompt =
+                            self.begin_decision(client, connected, &key, &answer, |prompt| {
+                                prior.as_ref().map(|g| &g.id) == expected
+                                    && matches!(prompt, Prompt::Role(prompt)
+                                        if prompt.prior_holder.as_ref().map(|g| &g.id) == expected)
+                            })?;
+                        let Prompt::Role(prompt) = prompt else {
+                            unreachable!("a role subject holds a role prompt")
                         };
                         if !approve {
                             drop(binding);
-                            self.publish_approval_event(Some(&client.id));
-                            roles.signal();
+                            self.approvals_changed();
                             return Ok(RoleResponse::Updated { grant: prior });
                         }
                         let grant = new_grant(
                             workspace.clone(),
-                            role,
+                            prompt.role,
                             requester,
-                            label,
+                            prompt.participant.display_name,
                             RoleOrigin::Approval,
                         );
                         #[cfg(test)]
                         roles.wait_prepare_barrier();
                         let prepared = store.set_role(grant.clone());
-                        let restored_recipient = {
-                            let mut approvals = roles.approvals.lock().unwrap();
-                            let pending = approvals
-                                .requests
-                                .get_mut(&grant.holder.launch_id)
-                                .expect("reserved decision");
-                            pending.deciding = false;
-                            if prepared.is_ok() {
-                                pending.state = RequestState::Approved;
-                                None
-                            } else {
-                                approvals.recipient.clone()
-                            }
-                        };
-                        let former = match prepared {
-                            Ok(former) => former,
-                            Err(error) => {
-                                self.publish_approval_event(restored_recipient.as_deref());
-                                roles.signal();
-                                return Err(error);
-                            }
-                        };
+                        self.finish_decision(&key, prepared.is_ok());
+                        let former = prepared?;
                         self.inner
                             .state
                             .lock()
@@ -735,11 +827,155 @@ impl Registry {
                         self.role_grant_changed(&workspace, former, Some(&grant));
                         Ok(RoleResponse::Updated { grant: Some(grant) })
                     }
+                    RoleRequest::DecideJoin {
+                        request_id,
+                        decision_generation,
+                        requester,
+                        channel_id,
+                        approve,
+                    } => {
+                        let key = (
+                            requester.launch_id.clone(),
+                            Subject::Join(channel_id.clone()),
+                        );
+                        let workspace = self.decision_workspace(&key, &request_id)?;
+                        let binding =
+                            self.fence_user_mentions(&workspace, std::slice::from_ref(&requester))?;
+                        let participant = &requester.participant_id;
+                        let approve = approve || store.explicit_member(&channel_id, participant)?;
+                        let answer = Answer {
+                            request_id: &request_id,
+                            decision_generation,
+                            requester: &requester,
+                            approve,
+                        };
+                        self.begin_decision(client, connected, &key, &answer, |_| true)?;
+                        let (added, change) = if approve {
+                            let added = store.join(&channel_id, &workspace, participant);
+                            self.finish_decision(&key, added.is_ok());
+                            (added?, JoinWakeChange::Joined)
+                        } else {
+                            (false, JoinWakeChange::Refused)
+                        };
+                        self.queue_join_wake(&requester.launch_id, workspace, channel_id, change);
+                        drop(binding);
+                        if added {
+                            self.inner.channels.invalidate();
+                            self.role_roster_changed();
+                        }
+                        self.approvals_changed();
+                        Ok(RoleResponse::Updated { grant: None })
+                    }
                     RoleRequest::Activity { .. } => unreachable!(),
                 }
             },
         )?;
         Ok(Payload::Roles(response))
+    }
+
+    /// Workspace of the pending request being answered.
+    fn decision_workspace(&self, key: &RequestKey, id: &RoleRequestId) -> Result<String> {
+        self.inner
+            .roles
+            .approvals
+            .lock()
+            .unwrap()
+            .requests
+            .get(key)
+            .filter(|r| r.prompt.id() == id)
+            .map(|r| r.prompt.workspace_id().to_owned())
+            .context("the request is no longer pending")
+    }
+
+    /// Check an answer against the exact prompt its attachment was shown, then deny the
+    /// request or reserve it for the commit.
+    fn begin_decision(
+        &self,
+        client: &ClientLease,
+        connected: &dyn Fn() -> bool,
+        key: &RequestKey,
+        answer: &Answer<'_>,
+        current: impl FnOnce(&Prompt) -> bool,
+    ) -> Result<Prompt> {
+        let mut approvals = self.inner.roles.approvals.lock().unwrap();
+        ensure!(
+            connected() && approvals.recipient.as_deref() == Some(&client.id),
+            "the request is assigned to another attachment"
+        );
+        let pending = approvals
+            .requests
+            .get_mut(key)
+            .context("the request is no longer pending")?;
+        ensure!(
+            pending.state == RequestState::Pending
+                && !pending.deciding
+                && Instant::now() < pending.deadline
+                && pending.prompt.id() == answer.request_id
+                && pending.prompt.decision_generation() == answer.decision_generation
+                && pending.prompt.requester() == answer.requester
+                && current(&pending.prompt),
+            "the request changed or expired; refresh before deciding"
+        );
+        if answer.approve {
+            pending.deciding = true;
+        } else {
+            pending.state = RequestState::Denied;
+        }
+        Ok(pending.prompt.clone())
+    }
+
+    /// Settle a reserved decision. A failed commit returns the prompt to its recipient.
+    fn finish_decision(&self, key: &RequestKey, committed: bool) {
+        let roles = &self.inner.roles;
+        {
+            let mut approvals = roles.approvals.lock().unwrap();
+            let pending = approvals.requests.get_mut(key).expect("reserved decision");
+            pending.deciding = false;
+            if committed {
+                pending.state = RequestState::Approved;
+                return;
+            }
+        }
+        // Maintenance skipped the reserved request, so its launch may have exited meanwhile.
+        roles.check_retired.store(true, Ordering::Release);
+        self.approvals_changed();
+    }
+
+    /// Settle a join request that was open when the user added its session directly at `sent`.
+    pub(in crate::registry) fn settle_join_request(
+        &self,
+        channel: &ChannelId,
+        target: &ChannelMentionBinding,
+        sent: Instant,
+    ) {
+        let approvals = &self.inner.roles.approvals;
+        let key = (target.launch_id.clone(), Subject::Join(channel.clone()));
+        let Some(workspace) = approvals
+            .lock()
+            .unwrap()
+            .invited(&key, target, sent)
+            .map(|r| r.prompt.workspace_id().to_owned())
+        else {
+            return;
+        };
+        let Ok(binding) = self.fence_user_mentions(&workspace, std::slice::from_ref(target)) else {
+            return;
+        };
+        {
+            let mut approvals = approvals.lock().unwrap();
+            let Some(pending) = approvals.invited(&key, target, sent) else {
+                return;
+            };
+            pending.state = RequestState::Approved;
+        }
+        self.queue_join_wake(
+            &target.launch_id,
+            workspace,
+            channel.clone(),
+            JoinWakeChange::Joined,
+        );
+        drop(binding);
+        self.approvals_changed();
     }
 
     fn require_role_client(
@@ -852,7 +1088,6 @@ impl Registry {
         role: WorkspaceRole,
         connected: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        let roles = &self.inner.roles;
         self.inner.channels.with_channel_store(
             &|| !connected() || self.session_end_requested(),
             |store| {
@@ -871,71 +1106,143 @@ impl Registry {
                     prior.is_none_or(|g| g.holder.launch_id != target.launch_id),
                     "launch already holds that role"
                 );
-                let mut approvals = roles.approvals.lock().unwrap();
-                self.authorize_agent_guard(launch)?;
+                self.open_request(
+                    launch,
+                    connected,
+                    binding,
+                    Subject::Role,
+                    &target,
+                    |id, expires_at_ms| {
+                        Prompt::Role(RoleApproval {
+                            id,
+                            decision_generation: 1,
+                            workspace_id: workspace,
+                            role,
+                            requester: target.clone(),
+                            participant,
+                            prior_holder: prior.cloned(),
+                            workspace_name,
+                            expires_at_ms,
+                        })
+                    },
+                )
+            },
+        )
+    }
+
+    pub(super) fn agent_channel_join(
+        &self,
+        launch: &Launch,
+        channel_id: ChannelId,
+        reason: Option<String>,
+        connected: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        ensure!(
+            reason
+                .as_ref()
+                .is_none_or(|reason| !reason.contains(&launch.grant.token)),
+            "channel join reason contains a private capability"
+        );
+        self.inner.channels.with_channel_store(
+            &|| !connected() || self.session_end_requested(),
+            |store| {
                 ensure!(
                     connected() && !self.session_end_requested(),
                     "role requester disconnected"
                 );
-                let clock = Instant::now();
-                let is_pending = |r: &Pending| {
-                    r.state == RequestState::Pending && (r.deciding || clock < r.deadline)
-                };
-                if let Some(pending) = approvals.requests.get(&target.launch_id)
-                    && is_pending(pending)
-                    && pending.prompt.requester == target
-                {
-                    return Ok(pending.receipt());
+                let (workspace, target, participant, workspace_name) =
+                    self.agent_role_target(launch)?;
+                let binding =
+                    self.fence_user_mentions(&workspace, std::slice::from_ref(&target))?;
+                let channel_name = store.joinable_name(&channel_id, &workspace)?;
+                if store.explicit_member(&channel_id, &target.participant_id)? {
+                    return Ok(json!({"state": "member", "channel_id": channel_id}));
                 }
-                ensure!(
-                    approvals
-                        .requests
-                        .values()
-                        .filter(|r| is_pending(r))
-                        .count()
-                        < MAX_PENDING,
-                    "role approval capacity exhausted"
-                );
-                if approvals.requests.len() >= MAX_RECEIPTS
-                    && !approvals.requests.contains_key(&target.launch_id)
-                {
-                    let evict = approvals
-                        .requests
-                        .iter()
-                        .filter(|(_, r)| !is_pending(r))
-                        .min_by_key(|(_, r)| r.deadline)
-                        .map(|(key, _)| key.clone())
-                        .expect("a terminal receipt");
-                    approvals.requests.remove(&evict);
-                }
-                let launch_id = target.launch_id.clone();
-                self.select_role_recipient(&mut approvals);
-                let pending = Pending {
-                    prompt: RoleApproval {
-                        id: RoleRequestId(Uuid::new_v4().to_string()),
-                        decision_generation: 1,
-                        workspace_id: workspace,
-                        role,
-                        requester: target,
-                        participant,
-                        prior_holder: prior.cloned(),
-                        workspace_name,
-                        expires_at_ms: now().saturating_add(APPROVAL_TIMEOUT_MS),
+                self.open_request(
+                    launch,
+                    connected,
+                    binding,
+                    Subject::Join(channel_id.clone()),
+                    &target,
+                    |id, expires_at_ms| {
+                        Prompt::Join(JoinApproval {
+                            id,
+                            decision_generation: 1,
+                            workspace_id: workspace,
+                            workspace_name,
+                            channel_id,
+                            channel_name,
+                            requester: target.clone(),
+                            participant,
+                            reason,
+                            expires_at_ms,
+                        })
                     },
-                    deadline: clock + Duration::from_millis(APPROVAL_TIMEOUT_MS),
-                    state: RequestState::Pending,
-                    deciding: false,
-                };
-                let receipt = pending.receipt();
-                approvals.requests.insert(launch_id, pending);
-                let recipient = approvals.recipient.clone();
-                drop(approvals);
-                drop(binding);
-                roles.signal();
-                self.publish_approval_event(recipient.as_deref());
-                Ok(receipt)
+                )
             },
         )
+    }
+
+    /// Return this session's open request or standing refusal for `subject`, or open a new request.
+    fn open_request(
+        &self,
+        launch: &Launch,
+        connected: &dyn Fn() -> bool,
+        binding: std::sync::MutexGuard<'_, ()>,
+        subject: Subject,
+        target: &ChannelMentionBinding,
+        prompt: impl FnOnce(RoleRequestId, u64) -> Prompt,
+    ) -> Result<Value> {
+        let roles = &self.inner.roles;
+        let mut approvals = roles.approvals.lock().unwrap();
+        self.authorize_agent_guard(launch)?;
+        ensure!(
+            connected() && !self.session_end_requested(),
+            "role requester disconnected"
+        );
+        let clock = Instant::now();
+        let key = (target.launch_id.clone(), subject);
+        if let Some(pending) = approvals.requests.get(&key)
+            && pending.prompt.requester() == target
+            && (pending.is_open(clock) || pending.is_refusal())
+        {
+            return Ok(pending.receipt());
+        }
+        let open = || {
+            approvals
+                .requests
+                .iter()
+                .filter(|(other, r)| other.1.same_kind(&key.1) && r.is_open(clock))
+                .map(|(_, r)| r)
+        };
+        ensure!(
+            key.1 == Subject::Role
+                || open().filter(|r| r.prompt.requester() == target).count() < MAX_OPEN_JOINS,
+            "this session already has {MAX_OPEN_JOINS} open join requests; wait for the user's answers"
+        );
+        ensure!(
+            open().count() < MAX_PENDING,
+            "too many open requests; try again later"
+        );
+        approvals.make_room(&key, clock);
+        self.select_role_recipient(&mut approvals);
+        let pending = Pending {
+            prompt: prompt(
+                RoleRequestId(Uuid::new_v4().to_string()),
+                now().saturating_add(APPROVAL_TIMEOUT_MS),
+            ),
+            deadline: clock + Duration::from_millis(APPROVAL_TIMEOUT_MS),
+            state: RequestState::Pending,
+            deciding: false,
+        };
+        let receipt = pending.receipt();
+        approvals.requests.insert(key, pending);
+        let recipient = approvals.recipient.clone();
+        drop(approvals);
+        drop(binding);
+        roles.signal();
+        self.publish_approval_event(recipient.as_deref());
+        Ok(receipt)
     }
 
     pub(super) fn agent_role_status(
@@ -949,9 +1256,10 @@ impl Registry {
             let (workspace, target, _, _) = self.agent_role_target(launch)?;
             let grant = store.role_grant(&workspace).filter(|g| g.holder.launch_id == target.launch_id);
             let approvals = self.inner.roles.approvals.lock().unwrap();
-            let request = approvals.requests.get(&target.launch_id).filter(|r| r.prompt.requester == target)
-                .map(|r| if r.state == RequestState::Pending && !r.deciding && Instant::now() >= r.deadline {
-                    json!({"request_id": r.prompt.id, "state": RequestState::Expired, "expires_at_ms": r.prompt.expires_at_ms})
+            let key = (target.launch_id.clone(), Subject::Role);
+            let request = approvals.requests.get(&key).filter(|r| *r.prompt.requester() == target)
+                .map(|r| if r.state == RequestState::Pending && !r.is_open(Instant::now()) {
+                    r.receipt_as(RequestState::Expired)
                 } else { r.receipt() });
             Ok(json!({"workspace_id": workspace, "role": role, "request": request, "grant": grant}))
         })
@@ -996,12 +1304,11 @@ impl Registry {
         former: Option<RoleGrant>,
         active: Option<&RoleGrant>,
     ) {
-        let recipient = {
+        {
             let mut approvals = self.inner.roles.approvals.lock().unwrap();
             approvals.expire(Instant::now());
             approvals.prior_holder_changed(workspace, active);
-            approvals.recipient.clone()
-        };
+        }
         if let Some(former) = former.as_ref() {
             self.queue_role_wake(former, RoleWakeChange::Revoked);
         }
@@ -1010,38 +1317,36 @@ impl Registry {
         }
         self.inner.channels.invalidate();
         self.role_roster_changed();
-        self.publish_approval_event(recipient.as_deref());
-        self.inner.roles.signal();
+        self.approvals_changed();
     }
 
     pub(in crate::registry) fn maintain_roles_at(&self, clock: Instant) -> Option<Instant> {
         let roles = &self.inner.roles;
         let dirty = roles.check_retired.swap(false, Ordering::AcqRel);
-        let (deadline, recipient, changed) = {
-            let mut approvals = roles.approvals.lock().unwrap();
-            let mut changed = approvals.expire(clock);
-            if dirty {
-                for pending in approvals
-                    .requests
-                    .values_mut()
-                    .filter(|r| r.state == RequestState::Pending && !r.deciding)
-                {
-                    let target = &pending.prompt.requester;
-                    let state = if !self.role_launch_alive(&target.launch_id) {
-                        RequestState::Retired
-                    } else if !self
-                        .channel_binding_live(&target.launch_id, target.binding_generation)
-                    {
-                        RequestState::Superseded
-                    } else {
-                        continue;
-                    };
-                    pending.state = state;
-                    changed = true;
+        let (deadline, recipient, changed) =
+            {
+                let mut approvals = roles.approvals.lock().unwrap();
+                let mut changed = approvals.expire(clock);
+                if dirty {
+                    for pending in approvals.requests.values_mut().filter(|r| {
+                        r.state == RequestState::Pending && !r.deciding || r.is_refusal()
+                    }) {
+                        let target = pending.prompt.requester();
+                        let state = if !self.role_launch_alive(&target.launch_id) {
+                            RequestState::Retired
+                        } else if !self
+                            .channel_binding_live(&target.launch_id, target.binding_generation)
+                        {
+                            RequestState::Superseded
+                        } else {
+                            continue;
+                        };
+                        pending.state = state;
+                        changed = true;
+                    }
                 }
-            }
-            (approvals.deadline(), approvals.recipient.clone(), changed)
-        };
+                (approvals.deadline(), approvals.recipient.clone(), changed)
+            };
         if changed {
             self.publish_approval_event(recipient.as_deref());
         }
@@ -1081,12 +1386,31 @@ impl Registry {
         }
         self.inner.agents.publish_role_wake(
             &grant.holder.launch_id,
-            RoleWake {
+            LaneWake::Role(RoleWake {
                 workspace_id: grant.workspace_id.clone(),
                 role: grant.role,
                 grant_id: grant.id.clone(),
                 change,
-            },
+            }),
+        );
+    }
+
+    /// Queue a join pointer. The caller holds the binding fence, which keeps the pointer
+    /// from being queued behind a switch to another conversation.
+    fn queue_join_wake(
+        &self,
+        launch_id: &str,
+        workspace_id: String,
+        channel_id: ChannelId,
+        change: JoinWakeChange,
+    ) {
+        self.inner.agents.publish_role_wake(
+            launch_id,
+            LaneWake::Join(JoinWake {
+                workspace_id,
+                channel_id,
+                change,
+            }),
         );
     }
 }
@@ -1143,5 +1467,101 @@ fn new_grant(
         origin,
         granted_at_ms: now(),
         channel_id: ChannelId(Uuid::new_v4().to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receipt(key: &RequestKey, state: RequestState, deadline: Instant) -> Pending {
+        let id = RoleRequestId(Uuid::new_v4().to_string());
+        let requester = ChannelMentionBinding {
+            participant_id: ParticipantId("agent".into()),
+            launch_id: key.0.clone(),
+            binding_generation: 1,
+        };
+        let participant = Participant {
+            id: requester.participant_id.clone(),
+            kind: bkpr_protocol::channels::ParticipantKind::Agent,
+            display_name: "agent".into(),
+        };
+        let prompt = match &key.1 {
+            Subject::Role => Prompt::Role(RoleApproval {
+                id,
+                decision_generation: 1,
+                workspace_id: "workspace".into(),
+                role: WorkspaceRole::Coordinator,
+                requester,
+                participant,
+                prior_holder: None,
+                workspace_name: "workspace".into(),
+                expires_at_ms: 1,
+            }),
+            Subject::Join(channel_id) => Prompt::Join(JoinApproval {
+                id,
+                decision_generation: 1,
+                workspace_id: "workspace".into(),
+                workspace_name: "workspace".into(),
+                channel_id: channel_id.clone(),
+                channel_name: "private".into(),
+                requester,
+                participant,
+                reason: None,
+                expires_at_ms: 1,
+            }),
+        };
+        Pending {
+            prompt,
+            deadline,
+            state,
+            deciding: false,
+        }
+    }
+
+    #[test]
+    fn join_receipts_do_not_evict_role_receipts() {
+        let start = Instant::now();
+        let clock = start + Duration::from_secs(MAX_RECEIPTS as u64 + 2);
+        let join = |n: usize| {
+            (
+                format!("launch-{n}"),
+                Subject::Join(ChannelId("private".into())),
+            )
+        };
+        let role = ("launch-role".to_owned(), Subject::Role);
+        let mut approvals = Approvals::default();
+        approvals
+            .requests
+            .insert(role.clone(), receipt(&role, RequestState::Denied, start));
+        for n in 0..MAX_RECEIPTS {
+            let state = match n {
+                0 => RequestState::Denied,
+                _ => RequestState::Expired,
+            };
+            let deadline = start + Duration::from_secs(n as u64 + 1);
+            approvals
+                .requests
+                .insert(join(n), receipt(&join(n), state, deadline));
+        }
+
+        approvals.make_room(&join(1), clock);
+        assert_eq!(approvals.requests.len(), MAX_RECEIPTS + 1);
+        approvals.make_room(&join(MAX_RECEIPTS), clock);
+        assert_eq!(approvals.requests.len(), MAX_RECEIPTS);
+        assert!(!approvals.requests.contains_key(&join(1)));
+        assert!(approvals.requests.contains_key(&join(0)));
+        assert!(approvals.requests.contains_key(&role));
+
+        for request in approvals.requests.values_mut() {
+            request.state = RequestState::Denied;
+        }
+        let refused = join(MAX_RECEIPTS);
+        approvals.requests.insert(
+            refused.clone(),
+            receipt(&refused, RequestState::Denied, start),
+        );
+        approvals.make_room(&join(MAX_RECEIPTS + 1), clock);
+        assert_eq!(approvals.requests.len(), MAX_RECEIPTS + 1);
     }
 }

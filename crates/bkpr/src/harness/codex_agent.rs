@@ -876,6 +876,7 @@ mod tests {
             json!({"method":"role_request","role":"coordinator"}),
             json!({"method":"role_release","role":"coordinator","grant_id":"tenure"}),
             json!({"method":"role_status","role":"coordinator"}),
+            json!({"method":"channel_join","channel_id":"channel","reason":"Taking over"}),
         ] {
             assert!(
                 validate_envelope(&json!({"token":"secret","request":request}), "secret").is_ok()

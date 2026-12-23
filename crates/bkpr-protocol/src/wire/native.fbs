@@ -588,7 +588,14 @@ table RoleRequestSet {
   role:WorkspaceRole = Coordinator;
   target:ChannelMentionBinding;
 }
-union RoleRequest { RoleRequestActivity, RoleRequestSnapshot, RoleRequestDecide, RoleRequestSet }
+table RoleRequestDecideJoin {
+  request_id:string (required);
+  requester:ChannelMentionBinding (required);
+  channel_id:string (required);
+  approve:bool;
+  decision_generation:ulong;
+}
+union RoleRequest { RoleRequestActivity, RoleRequestSnapshot, RoleRequestDecide, RoleRequestSet, RoleRequestDecideJoin }
 table OperationRoles { request:RoleRequest (required); }
 table GraphicalSplit {
   pane_id:string (required);
@@ -1062,7 +1069,8 @@ table AgentRequestRoleRequest { role:WorkspaceRole = Coordinator; }
 table AgentRequestRoleRelease { role:WorkspaceRole = Coordinator; grant_id:string (required); }
 table AgentRequestRoleStatus { role:WorkspaceRole = Coordinator; }
 table AgentRequestDisplay { request:OperationDisplay (required); }
-union AgentRequest { AgentRequestWhoami, AgentRequestControl, AgentRequestSetTitle, AgentRequestDiscoverAgents, AgentRequestSendMessage, AgentRequestReadInbox, AgentRequestAckMessage, AgentRequestInspectOutbox, AgentRequestReceiverRegister, AgentRequestReceiverSubscribe, AgentRequestWakeValidate, AgentRequestWakeOutcome, AgentRequestReadMessage, AgentRequestChannels, AgentRequestChannelWake, AgentRequestChannelRead, AgentRequestChannelDirectPost, AgentRequestChannelAck, AgentRequestRoleRequest, AgentRequestRoleRelease, AgentRequestRoleStatus, AgentRequestDisplay }
+table AgentRequestChannelJoin { channel_id:string (required); reason:string; }
+union AgentRequest { AgentRequestWhoami, AgentRequestControl, AgentRequestSetTitle, AgentRequestDiscoverAgents, AgentRequestSendMessage, AgentRequestReadInbox, AgentRequestAckMessage, AgentRequestInspectOutbox, AgentRequestReceiverRegister, AgentRequestReceiverSubscribe, AgentRequestWakeValidate, AgentRequestWakeOutcome, AgentRequestReadMessage, AgentRequestChannels, AgentRequestChannelWake, AgentRequestChannelRead, AgentRequestChannelDirectPost, AgentRequestChannelAck, AgentRequestRoleRequest, AgentRequestRoleRelease, AgentRequestRoleStatus, AgentRequestDisplay, AgentRequestChannelJoin }
 table AgentWakeOutcomeAccepted {
 
 }
@@ -1314,10 +1322,23 @@ table RoleApproval {
   decision_generation:ulong;
 }
 table RoleResponseActivity {}
+table JoinApproval {
+  id:string (required);
+  workspace_id:string (required);
+  workspace_name:string (required);
+  channel_id:string (required);
+  channel_name:string (required);
+  requester:ChannelMentionBinding (required);
+  participant:ChannelParticipant (required);
+  reason:string;
+  expires_at_ms:ulong;
+  decision_generation:ulong;
+}
 table RoleResponseSnapshot {
   revision:ulong;
   grants:[RoleGrant] (required);
   approvals:[RoleApproval] (required);
+  join_approvals:[JoinApproval];
 }
 table RoleResponseUpdated { grant:RoleGrant; }
 union RoleResponse { RoleResponseActivity, RoleResponseSnapshot, RoleResponseUpdated }

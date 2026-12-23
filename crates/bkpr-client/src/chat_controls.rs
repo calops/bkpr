@@ -189,6 +189,7 @@ pub(super) struct Editor {
     roster_after: Option<ParticipantId>,
     roster_next: Option<ParticipantId>,
     submit: SubmitState,
+    joining: bool,
     error: Option<String>,
     nav: Navigation<Field, Row>,
     painted_size: Option<Size>,
@@ -257,6 +258,7 @@ impl Editor {
             roster_after: None,
             roster_next: None,
             submit: SubmitState::Editable,
+            joining: false,
             error: None,
             nav: Navigation::default(),
             painted_size: None,
@@ -272,6 +274,11 @@ impl Editor {
     /// Whether this editor creates rather than updates a channel.
     pub(super) fn is_create(&self) -> bool {
         self.channel_id.is_none()
+    }
+
+    /// The managed channel, if this editor doesn't create one.
+    pub(super) fn channel_id(&self) -> Option<&ChannelId> {
+        self.channel_id.as_ref()
     }
 
     /// Take one page request for the current draft, if no older page is in flight.
@@ -317,7 +324,12 @@ impl Editor {
                     next_after,
                 }),
             ) if page_advances(members.iter(), after.as_ref(), next_after.as_ref())
-                && self.saved.len() + members.len() <= MAX_MEMBERS =>
+                && self.saved.len()
+                    + members
+                        .iter()
+                        .filter(|id| !self.saved.contains(*id))
+                        .count()
+                    <= MAX_MEMBERS =>
             {
                 self.saved.extend(members);
                 if let Some(next) = next_after {
@@ -414,6 +426,25 @@ impl Editor {
             EditorResult::Applied(_) => {
                 self.submit = SubmitState::Unknown("Unexpected channel write receipt".into());
             }
+        }
+        self.rebuild_rows();
+    }
+
+    /// Hold membership saves until the user's Yes to a join request for this channel is confirmed.
+    pub(super) fn join_started(&mut self) {
+        self.joining = true;
+    }
+
+    /// Release the hold and, unless the join was rejected, keep the new member in the saved list
+    /// and the draft.
+    pub(super) fn join_finished(&mut self, admitted: Option<&Participant>) {
+        self.joining = false;
+        self.error = None;
+        if let Some(participant) = admitted {
+            self.saved.insert(participant.id.clone());
+            self.selected.insert(participant.id.clone());
+            self.selected_labels
+                .insert(participant.id.clone(), participant.display_name.clone());
         }
         self.rebuild_rows();
     }
@@ -782,6 +813,10 @@ impl Editor {
             (Write::Membership, Some(channel_id)) if self.membership_dirty() => {
                 if !self.saved_ready() {
                     self.error = Some("Load the saved membership before replacing it".into());
+                    return EditorAction::None;
+                }
+                if self.joining {
+                    self.error = Some("Wait for the answer to the join request".into());
                     return EditorAction::None;
                 }
                 ChannelRequest::SetMembership {
@@ -1365,7 +1400,7 @@ fn member_label(ordinal: usize, label: &str, id: &ParticipantId, width: u16) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use bkpr_protocol::channels::{ChannelRosterEntry, ParticipantKind};
     use termwiz::input::{Modifiers, MouseButtons};
@@ -1577,6 +1612,72 @@ mod tests {
             enter(&mut editor, Field::Create),
             EditorAction::None
         ));
+    }
+
+    /// An editor over saved members `drop` and `keep`, with `drop` unticked.
+    pub(in crate::app) fn dirty_editor(channel: &ChannelSummary) -> Editor {
+        let mut editor = Editor::manage(channel).unwrap();
+        editor.take_observation().unwrap();
+        editor.observe(Ok(saved(&["drop", "keep"], None)));
+        enter(&mut editor, Field::Member(id("drop")));
+        editor
+    }
+
+    pub(in crate::app) fn save_members(editor: &mut Editor) -> Option<Vec<ParticipantId>> {
+        match enter(editor, Field::SaveMembership) {
+            EditorAction::Submit(ChannelRequest::SetMembership { members, .. }) => Some(members),
+            _ => None,
+        }
+    }
+
+    fn saved(members: &[&str], next: Option<&str>) -> ChannelResponse {
+        ChannelResponse::ExplicitMembers {
+            members: members.iter().map(|member| id(member)).collect(),
+            next_after: next.map(id),
+        }
+    }
+
+    #[test]
+    fn a_join_holds_membership_saves_and_survives_the_draft() {
+        let channel = summary(MembershipMode::Explicit);
+        let joined = Participant {
+            id: id("joined"),
+            kind: ParticipantKind::Agent,
+            display_name: "Joined".into(),
+        };
+        for (admitted, members) in [
+            (Some(&joined), vec![id("joined"), id("keep")]),
+            (None, vec![id("keep")]),
+        ] {
+            let mut editor = dirty_editor(&channel);
+            editor.join_started();
+            assert_eq!(save_members(&mut editor), None);
+            assert!(editor.error.is_some());
+            editor.join_finished(admitted);
+            assert!(editor.error.is_none());
+            assert_eq!(save_members(&mut editor), Some(members));
+        }
+
+        let full: Vec<_> = (0..MAX_MEMBERS)
+            .map(|index| format!("m{index:03}"))
+            .collect();
+        let mut pages = full.chunks(usize::from(MAX_PAGE_LIMIT)).peekable();
+        let mut editor = Editor::manage(&channel).unwrap();
+        editor.join_started();
+        editor.join_finished(Some(&Participant {
+            id: id("m255"),
+            ..joined
+        }));
+        while let Some(page) = pages.next() {
+            editor.take_observation().unwrap();
+            let page: Vec<_> = page.iter().map(String::as_str).collect();
+            let next = pages.peek().and(page.last().copied());
+            editor.observe(Ok(saved(&page, next)));
+        }
+        enter(&mut editor, Field::Member(id("m001")));
+        let members = save_members(&mut editor).unwrap();
+        assert_eq!(members.len(), MAX_MEMBERS - 1);
+        assert!(members.contains(&id("m255")));
     }
 
     #[test]

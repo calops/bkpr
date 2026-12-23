@@ -1379,6 +1379,27 @@ impl Chat {
         }
     }
 
+    fn channel_form(&mut self, channel: &ChannelId) -> Option<&mut chat_controls::Editor> {
+        self.editor
+            .as_mut()
+            .map(|editor| &mut editor.form)
+            .filter(|form| form.channel_id() == Some(channel))
+    }
+
+    /// Hold membership saves of an editor open on `channel` while a join is being confirmed.
+    pub(super) fn join_started(&mut self, channel: &ChannelId) {
+        if let Some(form) = self.channel_form(channel) {
+            form.join_started();
+        }
+    }
+
+    /// Settle the held join in an editor open on `channel`, adding the member unless rejected.
+    pub(super) fn join_finished(&mut self, channel: &ChannelId, admitted: Option<&Participant>) {
+        if let Some(form) = self.channel_form(channel) {
+            form.join_finished(admitted);
+        }
+    }
+
     pub(super) fn cancel_editor_press(&mut self) {
         if let Some(editor) = &mut self.editor {
             editor.form.cancel_press();
@@ -3331,6 +3352,23 @@ pub(super) mod tests {
         chat.replace_catalog(HashMap::from([(id.clone(), summary)]));
         chat.open("workspace".into());
         (chat, id)
+    }
+
+    /// A chat managing `id`'s members, with an unsaved removal.
+    pub(in crate::app) fn managing(id: &str) -> Chat {
+        let mut summary = channel(id);
+        summary.membership = MembershipMode::Explicit;
+        Chat {
+            editor: Some(Editor {
+                token: 1,
+                form: chat_controls::tests::dirty_editor(&summary),
+            }),
+            ..Chat::default()
+        }
+    }
+
+    pub(in crate::app) fn save_members(chat: &mut Chat) -> Option<Vec<ParticipantId>> {
+        chat_controls::tests::save_members(&mut chat.editor.as_mut().unwrap().form)
     }
 
     pub(in crate::app) fn set_mention_members(chat: &mut Chat, entries: Vec<ChannelRosterEntry>) {

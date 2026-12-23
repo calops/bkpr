@@ -404,6 +404,18 @@ test('native root prompt facts and batched wake pointers remain body-free and la
     { method: 'wake_validate', notification_id: 'role-notice', generation: 3 },
     { method: 'wake_outcome', notification_id: 'role-notice', generation: 3, outcome: { state: 'unknown' } },
   ]);
+  const joinWake = { workspace_id: 'workspace', channel_id: 'channel', change: 'joined' };
+  fixture.subscribers[0].stdout.write(JSON.stringify({ notification: {
+    notification_id: 'role-join', generation: 4, session_id: 'native-one',
+    join_wake: { ...joinWake, body: 'PRIVATE_PEER_BODY' }, recipients: ['PRIVATE_RECIPIENT'],
+  } }) + '\n');
+  await settle();
+  expect(messages).toHaveLength(4);
+  expect(messages[3].content).toBe(JSON.stringify({ join_wake: joinWake }));
+  expect(requests.slice(-2)).toMatchObject([
+    { method: 'wake_validate', notification_id: 'role-join', generation: 4 },
+    { method: 'wake_outcome', notification_id: 'role-join', generation: 4, outcome: { state: 'unknown' } },
+  ]);
   fixture.session = 'native-two';
   await fixture.emit('session_switch');
   await fixture.emit('before_agent_start', { reason: 'prompt', prompt: 'PRIVATE_PROMPT' });
@@ -433,6 +445,15 @@ test('native root prompt facts and batched wake pointers remain body-free and la
     { ...rolePointer, role_wake: { ...roleWake, role: 'unknown' } },
     { ...rolePointer, role_wake: { ...roleWake, grant_id: '\x1btenure' } },
     { ...rolePointer, role_wake: { ...roleWake, change: 'expired' } },
+  ]) expect(() => parseInboxPointer(invalid)).toThrow();
+  const joinPointer = { notification_id: 'role-join', generation: 3, session_id: 'native-two', join_wake: joinWake };
+  for (const invalid of [
+    { ...joinPointer, channel_wake: wake },
+    { ...joinPointer, role_wake: roleWake },
+    { ...joinPointer, join_wake: null },
+    { ...joinPointer, join_wake: { ...joinWake, workspace_id: '' } },
+    { ...joinPointer, join_wake: { ...joinWake, channel_id: '\x1bchannel' } },
+    { ...joinPointer, join_wake: { ...joinWake, change: 'expired' } },
   ]) expect(() => parseInboxPointer(invalid)).toThrow();
 
   process.env.BKPR_CAPTURE_HARNESS = 'omp';

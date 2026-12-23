@@ -1,8 +1,8 @@
 use super::*;
 use crate::registry::sessions::ClientLease;
 use bkpr_protocol::roles::{
-    APPROVAL_TIMEOUT_MS, RoleApproval, RoleEventKind, RoleGrant, RoleGrantId, RoleOrigin,
-    RoleRequest, RoleResponse, WorkspaceRole,
+    APPROVAL_TIMEOUT_MS, JoinApproval, RoleApproval, RoleEventKind, RoleGrant, RoleGrantId,
+    RoleOrigin, RoleRequest, RoleResponse, WorkspaceRole,
 };
 
 const ROLE: WorkspaceRole = WorkspaceRole::Coordinator;
@@ -39,6 +39,97 @@ fn approval(prompt: &RoleApproval, approve: bool) -> RoleRequest {
         expected_holder: prompt.prior_holder.as_ref().map(|g| g.id.clone()),
         approve,
     }
+}
+
+fn join(channel: &ChannelId) -> AgentRequest {
+    AgentRequest::ChannelJoin {
+        channel_id: channel.clone(),
+        reason: None,
+    }
+}
+
+fn join_prompts(registry: &Registry, client: &ClientLease) -> Vec<JoinApproval> {
+    let RoleResponse::Snapshot { join_approvals, .. } =
+        user(registry, client, RoleRequest::Snapshot {}).unwrap()
+    else {
+        panic!()
+    };
+    join_approvals
+}
+
+fn answer(prompt: &JoinApproval, approve: bool) -> RoleRequest {
+    RoleRequest::DecideJoin {
+        request_id: prompt.id.clone(),
+        decision_generation: prompt.decision_generation,
+        requester: prompt.requester.clone(),
+        channel_id: prompt.channel_id.clone(),
+        approve,
+    }
+}
+
+fn private_channel(registry: &Registry, name: &str, members: &[&Launch]) -> ChannelId {
+    let ChannelResponse::Channel { channel } = channel(
+        registry,
+        None,
+        ChannelRequest::Create {
+            workspace_id: registry.snapshot().unwrap().workspaces.remove(0).id,
+            name: name.into(),
+            membership: MembershipMode::Explicit,
+            members: members
+                .iter()
+                .map(|launch| binding(launch).participant_id)
+                .collect(),
+            settings: Default::default(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected created channel");
+    };
+    channel.id
+}
+
+fn explicit_members(registry: &Registry, id: &ChannelId) -> Vec<ParticipantId> {
+    let ChannelResponse::ExplicitMembers { members, .. } = channel(
+        registry,
+        None,
+        ChannelRequest::ListExplicitMembers {
+            channel_id: id.clone(),
+            after: None,
+            limit: 8,
+        },
+    )
+    .unwrap() else {
+        panic!("expected explicit members");
+    };
+    members
+}
+
+fn invite(registry: &Registry, id: &ChannelId, launch: &Launch) {
+    channel(
+        registry,
+        None,
+        ChannelRequest::InviteUser {
+            channel_id: id.clone(),
+            target: binding(launch),
+        },
+    )
+    .unwrap();
+}
+
+/// Take the one join pointer waiting for `launch`.
+fn take_join_wake(registry: &Registry, launch: &Launch, receiver: &str) -> Value {
+    let mut wake = subscribe(registry, launch, receiver);
+    assert_eq!(
+        validate_wake(registry, launch, receiver, &wake)["current"],
+        true
+    );
+    assert_eq!(
+        settle_wake(registry, launch, receiver, &wake)["recorded"],
+        true
+    );
+    assert!(wake.get("role_wake").is_none() && wake.get("channel_wake").is_none());
+    assert!(subscribe(registry, launch, receiver).is_null());
+    wake["join_wake"].take()
 }
 
 fn event(stream: &mut UnixStream) -> Option<RoleEventKind> {
@@ -795,6 +886,17 @@ fn user_invites_add_exact_live_members_without_replacing_concurrent_edits() {
         MembershipMode::Explicit,
     );
     assert!(request(invite(&foreign, second_binding)).is_err());
+    for id in [
+        &wide,
+        &tenure.channel_id,
+        &dm,
+        &foreign,
+        &ChannelId("unknown".into()),
+        &ChannelId("#team".into()),
+    ] {
+        let error = agent_result(&registry, &second, join(id)).unwrap_err();
+        assert_eq!(error.to_string(), "channel unavailable");
+    }
 
     let ChannelResponse::Changes {
         changes,
@@ -1744,4 +1846,271 @@ fn default_desk_agent_posts_wake_only_the_coordinator_without_a_mention() {
             }
         }
     }
+}
+
+#[test]
+fn channel_join_adds_only_the_approved_session() {
+    let root = private_root();
+    let (registry, _server, first, second) = open_channel_pair(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let private = private_channel(&registry, "private", &[&first]);
+    let member = binding(&first).participant_id;
+    let (client, _stream) = registry.test_role_client();
+    let (other, _other_stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let receiver = receiver(&registry, &second);
+    let uses = [
+        history(&private),
+        ChannelRequest::ListMembers {
+            channel_id: private.clone(),
+            after: None,
+            limit: 8,
+        },
+        post(&private, "hello", PostIntent::Note),
+    ];
+    let refused_everywhere = || {
+        uses.iter()
+            .all(|request| agent_channel(&registry, &second, request.clone()).is_err())
+    };
+    assert!(refused_everywhere());
+
+    let request = AgentRequest::ChannelJoin {
+        channel_id: private.clone(),
+        reason: Some("to follow the release".into()),
+    };
+    let receipt = agent(&registry, &second, request.clone());
+    let mut prompts = join_prompts(&registry, &client);
+    let prompt = prompts.pop().unwrap();
+    assert!(prompts.is_empty());
+    assert_eq!(
+        receipt,
+        json!({
+            "request_id": prompt.id,
+            "state": "pending",
+            "expires_at_ms": prompt.expires_at_ms,
+            "channel_id": private,
+        })
+    );
+    assert_eq!(prompt.requester, binding(&second));
+    assert_eq!(prompt.channel_name, "private");
+    assert_eq!(prompt.reason.as_deref(), Some("to follow the release"));
+    assert_eq!(agent(&registry, &second, request.clone()), receipt);
+    assert_eq!(
+        join_prompts(&registry, &client),
+        std::slice::from_ref(&prompt)
+    );
+
+    assert!(user(&registry, &other, answer(&prompt, true)).is_err());
+    let stale = JoinApproval {
+        decision_generation: prompt.decision_generation + 1,
+        ..prompt.clone()
+    };
+    assert!(user(&registry, &client, answer(&stale, true)).is_err());
+    assert_eq!(
+        explicit_members(&registry, &private),
+        std::slice::from_ref(&member)
+    );
+    assert!(refused_everywhere());
+
+    assert_eq!(
+        user(&registry, &client, answer(&prompt, true)).unwrap(),
+        RoleResponse::Updated { grant: None }
+    );
+    for request in uses {
+        agent_channel(&registry, &second, request).unwrap();
+    }
+    let mut expected = [member, binding(&second).participant_id];
+    expected.sort_unstable();
+    assert_eq!(explicit_members(&registry, &private), expected);
+    assert_eq!(
+        take_join_wake(&registry, &second, &receiver),
+        json!({"workspace_id": workspace, "channel_id": private, "change": "joined"})
+    );
+    assert_eq!(
+        agent(&registry, &second, request),
+        json!({"state": "member", "channel_id": private})
+    );
+    assert!(join_prompts(&registry, &client).is_empty());
+}
+
+#[test]
+fn channel_join_refusal_stands_for_the_session() {
+    let root = private_root();
+    let (registry, _server, _first, second) = open_channel_pair(root.path());
+    let private = private_channel(&registry, "private", &[]);
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let receiver = receiver(&registry, &second);
+    let mut receipt = agent(&registry, &second, join(&private));
+    let prompt = join_prompts(&registry, &client).pop().unwrap();
+    user(&registry, &client, answer(&prompt, false)).unwrap();
+    assert_eq!(
+        take_join_wake(&registry, &second, &receiver)["change"],
+        "refused"
+    );
+    receipt["state"] = "denied".into();
+    assert_eq!(agent(&registry, &second, join(&private)), receipt);
+    registry.role_launches_changed();
+    registry.maintain_roles_at(Instant::now() + Duration::from_millis(APPROVAL_TIMEOUT_MS));
+    assert_eq!(agent(&registry, &second, join(&private)), receipt);
+    assert!(join_prompts(&registry, &client).is_empty());
+
+    invite(&registry, &private, &second);
+    assert_eq!(agent(&registry, &second, join(&private))["state"], "member");
+    assert!(subscribe(&registry, &second, &receiver).is_null());
+
+    let rebound = switch_conversation(&registry, &second);
+    let renewed = agent(&registry, &rebound, join(&private));
+    assert_eq!(renewed["state"], "pending");
+    assert_ne!(renewed["request_id"], receipt["request_id"]);
+    let prompts = join_prompts(&registry, &client);
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].requester, binding(&rebound));
+}
+
+#[test]
+fn inviting_a_waiting_session_settles_its_request() {
+    let root = private_root();
+    let (registry, _server, _first, second) = open_channel_pair(root.path());
+    let timeout = Duration::from_millis(APPROVAL_TIMEOUT_MS);
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let receiver = receiver(&registry, &second);
+    let invited = private_channel(&registry, "invited", &[]);
+    agent(&registry, &second, join(&invited));
+    let prompt = join_prompts(&registry, &client).pop().unwrap();
+    invite(&registry, &invited, &second);
+    assert!(join_prompts(&registry, &client).is_empty());
+    assert!(user(&registry, &client, answer(&prompt, false)).is_err());
+    assert_eq!(
+        take_join_wake(&registry, &second, &receiver)["change"],
+        "joined"
+    );
+
+    let racing = private_channel(&registry, "racing", &[]);
+    let expired = agent(&registry, &second, join(&racing));
+    registry.maintain_roles_at(Instant::now() + timeout);
+    assert!(join_prompts(&registry, &client).is_empty());
+    assert!(subscribe(&registry, &second, &receiver).is_null());
+    let renewed = agent(&registry, &second, join(&racing));
+    assert_eq!(renewed["state"], "pending");
+    assert_ne!(renewed["request_id"], expired["request_id"]);
+    assert_eq!(join_prompts(&registry, &client).len(), 1);
+
+    let sent = Instant::now();
+    registry.maintain_roles_at(sent + timeout);
+    assert!(join_prompts(&registry, &client).is_empty());
+    registry.settle_join_request(&racing, &binding(&second), sent + timeout);
+    assert!(subscribe(&registry, &second, &receiver).is_null());
+    registry.settle_join_request(&racing, &binding(&second), sent);
+    assert_eq!(
+        take_join_wake(&registry, &second, &receiver)["change"],
+        "joined"
+    );
+}
+
+#[test]
+fn join_and_role_requests_do_not_crowd_each_other() {
+    let root = private_root();
+    let (registry, _server, _first, second) = open_channel_pair(root.path());
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    let channels: Vec<_> = (0..5)
+        .map(|n| private_channel(&registry, &format!("private {n}"), &[]))
+        .collect();
+    for channel in &channels[..4] {
+        agent(&registry, &second, join(channel));
+    }
+    let error = agent_result(&registry, &second, join(&channels[4])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "this session already has 4 open join requests; wait for the user's answers"
+    );
+    let role = agent(&registry, &second, AgentRequest::RoleRequest { role: ROLE });
+    assert_eq!(role["state"], "pending");
+    assert_eq!(status(&registry, &second)["request"], role);
+
+    let joins = join_prompts(&registry, &client);
+    assert_eq!(joins.len(), 4);
+    let mut roles = snapshot(&registry, &client).1;
+    let prompt = roles.pop().unwrap();
+    assert!(roles.is_empty());
+    grant(user(&registry, &client, approval(&prompt, true)).unwrap());
+    assert_eq!(join_prompts(&registry, &client), joins);
+    let request = &status(&registry, &second)["request"];
+    assert_eq!(request["request_id"], role["request_id"]);
+    assert_eq!(request["state"], "approved");
+}
+
+#[test]
+fn session_changes_drop_join_requests_and_queued_wakes() {
+    let root = private_root();
+    let (registry, _server, first, second) = open_channel_pair(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let private = private_channel(&registry, "private", &[]);
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+
+    agent(&registry, &second, join(&private));
+    let prompt = join_prompts(&registry, &client).pop().unwrap();
+    user(&registry, &client, answer(&prompt, true)).unwrap();
+    grant(user(&registry, &client, set(&workspace, Some(&second))).unwrap());
+    let rebound = switch_conversation(&registry, &second);
+    let receiver = receiver(&registry, &rebound);
+    let wake = subscribe(&registry, &rebound, &receiver);
+    assert_eq!(wake["role_wake"]["change"], "granted");
+    settle_wake(&registry, &rebound, &receiver, &wake);
+    assert!(subscribe(&registry, &rebound, &receiver).is_null());
+
+    agent(&registry, &first, join(&private));
+    let prompt = join_prompts(&registry, &client).pop().unwrap();
+    let members = explicit_members(&registry, &private);
+    send(
+        &registry,
+        Operation::PaneTerminate {
+            pane_id: first.grant.pane_id,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !join_prompts(&registry, &client).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "an exited launch kept its join prompt"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(user(&registry, &client, answer(&prompt, true)).is_err());
+    assert_eq!(explicit_members(&registry, &private), members);
+}
+
+#[test]
+fn failed_join_keeps_the_request_open() {
+    let root = private_root();
+    let (registry, _server, _first, second) = open_channel_pair(root.path());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let private = private_channel(&registry, "private", &[]);
+    let (client, _stream) = registry.test_role_client();
+    activity(&registry, &client, true);
+    agent(&registry, &second, join(&private));
+    let prompt = join_prompts(&registry, &client).pop().unwrap();
+    rusqlite::Connection::open(root.path().join("state/channels.sqlite3"))
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?3)
+             INSERT INTO members SELECT ?1,'filler-'||i,?2 FROM n",
+            rusqlite::params![
+                private.as_ref(),
+                workspace,
+                bkpr_protocol::channels::MAX_MEMBERS
+            ],
+        )
+        .unwrap();
+
+    let error = user(&registry, &client, answer(&prompt, true)).unwrap_err();
+    assert_eq!(error.to_string(), "channel member limit reached");
+    let restored = join_prompts(&registry, &client).pop().unwrap();
+    assert_eq!(restored.id, prompt.id);
+    assert_eq!(restored.expires_at_ms, prompt.expires_at_ms);
+    user(&registry, &client, answer(&restored, false)).unwrap();
+    assert_eq!(agent(&registry, &second, join(&private))["state"], "denied");
 }

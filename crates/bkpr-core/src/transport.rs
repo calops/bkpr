@@ -291,6 +291,9 @@ fn diagnostic_operation(operation: &Operation) -> Option<DiagnosticOperation> {
             AgentRequest::ChannelAck { channel_id, .. } => {
                 ("channel.ack", Some(channel_id.as_ref()), "success")
             }
+            AgentRequest::ChannelJoin { channel_id, .. } => {
+                ("channel.join", Some(channel_id.as_ref()), "success")
+            }
             AgentRequest::ReceiverRegister { .. } => {
                 ("agent.receiver", Some(launch_id.as_str()), "success")
             }
