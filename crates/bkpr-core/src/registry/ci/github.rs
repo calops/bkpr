@@ -2,7 +2,7 @@
 //! Provider query/parsing retained from pre-native-rewrite e9ee402, using gh for
 //! maintained active-account authentication and scraper for canonical HTML links.
 use super::super::transitions::{
-    CheckEvidence, Conclusion, Evidence, JobResult, Outcome, RequestEvidence, Tracks,
+    CheckEvidence, Conclusion, Evidence, JobResult, Outcome, RequestEvidence, Runs, Tracks,
 };
 use super::{BatchResponse, CiSource, FetchError, RetryPolicy, empty, same_target};
 use bkpr_protocol::{
@@ -352,17 +352,28 @@ fn job_result(node: &Value) -> Option<JobResult> {
     }
 }
 
-/// Whether every workflow that started something has finished.
+/// Whether a workflow that started something is still going.
 ///
 /// A job that needs another has no check until that one ends, so finished checks alone
 /// don't show it. Installed apps that never report leave a queued suite without runs.
-fn runs_finished(suites: &Value) -> bool {
-    suites["pageInfo"]["hasNextPage"] == false
-        && suites["nodes"].as_array().is_some_and(|nodes| {
-            nodes.iter().all(|suite| {
-                suite["status"] == "COMPLETED" || suite["checkRuns"]["totalCount"] == 0
-            })
-        })
+fn runs(suites: &Value) -> Runs {
+    let Some(nodes) = suites["nodes"].as_array() else {
+        return Runs::Unknown;
+    };
+    let mut known = suites["pageInfo"]["hasNextPage"] == false;
+    for suite in nodes {
+        match (
+            suite["status"].as_str(),
+            suite["checkRuns"]["totalCount"].as_u64(),
+        ) {
+            (Some("COMPLETED"), _) | (_, Some(0)) => {}
+            (Some("REQUESTED" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "PENDING"), Some(_)) => {
+                return Runs::Active;
+            }
+            _ => known = false,
+        }
+    }
+    if known { Runs::Finished } else { Runs::Unknown }
 }
 
 /// How a finished check counts in the summary of its commit, or nothing while it can
@@ -406,7 +417,7 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                 closed_at: text(request, "closedAt"),
             })
         })(),
-        runs_finished: runs_finished(&commit["checkSuites"]),
+        runs: runs(&commit["checkSuites"]),
         checks: snapshot
             .into_iter()
             .flat_map(|snapshot| {
@@ -813,6 +824,36 @@ fn epoch(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_run_data_shows_whether_a_commit_is_settled() {
+        let suite =
+            |status: &str, runs: u64| json!({"status":status,"checkRuns":{"totalCount":runs}});
+        let reply =
+            |nodes: Value, more: bool| json!({"nodes":nodes,"pageInfo":{"hasNextPage":more}});
+        let done = || suite("COMPLETED", 3);
+        for (suites, expected) in [
+            (
+                reply(json!([done(), suite("QUEUED", 0)]), false),
+                Runs::Finished,
+            ),
+            (
+                reply(json!([done(), suite("IN_PROGRESS", 1)]), false),
+                Runs::Active,
+            ),
+            (reply(json!([suite("WAITING", 1)]), true), Runs::Active),
+            (reply(json!([done()]), true), Runs::Unknown),
+            (
+                reply(json!([done(), {"status":"IN_PROGRESS"}]), false),
+                Runs::Unknown,
+            ),
+            (reply(json!([null]), false), Runs::Unknown),
+            (json!({"nodes":[done()]}), Runs::Unknown),
+            (Value::Null, Runs::Unknown),
+        ] {
+            assert_eq!(runs(&suites), expected, "{suites}");
+        }
+    }
 
     fn matching_request(source: &CiSource, nodes: &[Value]) -> Option<ChangeRequest> {
         super::matching_request(source, nodes, &source.sha)

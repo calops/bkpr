@@ -143,13 +143,22 @@ pub(super) struct CheckEvidence {
     pub(super) conclusion: Option<Conclusion>,
 }
 
+/// Whether the workflows on a commit can still add checks, as far as the provider tells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Runs {
+    /// Missing or partial data that shows neither.
+    #[default]
+    Unknown,
+    Active,
+    Finished,
+}
+
 /// Provider facts used only to recognize transitions, never published as metadata.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Evidence {
     pub(super) request: Option<RequestEvidence>,
     pub(super) checks: Vec<CheckEvidence>,
-    /// No workflow can still add a check, as far as the provider tells.
-    pub(super) runs_finished: bool,
+    pub(super) runs: Runs,
 }
 
 /// Every check of a commit, all of them finished.
@@ -162,7 +171,11 @@ struct Summary {
 impl Evidence {
     /// Nothing unless the provider returned every check and none can still change.
     fn summary(&self, commit: &ObservedCommit) -> Option<Summary> {
-        if commit.missing || commit.truncated || !self.runs_finished || self.checks.is_empty() {
+        if commit.missing
+            || commit.truncated
+            || self.runs != Runs::Finished
+            || self.checks.is_empty()
+        {
             return None;
         }
         let mut counts = BTreeMap::new();

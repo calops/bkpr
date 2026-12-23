@@ -7,7 +7,7 @@ mod transitions;
 use super::*;
 use bkpr_protocol::{CiRefreshTarget, CiSnapshot, ProjectState};
 use crossbeam_channel::Receiver;
-use monitor::{CiSource, Monitor};
+use monitor::{CiSource, Monitor, Schedule};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
     sync::{
@@ -35,7 +35,7 @@ struct Binding {
     live: bool,
     projected_metadata: Option<u64>,
     published_snapshot: Option<CiSnapshot>,
-    published_schedule: Option<(Option<Instant>, bool)>,
+    published_schedule: Option<Schedule>,
 }
 struct Worker {
     registry: Weak<Inner>,

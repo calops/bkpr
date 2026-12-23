@@ -1294,8 +1294,10 @@ CI runs independently of local Git refresh, input and rendering. Exact canonical
 CWD/source identities share discovery and cache entries across panes; different
 CWD/auth contexts remain separate. Requests are bounded and spaced at least two
 seconds apart, with unfinished results refreshed every 60 seconds and
-authentication/rate-limit backoff. Completed results stay idle until source,
-push, auth-context or explicit refresh invalidation. Ordinary worktree edits do
+authentication/rate-limit backoff. If GitHub still reports a run in progress on the
+commit, finished results keep refreshing too, for at most 30 minutes without a change.
+Completed results stay idle until source, push, auth-context or explicit refresh
+invalidation. Ordinary worktree edits do
 not re-query CI; auth configuration uses filesystem watches, not idle polling.
 
 Retained authentication/rate-limit history has an independent 1 MiB memory
@@ -1333,9 +1335,12 @@ reported as a result.
 `ci.finished` needs a complete answer from GitHub: every check returned and finished, and
 no workflow run still in progress. It is not posted for a commit with more than 100
 checks or while a job waits for approval. If a workflow starts later, its checks finish
-as a new set with its own event. The 60-second refresh stops when every returned check
-has finished, so if that happens just before a dependent job appears, the event waits for
-the next push or refresh.
+as a new set with its own event.
+
+A job that depends on another isn't listed until that one ends. So the 60-second refresh
+continues after every listed check has finished, as long as GitHub reports a run in
+progress on that commit. It stops when the runs end, or after 30 minutes without any
+change to the checks. A push or a manual refresh starts it again.
 
 A pull request or CI event wakes only live agents in that workspace whose pane shows a checkout
 currently tied to the same repository and pull request number, in any branch, clone
@@ -1355,8 +1360,8 @@ members, events wake only matching members. Workspaces that already had an `#eve
 channel keep it with its members and settings. This includes one stored as `events`,
 which is displayed the same way; if both exist, events go to the one named `#events`.
 
-Events follow the existing refreshes and add no polling. Once every check has
-completed, a later merge or rerun is not seen until a push, source change, auth
+Events follow the CI refresh and add no polling of their own. Once every check and run
+has completed, a later merge or rerun is not seen until a push, source change, auth
 change or manual refresh. The first observation after a daemon start or auth change
 is a silent baseline, so changes made in between are not reported. An event that
 could not be saved, whose wakes do not all fit in the wake queue, or whose workspace
