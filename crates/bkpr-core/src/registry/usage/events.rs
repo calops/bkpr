@@ -201,6 +201,18 @@ pub(in crate::registry) struct Notice {
     pub(in crate::registry) held: bool,
 }
 
+/// What happens when the scheduled end of a period passes without a confirmation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timer {
+    /// Nothing: there's no usable end, or it had passed when it was first seen.
+    Off,
+    Armed,
+    /// Nothing while the provider's current schedule can't apply. Armed again when it can.
+    Withdrawn,
+    /// Nothing more: its advisory was taken.
+    Reported,
+}
+
 struct Window {
     label: String,
     duration_ms: Option<u64>,
@@ -212,8 +224,7 @@ struct Window {
     peak: f64,
     /// Scheduled end of the period that the amount belongs to.
     ends_at_ms: Option<u64>,
-    /// Scheduled end that is still to be reported if nothing confirms it.
-    due_at_ms: Option<u64>,
+    timer: Timer,
     /// Identifies this schedule, so that an advisory for a replaced one can be dropped.
     advisory: u64,
 }
@@ -289,7 +300,7 @@ impl Window {
             fraction: sample.fraction,
             peak: sample.fraction,
             ends_at_ms: None,
-            due_at_ms: None,
+            timer: Timer::Off,
             advisory: 0,
         };
         if let Some(end) = sample.window.resets_at_ms
@@ -307,10 +318,12 @@ impl Window {
             .is_some_and(|old| old.abs_diff(end) <= RESET_JITTER_MS);
         self.ends_at_ms = Some(end);
         if same {
-            self.due_at_ms = self.due_at_ms.map(|_| end);
+            if self.timer == Timer::Withdrawn {
+                self.timer = Timer::Armed;
+            }
         } else {
-            let armed = self.due_at_ms.is_some() || end > now_ms;
-            self.due_at_ms = armed.then_some(end);
+            let armed = matches!(self.timer, Timer::Armed | Timer::Withdrawn) || end > now_ms;
+            self.timer = if armed { Timer::Armed } else { Timer::Off };
             *advisories += 1;
             self.advisory = *advisories;
         }
@@ -329,8 +342,25 @@ impl Window {
     /// The provider replaced the schedule by one that this period can't have. Its known end
     /// stays to recognize the reset, but isn't due anymore unless it has passed.
     fn withdraw(&mut self, now_ms: u64) {
-        if self.ends_at_ms.is_some_and(|old| now_ms < old) {
-            self.due_at_ms = None;
+        if self.timer == Timer::Armed && self.ends_at_ms.is_some_and(|old| now_ms < old) {
+            self.timer = Timer::Withdrawn;
+        }
+    }
+
+    /// Adopt a length that comes later than the amount. It can show that the known end
+    /// never fitted that amount, which also outdates an advisory for it.
+    fn learn_duration(&mut self, duration_ms: Option<u64>, advisories: &mut u64) {
+        if self.duration_ms.is_some() || duration_ms.is_none() {
+            return;
+        }
+        self.duration_ms = duration_ms;
+        let latest = self.sampled_at_ms.saturating_add(CLOCK_SLACK_MS);
+        let start = self.ends_at_ms.and_then(|end| self.start(end));
+        if start.is_some_and(|start| start > latest) {
+            self.ends_at_ms = None;
+            self.timer = Timer::Off;
+            *advisories += 1;
+            self.advisory = *advisories;
         }
     }
 
@@ -405,16 +435,16 @@ impl Account {
             };
             let schedule = sample.window.resets_at_ms;
             let now_ms = sample.received_at_ms;
+            let duration_ms = sample.duration_ms();
             if sample.at_ms <= window.sampled_at_ms {
-                if sample.at_ms == window.sampled_at_ms
-                    && sample.launch_id == window.launch_id
-                    && let Some(end) = schedule
-                {
-                    window.reschedule(end, sample, advisories);
+                if sample.at_ms == window.sampled_at_ms && sample.launch_id == window.launch_id {
+                    window.learn_duration(duration_ms, advisories);
+                    if let Some(end) = schedule {
+                        window.reschedule(end, sample, advisories);
+                    }
                 }
                 continue;
             }
-            let duration_ms = sample.duration_ms();
             if duration_ms.is_some()
                 && window.duration_ms.is_some()
                 && duration_ms != window.duration_ms
@@ -423,16 +453,7 @@ impl Account {
                 *window = Window::baseline(sample, advisories);
                 continue;
             }
-            if window.duration_ms.is_none() && duration_ms.is_some() {
-                window.duration_ms = duration_ms;
-                // The length can show that the known end never fitted the last amount.
-                let latest = window.sampled_at_ms.saturating_add(CLOCK_SLACK_MS);
-                let start = window.ends_at_ms.and_then(|end| window.start(end));
-                if start.is_some_and(|start| start > latest) {
-                    window.ends_at_ms = None;
-                    window.due_at_ms = None;
-                }
-            }
+            window.learn_duration(duration_ms, advisories);
             let label = escape(&sample.window.label);
             let used = percent(sample.fraction);
             let mut before = level(window.peak);
@@ -448,7 +469,7 @@ impl Account {
                 before = None;
                 window.peak = sample.fraction;
                 window.ends_at_ms = None;
-                window.due_at_ms = None;
+                window.timer = Timer::Off;
             } else if window.ends_at_ms.is_none() && window.began_since(sample) {
                 // The old period had no known end, so this isn't a confirmed reset.
                 before = level(sample.fraction);
@@ -624,8 +645,9 @@ impl Tracker {
             for (key, window) in &mut account.windows {
                 if notices.len() + due.len() < MAX_PENDING
                     && window.reports_at().is_some_and(|at| at <= now_ms)
-                    && let Some(end) = window.due_at_ms.take()
+                    && let Some(end) = window.ends_at_ms
                 {
+                    window.timer = Timer::Reported;
                     let at = instant(end).map_or_else(String::new, |at| format!(" at {at}"));
                     let change = Change {
                         kind: EVENT_USAGE_RESET_DUE,
@@ -757,8 +779,8 @@ impl Tracker {
 impl Window {
     /// When its scheduled end is reported, if the period had any use.
     fn reports_at(&self) -> Option<u64> {
-        self.due_at_ms
-            .filter(|_| self.peak > 0.0)?
+        self.ends_at_ms
+            .filter(|_| self.timer == Timer::Armed && self.peak > 0.0)?
             .checked_add(RESET_GRACE_MS)
     }
 }

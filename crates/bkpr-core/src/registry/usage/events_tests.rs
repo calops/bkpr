@@ -742,6 +742,12 @@ fn an_impossible_deadline_does_not_hide_the_real_reset() {
     assert_eq!(feed.at(T0 + MINUTE, 0.4, late), []);
     assert_eq!(feed.0.next_due_ms(), None);
     assert_eq!(feed.at(T0 + 2 * MINUTE, 0.4, Some(RESET)), []);
+    assert_eq!(feed.0.next_due_ms(), Some(RESET + RESET_GRACE_MS));
+    // Once it was reported, the same end doesn't come back.
+    assert_eq!(feed.0.take(RESET + RESET_GRACE_MS).len(), 1);
+    assert_eq!(feed.at(RESET + 2 * MINUTE, 0.4, Some(RESET + 6 * HOUR)), []);
+    assert_eq!(feed.at(RESET + 3 * MINUTE, 0.4, Some(RESET)), []);
+    assert_eq!(feed.0.next_due_ms(), None);
 
     // A first reading isn't tied to one either, nor is one whose length comes later.
     let mut feed = self::feed();
@@ -798,4 +804,46 @@ fn held_notices_keep_their_places_while_readings_arrive() {
     let taken = tracker.take(u64::MAX);
     assert_eq!(taken.len(), MAX_PENDING);
     assert_eq!(who(taken.last().unwrap()), Who::Due);
+}
+
+#[test]
+fn a_length_that_comes_without_a_new_amount_corrects_the_schedule() {
+    let sampled = T0 + MINUTE;
+    let impossible = sampled + 6 * HOUR;
+    let send = |feed: &mut Feed, received, reset, duration| {
+        let windows = vec![window("codex:primary", 0.96, reset, duration)];
+        let mut source = report(HarnessKind::Codex, Some("account"), None, sampled, windows);
+        source.observed_at_ms = received;
+        summary(observe(&mut feed.0, &source))
+    };
+    // The length alone, the same end again, and a possible one.
+    for (reset, due) in [
+        (None, None),
+        (Some(impossible), None),
+        (Some(RESET), Some(RESET + RESET_GRACE_MS)),
+    ] {
+        let mut feed = feed();
+        send(&mut feed, sampled, Some(impossible), None);
+        assert_eq!(feed.0.next_due_ms(), Some(impossible + RESET_GRACE_MS));
+        assert_eq!(send(&mut feed, sampled + 1, reset, Some(18_000)), []);
+        assert_eq!(feed.0.next_due_ms(), due);
+        // The amount wasn't renewed, and its levels were already reached.
+        assert_eq!(feed.at(sampled + MINUTE, 0.97, Some(RESET)), []);
+    }
+
+    // An advisory that was already taken is outdated too.
+    let mut feed = feed();
+    send(&mut feed, sampled, Some(impossible), None);
+    let due = feed.0.take(impossible + RESET_GRACE_MS);
+    let Audience::Due(advisory) = due[0].audience else {
+        panic!("{due:?}");
+    };
+    assert!(feed.0.is_current(advisory));
+    let received = impossible + 2 * MINUTE;
+    assert_eq!(
+        send(&mut feed, received, Some(impossible), Some(18_000)),
+        []
+    );
+    assert!(!feed.0.is_current(advisory));
+    assert_eq!(feed.0.next_due_ms(), None);
 }
