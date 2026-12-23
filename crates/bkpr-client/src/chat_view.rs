@@ -2091,6 +2091,11 @@ impl Chat {
                 );
             }
             let (start, end) = row.selected_columns(index, lo, hi);
+            if index != lo.row {
+                let prefix = text.copy_quote_prefix().as_bytes();
+                check_copy_size(result.len() + prefix.len(), limit)?;
+                result.extend_from_slice(prefix);
+            }
             let join_spaces = text.join_spaces;
             for (left, right, glyph) in row_glyphs(text, row.x) {
                 if right > end {
@@ -3958,14 +3963,16 @@ fn paint_history(
             let Some(y) = relative(line + offset) else {
                 continue;
             };
-            let mut col = x;
             let wrapped = entry
                 .document
                 .row(&entry.layout, offset)
                 .expect("visible row");
             let prefix = wrapped.continuation_prefix as u16;
             let copyable = !wrapped.code_header;
-            wrapped.paint_background(&mut paint.surface.frame, theme, row(x, y, width));
+            let text_x = wrapped
+                .paint_background(&mut paint.surface.frame, theme, row(x, y, width))
+                .x;
+            let mut col = text_x;
             for run in wrapped.runs() {
                 if let Some(slot) = run.source.as_ref().and_then(|source| {
                     let span = entry.message.attachment_spans.iter().find(|span| {
@@ -4013,7 +4020,7 @@ fn paint_history(
                     sequence,
                     offset,
                     y,
-                    x,
+                    x: text_x,
                     prefix,
                     end: col,
                 });
@@ -7644,6 +7651,77 @@ mod tests {
         frontend.paint(&mut chat);
         assert!(chat.paint.start < anchored);
         assert_eq!(frontend.inlays.placements, placements);
+    }
+
+    #[test]
+    fn quote_rails_are_not_selectable_and_copy_preserves_logical_rows() {
+        let paragraph = "Keep the words together after wrapping the quote in a narrow pane.";
+        let mut message = attachment_post(1, &[]).message;
+        message.text = format!("Before\n\n> {paragraph}\n>\n> > Nested.\n\nAfter");
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        let screen = Size {
+            cols: 56,
+            rows: 36,
+            ..size()
+        };
+        paint_thread(&mut chat, screen, &Theme::default());
+        let outer = chat.paint.outer;
+        let (body, _) = history_body(chat.paint.history);
+        let first = *chat.paint.rows.first().unwrap();
+        let last = *chat.paint.rows.last().unwrap();
+        let frame = &chat.paint.surface.frame;
+        let quoted = chat
+            .paint
+            .rows
+            .iter()
+            .find(|r| frame.rows[usize::from(r.y)].cells[usize::from(body.x)].text == "▎")
+            .unwrap()
+            .y;
+        assert!(!chat.begin_history_selection(outer, screen, outer.x + body.x, outer.y + quoted));
+        assert!(chat.begin_history_selection(outer, screen, outer.x + first.x, outer.y + first.y));
+        assert!(chat.drag_history_selection(
+            outer,
+            screen,
+            outer.x + last.end - 1,
+            outer.y + last.y,
+            true
+        ));
+        chat.request_history_copy();
+        assert_eq!(
+            chat.take_history_copy(4096).unwrap().unwrap(),
+            format!("Before\n\n> {paragraph}\n\n> Nested.\n\nAfter").as_bytes(),
+        );
+    }
+
+    #[test]
+    fn copying_nested_quote_lists_keeps_their_indent_at_eight_columns() {
+        let mut message = attachment_post(1, &[]).message;
+        message.text = "Before\n\n> > - a\n> >   - b\n\nAfter".into();
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        let screen = Size {
+            cols: 12,
+            rows: 25,
+            ..size()
+        };
+        paint_thread(&mut chat, screen, &Theme::default());
+        let outer = chat.paint.outer;
+        assert_eq!(history_body(chat.paint.history).0.width, 8);
+
+        let first = *chat.paint.rows.first().unwrap();
+        let last = *chat.paint.rows.last().unwrap();
+        assert!(chat.begin_history_selection(outer, screen, outer.x + first.x, outer.y + first.y));
+        assert!(chat.drag_history_selection(
+            outer,
+            screen,
+            outer.x + last.end - 1,
+            outer.y + last.y,
+            true
+        ));
+        chat.request_history_copy();
+        assert_eq!(
+            chat.take_history_copy(4096).unwrap().unwrap(),
+            b"Before\n\n> - a\n>   - b\n\nAfter",
+        );
     }
 
     #[test]

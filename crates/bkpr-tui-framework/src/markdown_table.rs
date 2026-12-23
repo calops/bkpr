@@ -1,5 +1,5 @@
 //! Width-specific table composition over borrowed Markdown cell text.
-use super::{Document, Layout, LayoutRow, LineView, RowRange, Run, Style};
+use super::{Document, Layout, LayoutRow, LineView, QuoteLayout, RowRange, Run, Style, TextLayout};
 use pulldown_cmark::Alignment;
 use std::ops::Range;
 
@@ -73,7 +73,7 @@ impl Cell {
         let line = self.range.map(|range| LineView {
             document,
             range,
-            prefix: [""; 3],
+            prefix: [""; 2],
         });
         let generated = |text, count| {
             (0..count).map(move |_| Run {
@@ -104,20 +104,33 @@ impl Table {
         let count = self.alignments.len();
         let mut natural = vec![1; count];
         let mut widths = vec![1; count];
+        let depth = document.lines[self.lines.start].prefix.quote_depth;
+        let mut body_width = 0;
         for row in &self.rows {
             for (col, &line) in row.iter().enumerate() {
-                let text = &document.lines[line].text;
-                let width = crate::text_width(&document.text[text.clone()]);
+                let line = &document.lines[line];
+                let width = crate::text_width(&document.text[line.text.clone()]);
                 natural[col] = natural[col].max(width);
-                widths[col] = widths[col]
-                    .max(width.min(8))
-                    .max(document.atom_width(text, usize::MAX));
+                let atom = document.atom_width(&line.text, usize::MAX);
+                widths[col] = widths[col].max(width.min(8)).max(atom);
+                if depth != 0 {
+                    let fitting_atom = if atom <= columns {
+                        atom
+                    } else {
+                        document.atom_width(&line.text, columns)
+                    };
+                    let minimum = document.preserve_quoted_graphemes(line, columns, fitting_atom);
+                    widths[col] = widths[col].max(minimum);
+                    body_width = body_width.max(minimum);
+                }
             }
         }
+        let quote = QuoteLayout::fit(depth, columns.saturating_sub(body_width.max(2)));
+        let columns = columns - quote.columns();
         let separators = count * 3 + 1;
         let minimum = widths.iter().sum::<usize>();
         if separators + minimum > columns {
-            self.stacked(document, columns, layout);
+            self.stacked(document, columns, layout, quote);
             return;
         }
         let mut spare = columns - separators - minimum;
@@ -131,7 +144,7 @@ impl Table {
             widths[col] += 1;
             spare -= 1;
         }
-        self.rule(&widths, layout, "╭", "┬", "╮");
+        self.rule(&widths, layout, quote, ["╭", "┬", "╮"]);
         let mut starts = Vec::with_capacity(count);
         for (row_index, row) in self.rows.iter().enumerate() {
             starts.clear();
@@ -166,25 +179,24 @@ impl Table {
                 }
                 layout
                     .rows
-                    .push(LayoutRow::Table(begin..layout.cells.len()));
+                    .push(LayoutRow::Table(begin..layout.cells.len(), quote));
                 if !more {
                     break;
                 }
             }
             if row_index + 1 < self.rows.len() {
-                self.rule(&widths, layout, "├", "┼", "┤");
+                self.rule(&widths, layout, quote, ["├", "┼", "┤"]);
             }
         }
-        self.rule(&widths, layout, "╰", "┴", "╯");
+        self.rule(&widths, layout, quote, ["╰", "┴", "╯"]);
     }
 
     fn rule(
         &self,
         widths: &[usize],
         layout: &mut Layout,
-        left: &'static str,
-        join: &'static str,
-        right: &'static str,
+        quote: QuoteLayout,
+        [left, join, right]: [&'static str; 3],
     ) {
         let begin = layout.cells.len();
         for (col, &width) in widths.iter().enumerate() {
@@ -199,11 +211,21 @@ impl Table {
         }
         layout
             .rows
-            .push(LayoutRow::Table(begin..layout.cells.len()));
+            .push(LayoutRow::Table(begin..layout.cells.len(), quote));
     }
 
-    fn stacked(&self, document: &Document, columns: usize, layout: &mut Layout) {
+    fn stacked(
+        &self,
+        document: &Document,
+        columns: usize,
+        layout: &mut Layout,
+        quote: QuoteLayout,
+    ) {
         let header = &self.rows[0];
+        let prefix = TextLayout {
+            quote,
+            ..TextLayout::default()
+        };
         let labels: Vec<_> = header
             .iter()
             .map(|&line| {
@@ -216,18 +238,20 @@ impl Table {
         if self.rows.len() == 1 || labels.iter().any(|&(_, long)| long) {
             for &label in header {
                 document.reflow_line(label, columns, |range| {
-                    layout.rows.push(LayoutRow::Text(range))
+                    layout.rows.push(LayoutRow::Text(range, prefix))
                 });
             }
-            layout
-                .rows
-                .push(LayoutRow::Table(layout.cells.len()..layout.cells.len()));
+            layout.rows.push(LayoutRow::Table(
+                layout.cells.len()..layout.cells.len(),
+                quote,
+            ));
         }
         for (row_index, row) in self.rows.iter().skip(1).enumerate() {
             if row_index != 0 {
-                layout
-                    .rows
-                    .push(LayoutRow::Table(layout.cells.len()..layout.cells.len()));
+                layout.rows.push(LayoutRow::Table(
+                    layout.cells.len()..layout.cells.len(),
+                    quote,
+                ));
             }
             for (&(label, long), &value) in labels.iter().zip(row) {
                 if long {
@@ -247,16 +271,16 @@ impl Table {
                     });
                     layout
                         .rows
-                        .push(LayoutRow::Table(start..layout.cells.len()));
+                        .push(LayoutRow::Table(start..layout.cells.len(), quote));
                 } else {
                     document.reflow_line(label, columns, |range| {
-                        layout.rows.push(LayoutRow::Text(range))
+                        layout.rows.push(LayoutRow::Text(range, prefix))
                     });
                 }
-                let indent = (usize::from(columns >= 4) * 2).min(
-                    columns
-                        .saturating_sub(document.atom_width(&document.lines[value].text, columns)),
-                );
+                let line = &document.lines[value];
+                let atom = document.atom_width(&line.text, columns);
+                let minimum = document.preserve_quoted_graphemes(line, columns, atom);
+                let indent = (usize::from(columns >= 4) * 2).min(columns - minimum);
                 document.reflow_line(value, columns - indent, |range| {
                     let start = layout.cells.len();
                     layout.cells.push(Cell {
@@ -265,7 +289,7 @@ impl Table {
                     });
                     layout
                         .rows
-                        .push(LayoutRow::Table(start..layout.cells.len()));
+                        .push(LayoutRow::Table(start..layout.cells.len(), quote));
                 });
             }
         }
@@ -275,6 +299,57 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stacked_quote_table_keeps_a_representable_wide_value() {
+        let glyph = "क्क्क";
+        let source = format!("> > | Name | State |\n> > | --- | --- |\n> > | {glyph} | ready |");
+        let doc = Document::parse(&source);
+        let start = source.find(glyph).unwrap();
+        for columns in [5, 7] {
+            let rows = doc.wrap(columns);
+            assert!(
+                rows.iter()
+                    .flat_map(|row| &row.runs)
+                    .any(|run| run.source == Some(start..start + glyph.len()) && run.text == glyph),
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .flat_map(|row| &row.runs)
+                    .any(|run| run.text == "�")
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_tables_share_the_gutter_without_splitting_an_attachment_caption() {
+        let source = "> | Image | Note |\n> | --- | --- |\n> | [Image 1] | ready |\n";
+        let start = source.find("[Image 1]").unwrap();
+        let caption = start..start + "[Image 1]".len();
+        let doc = Document::parse_highlighted_with_atoms(source, std::slice::from_ref(&caption));
+        for (columns, gutter) in [(9, 0), (12, 2), (36, 2)] {
+            let rows = doc.wrap(columns);
+            assert!(rows.iter().all(|row| {
+                row.quote_columns == gutter
+                    && row.quote_columns
+                        + row
+                            .runs
+                            .iter()
+                            .map(|run| crate::text_width(run.text))
+                            .sum::<usize>()
+                        <= columns
+            }));
+            assert_eq!(
+                rows.iter()
+                    .flat_map(|row| &row.runs)
+                    .find(|run| run.source.as_ref() == Some(&caption))
+                    .unwrap()
+                    .text,
+                "[Image 1]",
+            );
+        }
+    }
 
     #[test]
     fn table_columns_reserve_caption_width_or_stack() {
