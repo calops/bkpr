@@ -28,16 +28,18 @@ fn image_touches(p: &geometry::Projection, strip: Rect, size: Size) -> bool {
         && b.y + b.height > u32::from(strip.y) * size.cell_height
 }
 
+/// Drop the outline of a popup whose fill stands out on its own, giving its top and
+/// bottom rows back to the surfaces that `reveal` recomposes underneath.
 pub(super) fn adapt(
     canvas: &mut Frame,
     surface: &Surface<'_>,
     visible: &[Rect],
     images: &[geometry::Projection],
     host: &ColorProbe,
+    reveal: impl FnOnce(&mut Frame, &[Rect]),
 ) {
     let SurfaceContent::AdaptivePopup {
         fill: fill @ ColorSource::Rgb(_),
-        title_cols,
         attachment,
     } = surface.content
     else {
@@ -95,13 +97,37 @@ pub(super) fn adapt(
     if last_distinct.is_none() {
         return;
     }
-    for (edge, _) in edges {
-        for (x, y) in points(edge).filter(|&p| exposed(p)) {
-            if y == r.y && x > r.x && x < right - 1 && x - r.x <= title_cols {
-                continue;
-            }
-            let text = &mut canvas.rows[y as usize].cells[x as usize].text;
-            if matches!(text.as_str(), "─" | "│" | "╭" | "╮" | "╰" | "╯") {
+    // The sides already pad the text; a filled row above and below would only
+    // make the card larger than its graphical counterpart.
+    let framing: Vec<_> = visible
+        .iter()
+        .flat_map(|clip| {
+            [r.y, bottom - 1]
+                .into_iter()
+                .filter(|&y| clip.contains(clip.x, y))
+                .map(|y| Rect { y, height: 1, ..*clip })
+        })
+        .collect();
+    let cells = |row: &Rect| usize::from(row.x)..usize::from(row.x + row.width);
+    let outlined: Vec<_> = framing
+        .iter()
+        .map(|row| canvas.rows[usize::from(row.y)].cells[cells(row)].to_vec())
+        .collect();
+    reveal(canvas, &framing);
+    let distinct = framing.iter().copied().flat_map(points).all(|(x, y)| {
+        background(&canvas.rows[usize::from(y)].cells[usize::from(x)].style, host)
+            .is_some_and(|rgb| PopupRim::between(fill, ColorSource::Rgb(rgb)) == PopupRim::Fill)
+    });
+    if !distinct {
+        for (row, outline) in framing.iter().zip(outlined) {
+            canvas.rows[usize::from(row.y)].cells[cells(row)].clone_from_slice(&outline);
+        }
+        return;
+    }
+    for x in [r.x, right - 1] {
+        for y in (r.y + 1..bottom - 1).filter(|&y| exposed((x, y))) {
+            let text = &mut canvas.rows[usize::from(y)].cells[usize::from(x)].text;
+            if text == "│" {
                 text.clear();
                 text.push(' ');
             }

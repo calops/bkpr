@@ -122,9 +122,15 @@ impl ScaledGlyph {
     }
 }
 
+fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let right = (a.x + a.width).min(b.x + b.width);
+    let bottom = (a.y + a.height).min(b.y + b.height);
+    (x < right && y < bottom).then(|| Rect { x, y, width: right - x, height: bottom - y })
+}
+
 fn intersects(a: Rect, b: Rect) -> bool {
-    a.x.max(b.x) < (a.x + a.width).min(b.x + b.width)
-        && a.y.max(b.y) < (a.y + a.height).min(b.y + b.height)
+    intersection(a, b).is_some()
 }
 
 #[path = "popup_perimeter.rs"]
@@ -142,13 +148,12 @@ pub enum SurfaceContent<'a> {
     /// Opaque live pixels. Composition may retain the last complete submission
     /// while the current fit is being retiled within the shared graphics budget.
     LivePixels(crate::pixel_view::Live<'a>),
-    /// Opaque popup with a rounded outline. Omit the outline when the composed
-    /// backgrounds around its exposed edges distinguish its fill.
+    /// Opaque popup with a rounded outline. When the composed backgrounds around its
+    /// exposed edges distinguish its fill, omit the outline and show the surfaces
+    /// below through the top and bottom rows.
     AdaptivePopup {
         /// Explicit popup background; unknown colors retain the outline.
         fill: ColorSource,
-        /// Columns reserved for the title after the top-left corner.
-        title_cols: u16,
         /// Screen cells intentionally joined to the popup, excluded from comparison.
         attachment: Option<Rect>,
     },
@@ -1850,7 +1855,21 @@ impl Renderer {
             )?;
         }
         for (index, surface) in scene.surfaces.iter().enumerate() {
-            popup_perimeter::adapt(canvas, surface, &self.visible[index], &prepared.placements, host);
+            popup_perimeter::adapt(
+                canvas,
+                surface,
+                &self.visible[index],
+                &prepared.placements,
+                host,
+                |canvas, rows| {
+                    for lower in &scene.surfaces[..index] {
+                        let Some(cover) = lower.cell_rect() else { continue };
+                        let clips: Vec<_> =
+                            rows.iter().filter_map(|row| intersection(*row, cover)).collect();
+                        compose_cells(canvas, lower, &clips, host, terminal.background.surface());
+                    }
+                },
+            );
         }
         if has_live_pixels && prepared.images.len() > geometry::MAX_IMAGES {
             // Keep occluded resources warm while they fit, but never let
@@ -2808,12 +2827,18 @@ mod scene_tests {
         let fill = ColorSource::Rgb([120; 3]);
         let mut pane = blank(size);
         let mut popup = crate::UiSurface::new(card.size(size));
-        popup.paint(card.size(size), crate::window::PopupRim::Outline.rows(card.size(size), "│"), None);
+        popup.paint(card.size(size), crate::window::PopupRim::Outline.rows(card.size(size), ""), None);
         popup.frame.background = [120; 3];
+        text(&mut pane, 0, 1, "pane content", false);
+        text(&mut pane, 0, 3, "more content", false);
         let host = ColorProbe { truecolor: true, background: Some(pane.background), ..Default::default() };
         let mut renderer = Renderer::default();
         let mut terminal = terminal();
-        for (inverse, corner) in [(false, " "), (true, "╭"), (false, " ")] {
+        for (inverse, top, bottom) in [
+            (false, "pane content", "more content"),
+            (true, "pa╭─────╮ent", "mo╰─────╯ent"),
+            (false, "pane content", "more content"),
+        ] {
             let neighbor = &mut pane.rows[2].cells[9].style;
             neighbor.foreground_source = fill;
             neighbor.inverse = inverse;
@@ -2821,13 +2846,17 @@ mod scene_tests {
                 Surface { id: "pane", rect: area, frame: &pane, palette: None, content: SurfaceContent::All,
                     selection: &[], search: &[], focused: true, faint: false },
                 Surface { id: "popup", rect: card, frame: &popup.frame, palette: None,
-                    content: SurfaceContent::AdaptivePopup { fill, title_cols: 1, attachment: None },
+                    content: SurfaceContent::AdaptivePopup { fill, attachment: None },
                     selection: &[], search: &[], focused: false, faint: false },
             ] };
             renderer.render(&mut Vec::new(), &scene, &host, &mut terminal).unwrap();
-            let cells = &renderer.canvas.as_ref().unwrap().rows[1].cells;
-            assert_eq!(cells[2].text, corner);
-            assert_eq!(cells[3].text, "│");
+            let rows = &renderer.canvas.as_ref().unwrap().rows;
+            let line = |row: usize| rows[row].cells.iter().map(|cell| cell.text.as_str()).collect::<String>();
+            assert_eq!(line(1), top);
+            assert_eq!(line(3), bottom);
+            // The sides keep the fill, so the text never touches the pane.
+            assert_eq!(rows[2].cells[2].text, if inverse { "│" } else { " " });
+            assert_eq!(rows[2].cells[2].style.background, [120; 3]);
         }
     }
 

@@ -10110,7 +10110,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                                 } else {
                                     SurfaceContent::AdaptivePopup {
                                         fill: popover_theme.background(Role::Panel, false),
-                                        title_cols: crate::popover::TITLE.len() as u16,
                                         attachment: item_band,
                                     }
                                 },

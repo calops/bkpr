@@ -15,7 +15,6 @@ use bkpr_tui_framework::{
 use std::sync::Arc;
 
 pub const SURFACE_ID: &str = "ui:tooltip";
-pub(crate) const TITLE: &str = " Details ";
 
 pub struct Content {
     rows: Vec<Paragraph>,
@@ -722,22 +721,11 @@ impl Popover {
         let body_height = usize::from(inner.height).saturating_sub(usize::from(footer));
         self.max_scroll = wrapped.len().saturating_sub(body_height);
         self.scroll = self.scroll.min(self.max_scroll);
-        let mut lines = self.rim.map_or_else(Vec::new, |rim| rim.rows(local, TITLE));
+        let mut lines = self.rim.map_or_else(Vec::new, |rim| rim.rows(local, ""));
         self.roles = window::theme_spans(local).to_vec();
         self.projects.clear();
         self.buttons.clear();
         self.clear_links();
-        if local.cols >= 3 && local.rows >= 3 {
-            self.roles.push(RoleSpan {
-                rect: Rect {
-                    x: 1,
-                    y: 0,
-                    width: (TITLE.len() as u16).min(local.cols - 2),
-                    height: 1,
-                },
-                role: Role::Title,
-            });
-        }
         for (index, line) in wrapped
             .iter()
             .skip(self.scroll)
@@ -1941,7 +1929,7 @@ mod tests {
         assert!(outer.y > 3 || outer.y + outer.height <= 3);
     }
     #[test]
-    fn rim_changes_preserve_content_and_plain_title() {
+    fn rim_changes_preserve_content_and_add_no_title() {
         let registry = registry();
         let target = SidebarTarget::Pane {
             workspace: "work".into(),
@@ -1997,12 +1985,12 @@ mod tests {
                         .all(|cell| cell.text == " ")
                 );
             }
-            if rim.is_some() {
-                let title: String = top[1..10].iter().map(|cell| cell.text.as_str()).collect();
-                assert_eq!(title, " Details ");
+            let edge = if rim == Some(PopupRim::Outline) {
+                "─"
             } else {
-                assert!(top.iter().all(|cell| cell.text == " "));
-            }
+                " "
+            };
+            assert!(top[1..top.len() - 1].iter().all(|cell| cell.text == edge));
             let content = frame.rows[1..frame.rows.len() - 1]
                 .iter()
                 .map(|row| {
