@@ -19,6 +19,9 @@ const AGENT_LEVEL: f64 = 0.95;
 const RESET_GRACE_MS: u64 = 60_000;
 /// Native reset times of one period differ by less than this between samples.
 const RESET_JITTER_MS: u64 = 5 * 60_000;
+/// Provider clocks and rounding can put the start of a period slightly after its first
+/// sample.
+const CLOCK_SLACK_MS: u64 = 60_000;
 const MAX_ACCOUNTS: usize = 64;
 const MAX_WINDOWS: usize = 64;
 const MAX_PENDING: usize = 256;
@@ -194,6 +197,8 @@ pub(in crate::registry) struct Notice {
     /// Destinations besides the workspaces that use these windows now: the one that
     /// reported a level, or every one that used the account for a reset.
     pub(in crate::registry) workspaces: BTreeSet<String>,
+    /// Held for exactly these workspaces, whose event queues were full.
+    pub(in crate::registry) held: bool,
 }
 
 struct Window {
@@ -265,6 +270,11 @@ impl Sample<'_> {
     fn duration_ms(&self) -> Option<u64> {
         self.window.duration_seconds?.checked_mul(1000)
     }
+
+    /// Whether a period that starts then had started when this was measured.
+    fn reached(&self, start: u64) -> bool {
+        start <= self.at_ms.saturating_add(CLOCK_SLACK_MS)
+    }
 }
 
 impl Window {
@@ -325,7 +335,7 @@ impl Window {
         let start = self.start(end);
         if sample.at_ms >= old {
             return start.map_or(sample.fraction < self.fraction, |start| {
-                start.saturating_add(RESET_JITTER_MS) >= old
+                start.saturating_add(RESET_JITTER_MS) >= old && sample.reached(start)
             });
         }
         // It can also end early, for example when a banked reset is used.
@@ -336,9 +346,7 @@ impl Window {
     fn began_since(&self, sample: &Sample<'_>) -> bool {
         let start = sample.window.resets_at_ms.and_then(|end| self.start(end));
         sample.fraction < self.fraction
-            && start.is_some_and(|start| {
-                start > self.sampled_at_ms && start <= sample.at_ms.saturating_add(RESET_JITTER_MS)
-            })
+            && start.is_some_and(|start| start > self.sampled_at_ms && sample.reached(start))
     }
 
     /// Take a newer schedule for an amount that wasn't measured again.
@@ -605,6 +613,21 @@ impl Tracker {
         notices
     }
 
+    /// Return notices that a destination had no room for. They count against the bound, so
+    /// a queue that stays full ends up leaving baselines alone instead of losing changes.
+    /// Outdated advisories go, so at most one per window is held.
+    pub(in crate::registry) fn hold(&mut self, mut notices: Vec<Notice>) {
+        notices.retain(|notice| match notice.audience {
+            Audience::Due(advisory) => self.is_current(advisory),
+            _ => true,
+        });
+        self.pending.splice(0..0, notices);
+    }
+
+    pub(in crate::registry) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Next time [`Self::take`] has a scheduled reset to report, in Unix milliseconds.
     pub(in crate::registry) fn next_due_ms(&self) -> Option<u64> {
         self.accounts
@@ -684,6 +707,7 @@ impl Tracker {
             windows,
             workspaces,
             quota,
+            held: false,
         }
     }
 }

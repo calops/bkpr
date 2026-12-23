@@ -294,6 +294,9 @@ struct Inner {
     agent_troubles: Mutex<Vec<notification_capture::AgentTrouble>>,
     /// Acquired after captures; nothing else is locked while holding it.
     usage_events: Mutex<usage::events::Tracker>,
+    /// Runs once a batch of events has passed every wait, just before it is checked again.
+    #[cfg(test)]
+    before_event_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     ci_inputs: Mutex<BTreeMap<PathBuf, u64>>,
     ci_input_generation: std::sync::atomic::AtomicU64,
     public_handles: std::sync::atomic::AtomicUsize,
@@ -978,6 +981,8 @@ impl Registry {
                 ci_refresh: Mutex::new(Vec::new()),
                 agent_troubles: Mutex::new(Vec::new()),
                 usage_events: Mutex::new(usage::events::Tracker::default()),
+                #[cfg(test)]
+                before_event_commit: Mutex::new(None),
                 ci_inputs: Mutex::new(BTreeMap::new()),
                 ci_input_generation: std::sync::atomic::AtomicU64::new(0),
                 public_handles: std::sync::atomic::AtomicUsize::new(1),

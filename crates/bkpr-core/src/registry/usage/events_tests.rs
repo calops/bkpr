@@ -696,3 +696,29 @@ fn events_are_bounded() {
     assert!(event.text.len() <= bkpr_protocol::channels::MAX_POST_BYTES);
     assert!(event.text.ends_with("- and 56 more"));
 }
+
+/// The period ends at 15:00. A minute later the deadline moves to 21:00, so the next one
+/// would only start at 16:00.
+#[test]
+fn a_period_that_has_not_started_yet_is_not_a_reset() {
+    for used in [0.96, 0.5] {
+        let mut feed = feed();
+        feed.at(T0, 0.9, Some(RESET));
+        assert_eq!(
+            feed.at(RESET - MINUTE, 0.96, Some(RESET)),
+            reached(95, Who::Agents)
+        );
+        assert_eq!(feed.at(RESET + MINUTE, used, Some(RESET + 6 * HOUR)), []);
+        assert_eq!(
+            feed.at(RESET + 2 * MINUTE, 0.96, Some(RESET + 6 * HOUR)),
+            []
+        );
+    }
+    // Started, with as much used as before.
+    let mut feed = feed();
+    feed.at(T0, 0.96, Some(RESET));
+    assert_eq!(
+        feed.at(RESET + MINUTE, 0.96, Some(RESET + 5 * HOUR)),
+        reached(95, Who::Agents)
+    );
+}

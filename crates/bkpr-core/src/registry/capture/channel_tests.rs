@@ -4069,3 +4069,94 @@ fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {
         }),
     }
 }
+
+fn report_usage(registry: &Registry, launch: &Launch, account: &str, used: f64, sequence: u64) {
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let at = now - 600_000 + sequence;
+    let report = serde_json::from_value(json!({
+        "sequence":sequence,
+        "accounts":[{
+            "account":{"provider_id":"anthropic","provider_name":"Anthropic",
+                "account_id":account,"account_label":null,"local_id":"1"},
+            "observed_at_ms":at,
+            "observation":{"state":"available","source_at_ms":at,"windows":[{
+                "id":"anthropic:5h","label":"5 hours","unit":{"kind":"fraction"},"used":used,
+                "remaining":null,"limit":null,"resets_at_ms":now + 3_600_000,
+                "duration_seconds":18000}]}
+        }],
+        "active":[{"provider_id":"anthropic","account_id":account,"local_id":"1"}]
+    }))
+    .unwrap();
+    launch_request(
+        registry,
+        launch,
+        Operation::HarnessUsage {
+            launch_id: launch.grant.launch_id.clone(),
+            token: launch.grant.token.clone(),
+            report,
+        },
+    )
+    .unwrap();
+}
+
+/// The binding fence doesn't stop usage reports, so the choice is checked again last.
+#[test]
+fn an_agent_that_switches_account_before_the_commit_is_not_warned() {
+    let root = private_root();
+    let (registry, _server, first, second) = open_channel_pair(root.path());
+    let registry = Arc::new(registry);
+    for pane in &mut registry.inner.state.lock().unwrap().record.registry.panes {
+        pane.harness_status = Some(bkpr_protocol::ProgramStatus {
+            state: "working".into(),
+            kind: None,
+            app: None,
+            message: None,
+            id: "omp".into(),
+            title: String::new(),
+            progress: None,
+        });
+    }
+    report_usage(&registry, &first, "shared", 0.4, 1);
+    report_usage(&registry, &second, "shared", 0.4, 2);
+    let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = {
+        let (registry, switched) = (Arc::downgrade(&registry), Arc::clone(&switched));
+        let second = second.clone();
+        move || {
+            if !switched.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                report_usage(&registry.upgrade().unwrap(), &second, "other", 0.1, 4);
+            }
+        }
+    };
+    *registry.inner.before_event_commit.lock().unwrap() = Some(Arc::new(hook));
+    report_usage(&registry, &first, "shared", 0.96, 3);
+
+    let database = registry.inner.root.join("channels.sqlite3");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let woken = loop {
+        let woken: Vec<String> = rusqlite::Connection::open(&database)
+            .and_then(|connection| {
+                connection
+                    .prepare(
+                        "SELECT w.launch_id FROM notification_work w JOIN posts p
+                         ON p.id=w.message_id WHERE p.author_id='bkpr'",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !woken.is_empty() {
+            break woken;
+        }
+        assert!(Instant::now() < deadline, "no usage event was published");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(switched.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(woken, std::slice::from_ref(&first.grant.launch_id));
+}

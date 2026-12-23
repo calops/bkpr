@@ -57,9 +57,6 @@ struct Worker {
     auth_overflow: Arc<AtomicBool>,
     notify_wake: crossbeam_channel::Sender<()>,
     outbox: events::Outbox,
-    /// Runs after an event batch is written and before its commit is admitted.
-    #[cfg(test)]
-    before_commit: Option<Box<dyn Fn() + Send>>,
 }
 
 impl Registry {
@@ -90,8 +87,6 @@ impl Registry {
                     auth_sender,
                     auth_overflow: Arc::new(AtomicBool::new(true)),
                     outbox: events::Outbox::default(),
-                    #[cfg(test)]
-                    before_commit: None,
                 }
                 .run();
             })?;
