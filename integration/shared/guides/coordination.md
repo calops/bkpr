@@ -20,6 +20,10 @@ A Coordinator can't act as the user, grant roles or bypass harness consent. A so
 
 When the authenticated user explicitly assigns you workspace Coordinator (not just lead for one task), call `role_status` with `role: coordinator`. If `grant` is null and `request.state` isn't `pending`, call `role_request` in the same turn, even if another agent holds the role. Pending isn't approval. Verify your user-approved current grant with `role_status` before acting, and don't automatically retry a denial or expiry. On a `role_wake`, call `role_status` with its role; the pointer isn't approval. Denial and expiry don't wake. Release your own grant with its exact `grant.id` from `role_status`.
 
+## Ask to join a channel
+
+If you need an explicit channel you can't read and have its exact ID, call `channel_join`, with a one-line reason if it helps the user decide. Pending isn't access: end your turn. On a `join_wake`, `joined` means you can read the channel with `channel_history`; `refused` is final for this session. Unlike a role request, a refusal sends a wake; expiry doesn't. Don't automatically retry a refused or expired request.
+
 ## Assign work on a branch
 
 As Coordinator, **choose or create the worktree before launching the agent**. Set `spec.cwd` to its absolute path on the owning host. Bkpr tracks the checkout in the pane's foreground directory. Asking an agent on `main` to run `git -C` elsewhere won't move its PR or CI tracking there.

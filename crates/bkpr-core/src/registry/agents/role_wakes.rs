@@ -1,13 +1,19 @@
 use super::*;
-use bkpr_protocol::roles::RoleWake;
+use bkpr_protocol::roles::{JoinWake, RoleWake};
 use std::collections::VecDeque;
 
 const ROLE_WAKE_PREFIX: &str = "role-";
 const MAX_PENDING: usize = 16;
 
+/// Pointers delivered through the role lane.
+pub(super) enum LaneWake {
+    Role(RoleWake),
+    Join(JoinWake),
+}
+
 #[derive(Default)]
 pub(super) struct RoleLane {
-    pending: VecDeque<RoleWake>,
+    pending: VecDeque<LaneWake>,
     active: Option<Dispatch>,
     revision: u64,
 }
@@ -42,6 +48,13 @@ impl RoleLane {
     pub(super) fn release_dispatch(&mut self) {
         self.active = None;
     }
+
+    /// Join pointers belong to the conversation that asked; tenure pointers to the launch.
+    pub(super) fn rebind(&mut self) {
+        self.release_dispatch();
+        self.pending
+            .retain(|wake| !matches!(wake, LaneWake::Join(_)));
+    }
 }
 
 pub(super) fn is_role_wake(id: &str) -> bool {
@@ -49,7 +62,7 @@ pub(super) fn is_role_wake(id: &str) -> bool {
 }
 
 impl Agents {
-    pub(super) fn publish_role_wake(&self, launch_id: &str, wake: RoleWake) {
+    pub(super) fn publish_role_wake(&self, launch_id: &str, wake: LaneWake) {
         let mut state = self.state.lock().unwrap();
         if Self::require_live(&state, launch_id).is_err() {
             return;
@@ -131,9 +144,13 @@ impl Registry {
         });
         lane.revision = lane.revision.wrapping_add(1);
         service.changed.notify_all();
+        let (kind, pointer) = match wake {
+            LaneWake::Role(wake) => ("role_wake", json!(wake)),
+            LaneWake::Join(wake) => ("join_wake", json!(wake)),
+        };
         Ok(WakeClaimPoll::Ready(json!({"notification": {
             "notification_id": id, "generation": generation, "session_id": receiver.session_id,
-            "mode": receiver.mode, "message_count": 1, "unread_count": 1, "role_wake": wake,
+            "mode": receiver.mode, "message_count": 1, "unread_count": 1, kind: pointer,
         }})))
     }
 
