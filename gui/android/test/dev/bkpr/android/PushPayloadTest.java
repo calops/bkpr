@@ -179,6 +179,21 @@ public final class PushPayloadTest {
         expect(old.subText.equals("Main Session · Unknown workspace"), "legacy subtext");
     }
 
+    private static void markdownPresentation() throws Exception {
+        PushPayload.NotificationData data = PushPayload.notification(chat()
+                .put("agent_name", "**Agent**")
+                .put("message_text", "**Ready**:\n`make` [docs](https://example.org)"));
+        expect(data.title.equals("**Agent** · #desk"), "labels are not Markdown: " + data.title);
+        expect(data.text.equals("Ready: make docs"), "readable body: " + data.text);
+        expect(data.bigText.equals(data.text), "expanded body");
+        expect(data.spans.size() == 2, "body styles");
+        expect(PushPayload.notification(without(chat(), "message_text")).spans.isEmpty(), "status has no styles");
+        String longBody = "**" + String.join("", java.util.Collections.nCopies(600, "é")) + "**";
+        PushPayload.NotificationData limited = PushPayload.notification(chat().put("message_text", longBody));
+        expect(limited.text.startsWith("é") && limited.text.codePointCount(0, limited.text.length()) == 512
+                && limited.spans.size() == 1, "Markdown is projected before truncation");
+    }
+
     private static void rejections() {
         rejects("unknown key", () -> PushPayload.notification(chat().put("attachments", "secret")));
         rejects("unknown destination", () -> PushPayload.notification(chat().put("destination", "pane")));
@@ -278,6 +293,7 @@ public final class PushPayloadTest {
 
     public static void main(String[] args) throws Exception {
         chatPresentation();
+        markdownPresentation();
         rejections();
         alertAndTapRouting();
         System.out.println("PushPayloadTest: ok");

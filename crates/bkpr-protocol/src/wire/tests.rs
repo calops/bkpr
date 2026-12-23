@@ -1804,10 +1804,12 @@ fn malformed_native_frame_rejects_unknown_wake_policy_tags() {
         g::WakePolicy::AddressedOnly,
         false,
         false,
+        false,
+        false,
     );
     let update = g::ChannelRequestSetSettings::create(&mut b, channel, settings);
     let request = g::ChannelRequest::create_channel_request_set_settings(&mut b, update);
-    let channels = g::OperationChannels::create(&mut b, request, true);
+    let channels = g::OperationChannels::create(&mut b, request, true, true);
     let operation = g::Operation::create_operation_channels(&mut b, channels);
     let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
     let body = b.finish(root, None);

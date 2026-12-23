@@ -1497,6 +1497,7 @@ fn workspace_presets_repair_without_resetting_existing_channel() {
         agent_wake: WakePolicy::All,
         attention_reports: false,
         attention_questions: false,
+        ..ChannelSettings::default()
     };
     channel(
         &registry,

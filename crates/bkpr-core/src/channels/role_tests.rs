@@ -763,3 +763,215 @@ fn version_seventeen_upgrade_retries_archive_recovery_without_rewriting_settled_
         ChannelResponse::CatalogChanges { changes, more: false, .. } if changes.is_empty()
     ));
 }
+
+fn desk_defaults(f: &Fixture) -> ChannelSettings {
+    f.engine.provision([WORKSPACE]);
+    f.list(&f.user)
+        .into_iter()
+        .find(|channel| channel.name == "#desk")
+        .unwrap()
+        .settings
+}
+
+#[test]
+fn default_desk_agent_posts_notify_the_user_and_add_only_the_coordinator() {
+    let f = Fixture::new();
+    let desk = f.wide(desk_defaults(&f));
+    let attention = (String::new(), None, false, true);
+    let woken = |actor: &Participant, launch: &str| {
+        (actor.id.0.clone(), Some(launch.to_owned()), true, true)
+    };
+
+    // Vacant role: the user is told, and nobody is woken instead.
+    let vacant = posted(f.as_actor(&f.a, send(&desk, post("vacant"))).unwrap());
+    assert_eq!(f.work(&vacant.id), std::slice::from_ref(&attention));
+    assert_eq!(vacant.coordinator_addressee, None);
+
+    install(&f, &grant(&f.b, "launch-b", "one")).unwrap();
+    for intent in [PostIntent::Note, PostIntent::Report, PostIntent::Question] {
+        for mentioned in [false, true] {
+            let mut direct = post(&format!("{intent:?}-{mentioned}"));
+            direct.intent = intent;
+            if mentioned {
+                direct.mentions.push(f.b.id.clone());
+            }
+            let request = send(&desk, direct);
+            let receipt = f.as_actor(&f.a, request.clone()).unwrap();
+            assert_eq!(f.as_actor(&f.a, request).unwrap(), receipt);
+            let message = posted(receipt);
+            assert_eq!(
+                f.work(&message.id),
+                [attention.clone(), woken(&f.b, "launch-b")]
+            );
+            assert_eq!(message.mentions, std::slice::from_ref(&f.b.id));
+            assert_eq!(message.coordinator_addressee, Some(f.b.clone()));
+        }
+    }
+
+    // The Coordinator doesn't wake itself, but can still address someone else.
+    let own = posted(f.as_actor(&f.b, send(&desk, post("own"))).unwrap());
+    assert_eq!(f.work(&own.id), std::slice::from_ref(&attention));
+    let mut directed = post("own-directed");
+    directed.mentions.push(f.a.id.clone());
+    let directed = posted(f.as_actor(&f.b, send(&desk, directed)).unwrap());
+    assert_eq!(
+        f.work(&directed.id),
+        [attention.clone(), woken(&f.a, "launch-a")]
+    );
+
+    // A reply to the Coordinator is one wake, not two.
+    let mut reply = post("reply");
+    reply.reply_to = Some(own.id);
+    let reply = posted(f.as_actor(&f.a, send(&desk, reply)).unwrap());
+    assert_eq!(
+        f.work(&reply.id),
+        [attention.clone(), woken(&f.b, "launch-b")]
+    );
+
+    // A replaced holder no longer receives posts.
+    install(&f, &grant(&f.a, "launch-a", "two")).unwrap();
+    let replaced = posted(f.as_actor(&f.a, send(&desk, post("replaced"))).unwrap());
+    assert_eq!(f.work(&replaced.id), [attention]);
+
+    // User posts keep their own policy and never notify the user.
+    let user = posted(f.request(send(&desk, post("from-user"))).unwrap());
+    assert_eq!(f.work(&user.id), [woken(&f.a, "launch-a")]);
+}
+
+#[test]
+fn default_desk_adds_the_coordinator_to_explicit_targets_without_scanning_the_roster() {
+    use super::super::{ChannelRoutes, RosterScope};
+
+    let f = Fixture::new();
+    let desk = f.wide(desk_defaults(&f));
+    let third = Participant {
+        id: ParticipantId("participant-c".into()),
+        ..f.a.clone()
+    };
+    install(&f, &grant(&f.b, "launch-b", "one")).unwrap();
+    let fence = std::sync::Mutex::new(());
+    let send_as_a = |request, scopes: &std::cell::RefCell<Vec<String>>, holder_live: bool| {
+        f.engine
+            .request_routed(
+                request,
+                |workspace, scope| {
+                    let mut authority = f.authority(&f.a, workspace)?;
+                    authority.participants.push(WorkspaceParticipant {
+                        actor: third.clone(),
+                        launch_id: Some("launch-c".into()),
+                        binding_revision: 1,
+                    });
+                    scopes.borrow_mut().push(match scope {
+                        RosterScope::Workspace => "workspace".into(),
+                        RosterScope::Tenure(launch) => format!("tenure {launch}"),
+                        _ => "caller".into(),
+                    });
+                    if let RosterScope::Tenure(launch) = scope {
+                        authority.participants.retain(|entry| {
+                            holder_live && entry.launch_id.as_deref() == Some(launch)
+                        });
+                    }
+                    Ok(authority)
+                },
+                |_| true,
+                || false,
+                ChannelRoutes {
+                    workspace: None,
+                    exact_mentions: None,
+                    publish: &|_| {},
+                    binding_live: &|_, _| true,
+                    direct_peer: &|_| Ok(None),
+                    fence_user_mentions: &|_, _| Ok(fence.lock().unwrap()),
+                },
+            )
+            .unwrap()
+            .0
+    };
+    let recipients = |message: &MessageSummary| {
+        f.work(&message.id)
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect::<Vec<_>>()
+    };
+
+    let mut directed = post("directed");
+    directed.mentions.push(third.id.clone());
+    let directed = posted(send_as_a(send(&desk, directed), &Default::default(), true));
+    assert_eq!(
+        recipients(&directed),
+        ["", f.b.id.as_ref(), third.id.as_ref()]
+    );
+
+    let scopes = std::cell::RefCell::default();
+    let plain = posted(send_as_a(send(&desk, post("plain")), &scopes, true));
+    assert_eq!(recipients(&plain), ["", f.b.id.as_ref()]);
+    assert_eq!(*scopes.borrow(), ["caller", "tenure launch-b"]);
+
+    // An ineligible holder is skipped without a broadcast or a roster scan.
+    scopes.borrow_mut().clear();
+    let unbound = posted(send_as_a(send(&desk, post("unbound")), &scopes, false));
+    assert_eq!(recipients(&unbound), [""]);
+    assert!(scopes.borrow().iter().all(|scope| scope != "workspace"));
+}
+
+#[test]
+fn upgrade_extends_only_released_default_desks() {
+    let released = |user_wake| ChannelSettings {
+        user_wake,
+        agent_wake: WakePolicy::AddressedOnly,
+        attention_questions: true,
+        attention_reports: true,
+        ..ChannelSettings::default()
+    };
+    let custom = ChannelSettings {
+        attention_reports: false,
+        ..released(WakePolicy::CoordinatorFirst)
+    };
+    for (saved, upgraded) in [
+        (released(WakePolicy::AddressedOrAll), true),
+        (released(WakePolicy::CoordinatorFirst), true),
+        (released(WakePolicy::AddressedOnly), false),
+        (custom, false),
+    ] {
+        let f = Fixture::new();
+        desk_defaults(&f);
+        let find = |f: &Fixture, name: &str| {
+            f.list(&f.user)
+                .into_iter()
+                .find(|channel| channel.name == name)
+                .unwrap()
+        };
+        let desk = find(&f, "#desk");
+        let team = find(&f, "#team");
+        let other = f.wide(saved);
+        f.request(ChannelRequest::SetSettings {
+            channel_id: desk.id.clone(),
+            settings: saved,
+        })
+        .unwrap();
+        let old = posted(f.as_actor(&f.a, send(&desk.id, post("old-note"))).unwrap());
+        f.sql("PRAGMA user_version=23;");
+        let f = f.reopen();
+        assert_eq!(
+            find(&f, "#desk").settings,
+            ChannelSettings {
+                attention_notes: upgraded,
+                agent_wake_coordinator: upgraded,
+                ..saved
+            }
+        );
+        assert_eq!(find(&f, "#team").settings, team.settings);
+        assert_eq!(find(&f, "ordinary").id, other);
+        assert_eq!(find(&f, "ordinary").settings, saved);
+        assert!(f.work(&old.id).is_empty());
+
+        // A later opt-out isn't upgraded again.
+        f.request(ChannelRequest::SetSettings {
+            channel_id: desk.id.clone(),
+            settings: saved,
+        })
+        .unwrap();
+        let f = f.reopen();
+        assert_eq!(find(&f, "#desk").settings, saved);
+    }
+}

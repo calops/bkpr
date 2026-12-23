@@ -79,7 +79,7 @@ pub(super) fn write_operation(
         }
         Operation::Channels { request } => {
             let request = super::channels::write_request(builder, request, budget, depth + 1)?;
-            let offset = g::OperationChannels::create(builder, request, true);
+            let offset = g::OperationChannels::create(builder, request, true, true);
             g::Operation::create_operation_channels(builder, offset)
         }
         Operation::Roles { request } => {

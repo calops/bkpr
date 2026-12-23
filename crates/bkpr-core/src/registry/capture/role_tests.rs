@@ -1681,3 +1681,68 @@ fn workspace_role_delegation_does_not_replay_or_share_private_history() {
     assert_eq!(messages[0].text, "first tenure only");
     assert!(messages[0].current_delegation.is_none());
 }
+
+#[test]
+fn default_desk_agent_posts_wake_only_the_coordinator_without_a_mention() {
+    let root = private_root();
+    let (registry, _server, producer, coordinator) = open_channel_pair(root.path());
+    let bystander = add_channel_peer(&registry, launch_spec(root.path(), "third", "third"));
+    assign_fixture_coordinator(&registry, &coordinator);
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let desk = desk_channel(&registry, &workspace);
+    let receivers =
+        [&producer, &coordinator, &bystander].map(|launch| (launch, receiver(&registry, launch)));
+
+    let ChannelResponse::Posted {
+        message: request, ..
+    } = channel(
+        &registry,
+        None,
+        post(&desk, "please check this", PostIntent::Note),
+    )
+    .unwrap()
+    else {
+        panic!("expected the user post");
+    };
+    let coordinator_receiver = &receivers[1].1;
+    let wake = subscribe(&registry, &coordinator, coordinator_receiver);
+    settle_wake(&registry, &coordinator, coordinator_receiver, &wake);
+
+    for (text, intent) in [
+        ("here is the result", PostIntent::Report),
+        ("which one do you want?", PostIntent::Question),
+        ("for your information", PostIntent::Note),
+    ] {
+        let ChannelRequest::Post {
+            channel_id,
+            post: mut direct,
+        } = post(&desk, text, intent)
+        else {
+            unreachable!()
+        };
+        direct.reply_to = Some(request.id.clone());
+        let receipt = agent_channel(
+            &registry,
+            &producer,
+            ChannelRequest::Post {
+                channel_id,
+                post: direct,
+            },
+        )
+        .unwrap();
+        assert_eq!(receipt["wake_count"], 1);
+        assert_eq!(receipt["attention"], true);
+        for (launch, receiver) in &receivers {
+            let wake = subscribe(&registry, launch, receiver);
+            if launch.grant.launch_id == coordinator.grant.launch_id {
+                assert_eq!(
+                    wake["channel_wake"]["addressed_message_id"],
+                    receipt["message"]["id"]
+                );
+                settle_wake(&registry, launch, receiver, &wake);
+            } else {
+                assert!(wake.is_null(), "unexpected wake: {wake}");
+            }
+        }
+    }
+}

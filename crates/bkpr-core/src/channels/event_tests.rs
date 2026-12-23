@@ -375,3 +375,74 @@ fn a_closing_workspace_defers_events_until_the_closure_is_decided() {
         ["launch-a"]
     );
 }
+
+/// Stores from before and after the desk defaults changed gain events without losing
+/// saved policy or waiting attention.
+#[test]
+fn older_stores_gain_events_and_keep_desk_policy_and_attention() {
+    let released = ChannelSettings {
+        user_wake: WakePolicy::CoordinatorFirst,
+        agent_wake: WakePolicy::AddressedOnly,
+        attention_questions: true,
+        attention_reports: true,
+        ..ChannelSettings::default()
+    };
+    let current = ChannelSettings {
+        attention_notes: true,
+        agent_wake_coordinator: true,
+        ..released
+    };
+    let custom = ChannelSettings {
+        attention_reports: false,
+        ..released
+    };
+    for (version, saved, kept) in [
+        (23, released, current),
+        (23, custom, custom),
+        (24, current, current),
+        (24, custom, custom),
+        // Opted out after the defaults changed.
+        (24, released, released),
+    ] {
+        let f = Fixture::new();
+        f.engine.provision([WORKSPACE]);
+        let desk = |f: &Fixture| {
+            f.list(&f.user)
+                .into_iter()
+                .find(|channel| channel.name == "#desk")
+                .unwrap()
+        };
+        let id = desk(&f).id;
+        f.request(ChannelRequest::SetSettings {
+            channel_id: id.clone(),
+            settings: saved,
+        })
+        .unwrap();
+        let mut question = post("question");
+        question.intent = PostIntent::Question;
+        let question = posted(f.as_actor(&f.a, send(&id, question)).unwrap());
+        let waiting = f.work(&question.id);
+        assert!(!waiting.is_empty());
+        // Neither version had the channel.
+        f.sql(&format!(
+            "DELETE FROM channels WHERE name='#events'; PRAGMA user_version={version};"
+        ));
+
+        let f = f.reopen();
+        f.engine.provision([WORKSPACE]);
+        assert_eq!(desk(&f).settings, kept, "from {version}");
+        assert!(desk(&f).unread_attention);
+        assert_eq!(f.work(&question.id), waiting);
+        assert_eq!(
+            f.publish(WORKSPACE, &[&event("pr-12")], &["launch-a"]),
+            ["launch-a"]
+        );
+        let f = f.reopen();
+        assert!(
+            f.publish(WORKSPACE, &[&event("pr-12")], &["launch-a"])
+                .is_empty()
+        );
+        assert_eq!(f.event_history(&f.b, true).len(), 1);
+        assert_eq!(desk(&f).settings, kept);
+    }
+}

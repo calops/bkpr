@@ -34,6 +34,7 @@ pub(super) const CAP_DISPLAY_WHEEL_NOTCH: u64 = 512;
 pub(super) const CAP_CHANNEL_REPLY_ACK: u64 = 1024;
 pub(super) const CAP_CURATED_USAGE: u64 = 2048;
 pub(super) const CAP_CHANNEL_ATTACHMENT_SPANS: u64 = 8192;
+pub(super) const CAP_CHANNEL_AGENT_POST_DEFAULTS: u64 = 16384;
 
 #[cfg(test)]
 mod curated_usage_tests {
@@ -107,6 +108,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_CHANNEL_REPLY_ACK
             | CAP_CURATED_USAGE
             | CAP_CHANNEL_ATTACHMENT_SPANS
+            | CAP_CHANNEL_AGENT_POST_DEFAULTS
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -223,6 +225,12 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
             g::ChannelRequestRef::ChannelRequestPostUserWithCoordinator(post) => {
                 post_capabilities(post.post()?)
             }
+            g::ChannelRequestRef::ChannelRequestCreate(create) => {
+                settings_capabilities(create.settings()?)
+            }
+            g::ChannelRequestRef::ChannelRequestSetSettings(update) => {
+                settings_capabilities(update.settings()?)
+            }
             _ => 0,
         });
     }
@@ -242,6 +250,21 @@ fn display_capabilities(display: g::OperationDisplayRef<'_>) -> planus::Result<u
         } else {
             0
         })
+}
+
+fn settings_capabilities(settings: g::ChannelSettingsRef<'_>) -> u64 {
+    // Legacy readers would drop these fields and store a different policy.
+    if matches!(
+        (
+            settings.attention_notes(),
+            settings.agent_wake_coordinator()
+        ),
+        (Ok(false), Ok(false))
+    ) {
+        0
+    } else {
+        CAP_CHANNEL_AGENT_POST_DEFAULTS
+    }
 }
 
 fn post_capabilities(post: g::ChannelPostRef<'_>) -> u64 {

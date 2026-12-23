@@ -2125,6 +2125,7 @@ fn channel_history_reopens_on_the_same_session_only() {
             agent_wake: WakePolicy::AddressedOrAll,
             attention_questions: false,
             attention_reports: false,
+            ..ChannelSettings::default()
         }
     );
     let custom = ChannelSettings {

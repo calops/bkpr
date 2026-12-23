@@ -78,20 +78,11 @@ java_deps=()
 extra_link=()
 if [[ $flavor == foreground ]]; then
     cache="$CARGO_TARGET_DIR/unifiedpush"
-    mkdir -p "$cache" "$stage/connector" "$stage/generated"
+    mkdir -p "$stage/connector" "$stage/generated"
+    bash fetch-maven.sh "$cache"
     while read -r sha path; do
         [[ $sha && $sha != \#* ]] || continue
-        case "$path" in
-            https://dl.google.com/dl/android/maven2/com/android/tools/r8/*) url=$path ;;
-            *) url="https://repo.maven.apache.org/maven2/$path" ;;
-        esac
         file=${path##*/}
-        if [[ ! -f $cache/$file ]] || ! printf '%s  %s\n' "$sha" "$cache/$file" | sha256sum --status -c; then
-            curl --fail --silent --show-error --proto '=https' --retry 3 --retry-max-time 90 \
-                --output "$stage/$file" "$url"
-            printf '%s  %s\n' "$sha" "$stage/$file" | sha256sum -c
-            mv -f -- "$stage/$file" "$cache/$file"
-        fi
         case "$file" in
             *.aar)
                 unzip -q "$cache/$file" 'classes.jar' 'AndroidManifest.xml' 'res/*' -d "$stage/connector"
@@ -99,7 +90,13 @@ if [[ $flavor == foreground ]]; then
                 cp -R "$stage/connector/res/." "$stage/res/"
                 ;;
             r8-*.jar) ANDROID_D8_JAR="$cache/$file" ;;
-            *.jar) java_deps+=("$cache/$file") ;;
+            *.jar)
+                java_deps+=("$cache/$file")
+                # D8 drops resources; the parser reads its entity table from the APK root.
+                if [[ $file == commonmark-[0-9]* ]]; then
+                    unzip -q "$cache/$file" org/commonmark/internal/util/entities.txt -d "$stage/java-resources"
+                fi
+                ;;
         esac
     done < unifiedpush-maven.lock
     cp unifiedpush-NOTICE.txt unifiedpush-maven.lock "$stage/assets/licenses/"
@@ -145,7 +142,7 @@ ET.SubElement(app, "activity", {
 })
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
 PY
-    java_sources+=(java/dev/bkpr/android/{BkprPushService,PushBridge,PushPayload,PushTapActivity}.java)
+    java_sources+=(java/dev/bkpr/android/{BkprPushService,NotificationMarkdown,PushBridge,PushPayload,PushTapActivity}.java)
     extra_link=(--java "$stage/generated" --extra-packages org.unifiedpush.android.connector)
     rsvg-convert --width=72 --height=72 \
         --output="$stage/res/drawable-nodpi/notification_bee.png" ../../crates/bkpr-client/assets/bee.svg
@@ -216,6 +213,7 @@ ln -s "$CARGO_TARGET_DIR/$triple/$profile/libbkpr_mobile_android.so" "$stage/$li
     cd "$stage"
     zip -q unaligned.apk classes*.dex
     zip -q -0 unaligned.apk "$library"
+    if [[ -d java-resources ]]; then (cd java-resources && zip -q -r ../unaligned.apk .); fi
 )
 "$build_tools/zipalign" -P 16 -f 4 "$stage/unaligned.apk" "$stage/preview.apk"
 

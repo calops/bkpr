@@ -104,8 +104,10 @@ enum Field {
     Name,
     UserWake,
     AgentWake,
+    AgentCoordinator,
     Questions,
     Reports,
+    Notes,
     SaveSettings,
     Mode,
     SaveMembership,
@@ -705,6 +707,10 @@ impl Editor {
                 self.settings.attention_questions = !self.settings.attention_questions
             }
             Field::Reports => self.settings.attention_reports = !self.settings.attention_reports,
+            Field::Notes => self.settings.attention_notes = !self.settings.attention_notes,
+            Field::AgentCoordinator => {
+                self.settings.agent_wake_coordinator = !self.settings.agent_wake_coordinator
+            }
             Field::Member(id)
                 if self.membership == MembershipMode::Explicit && self.saved_ready() =>
             {
@@ -818,8 +824,10 @@ impl Editor {
             [
                 Field::UserWake,
                 Field::AgentWake,
+                Field::AgentCoordinator,
                 Field::Questions,
                 Field::Reports,
+                Field::Notes,
             ]
             .map(Row::Control),
         );
@@ -1234,6 +1242,8 @@ impl Editor {
         match field {
             Field::Questions => Some((self.settings.attention_questions, String::new())),
             Field::Reports => Some((self.settings.attention_reports, String::new())),
+            Field::Notes => Some((self.settings.attention_notes, String::new())),
+            Field::AgentCoordinator => Some((self.settings.agent_wake_coordinator, String::new())),
             Field::Member(id) => {
                 let label = self
                     .roster_member(id)
@@ -1328,6 +1338,8 @@ fn field_label(field: &Field) -> Option<&'static str> {
         Field::AgentWake => "\u{f06a9} Agent wake",
         Field::Questions => "\u{f0596} Question attention",
         Field::Reports => "\u{f0219} Report attention",
+        Field::Notes => "\u{f039a} Note attention",
+        Field::AgentCoordinator => "\u{f0004} Agents wake Coordinator",
         Field::Mode => "\u{f0849} Membership mode",
         _ => return None,
     })
@@ -1512,6 +1524,8 @@ mod tests {
         choose(&mut editor, Field::AgentWake, 2);
         enter(&mut editor, Field::Questions);
         enter(&mut editor, Field::Reports);
+        enter(&mut editor, Field::Notes);
+        enter(&mut editor, Field::AgentCoordinator);
         choose(&mut editor, Field::Mode, 1);
         assert_eq!(
             editor.take_observation(),
@@ -1549,6 +1563,8 @@ mod tests {
                     agent_wake: WakePolicy::AddressedOnly,
                     attention_questions: true,
                     attention_reports: true,
+                    attention_notes: true,
+                    agent_wake_coordinator: true,
                 },
             }
         );

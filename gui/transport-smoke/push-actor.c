@@ -35,6 +35,24 @@ static int open_receipt(const char *fifo, const char *suffix) {
     return open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 }
 
+/* The fixture writes one agent request beside the FIFO before asking for a post. */
+static int post(const char *fifo, char *capture) {
+    char path[PATH_MAX], request[16384];
+    int length = snprintf(path, sizeof(path), "%s.post.json", fifo);
+    if (length < 0 || (size_t)length >= sizeof(path)) return -1;
+    FILE *input = fopen(path, "r");
+    if (!input) return -1;
+    size_t used = fread(request, 1, sizeof(request) - 1, input);
+    int complete = feof(input) && !ferror(input);
+    if (fclose(input) || !complete) return -1;
+    request[used] = '\0';
+    int output = open_receipt(fifo, "posted.json");
+    if (output < 0) return -1;
+    char *args[] = {capture, "capture", "agent", request, NULL};
+    int posted = run_capture(args, output);
+    return close(output) || posted ? -1 : 0;
+}
+
 static int raw_input(void) {
     struct termios mode;
     if (tcgetattr(STDIN_FILENO, &mode)) return -1;
@@ -106,6 +124,9 @@ int main(int argc, char **argv) {
                   "\033]2;processed-attention\007", stdout);
         } else if (!strcmp(line, "working\n")) {
             fputs("\033]7501;state=working:app=claude\007\033]2;processed-working\007", stdout);
+        } else if (!strcmp(line, "post\n")) {
+            if (post(argv[argc - 1], capture)) return 12;
+            fputs("\033]2;processed-post\007", stdout);
         } else if (!strcmp(line, "coordinator\n") || !strcmp(line, "coordinator-status\n")) {
             int inspect = !strcmp(line, "coordinator-status\n");
             int output = open_receipt(argv[argc - 1], "role.json");

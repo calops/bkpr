@@ -51,8 +51,12 @@ mod wakes;
 
 const APPLICATION_ID: i64 = 0x424b4348;
 // Versions 1–6 predate staging. Version 7 predates wakes.
-// 24 stores backend-authored event posts, which older readers cannot decode.
-const STORE_VERSION: i64 = 24;
+// The newest boundary below. A bump replaces this reference with its own constant.
+const STORE_VERSION: i64 = EVENT_AUTHOR_VERSION;
+const ATTENTION_SNAPSHOT_VERSION: i64 = 23;
+const DESK_DEFAULTS_VERSION: i64 = 24;
+// Backend-authored event posts, which older readers cannot decode.
+const EVENT_AUTHOR_VERSION: i64 = 25;
 const REPLY_ACK_VERSION: i64 = 20;
 const ATTENTION_ORIGIN_VERSION: i64 = 16;
 const FIRST_STAGING_VERSION: i64 = 7;
@@ -106,6 +110,8 @@ const PRESETS: [(&str, ChannelSettings); 3] = [
             agent_wake: WakePolicy::AddressedOnly,
             attention_questions: true,
             attention_reports: true,
+            attention_notes: true,
+            agent_wake_coordinator: true,
         },
     ),
     (
@@ -115,6 +121,8 @@ const PRESETS: [(&str, ChannelSettings); 3] = [
             agent_wake: WakePolicy::AddressedOrAll,
             attention_questions: false,
             attention_reports: false,
+            attention_notes: false,
+            agent_wake_coordinator: false,
         },
     ),
     (
@@ -124,6 +132,8 @@ const PRESETS: [(&str, ChannelSettings); 3] = [
             agent_wake: WakePolicy::None,
             attention_questions: false,
             attention_reports: false,
+            attention_notes: false,
+            agent_wake_coordinator: false,
         },
     ),
 ];
@@ -133,6 +143,8 @@ const DIRECT_SETTINGS: ChannelSettings = ChannelSettings {
     agent_wake: WakePolicy::All,
     attention_questions: false,
     attention_reports: false,
+    attention_notes: false,
+    agent_wake_coordinator: false,
 };
 
 fn insert_direct_channel(
@@ -390,7 +402,7 @@ impl Store {
                  ) WITHOUT ROWID, STRICT;",
             )?;
         }
-        if version < STORE_VERSION {
+        if version < ATTENTION_SNAPSHOT_VERSION {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS post_attachment_spans (
                     message_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
@@ -411,6 +423,11 @@ impl Store {
                      ALTER TABLE notification_work ADD COLUMN attention_channel_name TEXT;",
                 )?;
             }
+        }
+        if version < DESK_DEFAULTS_VERSION {
+            upgrade_default_desks(&tx)?;
+        }
+        if version < STORE_VERSION {
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
         if version != 0 {
@@ -1451,7 +1468,7 @@ impl Store {
             ParticipantKind::Agent => (
                 channel.settings.agent_wake,
                 match post.intent {
-                    PostIntent::Note => false,
+                    PostIntent::Note => channel.settings.attention_notes,
                     PostIntent::Question => channel.settings.attention_questions,
                     PostIntent::Report => channel.settings.attention_reports,
                 },
@@ -1571,6 +1588,12 @@ impl Store {
             })
             .collect();
         let automatic = policy == WakePolicy::CoordinatorFirst && !addressed_agent;
+        let coordinator_too = channel.settings.agent_wake_coordinator
+            && authority.actor.kind == ParticipantKind::Agent
+            && !channel.direct
+            && !channel.role_thread
+            && !automatic;
+        let implicit = automatic || coordinator_too;
         let is_reply_author = |target: &Participant| reply_author.as_ref() == Some(&target.id);
         let reply_projection = if let Some(author) = &reply_author
             && !needs_roster
@@ -1650,7 +1673,7 @@ impl Store {
         // A post admitted before workspace closure still owes the host its immutable
         // attention event. Only the live agent wake is conditional on continued access.
         let wake_candidates = wakes.len() + usize::from(reply_wake.is_some());
-        let enqueue_wakes = (automatic || wake_candidates != 0)
+        let enqueue_wakes = (implicit || wake_candidates != 0)
             && (channel.direct || !retire(self, &channel.workspace_id)?);
         let mut capacity = if enqueue_wakes {
             self.wake_capacity()?
@@ -1684,7 +1707,7 @@ impl Store {
         let fenced_bindings = bindings.unwrap_or_default();
         let required_fence = post.acknowledge_reply || !fenced_bindings.is_empty();
         let optional_fence =
-            enqueue_wakes && (automatic || (!channel.direct && reply_wake.is_some()));
+            enqueue_wakes && (implicit || (!channel.direct && reply_wake.is_some()));
         let mut reclaimed = false;
         let (automatic_recipients, targeted, extra_reply, binding_guard) = loop {
             let guard = if required_fence || optional_fence {
@@ -1707,6 +1730,14 @@ impl Store {
                     admit,
                 ))?
                 .unwrap_or_default()
+            } else if optional_wakes && coordinator_too {
+                let holder = optional_wake_access(self.coordinator_holder(
+                    id,
+                    &channel,
+                    &authority.actor,
+                    admit,
+                ))?;
+                (holder.flatten().unwrap_or_default(), true)
             } else {
                 (Vec::new(), false)
             };
@@ -1719,7 +1750,13 @@ impl Store {
                 }
                 _ => false,
             };
-            let additional = entries.len() + usize::from(extra_reply);
+            let selected = |entry: &WorkspaceParticipant| {
+                wakes
+                    .iter()
+                    .any(|wake| wake.participant == entry.actor.id.as_ref())
+            };
+            let additional =
+                entries.iter().filter(|entry| !selected(entry)).count() + usize::from(extra_reply);
             if enqueue_wakes && wakes.len() + additional > capacity {
                 wakes.retain(|wake| (routes.binding_live)(wake.launch, wake.binding));
                 if wakes.len() + additional > capacity {
@@ -1741,9 +1778,18 @@ impl Store {
             .first()
             .filter(|_| targeted)
             .map(|entry| &entry.actor);
-        if let Some(addressee) = automatic_addressee {
+        if let Some(addressee) = automatic_addressee
+            && !post.mentions.contains(&addressee.id)
+            && post.mentions.len() < MAX_MENTIONS
+        {
             post.mentions.push(addressee.id.clone());
         }
+        // The fenced holder replaces the same participant selected by policy or mention.
+        wakes.retain(|wake| {
+            !automatic_recipients
+                .iter()
+                .any(|entry| entry.actor.id.as_ref() == wake.participant)
+        });
         wakes.extend(automatic_recipients.iter().map(|entry| WakeTarget {
             launch: entry.launch_id.as_deref().expect("eligible agent launch"),
             binding: entry.binding_revision,
@@ -1946,6 +1992,47 @@ impl Store {
         ))
     }
 
+    /// Resolve the current Coordinator without collecting the workspace roster.
+    /// `None` means no live tenure; an empty list means its holder can't be woken here.
+    fn coordinator_holder(
+        &self,
+        id: &ChannelId,
+        channel: &StoredChannel,
+        author: &Participant,
+        admit: &dyn Fn(&str, RosterScope<'_>) -> Result<ChannelAuthority>,
+    ) -> Result<Option<Vec<WorkspaceParticipant>>> {
+        let workspace = &channel.workspace_id;
+        // The channel writer pins tenure and membership; the agent writer pins
+        // bindings. Lack of a recipient does not establish that tenure has ended.
+        let Some(grant) = self
+            .role_grant(workspace)
+            .filter(|grant| grant.role == WorkspaceRole::Coordinator)
+        else {
+            return Ok(None);
+        };
+        let mut current = admit(workspace, RosterScope::Tenure(&grant.holder.launch_id))?;
+        ensure!(
+            current.workspace_open && current.writable,
+            ChannelAccessLost
+        );
+        current.participants.retain(|entry| {
+            role_threads::matches_holder(grant, &entry.actor, entry.launch_id.as_deref())
+        });
+        if current.participants.is_empty() && self.active_role_grant(workspace).is_none() {
+            return Ok(None);
+        }
+        current
+            .participants
+            .retain(|entry| wakeable_agent(entry, author));
+        if !channel.workspace_wide
+            && let Some(entry) = current.participants.first()
+            && !self.explicit_member(id, &entry.actor.id)?
+        {
+            current.participants.clear();
+        }
+        Ok(Some(current.participants))
+    }
+
     fn coordinator_recipients(
         &self,
         id: &ChannelId,
@@ -1953,46 +2040,18 @@ impl Store {
         author: &Participant,
         admit: &dyn Fn(&str, RosterScope<'_>) -> Result<ChannelAuthority>,
     ) -> Result<(Vec<WorkspaceParticipant>, bool)> {
-        let workspace = &channel.workspace_id;
-        let eligible = |entry: &WorkspaceParticipant| {
-            entry.actor.kind == ParticipantKind::Agent
-                && entry.actor.id != author.id
-                && entry.launch_id.is_some()
-        };
-        // The channel writer pins tenure and membership; the agent writer pins
-        // bindings. Lack of a recipient does not establish that tenure has ended.
-        if let Some(grant) = self
-            .role_grant(workspace)
-            .filter(|grant| grant.role == WorkspaceRole::Coordinator)
-        {
-            let mut current = admit(workspace, RosterScope::Tenure(&grant.holder.launch_id))?;
-            ensure!(
-                current.workspace_open && current.writable,
-                ChannelAccessLost
-            );
-            current.participants.retain(|entry| {
-                role_threads::matches_holder(grant, &entry.actor, entry.launch_id.as_deref())
-            });
-            if !current.participants.is_empty() || self.active_role_grant(workspace).is_some() {
-                current.participants.retain(eligible);
-                if !channel.workspace_wide
-                    && let Some(entry) = current.participants.first()
-                    && !self.explicit_member(id, &entry.actor.id)?
-                {
-                    current.participants.clear();
-                }
-                return Ok((current.participants, true));
-            }
+        if let Some(holder) = self.coordinator_holder(id, channel, author, admit)? {
+            return Ok((holder, true));
         }
-        let mut current = admit(workspace, RosterScope::Workspace)?;
+        let mut current = admit(&channel.workspace_id, RosterScope::Workspace)?;
         ensure!(
             current.workspace_open && current.writable,
             ChannelAccessLost
         );
         let members = self.members_if_explicit(id, channel)?;
-        current
-            .participants
-            .retain(|entry| eligible(entry) && member(&entry.actor, members.as_deref()));
+        current.participants.retain(|entry| {
+            wakeable_agent(entry, author) && member(&entry.actor, members.as_deref())
+        });
         Ok((current.participants, false))
     }
 
@@ -2924,6 +2983,37 @@ fn store_version(connection: &Connection, empty: bool) -> Result<i64> {
     Ok(version)
 }
 
+/// Give desks still on a released default the current agent-post defaults.
+/// A default that a user saved again is identical, so it is upgraded too.
+fn upgrade_default_desks(tx: &Transaction<'_>) -> Result<()> {
+    let desk = PRESETS[0].1;
+    for user_wake in [WakePolicy::AddressedOrAll, WakePolicy::CoordinatorFirst] {
+        let released = ChannelSettings {
+            user_wake,
+            attention_notes: false,
+            agent_wake_coordinator: false,
+            ..desk
+        };
+        let upgraded = ChannelSettings { user_wake, ..desk };
+        let ids = tx
+            .prepare(
+                "UPDATE channels SET settings=?1 WHERE name='#desk' AND settings=?2 RETURNING id",
+            )?
+            .query_map(
+                [
+                    serde_json::to_string(&upgraded)?,
+                    serde_json::to_string(&released)?,
+                ],
+                |row| Ok(ChannelId(row.get(0)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            add_change(tx, &id, ChannelChangeKind::Settings, None)?;
+        }
+    }
+    Ok(())
+}
+
 fn provision_channels<'a>(
     tx: &Transaction<'_>,
     workspaces: impl IntoIterator<Item = &'a str>,
@@ -3118,6 +3208,12 @@ fn unread_attention_count(connection: &Connection, id: &ChannelId, through: u64)
         params![id.as_ref(), through],
         |row| row.get(0),
     )?)
+}
+
+fn wakeable_agent(entry: &WorkspaceParticipant, author: &Participant) -> bool {
+    entry.actor.kind == ParticipantKind::Agent
+        && entry.actor.id != author.id
+        && entry.launch_id.is_some()
 }
 
 fn optional_wake_access<T>(result: Result<T>) -> Result<Option<T>> {

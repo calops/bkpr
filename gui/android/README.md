@@ -227,6 +227,9 @@ about the phone's network. See the upstream
 [subscriber check](https://github.com/binwiederhier/ntfy/blob/main/server/server.go).
 
 An alert displays the session name and a semantic status without opening SSH.
+Chat alerts show the message as readable text with native bold, italic and
+monospace. Links keep only their label, images and struck text get a short
+placeholder, and no message content is fetched or made tappable.
 Tapping it opens the workspace list for the original still-running session
 without attaching a terminal, sending input or changing Home preferences.
 Retired or unverified sessions are reported unavailable. Android permission or
@@ -235,7 +238,8 @@ not evidence of display.
 
 The foreground builder checks the Maven artifacts in
 [`unifiedpush-maven.lock`](unifiedpush-maven.lock), including the maintained
-[UnifiedPush Android connector](https://central.sonatype.com/artifact/org.unifiedpush.android/connector/3.3.6)
+[UnifiedPush Android connector](https://central.sonatype.com/artifact/org.unifiedpush.android/connector/3.3.6),
+[commonmark-java](https://github.com/commonmark/commonmark-java) for notification text
 and a Kotlin-compatible D8 compiler, before caching them under
 `target/gui-android/unifiedpush`. The offline preview does not fetch or package them.
 

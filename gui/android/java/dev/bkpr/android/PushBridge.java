@@ -12,7 +12,12 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteException;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.graphics.Typeface;
 import android.net.Uri;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.StyleSpan;
+import android.text.style.TypefaceSpan;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -27,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -421,7 +427,8 @@ final class PushBridge {
                 "notification_id", PushPayload.identity(payload, "notification_id"),
                 "session_id", PushPayload.identity(payload, "session_id"), "valid_until", now + ALERT_LIFETIME);
         PushPayload.addAlertDestination(alert, data);
-        show(context, store, alert, data.title, data.text, data.subText, data.bigText, data.chat, now);
+        show(context, store, alert, data.title, styled(data.text, data.spans), data.subText,
+                styled(data.bigText, data.spans), data.chat, now);
     }
 
     private static void showTest(Context context, Store store, JSONObject row, JSONObject payload,
@@ -432,8 +439,27 @@ final class PushBridge {
                 false, now);
     }
 
+    /** Typeface spans only: colors stay with the shade theme, and no span can act on a tap. */
+    private static CharSequence styled(String text, List<NotificationMarkdown.Span> spans) {
+        if (spans.isEmpty()) return text;
+        SpannableString result = new SpannableString(text);
+        for (NotificationMarkdown.Span span : spans) {
+            result.setSpan(platformSpan(span.style), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return result;
+    }
+
+    private static Object platformSpan(NotificationMarkdown.Style style) {
+        switch (style) {
+            case BOLD: return new StyleSpan(Typeface.BOLD);
+            case ITALIC: return new StyleSpan(Typeface.ITALIC);
+            case MONOSPACE: return new TypefaceSpan("monospace");
+            default: throw new AssertionError(style);
+        }
+    }
+
     private static void show(Context context, Store store, JSONObject alert, String title,
-            String status, String subText, String bigText, boolean chat, long now) {
+            CharSequence status, String subText, CharSequence bigText, boolean chat, long now) {
         if (!notificationsAllowed(context)) return;
         Map<String, JSONObject> alerts = store.records(ALERT);
         for (JSONObject old : alerts.values()) {
@@ -465,7 +491,7 @@ final class PushBridge {
                         : "bkpr-notifications")
                 .setShowWhen(true).setWhen(now);
         if (subText != null && !subText.isEmpty()) builder.setSubText(subText);
-        if (bigText != null && !bigText.isEmpty()) {
+        if (bigText != null && bigText.length() > 0) {
             builder.setStyle(new Notification.BigTextStyle().bigText(bigText));
         }
         if (alert.has("session_id")) {
