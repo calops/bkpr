@@ -323,8 +323,9 @@ impl Registry {
         drop(_transaction);
         if let Some(service) = self.inner.notifications.get()
             && let Some(notification) = notification
+            && let Some(trouble) = notification_capture.publish(service, notification)
         {
-            notification_capture.publish(service, notification);
+            self.inner.queue_agent_trouble(trouble);
         }
         Ok(json!({"accepted":true,"generation":generation}))
     }

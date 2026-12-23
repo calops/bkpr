@@ -637,7 +637,7 @@ impl Worker {
     fn retire_auth(&mut self, inner: &Inner) {
         self.monitor.retire_auth();
         // Undelivered evidence belongs to the account that was allowed to read it.
-        self.outbox = events::Outbox::default();
+        self.outbox.retire_auth();
         self.bindings.clear();
         let _transaction = inner.transaction.lock().unwrap();
         let mut state = inner.state.lock().unwrap();

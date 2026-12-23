@@ -1308,30 +1308,49 @@ own 1 MiB work allowance without dropping unselected subscribers.
 #### Workspace events
 
 Every workspace has an `#events` channel that all its members can read. The daemon
-posts there as **Bkpr** when the refreshes above observe one of these changes:
+posts there as **Bkpr** when the refreshes above, or an agent's own status, show one of
+these changes:
 
 | Event kind | Recorded when |
 | --- | --- |
 | `pull_request.merged` | A pull request previously seen open or draft is now merged |
+| `pull_request.closed` | A pull request previously seen open or draft is now closed without merging |
+| `ci.finished` | Every check of a commit has finished, with a count of each result |
 | `ci.job_passed` | A job newly reports success, or a commit status reports success |
 | `ci.job_failed` | A job newly reports failure, timeout or startup failure, or a commit status reports failure or error |
+| `agent.blocked` | A managed agent reports that it's waiting for a permission, an answer or authentication |
+| `agent.failed` | A managed agent reports an error |
 
 Each event has a stable identity and is posted at most once per workspace, however
-many panes, worktrees or refreshes observe it. Each job is reported by itself, not the
-overall result. A rerun is a new attempt and can be reported again. After a partial
-rerun, GitHub can also return the jobs it didn't run again under new check IDs. It doesn't
-say which are copies, so Bkpr posts each new ID as a result of its own, and it can wake
-agents again. Cancelled, skipped, neutral, stale and approval-gated
+many panes, worktrees or refreshes observe it. A rerun is a new attempt and can be
+reported again. After a partial rerun, GitHub can also return the jobs it didn't run again
+under new check IDs. It doesn't say which are copies, so Bkpr posts each new ID as a
+result of its own, and a failed one can wake agents again.
+Cancelled, skipped, neutral, stale and approval-gated
 jobs are neither passed nor failed, and a provider or authentication error is never
 reported as a result.
 
-An event wakes only live agents in that workspace whose pane shows a checkout
+`ci.finished` needs a complete answer from GitHub: every check returned and finished, and
+no workflow run still in progress. It is not posted for a commit with more than 100
+checks or while a job waits for approval. If a workflow starts later, its checks finish
+as a new set with its own event. The 60-second refresh stops when every returned check
+has finished, so if that happens just before a dependent job appears, the event waits for
+the next push or refresh.
+
+A pull request or CI event wakes only live agents in that workspace whose pane shows a checkout
 currently tied to the same repository and pull request number, in any branch, clone
 or worktree. An agent on a merged and deleted branch stays tied to that pull request
 until the branch gets a newer one in the same repository, even if already closed or
 merged, or an open one in another. A CI result without a pull request, or an event
-with no matching agent, stays as a silent record. Events never raise user attention,
-and the Coordinator is woken only by the same rule. If you restrict the channel's
+with no matching agent, stays as a silent record. So does every `ci.job_passed`, since
+`ci.finished` wakes the same agents once for the whole set.
+
+An agent event wakes only the workspace's Coordinator, and nobody if there is none or if
+it is the Coordinator's own status. Bkpr takes it from the agent's reported status, never
+from its output. The same status is not reported again until the agent reports another
+one, even if its connection drops in between.
+
+Events never raise user attention. If you restrict the channel's
 members, events wake only matching members. Workspaces that already had an `#events`
 channel keep it with its members and settings. This includes one stored as `events`,
 which is displayed the same way; if both exist, events go to the one named `#events`.

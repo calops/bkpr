@@ -5,9 +5,11 @@
 use super::monitor::{CiSource, github::MAX_TEXT_CHARS};
 use crate::channels::NewEvent;
 use bkpr_protocol::channels::{
-    EVENT_CI_JOB_FAILED, EVENT_CI_JOB_PASSED, EVENT_PULL_REQUEST_MERGED, MAX_EVENT_URL_BYTES,
+    EVENT_CI_FINISHED, EVENT_CI_JOB_FAILED, EVENT_CI_JOB_PASSED, EVENT_PULL_REQUEST_CLOSED,
+    EVENT_PULL_REQUEST_MERGED, MAX_EVENT_URL_BYTES,
 };
 use bkpr_protocol::{ChangeRequest, ChangeRequestState, CiSnapshot, ForgeRepository};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
@@ -20,6 +22,8 @@ const UNSUBSCRIBED_GRACE: Duration = Duration::from_secs(300);
 const MAX_PAST_OUTCOMES: usize = 1024;
 /// Check slots remembered for one target while the provider returns only part of them.
 const MAX_KNOWN_CHECKS: usize = 1024;
+/// Finished check sets remembered for one target.
+const MAX_PAST_SUMMARIES: usize = 64;
 const MAX_LABEL_CHARS: usize = 200;
 
 /// Remote ref or detached commit observed with one directory's credentials.
@@ -96,6 +100,18 @@ pub(super) struct RequestEvidence {
     pub(super) title: Option<String>,
     pub(super) url: Option<String>,
     pub(super) base: Option<String>,
+    /// When it was last closed. Tells apart the closures of a reopened request.
+    pub(super) closed_at: Option<String>,
+}
+
+/// How a finished check counts in its commit's summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Conclusion {
+    Passed,
+    Failed,
+    Cancelled,
+    Skipped,
+    Other,
 }
 
 /// How a job ended by itself. Cancelled, skipped, neutral, stale and approval-gated
@@ -123,6 +139,8 @@ pub(super) struct CheckEvidence {
     pub(super) name: String,
     pub(super) url: Option<String>,
     pub(super) outcome: Option<Outcome>,
+    /// Absent while the check can still change by itself.
+    pub(super) conclusion: Option<Conclusion>,
 }
 
 /// Provider facts used only to recognize transitions, never published as metadata.
@@ -130,6 +148,42 @@ pub(super) struct CheckEvidence {
 pub(super) struct Evidence {
     pub(super) request: Option<RequestEvidence>,
     pub(super) checks: Vec<CheckEvidence>,
+    /// No workflow can still add a check, as far as the provider tells.
+    pub(super) runs_finished: bool,
+}
+
+/// Every check of a commit, all of them finished.
+struct Summary {
+    /// Identity of this exact set of results.
+    id: String,
+    counts: BTreeMap<Conclusion, usize>,
+}
+
+impl Evidence {
+    /// Nothing unless the provider returned every check and none can still change.
+    fn summary(&self, commit: &ObservedCommit) -> Option<Summary> {
+        if commit.missing || commit.truncated || !self.runs_finished || self.checks.is_empty() {
+            return None;
+        }
+        let mut counts = BTreeMap::new();
+        let mut results = Vec::with_capacity(self.checks.len());
+        for check in &self.checks {
+            let conclusion = check.conclusion?;
+            *counts.entry(conclusion).or_default() += 1;
+            results.push(format!("{conclusion:?}:{}", check.slot));
+        }
+        results.sort_unstable();
+        let mut digest = Sha256::new();
+        digest.update(commit.head.as_bytes());
+        for result in &results {
+            digest.update([0]);
+            digest.update(result.as_bytes());
+        }
+        Some(Summary {
+            id: format!("{:x}", digest.finalize()),
+            counts,
+        })
+    }
 }
 
 /// One provider result reduced to what transitions compare.
@@ -219,6 +273,8 @@ struct Track {
     /// Known results no longer returned, such as those of a commit pushed over. Seeing
     /// one again after the branch moves back is not a new result.
     past: VecDeque<Outcome>,
+    /// Finished check sets already seen, including those of the first observation.
+    summaries: VecDeque<String>,
     /// Every check was returned, so an unknown slot in the next result is new.
     complete: bool,
     request: Option<TrackedRequest>,
@@ -240,13 +296,20 @@ pub(super) struct Tracks {
 
 impl Track {
     fn remember(&mut self, outcome: Outcome) {
-        if !self.past.contains(&outcome) {
-            if self.past.len() == MAX_PAST_OUTCOMES {
-                self.past.pop_front();
-            }
-            self.past.push_back(outcome);
-        }
+        remember(&mut self.past, outcome, MAX_PAST_OUTCOMES);
     }
+}
+
+/// Keep the latest distinct values, and tell whether this one is new.
+fn remember<T: PartialEq>(past: &mut VecDeque<T>, value: T, limit: usize) -> bool {
+    if past.contains(&value) {
+        return false;
+    }
+    if past.len() == limit {
+        past.pop_front();
+    }
+    past.push_back(value);
+    true
 }
 
 impl Tracks {
@@ -334,7 +397,10 @@ impl Tracks {
                 url: exact.url.clone(),
                 base: exact.base.clone(),
             };
-        } else if let Some(current) = current {
+        } else if let Some(current) =
+            // Only the exact lookup dates a closure. Without it, wait for the next one.
+            current.filter(|current| current.state != ChangeRequestState::Closed)
+        {
             tracked.state = current.state;
             tracked.details = current.details.clone();
         }
@@ -342,6 +408,13 @@ impl Tracks {
             self.pending.push(Transition {
                 request: Some(tracked.key.clone()),
                 event: merged(tracked),
+            });
+        } else if tracked.state == ChangeRequestState::Closed
+            && let Some(closed_at) = exact.and_then(|exact| exact.closed_at.as_deref())
+        {
+            self.pending.push(Transition {
+                request: Some(tracked.key.clone()),
+                event: closed(tracked, closed_at),
             });
         }
     }
@@ -363,6 +436,7 @@ impl Tracks {
             .iter()
             .map(|check| (check.slot.clone(), check.outcome.clone()))
             .collect();
+        let summary = evidence.summary(&commit);
         let Some(track) = self.tracks.get_mut(&target) else {
             self.tracks.insert(
                 target,
@@ -370,6 +444,7 @@ impl Tracks {
                     head: commit.head,
                     checks,
                     past: VecDeque::new(),
+                    summaries: summary.into_iter().map(|summary| summary.id).collect(),
                     complete: !commit.truncated && !commit.missing,
                     request: current,
                     unsubscribed: None,
@@ -391,10 +466,23 @@ impl Tracks {
             };
             if new {
                 self.pending.push(Transition {
-                    request: open.map(|request| request.key.clone()),
+                    // The summary wakes agents once for all the jobs that passed.
+                    request: open
+                        .filter(|_| outcome.result == JobResult::Failed)
+                        .map(|request| request.key.clone()),
                     event: job_finished(source, &commit.head, check, outcome.result, open),
                 });
             }
+        }
+        // After a partial result, checks that all finished may have done so long ago.
+        if let Some(summary) = summary
+            && remember(&mut track.summaries, summary.id.clone(), MAX_PAST_SUMMARIES)
+            && track.complete
+        {
+            self.pending.push(Transition {
+                request: open.map(|request| request.key.clone()),
+                event: finished(source, &commit.head, &summary, open),
+            });
         }
         // A missing commit or deleted branch says nothing about its checks.
         if !commit.missing {
@@ -420,6 +508,7 @@ impl Tracks {
                 // A merge is final; a contradictory lookup in the same reply is not a reopen.
                 Some(old) if old.key.matches(&current.key) => {
                     old.state != ChangeRequestState::Merged
+                        && (current.state != ChangeRequestState::Closed || !old.open())
                 }
                 // An inactive request replaces this one only if it's provably newer. A
                 // fork's own closed request can share the head of the upstream one.
@@ -464,6 +553,79 @@ fn merged(request: &TrackedRequest) -> NewEvent {
     }
 }
 
+fn closed(request: &TrackedRequest, closed_at: &str) -> NewEvent {
+    let RequestKey { repository, number } = &request.key;
+    NewEvent {
+        kind: EVENT_PULL_REQUEST_CLOSED,
+        id: format!(
+            "{EVENT_PULL_REQUEST_CLOSED}:{}/{}#{number}@{closed_at}",
+            repository.host,
+            repository.path.to_ascii_lowercase()
+        ),
+        url: request
+            .details
+            .url
+            .as_deref()
+            .and_then(safe_url)
+            .map(str::to_owned),
+        text: format!(
+            "**Pull request closed without merging**\n\n{}",
+            request.link()
+        ),
+    }
+}
+
+/// Where a result was observed: its request or repository, then its branch and commit.
+fn place(source: &CiSource, head: &str, request: Option<&TrackedRequest>) -> String {
+    let subject = request.map_or_else(|| escape(&source.repository.path), TrackedRequest::link);
+    let commit = code(&head.chars().take(9).collect::<String>());
+    let revision = source.remote_branch.as_ref().map_or_else(
+        || format!("Commit {commit}"),
+        |branch| format!("Branch {} at {commit}", code(&branch.name)),
+    );
+    format!("{subject}\n\n{revision}")
+}
+
+fn finished(
+    source: &CiSource,
+    head: &str,
+    summary: &Summary,
+    request: Option<&TrackedRequest>,
+) -> NewEvent {
+    let counts: Vec<_> = summary
+        .counts
+        .iter()
+        .map(|(conclusion, count)| {
+            let label = match conclusion {
+                Conclusion::Passed => "passed",
+                Conclusion::Failed => "failed",
+                Conclusion::Cancelled => "cancelled",
+                Conclusion::Skipped => "skipped",
+                Conclusion::Other => "without a result",
+            };
+            format!("{count} {label}")
+        })
+        .collect();
+    NewEvent {
+        kind: EVENT_CI_FINISHED,
+        id: format!(
+            "{EVENT_CI_FINISHED}:{}/{}:{}",
+            source.repository.host,
+            source.repository.path.to_ascii_lowercase(),
+            summary.id
+        ),
+        url: request
+            .and_then(|request| request.details.url.as_deref())
+            .and_then(safe_url)
+            .map(str::to_owned),
+        text: format!(
+            "**CI finished:** {}\n\n{}",
+            counts.join(", "),
+            place(source, head, request)
+        ),
+    }
+}
+
 fn job_finished(
     source: &CiSource,
     head: &str,
@@ -476,25 +638,20 @@ fn job_finished(
         JobResult::Failed => (EVENT_CI_JOB_FAILED, "failed"),
     };
     let url = check.url.as_deref().and_then(safe_url);
-    let subject = request.map_or_else(|| escape(&source.repository.path), TrackedRequest::link);
-    let commit = code(&head.chars().take(9).collect::<String>());
-    let place = source.remote_branch.as_ref().map_or_else(
-        || format!("Commit {commit}"),
-        |branch| format!("Branch {} at {commit}", code(&branch.name)),
-    );
     NewEvent {
         kind,
         id: format!("{kind}:{}:{}", source.repository.host, check.id),
         url: url.map(str::to_owned),
         text: format!(
-            "**CI job {verb}:** {}\n\n{subject}\n\n{place}",
-            link(&check.name, url)
+            "**CI job {verb}:** {}\n\n{}",
+            link(&check.name, url),
+            place(source, head, request)
         ),
     }
 }
 
 /// Provider text is untrusted: keep it on one line and inert as Markdown.
-fn escape(text: &str) -> String {
+pub(super) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars().take(MAX_LABEL_CHARS) {
         if c.is_control() {

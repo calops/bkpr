@@ -2,7 +2,7 @@
 //! Provider query/parsing retained from pre-native-rewrite e9ee402, using gh for
 //! maintained active-account authentication and scraper for canonical HTML links.
 use super::super::transitions::{
-    CheckEvidence, Evidence, JobResult, Outcome, RequestEvidence, Tracks,
+    CheckEvidence, Conclusion, Evidence, JobResult, Outcome, RequestEvidence, Tracks,
 };
 use super::{BatchResponse, CiSource, FetchError, RetryPolicy, empty, same_target};
 use bkpr_protocol::{
@@ -69,7 +69,7 @@ fn query(sources: &[CiSource], tracks: &Tracks) -> String {
                 sha = json!(source.sha),
             ));
         }
-        query.push_str("oid statusCheckRollup { state contexts(first:100) { nodes { __typename ... on CheckRun { id name status conclusion detailsUrl startedAt completedAt } ... on StatusContext { id context state targetUrl } } pageInfo { hasNextPage } } }");
+        query.push_str("oid checkSuites(first:100) { nodes { status checkRuns { totalCount } } pageInfo { hasNextPage } } statusCheckRollup { state contexts(first:100) { nodes { __typename ... on CheckRun { id name status conclusion detailsUrl startedAt completedAt } ... on StatusContext { id context state targetUrl } } pageInfo { hasNextPage } } }");
         query.push_str(" } } ");
         if source.remote_branch.is_some() {
             query.push_str(" } ");
@@ -99,7 +99,7 @@ fn query(sources: &[CiSource], tracks: &Tracks) -> String {
             && let Some((owner, name)) = request.repository().path.split_once('/')
         {
             query.push_str(&format!(
-                "p{index}:repository(owner:{owner},name:{name}) {{ pullRequest(number:{number}) {{ number state isDraft title url baseRefName repository {{ nameWithOwner }} }} }} ",
+                "p{index}:repository(owner:{owner},name:{name}) {{ pullRequest(number:{number}) {{ number state closedAt isDraft title url baseRefName repository {{ nameWithOwner }} }} }} ",
                 owner = json!(owner),
                 name = json!(name),
                 number = request.number(),
@@ -352,6 +352,39 @@ fn job_result(node: &Value) -> Option<JobResult> {
     }
 }
 
+/// Whether every workflow that started something has finished.
+///
+/// A job that needs another has no check until that one ends, so finished checks alone
+/// don't show it. Installed apps that never report leave a queued suite without runs.
+fn runs_finished(suites: &Value) -> bool {
+    suites["pageInfo"]["hasNextPage"] == false
+        && suites["nodes"].as_array().is_some_and(|nodes| {
+            nodes.iter().all(|suite| {
+                suite["status"] == "COMPLETED" || suite["checkRuns"]["totalCount"] == 0
+            })
+        })
+}
+
+/// How a finished check counts in the summary of its commit, or nothing while it can
+/// still change.
+fn conclusion(node: &Value) -> Option<Conclusion> {
+    match job_result(node) {
+        Some(JobResult::Passed) => return Some(Conclusion::Passed),
+        Some(JobResult::Failed) => return Some(Conclusion::Failed),
+        None => {}
+    }
+    if node["__typename"] == "StatusContext" || node["status"] != "COMPLETED" {
+        return None;
+    }
+    Some(match node["conclusion"].as_str()? {
+        "CANCELLED" => Conclusion::Cancelled,
+        "SKIPPED" | "NEUTRAL" => Conclusion::Skipped,
+        // Approval is still awaited.
+        "ACTION_REQUIRED" => return None,
+        _ => Conclusion::Other,
+    })
+}
+
 /// Identities behind a parsed snapshot. An older or partial reply yields less evidence,
 /// never invented evidence.
 fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) -> Evidence {
@@ -370,8 +403,10 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                 title: text(request, "title"),
                 url: request["url"].as_str().map(str::to_owned),
                 base: text(request, "baseRefName"),
+                closed_at: text(request, "closedAt"),
             })
         })(),
+        runs_finished: runs_finished(&commit["checkSuites"]),
         checks: snapshot
             .into_iter()
             .flat_map(|snapshot| {
@@ -398,6 +433,7 @@ fn evidence(repository: &Value, snapshot: Option<&CiSnapshot>, exact: &Value) ->
                         result,
                     }),
                     id: id.to_owned(),
+                    conclusion: conclusion(node),
                     slot,
                     name: check.name.clone(),
                     // The snapshot's copy may be cut short, which would link elsewhere.

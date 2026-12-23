@@ -108,7 +108,7 @@ impl Store {
                     deferred: indexes,
                 });
             };
-            let mut recipients = (routes.recipients)(&indexes)?;
+            let mut recipients = (routes.recipients)(&indexes, self.active_role_grant(workspace))?;
             ensure!(
                 recipients.len() == fresh.len(),
                 "event recipients do not match their events"

@@ -805,6 +805,14 @@ pub const EVENT_PULL_REQUEST_MERGED: &str = "pull_request.merged";
 pub const EVENT_CI_JOB_FAILED: &str = "ci.job_failed";
 /// Kind of the event recording that one CI job or commit status succeeded.
 pub const EVENT_CI_JOB_PASSED: &str = "ci.job_passed";
+/// A managed agent reported that it's blocked, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_AGENT_BLOCKED: &str = "agent.blocked";
+/// A managed agent reported an error, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_AGENT_FAILED: &str = "agent.failed";
+/// Every check of a commit finished, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_CI_FINISHED: &str = "ci.finished";
+/// A tracked pull request was closed without merging, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_PULL_REQUEST_CLOSED: &str = "pull_request.closed";
 
 /// Backend-stamped identity of a workspace event, never accepted from a caller.
 ///
