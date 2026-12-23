@@ -1,4 +1,4 @@
-use super::{App, Background, jobs};
+use super::{App, Background, chat_controls::JoinOutcome, jobs};
 use crate::transport::{self, Endpoint};
 use anyhow::{Result, anyhow};
 use bkpr_protocol::roles::{
@@ -537,8 +537,13 @@ impl App {
                 let result = decision_receipt(result);
                 let unknown = result.as_ref().is_err_and(transport::outcome_unknown);
                 if let Some((Prompt::Join(join), true)) = self.roles.complete_decision(unknown) {
-                    let admitted = (result.is_ok() || unknown).then_some(&join.participant);
-                    self.chat.join_finished(&join.channel_id, admitted);
+                    let outcome = match result {
+                        Ok(()) => JoinOutcome::Confirmed,
+                        Err(_) if unknown => JoinOutcome::Unknown,
+                        Err(_) => JoinOutcome::Rejected,
+                    };
+                    self.chat
+                        .join_finished(&join.channel_id, &join.participant, outcome);
                 }
                 if let Err(error) = result {
                     self.report_failure("Couldn't confirm your answer.", &error);
@@ -1048,21 +1053,17 @@ mod tests {
                 "page-garden",
                 updated(),
                 true,
-                vec!["3febe0d7-requester", "keep"],
+                Some(vec!["3febe0d7-requester", "keep"]),
             ),
-            (
-                "page-garden",
-                unknown(),
-                true,
-                vec!["3febe0d7-requester", "keep"],
-            ),
+            ("page-garden", unknown(), true, None),
             (
                 "page-garden",
                 Err(anyhow!("channel is full")),
                 true,
-                vec!["keep"],
+                Some(vec!["keep"]),
             ),
-            ("other", updated(), false, vec!["keep"]),
+            ("other", updated(), false, Some(vec!["keep"])),
+            ("other", unknown(), false, Some(vec!["keep"])),
         ] {
             let (mut app, _capture) = fixture();
             app.chat = chat::tests::managing(channel);
@@ -1076,8 +1077,10 @@ mod tests {
                 key: DECISION.into(),
                 result,
             });
-            let saved = chat::tests::save_members(&mut app.chat).unwrap();
-            let saved: Vec<_> = saved.iter().map(|id| id.0.as_str()).collect();
+            let saved = chat::tests::save_members(&mut app.chat);
+            let saved = saved
+                .as_ref()
+                .map(|saved| saved.iter().map(|id| id.0.as_str()).collect::<Vec<_>>());
             assert_eq!(saved, members, "{channel}");
         }
     }
