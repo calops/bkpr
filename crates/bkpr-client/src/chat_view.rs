@@ -7694,6 +7694,37 @@ mod tests {
     }
 
     #[test]
+    fn copying_nested_quote_lists_keeps_their_indent_at_eight_columns() {
+        let mut message = attachment_post(1, &[]).message;
+        message.text = "Before\n\n> > - a\n> >   - b\n\nAfter".into();
+        let mut chat = thread_with_posts(VecDeque::from([Entry::new(CopyAction::Save, message)]));
+        let screen = Size {
+            cols: 12,
+            rows: 25,
+            ..size()
+        };
+        paint_thread(&mut chat, screen, &Theme::default());
+        let outer = chat.paint.outer;
+        assert_eq!(history_body(chat.paint.history).0.width, 8);
+
+        let first = *chat.paint.rows.first().unwrap();
+        let last = *chat.paint.rows.last().unwrap();
+        assert!(chat.begin_history_selection(outer, screen, outer.x + first.x, outer.y + first.y));
+        assert!(chat.drag_history_selection(
+            outer,
+            screen,
+            outer.x + last.end - 1,
+            outer.y + last.y,
+            true
+        ));
+        chat.request_history_copy();
+        assert_eq!(
+            chat.take_history_copy(4096).unwrap().unwrap(),
+            b"Before\n\n> - a\n>   - b\n\nAfter",
+        );
+    }
+
+    #[test]
     fn copied_code_excludes_language_header_and_preserves_wrapped_indentation() {
         let body = "fn main() {\n    let label = \"Cafe\u{301} 界 with  two spaces and enough words to wrap across the channel\";\n\n    report(label);\n}";
         for cols in [56, 96] {

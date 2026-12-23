@@ -706,6 +706,18 @@ impl Document {
             .unwrap_or(0)
     }
 
+    fn preserve_quoted_graphemes(&self, line: &Line, columns: usize, minimum: usize) -> usize {
+        let widest = usize::from(line.widest_quoted_grapheme);
+        if widest <= columns {
+            return minimum.max(widest);
+        }
+        if minimum >= columns {
+            return minimum;
+        }
+        // An oversized cluster must not hide a smaller one that fits this viewport.
+        minimum.max(widest_grapheme(&self.text[line.text.clone()], columns))
+    }
+
     fn list_marker(&self, prefix: &Prefix) -> &str {
         match &prefix.item {
             Some(Marker::Bullet) => "- ",
@@ -719,15 +731,19 @@ impl Document {
         if prefix.quote_depth == 0 && prefix.indent == 0 && prefix.item.is_none() {
             return TextLayout::default();
         }
-        let budget = columns.saturating_sub(self.atom_width(&line.text, columns).max(2));
+        let minimum = self.atom_width(&line.text, columns).max(2);
+        let budget = columns.saturating_sub(self.preserve_quoted_graphemes(line, columns, minimum));
         let marker = self.list_marker(prefix).len();
         let marker = if marker <= budget {
             marker
         } else {
             usize::from(budget >= 2) * 2
         };
-        let quote = QuoteLayout::fit(prefix.quote_depth, budget - marker);
-        let indent = prefix.indent.min(budget - marker - quote.columns());
+        let remaining = budget - marker;
+        // Keep list nesting ahead of any additional quote rails.
+        let outer = QuoteLayout::fit(prefix.quote_depth.min(1), remaining);
+        let indent = prefix.indent.min(remaining - outer.columns());
+        let quote = QuoteLayout::fit(prefix.quote_depth, remaining - indent);
         TextLayout {
             quote,
             indent: indent as u8,
@@ -833,12 +849,23 @@ impl Document {
 // An ordered marker holds a u64 and ". "; continuation padding matches its width.
 const SPACES: &str = "                        ";
 const MAX_INDENT: usize = 6;
+const MAX_CELL_BYTES: usize = 8192;
+
+fn widest_grapheme(text: &str, columns: usize) -> usize {
+    text.graphemes(true)
+        .filter(|glyph| glyph.len() <= MAX_CELL_BYTES)
+        .map(|glyph| glyph.width())
+        .filter(|&width| width <= columns)
+        .max()
+        .unwrap_or(0)
+}
 
 #[derive(Debug)]
 struct Line {
     text: Range<usize>,
     spans: Range<usize>,
     prefix: Prefix,
+    widest_quoted_grapheme: u16,
     gap: bool,
     verbatim: bool,
     code_header: bool,
@@ -926,7 +953,7 @@ fn row_cut(
         // A canonical cell accepts at most 8192 text bytes, including any
         // standalone zero-width text the scene painter appends to it.
         cell_bytes = glyph.len() + if cells == 0 { cell_bytes } else { 0 };
-        let fits = cell_bytes <= 8192 && cells <= columns - used;
+        let fits = cell_bytes <= MAX_CELL_BYTES && cells <= columns - used;
         if offset == 0 && (!fits || cells == 0) {
             return Cut {
                 end: glyph.len(),
@@ -1138,9 +1165,9 @@ impl<'a> Builder<'a> {
             TagEnd::Strong => self.strong -= 1,
             TagEnd::Emphasis => self.italic -= 1,
             TagEnd::BlockQuote(_) => {
-                self.end_block();
+                self.finish_line(false);
                 self.quotes -= 1;
-                self.block_gap = self.block_gap.map(|_| self.quotes);
+                self.mark_block_gap();
             }
             TagEnd::CodeBlock => {
                 self.end_block();
@@ -1151,8 +1178,8 @@ impl<'a> Builder<'a> {
             TagEnd::List(_) => {
                 self.finish_line(false);
                 self.lists.pop();
-                if self.lists.is_empty() && !self.doc.lines.is_empty() {
-                    self.block_gap = Some(self.quotes);
+                if self.lists.is_empty() {
+                    self.mark_block_gap();
                 }
             }
             TagEnd::Item => {
@@ -1196,7 +1223,7 @@ impl<'a> Builder<'a> {
                     .expect("open table")
                     .finish(self.doc.lines.len());
                 self.doc.tables.push(table);
-                self.block_gap = Some(self.quotes);
+                self.mark_block_gap();
             }
             _ => (),
         }
@@ -1230,6 +1257,7 @@ impl<'a> Builder<'a> {
                     item: None,
                     show_marker: false,
                 },
+                widest_quoted_grapheme: 0,
                 gap: true,
                 verbatim: false,
                 code_header: false,
@@ -1239,6 +1267,7 @@ impl<'a> Builder<'a> {
             text: start..start,
             spans: spans..spans,
             prefix,
+            widest_quoted_grapheme: 0,
             gap: false,
             verbatim: self.code_block,
             code_header: self.code_header,
@@ -1247,7 +1276,13 @@ impl<'a> Builder<'a> {
 
     fn end_block(&mut self) {
         self.finish_line(false);
-        self.block_gap = (!self.doc.lines.is_empty()).then_some(self.quotes);
+        self.mark_block_gap();
+    }
+
+    fn mark_block_gap(&mut self) {
+        if !self.doc.lines.is_empty() {
+            self.block_gap = Some(self.block_gap.unwrap_or(self.quotes).min(self.quotes));
+        }
     }
 
     fn finish_line(&mut self, force: bool) {
@@ -1257,6 +1292,12 @@ impl<'a> Builder<'a> {
         if let Some(mut line) = self.open.take() {
             line.text.end = self.doc.text.len();
             line.spans.end = self.doc.spans.len();
+            if line.prefix.quote_depth != 0 {
+                let text = &self.doc.text[line.text.clone()];
+                if !text.is_ascii() {
+                    line.widest_quoted_grapheme = widest_grapheme(text, usize::MAX) as u16;
+                }
+            }
             self.doc.lines.push(line);
         }
     }
@@ -1878,6 +1919,24 @@ mod tests {
         assert!(row.contains(r"A \u{1b}\u{10eeee}\u{202e} [image: alt] link (javascript:\u{7}hi)"));
         assert!(!row.contains("hidden.test"));
         assert!(row.chars().all(|c| !unsafe_for_display(c)));
+    }
+
+    #[test]
+    fn nested_quote_gutter_compacts_for_a_representable_wide_grapheme() {
+        let glyph = "क्क्क";
+        let too_wide = "क्".repeat(5) + "क";
+        let source = format!("> > {glyph} {too_wide}");
+        let doc = Document::parse(&source);
+        let start = source.find(glyph).unwrap();
+
+        for columns in [3, 4, 5] {
+            let rows = doc.wrap(columns);
+            let row = &rows[0];
+            assert_eq!(text(row), glyph);
+            assert_eq!(row.runs[0].source, Some(start..start + glyph.len()));
+            assert!(row.quote_columns + text_width(glyph) <= columns);
+            assert!(rows.iter().skip(1).any(|row| text(row) == "�"));
+        }
     }
 
     #[test]
@@ -2633,6 +2692,27 @@ mod tests {
         });
         assert_eq!(layout.illustrations()[0].columns, 2..24);
         assert_eq!(layout.illustrations()[0].rows.len(), 1);
+    }
+
+    #[test]
+    fn empty_nested_quote_does_not_join_images_from_separate_quote_blocks() {
+        let doc = Document::parse("> ![one](attachment:a)\n\n> >\n>\n> ![two](attachment:b)");
+        let mut layout = Layout::default();
+        doc.layout_illustrations(24, (10, 20), true, &mut layout, |_| {
+            Some(IllustrationImage::Sized {
+                width: 60,
+                height: 100,
+            })
+        });
+        let [one, two] = layout.illustrations() else {
+            panic!("expected two image slots");
+        };
+        assert_eq!(one.columns, 2..24);
+        assert_eq!(two.columns, 2..24);
+        assert!(one.rows.end < two.rows.start);
+        let separator = doc.row(&layout, one.rows.end).unwrap();
+        assert_eq!(separator.quote.columns(), 0);
+        assert!(separator.runs().next().is_none());
     }
 
     #[test]

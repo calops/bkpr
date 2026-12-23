@@ -105,24 +105,27 @@ impl Table {
         let mut natural = vec![1; count];
         let mut widths = vec![1; count];
         let depth = document.lines[self.lines.start].prefix.quote_depth;
-        let mut atom_width = 0;
+        let mut body_width = 0;
         for row in &self.rows {
             for (col, &line) in row.iter().enumerate() {
-                let text = &document.lines[line].text;
-                let width = crate::text_width(&document.text[text.clone()]);
+                let line = &document.lines[line];
+                let width = crate::text_width(&document.text[line.text.clone()]);
                 natural[col] = natural[col].max(width);
-                let atom = document.atom_width(text, usize::MAX);
+                let atom = document.atom_width(&line.text, usize::MAX);
                 widths[col] = widths[col].max(width.min(8)).max(atom);
                 if depth != 0 {
-                    atom_width = atom_width.max(if atom <= columns {
+                    let fitting_atom = if atom <= columns {
                         atom
                     } else {
-                        document.atom_width(text, columns)
-                    });
+                        document.atom_width(&line.text, columns)
+                    };
+                    let minimum = document.preserve_quoted_graphemes(line, columns, fitting_atom);
+                    widths[col] = widths[col].max(minimum);
+                    body_width = body_width.max(minimum);
                 }
             }
         }
-        let quote = QuoteLayout::fit(depth, columns.saturating_sub(atom_width.max(2)));
+        let quote = QuoteLayout::fit(depth, columns.saturating_sub(body_width.max(2)));
         let columns = columns - quote.columns();
         let separators = count * 3 + 1;
         let minimum = widths.iter().sum::<usize>();
@@ -274,10 +277,10 @@ impl Table {
                         layout.rows.push(LayoutRow::Text(range, prefix))
                     });
                 }
-                let indent = (usize::from(columns >= 4) * 2).min(
-                    columns
-                        .saturating_sub(document.atom_width(&document.lines[value].text, columns)),
-                );
+                let line = &document.lines[value];
+                let atom = document.atom_width(&line.text, columns);
+                let minimum = document.preserve_quoted_graphemes(line, columns, atom);
+                let indent = (usize::from(columns >= 4) * 2).min(columns - minimum);
                 document.reflow_line(value, columns - indent, |range| {
                     let start = layout.cells.len();
                     layout.cells.push(Cell {
@@ -296,6 +299,28 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stacked_quote_table_keeps_a_representable_wide_value() {
+        let glyph = "क्क्क";
+        let source = format!("> > | Name | State |\n> > | --- | --- |\n> > | {glyph} | ready |");
+        let doc = Document::parse(&source);
+        let start = source.find(glyph).unwrap();
+        for columns in [5, 7] {
+            let rows = doc.wrap(columns);
+            assert!(
+                rows.iter()
+                    .flat_map(|row| &row.runs)
+                    .any(|run| run.source == Some(start..start + glyph.len()) && run.text == glyph),
+            );
+            assert!(
+                !rows
+                    .iter()
+                    .flat_map(|row| &row.runs)
+                    .any(|run| run.text == "�")
+            );
+        }
+    }
 
     #[test]
     fn quoted_tables_share_the_gutter_without_splitting_an_attachment_caption() {
