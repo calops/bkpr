@@ -1393,10 +1393,15 @@ impl Chat {
         }
     }
 
-    /// Settle the held join in an editor open on `channel`, adding the member unless rejected.
-    pub(super) fn join_finished(&mut self, channel: &ChannelId, admitted: Option<&Participant>) {
+    /// Settle the held join in an editor open on `channel`.
+    pub(super) fn join_finished(
+        &mut self,
+        channel: &ChannelId,
+        participant: &Participant,
+        outcome: chat_controls::JoinOutcome,
+    ) {
         if let Some(form) = self.channel_form(channel) {
-            form.join_finished(admitted);
+            form.join_finished(participant, outcome);
         }
     }
 

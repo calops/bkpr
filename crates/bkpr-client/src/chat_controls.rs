@@ -55,6 +55,17 @@ pub(super) enum EditorResult<'a> {
     Unknown(&'a str),
 }
 
+/// How the user's Yes to a join request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JoinOutcome {
+    /// The backend added the session.
+    Confirmed,
+    /// The backend added nobody.
+    Rejected,
+    /// The session may be a member by now; only a fresh read can tell.
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
 enum Write {
     Create,
@@ -72,6 +83,8 @@ enum SubmitState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Read {
     Saved,
+    /// A page of saved members requested before they had to be read again.
+    Outdated,
     Roster,
 }
 
@@ -181,6 +194,9 @@ pub(super) struct Editor {
     saved_mode: MembershipMode,
     saved: BTreeSet<ParticipantId>,
     selected: BTreeSet<ParticipantId>,
+    /// The draft's own changes, kept while the saved members are read again.
+    added: BTreeSet<ParticipantId>,
+    removed: BTreeSet<ParticipantId>,
     selected_labels: BTreeMap<ParticipantId, String>,
     saved_fetch: Fetch,
     roster_fetch: Fetch,
@@ -250,6 +266,8 @@ impl Editor {
             saved_mode: membership,
             saved: BTreeSet::new(),
             selected: BTreeSet::new(),
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
             selected_labels: BTreeMap::new(),
             saved_fetch,
             roster_fetch: Fetch::Queued(None),
@@ -317,6 +335,7 @@ impl Editor {
             return;
         };
         match (read, result) {
+            (Read::Outdated, _) => {}
             (
                 Read::Saved,
                 Ok(ChannelResponse::ExplicitMembers {
@@ -335,7 +354,8 @@ impl Editor {
                 if let Some(next) = next_after {
                     self.saved_fetch = Fetch::Queued(Some(next));
                 } else {
-                    self.selected.clone_from(&self.saved);
+                    self.selected = &(&self.saved - &std::mem::take(&mut self.removed))
+                        | &std::mem::take(&mut self.added);
                 }
             }
             (
@@ -378,8 +398,8 @@ impl Editor {
                     .err()
                     .unwrap_or_else(|| "Unexpected channel roster page".into());
                 let fetch = match read {
-                    Read::Saved => &mut self.saved_fetch,
                     Read::Roster => &mut self.roster_fetch,
+                    Read::Saved | Read::Outdated => &mut self.saved_fetch,
                 };
                 *fetch = Fetch::Failed(after, error);
             }
@@ -417,7 +437,14 @@ impl Editor {
                         if summary.membership == MembershipMode::WorkspaceWide {
                             self.selected.clear();
                         }
-                        self.saved.clone_from(&self.selected);
+                        if self.saved_ready() {
+                            self.saved.clone_from(&self.selected);
+                        } else {
+                            // The write applied the kept changes; the pending read may predate it.
+                            self.added.clear();
+                            self.removed.clear();
+                            self.reload_saved();
+                        }
                         self.selected_labels
                             .retain(|id, _| self.selected.contains(id));
                     }
@@ -435,18 +462,38 @@ impl Editor {
         self.joining = true;
     }
 
-    /// Release the hold and, unless the join was rejected, keep the new member in the saved list
-    /// and the draft.
-    pub(super) fn join_finished(&mut self, admitted: Option<&Participant>) {
+    /// Release the hold. A confirmed member joins the saved list and the draft; an unknown
+    /// outcome blocks membership saves until the saved list has been read again.
+    pub(super) fn join_finished(&mut self, participant: &Participant, outcome: JoinOutcome) {
         self.joining = false;
         self.error = None;
-        if let Some(participant) = admitted {
-            self.saved.insert(participant.id.clone());
-            self.selected.insert(participant.id.clone());
+        if outcome != JoinOutcome::Rejected {
             self.selected_labels
                 .insert(participant.id.clone(), participant.display_name.clone());
         }
+        match outcome {
+            JoinOutcome::Confirmed => {
+                self.saved.insert(participant.id.clone());
+                self.selected.insert(participant.id.clone());
+                self.removed.remove(&participant.id);
+            }
+            JoinOutcome::Unknown => self.reload_saved(),
+            JoinOutcome::Rejected => {}
+        }
         self.rebuild_rows();
+    }
+
+    /// Read the saved members again from the first page, then reapply the draft's own changes.
+    fn reload_saved(&mut self) {
+        if self.saved_ready() {
+            self.added = &self.selected - &self.saved;
+            self.removed = &self.saved - &self.selected;
+        }
+        self.saved.clear();
+        self.saved_fetch = Fetch::Queued(None);
+        if let Some((read @ Read::Saved, _)) = &mut self.in_flight {
+            *read = Read::Outdated;
+        }
     }
 
     /// Route one focused key, emitting a write only on deliberate submit.
@@ -752,7 +799,7 @@ impl Editor {
                             self.rebuild_rows();
                         }
                     }
-                } else if self.selected.len() == MAX_MEMBERS {
+                } else if self.selected.len() >= MAX_MEMBERS {
                     self.error = Some(format!(
                         "At most {MAX_MEMBERS} explicit members are allowed"
                     ));
@@ -1645,15 +1692,15 @@ pub(super) mod tests {
             kind: ParticipantKind::Agent,
             display_name: "Joined".into(),
         };
-        for (admitted, members) in [
-            (Some(&joined), vec![id("joined"), id("keep")]),
-            (None, vec![id("keep")]),
+        for (outcome, members) in [
+            (JoinOutcome::Confirmed, vec![id("joined"), id("keep")]),
+            (JoinOutcome::Rejected, vec![id("keep")]),
         ] {
             let mut editor = dirty_editor(&channel);
             editor.join_started();
             assert_eq!(save_members(&mut editor), None);
             assert!(editor.error.is_some());
-            editor.join_finished(admitted);
+            editor.join_finished(&joined, outcome);
             assert!(editor.error.is_none());
             assert_eq!(save_members(&mut editor), Some(members));
         }
@@ -1664,10 +1711,11 @@ pub(super) mod tests {
         let mut pages = full.chunks(usize::from(MAX_PAGE_LIMIT)).peekable();
         let mut editor = Editor::manage(&channel).unwrap();
         editor.join_started();
-        editor.join_finished(Some(&Participant {
+        let last = Participant {
             id: id("m255"),
             ..joined
-        }));
+        };
+        editor.join_finished(&last, JoinOutcome::Confirmed);
         while let Some(page) = pages.next() {
             editor.take_observation().unwrap();
             let page: Vec<_> = page.iter().map(String::as_str).collect();
@@ -1678,6 +1726,61 @@ pub(super) mod tests {
         let members = save_members(&mut editor).unwrap();
         assert_eq!(members.len(), MAX_MEMBERS - 1);
         assert!(members.contains(&id("m255")));
+    }
+
+    #[test]
+    fn an_unconfirmed_join_reloads_members_and_keeps_only_the_drafts_own_changes() {
+        let channel = summary(MembershipMode::Explicit);
+        let joined = Participant {
+            id: id("joined"),
+            kind: ParticipantKind::Agent,
+            display_name: "Joined".into(),
+        };
+        for (current, members) in [
+            (vec!["drop", "keep"], vec!["keep", "picked"]),
+            (
+                vec!["drop", "joined", "keep"],
+                vec!["joined", "keep", "picked"],
+            ),
+            (vec!["elsewhere"], vec!["elsewhere", "picked"]),
+        ] {
+            let mut editor = dirty_editor(&channel);
+            editor.take_observation().unwrap();
+            editor.observe(Ok(roster(&["picked"], None)));
+            enter(&mut editor, Field::Member(id("picked")));
+            editor.join_started();
+            editor.join_finished(&joined, JoinOutcome::Unknown);
+            assert_eq!(save_members(&mut editor), None);
+            let mut read = editor.take_observation();
+            for _ in 0..2 {
+                assert!(matches!(
+                    read,
+                    Some(ChannelRequest::ListExplicitMembers { after: None, .. })
+                ));
+                editor.join_finished(&joined, JoinOutcome::Unknown);
+                editor.observe(Ok(saved(&["drop", "stale"], None)));
+                assert_eq!(save_members(&mut editor), None);
+                read = editor.take_observation();
+            }
+            editor.observe(Err("connection lost".into()));
+            assert_eq!(save_members(&mut editor), None);
+            enter(&mut editor, Field::RetrySaved);
+            editor.take_observation().unwrap();
+            editor.observe(Ok(saved(&current, None)));
+            let members = members.into_iter().map(id).collect();
+            assert_eq!(save_members(&mut editor), Some(members));
+        }
+
+        let mut editor = dirty_editor(&channel);
+        assert!(save_members(&mut editor).is_some());
+        editor.join_finished(&joined, JoinOutcome::Unknown);
+        editor.take_observation().unwrap();
+        editor.finish(EditorResult::Applied(&channel));
+        editor.observe(Ok(saved(&["drop", "keep"], None)));
+        editor.take_observation().unwrap();
+        editor.observe(Ok(saved(&["drop", "keep"], None)));
+        assert_eq!(save_members(&mut editor), None);
+        assert!(editor.selected.contains(&id("drop")));
     }
 
     #[test]
