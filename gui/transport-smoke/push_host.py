@@ -10,7 +10,8 @@ import subprocess
 import sys
 import uuid
 
-from run import freeze, pair_versions, require, wait_for
+from channels import channel_commands, channel_console
+from run import freeze, pair_versions, private_env, require, wait_for
 from runtime import digest, native
 
 SESSION = "push-source"
@@ -183,13 +184,36 @@ class Host:
         wait_for(lambda: self.pane_state().get("title") == f"processed-{state}",
                  "Backend did not process actual PTY status")
 
-    def post_report(self, text):
-        """Post a user-attention report to #desk as the authenticated synthetic agent."""
+    def agent_request(self, request):
+        """Send a capture request through the authenticated synthetic agent."""
         self.emit("working")
-        request = {"method": "channel_post", "channel_id": "#desk", "intent": "report",
-                   "idempotency_key": f"fixture-{uuid.uuid4().hex}", "text": text}
         self.fifo.with_name(self.fifo.name + ".post.json").write_text(json.dumps(request))
         self.emit("post")
+        return json.loads(self.fifo.with_name(self.fifo.name + ".posted.json").read_text())
+
+    def post_report(self, text):
+        """Post a user-attention report to #desk as the authenticated synthetic agent."""
+        self.agent_request({"method": "channel_post", "channel_id": "#desk", "intent": "report",
+                            "idempotency_key": f"fixture-{uuid.uuid4().hex}", "text": text})
+
+    def channel_user(self):
+        """Open registered user consoles with a private fixture identity."""
+        root = self.root
+        self.owned.command([native("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f", root / "client"])
+        with (root / "authorized_keys").open("ab") as keys:
+            keys.write(b"restrict " + (root / "client.pub").read_bytes())
+        env = private_env(root / "chat-user")
+        console = channel_console(self.bkpr, native("ssh"), root, SSH_PORT, "bkpr-push-fixture", self.session, env)
+
+        def attempt(label, source):
+            result = subprocess.run(console, cwd=env["HOME"], env=env, stdin=source, capture_output=True, timeout=60)
+            require(result.returncode == 0, f"{label} failed over private SSH: {result.stderr.decode(errors='replace')}")
+            return result.stdout.decode()
+
+        def commands(label, requests):
+            return channel_commands(attempt, label, self.session, requests)
+
+        return commands
 
     def prepare_ssh(self, device_key, *, password=None):
         require(not any(Path(path).exists() for path in ("/etc/ssh/sshrc", "/usr/local/etc/sshrc")),

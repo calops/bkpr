@@ -265,15 +265,15 @@ The connected emulator exercise seeds 65 posts in `#desk`, opens the latest hist
 
 ### Backend confirmations
 
-Foreground attached sessions subscribe to native role approvals without opening a terminal. The shared consent dialog binds its buttons and dismissal inputs to the exact displayed request and decision generation. Source retirement synchronously revokes queued decisions before asynchronous teardown; transport rechecks that fence at native dispatch. Held Back, legacy Back releases and repeated Escape cannot dismiss a replacement prompt. Clipboard consent belongs only to the selected live pane; it does not grant sizing or remember permission. Android uses `ClipboardManager` through the existing JNI boundary so plain text/HTML and exact bytes are not reduced to a string-only clipboard API. Unsupported representations remain explicit.
+Foreground attached sessions receive Coordinator and channel join requests through one subscription without opening a terminal. **Allow join** gives the requesting session access to earlier posts. **Deny** refuses the join for that session. Back and Escape dismiss a join request locally without recording a refusal. The shared consent dialog binds its buttons and dismissal inputs to the exact displayed request and decision generation. Source retirement synchronously revokes queued decisions before asynchronous teardown; transport rechecks that fence at native dispatch. Held Back, legacy Back releases and repeated Escape cannot dismiss a replacement prompt. Clipboard consent belongs only to the selected live pane; it does not grant sizing or remember permission. Android uses `ClipboardManager` through the existing JNI boundary so plain text/HTML and exact bytes are not reduced to a string-only clipboard API. Unsupported representations remain explicit.
 
-Headless regressions cover queued role decisions retired while awaiting a native stream, synchronous focus revocation, dismissal replacement and cross-kind dialog errors:
+Headless regressions cover queued role decisions retired while awaiting a native stream, synchronous focus revocation, Back gestures that cross prompt changes, dismissal without refusal and cross-kind dialog errors:
 
 ```sh
 nix develop .#mobile -c cargo test --manifest-path gui/Cargo.toml --workspace prompts::tests
 ```
 
-After building the native pair and Linux foreground client, the private real-SSH role exercise verifies approval, denial and a held press across prompt replacement:
+After building the native pair and Linux foreground client, the private real-SSH exercise checks Coordinator decisions, a held press across prompt replacement and the exact channel membership after allowing or denying a join:
 
 ```sh
 nix develop .#mobile -c bash -eu -c '
@@ -286,7 +286,7 @@ nix develop .#mobile -c bash -eu -c '
 '
 ```
 
-`gui/transport-smoke/android_prompts.py` additionally drives a fresh API 35 emulator through AndroidKeyStore enrollment, role consent and real OS clipboard decisions. It takes `--sdk`, `--pair`, `--apk` and a new `--out` directory under the same private namespace wrapper in `.#mobile-android-lab`. It uses synthetic harness actors, not model services; receipts, screenshots and owned-process cleanup are retained with the result.
+`gui/transport-smoke/android_prompts.py` additionally drives a fresh API 35 emulator through AndroidKeyStore enrollment, Coordinator and channel join decisions, and real OS clipboard access. It takes `--sdk`, `--pair`, `--apk` and a new `--out` directory under the same private namespace wrapper in `.#mobile-android-lab`. It uses synthetic harness actors, not model services; receipts, screenshots and owned-process cleanup are retained with the result.
 
 ### Scrolling measurements
 

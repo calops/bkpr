@@ -1837,13 +1837,16 @@ Scroll a clipped question with the wheel, arrows, or Page Up/Down. Esc
 dismisses the dialog without deciding the request. A withdrawn request
 closes its dialog. Read-only attachments don't receive role prompts.
 
-When a session asks to join a channel, the same dialog names the session,
-channel and workspace, and shows its reason, if it gave one, after **It says**.
-Yes adds only that session, which can then read all earlier posts. No refuses it
-for the rest of that session; use **Invite member** if you change your mind. Esc
-leaves the request open until it expires. The dialog opens in a terminal, not
-yet in the phone app: while the phone app is in the foreground on that session,
-the request waits until you go back to the terminal, or expires.
+When a session asks to join a channel, the terminal or the foreground phone
+app shows the session, channel and workspace. **It says** introduces the
+session’s own reason, if it gave one. On the phone, you can answer for an
+attached session without opening a terminal pane.
+
+**Yes** on the terminal or **Allow join** on the phone adds only that session.
+It can then read all earlier posts. **No** or **Deny** refuses the request
+for the rest of that session. Use **Invite member** if you change your mind.
+Esc or the phone’s Back gesture dismisses the prompt without deciding.
+The request stays pending until someone answers it or it expires.
 
 The current `#coordinator` thread is private to the user and the holder.
 Previous tenures are read-only archives visible to the user. A historical
@@ -3095,7 +3098,8 @@ events; use a role-capable attachment for approval.
 
 `Snapshot.join_approvals` lists the attachment's current join prompts, and
 `DecideJoin` answers one. Join prompts go to the same attachment as role
-prompts, whether or not that client can show them.
+prompts. Older clients that ignore the optional list can still receive
+the requests without displaying them.
 
 ### Join requests
 

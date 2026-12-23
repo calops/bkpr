@@ -1,4 +1,4 @@
-"""Verify role consent and exact clipboard bytes on a fresh isolated Android device.
+"""Verify role and channel join consent and exact clipboard bytes on a fresh isolated Android device.
 
 Run inside private user/mount/network/PID namespaces with the mobile-android-lab
 shell. Uses real OpenSSH, AndroidKeyStore, ClipboardManager and the native daemon;
@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from run import private_env, require, wait_for
 from android import PACKAGE
+from prompts import exercise_channel_join
 from push import boot_device, foreground_control, install, private_network, tap_foreground
 from push_host import Host, SESSION, SSH_PORT, WORKSPACE
 from runtime import OwnedProcesses, digest, native, write_json
@@ -89,6 +90,15 @@ def exercise(args, root, owned, proof):
                 "Android consent did not grant the exact authenticated requester")
         proof["role"] = role
 
+        def consent(name, approve):
+            heading = foreground_control(lab, "Join channel?", text_only=True, save=f"join-{name}-prompt")
+            foreground_control(lab, name, text_only=True)
+            tap_foreground(lab, "Allow join" if approve else "Deny", beside="Deny" if approve else None,
+                           save=f"join-{name}-decision")
+            return heading
+
+        proof["channel_join"] = exercise_channel_join(host, proof["source"]["launch_id"], consent)
+
         host.emit("clip-ready")
         tap_foreground(lab, SESSION)
         tap_foreground(lab, WORKSPACE)
@@ -156,7 +166,7 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    proof = {"passed": False, "network": private_network(), "authority": "real SSH, native role approval and OS clipboard; no model services"}
+    proof = {"passed": False, "network": private_network(), "authority": "real SSH, native role and channel join approval and OS clipboard; no model services"}
     with tempfile.TemporaryDirectory(prefix="bkc.", dir="/tmp") as directory:
         root = Path(directory)
         (root / "h").mkdir(mode=0o700)

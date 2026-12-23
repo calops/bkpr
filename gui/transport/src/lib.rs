@@ -55,7 +55,7 @@ pub use profile::{HostProfile, HostProfiles, RemotePreferences, SavedProfile};
 pub use bkpr_protocol::channels::{
     AttachmentDescriptor, AttachmentId, AttachmentKind, ChannelId, MAX_ATTACHMENTS, PostIntent,
 };
-pub use bkpr_protocol::roles::{RoleApproval, RoleGrant, RoleRequestId};
+pub use bkpr_protocol::roles::{Approval, RoleGrant, RoleRequestId};
 pub use bkpr_protocol::usage::{UsageThresholds, UsageView};
 pub use bkpr_protocol::{
     ClipboardContent, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
@@ -85,7 +85,7 @@ pub use pane_input::{
     PaneInput, PaneInputOutcome, PaneInputReceiver, PaneInputSender, PaneInputSubmitError,
     pane_input_channel,
 };
-pub use prompts::{RoleDecision, watch_role_approvals};
+pub use prompts::{Decision, watch_approvals};
 pub use push::{
     HostPush, NotificationDestination, PushHostError, new_push_request_id, notification_catalog,
 };

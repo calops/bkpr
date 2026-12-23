@@ -11,13 +11,12 @@ import signal
 import socket
 import socketserver
 import stat
-import subprocess
 import sys
 from types import SimpleNamespace
 
-from channels import channel_commands, channel_console, seed_history
-from push import (ADB_PORT, SERIAL, SIZE, SSH_PORT, SESSION, WORKSPACE, AndroidLab, Host, OwnedProcesses,
-                  certificate, configure_ntfy, enroll, foreground_control, native, private_env,
+from channels import seed_history
+from push import (ADB_PORT, SERIAL, SIZE, SESSION, WORKSPACE, AndroidLab, Host, OwnedProcesses,
+                  certificate, configure_ntfy, enroll, foreground_control, private_env,
                   private_network, require, run_server, start_distributor_settings, wait_for)
 
 
@@ -85,22 +84,7 @@ def send_attention(stream_dir):
 
 
 def seed_chat(host):
-    root = host.root
-    host.owned.command([native("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f", root / "client"])
-    with (root / "authorized_keys").open("ab") as keys:
-        keys.write(b"restrict " + (root / "client.pub").read_bytes())
-    env = private_env(root / "chat-user")
-    console = channel_console(host.bkpr, native("ssh"), root, SSH_PORT, "bkpr-push-fixture", host.session, env)
-
-    def attempt(label, source):
-        result = subprocess.run(console, cwd=env["HOME"], env=env, stdin=source, capture_output=True, timeout=60)
-        require(result.returncode == 0, f"{label} failed over private SSH: {result.stderr.decode(errors='replace')}")
-        return result.stdout.decode()
-
-    def commands(label, requests):
-        return channel_commands(attempt, label, host.session, requests)
-
-    seed_history(commands, host.pane_state()["workspace_id"])
+    seed_history(host.channel_user(), host.pane_state()["workspace_id"])
 
 
 def run(pair, stream_dir):
