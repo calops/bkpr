@@ -27,7 +27,7 @@ typed `NotificationKind` table:
 
 | Backend source/event | Kind | Default |
 | --- | --- | --- |
-| Committed channel attention (questions and reports selected by channel policy) | `attention` | enabled |
+| Committed channel attention (notes, questions and reports selected by channel policy) | `attention` | enabled |
 | Blocked agent attention (question, permission or auth category, or uncategorized) | `attention` | enabled |
 | Explicit harness error | `error` | enabled |
 | All observed live agents in a session become idle after activity | `all_idle` | enabled |
@@ -35,7 +35,7 @@ typed `NotificationKind` table:
 | Explicit harness-reported done | `done` | disabled |
 
 Channel attention shares the `attention` kind with blocked agent attention:
-both channel question and report intents notify by default once the channel's
+channel note, question and report intents notify by default once the channel's
 attention settings make the post user-attention. Blocked attention delivers
 every validated category, including `auth`, because each requests explicit user
 action. Completion and per-agent idle are still derived and recorded in volatile
@@ -130,7 +130,7 @@ CI completion, application bells and explicit OSC application notification reque
 
 Existing agent inbox wake `Notification` and `whoami.notification_ready` remain their current native receiver/delivery domain. User alerts never reuse agent inboxes, wake receipts or processed-message acknowledgements.
 
-Channel policy selects which agent questions and reports request user attention.
+Channel policy selects which agent notes, questions and reports request user attention.
 For eligible posts, the channel transaction retains bounded pending work. The
 host commits its policy decision before the session retires that work, recording
 a notification and destination jobs only when their policies allow it.
@@ -377,7 +377,7 @@ Each admitted session has one cancellable observer outside the management-worker
 
 Only a positively observed, locally focused application pane with matching current source identity suppresses an alert. Logical session focus is not physical evidence. Click navigation requires confirmed activation reporting and closure support; otherwise the terminal may provide focus-only or non-actionable presentation according to its capabilities. Activation checks attachment generation, host/session runtime, pane ownership, process birth, launch and binding generation against current published metadata, then uses ordinary client navigation. Retired sources and blocking dialogs produce an honest local toast, not input injection, process creation or deferred automatic navigation.
 
-Workspace channel questions and reports arrive on the same notification
+Workspace channel notes, questions and reports arrive on the same notification
 subscription as pane alerts. The typed source carries the owning session,
 workspace, channel, message ID and sequence, not the body or attachments.
 Clicking opens the original message. The TUI suppresses presentation only

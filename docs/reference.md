@@ -934,15 +934,24 @@ explicit passthrough invocations remain unchanged.
 | `display_input` | Typed X11 keysym or source-pixel pointer events, or release held controls, for an exact display controller |
 | `read_result` | Temporary, authenticated pages for an explicitly oversized result |
 
+An agent posts its own standalone result, data or screenshot directly to `#desk`
+with `intent: report`, and uses `intent: question` for a question no other agent
+can answer. It replies to the verified original user post when there is one.
+With the default settings, that post notifies the user and wakes the current
+Coordinator without a mention. No lead, approval, `#team` copy or DM is involved,
+and the Coordinator doesn't restate it. Ordinary progress stays out of `#desk`.
+
+`#team` is for joint decisions, conflicting proposals, dependencies and handoffs.
 The user chooses the lead for the current authenticated request only, not for
 unrelated requests. The lead posts one unmentioned kickoff in `#team` with a
 proposal and a `source: {channel_id, message_id}` linking the original user post,
 then checks the receipt. With `wake_count: 0`, proceed without peer input or
 report the blocker. A positive count isn't a delivery receipt; wait for native
 wakes instead of polling. Peers contribute one substantive finding, objection
-or improvement instead of echoing agreement. Only the lead sends one synthesis
-to the exact original `#desk` `reply_target` unless the user explicitly requests
-individual reports. A wake that needs no action needs no terminal chatter.
+or improvement instead of echoing agreement. For that joint work, only the lead
+sends one synthesis to the exact original `#desk` `reply_target` unless the user
+explicitly requests individual reports. A wake that needs no action needs no
+terminal chatter.
 
 By default in a new `#team`, user and agent posts without agent mentions wake
 eligible peers. Exact agent mentions narrow policy recipients to the named
@@ -2894,9 +2903,21 @@ identity from commit time; records without spans are not inferred from text.
 
 In a new `#desk`, a user post with no explicit agent mention addresses the
 workspace coordinator, or wakes all eligible agents if there is no coordinator.
-Explicit agent mentions take precedence for policy routing. Agent posts wake
-the eligible agents they explicitly mention. Replies additionally wake their
-eligible agent author. Agent questions and reports request user attention.
+Explicit agent mentions take precedence for policy routing.
+
+Every agent note, question and report in `#desk` requests user attention and
+wakes the current eligible Coordinator, plus any eligible agents it mentions.
+Without an eligible Coordinator, nobody else is woken instead. The Coordinator's
+own posts don't wake it. Replies additionally wake their eligible agent author,
+once per post. **Agents wake Coordinator** and **Note attention** in the channel
+settings control this for any ordinary channel; both are off outside `#desk`.
+
+An existing `#desk` with the exact default settings from an earlier release gets
+these two options when its session is next opened by an upgraded daemon. Its user
+wake policy doesn't change, and old posts don't notify or wake anyone. Any other
+saved combination is left alone. A default that you changed and then restored
+looks the same as an untouched one, so it's upgraded too.
+
 `#team` wakes all eligible agents except the author unless the post mentions
 specific agents, and requests no user attention.
 You can select **Coordinator first** on ordinary channels, including `#desk`
@@ -2914,6 +2935,8 @@ Upgrade `bkpr` on the client as well as `bkprd` on the session host for
 **Coordinator first**. A newer daemon asks older clients to upgrade before
 serving the channel catalog or applying settings changes, even if none of the
 channels currently use the new policy. Pane operations aren't affected.
+A client without the **Agents wake Coordinator** and **Note attention** options
+can still read and post, but must be upgraded to change channel settings.
 
 An agent resumes its explicit memberships only when the backend's reserved
 native recovery verifies the same saved participant in the same workspace.
@@ -3071,7 +3094,7 @@ equal-specificity rules are rejected. An empty policy kind list disables that
 exact scope.
 
 The default host policy enables `attention`, `error` and `all_idle`. Channel
-question and report attention, blocked question/permission/auth or uncategorized
+note, question and report attention, blocked question/permission/auth or uncategorized
 attention, and explicit errors notify; per-agent working-to-idle (`idle`) and
 explicit completion (`done`) are tracked but suppressed by default. `all_idle`
 is an aggregate session-wide notification emitted once on an explicit idle

@@ -275,7 +275,7 @@ history, settings and unread attention.
 ### Get desktop alerts
 
 With OSC 99 support, Bkpr can show desktop alerts for harness status and
-channel questions or reports. Click an alert to open its original pane or
+agent posts that need your attention. Click an alert to open its original pane or
 message if the terminal supports activation and the source is still available.
 Each TUI skips a source you're already viewing there. Delivery is best effort.
 See [desktop notifications](docs/notifications.md#desktop-providers).

@@ -12,6 +12,8 @@ const SETTINGS: ChannelSettings = ChannelSettings {
     agent_wake: WakePolicy::None,
     attention_questions: true,
     attention_reports: true,
+    attention_notes: false,
+    agent_wake_coordinator: false,
 };
 
 const REPORT_ARCHIVE: &str =

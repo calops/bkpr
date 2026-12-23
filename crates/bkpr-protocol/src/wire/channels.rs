@@ -72,6 +72,12 @@ pub(super) fn read_operation(
             "upgrade the Bkpr client for Coordinator first channel settings"
         );
     }
+    // A settings write replaces every field, so an unaware client would clear these.
+    ensure!(
+        value.supports_agent_post_defaults()?
+            || !matches!(request, g::ChannelRequestRef::ChannelRequestSetSettings(_)),
+        "upgrade the Bkpr client to change channel settings"
+    );
     read_request(request, budget, depth)
 }
 
@@ -1567,6 +1573,8 @@ fn write_settings(
         g::WakePolicy::from(value.agent_wake),
         value.attention_questions,
         value.attention_reports,
+        value.attention_notes,
+        value.agent_wake_coordinator,
     ))
 }
 
@@ -1581,6 +1589,8 @@ fn read_settings(
         agent_wake: v.agent_wake()?.into(),
         attention_questions: v.attention_questions()?,
         attention_reports: v.attention_reports()?,
+        attention_notes: v.attention_notes()?,
+        agent_wake_coordinator: v.agent_wake_coordinator()?,
     })
 }
 
@@ -2073,7 +2083,7 @@ mod file_request_tests {
         );
         let begin = g::ChannelRequestBeginFile::create(&mut b, channel, key, spec);
         let request = g::ChannelRequest::create_channel_request_begin_file(&mut b, begin);
-        let channels = g::OperationChannels::create(&mut b, request, false);
+        let channels = g::OperationChannels::create(&mut b, request, false, false);
         let operation = g::Operation::create_operation_channels(&mut b, channels);
         let root = g::Request::create(&mut b, PROTOCOL_VERSION, operation, false, false, false);
         assert!(decode_request(b.finish(root, None)).is_err());
