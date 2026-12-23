@@ -437,14 +437,7 @@ impl Editor {
                         if summary.membership == MembershipMode::WorkspaceWide {
                             self.selected.clear();
                         }
-                        if self.saved_ready() {
-                            self.saved.clone_from(&self.selected);
-                        } else {
-                            // The write applied the kept changes; the pending read may predate it.
-                            self.added.clear();
-                            self.removed.clear();
-                            self.reload_saved();
-                        }
+                        self.saved.clone_from(&self.selected);
                         self.selected_labels
                             .retain(|id, _| self.selected.contains(id));
                     }
@@ -1670,6 +1663,20 @@ pub(super) mod tests {
         editor
     }
 
+    /// Answer the editor's outstanding read of saved members, if it is waiting for one.
+    pub(in crate::app) fn load_members(editor: &mut Editor, members: &[&str]) -> bool {
+        let read = editor.take_observation();
+        let saving = matches!(read, Some(ChannelRequest::ListExplicitMembers { .. }));
+        if saving {
+            editor.observe(Ok(saved(members, None)));
+        }
+        saving
+    }
+
+    pub(in crate::app) fn toggle_member(editor: &mut Editor, member: &str) {
+        enter(editor, Field::Member(id(member)));
+    }
+
     pub(in crate::app) fn save_members(editor: &mut Editor) -> Option<Vec<ParticipantId>> {
         match enter(editor, Field::SaveMembership) {
             EditorAction::Submit(ChannelRequest::SetMembership { members, .. }) => Some(members),
@@ -1770,17 +1777,6 @@ pub(super) mod tests {
             let members = members.into_iter().map(id).collect();
             assert_eq!(save_members(&mut editor), Some(members));
         }
-
-        let mut editor = dirty_editor(&channel);
-        assert!(save_members(&mut editor).is_some());
-        editor.join_finished(&joined, JoinOutcome::Unknown);
-        editor.take_observation().unwrap();
-        editor.finish(EditorResult::Applied(&channel));
-        editor.observe(Ok(saved(&["drop", "keep"], None)));
-        editor.take_observation().unwrap();
-        editor.observe(Ok(saved(&["drop", "keep"], None)));
-        assert_eq!(save_members(&mut editor), None);
-        assert!(editor.selected.contains(&id("drop")));
     }
 
     #[test]

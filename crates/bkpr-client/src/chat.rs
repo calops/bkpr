@@ -544,6 +544,13 @@ impl AttachmentSpanSupport {
     }
 }
 
+/// The user's Yes to a join request, until it and any save it overlaps are settled.
+struct Joining {
+    channel: ChannelId,
+    overlaps_write: bool,
+    answer: Option<(Participant, chat_controls::JoinOutcome)>,
+}
+
 #[derive(Default)]
 pub(super) struct Chat {
     // A Chat belongs to one App and registered endpoint runtime; reconnect constructs a new App.
@@ -579,6 +586,7 @@ pub(super) struct Chat {
     epoch: u64,
     next: u64,
     editor: Option<Editor>,
+    joining: Option<Joining>,
     path_prompt: Option<(PathTarget, path_form::PathForm)>,
     copy_action: CopyAction,
     downloads: Option<&'static download_paths::Directory>,
@@ -1386,23 +1394,52 @@ impl Chat {
             .filter(|form| form.channel_id() == Some(channel))
     }
 
-    /// Hold membership saves of an editor open on `channel` while a join is being confirmed.
+    /// Hold membership saves of any editor on `channel` while the user's Yes is being confirmed.
     pub(super) fn join_started(&mut self, channel: &ChannelId) {
+        self.joining = Some(Joining {
+            channel: channel.clone(),
+            overlaps_write: self.editor_write_pending(),
+            answer: None,
+        });
         if let Some(form) = self.channel_form(channel) {
             form.join_started();
         }
     }
 
-    /// Settle the held join in an editor open on `channel`.
+    /// Record how the Yes ended and release the hold, unless an earlier save is still out.
     pub(super) fn join_finished(
         &mut self,
-        channel: &ChannelId,
-        participant: &Participant,
+        participant: Participant,
         outcome: chat_controls::JoinOutcome,
     ) {
-        if let Some(form) = self.channel_form(channel) {
-            form.join_finished(participant, outcome);
+        if let Some(joining) = &mut self.joining {
+            joining.answer = Some((participant, outcome));
+            self.settle_join();
         }
+    }
+
+    fn settle_join(&mut self) {
+        let write_pending = self.editor_write_pending();
+        let Some(joining) = self
+            .joining
+            .take_if(|join| join.answer.is_some() && !(join.overlaps_write && write_pending))
+        else {
+            return;
+        };
+        let (participant, mut outcome) = joining.answer.expect("checked answer");
+        if joining.overlaps_write {
+            // Either of the two could have committed last.
+            outcome = chat_controls::JoinOutcome::Unknown;
+        }
+        if let Some(form) = self.channel_form(&joining.channel) {
+            form.join_finished(&participant, outcome);
+        }
+    }
+
+    fn editor_write_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|kind| matches!(kind, JobKind::EditorWrite(_)))
     }
 
     pub(super) fn cancel_editor_press(&mut self) {
@@ -1613,7 +1650,14 @@ impl Chat {
         } else {
             self.summary().and_then(chat_controls::Editor::manage)
         };
-        self.editor = form.map(|form| {
+        self.editor = form.map(|mut form| {
+            if self
+                .joining
+                .as_ref()
+                .is_some_and(|join| form.channel_id() == Some(&join.channel))
+            {
+                form.join_started();
+            }
             self.next = self.next.wrapping_add(1);
             Editor {
                 token: self.next,
@@ -3146,6 +3190,7 @@ impl Chat {
                             self.editor = None;
                             self.select(id);
                         }
+                        self.settle_join();
                     }
                     result => {
                         let error = result.err().unwrap_or_else(|| {
@@ -3163,6 +3208,7 @@ impl Chat {
                                 EditorResult::Rejected(&description)
                             });
                         }
+                        self.settle_join();
                         return Some(Feedback::failure(
                             "Couldn't confirm a channel change.",
                             error,
@@ -3369,6 +3415,83 @@ pub(super) mod tests {
                 form: chat_controls::tests::dirty_editor(&summary),
             }),
             ..Chat::default()
+        }
+    }
+
+    #[test]
+    fn a_reopened_editor_keeps_the_hold_until_the_join_is_answered() {
+        let (mut chat, channel) = open_chat();
+        chat.catalog.get_mut(&channel).unwrap().membership = MembershipMode::Explicit;
+        chat.start_editor(false);
+        chat.join_started(&channel);
+        chat.close_editor();
+        chat.start_editor(false);
+        reopened_draft(&mut chat);
+        assert_eq!(save_members(&mut chat), None);
+        chat.join_finished(joined(), chat_controls::JoinOutcome::Confirmed);
+        assert_eq!(
+            save_members(&mut chat),
+            Some(vec![joined().id, ParticipantId("keep".into())])
+        );
+    }
+
+    #[test]
+    fn a_join_that_overlaps_a_save_reloads_the_members_once_both_settle() {
+        for (outcome, join_first, reopen) in [
+            (chat_controls::JoinOutcome::Confirmed, true, false),
+            (chat_controls::JoinOutcome::Confirmed, false, false),
+            (chat_controls::JoinOutcome::Unknown, true, false),
+            (chat_controls::JoinOutcome::Confirmed, true, true),
+        ] {
+            let (mut chat, channel) = open_chat();
+            chat.catalog.get_mut(&channel).unwrap().membership = MembershipMode::Explicit;
+            let mut summary = chat.catalog[&channel].clone();
+            summary.membership = MembershipMode::Explicit;
+            chat.start_editor(false);
+            reopened_draft(&mut chat);
+            assert!(save_members(&mut chat).is_some());
+            let write = chat.track(JobKind::EditorWrite(chat.editor.as_ref().unwrap().token));
+            chat.join_started(&channel);
+            if reopen {
+                chat.close_editor();
+                chat.start_editor(false);
+                reopened_draft(&mut chat);
+            }
+            let saved = Ok(Completion::Response(ChannelResponse::Channel {
+                channel: summary,
+            }));
+            if join_first {
+                chat.join_finished(joined(), outcome);
+                assert_eq!(save_members(&mut chat), None);
+                chat.complete(&write, saved);
+            } else {
+                chat.complete(&write, saved);
+                assert_eq!(save_members(&mut chat), None);
+                chat.join_finished(joined(), outcome);
+            }
+            assert_eq!(save_members(&mut chat), None);
+            let form = &mut chat.editor.as_mut().unwrap().form;
+            assert!(chat_controls::tests::load_members(form, &["keep", "other"]));
+            chat_controls::tests::toggle_member(form, "other");
+            assert_eq!(
+                save_members(&mut chat),
+                Some(vec![ParticipantId("keep".into())])
+            );
+        }
+    }
+
+    /// Load `drop` and `keep` into the open editor, then untick `drop`.
+    fn reopened_draft(chat: &mut Chat) {
+        let form = &mut chat.editor.as_mut().unwrap().form;
+        assert!(chat_controls::tests::load_members(form, &["drop", "keep"]));
+        chat_controls::tests::toggle_member(form, "drop");
+    }
+
+    fn joined() -> Participant {
+        Participant {
+            id: ParticipantId("joined".into()),
+            kind: ParticipantKind::Agent,
+            display_name: "Joined".into(),
         }
     }
 
