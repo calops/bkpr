@@ -357,7 +357,11 @@ pub(super) enum JobKind {
     RoleSet(ChannelId),
     AssignRole(String),
     EditorRead(u64),
-    EditorWrite(u64),
+    EditorWrite {
+        token: u64,
+        /// The channel whose member list this write replaces, if it does.
+        members_of: Option<ChannelId>,
+    },
     File {
         epoch: u64,
     },
@@ -589,7 +593,7 @@ pub(super) struct Chat {
     epoch: u64,
     next: u64,
     editor: Option<Editor>,
-    joining: Option<Joining>,
+    joins: Vec<Joining>,
     path_prompt: Option<(PathTarget, path_form::PathForm)>,
     copy_action: CopyAction,
     downloads: Option<&'static download_paths::Directory>,
@@ -1402,9 +1406,9 @@ impl Chat {
 
     /// Hold membership saves of any editor on `channel` while the user's Yes is being confirmed.
     pub(super) fn join_started(&mut self, channel: &ChannelId) {
-        self.joining = Some(Joining {
+        self.joins.push(Joining {
             channel: channel.clone(),
-            overlaps_write: self.editor_write_pending(),
+            overlaps_write: self.membership_write_pending(channel),
             answer: None,
         });
         if let Some(form) = self.channel_form(channel) {
@@ -1412,40 +1416,49 @@ impl Chat {
         }
     }
 
-    /// Record how the Yes ended and release the hold, unless an earlier save is still out.
+    /// Record how the one outstanding Yes ended, then release every hold that is settled.
     pub(super) fn join_finished(
         &mut self,
         participant: Participant,
         outcome: chat_controls::JoinOutcome,
     ) {
-        if let Some(joining) = &mut self.joining {
-            joining.answer = Some((participant, outcome));
-            self.settle_join();
+        if let Some(join) = self.joins.iter_mut().find(|join| join.answer.is_none()) {
+            join.answer = Some((participant, outcome));
+            self.settle_joins();
         }
     }
 
-    fn settle_join(&mut self) {
-        let write_pending = self.editor_write_pending();
-        let Some(joining) = self
-            .joining
-            .take_if(|join| join.answer.is_some() && !(join.overlaps_write && write_pending))
-        else {
-            return;
-        };
-        let (participant, mut outcome) = joining.answer.expect("checked answer");
-        if joining.overlaps_write {
-            // Either of the two could have committed last.
-            outcome = chat_controls::JoinOutcome::Unknown;
-        }
-        if let Some(form) = self.channel_form(&joining.channel) {
-            form.join_finished(&participant, outcome);
+    /// Release a channel's hold once none of its joins waits for an answer or an earlier save.
+    fn settle_joins(&mut self) {
+        let held: Vec<_> = self
+            .joins
+            .iter()
+            .filter(|join| {
+                join.answer.is_none()
+                    || join.overlaps_write && self.membership_write_pending(&join.channel)
+            })
+            .map(|join| join.channel.clone())
+            .collect();
+        for join in self
+            .joins
+            .extract_if(.., |join| !held.contains(&join.channel))
+            .collect::<Vec<_>>()
+        {
+            let (participant, mut outcome) = join.answer.expect("answered join");
+            if join.overlaps_write {
+                // Either of the two could have committed last.
+                outcome = chat_controls::JoinOutcome::Unknown;
+            }
+            if let Some(form) = self.channel_form(&join.channel) {
+                form.join_finished(&participant, outcome);
+            }
         }
     }
 
-    fn editor_write_pending(&self) -> bool {
-        self.pending
-            .values()
-            .any(|kind| matches!(kind, JobKind::EditorWrite(_)))
+    fn membership_write_pending(&self, channel: &ChannelId) -> bool {
+        self.pending.values().any(|kind| {
+            matches!(kind, JobKind::EditorWrite { members_of: Some(id), .. } if id == channel)
+        })
     }
 
     pub(super) fn cancel_editor_press(&mut self) {
@@ -1658,9 +1671,9 @@ impl Chat {
         };
         self.editor = form.map(|mut form| {
             if self
-                .joining
-                .as_ref()
-                .is_some_and(|join| form.channel_id() == Some(&join.channel))
+                .joins
+                .iter()
+                .any(|join| form.channel_id() == Some(&join.channel))
             {
                 form.join_started();
             }
@@ -1681,7 +1694,17 @@ impl Chat {
             }
             chat_controls::EditorAction::Submit(request) => {
                 let editor = self.editor.as_ref().expect("active controls");
-                Effect::Submit(JobKind::EditorWrite(editor.token), Job::Request(request))
+                let members_of = match &request {
+                    ChannelRequest::SetMembership { channel_id, .. } => Some(channel_id.clone()),
+                    _ => None,
+                };
+                Effect::Submit(
+                    JobKind::EditorWrite {
+                        token: editor.token,
+                        members_of,
+                    },
+                    Job::Request(request),
+                )
             }
         }
     }
@@ -2781,7 +2804,7 @@ impl Chat {
                     | JobKind::RoleSet(_)
                     | JobKind::AssignRole(_)
                     | JobKind::Invite(_)
-                    | JobKind::EditorWrite(_)
+                    | JobKind::EditorWrite { .. }
                     | JobKind::Mark { .. }
             )
         )
@@ -3183,7 +3206,7 @@ impl Chat {
                         .observe(result.map_err(|error| error_text(&error)));
                 }
             }
-            JobKind::EditorWrite(token) => {
+            JobKind::EditorWrite { token, .. } => {
                 use chat_controls::EditorResult;
                 match result {
                     Ok(ChannelResponse::Channel { channel }) => {
@@ -3206,7 +3229,7 @@ impl Chat {
                             self.editor = None;
                             self.select(id);
                         }
-                        self.settle_join();
+                        self.settle_joins();
                     }
                     result => {
                         let error = result.err().unwrap_or_else(|| {
@@ -3224,7 +3247,7 @@ impl Chat {
                                 EditorResult::Rejected(&description)
                             });
                         }
-                        self.settle_join();
+                        self.settle_joins();
                         return Some(Feedback::failure(
                             "Couldn't confirm a channel change.",
                             error,
@@ -3467,7 +3490,7 @@ pub(super) mod tests {
             chat.start_editor(false);
             reopened_draft(&mut chat);
             assert!(save_members(&mut chat).is_some());
-            let write = chat.track(JobKind::EditorWrite(chat.editor.as_ref().unwrap().token));
+            let write = chat.track(editor_write(&chat, Some(&channel)));
             chat.join_started(&channel);
             if reopen {
                 chat.close_editor();
@@ -3494,6 +3517,72 @@ pub(super) mod tests {
                 save_members(&mut chat),
                 Some(vec![ParticipantId("keep".into())])
             );
+        }
+    }
+
+    #[test]
+    fn a_join_elsewhere_does_not_drop_a_hold_that_waits_for_a_save() {
+        for (reopen, second) in [(false, "other"), (true, "other"), (true, "same")] {
+            let (mut chat, channel) = open_chat();
+            chat.catalog.get_mut(&channel).unwrap().membership = MembershipMode::Explicit;
+            let summary = chat.catalog[&channel].clone();
+            chat.start_editor(false);
+            reopened_draft(&mut chat);
+            assert!(save_members(&mut chat).is_some());
+            let write = chat.track(editor_write(&chat, Some(&channel)));
+            chat.join_started(&channel);
+            chat.join_finished(joined(), chat_controls::JoinOutcome::Confirmed);
+            let other = if second == "same" {
+                channel.clone()
+            } else {
+                ChannelId(second.into())
+            };
+            chat.join_started(&other);
+            if reopen {
+                chat.close_editor();
+                chat.start_editor(false);
+                reopened_draft(&mut chat);
+                assert_eq!(save_members(&mut chat), None);
+            }
+            let saved = Ok(Completion::Response(ChannelResponse::Channel {
+                channel: summary,
+            }));
+            chat.complete(&write, saved);
+            assert_eq!(save_members(&mut chat), None);
+            chat.join_finished(joined(), chat_controls::JoinOutcome::Rejected);
+            assert_eq!(save_members(&mut chat), None);
+            let form = &mut chat.editor.as_mut().unwrap().form;
+            assert!(chat_controls::tests::load_members(form, &["keep", "other"]));
+            chat_controls::tests::toggle_member(form, "other");
+            assert_eq!(
+                save_members(&mut chat),
+                Some(vec![ParticipantId("keep".into())])
+            );
+        }
+    }
+
+    #[test]
+    fn an_unrelated_write_does_not_delay_a_join() {
+        let (mut chat, channel) = open_chat();
+        chat.catalog.get_mut(&channel).unwrap().membership = MembershipMode::Explicit;
+        chat.start_editor(false);
+        reopened_draft(&mut chat);
+        let elsewhere = ChannelId("other".into());
+        for members_of in [None, Some(&elsewhere)] {
+            chat.track(editor_write(&chat, members_of));
+        }
+        chat.join_started(&channel);
+        chat.join_finished(joined(), chat_controls::JoinOutcome::Rejected);
+        assert_eq!(
+            save_members(&mut chat),
+            Some(vec![ParticipantId("keep".into())])
+        );
+    }
+
+    fn editor_write(chat: &Chat, members_of: Option<&ChannelId>) -> JobKind {
+        JobKind::EditorWrite {
+            token: chat.editor.as_ref().unwrap().token,
+            members_of: members_of.cloned(),
         }
     }
 
@@ -4568,7 +4657,7 @@ pub(super) mod tests {
     fn management_receipt_cannot_replace_ordered_policy_or_consume_a_badge_transition() {
         let (mut chat, id) = open_chat();
         chat.start_editor(false);
-        let key = chat.track(JobKind::EditorWrite(chat.editor.as_ref().unwrap().token));
+        let key = chat.track(editor_write(&chat, None));
         let mut latest = channel("desk");
         latest.membership = MembershipMode::Explicit;
         latest.settings.attention_reports = !latest.settings.attention_reports;
@@ -4711,7 +4800,7 @@ pub(super) mod tests {
     fn create_receipt_only_seeds_missing_entry_without_publishing_attention() {
         let (mut chat, _) = open_chat();
         chat.start_editor(true);
-        let key = chat.track(JobKind::EditorWrite(chat.editor.as_ref().unwrap().token));
+        let key = chat.track(editor_write(&chat, None));
         let mut created = channel("created");
         created.unread_attention = true;
         let receipt = Completion::Response(ChannelResponse::Channel {
@@ -4731,7 +4820,7 @@ pub(super) mod tests {
         );
 
         chat.start_editor(true);
-        let key = chat.track(JobKind::EditorWrite(chat.editor.as_ref().unwrap().token));
+        let key = chat.track(editor_write(&chat, None));
         let receipt = Completion::Response(ChannelResponse::Channel {
             channel: channel("created"),
         });
