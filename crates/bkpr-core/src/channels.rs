@@ -145,6 +145,10 @@ pub(crate) struct PublishedEvents {
     pub(crate) woken: Vec<usize>,
 }
 
+/// Admits a commit, given whether an agent's selection counts for an event by its index.
+pub(crate) type AdmitEvents<'a> =
+    dyn Fn(&dyn Fn(usize, &Participant) -> bool) -> Result<MutexGuard<'a, ()>> + 'a;
+
 /// Live context for committing backend events to one workspace.
 pub(crate) struct EventRoutes<'a> {
     /// Agents verified for each event at these indexes, in the same order. Resolved as one
@@ -154,7 +158,7 @@ pub(crate) struct EventRoutes<'a> {
     pub(crate) fence: &'a UserMentionFence<'a>,
     /// Final admission, taken after every write and held through commit and wake
     /// publication. An error records nothing.
-    pub(crate) commit: &'a dyn Fn() -> Result<MutexGuard<'a, ()>>,
+    pub(crate) commit: &'a AdmitEvents<'a>,
     pub(crate) publish: &'a dyn Fn(&[WakeTarget<'_>]),
 }
 

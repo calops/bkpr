@@ -242,6 +242,8 @@ struct Account {
 pub(in crate::registry) struct Tracker {
     accounts: BTreeMap<Quota, Account>,
     pending: Vec<Notice>,
+    /// Notices taken but not released yet, which still occupy the queue.
+    in_flight: usize,
     last_advisory: u64,
     /// Workspaces whose Coordinator was woken for an advisory.
     advised: BTreeMap<u64, BTreeSet<String>>,
@@ -290,7 +292,9 @@ impl Window {
             due_at_ms: None,
             advisory: 0,
         };
-        if let Some(end) = sample.window.resets_at_ms {
+        if let Some(end) = sample.window.resets_at_ms
+            && window.covers(end, sample)
+        {
             window.schedule(end, sample.received_at_ms, advisories);
         }
         window
@@ -315,6 +319,19 @@ impl Window {
     /// When the period that ends then began.
     fn start(&self, end: u64) -> Option<u64> {
         end.checked_sub(self.duration_ms?)
+    }
+
+    /// Whether the sample can belong to the period that ends then.
+    fn covers(&self, end: u64, sample: &Sample<'_>) -> bool {
+        self.start(end).is_none_or(|start| sample.reached(start))
+    }
+
+    /// The provider replaced the schedule by one that this period can't have. Its known end
+    /// stays to recognize the reset, but isn't due anymore unless it has passed.
+    fn withdraw(&mut self, now_ms: u64) {
+        if self.ends_at_ms.is_some_and(|old| now_ms < old) {
+            self.due_at_ms = None;
+        }
     }
 
     fn moved(&self, end: u64) -> bool {
@@ -350,18 +367,17 @@ impl Window {
     }
 
     /// Take a newer schedule for an amount that wasn't measured again.
-    fn reschedule(&mut self, end: u64, now_ms: u64, advisories: &mut u64) {
+    fn reschedule(&mut self, end: u64, sample: &Sample<'_>, advisories: &mut u64) {
+        let now_ms = sample.received_at_ms;
         let elapsed = self.ends_at_ms.is_some_and(|old| now_ms >= old);
         let next_period = self.moved(end)
             && self
                 .start(end)
                 .map_or(elapsed, |start| start > self.sampled_at_ms);
-        if !next_period {
+        if next_period || !self.covers(end, sample) {
+            self.withdraw(now_ms);
+        } else {
             self.schedule(end, now_ms, advisories);
-        } else if !elapsed {
-            // Replaced early. The amount still belongs to the old period, so its end stays
-            // to recognize the reset, but is no longer due.
-            self.due_at_ms = None;
         }
     }
 }
@@ -394,7 +410,7 @@ impl Account {
                     && sample.launch_id == window.launch_id
                     && let Some(end) = schedule
                 {
-                    window.reschedule(end, now_ms, advisories);
+                    window.reschedule(end, sample, advisories);
                 }
                 continue;
             }
@@ -407,7 +423,16 @@ impl Account {
                 *window = Window::baseline(sample, advisories);
                 continue;
             }
-            window.duration_ms = window.duration_ms.or(duration_ms);
+            if window.duration_ms.is_none() && duration_ms.is_some() {
+                window.duration_ms = duration_ms;
+                // The length can show that the known end never fitted the last amount.
+                let latest = window.sampled_at_ms.saturating_add(CLOCK_SLACK_MS);
+                let start = window.ends_at_ms.and_then(|end| window.start(end));
+                if start.is_some_and(|start| start > latest) {
+                    window.ends_at_ms = None;
+                    window.due_at_ms = None;
+                }
+            }
             let label = escape(&sample.window.label);
             let used = percent(sample.fraction);
             let mut before = level(window.peak);
@@ -429,8 +454,14 @@ impl Account {
                 before = level(sample.fraction);
                 window.peak = sample.fraction;
             }
+            let mut shown = true;
             if let Some(end) = schedule {
-                window.schedule(end, now_ms, advisories);
+                if window.covers(end, sample) {
+                    window.schedule(end, now_ms, advisories);
+                } else {
+                    window.withdraw(now_ms);
+                    shown = false;
+                }
             }
             window.peak = window.peak.max(sample.fraction);
             window.fraction = sample.fraction;
@@ -452,7 +483,7 @@ impl Account {
                     ),
                     format!(
                         "{label}: {used}% used{}",
-                        end.filter(|end| *end > sample.at_ms)
+                        end.filter(|end| shown && *end > sample.at_ms)
                             .and_then(instant)
                             .map_or_else(String::new, |at| format!(", resets {at}"))
                     ),
@@ -510,7 +541,7 @@ impl Tracker {
     /// Compare one admitted report with the previous samples of its accounts.
     pub(in crate::registry) fn observe(&mut self, source: &UsageSource, workspace: Option<&str>) {
         for usage in &source.report.accounts {
-            if self.pending.len() >= MAX_PENDING {
+            if self.is_full() {
                 // The baseline stays, so a later reading can still show the same change.
                 crate::diagnostics::record("usage.events", None, "queue full");
                 return;
@@ -580,13 +611,19 @@ impl Tracker {
         }
     }
 
-    /// Take what changed since the last call, then the resets that are due.
+    fn is_full(&self) -> bool {
+        self.pending.len() + self.in_flight >= MAX_PENDING
+    }
+
+    /// Take what changed since the last call, then the resets that are due if there's room.
+    /// They keep their places in the queue until [`Self::release`].
     pub(in crate::registry) fn take(&mut self, now_ms: u64) -> Vec<Notice> {
         let mut notices = std::mem::take(&mut self.pending);
         let mut due = Vec::new();
         for (quota, account) in &mut self.accounts {
             for (key, window) in &mut account.windows {
-                if window.reports_at().is_some_and(|at| at <= now_ms)
+                if notices.len() + due.len() < MAX_PENDING
+                    && window.reports_at().is_some_and(|at| at <= now_ms)
                     && let Some(end) = window.due_at_ms.take()
                 {
                     let at = instant(end).map_or_else(String::new, |at| format!(" at {at}"));
@@ -610,18 +647,19 @@ impl Tracker {
         for (quota, change, workspaces) in due {
             notices.push(self.notice(quota, change, workspaces));
         }
+        self.in_flight = notices.len();
         notices
     }
 
-    /// Return notices that a destination had no room for. They count against the bound, so
-    /// a queue that stays full ends up leaving baselines alone instead of losing changes.
-    /// Outdated advisories go, so at most one per window is held.
-    pub(in crate::registry) fn hold(&mut self, mut notices: Vec<Notice>) {
-        notices.retain(|notice| match notice.audience {
+    /// Finish with the taken notices and put back those that a destination had no room for.
+    /// A queue that stays full leaves baselines and due resets alone, so nothing is lost.
+    pub(in crate::registry) fn release(&mut self, mut held: Vec<Notice>) {
+        self.in_flight = 0;
+        held.retain(|notice| match notice.audience {
             Audience::Due(advisory) => self.is_current(advisory),
             _ => true,
         });
-        self.pending.splice(0..0, notices);
+        self.pending.splice(0..0, held);
     }
 
     pub(in crate::registry) fn has_pending(&self) -> bool {
@@ -629,7 +667,11 @@ impl Tracker {
     }
 
     /// Next time [`Self::take`] has a scheduled reset to report, in Unix milliseconds.
+    /// While the queue is full, the retry of the blocked events comes first.
     pub(in crate::registry) fn next_due_ms(&self) -> Option<u64> {
+        if self.is_full() {
+            return None;
+        }
         self.accounts
             .values()
             .flat_map(|account| account.windows.values())

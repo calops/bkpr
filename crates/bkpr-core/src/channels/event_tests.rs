@@ -58,7 +58,7 @@ impl Fixture {
                     },
                     binding_live: &|_, _| true,
                     fence: &|_, _| Ok(lock.lock().unwrap()),
-                    commit: &|| Ok(commit.lock().unwrap()),
+                    commit: &|_| Ok(commit.lock().unwrap()),
                     publish: &|wakes| {
                         assert!(commit.try_lock().is_err(), "wakes stay inside the fence");
                         woken
@@ -363,7 +363,7 @@ fn a_closing_workspace_defers_events_until_the_closure_is_decided() {
                 recipients: &|_, _| unreachable!("closing workspace"),
                 binding_live: &|_, _| true,
                 fence: &|_, _| Err(crate::channels::ChannelAccessLost.into()),
-                commit: &|| Ok(lock.lock().unwrap()),
+                commit: &|_| Ok(lock.lock().unwrap()),
                 publish: &|_| unreachable!("closing workspace"),
             },
         )

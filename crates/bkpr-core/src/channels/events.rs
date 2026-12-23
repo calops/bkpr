@@ -199,7 +199,9 @@ impl Store {
             }
             published.extend(wakes);
         }
-        let admitted = (routes.commit)()?;
+        let admitted = (routes.commit)(&|index, actor| {
+            fresh.iter().any(|(fresh, _, _)| *fresh == index) && member(actor, members.as_deref())
+        })?;
         tx.commit()?;
         if !published.is_empty() {
             (routes.publish)(&published);

@@ -8,8 +8,8 @@ use super::super::notification_capture::{AgentTrouble, now_ms};
 use super::super::usage::events::{Audience, Quota};
 use super::transitions::{RequestKey, Target, Transition, escape};
 use super::*;
-use crate::channels::{EventRoutes, NewEvent, PublishedEvents};
-use bkpr_protocol::channels::{EVENT_AGENT_BLOCKED, EVENT_AGENT_FAILED};
+use crate::channels::{EventRoutes, NewEvent, PublishedEvents, WorkspaceParticipant};
+use bkpr_protocol::channels::{EVENT_AGENT_BLOCKED, EVENT_AGENT_FAILED, Participant};
 use bkpr_protocol::roles::RoleGrant;
 use std::sync::{MutexGuard, PoisonError};
 
@@ -60,6 +60,18 @@ fn works_under(
         })
 }
 
+/// Launches among these agents whose choice counts for an event.
+fn launches<'a>(
+    agents: impl Iterator<Item = &'a WorkspaceParticipant>,
+    index: usize,
+    counts: &dyn Fn(usize, &Participant) -> bool,
+) -> BTreeSet<&'a String> {
+    agents
+        .filter(|agent| counts(index, &agent.actor))
+        .filter_map(|agent| agent.launch_id.as_ref())
+        .collect()
+}
+
 /// One event with its own retry schedule, so newer ones neither delay nor exhaust it.
 #[derive(Clone)]
 struct Queued {
@@ -72,6 +84,17 @@ struct Queued {
     origins: BTreeSet<PathBuf>,
     attempts: u32,
     due: Instant,
+}
+
+impl Queued {
+    fn is_advisory(&self) -> bool {
+        matches!(self.subject, Subject::Usage(_, Audience::Due(_)))
+    }
+
+    /// Whether its publication depends on reports that can still change.
+    fn needs_current_usage(&self) -> bool {
+        self.is_advisory() || matches!(self.subject, Subject::Usage(_, Audience::Agents(_)))
+    }
 }
 
 /// Orders forge credential changes against commits of evidence they invalidate.
@@ -357,6 +380,7 @@ impl Worker {
         if notices.is_empty() {
             return;
         }
+        // Scans run unlocked. The tracker keeps the places of these notices meanwhile.
         let open: BTreeSet<_> = {
             let state = inner.state.lock().unwrap();
             let workspaces = state.record.registry.workspaces.iter();
@@ -398,9 +422,7 @@ impl Worker {
                 held.push(notice);
             }
         }
-        if !held.is_empty() {
-            inner.usage_events.lock().unwrap().hold(held);
-        }
+        inner.usage_events.lock().unwrap().release(held);
     }
 
     pub(super) fn publish_events(&mut self, inner: &Arc<Inner>) {
@@ -434,7 +456,7 @@ impl Worker {
                 queue.into_iter().partition(|queued| queued.due <= now);
             let mut superseded = 0;
             let outcome = loop {
-                {
+                if batch.iter().any(Queued::is_advisory) {
                     // A reset confirmed or rescheduled meanwhile is no longer due.
                     let events = inner.usage_events.lock().unwrap();
                     batch.retain(|queued| match &queued.subject {
@@ -518,10 +540,11 @@ impl Worker {
                 }
                 Subject::Usage(..) => true,
             };
-        let warned = std::cell::RefCell::new(Vec::new());
+        // Agents working under the limit of each usage event, before channel membership.
+        let selected = std::cell::RefCell::new(BTreeMap::new());
         // One pane scan serves the whole batch, however many jobs failed.
         let recipients = |indexes: &[usize], coordinator: Option<&RoleGrant>| {
-            warned.borrow_mut().clear();
+            selected.borrow_mut().clear();
             let mut requests: Vec<&RequestKey> = Vec::new();
             let wanted: Vec<_> = indexes
                 .iter()
@@ -583,11 +606,7 @@ impl Worker {
                             .collect(),
                         _ => Vec::new(),
                     };
-                    warned.borrow_mut().extend(
-                        working
-                            .iter()
-                            .filter_map(|agent| Some((*index, agent.launch_id.clone()?))),
-                    );
+                    selected.borrow_mut().insert(*index, working.clone());
                     let coordinator = coordinator.iter().filter(|agent| {
                         concerns_coordinator(*index, agent.launch_id.as_ref())
                             && !working
@@ -616,45 +635,48 @@ impl Worker {
                 recipients: &recipients,
                 binding_live: &|launch, binding| registry.channel_binding_live(launch, binding),
                 fence: &|workspace, bindings| registry.fence_user_mentions(workspace, bindings),
-                commit: &|| {
+                commit: &|counts| {
                     #[cfg(test)]
                     let before_commit = inner.before_event_commit.lock().unwrap().clone();
                     #[cfg(test)]
                     if let Some(before_commit) = before_commit {
                         before_commit();
                     }
-                    // Every wait is over. A report or status admitted before this point
-                    // counts, and a later one is ordered after the publication.
-                    let current = {
-                        let events = inner.usage_events.lock().unwrap();
-                        queued.iter().all(|queued| match &queued.subject {
-                            Subject::Usage(_, Audience::Due(advisory)) => {
-                                events.is_current(*advisory)
-                            }
-                            _ => true,
-                        })
-                    };
-                    let state = inner.state.lock().unwrap();
-                    let captures = inner.captures.lock().unwrap();
-                    let panes = &state.record.registry.panes;
-                    let warned = warned.borrow();
-                    let unchanged = warned.iter().all(|(index, launch): &(usize, String)| {
-                        let Subject::Usage(quota, Audience::Agents(windows)) =
-                            &queued[*index].subject
-                        else {
-                            return true;
-                        };
-                        panes.iter().any(|pane| {
-                            managed_launch(pane) == Some(launch)
-                                && works_under(pane, &captures, quota, windows)
-                        })
-                    });
-                    drop(captures);
-                    drop(state);
-                    if !current || !unchanged {
-                        bail!(Superseded);
+                    let admitted = self.auth.admit()?;
+                    // Every wait is over, so this snapshot is where usage is ordered: a
+                    // report or status before it counts, a later one follows the publication.
+                    if queued.iter().any(Queued::needs_current_usage) {
+                        let current =
+                            registry.channel_agents_snapshot(workspace, |captures, select| {
+                                let events = inner.usage_events.lock().unwrap();
+                                let selected = selected.borrow();
+                                queued.iter().enumerate().all(|(index, queued)| {
+                                    match &queued.subject {
+                                        Subject::Usage(_, Audience::Due(advisory)) => {
+                                            events.is_current(*advisory)
+                                        }
+                                        Subject::Usage(quota, Audience::Agents(windows)) => {
+                                            let now = select(&|pane, _| {
+                                                works_under(pane, captures, quota, windows)
+                                                    .then_some(0)
+                                            });
+                                            let before = selected.get(&index).into_iter().flatten();
+                                            launches(before, index, counts)
+                                                == launches(
+                                                    now.iter().map(|(_, agent)| agent),
+                                                    index,
+                                                    counts,
+                                                )
+                                        }
+                                        _ => true,
+                                    }
+                                })
+                            })?;
+                        if !current {
+                            bail!(Superseded);
+                        }
                     }
-                    self.auth.admit()
+                    Ok(admitted)
                 },
                 publish: &|wakes| inner.agents.publish_channel_work(wakes),
             },

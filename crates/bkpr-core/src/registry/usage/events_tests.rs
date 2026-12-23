@@ -391,6 +391,7 @@ fn a_full_queue_keeps_the_baseline() {
     feed.0.pending = vec![notice; MAX_PENDING];
     feed.0.observe(&source(T0 + MINUTE), Some("workspace"));
     assert_eq!(feed.0.take(T0).len(), MAX_PENDING);
+    feed.0.release(Vec::new());
     feed.0.observe(&source(T0 + 2 * MINUTE), Some("workspace"));
     assert_eq!(summary(feed.0.take(T0)), reached(50, Who::Coordinator));
 }
@@ -721,4 +722,80 @@ fn a_period_that_has_not_started_yet_is_not_a_reset() {
         feed.at(RESET + MINUTE, 0.96, Some(RESET + 5 * HOUR)),
         reached(95, Who::Agents)
     );
+}
+
+/// The deadline above can't belong to the amount, so it doesn't replace the known end.
+#[test]
+fn an_impossible_deadline_does_not_hide_the_real_reset() {
+    let mut feed = feed();
+    feed.at(T0, 0.4, Some(RESET));
+    assert_eq!(feed.at(RESET + MINUTE, 0.4, Some(RESET + 6 * HOUR)), []);
+    assert_eq!(
+        feed.at(RESET + 3 * MINUTE, 0.0, Some(RESET + 5 * HOUR)),
+        reset()
+    );
+
+    // Before the known end it also stops the timer, until a possible one comes.
+    let mut feed = self::feed();
+    feed.at(T0, 0.4, Some(RESET));
+    let late = Some(T0 + 6 * HOUR);
+    assert_eq!(feed.at(T0 + MINUTE, 0.4, late), []);
+    assert_eq!(feed.0.next_due_ms(), None);
+    assert_eq!(feed.at(T0 + 2 * MINUTE, 0.4, Some(RESET)), []);
+
+    // A first reading isn't tied to one either, nor is one whose length comes later.
+    let mut feed = self::feed();
+    feed.at(T0, 0.4, late);
+    assert_eq!(feed.0.next_due_ms(), None);
+    let mut feed = self::feed();
+    let without = vec![window("codex:primary", 0.4, late, None)];
+    feed.windows(T0, without);
+    assert!(feed.0.next_due_ms().is_some());
+    assert_eq!(feed.at(T0 + MINUTE, 0.4, None), []);
+    assert_eq!(feed.0.next_due_ms(), None);
+}
+
+#[test]
+fn held_notices_keep_their_places_while_readings_arrive() {
+    let mut tracker = Tracker::default();
+    let mut clock = T0;
+    // Each period reaches 50% once, so every accepted pair of readings is a notice.
+    let mut arrive = |tracker: &mut Tracker| {
+        for used in [0.1, 0.6] {
+            clock += 5 * HOUR;
+            let windows = vec![window(
+                "codex:primary",
+                used,
+                Some(clock + 5 * HOUR),
+                Some(18_000),
+            )];
+            let source = report(HarnessKind::Codex, Some("account"), None, clock, windows);
+            tracker.observe(&source, Some("workspace"));
+        }
+    };
+    for _ in 0..MAX_PENDING {
+        arrive(&mut tracker);
+    }
+    assert_eq!(tracker.pending.len(), MAX_PENDING);
+    for _ in 0..3 {
+        let taken = tracker.take(0);
+        assert_eq!(taken.len(), MAX_PENDING);
+        for _ in 0..4 {
+            arrive(&mut tracker);
+        }
+        assert!(tracker.pending.is_empty());
+        tracker.release(taken);
+        assert_eq!(tracker.pending.len(), MAX_PENDING);
+    }
+    // A due reset waits for a place too, without asking for a wakeup.
+    assert_eq!(tracker.next_due_ms(), None);
+    let mut taken = tracker.take(u64::MAX);
+    assert_eq!(taken.len(), MAX_PENDING);
+    assert!(taken.iter().all(|notice| who(notice) != Who::Due));
+    taken.pop();
+    tracker.release(taken);
+    assert!(tracker.next_due_ms().is_some());
+    let taken = tracker.take(u64::MAX);
+    assert_eq!(taken.len(), MAX_PENDING);
+    assert_eq!(who(taken.last().unwrap()), Who::Due);
 }

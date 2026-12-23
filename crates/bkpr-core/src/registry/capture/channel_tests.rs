@@ -4105,12 +4105,34 @@ fn report_usage(registry: &Registry, launch: &Launch, account: &str, used: f64, 
     .unwrap();
 }
 
-/// The binding fence doesn't stop usage reports, so the choice is checked again last.
-#[test]
-fn an_agent_that_switches_account_before_the_commit_is_not_warned() {
+/// Two working agents. The second one moves between accounts right before the commit of
+/// the first one's 96%. Returns the woken launches and how many commits were tried.
+fn wakes_after_switch(from: &str, to: &str, excluded: bool) -> (Vec<bool>, usize) {
     let root = private_root();
     let (registry, _server, first, second) = open_channel_pair(root.path());
     let registry = Arc::new(registry);
+    if excluded {
+        let workspace_id = registry.snapshot().unwrap().workspaces.remove(0).id;
+        let list = ChannelRequest::List {
+            workspace_id,
+            after: None,
+            limit: 8,
+        };
+        let ChannelResponse::Listed { channels, .. } = channel(&registry, None, list).unwrap()
+        else {
+            panic!("expected workspace channels");
+        };
+        let events = channels
+            .into_iter()
+            .find(|channel| channel.name == "#events")
+            .unwrap();
+        let request = ChannelRequest::SetMembership {
+            channel_id: events.id,
+            membership: MembershipMode::Explicit,
+            members: vec![first.channel_participant.clone().unwrap()],
+        };
+        channel(&registry, None, request).unwrap();
+    }
     for pane in &mut registry.inner.state.lock().unwrap().record.registry.panes {
         pane.harness_status = Some(bkpr_protocol::ProgramStatus {
             state: "working".into(),
@@ -4123,14 +4145,14 @@ fn an_agent_that_switches_account_before_the_commit_is_not_warned() {
         });
     }
     report_usage(&registry, &first, "shared", 0.4, 1);
-    report_usage(&registry, &second, "shared", 0.4, 2);
-    let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    report_usage(&registry, &second, from, 0.4, 2);
+    let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hook = {
-        let (registry, switched) = (Arc::downgrade(&registry), Arc::clone(&switched));
-        let second = second.clone();
+        let (registry, commits) = (Arc::downgrade(&registry), Arc::clone(&commits));
+        let (second, to) = (second.clone(), to.to_owned());
         move || {
-            if !switched.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                report_usage(&registry.upgrade().unwrap(), &second, "other", 0.1, 4);
+            if commits.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                report_usage(&registry.upgrade().unwrap(), &second, &to, 0.45, 4);
             }
         }
     };
@@ -4157,6 +4179,33 @@ fn an_agent_that_switches_account_before_the_commit_is_not_warned() {
         assert!(Instant::now() < deadline, "no usage event was published");
         thread::sleep(Duration::from_millis(10));
     };
-    assert!(switched.load(std::sync::atomic::Ordering::Acquire));
-    assert_eq!(woken, std::slice::from_ref(&first.grant.launch_id));
+    let woken = [&first, &second]
+        .map(|launch| woken.contains(&launch.grant.launch_id))
+        .to_vec();
+    (woken, commits.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// The binding fence doesn't stop usage reports, so the choice is checked again last.
+#[test]
+fn an_agent_that_leaves_the_account_before_the_commit_is_not_warned() {
+    assert_eq!(
+        wakes_after_switch("shared", "other", false),
+        (vec![true, false], 2)
+    );
+}
+
+#[test]
+fn an_agent_that_joins_the_account_before_the_commit_is_warned() {
+    assert_eq!(
+        wakes_after_switch("other", "shared", false),
+        (vec![true, true], 2)
+    );
+}
+
+#[test]
+fn a_switch_by_an_agent_outside_the_channel_does_not_repeat_the_commit() {
+    assert_eq!(
+        wakes_after_switch("other", "shared", true),
+        (vec![true, false], 1)
+    );
 }
