@@ -1374,13 +1374,13 @@ Coordinator was already woken for it.
   period. A lower amount alone can be a correction, so it isn't one.
 - Without an account ID from the provider, events follow the Usage Summary: one row there
   makes one set of events, however many agents report it. For Claude Code, that's one per
-  configuration directory. These events wake only the Coordinator, at every level, and
-  go to the workspaces of the row's agents.
+  configuration directory. These events wake only the Coordinator, at every level.
 - Agents can share such a row and then differ for a while, because they don't all report
   at once. A level or reset that one of them made an event of isn't repeated by the others
-  in the same period. Without a reset time, that only holds while they share a row.
+  in the same period, even if that agent has signed in or exited since. Without a reset time, that only holds while they share a row.
 - Without an account ID, a new reset time whose period overlaps the known one can come from
-  another login. It starts a new baseline instead of an event.
+  another login. It starts a new baseline instead of an event, so an early reset isn't
+  reported there.
 - Agents are woken only for the main Codex windows, and for the five-hour and weekly
   windows that Omp reports for a whole Codex or Anthropic account. Their own latest
   report must show that window. If it shows several organizations, they aren't woken. Any

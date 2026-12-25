@@ -957,3 +957,124 @@ fn usage_events_wake_the_coordinator_and_agents_working_on_the_account() {
     drop(_lifetime);
     daemon.shutdown_host();
 }
+
+/// One Usage Summary row without a verified account, used in two workspaces that each have
+/// a Coordinator and a working agent.
+#[test]
+fn a_usage_row_wakes_the_coordinator_of_each_workspace_once() {
+    let fixture = Fixture::new();
+    let bin = fixture._root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let mut agents = Vec::new();
+    let mut specs = Vec::new();
+    for name in ["lead", "busy", "second-lead", "second-busy"] {
+        let cwd = fixture.cwd.join(name);
+        fs::create_dir(&cwd).unwrap();
+        let (agent, spec) = Agent::new(&fixture, name, &fs::canonicalize(cwd).unwrap());
+        agents.push(agent);
+        specs.push(spec);
+    }
+    let mut daemon = start(&fixture, &bin);
+    let [lead_spec, busy_spec, second_lead_spec, second_busy_spec] =
+        <[PaneSpawnSpec; 4]>::try_from(specs).unwrap();
+    let endpoint = daemon.open(bkpr_protocol::DEFAULT_SESSION_NAME, Some(lead_spec));
+    let first = daemon.snapshot().workspaces.remove(0).id;
+    open_window(&daemon, &first, &busy_spec);
+    let mut second = String::new();
+    for spec in [second_lead_spec, second_busy_spec] {
+        if second.is_empty() {
+            let created = daemon.send(Operation::WorkspaceCreate {
+                name: Some("second".into()),
+                initial: Some(spec),
+            });
+            second = created["workspace_id"].as_str().unwrap().to_owned();
+            continue;
+        }
+        until("agent window", || {
+            let mut workspaces = daemon.snapshot().workspaces.into_iter();
+            let workspace = workspaces.find(|workspace| workspace.id == second).unwrap();
+            let operation = Operation::WindowCreate {
+                workspace_id: second.clone(),
+                expected_revision: workspace.revision,
+                name: None,
+                spec: spec.clone(),
+            };
+            request(&daemon.socket, operation).unwrap().ok.then_some(())
+        });
+    }
+    for agent in &agents {
+        until("agent receiver", || agent.json("wakes.json"));
+        agent.report("state=working");
+    }
+    let [lead, busy, second_lead, second_busy] = agents.as_slice() else {
+        unreachable!()
+    };
+    until("agent statuses", || {
+        let panes = daemon.snapshot().panes;
+        let mut reported = panes.iter().map(|pane| pane.harness_status.is_some());
+        reported.all(|reported| reported).then_some(())
+    });
+    let (_lifetime, authority) = register_channel_client(&endpoint);
+    activate_channel_client(&endpoint, &authority);
+    for (workspace_id, coordinator) in [(first, lead), (second, second_lead)] {
+        let request = ChannelRequest::List {
+            workspace_id,
+            after: None,
+            limit: 8,
+        };
+        let Some(Payload::Channels(ChannelResponse::Listed { channels, .. })) =
+            request_channels(&endpoint.socket, &authority, request).result
+        else {
+            panic!("expected channel list");
+        };
+        let mut channels = channels.into_iter();
+        let events = channels.find(|channel| channel.name == "#events").unwrap();
+        appoint(
+            &daemon,
+            &endpoint.socket,
+            &authority,
+            events.id,
+            coordinator,
+        );
+    }
+
+    let now = unix_ms();
+    let elapsed = now - 120_000;
+    let row = ("opencode-go", "");
+    let both = |expected: &[&str]| {
+        until("both Coordinators", || {
+            (lead.woken_by() == expected && second_lead.woken_by() == expected).then_some(())
+        });
+    };
+    let measured = now - 500_000;
+    measure(busy, row, 0.4, now - 600_000, now + 3_600_000);
+    measure(second_busy, row, 0.4, now - 590_000, now + 3_600_000);
+    measure(busy, row, 0.96, measured, now + 3_600_000);
+    both(&["usage.threshold"]);
+    // The other agent sees the same level, then the provider moves the reset to a time
+    // that has already passed.
+    measure(second_busy, row, 0.97, measured + 1, now + 3_600_000);
+    measure(second_busy, row, 0.97, measured + 1, elapsed);
+    both(&["usage.threshold", "usage.reset_due"]);
+    // Both heard that it was due, so this is only recorded. The next level wakes them again,
+    // which shows that no wake for the confirmation is still on its way.
+    measure(busy, row, 0.0, now - 50_000, elapsed + FIVE_HOURS);
+    measure(second_busy, row, 0.1, now - 40_000, elapsed + FIVE_HOURS);
+    measure(second_busy, row, 0.6, now - 30_000, elapsed + FIVE_HOURS);
+    let woken = ["usage.threshold", "usage.reset_due", "usage.threshold"];
+    both(&woken);
+    for agent in [busy, second_busy] {
+        assert!(agent.wakes().is_empty());
+        let mut kinds = event_kinds(&agent.history());
+        kinds.sort();
+        let recorded = [
+            "usage.reset",
+            "usage.reset_due",
+            "usage.threshold",
+            "usage.threshold",
+        ];
+        assert_eq!(kinds, recorded);
+    }
+    drop(_lifetime);
+    daemon.shutdown_host();
+}

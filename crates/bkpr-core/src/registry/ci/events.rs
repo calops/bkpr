@@ -457,10 +457,15 @@ impl Worker {
             let mut superseded = 0;
             let outcome = loop {
                 if batch.iter().any(Queued::is_advisory) {
+                    // A report that was accepted counts, even if its request is still
+                    // comparing it.
+                    inner.compare_usage_rows();
                     // A reset confirmed or rescheduled meanwhile is no longer due.
                     let events = inner.usage_events.lock().unwrap();
                     batch.retain(|queued| match &queued.subject {
-                        Subject::Usage(_, Audience::Due(advisory)) => events.is_current(*advisory),
+                        Subject::Usage(_, Audience::Due(advisory)) => {
+                            events.is_current(*advisory, &workspace)
+                        }
                         _ => true,
                     });
                 }
@@ -653,7 +658,8 @@ impl Worker {
                                 queued.iter().enumerate().all(|(index, queued)| {
                                     match &queued.subject {
                                         Subject::Usage(_, Audience::Due(advisory)) => {
-                                            events.is_current(*advisory)
+                                            events.is_current(*advisory, workspace)
+                                                && !events.is_unsettled(*advisory)
                                         }
                                         Subject::Usage(quota, Audience::Agents(windows)) => {
                                             let now = select(&|pane, _| {
