@@ -1,3 +1,32 @@
+## [0.23.0](https://github.com/calops/bkpr/compare/v0.22.0...v0.23.0) (2026-12-25)
+
+### ⚠ BREAKING CHANGES
+
+* **channels:** record forge events in a default #events channel (#334)
+* **channels:** The channel store upgrades to v24 and older daemons cannot reopen it. Older clients can still read and post, but must upgrade to change channel settings.
+* Session records use storage version 5, which older daemons can't read. Copy the state directory before upgrading if you need to go back.
+
+### Features
+
+* **channels:** notify the user and Coordinator on direct desk posts ([716b949](https://github.com/calops/bkpr/commit/716b949cbe0442cb6763d88d5df152ea61d139f1)), closes [#341](https://github.com/calops/bkpr/issues/341)
+* **channels:** record finished CI, closed pull requests and agent trouble ([#344](https://github.com/calops/bkpr/issues/344)) ([44e8ebf](https://github.com/calops/bkpr/commit/44e8ebf77440ab0242d3661f2696c4b8b8e614f4))
+* **channels:** record forge events in a default [#events](https://github.com/calops/bkpr/issues/events) channel ([#334](https://github.com/calops/bkpr/issues/334)) ([04f9a84](https://github.com/calops/bkpr/commit/04f9a8493f07dda77484054f1b0fc9eb37782dc3)), closes [#330](https://github.com/calops/bkpr/issues/330)
+* **channels:** record usage thresholds and resets ([#351](https://github.com/calops/bkpr/issues/351)) ([52b3b39](https://github.com/calops/bkpr/commit/52b3b39313a33a7f0fc8405936e90ba34e524a0b)), closes [#events](https://github.com/calops/bkpr/issues/events)
+* **claude:** wake Claude through a native plugin ([#352](https://github.com/calops/bkpr/issues/352)) ([a846472](https://github.com/calops/bkpr/commit/a846472c27777d5632b5c95f069fca0b950b55e2))
+* **daemon:** add graceful `bkpr daemon restart` ([486403c](https://github.com/calops/bkpr/commit/486403c8fb0b41d36eb74dc7f7f7f08ffdca9b1c)), closes [#323](https://github.com/calops/bkpr/issues/323)
+* make workspace chat a pane in the workspace layout ([216ca89](https://github.com/calops/bkpr/commit/216ca890449be52181fe0041670542fab175d66d)), closes [#100](https://github.com/calops/bkpr/issues/100)
+* **tui:** render nested Markdown quotes in chat ([#355](https://github.com/calops/bkpr/issues/355)) ([27d9063](https://github.com/calops/bkpr/commit/27d9063dfce5c8aaa5dc9dfdbaaf45d240ee31e1))
+* **tui:** show per-channel attention counts on chat hover ([b62bdb5](https://github.com/calops/bkpr/commit/b62bdb5c9660d37b6d4932a1e4311f99b80c21ac)), closes [#345](https://github.com/calops/bkpr/issues/345)
+
+### Bug Fixes
+
+* **android:** render Markdown in chat notifications ([7b68c9f](https://github.com/calops/bkpr/commit/7b68c9fe4cb4278c120cb70a4f9a1efd9c659cb0)), closes [#331](https://github.com/calops/bkpr/issues/331)
+* **mobile:** polish provider usage tiles and details ([49f42ac](https://github.com/calops/bkpr/commit/49f42ac4beb80b405d2710859230a4221bc42749))
+* **packaging:** ship third-party notices and Slint attribution ([ae3bb40](https://github.com/calops/bkpr/commit/ae3bb40e65bded89c1104eb9b35229d612747860))
+* **tui:** paint pane backgrounds without waiting for focus ([8f03b1b](https://github.com/calops/bkpr/commit/8f03b1bf6ab9d0fc88849a368c279571f5ebd3e3)), closes [#326](https://github.com/calops/bkpr/issues/326)
+* **tui:** show usage agent counts for single account groups ([fa22d8e](https://github.com/calops/bkpr/commit/fa22d8ec9f724ccad38f7f11e3c4778c3e592c70)), closes [#332](https://github.com/calops/bkpr/issues/332)
+* **usage:** reconcile Omp Codex response reports ([a9f67cb](https://github.com/calops/bkpr/commit/a9f67cb61c90c8b3ab166ff4188320a1e7adf3c8)), closes [#337](https://github.com/calops/bkpr/issues/337)
+
 ## [0.22.0](https://github.com/calops/bkpr/compare/v0.21.1...v0.22.0) (2026-12-22)
 
 ### Features
