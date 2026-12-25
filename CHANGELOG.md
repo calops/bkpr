@@ -2,16 +2,15 @@
 
 ### ⚠ BREAKING CHANGES
 
-* **channels:** record forge events in a default #events channel (#334)
-* **channels:** The channel store upgrades to v24 and older daemons cannot reopen it. Older clients can still read and post, but must upgrade to change channel settings.
+* **channels:** The channel store upgrades to v25. Older daemons can't open Chat after the upgrade, and leave the store intact. Back up the state directory before upgrading if you need to downgrade. Older clients can still read and post through an upgraded daemon, but must upgrade to change channel settings.
 * Session records use storage version 5, which older daemons can't read. Copy the state directory before upgrading if you need to go back.
 
 ### Features
 
 * **channels:** notify the user and Coordinator on direct desk posts ([716b949](https://github.com/calops/bkpr/commit/716b949cbe0442cb6763d88d5df152ea61d139f1)), closes [#341](https://github.com/calops/bkpr/issues/341)
 * **channels:** record finished CI, closed pull requests and agent trouble ([#344](https://github.com/calops/bkpr/issues/344)) ([44e8ebf](https://github.com/calops/bkpr/commit/44e8ebf77440ab0242d3661f2696c4b8b8e614f4))
-* **channels:** record forge events in a default [#events](https://github.com/calops/bkpr/issues/events) channel ([#334](https://github.com/calops/bkpr/issues/334)) ([04f9a84](https://github.com/calops/bkpr/commit/04f9a8493f07dda77484054f1b0fc9eb37782dc3)), closes [#330](https://github.com/calops/bkpr/issues/330)
-* **channels:** record usage thresholds and resets ([#351](https://github.com/calops/bkpr/issues/351)) ([52b3b39](https://github.com/calops/bkpr/commit/52b3b39313a33a7f0fc8405936e90ba34e524a0b)), closes [#events](https://github.com/calops/bkpr/issues/events)
+* **channels:** record forge events in a default `#events` channel ([#334](https://github.com/calops/bkpr/pull/334)) ([04f9a84](https://github.com/calops/bkpr/commit/04f9a8493f07dda77484054f1b0fc9eb37782dc3)), closes [#330](https://github.com/calops/bkpr/issues/330)
+* **channels:** record usage thresholds and resets ([#351](https://github.com/calops/bkpr/pull/351)) ([52b3b39](https://github.com/calops/bkpr/commit/52b3b39313a33a7f0fc8405936e90ba34e524a0b))
 * **claude:** wake Claude through a native plugin ([#352](https://github.com/calops/bkpr/issues/352)) ([a846472](https://github.com/calops/bkpr/commit/a846472c27777d5632b5c95f069fca0b950b55e2))
 * **daemon:** add graceful `bkpr daemon restart` ([486403c](https://github.com/calops/bkpr/commit/486403c8fb0b41d36eb74dc7f7f7f08ffdca9b1c)), closes [#323](https://github.com/calops/bkpr/issues/323)
 * make workspace chat a pane in the workspace layout ([216ca89](https://github.com/calops/bkpr/commit/216ca890449be52181fe0041670542fab175d66d)), closes [#100](https://github.com/calops/bkpr/issues/100)
