@@ -48,21 +48,6 @@ pub(crate) fn request(state: ChangeRequestState) -> (&'static str, Role) {
         ChangeRequestState::Closed => ("\u{f4dc}", Role::Error),
     }
 }
-pub(crate) fn safe_link(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let authority = rest.split('/').next()?;
-    let host = if let Some((host, port)) = authority.split_once(':') {
-        port.parse::<u16>().ok().filter(|port| *port != 0)?;
-        host
-    } else {
-        authority
-    };
-    if host.trim_end_matches('.').split('.').any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-') || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
-        || url.len() > 4096 || url.chars().any(|c| c == '\\' || c.is_control() || c.is_whitespace() || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) {
-        return None;
-    }
-    Some(url)
-}
 pub(crate) fn repository_heading(project: &ProjectSnapshot, slot: Option<u32>) -> Paragraph {
     match &project.ci {
         Some(ci) => {
@@ -389,17 +374,6 @@ pub(crate) mod tests {
         }
         assert_eq!(glyph(CiStatus::Passed), "\u{f05e1}");
         assert_eq!(glyph(CiStatus::Failed), "\u{f015a}");
-        for url in [
-            "http://github.com/repo",
-            "https://user@github.com/repo",
-            "https://github.com/repo\u{1b}]8;;",
-            "https://github.com/repo\nnext",
-            "https://github.com/repo\u{202e}",
-            "https://github.com\\evil/repo",
-        ] {
-            assert!(safe_link(url).is_none(), "{url:?}");
-        }
-        assert!(safe_link("https://github.com/owner/repo/actions/runs/7?check=1").is_some());
     }
     #[test]
     fn popup_retains_remote_local_pr_issue_base_and_check_context_at_all_widths() {
@@ -448,7 +422,7 @@ pub(crate) mod tests {
                 );
                 if let Some((cells, url)) = &line.link {
                     assert!(*cells <= columns);
-                    assert!(safe_link(url).is_some());
+                    assert!(bkpr_protocol::safe_link(url).is_some());
                 }
                 if let Some((rect, action)) = &line.button {
                     assert_eq!(rect.x + rect.width, columns);

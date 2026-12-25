@@ -67,6 +67,7 @@ fn message() -> MessageSummary {
         source: None,
         role: None,
         coordinator_addressee: None,
+        event: None,
     }
 }
 
@@ -512,6 +513,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
         },
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             channel_id: channel(),
             before: Some(8),
             after: None,
@@ -520,6 +522,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
         },
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             channel_id: channel(),
             before: None,
             after: Some(0),
@@ -528,6 +531,7 @@ fn every_channel_request_round_trips_through_authenticated_native_wrapper() {
         },
         ChannelRequest::Read {
             supports_attachment_spans: false,
+            supports_events: false,
             channel_id: channel(),
             message_id: message_id(),
             supports_file_attachments: true,
@@ -1308,6 +1312,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
         },
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             channel_id: channel(),
             before: None,
             after: None,
@@ -1316,6 +1321,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
         },
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             channel_id: channel(),
             before: Some(9),
             after: Some(0),
@@ -1324,6 +1330,7 @@ fn channel_validation_rejects_client_authorship_and_invalid_reference_shapes() {
         },
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             channel_id: channel(),
             before: Some(0),
             after: None,
@@ -1789,6 +1796,7 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
             json!({ "method": "history", "channel_id": channel(), "limit": 1 }),
             ChannelRequest::History {
                 supports_attachment_spans: false,
+                supports_events: false,
                 channel_id: channel(),
                 before: None,
                 after: None,
@@ -1800,6 +1808,7 @@ fn legacy_attachment_json_and_read_requests_omit_the_extension() {
             json!({ "method": "read", "channel_id": channel(), "message_id": message_id() }),
             ChannelRequest::Read {
                 supports_attachment_spans: false,
+                supports_events: false,
                 channel_id: channel(),
                 message_id: message_id(),
                 supports_file_attachments: false,
@@ -1971,6 +1980,7 @@ fn native_history_budgets_each_expanded_file_descriptor() {
         None::<Offset<g::ChannelSource>>,
         None::<Offset<g::RoleAttribution>>,
         None::<Offset<g::ChannelParticipant>>,
+        None::<Offset<g::ChannelEvent>>,
     );
     let descriptor = native_descriptor(&mut b, &row.attachments[0]);
     let attachments = b.create_vector([descriptor]);
@@ -2099,6 +2109,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         Some(source),
         None::<Offset<g::RoleAttribution>>,
         None::<Offset<g::ChannelParticipant>>,
+        None::<Offset<g::ChannelEvent>>,
     );
     let text = b.create_string(&message.text);
     let attachments = b.create_vector([] as [Offset<g::AttachmentDescriptor>; 0]);
@@ -2372,6 +2383,7 @@ fn native_receipt_rejects_an_addressed_user_as_coordinator() {
         None::<Offset<g::ChannelSource>>,
         None::<Offset<g::RoleAttribution>>,
         Some(user),
+        None::<Offset<g::ChannelEvent>>,
     );
     let receipt = g::ChannelResponsePosted::create(
         &mut b,
@@ -2502,6 +2514,7 @@ fn native_summary_checks_spans_against_body_only_when_present() {
             None::<Offset<g::ChannelSource>>,
             None::<Offset<g::RoleAttribution>>,
             None::<Offset<g::ChannelParticipant>>,
+            None::<Offset<g::ChannelEvent>>,
         );
         let response = if let Some(text) = text {
             let text = b.create_string(text);
@@ -2579,4 +2592,81 @@ fn native_history_validates_and_charges_resolved_spans_on_encode() {
     });
     let error = codec.encode_response(&response).unwrap_err().to_string();
     assert!(error.contains("channel history page exceeds byte limit"));
+}
+
+fn event_message() -> ChannelMessage {
+    let mut message = renderable_message();
+    message.message.author.kind = ParticipantKind::System;
+    message.message.role = None;
+    message.message.coordinator_addressee = None;
+    message.message.event = Some(Box::new(ChannelEvent {
+        kind: "future.kind".into(),
+        id: "future.kind:example.test/owner/repo#1".into(),
+        url: Some("https://example.test/owner/repo/pull/1".into()),
+    }));
+    message
+}
+
+#[test]
+fn backend_events_round_trip_with_kinds_unknown_to_the_reader() {
+    let mut message = event_message();
+    let charged = message.content_bytes();
+    let mut codec = Codec::new();
+    let response = reply(ChannelResponse::Message {
+        message: Box::new(message.clone()),
+    });
+    let decoded = decode_response(codec.encode_response(&response).unwrap()).unwrap();
+    assert!(
+        matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message { message: actual })) if *actual == message)
+    );
+    let event = message.message.event.take().unwrap();
+    assert_eq!(
+        charged - message.content_bytes(),
+        event.kind.len() + event.id.len() + event.url.unwrap().len()
+    );
+}
+
+#[test]
+fn event_identity_and_backend_author_cannot_appear_apart() {
+    let mut agent_claiming_event = event_message();
+    agent_claiming_event.message.author.kind = ParticipantKind::Agent;
+    let mut backend_without_event = event_message();
+    backend_without_event.message.event = None;
+    let mut unsafe_url = event_message();
+    unsafe_url.message.event.as_mut().unwrap().url = Some("javascript:alert(1)".into());
+    for message in [agent_claiming_event, backend_without_event, unsafe_url] {
+        let response = reply(ChannelResponse::Message {
+            message: Box::new(message),
+        });
+        assert!(Codec::new().encode_response(&response).is_err());
+    }
+}
+
+#[test]
+fn stored_events_source_stays_readable_but_new_posts_need_an_exact_channel() {
+    let source = Some(Box::new(ChannelSource {
+        channel_id: ChannelId("#events".into()),
+        message_id: MessageId("message".into()),
+    }));
+    assert!(
+        ChannelRequest::Post {
+            channel_id: channel(),
+            post: ChannelPost {
+                source: source.clone(),
+                ..post()
+            },
+        }
+        .validate()
+        .is_err()
+    );
+    let mut message = renderable_message();
+    message.message.source = source;
+    let mut codec = Codec::new();
+    let response = reply(ChannelResponse::Message {
+        message: Box::new(message.clone()),
+    });
+    let decoded = decode_response(codec.encode_response(&response).unwrap()).unwrap();
+    assert!(
+        matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message { message: actual })) if *actual == message)
+    );
 }

@@ -986,7 +986,7 @@ Check all unhandled IDs in `messages`, not just the selected post. Use
 `channel_read` with `offset: 0` for unhandled IDs without a body page.
 
 `channel_members`, `channel_history`, and `channel_read` also accept `#desk`,
-`#team`, and the holder's current `#coordinator` in the launch's own workspace.
+`#team`, `#events`, and the holder's current `#coordinator` in the launch's own workspace.
 Page sizes are 1 to 10, default 10.
 For history, take `next_before` or `next_after` from the post page.
 `cursor.sequence` belongs to a channel change stream, not post pagination.
@@ -1318,6 +1318,49 @@ allowance, rather than a pane-derived context count. New contexts show CI
 authentication is retired. Existing embargoes are never evicted or shortened.
 Active source snapshots are retained, and provider request batches have their
 own 1 MiB work allowance without dropping unselected subscribers.
+
+#### Workspace events
+
+Every workspace has an `#events` channel that all its members can read. The daemon
+posts there as **Bkpr** when the refreshes above observe one of these changes:
+
+| Event kind | Recorded when |
+| --- | --- |
+| `pull_request.merged` | A pull request previously seen open or draft is now merged |
+| `ci.job_passed` | A job newly reports success, or a commit status reports success |
+| `ci.job_failed` | A job newly reports failure, timeout or startup failure, or a commit status reports failure or error |
+
+Each event has a stable identity and is posted at most once per workspace, however
+many panes, worktrees or refreshes observe it. Each job is reported by itself, not the
+overall result. A rerun is a new attempt and can be reported again. After a partial
+rerun, GitHub can also return the jobs it didn't run again under new check IDs. It doesn't
+say which are copies, so Bkpr posts each new ID as a result of its own, and it can wake
+agents again. Cancelled, skipped, neutral, stale and approval-gated
+jobs are neither passed nor failed, and a provider or authentication error is never
+reported as a result.
+
+An event wakes only live agents in that workspace whose pane shows a checkout
+currently tied to the same repository and pull request number, in any branch, clone
+or worktree. An agent on a merged and deleted branch stays tied to that pull request
+until the branch gets a newer one in the same repository, even if already closed or
+merged, or an open one in another. A CI result without a pull request, or an event
+with no matching agent, stays as a silent record. Events never raise user attention,
+and the Coordinator is woken only by the same rule. If you restrict the channel's
+members, events wake only matching members. Workspaces that already had an `#events`
+channel keep it with its members and settings. This includes one stored as `events`,
+which is displayed the same way; if both exist, events go to the one named `#events`.
+
+Events follow the existing refreshes and add no polling. Once every check has
+completed, a later merge or rerun is not seen until a push, source change, auth
+change or manual refresh. The first observation after a daemon start or auth change
+is a silent baseline, so changes made in between are not reported. An event that
+could not be saved, whose wakes do not all fit in the wake queue, or whose workspace
+is closing is retried from memory for a few minutes. If the workspace does close, the
+event is dropped. It is lost if the daemon stops first or the problem
+persists. A GitHub account change discards events not yet saved.
+
+Only the daemon can author an event. Ordinary posts in `#events` keep their real
+author and the channel's settings, whatever their text says.
 
 GitHub.com is the supported forge. The focused `Ctrl-b i` inspector remains
 Git-only; sidebar cards and Finder previews consume the enriched metadata.
@@ -1660,8 +1703,8 @@ the frontend does not query providers or invent those facts.
 Each workspace has one chat pane, marked with a chat icon in the sidebar. A new
 workspace lists its Chat window above its Shell window and focuses the shell.
 Select the chat like any pane, or press `Ctrl-b c`. `#desk` comes first, then
-`#team`, named channels and private agent threads. Local and SSH chats use the
-selected session's own channels.
+`#team`, `#events`, named channels and private agent threads. Local and SSH chats
+use the selected session's own channels.
 
 The chat follows the normal pane controls: split beside it, focus, exchange,
 resize and zoom. It receives typing only while focused, and stays live beside a
@@ -2939,6 +2982,8 @@ looks the same as an untouched one, so it's upgraded too.
 
 `#team` wakes all eligible agents except the author unless the post mentions
 specific agents, and requests no user attention.
+`#events` records what Bkpr observes and wakes nobody by default; see
+[Workspace events](#workspace-events).
 You can select **Coordinator first** on ordinary channels, including `#desk`
 and `#team`; direct messages and the managed coordinator channel have fixed
 settings. If the role is held but its holder has no active conversation or

@@ -98,6 +98,7 @@ mod fixture {
             reply: false,
             source: false,
             coordinator: false,
+            backend: false,
             timestamp: Default::default(),
             attachments: ModelRc::new(VecModel::from(
                 attachments.into_iter().map(attachment).collect::<Vec<_>>(),

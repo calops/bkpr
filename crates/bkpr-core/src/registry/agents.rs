@@ -749,6 +749,38 @@ impl Registry {
         })
     }
 
+    /// Live, bound channel agents of one workspace whose own pane is accepted.
+    pub(super) fn channel_agents_in(
+        &self,
+        workspace: &str,
+        classify: &dyn Fn(&PaneInfo) -> Option<usize>,
+    ) -> Result<Vec<(usize, crate::channels::WorkspaceParticipant)>> {
+        let state = self.inner.state.lock().unwrap();
+        let agents = self.inner.agents.state.lock().unwrap();
+        healthy_agents(&agents)?;
+        let captures = self.inner.captures.lock().unwrap();
+        Ok(state
+            .record
+            .registry
+            .panes
+            .iter()
+            .filter(|pane| pane.workspace_id.as_deref() == Some(workspace))
+            .filter_map(|pane| {
+                let class = classify(pane)?;
+                let (launch, agent) =
+                    live_channel_agent(&state, pane, workspace, &agents, &captures, None)?;
+                Some((
+                    class,
+                    crate::channels::WorkspaceParticipant {
+                        actor: channel_agent(launch, agent, &state, pane),
+                        launch_id: Some(launch.grant.launch_id.clone()),
+                        binding_revision: launch.binding_generation,
+                    },
+                ))
+            })
+            .collect())
+    }
+
     fn channel_author_mention(
         &self,
         workspace: &str,

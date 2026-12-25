@@ -38,6 +38,7 @@ const STOP_STORE_WAIT: Duration = Duration::from_secs(5);
 pub(crate) const STALE_USER_MENTION: &str = "selected channel mention changed or left the channel; refresh the roster and select it again; nothing was posted";
 
 /// Current workspace participant supplied by the authenticated owner, not the request.
+#[derive(Clone)]
 pub struct WorkspaceParticipant {
     /// Stable reference and current safe display label.
     pub actor: Participant,
@@ -119,6 +120,41 @@ pub(crate) struct ChannelRoutes<'a> {
     pub(crate) direct_peer: &'a dyn Fn(&ParticipantId) -> Result<Option<WorkspaceParticipant>>,
     pub(crate) fence_user_mentions: &'a UserMentionFence<'a>,
 }
+
+/// Backend-derived event, before a workspace assigns it a post.
+pub(crate) struct NewEvent {
+    pub(crate) kind: &'static str,
+    /// Stable identity of the observed fact, at most one post per workspace.
+    pub(crate) id: String,
+    pub(crate) url: Option<String>,
+    /// Readable Markdown body, with provider text already escaped.
+    pub(crate) text: String,
+}
+
+/// Outcome of recording a batch of backend events.
+#[derive(Debug, Default)]
+pub(crate) struct PublishedEvents {
+    pub(crate) posts: usize,
+    /// Indexes of events left unrecorded because their wakes didn't fit or the workspace
+    /// is closing. Closing can fail and leave the workspace open.
+    pub(crate) deferred: Vec<usize>,
+}
+
+/// Live context for committing backend events to one workspace.
+pub(crate) struct EventRoutes<'a> {
+    /// Agents verified for each event at these indexes, in the same order. Resolved as one
+    /// batch while bindings are fenced.
+    pub(crate) recipients: &'a EventRecipients<'a>,
+    pub(crate) binding_live: &'a dyn Fn(&str, u64) -> bool,
+    pub(crate) fence: &'a UserMentionFence<'a>,
+    /// Final admission, taken after every write and held through commit and wake
+    /// publication. An error records nothing.
+    pub(crate) commit: &'a dyn Fn() -> Result<MutexGuard<'a, ()>>,
+    pub(crate) publish: &'a dyn Fn(&[WakeTarget<'_>]),
+}
+
+pub(crate) type EventRecipients<'a> =
+    dyn Fn(&[usize]) -> Result<Vec<Vec<WorkspaceParticipant>>> + 'a;
 
 pub(crate) type UserMentionFence<'a> =
     dyn Fn(&str, &[ChannelMentionBinding]) -> Result<MutexGuard<'a, ()>> + 'a;
@@ -615,6 +651,30 @@ impl ChannelEngine {
             }
             Ok((response, changed))
         })
+    }
+
+    /// Commit backend events and their wakes off every registry lock. Success means the
+    /// events are durable or were already recorded, not that any agent received them.
+    /// Returns the indexes of events to retry. A workspace that no longer exists drops them.
+    pub(crate) fn publish_events(
+        &self,
+        workspace: &str,
+        events: &[&NewEvent],
+        cancelled: &impl Fn() -> bool,
+        workspace_open: &impl Fn(&str) -> bool,
+        routes: &EventRoutes<'_>,
+    ) -> Result<Vec<usize>> {
+        let published = self.with_wake_delivery_store(cancelled, workspace_open, |store| {
+            if workspace_open(workspace) {
+                store.publish_events(workspace, events, routes)
+            } else {
+                Ok(PublishedEvents::default())
+            }
+        })?;
+        if published.posts != 0 {
+            self.invalidate();
+        }
+        Ok(published.deferred)
     }
 
     pub(crate) fn with_delivery_store<T>(

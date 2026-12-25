@@ -2157,6 +2157,7 @@ impl Coordinator {
                             Operation::Channels {
                                 request: ChannelRequest::Read {
                                     supports_attachment_spans: true,
+                                    supports_events: true,
                                     supports_file_attachments: true,
                                     channel_id,
                                     message_id: message_id.clone(),
@@ -3476,6 +3477,7 @@ mod tests {
                                 attachments: Vec::new(),
                                 mention_spans: Vec::new(),
                                 coordinator_addressee: None,
+                                event: None,
                                 source: None,
                                 role: None,
                             },
