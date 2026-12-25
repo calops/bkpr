@@ -5,6 +5,7 @@ use bkpr_protocol::channels::{
     AttachmentMediaType, AttachmentUpload, ChannelCursor, ChannelId, ChannelMentionBinding,
     ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, Participant, ParticipantId,
 };
+use bkpr_protocol::roles::RoleGrant;
 use bkpr_protocol::{ChannelNotificationSource, SessionInfo};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -143,7 +144,7 @@ pub(crate) struct PublishedEvents {
 /// Live context for committing backend events to one workspace.
 pub(crate) struct EventRoutes<'a> {
     /// Agents verified for each event at these indexes, in the same order. Resolved as one
-    /// batch while bindings are fenced.
+    /// batch while bindings are fenced, with the workspace's current Coordinator, if any.
     pub(crate) recipients: &'a EventRecipients<'a>,
     pub(crate) binding_live: &'a dyn Fn(&str, u64) -> bool,
     pub(crate) fence: &'a UserMentionFence<'a>,
@@ -154,7 +155,7 @@ pub(crate) struct EventRoutes<'a> {
 }
 
 pub(crate) type EventRecipients<'a> =
-    dyn Fn(&[usize]) -> Result<Vec<Vec<WorkspaceParticipant>>> + 'a;
+    dyn Fn(&[usize], Option<&RoleGrant>) -> Result<Vec<Vec<WorkspaceParticipant>>> + 'a;
 
 pub(crate) type UserMentionFence<'a> =
     dyn Fn(&str, &[ChannelMentionBinding]) -> Result<MutexGuard<'a, ()>> + 'a;

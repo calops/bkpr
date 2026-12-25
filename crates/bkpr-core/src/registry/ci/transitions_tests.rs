@@ -108,15 +108,15 @@ fn first_observation_is_silent_and_each_failed_attempt_is_reported_once() {
 fn a_job_that_succeeds_is_reported_once_per_attempt() {
     let mut observer = Observer::new();
     let passed = |id: &str| check(id, "COMPLETED", json!("SUCCESS"));
-    let see = |observer: &mut Observer, checks| -> Vec<_> {
-        let events = observer.see(observed(vec![pr("OPEN")], checks));
-        assert!(
-            events
-                .iter()
-                .all(|event| event.request.as_ref().unwrap().number() == 12)
-        );
-        events.into_iter().map(|event| event.event).collect()
-    };
+    let see =
+        |observer: &mut Observer, checks| -> Vec<_> {
+            let events = observer.see(observed(vec![pr("OPEN")], checks));
+            // Only a failure wakes the request's agents by itself.
+            assert!(events.iter().all(|event| {
+                event.request.is_some() == (event.event.kind == EVENT_CI_JOB_FAILED)
+            }));
+            events.into_iter().map(|event| event.event).collect()
+        };
     assert!(see(&mut observer, vec![passed("baseline"), running("job")]).is_empty());
     let events = see(&mut observer, vec![passed("baseline"), passed("job")]);
     assert_eq!(events.len(), 1);
@@ -321,7 +321,120 @@ fn closing_a_request_or_failing_its_lookup_is_not_a_merge() {
     let mut closed = observed(vec![], vec![]);
     closed["data"]["p0"] = json!({"pullRequest":{"number":12,"state":"CLOSED","isDraft":false,
         "repository":{"nameWithOwner":"Owner/Repo"}}});
+    // Without a date, this closure couldn't be told from an earlier one.
     assert!(observer.see(closed).is_empty());
+}
+
+#[test]
+fn each_closure_without_a_merge_is_reported_once_by_the_exact_lookup() {
+    let mut observer = Observer::new();
+    observer.see(observed(vec![pr("OPEN")], vec![]));
+    let closed = |at: Option<&str>| {
+        let mut value = observed(vec![], vec![]);
+        value["data"]["r0"]["c0"]["nodes"] = json!([pr("CLOSED")]);
+        if let Some(at) = at {
+            value["data"]["p0"] = json!({"pullRequest":{"number":12,"state":"CLOSED",
+                "isDraft":false,"closedAt":at,"title":"Fix","url":"https://github.com/Owner/Repo/pull/12",
+                "repository":{"nameWithOwner":"Owner/Repo"}}});
+        }
+        value
+    };
+    // Neither the branch lookup nor an undated closure uses up the transition.
+    assert!(observer.see(closed(None)).is_empty());
+    let mut undated = closed(Some(""));
+    undated["data"]["p0"]["pullRequest"]["closedAt"] = Value::Null;
+    assert!(observer.see(undated).is_empty());
+    let events = observer.see(closed(Some("2026-12-22T14:00:00Z")));
+    let [first] = events.as_slice() else {
+        panic!("one closure")
+    };
+    assert_eq!(first.event.kind, EVENT_PULL_REQUEST_CLOSED);
+    assert_eq!(first.request.as_ref().unwrap().number(), 12);
+    assert_eq!(
+        first.event.text,
+        "**Pull request closed without merging**\n\n\
+         [Owner/Repo#12 · Fix](<https://github.com/Owner/Repo/pull/12>)"
+    );
+    assert!(
+        observer
+            .see(closed(Some("2026-12-22T14:00:00Z")))
+            .is_empty()
+    );
+    // Reopened, then closed again.
+    assert!(observer.see(observed(vec![pr("OPEN")], vec![])).is_empty());
+    let events = observer.see(closed(Some("2026-12-22T15:00:00Z")));
+    assert_eq!(events.len(), 1);
+    assert_ne!(events[0].event.id, first.event.id);
+}
+
+#[test]
+fn finished_checks_are_summed_up_once_no_workflow_can_add_more() {
+    let ended = |id: &str, conclusion: &str| check(id, "COMPLETED", json!(conclusion));
+    let see = |observer: &mut Observer, checks: Vec<Value>, suites: Value| -> Vec<_> {
+        let mut value = observed(vec![pr("OPEN")], checks);
+        value["data"]["r0"]["object"]["target"]["checkSuites"] =
+            json!({"nodes":suites,"pageInfo":{"hasNextPage":false}});
+        observer
+            .see(value)
+            .into_iter()
+            .filter(|event| event.event.kind == EVENT_CI_FINISHED)
+            .collect()
+    };
+    let suite = |status: &str, runs: u64| json!({"status":status,"checkRuns":{"totalCount":runs}});
+    // An installed app that never reports doesn't hold it up.
+    let done = || json!([suite("COMPLETED", 3), suite("QUEUED", 0)]);
+    let busy = || json!([suite("IN_PROGRESS", 3)]);
+    let mut observer = Observer::new();
+    assert!(see(&mut observer, vec![ended("old", "SUCCESS")], done()).is_empty());
+    assert!(
+        see(
+            &mut observer,
+            vec![ended("1", "SUCCESS"), running("2")],
+            busy()
+        )
+        .is_empty()
+    );
+    let all = || {
+        vec![
+            ended("1", "SUCCESS"),
+            ended("2", "SUCCESS"),
+            ended("3", "FAILURE"),
+            ended("4", "SKIPPED"),
+        ]
+    };
+    // A dependent job may not have a check yet.
+    assert!(see(&mut observer, all(), busy()).is_empty());
+    let events = see(&mut observer, all(), done());
+    let [first] = events.as_slice() else {
+        panic!("one summary")
+    };
+    assert_eq!(first.request.as_ref().unwrap().number(), 12);
+    assert_eq!(
+        first.event.text,
+        "**CI finished:** 2 passed, 1 failed, 1 skipped\n\n\
+         [Owner/Repo#12 · Fix \\[the\\] \\*build\\*](<https://github.com/Owner/Repo/pull/12>)\n\n\
+         Branch `topic` at `head`"
+    );
+    assert!(see(&mut observer, all(), done()).is_empty());
+    // A rerun finishes again.
+    let rerun = |job| vec![ended("1", "SUCCESS"), ended("2", "SUCCESS"), job];
+    assert!(see(&mut observer, rerun(running("5")), busy()).is_empty());
+    let events = see(&mut observer, rerun(ended("5", "SUCCESS")), done());
+    assert_eq!(events.len(), 1);
+    assert_ne!(events[0].event.id, first.event.id);
+    // The first results come back with an old commit.
+    assert!(see(&mut observer, all(), done()).is_empty());
+
+    // Unknown workflows, partial results and awaited approvals aren't finished.
+    let next = || vec![ended("6", "SUCCESS")];
+    assert!(see(&mut observer, next(), Value::Null).is_empty());
+    assert!(see(&mut observer, vec![ended("7", "ACTION_REQUIRED")], done()).is_empty());
+    assert_eq!(see(&mut observer, next(), done()).len(), 1);
+    let mut partial = observed(vec![pr("OPEN")], vec![ended("8", "SUCCESS")]);
+    let commit = &mut partial["data"]["r0"]["object"]["target"];
+    commit["checkSuites"] = json!({"nodes":done(),"pageInfo":{"hasNextPage":false}});
+    commit["statusCheckRollup"]["contexts"]["pageInfo"]["hasNextPage"] = json!(true);
+    assert!(observer.see(partial).is_empty());
 }
 
 #[test]

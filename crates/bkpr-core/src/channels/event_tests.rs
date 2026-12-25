@@ -38,7 +38,7 @@ impl Fixture {
                 &|| false,
                 &|workspace| workspace != "closed",
                 &EventRoutes {
-                    recipients: &|indexes| {
+                    recipients: &|indexes, _| {
                         scans.set(scans.get() + 1);
                         indexes
                             .iter()
@@ -360,7 +360,7 @@ fn a_closing_workspace_defers_events_until_the_closure_is_decided() {
             &|| false,
             &|_| true,
             &EventRoutes {
-                recipients: &|_| unreachable!("closing workspace"),
+                recipients: &|_, _| unreachable!("closing workspace"),
                 binding_live: &|_, _| true,
                 fence: &|_, _| Err(crate::channels::ChannelAccessLost.into()),
                 commit: &|| Ok(lock.lock().unwrap()),

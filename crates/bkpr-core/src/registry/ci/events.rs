@@ -1,11 +1,14 @@
-//! Records forge transitions in the workspaces that observed them.
+//! Records forge transitions and agent troubles in the workspaces that observed them.
 //!
 //! Runs on the CI worker, never on input, render or registry paths. Undelivered events
 //! are retained in memory only: a daemon crash before commit loses them, and the next
 //! run starts from a new baseline rather than claiming they were recorded.
-use super::transitions::{RequestKey, Target, Transition};
+use super::super::notification_capture::AgentTrouble;
+use super::transitions::{RequestKey, Target, Transition, escape};
 use super::*;
-use crate::channels::EventRoutes;
+use crate::channels::{EventRoutes, NewEvent};
+use bkpr_protocol::channels::{EVENT_AGENT_BLOCKED, EVENT_AGENT_FAILED};
+use bkpr_protocol::roles::RoleGrant;
 use std::sync::{MutexGuard, PoisonError};
 
 const MAX_QUEUED: usize = 256;
@@ -20,6 +23,9 @@ struct Queued {
     /// Every request this event was observed for. A check can belong to several, or be
     /// seen without one from another checkout.
     requests: Vec<RequestKey>,
+    /// Launch whose own report this is. It concerns the Coordinator, unless that's the
+    /// launch itself.
+    reporter: Option<String>,
     /// Directories whose credentials read this evidence.
     origins: BTreeSet<PathBuf>,
     attempts: u32,
@@ -70,7 +76,68 @@ impl AuthFence {
 #[derive(Default)]
 pub(super) struct Outbox(BTreeMap<String, Vec<Queued>>);
 
+impl Inner {
+    /// Hand an agent's report to the event worker without waiting for channel storage.
+    pub(in crate::registry) fn queue_agent_trouble(&self, trouble: AgentTrouble) {
+        let mut troubles = self.agent_troubles.lock().unwrap();
+        if troubles.len() < MAX_QUEUED {
+            troubles.push(trouble);
+        } else {
+            crate::diagnostics::record("agent.events", None, "queue full");
+        }
+        drop(troubles);
+        let _ = self.ci_wake.try_send(());
+    }
+}
+
+fn agent_trouble(trouble: &AgentTrouble) -> NewEvent {
+    let (kind, verb) = if trouble.failed {
+        (EVENT_AGENT_FAILED, "failed")
+    } else {
+        (EVENT_AGENT_BLOCKED, "blocked")
+    };
+    let reason = match trouble.kind.as_deref() {
+        Some("permission") => "\n\nWaiting for a permission",
+        Some("question") => "\n\nWaiting for an answer",
+        Some("auth") => "\n\nWaiting for authentication",
+        _ => "",
+    };
+    NewEvent {
+        kind,
+        id: format!("{kind}:{}:{}", trouble.launch_id, trouble.observed_at_ms),
+        url: None,
+        text: format!("**Agent {verb}:** {}{reason}", escape(&trouble.agent_name)),
+    }
+}
+
 impl Outbox {
+    /// Drop evidence read with forge credentials that changed.
+    pub(super) fn retire_auth(&mut self) {
+        self.0.retain(|_, queue| {
+            queue.retain(|queued| queued.reporter.is_some());
+            !queue.is_empty()
+        });
+    }
+
+    fn push_trouble(&mut self, trouble: AgentTrouble) {
+        let queue = self.0.entry(trouble.workspace_id.clone()).or_default();
+        if queue.len() < MAX_QUEUED {
+            queue.push(Queued {
+                transition: Arc::new(Transition {
+                    request: None,
+                    event: agent_trouble(&trouble),
+                }),
+                requests: Vec::new(),
+                reporter: Some(trouble.launch_id),
+                origins: BTreeSet::new(),
+                attempts: 0,
+                due: Instant::now(),
+            });
+        } else {
+            crate::diagnostics::record("agent.events", None, "queue full");
+        }
+    }
+
     pub(super) fn due(&self) -> Option<Instant> {
         self.0.values().flatten().map(|queued| queued.due).min()
     }
@@ -103,6 +170,7 @@ impl Outbox {
         } else if queue.len() < MAX_QUEUED {
             queue.push(Queued {
                 requests: transition.request.iter().cloned().collect(),
+                reporter: None,
                 origins: BTreeSet::from([origin.to_owned()]),
                 transition,
                 attempts: 0,
@@ -217,6 +285,9 @@ impl Worker {
     }
 
     pub(super) fn publish_events(&mut self, inner: &Arc<Inner>) {
+        for trouble in std::mem::take(&mut *inner.agent_troubles.lock().unwrap()) {
+            self.outbox.push_trouble(trouble);
+        }
         // Changed credentials either retire this queue or prove unrelated on the next turn.
         if self.auth.changed() {
             return;
@@ -284,7 +355,7 @@ impl Worker {
         };
         let tracks = self.monitor.tracks();
         // One pane scan serves the whole batch, however many jobs failed.
-        let recipients = |indexes: &[usize]| {
+        let recipients = |indexes: &[usize], coordinator: Option<&RoleGrant>| {
             let mut requests: Vec<&RequestKey> = Vec::new();
             let wanted: Vec<_> = indexes
                 .iter()
@@ -316,13 +387,38 @@ impl Worker {
                     groups[request].push(agent);
                 }
             }
+            let coordinator = match coordinator {
+                Some(grant)
+                    if indexes
+                        .iter()
+                        .any(|index| queued[*index].reporter.is_some()) =>
+                {
+                    registry
+                        .channel_agents_in(workspace, &|pane| {
+                            let managed = pane.harness.as_ref()?.managed.as_ref()?;
+                            (managed.launch_id == grant.holder.launch_id).then_some(0)
+                        })?
+                        .pop()
+                        .map(|(_, agent)| agent)
+                }
+                _ => None,
+            };
             Ok(wanted
                 .into_iter()
-                .map(|wanted| {
+                .zip(indexes)
+                .map(|(wanted, index)| {
+                    let coordinator = coordinator.iter().filter(|agent| {
+                        queued[*index]
+                            .reporter
+                            .as_ref()
+                            .is_some_and(|reporter| agent.launch_id.as_ref() != Some(reporter))
+                    });
                     // An agent is tied to one request, so groups never overlap.
                     wanted
                         .into_iter()
-                        .flat_map(|group| groups[group].iter().cloned())
+                        .flat_map(|group| &groups[group])
+                        .chain(coordinator)
+                        .cloned()
                         .collect()
                 })
                 .collect())

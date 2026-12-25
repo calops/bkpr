@@ -3,9 +3,13 @@
 use super::*;
 use bkpr_protocol::{
     AgentReceiverMode, AgentRequest, AgentWakeOutcome, Payload,
-    channels::{ChannelId, ChannelRequest, ChannelResponse, ParticipantKind},
+    channels::{
+        ChannelId, ChannelMentionBinding, ChannelRequest, ChannelResponse, ParticipantKind,
+    },
+    roles::{RoleRequest, WorkspaceRole},
 };
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, io::Write};
 
 const MARKER: &str = "owned-event-agent";
 
@@ -103,7 +107,17 @@ fn owned_event_agent_fixture() {
         .to_owned();
     let mut wakes = Vec::new();
     write_atomic(&home.join("wakes.json"), &json!(wakes));
+    let mut reported = String::new();
     loop {
+        // Its own terminal status, as a native harness reports it.
+        if let Ok(status) = fs::read_to_string(home.join("status"))
+            && status != reported
+        {
+            let mut terminal = std::io::stdout();
+            write!(terminal, "\x1b]7501;{status}:app=omp\x07").unwrap();
+            terminal.flush().unwrap();
+            reported = status;
+        }
         if home.join("read").exists() && !home.join("history.json").exists() {
             let history = agent(AgentRequest::Channels {
                 request: Box::new(events_history()),
@@ -119,11 +133,14 @@ fn owned_event_agent_fixture() {
             continue;
         }
         let id = notification["notification_id"].as_str().unwrap().to_owned();
-        wakes.push(agent(AgentRequest::ChannelWake {
-            batch_id: id.clone(),
-            max_body_bytes: Some(4096),
-            include_source: false,
-        }));
+        // Becoming Coordinator wakes it too, without a channel batch.
+        if notification["role_wake"].is_null() {
+            wakes.push(agent(AgentRequest::ChannelWake {
+                batch_id: id.clone(),
+                max_body_bytes: Some(4096),
+                include_source: false,
+            }));
+        }
         agent(AgentRequest::WakeOutcome {
             receiver_id: receiver.clone(),
             notification_id: id,
@@ -132,6 +149,18 @@ fn owned_event_agent_fixture() {
                 reason: "fixture".into(),
             },
         });
+        let history = agent(AgentRequest::Channels {
+            request: Box::new(events_history()),
+        });
+        let seen: BTreeMap<_, _> = history["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.get("message").unwrap_or(entry))
+            .map(|message| (message["id"].clone(), message["event"]["kind"].clone()))
+            .map(|(id, kind)| (id.as_str().unwrap().to_owned(), kind))
+            .collect();
+        write_atomic(&home.join("seen.json"), &json!(seen));
         write_atomic(&home.join("wakes.json"), &json!(wakes));
     }
 }
@@ -187,6 +216,37 @@ impl Agent {
             .unwrap_or_default()
     }
 
+    /// Kinds of the events behind its wakes, oldest first.
+    fn woken_by(&self) -> Vec<String> {
+        let mut messages: Vec<_> = self
+            .wakes()
+            .iter()
+            .flat_map(|wake| wake["messages"].as_array().unwrap().clone())
+            .map(|message| {
+                (
+                    message["sequence"].as_u64().unwrap(),
+                    message["id"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        messages.sort();
+        messages.dedup();
+        let kinds: BTreeMap<String, String> = self
+            .json("seen.json")
+            .and_then(|seen| serde_json::from_value(seen).ok())
+            .unwrap_or_default();
+        messages
+            .into_iter()
+            .filter_map(|(_, id)| kinds.get(&id).cloned())
+            .collect()
+    }
+
+    fn report(&self, status: &str) {
+        let staged = self.home.join("status.tmp");
+        fs::write(&staged, status).unwrap();
+        fs::rename(staged, self.home.join("status")).unwrap();
+    }
+
     fn history(&self) -> Value {
         fs::write(self.home.join("read"), b"").unwrap();
         until("agent history", || self.json("history.json"))
@@ -226,7 +286,11 @@ fn answer(checkout: &Path, data: Value) {
 
 fn open_request(branch: &str, number: u64, check: Value) -> Value {
     json!({"r0":{
-        "object":{"target":{"oid":"published","statusCheckRollup":{"contexts":{
+        "object":{"target":{"oid":"published",
+            "checkSuites":{"nodes":[{
+                "status":if check["status"] == "COMPLETED" { "COMPLETED" } else { "IN_PROGRESS" },
+                "checkRuns":{"totalCount":1}}],"pageInfo":{"hasNextPage":false}},
+            "statusCheckRollup":{"contexts":{
             "nodes":[check],"pageInfo":{"hasNextPage":false}}}}},
         "b0":{"associatedPullRequests":{"nodes":[{
             "number":number,"title":format!("Change {number}"),"state":"OPEN","isDraft":false,
@@ -378,12 +442,13 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
     answer(&topic, failed.clone());
     answer(&clone, failed);
     refresh(&daemon, &author);
+    let failure = ["ci.job_failed", "ci.finished"];
     until("job failure wakes", || {
-        (author.wakes().len() == 1 && sibling.wakes().len() == 1).then_some(())
+        (author.woken_by() == failure && sibling.woken_by() == failure).then_some(())
     });
     refresh(&daemon, &elsewhere);
     until("second workspace wake", || {
-        (elsewhere.wakes().len() == 1).then_some(())
+        (elsewhere.woken_by() == failure).then_some(())
     });
 
     // Only the success counts among the results of the next attempt.
@@ -397,8 +462,10 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
     }
     answer(&topic, passed);
     refresh(&daemon, &author);
-    until("job success wakes", || {
-        (author.wakes().len() == 2 && sibling.wakes().len() == 2).then_some(())
+    // The job that passed is only recorded: one summary wakes them for the whole run.
+    let finished = ["ci.job_failed", "ci.finished", "ci.finished"];
+    until("CI summary wakes", || {
+        (author.woken_by() == finished && sibling.woken_by() == finished).then_some(())
     });
 
     // Merged with its branch deleted, so only the exact lookup still reports it.
@@ -410,22 +477,128 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
     });
     answer(&topic, merged);
     refresh(&daemon, &author);
+    let merged = [&finished[..], &["pull_request.merged"]].concat();
     until("merge wakes", || {
-        (author.wakes().len() == 3 && sibling.wakes().len() == 3).then_some(())
+        (author.woken_by() == merged && sibling.woken_by() == merged).then_some(())
     });
+
+    // Closed instead, on the other request.
+    let mut closed = open_request("other", 99, running());
+    closed["r0"]["b0"]["associatedPullRequests"]["nodes"] = json!([]);
+    closed["p0"] = json!({"pullRequest":{"number":99,"state":"CLOSED","isDraft":false,
+        "closedAt":"2026-10-13T13:00:00Z","title":"Change 99",
+        "url":"https://github.com/owner/repo/pull/99","baseRefName":"main",
+        "repository":{"nameWithOwner":"owner/repo"}}});
+    answer(&other, closed);
     refresh(&daemon, &unrelated);
+    until("closure wake", || {
+        (unrelated.woken_by() == ["pull_request.closed"]).then_some(())
+    });
+
+    // An agent's own trouble reaches the Coordinator, not its neighbors.
+    let (_lifetime, authority) = register_channel_client(&endpoint);
+    activate_channel_client(&endpoint, &authority);
+    let channels = |request: ChannelRequest| {
+        let response = request_channels(&endpoint.socket, &authority, request);
+        assert!(response.ok, "{:?}", response.error);
+        let Some(Payload::Channels(response)) = response.result else {
+            panic!("expected channel response");
+        };
+        response
+    };
+    let events_channel = |workspace: &str| {
+        let ChannelResponse::Listed {
+            channels: listed, ..
+        } = channels(ChannelRequest::List {
+            workspace_id: workspace.to_owned(),
+            after: None,
+            limit: 8,
+        })
+        else {
+            panic!("expected channel list");
+        };
+        assert!(listed.iter().all(|channel| !channel.unread_attention));
+        listed
+            .into_iter()
+            .find(|channel| channel.name == "#events")
+            .unwrap()
+            .id
+    };
+    let ChannelResponse::Members { participants, .. } = channels(ChannelRequest::ListMembers {
+        channel_id: events_channel(&workspace),
+        after: None,
+        limit: 16,
+    }) else {
+        panic!("expected members");
+    };
+    let coordinator = &stranger;
+    let launch_id = daemon
+        .snapshot()
+        .panes
+        .into_iter()
+        .find(|pane| pane.cwd == coordinator.cwd)
+        .and_then(|pane| pane.harness?.managed)
+        .unwrap()
+        .launch_id;
+    for role_request in [
+        RoleRequest::Activity { eligible: true },
+        RoleRequest::Set {
+            workspace_id: workspace.clone(),
+            role: WorkspaceRole::Coordinator,
+            target: Some(ChannelMentionBinding {
+                participant_id: participants
+                    .into_iter()
+                    .find(|participant| participant.display_name == "stranger")
+                    .unwrap()
+                    .id,
+                launch_id,
+                binding_generation: 1,
+            }),
+        },
+    ] {
+        let response = request(
+            &endpoint.socket,
+            as_channel_client(
+                &authority,
+                Operation::Roles {
+                    request: role_request,
+                },
+            ),
+        )
+        .unwrap();
+        assert!(response.ok, "{:?}", response.error);
+    }
+    author.report("state=working");
+    author.report("state=blocked:kind=permission");
+    until("blocked agent wake", || {
+        (coordinator.woken_by() == ["agent.blocked"]).then_some(())
+    });
+    // Its own trouble is only recorded.
+    coordinator.report("state=error");
+    author.report("state=error");
+    until("failed agent wake", || {
+        (coordinator.woken_by() == ["agent.blocked", "agent.failed"]).then_some(())
+    });
+    assert_eq!(author.woken_by(), merged);
+    assert_eq!(sibling.woken_by(), merged);
 
     // Every member can read the record, including agents it did not wake.
     let kinds = event_kinds(&stranger.history());
-    assert_eq!(kinds.len(), 3, "{kinds:?}");
-    assert!(kinds.contains(&"ci.job_failed".into()));
-    assert!(kinds.contains(&"ci.job_passed".into()));
-    assert!(kinds.contains(&"pull_request.merged".into()));
-    assert_eq!(event_kinds(&elsewhere.history()), ["ci.job_failed"]);
-    unrelated.history();
-    assert!(unrelated.wakes().is_empty(), "{:?}", unrelated.wakes());
-    assert!(stranger.wakes().is_empty(), "{:?}", stranger.wakes());
-    assert_eq!(elsewhere.wakes().len(), 1);
+    for (kind, count) in [
+        ("ci.job_failed", 1),
+        ("ci.job_passed", 1),
+        ("ci.finished", 2),
+        ("pull_request.merged", 1),
+        ("pull_request.closed", 1),
+        ("agent.blocked", 1),
+        ("agent.failed", 2),
+    ] {
+        let recorded = kinds.iter().filter(|recorded| *recorded == kind).count();
+        assert_eq!(recorded, count, "{kind} in {kinds:?}");
+    }
+    assert_eq!(kinds.len(), 9, "{kinds:?}");
+    assert_eq!(event_kinds(&elsewhere.history()).len(), 2);
+    assert_eq!(elsewhere.woken_by(), failure);
     for wake in author.wakes() {
         assert_eq!(
             wake["post"]["message"]["author"]["kind"], "system",
@@ -437,33 +610,9 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
     assert!(queries.contains("pullRequest(number:12)"));
 
     // The user sees who published it and has nothing unread to attend to.
-    let (_lifetime, authority) = register_channel_client(&endpoint);
-    activate_channel_client(&endpoint, &authority);
-    let channels = |request: ChannelRequest| {
-        let response = request_channels(&endpoint.socket, &authority, request);
-        assert!(response.ok, "{:?}", response.error);
-        let Some(Payload::Channels(response)) = response.result else {
-            panic!("expected channel response");
-        };
-        response
-    };
     let mut transcript = String::new();
     for workspace_id in [workspace, second] {
-        let ChannelResponse::Listed {
-            channels: listed, ..
-        } = channels(ChannelRequest::List {
-            workspace_id: workspace_id.clone(),
-            after: None,
-            limit: 8,
-        })
-        else {
-            panic!("expected channel list");
-        };
-        assert!(listed.iter().all(|channel| !channel.unread_attention));
-        let channel = listed
-            .iter()
-            .find(|channel| channel.name == "#events")
-            .unwrap();
+        let channel_id = events_channel(&workspace_id);
         let ChannelRequest::History {
             before,
             after,
@@ -477,7 +626,7 @@ fn forge_events_wake_only_agents_working_on_the_exact_pull_request() {
             unreachable!()
         };
         let ChannelResponse::History { mut messages, .. } = channels(ChannelRequest::History {
-            channel_id: channel.id.clone(),
+            channel_id,
             before,
             after,
             limit,
