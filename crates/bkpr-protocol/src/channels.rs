@@ -809,6 +809,13 @@ pub const EVENT_CI_JOB_PASSED: &str = "ci.job_passed";
 pub const EVENT_AGENT_BLOCKED: &str = "agent.blocked";
 /// A managed agent reported an error, as recorded in [`ChannelEvent::kind`].
 pub const EVENT_AGENT_FAILED: &str = "agent.failed";
+/// A usage allowance reached a reported level, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_USAGE_THRESHOLD: &str = "usage.threshold";
+/// A newer reading confirmed that an allowance reset, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_USAGE_RESET: &str = "usage.reset";
+/// An allowance's scheduled reset passed without a newer reading, as recorded in
+/// [`ChannelEvent::kind`].
+pub const EVENT_USAGE_RESET_DUE: &str = "usage.reset_due";
 /// Every check of a commit finished, as recorded in [`ChannelEvent::kind`].
 pub const EVENT_CI_FINISHED: &str = "ci.finished";
 /// A tracked pull request was closed without merging, as recorded in [`ChannelEvent::kind`].

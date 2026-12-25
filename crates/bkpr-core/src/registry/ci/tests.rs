@@ -36,7 +36,6 @@ impl Fixture {
             auth_sender,
             auth_overflow: Arc::new(AtomicBool::new(false)),
             outbox: events::Outbox::default(),
-            before_commit: None,
         };
         let fixture = Self {
             registry,
@@ -641,6 +640,9 @@ impl Fixture {
         let workspace = created["workspace_id"].as_str().unwrap().to_owned();
         (fixture, workspace)
     }
+    fn before_commit(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.registry.inner.before_event_commit.lock().unwrap() = Some(Arc::new(hook));
+    }
     fn queue(&mut self, workspace: &str, id: &str) {
         self.queue_for(workspace, id, None);
     }
@@ -793,13 +795,13 @@ fn credentials_changed_during_publication_record_nothing() {
     let (mut fixture, workspace) = Fixture::with_workspace(false);
     fixture.queue(&workspace, "event");
     let auth = Arc::clone(&fixture.worker.auth);
-    fixture.worker.before_commit = Some(Box::new(move || auth.invalidate()));
+    fixture.before_commit(move || auth.invalidate());
     fixture.publish_events();
     assert!(fixture.posts().is_empty());
     assert_eq!(fixture.worker.outbox.attempts(&workspace), [0]);
 
     // An unrelated change is consumed without losing the event.
-    fixture.worker.before_commit = None;
+    *fixture.registry.inner.before_event_commit.lock().unwrap() = None;
     fixture.worker.auth.take();
     fixture.publish_events();
     assert_eq!(fixture.posts(), ["event"]);
@@ -966,4 +968,83 @@ fn changed_credentials_drop_evidence_read_by_the_previous_account() {
     fixture.worker.auth.take();
     fixture.worker.retire_auth(&inner);
     assert!(fixture.worker.outbox.due().is_none());
+}
+
+/// One reading of an account's five-hour window, relative to now.
+fn observe_usage(inner: &Inner, workspace: &str, used: f64, age_ms: u64, reset_in_ms: i64) {
+    let now = super::super::notification_capture::now_ms();
+    let at = now - age_ms;
+    let source = serde_json::from_value(json!({
+        "launch_id":"launch","pane_id":"pane","harness":"codex","observed_at_ms":now,"live":true,
+        "report":{"sequence":1,"accounts":[{
+            "account":{"provider_id":"openai-codex","provider_name":"Codex","account_id":"account",
+                "account_label":null,"local_id":null},
+            "observed_at_ms":at,
+            "observation":{"state":"available","source_at_ms":at,"windows":[{
+                "id":"codex:primary","label":"5 hours","unit":{"kind":"fraction"},"used":used,
+                "remaining":null,"limit":null,"duration_seconds":18000,
+                "resets_at_ms":now.checked_add_signed(reset_in_ms).unwrap()}]}
+        }],"active":[{"provider_id":"openai-codex","account_id":"account","local_id":null}]}
+    }))
+    .unwrap();
+    inner
+        .usage_events
+        .lock()
+        .unwrap()
+        .observe(&source, Some(workspace));
+}
+
+#[test]
+fn a_reset_confirmed_while_its_advisory_waits_replaces_it() {
+    let (mut fixture, workspace) = Fixture::with_workspace(false);
+    let inner = Arc::clone(&fixture.registry.inner);
+    observe_usage(&inner, &workspace, 0.4, 600_000, 3_600_000);
+    // Moved to a time that has already passed, so it is due now.
+    observe_usage(&inner, &workspace, 0.4, 500_000, -120_000);
+    let confirmed = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let (inner, workspace) = (Arc::downgrade(&inner), workspace.clone());
+        let confirmed = Arc::clone(&confirmed);
+        move || {
+            if !confirmed.swap(true, Ordering::AcqRel) {
+                let inner = inner.upgrade().unwrap();
+                observe_usage(&inner, &workspace, 0.0, 50_000, 18_000_000 - 120_000);
+            }
+        }
+    };
+    fixture.before_commit(hook);
+    fixture.publish_events();
+    assert!(confirmed.load(Ordering::Acquire));
+    fixture.publish_until_drained();
+    let posts = fixture.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(posts[0].starts_with("**Usage reset:**"), "{posts:?}");
+}
+
+#[test]
+fn a_usage_change_waits_for_room_in_a_full_workspace_queue() {
+    let (mut fixture, workspace) = Fixture::with_workspace(true);
+    let inner = Arc::clone(&fixture.registry.inner);
+    for index in 0..256 {
+        fixture.queue(&workspace, &format!("event-{index}"));
+    }
+    observe_usage(&inner, &workspace, 0.4, 600_000, 3_600_000);
+    observe_usage(&inner, &workspace, 0.6, 500_000, 3_600_000);
+    for _ in 0..3 {
+        fixture.worker.outbox.retry_now();
+        fixture.publish_events();
+        assert_eq!(fixture.worker.outbox.attempts(&workspace).len(), 256);
+    }
+    // The same reading again adds nothing.
+    observe_usage(&inner, &workspace, 0.6, 500_000, 3_600_000);
+
+    fs::remove_dir(fixture.database()).unwrap();
+    fixture.publish_until_drained();
+    let posts = fixture.posts();
+    assert_eq!(posts.len(), 257);
+    assert!(
+        posts[256].starts_with("**Usage reached 50%:**"),
+        "{posts:?}"
+    );
+    assert!(!inner.usage_events.lock().unwrap().has_pending());
 }

@@ -1,4 +1,5 @@
 mod curation;
+pub(super) mod events;
 
 use super::*;
 use bkpr_protocol::usage::*;
@@ -41,6 +42,10 @@ struct State {
     sources: BTreeMap<String, (Arc<UsageSource>, usize)>,
     bytes: usize,
     captured: Option<Arc<Revision>>,
+    /// Reports of launches that exited since [`Service::take_exited`], in that order, if
+    /// that can show the reading of another launch. Only a launch that
+    /// published can be here, and publishing takes them first.
+    exited: Vec<Arc<UsageSource>>,
 }
 
 /// Replaced observations that can be dropped after releasing launch authority.
@@ -51,9 +56,33 @@ pub(crate) struct Replaced {
 }
 
 #[derive(Debug)]
-struct Revision {
+pub(crate) struct Revision {
     sources: Arc<[Arc<UsageSource>]>,
+    summaries: OnceLock<curation::Summaries>,
     curated: OnceLock<UsageView>,
+}
+impl Revision {
+    fn summaries(&self) -> &curation::Summaries {
+        self.summaries
+            .get_or_init(|| curation::summarize(&self.sources))
+    }
+
+    /// The same one before these launches exited.
+    fn with(&self, exited: &[Arc<UsageSource>]) -> Arc<Self> {
+        let mut sources: Vec<_> = self.sources.iter().chain(exited).cloned().collect();
+        sources.sort_by(|left, right| left.launch_id.cmp(&right.launch_id));
+        Arc::new(Self {
+            sources: sources.into(),
+            summaries: OnceLock::new(),
+            curated: OnceLock::new(),
+        })
+    }
+}
+impl Replaced {
+    /// Previous report of the same launch.
+    pub(crate) fn source(&self) -> Option<Arc<UsageSource>> {
+        self._source.as_ref().map(|(source, _)| Arc::clone(source))
+    }
 }
 impl Default for Service {
     fn default() -> Self {
@@ -64,13 +93,42 @@ impl Default for Service {
                 sources: BTreeMap::new(),
                 bytes: 0,
                 captured: None,
+                exited: Vec::new(),
             }),
             changed: Condvar::new(),
             waiters: Semaphore::new(MAX_WAITERS),
         }
     }
 }
+impl State {
+    fn capture(&mut self) -> Arc<Revision> {
+        let sources = &self.sources;
+        let captured = self.captured.get_or_insert_with(|| {
+            Arc::new(Revision {
+                sources: sources
+                    .values()
+                    .map(|(source, _)| Arc::clone(source))
+                    .collect(),
+                summaries: OnceLock::new(),
+                curated: OnceLock::new(),
+            })
+        });
+        Arc::clone(captured)
+    }
+}
+impl Prepared {
+    pub(crate) fn source(&self) -> Arc<UsageSource> {
+        Arc::clone(&self.source)
+    }
+}
 impl Service {
+    /// Test the latest report of a launch, false without one.
+    pub(super) fn reports(&self, launch_id: &str, test: impl FnOnce(&UsageSource) -> bool) -> bool {
+        let state = self.state.lock().unwrap();
+        let source = state.sources.get(launch_id);
+        source.is_some_and(|(source, _)| test(source))
+    }
+
     /// Validate and measure outside capture authority locks.
     pub(crate) fn prepare(source: UsageSource) -> Result<Prepared> {
         source.report.validate()?;
@@ -132,12 +190,27 @@ impl Service {
         state.captured.take()
     }
 
+    /// Reports withdrawn since the last call, with the revision that doesn't have them.
+    /// Take them before publishing, so usage events see what they revealed in order.
+    pub(super) fn take_exited(&self) -> Option<(Arc<Revision>, Vec<Arc<UsageSource>>)> {
+        let mut state = self.state.lock().unwrap();
+        if state.exited.is_empty() {
+            return None;
+        }
+        let exited = std::mem::take(&mut state.exited);
+        Some((state.capture(), exited))
+    }
+
     /// Withdraw this launch's observations and wake subscribers if it had reported.
     pub(crate) fn retire(&self, launch_id: &str) {
         let mut state = self.state.lock().unwrap();
         if let Some((source, bytes)) = state.sources.remove(launch_id) {
             state.bytes -= bytes;
             let captured = self.advance(&mut state);
+            let shown = events::shares_a_row(&source);
+            if shown {
+                state.exited.push(Arc::clone(&source));
+            }
             drop(state);
             drop((source, captured));
         }
@@ -182,19 +255,12 @@ impl Service {
         if unchanged(&state) {
             return Ok((revision, None));
         }
-        let State {
-            sources, captured, ..
-        } = &mut *state;
-        let snapshot = captured.get_or_insert_with(|| {
-            Arc::new(Revision {
-                sources: sources
-                    .values()
-                    .map(|(source, _)| Arc::clone(source))
-                    .collect(),
-                curated: OnceLock::new(),
-            })
-        });
-        Ok((revision, Some(Arc::clone(snapshot))))
+        Ok((revision, Some(state.capture())))
+    }
+
+    /// Current sources, whose grouping is shared with subscribers of the same revision.
+    pub(super) fn revision(&self) -> Arc<Revision> {
+        self.state.lock().unwrap().capture()
     }
 
     fn curated<'a>(&self, revision: u64, snapshot: &'a Revision) -> &'a UsageView {
@@ -203,6 +269,7 @@ impl Service {
                 self.instance_id.clone(),
                 revision,
                 Arc::clone(&snapshot.sources),
+                snapshot.summaries(),
             )
         })
     }
@@ -226,6 +293,48 @@ impl Service {
         })
     }
 }
+impl super::Inner {
+    /// Compare the Summary groups of each accepted revision, in publication order and
+    /// without holding a lock that reports or panes need while grouping.
+    pub(super) fn compare_usage_rows(&self) {
+        #[cfg(test)]
+        self.on_row_compare(false);
+        let _order = self.usage_rows.lock().unwrap();
+        {
+            let captures = self.captures.lock().unwrap();
+            let exited = captures.usage.take_exited();
+            self.usage_events.lock().unwrap().queue_exited(exited);
+        }
+        loop {
+            let update = self.usage_events.lock().unwrap().next_update();
+            let Some(update) = update else {
+                return;
+            };
+            #[cfg(test)]
+            self.on_row_compare(true);
+            let workspaces = {
+                let state = self.state.lock().unwrap();
+                let panes = state.record.registry.panes.iter();
+                panes
+                    .filter_map(|pane| Some((pane.id.clone(), pane.workspace_id.clone()?)))
+                    .collect()
+            };
+            for step in update.steps() {
+                let rows = step.rows(&workspaces);
+                self.usage_events.lock().unwrap().observe_rows(&rows);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn on_row_compare(&self, taken: bool) {
+        let hook = self.during_row_compare.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(taken);
+        }
+    }
+}
+
 impl Registry {
     /// Read or wait for a usage revision without holding registry locks.
     pub(crate) fn request_usage(

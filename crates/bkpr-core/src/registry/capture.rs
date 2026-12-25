@@ -1,3 +1,4 @@
+use super::usage::events::RowUpdate;
 use super::*;
 use crate::{
     harness::{self, Launch, Peer},
@@ -94,12 +95,26 @@ impl Registry {
                     live: true,
                     report,
                 })?;
+                let source = prepared.source();
+                let workspace = self.inner.pane_workspace(&source.pane_id);
                 let captures = self.inner.captures.lock().unwrap();
                 captures.authorize(&launch)?;
                 ensure!(lifetime.is_alive(), "usage reporting launch exited");
+                let exited = captures.usage.take_exited();
+                self.inner.usage_events.lock().unwrap().queue_exited(exited);
                 let replaced = captures.usage.publish(prepared)?;
+                let revision = captures.usage.revision();
+                let update = RowUpdate::new(&revision, &source, replaced.source());
+                // Taken before captures is released, so readings compare in this order.
+                let mut events = self.inner.usage_events.lock().unwrap();
                 drop(captures);
-                drop(replaced);
+                events.observe(&source, workspace.as_deref());
+                events.retire(true, &revision);
+                events.queue_update(update);
+                drop(events);
+                self.inner.compare_usage_rows();
+                drop((replaced, revision));
+                let _ = self.inner.ci_wake.try_send(());
                 Ok(json!({"accepted":true}))
             }
             Operation::Context {
