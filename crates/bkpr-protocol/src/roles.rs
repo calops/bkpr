@@ -7,6 +7,22 @@ use serde::{Deserialize, Serialize};
 /// Maximum lifetime of an undecided request, measured by the backend's monotonic clock.
 pub const APPROVAL_TIMEOUT_MS: u64 = 120_000;
 
+/// Maximum characters in the reason shown beside a join request.
+pub const MAX_JOIN_REASON_CHARS: usize = 200;
+
+/// Check the one-line reason an agent attaches to a join request.
+pub(crate) fn valid_join_reason(value: &str) -> Result<()> {
+    anyhow::ensure!(
+        !value.trim().is_empty()
+            && value.chars().count() <= MAX_JOIN_REASON_CHARS
+            && !value
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+        "join reason must be one line of 1 to 200 characters"
+    );
+    Ok(())
+}
+
 /// A role the session user can grant to one live launch in a workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +123,122 @@ pub struct RoleApproval {
     pub expires_at_ms: u64,
 }
 
+/// A join prompt visible only to the attachment selected to answer it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinApproval {
+    /// Exact pending request identity, unique across role and join requests.
+    pub id: RoleRequestId,
+    /// Nonzero generation of this prompt. Recipient changes invalidate older decisions.
+    pub decision_generation: u64,
+    /// Owning workspace.
+    pub workspace_id: String,
+    /// Owning workspace display name as observed when the prompt was issued.
+    pub workspace_name: String,
+    /// Channel the session asked to join.
+    pub channel_id: ChannelId,
+    /// Channel display name as observed when the prompt was issued.
+    pub channel_name: String,
+    /// Exact requester selected for the decision fence.
+    pub requester: ChannelMentionBinding,
+    /// Display label for the requester; never an authorization selector.
+    pub participant: Participant,
+    /// The session's own one-line reason. Untrusted display text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Display deadline in Unix milliseconds; only the backend decides expiry.
+    pub expires_at_ms: u64,
+}
+
+/// One exact pending question assigned to a registered attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Approval {
+    /// Grant or replace a workspace role.
+    Role(RoleApproval),
+    /// Add a session to a channel.
+    Join(JoinApproval),
+}
+
+impl Approval {
+    /// Unique request identity across both kinds of approval.
+    pub fn id(&self) -> &RoleRequestId {
+        match self {
+            Self::Role(prompt) => &prompt.id,
+            Self::Join(prompt) => &prompt.id,
+        }
+    }
+
+    /// The exact launch and conversation binding displayed for this request.
+    pub fn requester(&self) -> &ChannelMentionBinding {
+        match self {
+            Self::Role(prompt) => &prompt.requester,
+            Self::Join(prompt) => &prompt.requester,
+        }
+    }
+
+    /// Owning workspace of the request.
+    pub fn workspace_id(&self) -> &str {
+        match self {
+            Self::Role(prompt) => &prompt.workspace_id,
+            Self::Join(prompt) => &prompt.workspace_id,
+        }
+    }
+
+    /// Display deadline in Unix milliseconds. The backend enforces expiry.
+    pub fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::Role(prompt) => prompt.expires_at_ms,
+            Self::Join(prompt) => prompt.expires_at_ms,
+        }
+    }
+
+    /// Generation required for a decision on this displayed prompt.
+    pub fn decision_generation(&self) -> u64 {
+        match self {
+            Self::Role(prompt) => prompt.decision_generation,
+            Self::Join(prompt) => prompt.decision_generation,
+        }
+    }
+
+    /// Combine the two snapshot lists in deadline order, breaking ties by request ID.
+    pub fn from_snapshot(roles: Vec<RoleApproval>, joins: Vec<JoinApproval>) -> Vec<Self> {
+        let mut prompts: Vec<_> = roles
+            .into_iter()
+            .map(Self::Role)
+            .chain(joins.into_iter().map(Self::Join))
+            .collect();
+        prompts.sort_unstable_by(|a, b| {
+            a.expires_at_ms()
+                .cmp(&b.expires_at_ms())
+                .then_with(|| a.id().0.cmp(&b.id().0))
+        });
+        prompts
+    }
+
+    /// Build a decision bound to the displayed requester, generation and prior holder or channel.
+    pub fn decision(&self, approve: bool) -> RoleRequest {
+        match self {
+            Self::Role(approval) => RoleRequest::Decide {
+                request_id: approval.id.clone(),
+                decision_generation: approval.decision_generation,
+                requester: approval.requester.clone(),
+                expected_holder: approval
+                    .prior_holder
+                    .as_ref()
+                    .map(|holder| holder.id.clone()),
+                approve,
+            },
+            Self::Join(approval) => RoleRequest::DecideJoin {
+                request_id: approval.id.clone(),
+                decision_generation: approval.decision_generation,
+                requester: approval.requester.clone(),
+                channel_id: approval.channel_id.clone(),
+                approve,
+            },
+        }
+    }
+}
+
 /// Registered-session user operations. Agent tools cannot dispatch these operations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
@@ -139,6 +271,19 @@ pub enum RoleRequest {
         role: WorkspaceRole,
         /// Exact selected launcher and binding; absent explicitly revokes.
         target: Option<ChannelMentionBinding>,
+    },
+    /// Decide the exact join prompt shown to the user. A stale fence never adds or refuses.
+    DecideJoin {
+        /// Prompt being answered.
+        request_id: RoleRequestId,
+        /// Exact nonzero generation from the displayed prompt.
+        decision_generation: u64,
+        /// Exact requester shown in the prompt.
+        requester: ChannelMentionBinding,
+        /// Channel shown in the prompt.
+        channel_id: ChannelId,
+        /// True adds the requester; false refuses it for the rest of its session.
+        approve: bool,
     },
 }
 
@@ -176,6 +321,21 @@ impl RoleRequest {
                 }
                 Ok(())
             }
+            Self::DecideJoin {
+                request_id,
+                decision_generation,
+                requester,
+                channel_id,
+                ..
+            } => {
+                valid_id(&request_id.0)?;
+                anyhow::ensure!(
+                    *decision_generation != 0,
+                    "missing role decision generation"
+                );
+                requester.validate()?;
+                valid_id(channel_id.as_ref())
+            }
         }
     }
 }
@@ -194,6 +354,9 @@ pub enum RoleResponse {
         grants: Vec<RoleGrant>,
         /// Only prompts currently assigned to the caller.
         approvals: Vec<RoleApproval>,
+        /// Only join prompts currently assigned to the caller.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        join_approvals: Vec<JoinApproval>,
     },
     /// The command or decision was accepted, independently of native wake delivery.
     Updated {
@@ -251,5 +414,35 @@ impl RoleWake {
     pub fn validate(&self) -> Result<()> {
         valid_id(&self.workspace_id)?;
         valid_id(&self.grant_id.0)
+    }
+}
+
+/// The user's answer to a join request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinWakeChange {
+    /// The recipient is now a member.
+    Joined,
+    /// The user refused; asking again in this session returns the same refusal.
+    Refused,
+}
+
+/// Recipient-scoped pointer to a settled join request, not proof of current access.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinWake {
+    /// Workspace owning the channel.
+    pub workspace_id: String,
+    /// Channel the recipient asked to join.
+    pub channel_id: ChannelId,
+    /// Answer observed when the backend queued the pointer.
+    pub change: JoinWakeChange,
+}
+
+impl JoinWake {
+    /// Check bounded identifiers before displaying a managed native wake.
+    pub fn validate(&self) -> Result<()> {
+        valid_id(&self.workspace_id)?;
+        valid_id(self.channel_id.as_ref())
     }
 }

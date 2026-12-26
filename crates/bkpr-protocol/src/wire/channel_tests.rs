@@ -870,6 +870,54 @@ fn reply_ack_is_explicitly_negotiated_on_agent_posts() {
 }
 
 #[test]
+fn channel_join_requires_its_capability_and_a_one_line_reason() {
+    let request = |reason: Option<String>| {
+        Request::new(Operation::Agent {
+            launch_id: "launch".into(),
+            token: "secret".into(),
+            guard: None,
+            request: crate::AgentRequest::ChannelJoin {
+                channel_id: channel(),
+                reason,
+            },
+        })
+    };
+    let mut codec = Codec::new();
+    for reason in [None, Some("é".repeat(crate::roles::MAX_JOIN_REASON_CHARS))] {
+        let request = request(reason);
+        let payload = codec.encode_request(&request).unwrap();
+        let frame = encode_frame(Kind::Request, payload).unwrap();
+        let header = &frame[..HEADER_LEN];
+        assert_eq!(
+            u64::from_le_bytes(header[16..24].try_into().unwrap()),
+            SUPPORTED_CAPABILITIES | framing::CAP_CHANNEL_JOIN,
+        );
+        assert!(frame_payload_len(header, Kind::Request, MAX_REQUEST).is_ok());
+        assert!(
+            framing::frame_payload_len_with_capabilities(
+                header,
+                Kind::Request,
+                MAX_REQUEST,
+                SUPPORTED_CAPABILITIES,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(decode_request(payload).unwrap()).unwrap(),
+            serde_json::to_value(&request).unwrap(),
+        );
+    }
+    for reason in [
+        "é".repeat(crate::roles::MAX_JOIN_REASON_CHARS + 1),
+        "a\nb".into(),
+        "a\u{2028}b".into(),
+        "  ".into(),
+    ] {
+        assert!(codec.encode_request(&request(Some(reason))).is_err());
+    }
+}
+
+#[test]
 fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
     let attachment = descriptor();
     let mut codec = Codec::new();

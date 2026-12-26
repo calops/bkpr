@@ -369,13 +369,8 @@ fn wait_in(
                 .retain(|key, _| {
                     matches!(
                         key.as_str(),
-                        "notification_id"
-                            | "generation"
-                            | "session_id"
-                            | "mode"
-                            | "channel_wake"
-                            | "role_wake"
-                    )
+                        "notification_id" | "generation" | "session_id" | "mode"
+                    ) || NativeWake::KEYS.contains(&key.as_str())
                 });
             let mut file = wait_lock(&directory.join("state"))?;
             state = self::state(&mut file.0)?;
@@ -436,6 +431,30 @@ mod tests {
         }
         let mut both = pointer;
         both["channel_wake"] = json!({"batch_id":"batch","channel_id":"channel","pending_count":1});
+        assert!(pointer_text(&both).is_err());
+    }
+
+    #[test]
+    fn join_wake_is_body_free_and_excludes_other_wakes() {
+        let wake = json!({"workspace_id":"workspace", "channel_id":"channel", "change":"joined"});
+        let pointer = json!({
+            "notification_id":"receiver-only", "join_wake":wake, "text":"UNTRUSTED_BODY"
+        });
+        let text: Value = serde_json::from_str(&pointer_text(&pointer).unwrap()).unwrap();
+        assert_eq!(text, json!({"join_wake":wake}));
+        for (key, invalid) in [
+            ("workspace_id", json!("")),
+            ("channel_id", json!("\u{1b}channel")),
+            ("change", json!("expired")),
+        ] {
+            let mut pointer = pointer.clone();
+            pointer["join_wake"][key] = invalid;
+            assert!(pointer_text(&pointer).is_err(), "{key}");
+        }
+        let mut both = pointer;
+        both["role_wake"] = json!({
+            "workspace_id":"workspace", "role":"coordinator", "grant_id":"tenure", "change":"granted"
+        });
         assert!(pointer_text(&both).is_err());
     }
     #[test]

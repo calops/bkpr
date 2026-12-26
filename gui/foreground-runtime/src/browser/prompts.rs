@@ -1,10 +1,10 @@
 use super::{PaneBrowser, SessionEntry};
 use crate::{ConsentAccess, EndpointRequest, FiniteWork};
 use anyhow::{Context, Result};
-use bkpr_foreground_transport::{RoleApproval, RoleDecision, watch_role_approvals};
+use bkpr_foreground_transport::{Approval, Decision, watch_approvals};
 use slint::Model;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     rc::{Rc, Weak},
     sync::{
         Arc,
@@ -37,13 +37,13 @@ struct Source {
     target: Target,
     generation: u64,
     access: ConsentAccess,
-    decisions: mpsc::Sender<RoleDecision>,
+    decisions: mpsc::Sender<Decision>,
 }
 
 enum Event {
     Snapshot {
         source: Arc<Source>,
-        approvals: Vec<RoleApproval>,
+        approvals: Vec<Approval>,
     },
     Ended {
         source: Arc<Source>,
@@ -53,7 +53,8 @@ enum Event {
 
 struct Pending {
     source: Arc<Source>,
-    approval: RoleApproval,
+    approval: Approval,
+    dismissed: bool,
 }
 
 /// Foreground registered prompt sources; no request or decision survives their eligibility.
@@ -65,11 +66,18 @@ pub(super) struct Prompts {
     worker: Option<FiniteWork>,
     events: Option<slint::JoinHandle<()>>,
     receipt: Option<slint::JoinHandle<()>>,
-    pending: VecDeque<Pending>,
-    deciding: Option<(Arc<Source>, RoleApproval)>,
+    pending: Vec<Pending>,
+    deciding: Option<(Arc<Source>, Approval)>,
 }
 
 impl Prompts {
+    fn next(&self) -> Option<(&Arc<Source>, &Approval)> {
+        self.pending
+            .iter()
+            .find(|p| !p.dismissed)
+            .map(|p| (&p.source, &p.approval))
+    }
+
     /// Withdraw current observations and decisions without changing window focus eligibility.
     pub(super) fn stop(&mut self) {
         if let Some(desired) = &self.desired {
@@ -148,6 +156,22 @@ impl PaneBrowser {
     pub(super) fn bind_prompts(owner: &Rc<Self>) {
         let weak = Rc::downgrade(owner);
         owner.prompts.borrow_mut().owner = weak.clone();
+        let dismiss_owner = weak.clone();
+        owner.view.on_dismiss_backend_prompt(move || {
+            let Some(owner) = dismiss_owner.upgrade() else {
+                return;
+            };
+            if owner.view.get_backend_prompt_key().starts_with("join:") {
+                let mut prompts = owner.prompts.borrow_mut();
+                if let Some(pending) = prompts.pending.iter_mut().find(|p| !p.dismissed) {
+                    pending.dismissed = true;
+                }
+                drop(prompts);
+                owner.project_role_prompt();
+            } else {
+                owner.view.invoke_decide_backend_prompt(false);
+            }
+        });
         owner.view.on_decide_backend_prompt(move |approve| {
             if let Some(owner) = weak.upgrade() {
                 if owner
@@ -287,9 +311,10 @@ impl PaneBrowser {
                         pending.source.generation == source.generation
                             && pending.approval == approval
                     }) {
-                        prompts.pending.push_back(Pending {
+                        prompts.pending.push(Pending {
                             source: source.clone(),
                             approval,
+                            dismissed: false,
                         });
                     }
                 }
@@ -313,6 +338,7 @@ impl PaneBrowser {
     /// Project the current consent or outcome notice into the shared modal.
     pub(super) fn project_role_prompt(&self) {
         let prompts = self.prompts.borrow();
+        self.view.set_backend_prompt_details("".into());
         if let Some(notice) = &prompts.notice {
             self.view
                 .set_backend_prompt_heading("Backend confirmation".into());
@@ -335,40 +361,63 @@ impl PaneBrowser {
             .deciding
             .as_ref()
             .map(|(source, approval)| (source, approval))
-            .or_else(|| {
-                prompts
-                    .pending
-                    .front()
-                    .map(|pending| (&pending.source, &pending.approval))
-            })
+            .or_else(|| prompts.next())
         else {
             self.view.set_backend_prompt_open(false);
             self.view.set_backend_prompt_busy(false);
             return;
         };
+        let (kind, heading, workspace, message, affirm) = match approval {
+            Approval::Role(role) => {
+                let replacement = role
+                    .prior_holder
+                    .as_ref()
+                    .map(|holder| format!(" This replaces {}.", holder.display_name))
+                    .unwrap_or_default();
+                (
+                    "role",
+                    "Assign workspace Coordinator?",
+                    role.workspace_name.clone(),
+                    format!(
+                        "{} requests permission to coordinate this workspace on your behalf. This does not grant additional access or bypass approvals.{replacement}",
+                        role.participant.display_name
+                    ),
+                    "Assign Coordinator",
+                )
+            }
+            Approval::Join(join) => {
+                let name = prompt_line(&join.participant.display_name);
+                let launch: String = join.requester.launch_id.chars().take(8).collect();
+                let channel = prompt_line(&join.channel_name);
+                let mut details = format!("Session   {name} ({launch})\nChannel   {channel}");
+                if let Some(reason) = &join.reason {
+                    details.push_str(&format!("\nIt says “{}”", prompt_line(reason)));
+                }
+                self.view.set_backend_prompt_details(details.into());
+                (
+                    "join",
+                    "Join channel?",
+                    prompt_line(&join.workspace_name),
+                    "Joining lets this session read all earlier posts.".into(),
+                    "Allow join",
+                )
+            }
+        };
         self.view.set_backend_prompt_key(slint::format!(
-            "{}:{}:{}",
+            "{kind}:{}:{}:{}",
             source.generation,
-            approval.id.0,
-            approval.decision_generation
+            approval.id().0,
+            approval.decision_generation()
         ));
-        self.view
-            .set_backend_prompt_heading("Assign workspace Coordinator?".into());
+        self.view.set_backend_prompt_heading(heading.into());
         self.view.set_backend_prompt_context(slint::format!(
-            "{}@{} › {} › {}",
+            "{}@{} › {} › {workspace}",
             source.target.endpoint.config.username,
             source.target.endpoint.config.address,
             source.target.session.name,
-            approval.workspace_name
         ));
-        let replacement = approval
-            .prior_holder
-            .as_ref()
-            .map(|holder| format!(" This replaces {}.", holder.display_name))
-            .unwrap_or_default();
-        self.view.set_backend_prompt_message(slint::format!("{} requests permission to coordinate this workspace on your behalf. This does not grant additional access or bypass approvals.{replacement}", approval.participant.display_name));
-        self.view
-            .set_backend_prompt_affirm("Assign Coordinator".into());
+        self.view.set_backend_prompt_message(message.into());
+        self.view.set_backend_prompt_affirm(affirm.into());
         self.view
             .set_backend_prompt_busy(prompts.deciding.is_some());
         self.view.set_backend_prompt_open(true);
@@ -382,9 +431,8 @@ impl PaneBrowser {
         let Some((source, approval)) = self
             .prompts
             .borrow()
-            .pending
-            .front()
-            .map(|pending| (pending.source.clone(), pending.approval.clone()))
+            .next()
+            .map(|(source, approval)| (source.clone(), approval.clone()))
         else {
             return;
         };
@@ -398,7 +446,7 @@ impl PaneBrowser {
         }
         if source
             .decisions
-            .try_send(RoleDecision {
+            .try_send(Decision {
                 approval: approval.clone(),
                 access: source.access.clone(),
                 approve,
@@ -421,7 +469,7 @@ impl PaneBrowser {
         let receipt_task = slint::spawn_local(async move {
             let outcome = result
                 .await
-                .context("role decision outcome is unconfirmed")
+                .context("decision outcome is unconfirmed")
                 .and_then(|result| result);
             let Some(owner) = weak.upgrade().filter(|owner| owner.accepts_prompt(&source)) else {
                 return;
@@ -435,7 +483,7 @@ impl PaneBrowser {
             prompts.deciding = None;
             if let Err(error) = outcome {
                 prompts.notice = Some(format!(
-                    "Coordinator decision unconfirmed: {error:#}. Reconnect to check the current role before retrying."
+                    "Decision unconfirmed: {error:#}. Reconnect to check the current state."
                 ));
                 prompts
                     .pending
@@ -464,6 +512,22 @@ impl PaneBrowser {
     }
 }
 
+fn prompt_line(value: &str) -> String {
+    value
+        .chars()
+        .filter_map(|c| match c {
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => None,
+            c if c.is_whitespace() => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
 async fn watch_targets(
     mut desired: watch::Receiver<Vec<Target>>,
     events: mpsc::Sender<Event>,
@@ -486,7 +550,7 @@ async fn watch_targets(
             }
             generation = generation
                 .checked_add(1)
-                .context("role source generation exhausted")?;
+                .context("approval source generation exhausted")?;
             let (stop, cancelled) = watch::channel(false);
             let (decisions, commands) = mpsc::channel(1);
             let source = Arc::new(Source {
@@ -500,13 +564,13 @@ async fn watch_targets(
             tasks.spawn(async move {
                 let (updates, mut inbox) = mpsc::channel(1);
                 let endpoint = &source.target.endpoint;
-                let mut watch = std::pin::pin!(watch_role_approvals(&endpoint.config, &endpoint.pin, &endpoint.identity, &source.target.session, cancelled, updates, commands));
+                let mut watch = std::pin::pin!(watch_approvals(&endpoint.config, &endpoint.pin, &endpoint.identity, &source.target.session, cancelled, updates, commands));
                 let error = loop {
                     tokio::select! {
                         biased;
                         result = &mut watch => break result.err().map(|error| format!("{error:#}")),
                         update = inbox.recv() => {
-                            let Some(approvals) = update else { break Some("role prompt stream closed".into()) };
+                            let Some(approvals) = update else { break Some("approval stream closed".into()) };
                             if events.send(Event::Snapshot { source: source.clone(), approvals }).await.is_err() { return; }
                         }
                     }

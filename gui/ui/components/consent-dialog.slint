@@ -10,9 +10,11 @@ export component ConsentDialog inherits Rectangle {
     in property <string> heading;
     in property <string> context;
     in property <string> message;
+    in property <string> details;
     in property <string> affirm-label: "Allow";
     in property <string> error-message;
     callback decide(bool);
+    callback dismiss();
 
     in property <float> back-openness: -1;
     out property <float> normal-openness: root.open ? 1 : 0;
@@ -38,7 +40,7 @@ export component ConsentDialog inherits Rectangle {
                 return accept;
             }
             if (event.text == Key.Escape) {
-                if (!root.busy && !event.repeat) { root.decide(false); }
+                if (!root.busy && !event.repeat) { root.dismiss(); }
                 return accept;
             }
             return accept;
@@ -61,6 +63,10 @@ export component ConsentDialog inherits Rectangle {
                         width: parent.width;
                         spacing: 12px;
                         Text { text: root.context; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                        if root.details != "": HorizontalLayout {
+                            padding-left: 12px;
+                            Text { text: root.details; color: Theme.muted; font-size: 14px; wrap: word-wrap; }
+                        }
                         Text { text: root.message; color: Theme.ink; font-size: 14px; wrap: word-wrap; }
                         if root.error-message != "": Text {
                             text: root.error-message; color: Theme.error; font-size: 13px; wrap: word-wrap;

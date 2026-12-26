@@ -9,7 +9,7 @@ use std::{
 };
 use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
-fn approval() -> RoleApproval {
+fn approval() -> bkpr_protocol::roles::RoleApproval {
     serde_json::from_value(serde_json::json!({
         "id": "request", "decision_generation": 1,
         "workspace_id": "workspace", "workspace_name": "Workspace", "role": "coordinator",
@@ -25,8 +25,8 @@ async fn retired_role_consent_cannot_dispatch_after_waiting_for_a_stream() {
     for cancel_receipt in [false, true] {
         let source = Arc::new(AtomicBool::new(true));
         let (receipt, result) = oneshot::channel();
-        let decision = RoleDecision {
-            approval: approval(),
+        let decision = Decision {
+            approval: Approval::Role(approval()),
             approve: true,
             access: ConsentAccess::new(source.clone()),
             receipt,

@@ -55,6 +55,17 @@ pub(super) enum EditorResult<'a> {
     Unknown(&'a str),
 }
 
+/// How the user's Yes to a join request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JoinOutcome {
+    /// The backend added the session.
+    Confirmed,
+    /// The backend added nobody.
+    Rejected,
+    /// The session may be a member by now; only a fresh read can tell.
+    Unknown,
+}
+
 #[derive(Clone, Copy)]
 enum Write {
     Create,
@@ -72,6 +83,8 @@ enum SubmitState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Read {
     Saved,
+    /// A page of saved members requested before they had to be read again.
+    Outdated,
     Roster,
 }
 
@@ -181,6 +194,9 @@ pub(super) struct Editor {
     saved_mode: MembershipMode,
     saved: BTreeSet<ParticipantId>,
     selected: BTreeSet<ParticipantId>,
+    /// The draft's own changes, kept while the saved members are read again.
+    added: BTreeSet<ParticipantId>,
+    removed: BTreeSet<ParticipantId>,
     selected_labels: BTreeMap<ParticipantId, String>,
     saved_fetch: Fetch,
     roster_fetch: Fetch,
@@ -189,6 +205,7 @@ pub(super) struct Editor {
     roster_after: Option<ParticipantId>,
     roster_next: Option<ParticipantId>,
     submit: SubmitState,
+    joining: bool,
     error: Option<String>,
     nav: Navigation<Field, Row>,
     painted_size: Option<Size>,
@@ -249,6 +266,8 @@ impl Editor {
             saved_mode: membership,
             saved: BTreeSet::new(),
             selected: BTreeSet::new(),
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
             selected_labels: BTreeMap::new(),
             saved_fetch,
             roster_fetch: Fetch::Queued(None),
@@ -257,6 +276,7 @@ impl Editor {
             roster_after: None,
             roster_next: None,
             submit: SubmitState::Editable,
+            joining: false,
             error: None,
             nav: Navigation::default(),
             painted_size: None,
@@ -272,6 +292,11 @@ impl Editor {
     /// Whether this editor creates rather than updates a channel.
     pub(super) fn is_create(&self) -> bool {
         self.channel_id.is_none()
+    }
+
+    /// The managed channel, if this editor doesn't create one.
+    pub(super) fn channel_id(&self) -> Option<&ChannelId> {
+        self.channel_id.as_ref()
     }
 
     /// Take one page request for the current draft, if no older page is in flight.
@@ -310,6 +335,7 @@ impl Editor {
             return;
         };
         match (read, result) {
+            (Read::Outdated, _) => {}
             (
                 Read::Saved,
                 Ok(ChannelResponse::ExplicitMembers {
@@ -317,13 +343,19 @@ impl Editor {
                     next_after,
                 }),
             ) if page_advances(members.iter(), after.as_ref(), next_after.as_ref())
-                && self.saved.len() + members.len() <= MAX_MEMBERS =>
+                && self.saved.len()
+                    + members
+                        .iter()
+                        .filter(|id| !self.saved.contains(*id))
+                        .count()
+                    <= MAX_MEMBERS =>
             {
                 self.saved.extend(members);
                 if let Some(next) = next_after {
                     self.saved_fetch = Fetch::Queued(Some(next));
                 } else {
-                    self.selected.clone_from(&self.saved);
+                    self.selected = &(&self.saved - &std::mem::take(&mut self.removed))
+                        | &std::mem::take(&mut self.added);
                 }
             }
             (
@@ -366,8 +398,8 @@ impl Editor {
                     .err()
                     .unwrap_or_else(|| "Unexpected channel roster page".into());
                 let fetch = match read {
-                    Read::Saved => &mut self.saved_fetch,
                     Read::Roster => &mut self.roster_fetch,
+                    Read::Saved | Read::Outdated => &mut self.saved_fetch,
                 };
                 *fetch = Fetch::Failed(after, error);
             }
@@ -416,6 +448,45 @@ impl Editor {
             }
         }
         self.rebuild_rows();
+    }
+
+    /// Hold membership saves until the user's Yes to a join request for this channel is confirmed.
+    pub(super) fn join_started(&mut self) {
+        self.joining = true;
+    }
+
+    /// Release the hold. A confirmed member joins the saved list and the draft; an unknown
+    /// outcome blocks membership saves until the saved list has been read again.
+    pub(super) fn join_finished(&mut self, participant: &Participant, outcome: JoinOutcome) {
+        self.joining = false;
+        self.error = None;
+        if outcome != JoinOutcome::Rejected {
+            self.selected_labels
+                .insert(participant.id.clone(), participant.display_name.clone());
+        }
+        match outcome {
+            JoinOutcome::Confirmed => {
+                self.saved.insert(participant.id.clone());
+                self.selected.insert(participant.id.clone());
+                self.removed.remove(&participant.id);
+            }
+            JoinOutcome::Unknown => self.reload_saved(),
+            JoinOutcome::Rejected => {}
+        }
+        self.rebuild_rows();
+    }
+
+    /// Read the saved members again from the first page, then reapply the draft's own changes.
+    fn reload_saved(&mut self) {
+        if self.saved_ready() {
+            self.added = &self.selected - &self.saved;
+            self.removed = &self.saved - &self.selected;
+        }
+        self.saved.clear();
+        self.saved_fetch = Fetch::Queued(None);
+        if let Some((read @ Read::Saved, _)) = &mut self.in_flight {
+            *read = Read::Outdated;
+        }
     }
 
     /// Route one focused key, emitting a write only on deliberate submit.
@@ -721,7 +792,7 @@ impl Editor {
                             self.rebuild_rows();
                         }
                     }
-                } else if self.selected.len() == MAX_MEMBERS {
+                } else if self.selected.len() >= MAX_MEMBERS {
                     self.error = Some(format!(
                         "At most {MAX_MEMBERS} explicit members are allowed"
                     ));
@@ -782,6 +853,10 @@ impl Editor {
             (Write::Membership, Some(channel_id)) if self.membership_dirty() => {
                 if !self.saved_ready() {
                     self.error = Some("Load the saved membership before replacing it".into());
+                    return EditorAction::None;
+                }
+                if self.joining {
+                    self.error = Some("Wait for the answer to the join request".into());
                     return EditorAction::None;
                 }
                 ChannelRequest::SetMembership {
@@ -1365,7 +1440,7 @@ fn member_label(ordinal: usize, label: &str, id: &ParticipantId, width: u16) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use bkpr_protocol::channels::{ChannelRosterEntry, ParticipantKind};
     use termwiz::input::{Modifiers, MouseButtons};
@@ -1577,6 +1652,131 @@ mod tests {
             enter(&mut editor, Field::Create),
             EditorAction::None
         ));
+    }
+
+    /// An editor over saved members `drop` and `keep`, with `drop` unticked.
+    pub(in crate::app) fn dirty_editor(channel: &ChannelSummary) -> Editor {
+        let mut editor = Editor::manage(channel).unwrap();
+        editor.take_observation().unwrap();
+        editor.observe(Ok(saved(&["drop", "keep"], None)));
+        enter(&mut editor, Field::Member(id("drop")));
+        editor
+    }
+
+    /// Answer the editor's outstanding read of saved members, if it is waiting for one.
+    pub(in crate::app) fn load_members(editor: &mut Editor, members: &[&str]) -> bool {
+        let read = editor.take_observation();
+        let saving = matches!(read, Some(ChannelRequest::ListExplicitMembers { .. }));
+        if saving {
+            editor.observe(Ok(saved(members, None)));
+        }
+        saving
+    }
+
+    pub(in crate::app) fn toggle_member(editor: &mut Editor, member: &str) {
+        enter(editor, Field::Member(id(member)));
+    }
+
+    pub(in crate::app) fn save_members(editor: &mut Editor) -> Option<Vec<ParticipantId>> {
+        match enter(editor, Field::SaveMembership) {
+            EditorAction::Submit(ChannelRequest::SetMembership { members, .. }) => Some(members),
+            _ => None,
+        }
+    }
+
+    fn saved(members: &[&str], next: Option<&str>) -> ChannelResponse {
+        ChannelResponse::ExplicitMembers {
+            members: members.iter().map(|member| id(member)).collect(),
+            next_after: next.map(id),
+        }
+    }
+
+    #[test]
+    fn a_join_holds_membership_saves_and_survives_the_draft() {
+        let channel = summary(MembershipMode::Explicit);
+        let joined = Participant {
+            id: id("joined"),
+            kind: ParticipantKind::Agent,
+            display_name: "Joined".into(),
+        };
+        for (outcome, members) in [
+            (JoinOutcome::Confirmed, vec![id("joined"), id("keep")]),
+            (JoinOutcome::Rejected, vec![id("keep")]),
+        ] {
+            let mut editor = dirty_editor(&channel);
+            editor.join_started();
+            assert_eq!(save_members(&mut editor), None);
+            assert!(editor.error.is_some());
+            editor.join_finished(&joined, outcome);
+            assert!(editor.error.is_none());
+            assert_eq!(save_members(&mut editor), Some(members));
+        }
+
+        let full: Vec<_> = (0..MAX_MEMBERS)
+            .map(|index| format!("m{index:03}"))
+            .collect();
+        let mut pages = full.chunks(usize::from(MAX_PAGE_LIMIT)).peekable();
+        let mut editor = Editor::manage(&channel).unwrap();
+        editor.join_started();
+        let last = Participant {
+            id: id("m255"),
+            ..joined
+        };
+        editor.join_finished(&last, JoinOutcome::Confirmed);
+        while let Some(page) = pages.next() {
+            editor.take_observation().unwrap();
+            let page: Vec<_> = page.iter().map(String::as_str).collect();
+            let next = pages.peek().and(page.last().copied());
+            editor.observe(Ok(saved(&page, next)));
+        }
+        enter(&mut editor, Field::Member(id("m001")));
+        let members = save_members(&mut editor).unwrap();
+        assert_eq!(members.len(), MAX_MEMBERS - 1);
+        assert!(members.contains(&id("m255")));
+    }
+
+    #[test]
+    fn an_unconfirmed_join_reloads_members_and_keeps_only_the_drafts_own_changes() {
+        let channel = summary(MembershipMode::Explicit);
+        let joined = Participant {
+            id: id("joined"),
+            kind: ParticipantKind::Agent,
+            display_name: "Joined".into(),
+        };
+        for (current, members) in [
+            (vec!["drop", "keep"], vec!["keep", "picked"]),
+            (
+                vec!["drop", "joined", "keep"],
+                vec!["joined", "keep", "picked"],
+            ),
+            (vec!["elsewhere"], vec!["elsewhere", "picked"]),
+        ] {
+            let mut editor = dirty_editor(&channel);
+            editor.take_observation().unwrap();
+            editor.observe(Ok(roster(&["picked"], None)));
+            enter(&mut editor, Field::Member(id("picked")));
+            editor.join_started();
+            editor.join_finished(&joined, JoinOutcome::Unknown);
+            assert_eq!(save_members(&mut editor), None);
+            let mut read = editor.take_observation();
+            for _ in 0..2 {
+                assert!(matches!(
+                    read,
+                    Some(ChannelRequest::ListExplicitMembers { after: None, .. })
+                ));
+                editor.join_finished(&joined, JoinOutcome::Unknown);
+                editor.observe(Ok(saved(&["drop", "stale"], None)));
+                assert_eq!(save_members(&mut editor), None);
+                read = editor.take_observation();
+            }
+            editor.observe(Err("connection lost".into()));
+            assert_eq!(save_members(&mut editor), None);
+            enter(&mut editor, Field::RetrySaved);
+            editor.take_observation().unwrap();
+            editor.observe(Ok(saved(&current, None)));
+            let members = members.into_iter().map(id).collect();
+            assert_eq!(save_members(&mut editor), Some(members));
+        }
     }
 
     #[test]

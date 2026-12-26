@@ -961,11 +961,13 @@ export component ForegroundPane inherits PhoneWindow {
     in property <string> backend-prompt-heading;
     in property <string> backend-prompt-context;
     in property <string> backend-prompt-message;
+    in property <string> backend-prompt-details;
     in property <string> backend-prompt-affirm;
     in property <string> backend-prompt-error;
     callback decide-backend-prompt(bool);
+    callback dismiss-backend-prompt();
     changed backend-prompt-open => {
-        root.interrupt-back();
+        root.invalidate-back-preview();
         if (root.backend-prompt-open) { consent.focus-dialog(); }
         else if (root.viewer-open) { viewer.focus-viewer(); }
         else { root.focus-pane-or-navigation(); }
@@ -1201,7 +1203,7 @@ export component ForegroundPane inherits PhoneWindow {
         if (root.back-page == BackPage.viewer) {
             root.close-chat-image();
         } else if (root.backend-prompt-open) {
-            root.decide-backend-prompt(false);
+            root.dismiss-backend-prompt();
         } else if (root.host-verification-id != "") {
             root.resolve-host-verification(root.host-verification-id, false);
         } else if (root.password-enrollment-id != "") {
@@ -1526,8 +1528,10 @@ export component ForegroundPane inherits PhoneWindow {
         request-key: root.backend-prompt-key;
         heading: root.backend-prompt-heading; context: root.backend-prompt-context;
         message: root.backend-prompt-message; affirm-label: root.backend-prompt-affirm;
+        details: root.backend-prompt-details;
         error-message: root.backend-prompt-error;
         back-openness: root.back-openness(BackPage.backend-prompt);
         decide(allow) => { root.decide-backend-prompt(allow); }
+        dismiss => { root.dismiss-backend-prompt(); }
     }
 }

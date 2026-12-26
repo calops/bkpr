@@ -16155,7 +16155,10 @@ pub(super) mod tests {
     #[test]
     fn detach_reports_rejected_chat_writes_but_not_canceled_observations() {
         let (mut app, _) = fixture();
-        let key = app.chat.track(chat::JobKind::EditorWrite(1));
+        let key = app.chat.track(chat::JobKind::EditorWrite {
+            token: 1,
+            members_of: None,
+        });
         let receipt = jobs::Completion {
             key,
             result: Ok(Background::Chat(Box::new(Err(anyhow::anyhow!(

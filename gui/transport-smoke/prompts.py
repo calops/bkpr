@@ -1,4 +1,4 @@
-"""Exercise real native role consent through the shared Slint foreground client."""
+"""Exercise real native role and channel join consent through the shared Slint foreground client."""
 
 import argparse
 import json
@@ -56,6 +56,53 @@ except Exception as error:
     (home / "failed").write_text(str(error))
     raise
 '''
+
+
+def exercise_channel_join(host, launch_id, consent):
+    user = host.channel_user()
+    workspace_id = host.pane_state()["workspace_id"]
+
+    def channels(method, **fields):
+        return user(method, [{"method": method, **fields}])[0]
+
+    roster = channels("user_roster", workspace_id=workspace_id, channel_id=None, after=None, limit=8)
+    member, = (entry["participant"]["id"] for entry in roster["participants"]
+               if (entry.get("binding") or {}).get("launch_id") == launch_id)
+    proof = {}
+    for approve, name in ((False, "orchard"), (True, "harbor")):
+        channel = channels("create", workspace_id=workspace_id, name=name, membership="explicit", members=[],
+                           settings={"user_wake": "none", "agent_wake": "none", "attention_questions": False,
+                                     "attention_reports": False})["channel"]
+
+        def members():
+            return channels("list_explicit_members", channel_id=channel["id"], after=None, limit=8)["members"]
+
+        def join():
+            return host.agent_request({"method": "channel_join", "channel_id": channel["id"],
+                                       "reason": "Please share fixture history"})
+
+        before = members()
+        pending = join()
+        require(pending["state"] == "pending" and pending["channel_id"] == channel["id"],
+                "Agent did not receive a pending join receipt for the exact channel")
+        require(before == members() == [], "A pending join changed explicit membership")
+        dialog = consent(name, approve)
+
+        def settled():
+            reply = join()
+            if reply["state"] == "pending":
+                require(reply == pending, "Join request changed while awaiting its decision")
+                return None
+            return reply
+
+        decision = wait_for(settled, f"backend channel join decision for #{name}", 30)
+        require(decision == ({"state": "member", "channel_id": channel["id"]} if approve
+                             else {**pending, "state": "denied"}), "Unexpected join decision receipt")
+        after = members()
+        require(after == ([member] if approve else []), "Join decision changed the wrong membership")
+        proof["approved" if approve else "denied"] = {"channel": channel["id"], "request": pending,
+            "dialog": dialog, "decision": decision, "before": before, "after": after}
+    return proof
 
 
 def main():
@@ -147,14 +194,14 @@ def main():
             require(grant["holder"]["launch_id"] == (home / "ready").read_text(), "Coordinator granted to another launch")
             host.emit("coordinator")
             proof["replacement"] = window.observe_label(ui, identifier, "Assign workspace Coordinator?", "replace-prompt",
-                time.monotonic() + 20, present=("This replaces", "Omp consent fixture."))
+                time.monotonic() + 20, present=("replaces", "Omp consent fixture."))
             control = window.click_label(ui, identifier, "Assign Coordinator", "held-decision", time.monotonic() + 20,
                                          observe_only=True)
             window.command("xdotool", "mousemove", "--window", identifier, *control["tap"], "mousedown", "1",
                            deadline=time.monotonic() + 10)
             proof["release"] = agent("role_release", grant_id=grant["id"])
             fresh = window.click_label(ui, identifier, "Assign Coordinator", "changed-holder", time.monotonic() + 20,
-                                       observe_only=True, absent=("This replaces",))
+                                       observe_only=True, absent=("replaces",))
             window.command("xdotool", "mousemove", "--window", identifier, *fresh["tap"], "mouseup", "1",
                            deadline=time.monotonic() + 10)
             host.emit("coordinator-status")
@@ -167,8 +214,17 @@ def main():
             denied = json.loads(host.fifo.with_name(host.fifo.name + ".role.json").read_text())
             require(denied["grant"] is None and denied["request"]["state"] == "denied", "Backend did not deny the request")
             proof["denied"] = denied
+
+            def consent(name, approve):
+                prompt = window.observe_label(ui, identifier, "Join channel?", f"join-{name}-prompt",
+                    time.monotonic() + 30, present=(name, "share fixture", "Deny", "Allow join"))
+                window.click_label(ui, identifier, "Allow join" if approve else "Deny",
+                                   f"join-{name}-decision", time.monotonic() + 20)
+                return prompt
+
+            proof["channel_join"] = exercise_channel_join(host, proof["source"]["launch_id"], consent)
             proof["window"] = opened
-            proof["authority"] = "real SSH, launch-authenticated capture, registered foreground role decision"
+            proof["authority"] = "real SSH, launch-authenticated capture, registered foreground role and channel join decisions"
             ui.terminate()
             ui.wait(timeout=10)
             host.stop()

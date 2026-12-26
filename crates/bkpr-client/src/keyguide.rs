@@ -36,7 +36,7 @@ pub enum Context {
     Menu,
     Details,
     ClipboardConsent,
-    /// A backend-assigned permission prompt for a workspace role.
+    /// A backend-assigned prompt for a workspace role or channel join request.
     RoleConsent,
     History,
     Search,
@@ -81,7 +81,7 @@ pub enum ModalContext {
     Menu,
     Details,
     ClipboardConsent,
-    /// The session user can decide the displayed role request.
+    /// The session user can decide the displayed request.
     RoleConsent,
 }
 
@@ -255,9 +255,9 @@ pub enum Action {
     Cancel,
     AllowClipboard,
     DenyClipboard,
-    /// Approve the exact workspace role request shown in the modal.
+    /// Approve the exact request shown in the modal.
     ApproveRole,
-    /// Deny the exact workspace role request shown in the modal.
+    /// Deny the exact request shown in the modal.
     DenyRole,
     Edit(EditAction),
     Detach,
@@ -394,8 +394,8 @@ impl Action {
             },
             Self::AllowClipboard => "allow clipboard access",
             Self::DenyClipboard => "deny clipboard access",
-            Self::ApproveRole => "approve role",
-            Self::DenyRole => "deny role",
+            Self::ApproveRole => "approve request",
+            Self::DenyRole => "deny request",
             Self::Edit(EditAction::Left) => "cursor left",
             Self::Edit(EditAction::Right) => "cursor right",
             Self::Edit(EditAction::WordLeft) => "previous word",

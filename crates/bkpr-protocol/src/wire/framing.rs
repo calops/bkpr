@@ -35,6 +35,7 @@ pub(super) const CAP_CHANNEL_REPLY_ACK: u64 = 1024;
 pub(super) const CAP_CURATED_USAGE: u64 = 2048;
 pub(super) const CAP_CHANNEL_ATTACHMENT_SPANS: u64 = 8192;
 pub(super) const CAP_CHANNEL_AGENT_POST_DEFAULTS: u64 = 16384;
+pub(super) const CAP_CHANNEL_JOIN: u64 = 32768;
 
 #[cfg(test)]
 mod curated_usage_tests {
@@ -109,6 +110,7 @@ pub fn frame_payload_len(header: &[u8], expected: Kind, max: usize) -> Result<us
             | CAP_CURATED_USAGE
             | CAP_CHANNEL_ATTACHMENT_SPANS
             | CAP_CHANNEL_AGENT_POST_DEFAULTS
+            | CAP_CHANNEL_JOIN
     } else {
         SUPPORTED_CAPABILITIES
     };
@@ -197,6 +199,7 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
                 g::AgentRequestRef::AgentRequestDisplay(display) => {
                     return display_capabilities(display.request()?);
                 }
+                g::AgentRequestRef::AgentRequestChannelJoin(_) => return Ok(CAP_CHANNEL_JOIN),
                 _ => return Ok(0),
             },
             g::OperationRef::OperationUsage(usage) => {
@@ -208,13 +211,12 @@ fn request_capabilities(payload: &[u8]) -> planus::Result<u64> {
             }
             g::OperationRef::OperationChannels(channels) => channels.request()?,
             g::OperationRef::OperationRoles(roles) => {
-                let decision = matches!(roles.request()?, g::RoleRequestRef::RoleRequestDecide(_));
-                return Ok(CAP_WORKSPACE_ROLES
-                    | if decision {
-                        CAP_ROLE_DECISION_GENERATION
-                    } else {
-                        0
-                    });
+                let decision = match roles.request()? {
+                    g::RoleRequestRef::RoleRequestDecide(_) => CAP_ROLE_DECISION_GENERATION,
+                    g::RoleRequestRef::RoleRequestDecideJoin(_) => CAP_CHANNEL_JOIN,
+                    _ => 0,
+                };
+                return Ok(CAP_WORKSPACE_ROLES | decision);
             }
             g::OperationRef::OperationDisplay(display) => return display_capabilities(display),
             _ => return Ok(0),
