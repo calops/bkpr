@@ -876,7 +876,7 @@ not terminal input, to communicate with another agent.
 
 ### Agent communication
 
-Managed harnesses use the same Bkpr MCP tools and usage instructions.
+Managed harnesses use the same Bkpr MCP tools and full usage guide.
 When present, an explicit installation supplies the registration or extension;
 otherwise supported adapters use launch-local configuration. Antigravity
 requires [explicit installation](#durable-native-integrations). Native MCP
@@ -896,10 +896,10 @@ Codex, Omp, OpenCode and Antigravity. Omp appends those instructions to its
 native system prompt, and Pi appends the shared text through its native
 system-prompt guide. Native settings that keep the Bkpr MCP from loading (for
 example an explicit Claude `--mcp-config` without `bkpr`) leave managed capture
-active without this preamble. Claude's MCP instructions place the preamble and
-wake guidance before the detailed guide so both survive Claude's instruction
-truncation limit. Unmanaged launches and inactive installed integrations do not
-receive it.
+active without this preamble. Claude receives compact instructions, including
+wake handling and reply routing, within its 4,096-character limit. Read
+`bkpr://agents/usage` for the full guide and attachment examples. Unmanaged
+launches and inactive installed integrations do not receive the preamble.
 
 Each managed Omp loads the Bkpr tools automatically, even without `bkpr install omp`.
 Its extension starts the tool server inside that launch, registers its catalog
