@@ -767,6 +767,7 @@ fn post_and_read(
             endpoint,
             ChannelRequest::Read {
                 supports_attachment_spans: false,
+                supports_events: false,
                 channel_id: channel.clone(),
                 message_id: message.id.clone(),
                 supports_file_attachments: true,

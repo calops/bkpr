@@ -195,6 +195,7 @@ impl Registry {
         let workspace = self.channel_caller_workspace(launch)?;
         let request = ChannelRequest::Read {
             supports_attachment_spans: false,
+            supports_events: false,
             supports_file_attachments: true,
             channel_id,
             message_id: message_id.clone(),

@@ -45,6 +45,8 @@ pub const MAX_THUMBNAIL_DIMENSION: u32 = 160;
 pub const MAX_ID_BYTES: usize = 256;
 /// Maximum UTF-8 bytes in a channel name or participant display label.
 pub const MAX_NAME_BYTES: usize = 160;
+/// Maximum UTF-8 bytes in a workspace event URL.
+pub const MAX_EVENT_URL_BYTES: usize = 2048;
 /// Maximum UTF-8 bytes in an attachment description.
 pub const MAX_ALT_TEXT_BYTES: usize = 512;
 
@@ -156,6 +158,9 @@ pub enum ParticipantKind {
     User,
     /// Authenticated workspace agent participant.
     Agent,
+    /// The backend itself, as author of a workspace event. Never a caller, channel
+    /// member, mention target or wake recipient.
+    System,
 }
 
 /// Participant reference and display label, snapshotted when used as a post author.
@@ -399,6 +404,12 @@ impl ChannelPost {
         );
         if let Some(source) = &self.source {
             valid_source_ids(source.channel_id.as_ref(), source.message_id.as_ref())?;
+            // Posts stored before this selector existed may still name it, so only
+            // new posts are held to it.
+            ensure!(
+                source.channel_id.as_ref() != "#events",
+                "channel source requires an exact channel ID"
+            );
         }
         valid_references(&self.mentions, self.reply_to.as_ref(), &self.attachments)?;
         ChannelAttachmentSpan::validate_all(
@@ -788,6 +799,59 @@ pub enum ChannelCatalogChange {
     },
 }
 
+/// Kind of the event recording that a tracked pull request was merged.
+pub const EVENT_PULL_REQUEST_MERGED: &str = "pull_request.merged";
+/// Kind of the event recording that one CI job or commit status failed.
+pub const EVENT_CI_JOB_FAILED: &str = "ci.job_failed";
+/// Kind of the event recording that one CI job or commit status succeeded.
+pub const EVENT_CI_JOB_PASSED: &str = "ci.job_passed";
+/// A managed agent reported that it's blocked, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_AGENT_BLOCKED: &str = "agent.blocked";
+/// A managed agent reported an error, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_AGENT_FAILED: &str = "agent.failed";
+/// A usage allowance reached a reported level, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_USAGE_THRESHOLD: &str = "usage.threshold";
+/// A newer reading confirmed that an allowance reset, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_USAGE_RESET: &str = "usage.reset";
+/// An allowance's scheduled reset passed without a newer reading, as recorded in
+/// [`ChannelEvent::kind`].
+pub const EVENT_USAGE_RESET_DUE: &str = "usage.reset_due";
+/// Every check of a commit finished, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_CI_FINISHED: &str = "ci.finished";
+/// A tracked pull request was closed without merging, as recorded in [`ChannelEvent::kind`].
+pub const EVENT_PULL_REQUEST_CLOSED: &str = "pull_request.closed";
+
+/// Backend-stamped identity of a workspace event, never accepted from a caller.
+///
+/// Present only on posts by a [`ParticipantKind::System`] author. A post that merely
+/// resembles an event has an ordinary author and no event identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelEvent {
+    /// Dotted event kind, such as [`EVENT_PULL_REQUEST_MERGED`]. Readers must tolerate
+    /// kinds they don't know; the post body is always readable on its own.
+    pub kind: String,
+    /// Stable identity of the observed fact, with at most one post per workspace.
+    pub id: String,
+    /// HTTPS page of the pull request or job, when the provider supplied a safe one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl ChannelEvent {
+    pub(crate) fn validate(&self) -> Result<()> {
+        valid_id(&self.kind)?;
+        valid_id(&self.id)?;
+        ensure!(
+            self.url.as_ref().is_none_or(|url| {
+                url.len() <= MAX_EVENT_URL_BYTES && crate::safe_link(url).is_some()
+            }),
+            "invalid channel event URL"
+        );
+        Ok(())
+    }
+}
+
 /// Ordered message metadata, without the body or attachment bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -821,6 +885,9 @@ pub struct MessageSummary {
     /// The agent's ID must also appear in `mentions`; this field grants no authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_addressee: Option<Participant>,
+    /// Backend event recorded by this post, absent on every ordinary post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<Box<ChannelEvent>>,
 }
 
 impl MessageSummary {
@@ -886,6 +953,9 @@ impl ChannelMessage {
                 .map_or(0, |role| role.grant_id.0.len())
             + message.coordinator_addressee.as_ref().map_or(0, |holder| {
                 holder.id.as_ref().len() + holder.display_name.len()
+            })
+            + message.event.as_ref().map_or(0, |event| {
+                event.kind.len() + event.id.len() + event.url.as_ref().map_or(0, String::len)
             })
             + self.current_delegation.as_ref().map_or(0, |id| id.0.len())
             + self
@@ -1041,6 +1111,10 @@ pub enum ChannelRequest {
         /// Request positioned attachment metadata without requiring an upgrade.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_attachment_spans: bool,
+        /// Opt in to [`ParticipantKind::System`] authors and event identities. Without it,
+        /// events stay readable but are projected as agent posts for legacy decoders.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_events: bool,
     },
     /// Read one message, without moving the caller's read position.
     Read {
@@ -1054,6 +1128,10 @@ pub enum ChannelRequest {
         /// Request positioned attachment metadata without requiring an upgrade.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_attachment_spans: bool,
+        /// Opt in to [`ParticipantKind::System`] authors and event identities. Without it,
+        /// events stay readable but are projected as agent posts for legacy decoders.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_events: bool,
     },
     /// Advance this participant's read position, independent of notification delivery.
     MarkRead {

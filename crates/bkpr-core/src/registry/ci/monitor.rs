@@ -2,6 +2,7 @@
 //! Requests share remote targets within one canonical CWD and retain local identity.
 //! Adapted from pre-native-rewrite e9ee402 (crates/bkpr/src/ci.rs); native Unix
 //! child ownership, context-scoped backoff and source leases replace the plugin loop.
+use super::transitions::{Evidence, Observation, Runs, Tracks, Transition};
 use bkpr_protocol::CiStatus;
 use bkpr_protocol::{CiFetchState, CiSnapshot, ForgeRepository};
 use bkpr_protocol::{CiRefreshTarget, ForgeProvider};
@@ -90,6 +91,7 @@ impl FetchError {
 
 struct BatchResponse {
     results: BTreeMap<CiSource, Result<CiSnapshot, FetchError>>,
+    evidence: BTreeMap<CiSource, Evidence>,
     global_error: Option<FetchError>,
     retry_after: Option<u64>,
 }
@@ -104,6 +106,8 @@ fn discover(cwd: &Path, branch: Option<&str>) -> Option<CiSource> {
 const BATCH: usize = 16;
 const MIN_REQUEST_SECONDS: u64 = 2;
 const ACTIVE_SECONDS: u64 = 60;
+/// How long a workflow run alone keeps finished checks refreshing without any change.
+const QUIET_RUN_SECONDS: u64 = 30 * 60;
 const ERROR_RETRY_SECONDS: u64 = 300;
 const DEADLINE_SECONDS: u64 = 20;
 
@@ -140,7 +144,7 @@ fn same_target(left: &CiSource, right: &CiSource) -> bool {
         }
 }
 
-pub(super) use portable::Monitor;
+pub(super) use portable::{Monitor, Schedule};
 
 mod portable {
     use super::*;
@@ -151,10 +155,19 @@ mod portable {
     use std::process::{Child, Stdio};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    /// When a source is fetched next, kept while an equivalent source replaces it.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Schedule {
+        due: Option<Instant>,
+        eager: bool,
+        progressed: Option<Instant>,
+    }
     struct Entry {
         snapshot: CiSnapshot,
         due: Option<Instant>,
         eager: bool,
+        /// When the checks last changed, or were first fetched after an invalidation.
+        progressed: Option<Instant>,
         admission_waiting: bool,
         request_limited: bool,
         request_bytes: Option<usize>,
@@ -183,7 +196,8 @@ mod portable {
                 .and_then(|branch| branch.tracking_sha.as_ref())
                 .map_or(0, String::len),
         ];
-        // GitHub's fixed check/PR query fragments use less than 2 KiB/source.
+        // GitHub's fixed check/PR query fragments, including an exact lookup of the
+        // tracked request, use less than 2 KiB/source.
         // A branch appears at most three times; 48 bytes/input byte covers
         // JSON's six-byte escapes, the enclosing JSON escaping and source clones.
         strings.into_iter().try_fold(
@@ -317,6 +331,9 @@ mod portable {
         context_retry: Option<Instant>,
         context_budget_bytes: usize,
         version: u64,
+        tracks: Tracks,
+        /// Latest results not yet compared: their source may already be retired.
+        observations: BTreeMap<CiSource, Observation>,
         #[cfg(test)]
         requests: u64,
     }
@@ -330,6 +347,8 @@ mod portable {
                 context_retry: None,
                 context_budget_bytes: CONTEXT_HISTORY_BYTES,
                 version: 0,
+                tracks: Tracks::default(),
+                observations: BTreeMap::new(),
                 #[cfg(test)]
                 requests: 0,
             }
@@ -466,6 +485,24 @@ mod portable {
             self.pending = None;
             self.contexts.clear();
             self.sync(std::iter::empty());
+            self.tracks.clear();
+            self.observations.clear();
+        }
+        pub(crate) fn tracks(&self) -> &Tracks {
+            &self.tracks
+        }
+        pub(crate) fn observed_sources(&self) -> impl Iterator<Item = &CiSource> {
+            self.observations.keys()
+        }
+        /// Compare a result with its baseline, or forget it so that the next fetch is
+        /// compared instead.
+        pub(crate) fn settle(&mut self, source: &CiSource, accept: bool) -> Vec<Transition> {
+            if let Some(observation) = self.observations.remove(source)
+                && accept
+            {
+                self.tracks.observe(source, observation);
+            }
+            self.tracks.take()
         }
         pub(crate) fn sync(&mut self, sources: impl Iterator<Item = CiSource>) {
             let wanted: BTreeSet<_> = sources.collect();
@@ -531,14 +568,19 @@ mod portable {
                         snapshot,
                         due: Some(Instant::now()),
                         eager: true,
+                        progressed: None,
                         admission_waiting: true,
                         request_limited: false,
                         request_bytes: source_work_bytes(source),
                     },
                 );
             }
+            self.observations
+                .retain(|source, _| wanted.contains(source));
             self.entries.retain(|source, _| wanted.contains(source));
-            self.reconcile_contexts(Instant::now());
+            let now = Instant::now();
+            self.tracks.retain(wanted.iter(), now);
+            self.reconcile_contexts(now);
         }
 
         pub(crate) fn refresh(&mut self, target: &CiRefreshTarget) {
@@ -573,6 +615,7 @@ mod portable {
                 if entry.snapshot.fetch_state != CiFetchState::Loading {
                     entry.due = Some(Instant::now());
                     entry.eager = true;
+                    entry.progressed = None;
                     refreshing(&mut entry.snapshot);
                     self.version = self.version.wrapping_add(1);
                 }
@@ -611,6 +654,7 @@ mod portable {
             if let Some(entry) = self.entries.get_mut(source) {
                 entry.due = Some(Instant::now());
                 entry.eager = true;
+                entry.progressed = None;
                 refreshing(&mut entry.snapshot);
                 self.version = self.version.wrapping_add(1);
             }
@@ -619,15 +663,19 @@ mod portable {
             &self,
             source: &CiSource,
             snapshot: &CiSnapshot,
-        ) -> Option<(Option<Instant>, bool)> {
+        ) -> Option<Schedule> {
             let entry = self.entries.get(source)?;
-            (entry.snapshot == *snapshot).then_some((entry.due, entry.eager))
+            (entry.snapshot == *snapshot).then_some(Schedule {
+                due: entry.due,
+                eager: entry.eager,
+                progressed: entry.progressed,
+            })
         }
         pub(crate) fn restore_published(
             &mut self,
             source: &CiSource,
             snapshot: CiSnapshot,
-            schedule: Option<(Option<Instant>, bool)>,
+            schedule: Option<Schedule>,
         ) {
             if self.blocked(source)
                 || self
@@ -639,12 +687,17 @@ mod portable {
                 return;
             }
             if let Some(entry) = self.entries.get_mut(source) {
-                let (due, eager) = schedule.unwrap_or_else(|| {
+                let schedule = schedule.unwrap_or_else(|| {
                     let due = (!final_snapshot(&snapshot)).then(Instant::now);
-                    (due, due.is_some())
+                    Schedule {
+                        due,
+                        eager: due.is_some(),
+                        progressed: None,
+                    }
                 });
-                entry.due = due;
-                entry.eager = eager;
+                entry.due = schedule.due;
+                entry.eager = schedule.eager;
+                entry.progressed = schedule.progressed;
                 entry.snapshot = snapshot;
                 self.version = self.version.wrapping_add(1);
             }
@@ -716,7 +769,8 @@ mod portable {
                 || matches!(observed, Some(Ok(true) | Err(_)));
             if done {
                 let mut pending = self.pending.take().unwrap();
-                let result = if now >= pending.deadline {
+                // A late turn must not discard a reply that already arrived.
+                let result = if matches!(observed, Some(Ok(false))) {
                     Err(FetchError::normal("CI request timed out"))
                 } else if matches!(observed, Some(Err(_))) {
                     Err(FetchError::normal("CI CLI process status is unavailable"))
@@ -729,7 +783,7 @@ mod portable {
             if sources.is_empty() {
                 return;
             }
-            match start(&sources) {
+            match start(&sources, &self.tracks) {
                 Ok(pending) => self.pending = Some(pending),
                 Err(error) => self.finish(
                     &sources,
@@ -924,17 +978,37 @@ mod portable {
                         ))
                     }),
                 };
+                let evidence = response
+                    .as_mut()
+                    .ok()
+                    .and_then(|batch| batch.evidence.remove(source));
                 entry.eager = false;
                 match result {
                     Ok(snapshot) => {
-                        entry.due = if final_snapshot(&snapshot) {
-                            None
-                        } else {
-                            Some(now + Duration::from_secs(ACTIVE_SECONDS))
-                        };
+                        let running = evidence
+                            .as_ref()
+                            .is_some_and(|evidence| evidence.runs == Runs::Active);
+                        if let Some(evidence) = evidence {
+                            self.observations.insert(
+                                source.clone(),
+                                Observation::new(Some(&snapshot), evidence),
+                            );
+                        }
+                        if progressed(&entry.snapshot, &snapshot) {
+                            entry.progressed = None;
+                        }
+                        let quiet = now - *entry.progressed.get_or_insert(now);
+                        // A run can add checks after all the listed ones have finished.
+                        let expected = running && quiet < Duration::from_secs(QUIET_RUN_SECONDS);
+                        entry.due = (expected || !final_snapshot(&snapshot))
+                            .then(|| now + Duration::from_secs(ACTIVE_SECONDS));
                         entry.snapshot = snapshot;
                     }
                     Err(error) => {
+                        if let Some(evidence) = evidence {
+                            self.observations
+                                .insert(source.clone(), Observation::new(None, evidence));
+                        }
                         let snapshot = &mut entry.snapshot;
                         snapshot.stale = snapshot.updated_at != 0;
                         snapshot.fetch_state = CiFetchState::Unavailable;
@@ -966,6 +1040,13 @@ mod portable {
             && snapshot.local_head_sha == target.local_head_sha
             && snapshot.checked_ref == target.checked_ref
             && snapshot.head_sha == target.head_sha
+    }
+
+    /// Whether any check appeared, changed or went away, whatever their order.
+    fn progressed(old: &CiSnapshot, new: &CiSnapshot) -> bool {
+        old.head_sha != new.head_sha
+            || old.checks.len() != new.checks.len()
+            || new.checks.iter().any(|check| !old.checks.contains(check))
     }
 
     fn final_snapshot(snapshot: &CiSnapshot) -> bool {
@@ -1007,9 +1088,9 @@ mod portable {
     fn scratch_file() -> std::io::Result<File> {
         tempfile::tempfile()
     }
-    fn start(sources: &[CiSource]) -> std::io::Result<Pending> {
+    fn start(sources: &[CiSource], tracks: &Tracks) -> std::io::Result<Pending> {
         let (mut command, payload) = match sources[0].repository.provider {
-            ForgeProvider::Github => github::request(sources)?,
+            ForgeProvider::Github => github::request(sources, tracks)?,
         };
         let stdout = scratch_file()?;
         let stderr = scratch_file()?;
@@ -1471,6 +1552,7 @@ mod portable {
             monitor.finish(
                 &sources,
                 Ok(BatchResponse {
+                    evidence: BTreeMap::new(),
                     results,
                     global_error: None,
                     retry_after: None,
@@ -2575,8 +2657,135 @@ mod portable {
             current.generation = 2;
             monitor.sync([current.clone()].into_iter());
             monitor.restore_published(&current, snapshot, schedule);
-            assert_eq!(monitor.entries[&current].due, schedule.unwrap().0);
+            assert_eq!(monitor.entries[&current].due, schedule.unwrap().due);
             assert!(monitor.reserve_batch(Instant::now()).is_empty());
+        }
+
+        fn finish_runs(monitor: &mut Monitor, source: &CiSource, snapshot: CiSnapshot, runs: Runs) {
+            let sources: Vec<_> = monitor
+                .entries
+                .keys()
+                .filter(|candidate| same_target(candidate, source))
+                .cloned()
+                .collect();
+            let evidence = Evidence {
+                runs,
+                ..Evidence::default()
+            };
+            monitor.finish(
+                &sources,
+                Ok(BatchResponse {
+                    evidence: sources
+                        .iter()
+                        .map(|source| (source.clone(), evidence.clone()))
+                        .collect(),
+                    results: sources
+                        .iter()
+                        .map(|source| (source.clone(), Ok(snapshot.clone())))
+                        .collect(),
+                    global_error: None,
+                    retry_after: None,
+                }),
+            );
+        }
+
+        fn quiet(monitor: &mut Monitor, source: &CiSource, seconds: u64) {
+            let entry = monitor.entries.get_mut(source).unwrap();
+            entry.progressed = Some(Instant::now() - Duration::from_secs(seconds));
+        }
+
+        #[test]
+        fn an_active_run_keeps_finished_checks_refreshing_until_it_ends() {
+            let source = source("gap");
+            let passed = complete_snapshot(&source, &[CiStatus::Passed]);
+            let mut monitor = Monitor::new();
+            monitor.sync([source.clone()].into_iter());
+            // The dependent job isn't listed yet.
+            finish_runs(&mut monitor, &source, passed.clone(), Runs::Active);
+            let due = monitor.entries[&source].due.unwrap();
+            assert!(due > Instant::now() + Duration::from_secs(ACTIVE_SECONDS - 5));
+            assert!(
+                monitor
+                    .reserve_batch(due - Duration::from_secs(1))
+                    .is_empty()
+            );
+            assert_eq!(monitor.reserve_batch(due), vec![source.clone()]);
+            // Then it is, and finishes before its run does.
+            for status in [CiStatus::Running, CiStatus::Passed] {
+                let late = complete_snapshot(&source, &[CiStatus::Passed, status]);
+                finish_runs(&mut monitor, &source, late, Runs::Active);
+                assert!(monitor.entries[&source].due.is_some());
+            }
+            let settled = complete_snapshot(&source, &[CiStatus::Passed, CiStatus::Passed]);
+            finish_runs(&mut monitor, &source, settled, Runs::Finished);
+            assert!(monitor.entries[&source].due.is_none());
+            assert_eq!(monitor.timeout(), -1);
+
+            // Missing or partial run data is no reason to continue.
+            let mut monitor = Monitor::new();
+            monitor.sync([source.clone()].into_iter());
+            finish_runs(&mut monitor, &source, passed, Runs::Unknown);
+            assert!(monitor.entries[&source].due.is_none());
+        }
+
+        #[test]
+        fn an_active_run_without_any_change_stops_refreshing() {
+            let source = source("quiet");
+            let checks = |statuses: &[CiStatus]| complete_snapshot(&source, statuses);
+            let passed = checks(&[CiStatus::Passed, CiStatus::Failed]);
+            let mut reordered = passed.clone();
+            reordered.checks.reverse();
+            let mut monitor = Monitor::new();
+            monitor.sync([source.clone()].into_iter());
+            finish_runs(&mut monitor, &source, passed.clone(), Runs::Active);
+
+            quiet(&mut monitor, &source, QUIET_RUN_SECONDS - 60);
+            finish_runs(&mut monitor, &source, reordered.clone(), Runs::Active);
+            assert!(monitor.entries[&source].due.is_some());
+            // The limit follows an equivalent source rather than starting over.
+            quiet(&mut monitor, &source, QUIET_RUN_SECONDS);
+            let schedule = monitor.published_schedule(&source, &reordered);
+            let mut current = source.clone();
+            current.generation = 2;
+            monitor.sync([current.clone()].into_iter());
+            monitor.restore_published(&current, reordered.clone(), schedule);
+            finish_runs(&mut monitor, &current, passed.clone(), Runs::Active);
+            assert!(monitor.entries[&current].due.is_none());
+
+            // A manual refresh starts it again, and so does a real change.
+            monitor.refresh(&target(&current));
+            finish_runs(&mut monitor, &current, passed, Runs::Active);
+            assert!(monitor.entries[&current].due.is_some());
+            quiet(&mut monitor, &current, QUIET_RUN_SECONDS);
+            let more = checks(&[CiStatus::Passed, CiStatus::Failed, CiStatus::Passed]);
+            finish_runs(&mut monitor, &current, more, Runs::Active);
+            assert!(monitor.entries[&current].due.is_some());
+
+            // Listed checks that are still running don't depend on this limit.
+            quiet(&mut monitor, &current, QUIET_RUN_SECONDS);
+            let running = checks(&[CiStatus::Running]);
+            finish_runs(&mut monitor, &current, running.clone(), Runs::Active);
+            quiet(&mut monitor, &current, QUIET_RUN_SECONDS);
+            finish_runs(&mut monitor, &current, running, Runs::Active);
+            assert!(monitor.entries[&current].due.is_some());
+        }
+
+        #[test]
+        fn watchers_of_one_active_run_share_its_requests() {
+            let first = branch_source("local-a", "published");
+            let second = branch_source("local-b", "published");
+            let mut monitor = Monitor::new();
+            monitor.sync([first.clone(), second.clone()].into_iter());
+            let batch = monitor.reserve_batch(Instant::now());
+            assert_eq!(batch.len(), 2);
+            let mut passed = complete_snapshot(&first, &[CiStatus::Passed]);
+            passed.head_sha = "remote-tip".into();
+            finish_runs(&mut monitor, &first, passed, Runs::Active);
+            let due = monitor.entries[&first].due.unwrap();
+            assert_eq!(monitor.entries[&second].due, Some(due));
+            assert_eq!(monitor.reserve_batch(due).len(), 2);
+            assert!(monitor.due_batch(due - Duration::from_secs(1)).is_empty());
+            assert_eq!(monitor.requests, 2);
         }
 
         #[test]
@@ -2808,7 +3017,11 @@ mod portable {
             monitor.restore_published(
                 &oversized,
                 complete_snapshot(&oversized, &[CiStatus::Running]),
-                Some((Some(Instant::now()), true)),
+                Some(Schedule {
+                    due: Some(Instant::now()),
+                    eager: true,
+                    progressed: None,
+                }),
             );
             assert_eq!(
                 monitor.snapshot(&oversized).unwrap().error.as_deref(),
@@ -2849,7 +3062,7 @@ mod portable {
                         .sum::<usize>()
                         <= REQUEST_WORK_BYTES
                 );
-                let (_, payload) = github::request(&batch).unwrap();
+                let (_, payload) = github::request(&batch, &Tracks::default()).unwrap();
                 assert!(payload.len() <= REQUEST_WORK_BYTES);
                 let before = remaining.len();
                 for source in &batch {
@@ -2871,6 +3084,7 @@ mod portable {
                 monitor.finish(
                     &batch,
                     Ok(BatchResponse {
+                        evidence: BTreeMap::new(),
                         results,
                         global_error: None,
                         retry_after: None,

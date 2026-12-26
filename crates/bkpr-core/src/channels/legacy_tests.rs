@@ -117,6 +117,7 @@ fn history(
         .request(
             ChannelRequest::History {
                 supports_attachment_spans: false,
+                supports_events: false,
                 supports_file_attachments: true,
                 channel_id: id.clone(),
                 before: None,
@@ -369,6 +370,7 @@ fn v9(root: &Path, snapshot: &Value) -> ChannelId {
         mentions: Vec::new(),
         mention_spans: Vec::new(),
         coordinator_addressee: None,
+        event: None,
         reply_to: None,
         attachments: Vec::new(),
         source: None,

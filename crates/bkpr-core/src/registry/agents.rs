@@ -467,6 +467,8 @@ fn discover(
     }
     Ok(value)
 }
+type ClassifyPane<'a> = &'a dyn Fn(&PaneInfo, &crate::harness::Captures) -> Option<usize>;
+
 fn live_channel_agent<'a>(
     state: &State,
     pane: &PaneInfo,
@@ -747,6 +749,53 @@ impl Registry {
             participants,
             launch_id: caller.map(|launch| launch.grant.launch_id.clone()),
         })
+    }
+
+    /// Live, bound channel agents of one workspace whose own pane is accepted.
+    pub(super) fn channel_agents_in(
+        &self,
+        workspace: &str,
+        classify: ClassifyPane<'_>,
+    ) -> Result<Vec<(usize, crate::channels::WorkspaceParticipant)>> {
+        self.channel_agents_snapshot(workspace, |_, select| select(classify))
+    }
+
+    /// Read captures and any number of [`Self::channel_agents_in`] selections at one moment.
+    pub(super) fn channel_agents_snapshot<R>(
+        &self,
+        workspace: &str,
+        read: impl FnOnce(
+            &crate::harness::Captures,
+            &dyn Fn(ClassifyPane<'_>) -> Vec<(usize, crate::channels::WorkspaceParticipant)>,
+        ) -> R,
+    ) -> Result<R> {
+        let state = self.inner.state.lock().unwrap();
+        let agents = self.inner.agents.state.lock().unwrap();
+        healthy_agents(&agents)?;
+        let captures = self.inner.captures.lock().unwrap();
+        let select = |classify: ClassifyPane<'_>| {
+            state
+                .record
+                .registry
+                .panes
+                .iter()
+                .filter(|pane| pane.workspace_id.as_deref() == Some(workspace))
+                .filter_map(|pane| {
+                    let class = classify(pane, &captures)?;
+                    let (launch, agent) =
+                        live_channel_agent(&state, pane, workspace, &agents, &captures, None)?;
+                    Some((
+                        class,
+                        crate::channels::WorkspaceParticipant {
+                            actor: channel_agent(launch, agent, &state, pane),
+                            launch_id: Some(launch.grant.launch_id.clone()),
+                            binding_revision: launch.binding_generation,
+                        },
+                    ))
+                })
+                .collect()
+        };
+        Ok(read(&captures, &select))
     }
 
     fn channel_author_mention(

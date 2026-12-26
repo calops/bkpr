@@ -2017,6 +2017,7 @@ mod tests {
                     limit: 1,
                     supports_file_attachments: true,
                     supports_attachment_spans: true,
+                    supports_events: true,
                 }),
                 true,
             ),

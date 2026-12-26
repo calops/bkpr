@@ -582,6 +582,7 @@ fn channel(
 fn history(id: &ChannelId) -> ChannelRequest {
     ChannelRequest::History {
         supports_attachment_spans: false,
+        supports_events: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -1419,7 +1420,7 @@ fn workspace_presets_repair_without_resetting_existing_channel() {
     let created = entries(&db);
     assert_eq!(
         created.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["#desk", "#team"]
+        ["#desk", "#events", "#team"]
     );
     let desk = &created["#desk"];
     let persisted_settings: String = db
@@ -1471,13 +1472,13 @@ fn workspace_presets_repair_without_resetting_existing_channel() {
     remove_team(&db);
     let first = channel(&registry, None, list()).unwrap();
     assert_eq!(channel(&registry, None, list()).unwrap(), first);
-    assert_eq!(entries(&db).len(), 2);
+    assert_eq!(entries(&db).len(), 3);
     remove_team(&db);
     drop(registry);
 
     let registry = Registry::open(root.path()).unwrap();
     let reopened = entries(&db);
-    assert_eq!(reopened.len(), 2);
+    assert_eq!(reopened.len(), 3);
     assert_eq!(&reopened["#desk"], desk);
     let ChannelResponse::Listed {
         channels,
@@ -1554,7 +1555,7 @@ fn create_repairs_presets_after_storage_recovers() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    assert_eq!(names, ["#desk", "#team", "custom"]);
+    assert_eq!(names, ["#desk", "#events", "#team", "custom"]);
 }
 
 #[test]
@@ -1602,7 +1603,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
         after: None,
         limit: 10,
     };
-    for name in ["#desk", "#team"] {
+    for name in ["#desk", "#team", "#events"] {
         let selector = ChannelId(name.into());
         let empty = compact(history(&selector)).unwrap();
         assert_eq!(empty["messages"], json!([]));
@@ -1667,6 +1668,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
             None,
             ChannelRequest::Read {
                 supports_attachment_spans: false,
+                supports_events: false,
                 supports_file_attachments: true,
                 channel_id: exact_id,
                 message_id: message_id.clone(),
@@ -1686,6 +1688,7 @@ fn authenticated_compact_channel_reads_resolve_only_workspace_builtins() {
                 ChannelRequest::Read {
                     supports_file_attachments: true,
                     supports_attachment_spans: false,
+                    supports_events: false,
                     channel_id: selector,
                     message_id,
                 },
@@ -1885,7 +1888,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         limit: 10,
     };
     let listed = agent_channel(&registry, &sender, list(foreign.clone())).unwrap();
-    assert_eq!(listed["channels"].as_array().unwrap().len(), 2);
+    assert_eq!(listed["channels"].as_array().unwrap().len(), 3);
     assert!(
         listed["channels"]
             .as_array()
@@ -2515,6 +2518,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
         &b,
         ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             supports_file_attachments: true,
             channel_id: desk.clone(),
             before: None,
@@ -4064,4 +4068,268 @@ fn direct_post(launch_id: &str, text: &str, key: &str) -> AgentRequest {
             acknowledge_reply: false,
         }),
     }
+}
+
+fn report_usage(registry: &Registry, launch: &Launch, account: &str, used: f64, sequence: u64) {
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let at = now - 600_000 + sequence;
+    let report = serde_json::from_value(json!({
+        "sequence":sequence,
+        "accounts":[{
+            "account":{"provider_id":"anthropic","provider_name":"Anthropic",
+                "account_id":account,"account_label":null,"local_id":"1"},
+            "observed_at_ms":at,
+            "observation":{"state":"available","source_at_ms":at,"windows":[{
+                "id":"anthropic:5h","label":"5 hours","unit":{"kind":"fraction"},"used":used,
+                "remaining":null,"limit":null,"resets_at_ms":now + 3_600_000,
+                "duration_seconds":18000}]}
+        }],
+        "active":[{"provider_id":"anthropic","account_id":account,"local_id":"1"}]
+    }))
+    .unwrap();
+    launch_request(
+        registry,
+        launch,
+        Operation::HarnessUsage {
+            launch_id: launch.grant.launch_id.clone(),
+            token: launch.grant.token.clone(),
+            report,
+        },
+    )
+    .unwrap();
+}
+
+/// Two working agents. The second one moves between accounts right before the commit of
+/// the first one's 96%. Returns the woken launches and how many commits were tried.
+fn wakes_after_switch(from: &str, to: &str, excluded: bool) -> (Vec<bool>, usize) {
+    let root = private_root();
+    let (registry, _server, first, second) = open_channel_pair(root.path());
+    let registry = Arc::new(registry);
+    if excluded {
+        let workspace_id = registry.snapshot().unwrap().workspaces.remove(0).id;
+        let list = ChannelRequest::List {
+            workspace_id,
+            after: None,
+            limit: 8,
+        };
+        let ChannelResponse::Listed { channels, .. } = channel(&registry, None, list).unwrap()
+        else {
+            panic!("expected workspace channels");
+        };
+        let events = channels
+            .into_iter()
+            .find(|channel| channel.name == "#events")
+            .unwrap();
+        let request = ChannelRequest::SetMembership {
+            channel_id: events.id,
+            membership: MembershipMode::Explicit,
+            members: vec![first.channel_participant.clone().unwrap()],
+        };
+        channel(&registry, None, request).unwrap();
+    }
+    for pane in &mut registry.inner.state.lock().unwrap().record.registry.panes {
+        pane.harness_status = Some(bkpr_protocol::ProgramStatus {
+            state: "working".into(),
+            kind: None,
+            app: None,
+            message: None,
+            id: "omp".into(),
+            title: String::new(),
+            progress: None,
+        });
+    }
+    report_usage(&registry, &first, "shared", 0.4, 1);
+    report_usage(&registry, &second, from, 0.4, 2);
+    let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook = {
+        let (registry, commits) = (Arc::downgrade(&registry), Arc::clone(&commits));
+        let (second, to) = (second.clone(), to.to_owned());
+        move || {
+            if commits.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                report_usage(&registry.upgrade().unwrap(), &second, &to, 0.45, 4);
+            }
+        }
+    };
+    *registry.inner.before_event_commit.lock().unwrap() = Some(Arc::new(hook));
+    report_usage(&registry, &first, "shared", 0.96, 3);
+
+    let database = registry.inner.root.join("channels.sqlite3");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let woken = loop {
+        let woken: Vec<String> = rusqlite::Connection::open(&database)
+            .and_then(|connection| {
+                connection
+                    .prepare(
+                        "SELECT w.launch_id FROM notification_work w JOIN posts p
+                         ON p.id=w.message_id WHERE p.author_id='bkpr'",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !woken.is_empty() {
+            break woken;
+        }
+        assert!(Instant::now() < deadline, "no usage event was published");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let woken = [&first, &second]
+        .map(|launch| woken.contains(&launch.grant.launch_id))
+        .to_vec();
+    (woken, commits.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// The binding fence doesn't stop usage reports, so the choice is checked again last.
+#[test]
+fn an_agent_that_leaves_the_account_before_the_commit_is_not_warned() {
+    assert_eq!(
+        wakes_after_switch("shared", "other", false),
+        (vec![true, false], 2)
+    );
+}
+
+#[test]
+fn an_agent_that_joins_the_account_before_the_commit_is_warned() {
+    assert_eq!(
+        wakes_after_switch("other", "shared", false),
+        (vec![true, true], 2)
+    );
+}
+
+#[test]
+fn a_switch_by_an_agent_outside_the_channel_does_not_repeat_the_commit() {
+    assert_eq!(
+        wakes_after_switch("other", "shared", true),
+        (vec![true, false], 1)
+    );
+}
+
+/// A reading that confirms the reset is accepted right before the commit of "reset due".
+/// Its request then stops, either before it compares anything or once it took the update,
+/// until the event worker gave up that commit.
+fn a_reset_accepted_before_the_commit(taken: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let root = private_root();
+    let (registry, _server, first, _second) = open_channel_pair(root.path());
+    let registry = Arc::new(registry);
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let ended = now - 120_000;
+    let send = move |registry: &Registry, sequence: u64, at: u64, used: f64, end: u64| {
+        let report = serde_json::from_value(json!({
+            "sequence":sequence,
+            "accounts":[{
+                "account":{"provider_id":"anthropic","provider_name":"Anthropic",
+                    "account_id":null,"account_label":null,"local_id":"1"},
+                "observed_at_ms":at,
+                "observation":{"state":"available","source_at_ms":at,"windows":[{
+                    "id":"anthropic:5h","label":"5 hours","unit":{"kind":"fraction"},
+                    "used":used,"remaining":null,"limit":null,"resets_at_ms":end,
+                    "duration_seconds":18000}]}
+            }],
+            "active":[]
+        }))
+        .unwrap();
+        let operation = Operation::HarnessUsage {
+            launch_id: first.grant.launch_id.clone(),
+            token: first.grant.token.clone(),
+            report,
+        };
+        launch_request(registry, &first, operation).unwrap();
+    };
+    const REPORTER: &str = "usage-reporter";
+    let (stopped, reporter_stopped) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (reporter_stopped, released) = (Mutex::new(reporter_stopped), Mutex::new(released));
+    let waiting = Arc::new(AtomicBool::new(false));
+    let compare = {
+        let waiting = Arc::clone(&waiting);
+        move |now_taken: bool| {
+            if thread::current().name() == Some(REPORTER) {
+                if now_taken == taken {
+                    waiting.store(true, Ordering::Release);
+                    stopped.send(()).unwrap();
+                    // Without the fence nobody releases it. The test then fails below.
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                }
+            } else if waiting.swap(false, Ordering::AcqRel) {
+                release.send(()).unwrap();
+            }
+        }
+    };
+    *registry.inner.during_row_compare.lock().unwrap() = Some(Arc::new(compare));
+    let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hook = {
+        let (registry, commits, send) = (
+            Arc::downgrade(&registry),
+            Arc::clone(&commits),
+            send.clone(),
+        );
+        move || {
+            if commits.fetch_add(1, Ordering::AcqRel) != 0 {
+                return;
+            }
+            let (registry, send) = (registry.upgrade().unwrap(), send.clone());
+            thread::Builder::new()
+                .name(REPORTER.into())
+                .spawn(move || send(&registry, 3, now - 50_000, 0.0, ended + 18_000_000))
+                .unwrap();
+            let stopped = reporter_stopped.lock().unwrap();
+            stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    };
+    *registry.inner.before_event_commit.lock().unwrap() = Some(Arc::new(hook));
+    let measured = now - 600_000;
+    send(&registry, 1, measured, 0.4, now + 3_600_000);
+    // The provider moves the reset to a time that has already passed.
+    send(&registry, 2, measured, 0.4, ended);
+
+    let database = registry.inner.root.join("channels.sqlite3");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let kinds = loop {
+        let kinds: Vec<String> = rusqlite::Connection::open(&database)
+            .and_then(|connection| {
+                connection
+                    .prepare(
+                        "SELECT json_extract(summary,'$.event.kind') FROM posts
+                         WHERE author_id='bkpr' ORDER BY rowid",
+                    )?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            })
+            .unwrap_or_default();
+        if kinds.iter().any(|kind| kind == "usage.reset") {
+            break kinds;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no reset was published: {kinds:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(kinds, ["usage.reset"]);
+}
+
+#[test]
+fn a_reset_that_waits_to_be_compared_replaces_its_advisory() {
+    a_reset_accepted_before_the_commit(false);
+}
+
+#[test]
+fn a_reset_that_is_being_compared_replaces_its_advisory() {
+    a_reset_accepted_before_the_commit(true);
 }

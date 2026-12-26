@@ -404,6 +404,7 @@ fn archive_post(
         mentions: Vec::new(),
         mention_spans: Vec::new(),
         coordinator_addressee: None,
+        event: None,
         reply_to: None,
         attachments: Vec::new(),
         source: None,

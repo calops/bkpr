@@ -369,7 +369,7 @@ table OperationNotifications {
 // Session-local channels, independent of the remote attachment envelope.
 enum MembershipMode : ubyte { Explicit, WorkspaceWide }
 enum WakePolicy : ubyte { All, AddressedOrAll, AddressedOnly, None, CoordinatorFirst }
-enum ParticipantKind : ubyte { User, Agent }
+enum ParticipantKind : ubyte { User, Agent, System }
 enum PostIntent : ubyte { Note, Question, Report }
 enum AttachmentMediaType : ubyte { Png, File }
 enum ChannelChangeKind : ubyte { Post, Settings, Membership, ReadPosition }
@@ -441,12 +441,14 @@ table ChannelRequestHistory {
   after:OptionalU64;
   supports_file_attachments:bool;
   supports_attachment_spans:bool;
+  supports_events:bool;
 }
 table ChannelRequestRead {
   channel_id:string (required);
   message_id:string (required);
   supports_file_attachments:bool;
   supports_attachment_spans:bool;
+  supports_events:bool;
 }
 table ChannelRequestMarkRead { channel_id:string (required); through:ulong; }
 table ChannelRequestSubscribe {
@@ -1158,6 +1160,11 @@ table ChannelSummary {
   role_thread:RoleThread;
   unread_attention_count:uint;
 }
+table ChannelEvent {
+  kind:string (required);
+  id:string (required);
+  url:string;
+}
 table ChannelMessageSummary {
   id:string (required);
   sequence:ulong;
@@ -1171,6 +1178,7 @@ table ChannelMessageSummary {
   source:ChannelSource;
   role:RoleAttribution;
   coordinator_addressee:ChannelParticipant;
+  event:ChannelEvent;
 }
 table ChannelChange { sequence:ulong; kind:ChannelChangeKind; }
 table AttachmentFile {

@@ -424,6 +424,7 @@ impl Job {
                         limit: 1,
                         supports_file_attachments: true,
                         supports_attachment_spans: true,
+                        supports_events: true,
                     },
                 })?;
                 let Payload::Channels(ChannelResponse::History {
@@ -2663,6 +2664,7 @@ impl Chat {
                     JobKind::History { epoch, load },
                     Job::Request(ChannelRequest::History {
                         supports_attachment_spans: true,
+                        supports_events: true,
                         supports_file_attachments: true,
                         channel_id: channel.clone(),
                         before,
@@ -2734,6 +2736,7 @@ impl Chat {
             .filter(|draft| draft.completion.is_some() && !draft.slash_completing());
         let role_target = mention.is_some_and(Draft::completing_role_target);
         let members = self.paint.member_page_rows() != 0
+            || self.paint.unnamed_mention()
             || picker == Some(Picker::Invite)
             || mention.is_some() && !role_target;
         let candidates = picker.is_some() || role_target && self.roles_enabled == Some(true);
@@ -3385,9 +3388,10 @@ fn channel_order(channel: &ChannelSummary) -> (u8, &str, &ChannelId) {
         (_, false, "#desk") => 0,
         (_, false, "#team") => 1,
         (Some(thread), _, _) if !thread.archived => 2,
-        (None, false, _) => 3,
-        (None, true, _) => 4,
-        (Some(_), _, _) => 5,
+        (None, false, "#events" | "events") => 3,
+        (None, false, _) => 4,
+        (None, true, _) => 5,
+        (Some(_), _, _) => 6,
     };
     (order, channel.name.as_str(), &channel.id)
 }
@@ -4245,6 +4249,7 @@ pub(super) mod tests {
             attachments: Vec::new(),
             mention_spans: Vec::new(),
             coordinator_addressee: None,
+            event: None,
             source: None,
             role: None,
         }

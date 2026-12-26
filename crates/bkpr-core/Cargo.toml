@@ -43,3 +43,4 @@ x11rb = { version = "=0.13.2", default-features = false, features = ["randr"] }
 
 [dev-dependencies]
 flate2.workspace = true
+pulldown-cmark = { version = "=0.13.6", default-features = false }

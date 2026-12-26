@@ -496,6 +496,7 @@ fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() 
     let Payload::Channels(ChannelResponse::History { messages, .. }) =
         receive(&mut open(ChannelRequest::History {
             supports_attachment_spans: false,
+            supports_events: false,
             channel_id: channel,
             before: None,
             after: None,

@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "event_tests.rs"]
+mod event_tests;
+
 #[path = "file_tests.rs"]
 mod file_tests;
 
@@ -425,6 +428,7 @@ fn posted(response: ChannelResponse) -> MessageSummary {
 fn messages(channel: &ChannelId, before: Option<u64>, limit: u16) -> ChannelRequest {
     ChannelRequest::History {
         supports_attachment_spans: false,
+        supports_events: false,
         supports_file_attachments: true,
         channel_id: channel.clone(),
         before,
@@ -463,6 +467,7 @@ fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
             message_id: old.id,
             supports_file_attachments: true,
             supports_attachment_spans: false,
+            supports_events: false,
         })
         .unwrap()
     else {
@@ -507,6 +512,7 @@ fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
                         message_id: message_id.clone(),
                         supports_file_attachments: true,
                         supports_attachment_spans: false,
+                        supports_events: false,
                     },
                     &|workspace| f.authority(&f.a, workspace),
                     offset,
@@ -553,6 +559,7 @@ fn positioned_attachment_upgrades_v21_and_projects_only_to_opted_in_readers() {
             limit: 1,
             supports_file_attachments: true,
             supports_attachment_spans,
+            supports_events: false,
         };
         let ChannelResponse::History {
             messages,
@@ -697,6 +704,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
             ChannelRequest::Read {
                 supports_file_attachments: true,
                 supports_attachment_spans: false,
+                supports_events: false,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -735,6 +743,7 @@ fn access_revocation_and_retry_freeze_target_without_replay() {
             ChannelRequest::Read {
                 supports_file_attachments: true,
                 supports_attachment_spans: false,
+                supports_events: false,
                 channel_id: id.clone(),
                 message_id: message.id.clone()
             }
@@ -1753,6 +1762,7 @@ fn wake_claim_uses_oldest_channel_and_caps_each_batch_in_sequence_order() {
             store.compact_message(
                 ChannelRequest::Read {
                     supports_attachment_spans: false,
+                    supports_events: false,
                     supports_file_attachments: true,
                     channel_id: ChannelId("#desk".into()),
                     message_id: between.id.clone(),
@@ -2064,6 +2074,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
     assert!(run(send(&id, changed)).is_err());
     let ChannelResponse::Message { message: actual } = run(ChannelRequest::Read {
         supports_attachment_spans: false,
+        supports_events: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         message_id: message.id.clone(),
@@ -2392,6 +2403,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
     );
     let response = run(ChannelRequest::Read {
         supports_attachment_spans: false,
+        supports_events: false,
         supports_file_attachments: true,
         channel_id: id,
         message_id: message.id.clone(),
@@ -3119,6 +3131,7 @@ fn body_budget_and_cursor_allow_contiguous_forward_catch_up() {
     f.as_actor(&f.a, mark(&id, count)).unwrap();
     let after = |after| ChannelRequest::History {
         supports_attachment_spans: false,
+        supports_events: false,
         supports_file_attachments: true,
         channel_id: id.clone(),
         before: None,
@@ -3214,6 +3227,7 @@ fn compact_history_pages_bound_serialized_mention_metadata() {
                 store.compact_history(
                     ChannelRequest::History {
                         supports_attachment_spans: false,
+                        supports_events: false,
                         supports_file_attachments: true,
                         channel_id: id.clone(),
                         before: None,
@@ -4115,13 +4129,13 @@ fn catalog_pages_stay_at_their_baseline_and_resume_authoritative_unread() {
         channels.extend(page);
         next_after = next;
     }
-    assert_eq!(channels.len(), 5);
+    assert_eq!(channels.len(), 7);
     assert_eq!(
         channels
             .iter()
             .filter(|c| c.workspace_id == FIRST_WORKSPACE)
             .count(),
-        2
+        3
     );
     let baseline = channels.iter().find(|c| c.id == id).unwrap();
     assert_eq!(
@@ -4602,7 +4616,7 @@ fn catalog_retirement_only_reconciles_topology_for_workspace_closure() {
     let ChannelResponse::CatalogSnapshot { channels, .. } = fetch(&[WORKSPACE]) else {
         panic!("expected fresh catalog after closure");
     };
-    assert_eq!(channels.len(), 2);
+    assert_eq!(channels.len(), 3);
     assert!(
         channels
             .iter()
@@ -4892,7 +4906,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
             Ok((version, index))
         })
         .unwrap();
-    assert_eq!((version, index), (24, true));
+    assert_eq!((version, index), (25, true));
     assert_eq!(f.reply_ack_receipt_count(), 1);
     let snapshot_columns: i64 = f
         .engine

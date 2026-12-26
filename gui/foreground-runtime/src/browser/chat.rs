@@ -563,6 +563,7 @@ impl Rows {
                 reply: message.presentation.reply_to.is_some(),
                 source: message.presentation.has_source,
                 coordinator: message.presentation.coordinator,
+                backend: message.presentation.backend,
                 attachments: ModelRc::new(VecModel::from(attachments)),
             }
         }));
@@ -2644,7 +2645,8 @@ fn channel_order(channel: &ChannelEntry) -> (u8, &str) {
     let order = match (channel.direct, channel.name.as_str()) {
         (false, "#desk") => 0,
         (false, "#team") => 1,
-        _ => 2,
+        (false, "#events" | "events") => 2,
+        _ => 3,
     };
     (order, channel.id.as_ref())
 }

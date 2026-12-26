@@ -212,6 +212,7 @@ fn post(id: &str, author: &str, attachments: Vec<ChatAttachment>) -> ChatRow {
         reply: false,
         source: false,
         coordinator: false,
+        backend: false,
         timestamp: SharedString::default(),
         attachments: rows(attachments),
     }
@@ -230,6 +231,35 @@ fn workspace_chat_composer_regressions() {
     inline_preview_reveal_opens_collapsed_post_disclosure();
     disclosure_expansion_preserves_reading_anchor();
     transient_post_toast_lifecycle_and_layout();
+    backend_events_are_marked_apart_from_a_lookalike_author();
+}
+
+/// Set `BKPR_CHAT_SNAPSHOTS` to a directory to keep the frames for inspection.
+fn backend_events_are_marked_apart_from_a_lookalike_author() {
+    for width in [393, 320] {
+        let frame = |backend| {
+            let mut h = Harness::new_at(width, 480, CHANNELS, &[]);
+            h.set_history(vec![
+                ChatRow {
+                    backend,
+                    ..post("first", "Bkpr", Vec::new())
+                },
+                post("second", "Bkpr", Vec::new()),
+            ]);
+            let pixels = h.render();
+            if let Some(directory) = std::env::var_os("BKPR_CHAT_SNAPSHOTS") {
+                let mut out = format!("P6\n{width} 480\n255\n").into_bytes();
+                out.extend(pixels.iter().flat_map(|pixel| [pixel.r, pixel.g, pixel.b]));
+                std::fs::write(
+                    std::path::Path::new(&directory).join(format!("event-{width}-{backend}.ppm")),
+                    out,
+                )
+                .unwrap();
+            }
+            pixels
+        };
+        assert!(frame(true) != frame(false), "event marker at {width}px");
+    }
 }
 
 fn staged_chips_float_above_a_short_chat() {

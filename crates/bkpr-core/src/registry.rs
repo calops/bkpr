@@ -254,6 +254,9 @@ struct IntegrationTask {
 static INTEGRATION_POOL: OnceLock<Mutex<Option<crossbeam_channel::Sender<IntegrationTask>>>> =
     OnceLock::new();
 
+#[cfg(test)]
+type RowCompareHook = Arc<dyn Fn(bool) + Send + Sync>;
+
 struct Inner {
     root: PathBuf,
     session: SessionInfo,
@@ -291,6 +294,17 @@ struct Inner {
     ci_cancel: Arc<std::sync::atomic::AtomicBool>,
     ci_worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     ci_refresh: Mutex<Vec<CiRefreshTarget>>,
+    agent_troubles: Mutex<Vec<notification_capture::AgentTrouble>>,
+    /// Acquired after captures; nothing else is locked while holding it.
+    usage_events: Mutex<usage::events::Tracker>,
+    /// Orders the comparison of usage groups. Acquired before any other lock.
+    usage_rows: Mutex<()>,
+    /// Runs once a batch of events has passed every wait, just before it is checked again.
+    #[cfg(test)]
+    before_event_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs before usage groups are compared, and with true once an update was taken.
+    #[cfg(test)]
+    during_row_compare: Mutex<Option<RowCompareHook>>,
     ci_inputs: Mutex<BTreeMap<PathBuf, u64>>,
     ci_input_generation: std::sync::atomic::AtomicU64,
     public_handles: std::sync::atomic::AtomicUsize,
@@ -973,6 +987,13 @@ impl Registry {
                 ci_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 ci_worker: Mutex::new(None),
                 ci_refresh: Mutex::new(Vec::new()),
+                agent_troubles: Mutex::new(Vec::new()),
+                usage_events: Mutex::new(usage::events::Tracker::default()),
+                usage_rows: Mutex::new(()),
+                #[cfg(test)]
+                before_event_commit: Mutex::new(None),
+                #[cfg(test)]
+                during_row_compare: Mutex::new(None),
                 ci_inputs: Mutex::new(BTreeMap::new()),
                 ci_input_generation: std::sync::atomic::AtomicU64::new(0),
                 public_handles: std::sync::atomic::AtomicUsize::new(1),

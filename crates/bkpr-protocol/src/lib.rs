@@ -14,7 +14,9 @@ pub use ci::*;
 pub use context::*;
 pub mod display;
 mod harness;
+mod link;
 pub use harness::*;
+pub use link::safe_link;
 /// Durable native-integration ownership record layout and validation.
 pub mod integration;
 mod model;

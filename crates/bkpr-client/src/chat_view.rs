@@ -456,7 +456,8 @@ pub(super) fn member_group(entry: &ChannelRosterEntry) -> MemberGroup {
         };
     }
     match entry.participant.kind {
-        ParticipantKind::Agent => MemberGroup::Agents,
+        // The backend is never a member; an unexpected row must not look like the user.
+        ParticipantKind::Agent | ParticipantKind::System => MemberGroup::Agents,
         ParticipantKind::User => MemberGroup::Users,
     }
 }
@@ -714,6 +715,8 @@ pub(super) struct Paint {
     history: Rect,
     completion_capacity: usize,
     mention_visible: bool,
+    /// A visible post addresses someone the loaded history can't name.
+    unnamed_mention: bool,
     member_page_rows: usize,
     members_max_scroll: usize,
     composer_width: u16,
@@ -989,6 +992,7 @@ impl Default for Paint {
             history: Rect::default(),
             completion_capacity: 0,
             mention_visible: false,
+            unnamed_mention: false,
             member_page_rows: 0,
             members_max_scroll: 0,
             composer_width: 1,
@@ -1033,6 +1037,7 @@ impl Paint {
         self.completion_capacity = 0;
         self.member_page_rows = 0;
         self.mention_visible = false;
+        self.unnamed_mention = false;
         self.composer = None;
         self.picker_menu = None;
         self.clear_selection();
@@ -1053,6 +1058,10 @@ impl Paint {
 
     pub(super) fn mention_visible(&self) -> bool {
         self.mention_visible
+    }
+
+    pub(super) fn unnamed_mention(&self) -> bool {
+        self.unnamed_mention
     }
 
     pub(super) fn picker_page(&self) -> isize {
@@ -1158,6 +1167,7 @@ impl Paint {
         self.history = Rect::default();
         self.completion_capacity = 0;
         self.mention_visible = false;
+        self.unnamed_mention = false;
         self.member_page_rows = 0;
         self.members_max_scroll = 0;
         self.composer_width = 1;
@@ -2926,6 +2936,7 @@ impl Chat {
         let anchor = paint_history(
             paint,
             &mut history.entries,
+            &active.members.entries,
             &mut self.images,
             &mut self.images_wanted,
             &active.id,
@@ -3685,6 +3696,7 @@ fn paint_composer(
 fn paint_history(
     paint: &mut Paint,
     entries: &mut VecDeque<Entry>,
+    members: &[ChannelRosterEntry],
     images: &mut chat_images::Cache,
     wanted: &mut Vec<chat_images::ImageWant>,
     channel: &ChannelId,
@@ -3806,6 +3818,9 @@ fn paint_history(
         let duplicate = duplicates.get(meta.author.display_name.as_str()) == Some(&None);
         let name = if meta.author.kind == ParticipantKind::User {
             "You".into()
+        } else if meta.author.kind == ParticipantKind::System {
+            // No handle: an agent that takes the same name still shows one.
+            display_name.clone()
         } else if duplicate {
             let short: String = meta
                 .author
@@ -3934,13 +3949,9 @@ fn paint_history(
                         label.push_str(&safe_text(&coordinator.display_name));
                         label.push(')');
                     } else {
-                        let name = entries
-                            .iter()
-                            .find(|entry| entry.message.message.author.id == *id)
-                            .map_or(id.as_ref(), |entry| {
-                                entry.message.message.author.display_name.as_str()
-                            });
-                        label.push_str(&safe_text(name));
+                        let name = mention_name(id, members, entries);
+                        paint.unnamed_mention |= name.is_none();
+                        label.push_str(&safe_text(name.unwrap_or(id.as_ref())));
                     }
                     if text_width(&label) > usize::from(width) {
                         break;
@@ -4160,9 +4171,25 @@ fn channel_name(summary: &ChannelSummary) -> String {
     name
 }
 
+/// Name an addressee from this channel's roster, or from a post they left in it.
+fn mention_name<'a>(
+    id: &ParticipantId,
+    members: &'a [ChannelRosterEntry],
+    entries: &'a VecDeque<Entry>,
+) -> Option<&'a str> {
+    members
+        .iter()
+        .map(|member| &member.participant)
+        .chain(entries.iter().map(|entry| &entry.message.message.author))
+        .find(|participant| participant.id == *id)
+        .map(|participant| participant.display_name.as_str())
+}
+
 fn sender_role(participant: &Participant) -> Role {
-    if participant.kind == ParticipantKind::User {
-        return Role::Accent;
+    match participant.kind {
+        ParticipantKind::User => return Role::Accent,
+        ParticipantKind::System => return Role::Muted,
+        ParticipantKind::Agent => {}
     }
     let mut hash = DefaultHasher::new();
     participant.id.hash(&mut hash);
@@ -4326,6 +4353,7 @@ mod tests {
                     mentions: Vec::new(),
                     mention_spans: Vec::new(),
                     coordinator_addressee: None,
+                    event: None,
                     reply_to: None,
                     attachments: attachments.iter().map(|file| file.id.clone()).collect(),
                     source: None,
@@ -4652,6 +4680,7 @@ mod tests {
             let _ = paint_history(
                 &mut paint,
                 entries,
+                &[],
                 &mut chat_images::Cache::default(),
                 &mut Vec::new(),
                 &ChannelId("fixture-channel".into()),
@@ -5071,6 +5100,7 @@ mod tests {
                         mentions: Vec::new(),
                         mention_spans: Vec::new(),
                         coordinator_addressee: None,
+                        event: None,
                         reply_to: None,
                         attachments: ids.into(),
                         source: None,
@@ -5523,6 +5553,7 @@ mod tests {
                         mentions: vec![coordinator.id.clone()],
                         mention_spans,
                         coordinator_addressee: Some(coordinator.clone()),
+                        event: None,
                         reply_to: None,
                         attachments: Vec::new(),
                         source: None,
@@ -5587,6 +5618,55 @@ mod tests {
         assert_eq!(addressed.next(), Some("Implicit target"));
         assert_eq!(addressed.next(), Some("@coordinator Explicit target"));
         assert_eq!(addressed.next(), None);
+    }
+
+    #[test]
+    fn addressed_member_who_never_posted_is_named_from_the_channel_roster() {
+        let compact = Size { cols: 36, ..size() };
+        for screen in [
+            compact,
+            Size {
+                cols: 140,
+                ..size()
+            },
+        ] {
+            let mut chat = Chat::default();
+            open_channel(&mut chat, 1);
+            let channel = ChannelId("fixture-channel".into());
+            let mut entry = attachment_post(1, &[]);
+            entry.message.message.mentions = vec![ParticipantId("quiet-id".into())];
+            let active = chat.active.as_mut().unwrap();
+            active.history.loaded = true;
+            active.history.entries = [entry].into();
+            // A name known only outside this channel must not appear in it.
+            let mut quiet = agent("quiet-id");
+            quiet.participant.display_name = "Outsider".into();
+            chat.candidates.entries = vec![quiet.clone()];
+            chat.candidates.ready = true;
+            let paint = |chat: &mut Chat| {
+                paint_thread(chat, screen, &Theme::default());
+                let rows = &chat.surface().frame.rows;
+                rows.iter()
+                    .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+                    .find(|row: &String| row.contains("@ Addressed: "))
+                    .unwrap()
+            };
+            assert!(paint(&mut chat).contains("@ Addressed: quiet-id"));
+            assert_eq!(chat.paint.member_page_rows() == 0, screen == compact);
+
+            let key = roster_job(&mut chat, Some(&channel), None);
+            quiet.participant.display_name = "Quiet agent".into();
+            finish_roster(&mut chat, &key, vec![quiet], None);
+            assert!(paint(&mut chat).contains("@ Addressed: Quiet agent"));
+
+            // A former member keeps the raw ID and isn't looked up again.
+            chat.invalidate_roster();
+            paint(&mut chat);
+            let key = roster_job(&mut chat, Some(&channel), None);
+            finish_roster(&mut chat, &key, Vec::new(), None);
+            assert!(paint(&mut chat).contains("@ Addressed: quiet-id"));
+            assert!(chat.next_roster_job(false).is_none());
+        }
     }
 
     #[test]
@@ -6579,6 +6659,7 @@ mod tests {
                         mentions: Vec::new(),
                         mention_spans: Vec::new(),
                         coordinator_addressee: None,
+                        event: None,
                         reply_to: None,
                         attachments: Vec::new(),
                         source: None,
@@ -6778,6 +6859,7 @@ mod tests {
                 let _ = paint_history(
                     &mut paint,
                     &mut entries,
+                    &[],
                     &mut images,
                     &mut wanted,
                     &channel,
@@ -6945,6 +7027,7 @@ mod tests {
             let _ = paint_history(
                 &mut chat.paint,
                 &mut entries,
+                &[],
                 &mut images,
                 &mut wanted,
                 &channel,
@@ -7331,6 +7414,7 @@ mod tests {
         let _ = paint_history(
             &mut pending,
             &mut entries,
+            &[],
             &mut cache,
             &mut Vec::new(),
             &channel,
@@ -7374,6 +7458,7 @@ mod tests {
         let mapped = paint_history(
             &mut packed,
             &mut entries,
+            &[],
             &mut cache,
             &mut Vec::new(),
             &channel,
@@ -7517,6 +7602,7 @@ mod tests {
         let _ = paint_history(
             &mut paint,
             &mut entries,
+            &[],
             &mut cache,
             &mut wanted,
             &channel,
@@ -7567,6 +7653,7 @@ mod tests {
         let _ = paint_history(
             &mut paint,
             &mut entries,
+            &[],
             &mut cache,
             &mut wanted,
             &channel,

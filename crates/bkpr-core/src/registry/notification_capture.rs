@@ -10,6 +10,26 @@ use std::thread::{self, JoinHandle};
 pub(crate) struct Capture {
     last: Option<NotificationObservation>,
     pending_withdrawal: bool,
+    trouble: Option<Trouble>,
+}
+
+/// The blocked or error report a launch last made, kept while its source reconnects.
+#[derive(PartialEq, Eq)]
+struct Trouble {
+    launch_id: String,
+    state: String,
+    kind: Option<String>,
+}
+
+/// A managed agent's own report that it became blocked or failed.
+pub(super) struct AgentTrouble {
+    pub(super) workspace_id: String,
+    pub(super) launch_id: String,
+    pub(super) agent_name: String,
+    pub(super) failed: bool,
+    /// `permission`, `question` or `auth`, when reported.
+    pub(super) kind: Option<String>,
+    pub(super) observed_at_ms: u64,
 }
 impl Capture {
     pub(super) fn invalidate(&mut self) {
@@ -38,18 +58,21 @@ impl Capture {
             service.observe(previous);
         }
     }
+    /// Report a changed status, and return it if the agent now needs help.
+    #[must_use]
     pub(super) fn publish(
         &mut self,
         service: &NotificationService,
         observation: NotificationObservation,
-    ) {
+    ) -> Option<AgentTrouble> {
         self.flush(service);
+        let trouble = self.trouble(&observation);
         if let Some(previous) = &self.last {
             if same_authority(&previous.source, &observation.source)
                 && previous.state == observation.state
                 && previous.kind == observation.kind
             {
-                return;
+                return trouble;
             }
             if !same_authority(&previous.source, &observation.source) {
                 self.withdraw(service);
@@ -57,6 +80,34 @@ impl Capture {
         }
         self.last = Some(observation.clone());
         service.observe(observation);
+        trouble
+    }
+
+    /// A withdrawn status isn't a recovery, so repeating it after that isn't a change.
+    fn trouble(&mut self, observation: &NotificationObservation) -> Option<AgentTrouble> {
+        let launch_id = observation.source.launch_id.as_ref()?;
+        let state = observation.state.as_ref()?;
+        if !matches!(state.as_str(), "blocked" | "error") {
+            self.trouble = None;
+            return None;
+        }
+        let current = Trouble {
+            launch_id: launch_id.clone(),
+            state: state.clone(),
+            kind: observation.kind.clone(),
+        };
+        if self.trouble.as_ref() == Some(&current) {
+            return None;
+        }
+        self.trouble = Some(current);
+        Some(AgentTrouble {
+            workspace_id: observation.source.workspace_id.clone()?,
+            launch_id: launch_id.clone(),
+            agent_name: observation.content.agent_name.clone()?,
+            failed: state == "error",
+            kind: observation.kind.clone(),
+            observed_at_ms: observation.observed_at_ms,
+        })
     }
 }
 
@@ -425,8 +476,10 @@ impl Registry {
                         })
                     })
                 };
-                if let Some(observation) = observation {
-                    capture.publish(service, observation);
+                if let Some(observation) = observation
+                    && let Some(trouble) = capture.publish(service, observation)
+                {
+                    inner.queue_agent_trouble(trouble);
                 }
             }));
     }
@@ -674,6 +727,59 @@ mod tests {
             home: "/".into(),
             isolated_environment: true,
         }
+    }
+
+    #[test]
+    fn trouble_is_reported_once_until_the_agent_recovers() {
+        let mut capture = Capture::default();
+        let mut see = |launch: Option<&str>, state: Option<&str>, kind: Option<&str>| {
+            capture
+                .trouble(&NotificationObservation {
+                    source: PaneNotificationSource {
+                        session: SessionInfo {
+                            daemon_id: "daemon".into(),
+                            session_id: "session".into(),
+                            session_instance_id: "instance".into(),
+                            name: "session".into(),
+                        },
+                        workspace_id: Some("workspace".into()),
+                        window_id: None,
+                        pane_id: "pane".into(),
+                        harness: bkpr_protocol::HarnessKind::Omp,
+                        process: bkpr_protocol::ProcessIdentity {
+                            pid: 1,
+                            birth: "birth".into(),
+                        },
+                        launch_id: launch.map(str::to_owned),
+                        binding_generation: Some(1),
+                    },
+                    state: state.map(str::to_owned),
+                    kind: kind.map(str::to_owned),
+                    observed_at_ms: 1,
+                    content: NotificationContent {
+                        agent_name: Some("agent".into()),
+                        ..NotificationContent::default()
+                    },
+                })
+                .map(|trouble| (trouble.failed, trouble.kind))
+        };
+        let permission = Some((false, Some("permission".to_owned())));
+        let one = Some("one");
+        assert_eq!(see(one, Some("working"), None), None);
+        assert_eq!(see(one, Some("blocked"), Some("permission")), permission);
+        assert_eq!(see(one, Some("blocked"), Some("permission")), None);
+        // A lost source that comes back repeats the same status.
+        assert_eq!(see(one, None, None), None);
+        assert_eq!(see(one, Some("blocked"), Some("permission")), None);
+        assert_eq!(see(one, Some("error"), None), Some((true, None)));
+        assert_eq!(see(one, Some("working"), None), None);
+        assert_eq!(see(one, Some("blocked"), Some("permission")), permission);
+        assert_eq!(
+            see(Some("two"), Some("blocked"), Some("permission")),
+            permission
+        );
+        // A harness Bkpr didn't launch has no authenticated agent behind it.
+        assert_eq!(see(None, Some("error"), None), None);
     }
 
     #[test]
