@@ -106,7 +106,7 @@ def shell_ready(text, header, state, earlier):
 
     `state` is the daemon's own view of that exact pane. Views in `earlier` predate this opening.
     """
-    # Both apps draw the pane before its input grant, and say so in these notices.
+    # The app draws the pane before its input grant, and says so in these notices.
     if any(notice in text for notice in ("opening pane", "enabling input", "input is not ready")):
         return False
     rows = ["".join(cell["text"] or " " for cell in row["cells"]).strip() for row in state["frame"]["rows"]]

@@ -6,7 +6,6 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::Path,
-    sync::mpsc::Receiver,
 };
 
 /// File name of the preference inside the app's files directory.
@@ -15,7 +14,7 @@ pub const FILE: &str = "appearance.json";
 /// Largest preference file read; anything larger is treated as malformed.
 const MAX_BYTES: u64 = 4096;
 
-/// One bounded slider: its range, step grid and default, as the Slint global declares them.
+/// One bounded slider: its range, step grid and default.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Range {
     /// Smallest value.
@@ -134,24 +133,10 @@ impl GlassPreference {
     }
 }
 
-/// Saves the latest queued preference until the queue closes, reporting each outcome as a
-/// Settings status (empty after a successful write).
-pub fn save_latest(path: &Path, pending: &Receiver<GlassPreference>, report: impl Fn(String)) {
-    while let Ok(mut preference) = pending.recv() {
-        while let Ok(newer) = pending.try_recv() {
-            preference = newer;
-        }
-        report(match preference.save(path) {
-            Ok(()) => String::new(),
-            Err(error) => format!("Could not save appearance: {error:#}"),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, os::unix::fs::PermissionsExt, sync::mpsc::channel};
+    use std::os::unix::fs::PermissionsExt;
 
     // Hand-written ranges for the pure clamp tests; the binding test reads the real ones.
     const RANGES: Ranges = Ranges {
@@ -191,6 +176,24 @@ mod tests {
         assert_eq!(entries.len(), 1, "no temporary file is left behind");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "the preference is private");
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_stored_preference() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(FILE);
+        TUNED.save(&path).unwrap();
+        let stored = std::fs::read(&path).unwrap();
+        let allow = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(directory.path(), permissions).unwrap();
+        };
+        // The file itself stays writable, so writing it in place would succeed.
+        allow(0o500);
+        let result = GlassPreference::defaults(&RANGES).save(&path);
+        allow(0o700);
+        assert!(result.is_err(), "saved into a read-only folder");
+        assert_eq!(std::fs::read(&path).unwrap(), stored);
     }
 
     #[test]
@@ -235,50 +238,5 @@ mod tests {
         assert_eq!(RANGES.blur.clamp(7.74), 7.5);
         assert_eq!(RANGES.tint_percent.clamp(103.0), 105.0);
         assert_eq!(RANGES.blur.clamp(f32::NAN), 4.0);
-    }
-
-    #[test]
-    fn worker_writes_only_the_latest_and_reports_failure_then_recovery() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("appearance.json");
-        let defaults = GlassPreference::defaults(&RANGES);
-        let statuses = RefCell::new(Vec::new());
-        let run = |queued: &[GlassPreference]| {
-            let (saves, pending) = channel();
-            for preference in queued {
-                saves.send(*preference).unwrap();
-            }
-            drop(saves);
-            save_latest(&path, &pending, |status| statuses.borrow_mut().push(status));
-        };
-
-        run(&[defaults, TUNED]);
-        assert_eq!(GlassPreference::load(&path, &RANGES), TUNED);
-        assert_eq!(statuses.borrow().as_slice(), [String::new()]);
-
-        let mut readonly = std::fs::metadata(directory.path()).unwrap().permissions();
-        readonly.set_mode(0o500);
-        std::fs::set_permissions(directory.path(), readonly.clone()).unwrap();
-        run(&[defaults]);
-        readonly.set_mode(0o700);
-        std::fs::set_permissions(directory.path(), readonly).unwrap();
-        let failure = statuses.borrow().last().unwrap().clone();
-        assert!(
-            failure.starts_with("Could not save appearance"),
-            "{failure}"
-        );
-        assert_eq!(
-            GlassPreference::load(&path, &RANGES),
-            TUNED,
-            "a failed write keeps the previous preference"
-        );
-
-        run(&[defaults]);
-        assert_eq!(
-            statuses.borrow().last().unwrap(),
-            "",
-            "success clears the error"
-        );
-        assert_eq!(GlassPreference::load(&path, &RANGES), defaults);
     }
 }

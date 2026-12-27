@@ -1,29 +1,27 @@
 # Bkpr mobile client
 
-The Android app, `dev.bkpr`, drawn with [Rune](https://github.com/anomalyco/rune). It replaces the Slint app of the releases up to v0.23.0 and updates it in place. The Slint sources (`gui/android`, `gui/ui`, `gui/foreground*`) stay in the tree until they are removed; CI no longer builds them. Rune needs its own Cargo workspace.
+The Android app, `dev.bkpr`, drawn with [Rune](https://github.com/anomalyco/rune). It replaces the Slint app of the releases up to v0.23.0 and updates it in place. Rune needs its own Cargo workspace.
 
-It uses `bkpr-foreground-transport` (`gui/transport`) and `bkpr-protocol`, like the Slint app did: same pinned SSH host key, explicit identity, fixed `bkpr list` / `bkpr __remote-helper --stdio` commands, capacity-one scene delivery with projection receipts, explicit input grants and single-dispatch channel posts. No new protocol, service or authority path exists.
+It uses `bkpr-foreground-transport` (`gui/transport`) and `bkpr-protocol`: pinned SSH host key, explicit identity, fixed `bkpr list` / `bkpr __remote-helper --stdio` commands, capacity-one scene delivery with projection receipts, explicit input grants and single-dispatch channel posts. It has no protocol, service or authority path of its own.
 
 ## What it does
 
-The app follows the Slint mobile client (`gui/ui/mobile.slint` and its components): same pages, flow, labels, palette, glass controls and states.
+The app keeps the pages, flow, labels, palette, glass controls and states of the Slint app.
 
-| Page (Slint) | Rune |
+| Page | What it shows |
 | --- | --- |
-| Home (`HomePage`) | Session cards from every enabled remote, each with its live workspace summaries; Settings glass button; floating **Manage sessions** pill. |
-| Manage sessions (`ConnectionPage`) | Device key panel (AndroidKeyStore P-256 on Android, `--identity` file on desktop: create, copy, reload, forget with confirmation); remote cards with connect switch, status, Sign in/Retry, edit, delete with confirmation and per-session attach toggles; floating **Add remote**. |
-| Remote profile (`ProfileEditor`) | Address, SSH username, advanced binary path and optional pasted Ed25519 host key; replace confirmation. |
+| Home | Session cards from every enabled remote, each with its live workspace summaries; Settings glass button; floating **Manage sessions** pill. |
+| Manage sessions | Device key panel (AndroidKeyStore P-256 on Android, `--identity` file on desktop: create, copy, reload, forget with confirmation); remote cards with connect switch, status, Sign in/Retry, edit, delete with confirmation and per-session attach toggles; floating **Add remote**. |
+| Remote profile | Address, SSH username, advanced binary path and optional pasted Ed25519 host key; replace confirmation. |
 | Verify / password dialogs | Unpinned remotes are probed (`discover_host_key`) and the fingerprint is shown; the pin is stored only after **Trust and connect**. A refused device key opens the password dialog. Installing the key (`enroll_ssh_key`) is off until ticked; the password is never stored. |
-| Workspaces (`WorkspacesPage`) | Usage card (`WatchUsage`), workspace cards with project tint, status, harness icons, expandable pane rows, **Open chat**, **New shell**; floating **New workspace** page. |
-| Pane (`PanePage`) | Breadcrumb, live terminal well (canonical scene projected to a Rune grid; viewport reported from layout), hardware keys mapped like `terminal-keys.slint`, line composer, explicit input state. |
-| Chat (`ChatPage`) | Channel rail, markdown (headings, emphasis, strike, code, quotes, rules, lists, tables, links, inline images), intents/tags, reply sources, attachments with thumbnails, preview viewer and save, upload with draft chips, older-history paging, jump to latest, post receipts. |
-| Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination text and notifications status as in Slint; workspace Coordinator consent dialog. |
+| Workspaces | Usage card (`WatchUsage`), workspace cards with project tint, status, harness icons, expandable pane rows, **Open chat**, **New shell**; floating **New workspace** page. |
+| Pane | Breadcrumb, live terminal well (canonical scene projected to a Rune grid; viewport reported from layout), hardware keys, line composer, explicit input state. |
+| Chat | Channel rail, markdown (headings, emphasis, strike, code, quotes, rules, lists, tables, links, inline images), intents/tags, reply sources, attachments with thumbnails, preview viewer and save, upload with draft chips, older-history paging, jump to latest, post receipts. |
+| Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination and notifications status; workspace Coordinator consent dialog. |
 
-The transport (`bkpr-foreground-transport`) and `bkpr-protocol` are used unchanged. There is no new protocol, service or authority path.
+Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
 
-Motion follows Slint's tokens (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
-
-Notifications, clipboard consent and downloads use the same Android host code as the Slint app (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications.
+Notifications, clipboard consent and downloads use the shared Android host code (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications.
 
 ### Differences from the Slint app
 
@@ -39,17 +37,17 @@ Deliberate:
 - Floating surfaces and the toast keep their shadow with glass off. Slint drops it.
 - A terminal line belongs to the pane it was typed for. One that was refused returns to that editor. If something newer is typed there, or its delivery is not confirmed, it stays above the editor with a label such as "Not sent" or "Delivery unknown", to be swapped with the typed text or discarded. Another line waits until then. Nothing is sent again by itself. Slint clears the line once it is queued. Lines are held only in memory, for at most 16 panes; past that, a new pane gets its editor once the user discards the oldest text.
 
-Slint defects that are not copied: overline drawn as strikethrough, the missing message in the role dialog, scrims that stop at the system bars, a block caret that hides its character, the page lost on a theme change, and the composer hidden behind the keyboard when Android reports a doubled top inset.
+Defects of the Slint app that are not copied: overline drawn as strikethrough, the missing message in the role dialog, scrims that stop at the system bars, a block caret that hides its character, the page lost on a theme change, and the composer hidden behind the keyboard when Android reports a doubled top inset.
 
 Known limits:
 
-- Kitty graphics aren't drawn in panes. The Slint app doesn't request them either, so this isn't a regression.
-- Glass is within 2 of 255 levels of Slint where it was measured on the emulator. Dark glass over bright content was compared by eye only.
+- Kitty graphics aren't drawn in panes. The Slint app didn't request them either, so this isn't a regression.
+- Glass is within 2 of 255 levels of the Slint app where it was measured on the emulator. Dark glass over bright content was compared by eye only.
 - No physical phone has been tested. Emulator frame times say nothing about a phone's GPU.
 
 ## Running it
 
-All commands from the repository root. The shell adds Rust 1.99 (Rune's manifests do not parse with the repository's Cargo 1.96), Kotlin and the same pinned SDK/NDK as `.#mobile-android`.
+All commands from the repository root. The shell adds Rust 1.99 (Rune's manifests do not parse with the repository's Cargo 1.96), Kotlin and the pinned SDK/NDK.
 
 ```sh
 export NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1
@@ -57,6 +55,7 @@ nix develop --impure .#mobile-rune
 gui/rune/prepare.sh                                   # once, and after a pin or lock changes; needs network
 cd gui/rune && export CARGO_TARGET_DIR=../../target/gui-rune
 
+../check.sh                                          # formatting, Clippy and every test, as CI runs them
 cargo test -j8                                       # model, projection, tap, glass, motion and scroll tests
 cargo clippy -j8 --all-targets -- -D warnings
 cargo run -j8 --bin bkpr-rune                         # windowed offline demo
@@ -78,7 +77,7 @@ python3 -I gui/rune/smoke/live.py --pair target/debug \
   --client target/gui-rune/debug/bkpr-rune --sshd "$(command -v sshd)" --out target/smoke/rune/live
 ```
 
-It reuses `gui/transport-smoke`'s fixture (private bkprd/HOME/XDG, real OpenSSH in a user namespace with a forced-command allowlist, owned-process cleanup) and runs the client headlessly with `--drive`, tapping the same controls a user would: Manage sessions, connect the remote, attach the session, back to Home, open the session card, expand the workspace, open the pane until its marker appears, submit a line until the PTY echoes it, back, Open chat, post. `--setup-flow` first adds the remote through the profile form and the Verify dialog. `--lifecycle` instead checks what the app does when the attached session restarts (usage follows the new runtime), when it is stopped (its card says why) and when the server's host key changes (the remote is retired and stays disconnected). Captures, the client receipt and `acceptance.json` land in `--out`.
+It reuses `gui/transport-smoke`'s fixture (private bkprd/HOME/XDG, real OpenSSH in a user namespace with a forced-command allowlist, owned-process cleanup) and runs the client headlessly with `--drive`, tapping the same controls a user would: Manage sessions, connect the remote, attach the session, back to Home, open the session card, expand the workspace, open the pane until its marker appears, submit a line until the PTY echoes it, back, Open chat, post. `--setup-flow` first adds the remote through the profile form and the Verify dialog. `--usage` instead has a made-up agent report made-up quotas through the real capture commands, and checks that the quota details show them, then a changed report, and nothing once the agent ends. `--lifecycle` instead checks what the app does when the attached session restarts (usage follows the new runtime), when it is stopped (its card says why) and when the server's host key changes (the remote is retired and stays disconnected). Captures, the client receipt and `acceptance.json` land in `--out`.
 
 Android:
 
@@ -89,7 +88,7 @@ gui/rune/smoke/verify-apk.sh target/gui-rune/android/bkpr-mobile-local-x86_64-de
 
 ### Reproducing a build
 
-`prepare.sh` is the only step that needs the network. It fetches Rune's pinned commit, applies the four patches in `rune-sdk/`, and downloads the locked crates and Android archives. The result goes to `target/rune-sdk/source`, which `Cargo.toml` uses in place of the upstream repository. `build-apk.sh` then works offline and stops if the Rune source, an Android archive, or the SDK or NDK version differs from its pin.
+`prepare.sh` is the only step that needs the network. It fetches Rune's pinned commit, applies the patches in `rune-sdk/`, and downloads the locked crates and Android archives. The result goes to `target/rune-sdk/source`, which `Cargo.toml` uses in place of the upstream repository. `build-apk.sh` then works offline and stops if the Rune source, an Android archive, or the SDK or NDK version differs from its pin.
 
 **Limit:** Cargo checks a crate's hash when it downloads it, not when it builds. Edits to crates already unpacked in `~/.cargo` aren't noticed.
 
@@ -127,7 +126,7 @@ These drive the official app on a private emulator inside `nix develop --impure 
 | `android_keyboard.py [--api 29]` | Chat and pane drafts directly above the on-screen keyboard: open, type, hide, rotate, and a long pane command that wraps. Run it on API 35 and [on API 29](#testing-an-older-android); no older image is tested. With `--switch-keyboards DIR` on both, it also switches between two keyboard apps, directly and from Android's picker, in the chat, a pane line and an SSH password. In the first two it leaves an unfinished word open as it switches. Read `discarded_connection` in the receipt's `keyboard_switch`: `not reached` means that Android never made the extra input connection that it discards, so the run does not show that typing survives that. `keyboards/build.sh DIR` builds them in `.#mobile-rune`. |
 | `android_resume.py` | Coming back to the app: an open workspace list that catches up, a pane tapped before its remote is back, a workspace read that fails after the chat was opened, and a visit password asked for again |
 | `push.py --ssh-only` | Host verification, password sign-in and optional key installation |
-| `android_prompts.py [--api 29] [--upgrade-from APK] [--background-only\|--role-only] [--small-screen]` | Role and clipboard consent, then automatic pane resume with a fresh watch and one typed echo; with an upgrade, that the device key, pinned hosts, glass preference and selected download folder survive. `--role-only` checks that a finger tap approves a Coordinator: run it on API 29 as well as 35, whose event times differ. `--small-screen` keeps the layout but draws 720 x 1440 pixels at 280 dpi, for an emulator without a GPU that takes too long to draw a clipboard dialog at 1080 x 2160. Such a run is never a full one: it does not show that a dialog can be answered within its five seconds at the usual size or on a phone. With `--upgrade-from`, the Slint app keeps the usual screen and Rune starts on the small one. `display` in the receipt has the measured size, density and animation speed, and `display_before_upgrade` has those of the Slint part. |
+| `android_prompts.py [--api 29] [--upgrade-from APK] [--background-only\|--role-only] [--small-screen]` | A refused and an approved Coordinator request, clipboard consent, a notification shade that leaves the pane watched, automatic pane resume with a fresh watch and one typed echo, and a deleted remote that leaves the device key; with an upgrade, that the device key, pinned hosts, glass preference and selected download folder survive. `--role-only` checks only that finger taps refuse and approve a Coordinator: run it on API 29 as well as 35, whose event times differ. `--small-screen` keeps the layout but draws 720 x 1440 pixels at 280 dpi, for an emulator without a GPU that takes too long to draw a clipboard dialog at 1080 x 2160. Such a run is never a full one: it does not show that a dialog can be answered within its five seconds at the usual size or on a phone. With `--upgrade-from`, the Slint app keeps the usual screen and Rune starts on the small one. `display` in the receipt has the measured size, density and animation speed, and `display_before_upgrade` has those of the Slint part. |
 | `push.py [--upgrade-from APK]` | Pairing, background delivery, tap routing and revocation; with an upgrade, on a pairing made by the older app |
 | `download.py --permission allow\|deny [--mime TYPE]` | Saving, completion notifications and opening the file |
 
@@ -166,7 +165,7 @@ nix develop --impure .#mobile-android-lab-legacy -c bash -eu -c '
 '
 ```
 
-Debug APKs are signed with this checkout's throwaway key (`target/gui-android/debug.keystore`), shared with the Slint app, so rebuilt APKs install over older ones and keep the device key and saved hosts. Debug APKs are debuggable (the smoke reads `files/device.pub` with `run-as`); release APKs are not.
+Debug APKs are signed with this checkout's throwaway key (`target/gui-android/debug.keystore`), so rebuilt APKs install over older ones and keep the device key and saved hosts. Debug APKs are debuggable (the smoke reads `files/device.pub` with `run-as`); release APKs are not.
 
 ## Dependency decision: Rune
 
@@ -182,15 +181,15 @@ Debug APKs are signed with this checkout's throwaway key (`target/gui-android/de
 - `src/chat.rs`, `src/markdown.rs` — workspace chat state and Markdown presentation, using the shared Markdown and link handling in `bkpr-mobile-core`.
 - `src/terminal.rs` — canonical `Frame` → Rune grid projection with row reuse.
 - `src/worker.rs` — transport thread (current-thread Tokio + `LocalSet`), one task per command; uploads and downloads staged in the private cache directory.
-- `src/app.rs`, `src/views/` — Rune views per Slint page (`catalog`, `workspaces`, `pane`, `chat`, `modals`) and the named `--scene` fixtures (`scenes.rs`).
-- `src/ui.rs`, `src/theme.rs`, `src/icons.rs`, `src/fonts.rs` — shared controls (glass pills, panels, switches, sliders, fields, composer), the Slint palette and metrics, icon glyphs, fonts.
-- `src/appearance.rs`, `src/motion.rs` — the persisted glass preference and its bounds; Slint's motion vocabulary as Rune transitions.
+- `src/app.rs`, `src/views/` — Rune views per page (`catalog`, `workspaces`, `pane`, `chat`, `modals`) and the named `--scene` fixtures (`scenes.rs`).
+- `src/ui.rs`, `src/theme.rs`, `src/icons.rs`, `src/fonts.rs` — shared controls (glass pills, panels, switches, sliders, fields, composer), the palette and metrics, icon glyphs, fonts.
+- `src/appearance.rs`, `src/motion.rs` — the persisted glass preference and its bounds; the motion vocabulary as Rune transitions.
 - `src/presentation_tests.rs` — headless checks on the laid-out tree: solid surfaces and their shadows with glass off, live sliders, saves, page/dialog/toast/reveal motion, touch and wheel scrolling, glass plates under their faces and blur batching.
 - `src/blur_batch_tests.rs` — ignored diagnostics of Rune's backdrop-blur batches and encoded pyramid passes.
 - `src/identity.rs`, `src/hosts.rs` — device identity interface and the saved-remote store.
 - `src/android/` — `JNI_OnLoad` (keeps the JavaVM, then Rune's loader), the AndroidKeyStore identity.
 - `src/drive.rs`, `src/perf.rs` — headless scripted tour for the live smoke; headless frame-cost measurement.
 - `src/demo.rs`, `src/fixtures.rs` — offline data through the real scene and chat codecs; the demo refuses every mutation.
-- `rune-sdk/`, `prepare.sh` — the pinned Rune revision, Bkpr's patches to it, and the step that fetches every input.
+- `rune-sdk/`, `prepare.sh` — the pinned Rune revision, Bkpr's patches to it, and the step that fetches every input. `rune-sdk/tests` links the patched modules and their upstream tests from the prepared source into one small crate; it leaves out the rest of Rune's tests, whose one binary needs about 24 GB of memory to build.
 - `android/`, `variant.sh`, `build-apk.sh`, `smoke/verify-apk.sh`, `smoke/verify-signed.sh` — Android identity, packaging and checks.
 - `smoke/live.py` — end-to-end evidence on Linux; `gui/transport-smoke/android_*.py` and `push.py` drive Android.

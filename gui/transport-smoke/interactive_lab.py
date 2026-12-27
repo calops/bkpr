@@ -16,7 +16,7 @@ import sys
 from types import SimpleNamespace
 
 from channels import channel_commands, channel_console, seed_history
-from push import (ADB_PORT, SERIAL, SIZE, SSH_PORT, SESSION, WORKSPACE, AndroidLab, Host, OwnedProcesses,
+from push import (ADB_PORT, SERIAL, SSH_PORT, SESSION, WORKSPACE, AndroidLab, Host, OwnedProcesses,
                   certificate, configure_ntfy, enroll, foreground_control, native, private_env,
                   private_network, require, run_server, start_distributor_settings, wait_for)
 
@@ -119,9 +119,8 @@ def run(pair, stream_dir):
     require(root.is_dir() and not any(root.iterdir()), "Expected an empty private lab root")
     receipt = {}
     owned = OwnedProcesses(private_env(root / "e"), root)
-    lab = AndroidLab(sdk / "platform-tools/adb", Path("/dev/null"), Path(shutil.which("tesseract")), ADB_PORT,
-                     os.environ.copy(), root, SIZE, {}, serial=SERIAL, local=False,
-                     keyboard=None, terminal_only=True, avd="bkpr-local")
+    lab = AndroidLab(sdk / "platform-tools/adb", Path(shutil.which("tesseract")), ADB_PORT,
+                     os.environ.copy(), root, serial=SERIAL, avd="bkpr-local")
     try:
         lab.verify_emulator()
         require(lab.receipt["sdk"] == "35" and lab.installed(), "Expected the lab's API 35 foreground app")

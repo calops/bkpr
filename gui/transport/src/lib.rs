@@ -73,14 +73,14 @@ pub use chat::{
     AttachmentBytes, AttachmentPreview, ChannelAttachmentSpan, ChannelEntry, ChannelPage,
     ChannelUpdate, DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES,
     MAX_POST_BYTES, MessageAttachment, MessageEntry, MessagePresentation, PostOutcome,
-    download_attachment, download_attachment_with_progress, find_workspace_channel,
-    list_workspace_channels, new_post_key, post_channel, read_attachment, read_attachment_preview,
-    read_channel_history, upload_channel_file, watch_channel,
+    download_attachment_with_progress, find_workspace_channel, list_workspace_channels,
+    new_post_key, post_channel, read_attachment, read_attachment_preview, read_channel_history,
+    upload_channel_file, watch_channel,
 };
 pub use clipboard::{ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel};
 pub use consent::ConsentAccess;
 pub use enrollment::enroll_ssh_key;
-pub use observer::{PaneScene, WatchSession, watch_existing, watch_existing_with_input};
+pub use observer::{PaneScene, watch_existing_with_input};
 pub use pane_input::{
     PaneInput, PaneInputOutcome, PaneInputReceiver, PaneInputSender, PaneInputSubmitError,
     pane_input_channel,
@@ -400,18 +400,6 @@ impl UserIdentity {
             key: UserKey::Ed25519File(path),
             expected: OnceLock::new(),
         }
-    }
-
-    /// Read the SHA-256 public fingerprint of the lab's explicit Ed25519 key.
-    /// Used locally to scope preferences. Performs blocking I/O; does not sign or connect.
-    pub fn file_fingerprint(path: &Path) -> Result<String> {
-        let key =
-            keys::load_secret_key(path, None).context("reading local identity fingerprint")?;
-        ensure!(
-            key.algorithm() == keys::Algorithm::Ed25519,
-            "Expected an Ed25519 identity"
-        );
-        Ok(key.public_key().fingerprint(Default::default()).to_string())
     }
 
     /// Bind an explicit key file to the public fingerprint that authorized remembered visits.

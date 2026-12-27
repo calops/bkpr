@@ -964,39 +964,11 @@ impl<W: std::io::Write, P: FnMut(u64, u64)> std::io::Write for ProgressWriter<W,
 /// Stream an attachment into a fresh private, disposable file. Verify the
 /// exact session, attachment, length, ordered FIN, and SHA-256 before returning it.
 /// The caller must not publish the file independently on error or cancellation.
-#[allow(clippy::too_many_arguments)]
-pub async fn download_attachment(
-    config: &Config,
-    pin: &HostPin,
-    identity: &UserIdentity,
-    session: &SessionInfo,
-    channel: &ChannelEntry,
-    attachment_id: AttachmentId,
-    destination: std::fs::File,
-    deadline: Duration,
-) -> Result<DownloadedAttachment> {
-    download_attachment_with_progress(
-        config,
-        pin,
-        identity,
-        session,
-        channel,
-        attachment_id,
-        destination,
-        deadline,
-        MAX_ATTACHMENT_BYTES,
-        |_, _| {},
-    )
-    .await
-}
-
-/// Stream an attachment exactly like [`download_attachment`], rejecting a
-/// resolved file whose exact length exceeds `max_bytes` before receiving bulk
-/// bytes, and reporting every cumulative byte count written to `destination`
-/// and the exact total length.
 ///
-/// `progress` runs on the blocking receive task; a failed verification or
-/// cancelled future keeps the caller's provisional file unpublished.
+/// A resolved file whose exact length exceeds `max_bytes` is rejected before any
+/// bulk bytes. `progress` gets every cumulative byte count written to `destination`
+/// and the exact total length. It runs on the blocking receive task; a failed
+/// verification or cancelled future keeps the caller's provisional file unpublished.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_attachment_with_progress(
     config: &Config,

@@ -31,7 +31,7 @@ from push import (boot_device, choose_download_folder, foreground_control, insta
                   replace, reveal_pairing, tap_foreground)
 from push_host import Host, SESSION, SSH_PORT, WORKSPACE
 from runtime import digest, native
-from watch import label_control, label_matches
+from labels import label_control, label_matches
 
 EXPECTED = "first paragraph\n\nπ 🐝 e\u0301\0last line\n".encode()
 BLUR = 17  # points; both apps accept 1 to 24 and start with 4
@@ -48,9 +48,12 @@ APPROVES = {WRITE_HEADING: COPY_BUTTON, READ_HEADING: SHARE_BUTTON}
 # GPU, an emulator can take over 4 of a clipboard request's 5 seconds to draw its dialog at the usual size.
 SMALL_SCREEN = 720, 1440, 280, 1.0
 USUAL_SCREEN = "clipboard consent within its time limit at 1080 x 2160"
-ROLE, WRITE, ALLOW, DENY, BACKGROUND, RESUME, UPGRADE = (
-    "Coordinator approval", "clipboard write", "allow clipboard read", "deny clipboard read",
-    "background clipboard cancellation", "resume live pane and type a key", "preserve Slint settings in Rune")
+REFUSE, ROLE, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE, UPGRADE = (
+    "Coordinator refusal", "Coordinator approval", "clipboard write", "allow clipboard read", "deny clipboard read",
+    "notification shade keeps the live pane", "background clipboard cancellation", "resume live pane and type a key",
+    "delete a remote and keep the device key", "preserve Slint settings in Rune")
+ROLE_HEADING = "Assign workspace Coordinator?"
+SHADE_SECONDS = 3  # how long the shade stays open over the pane
 
 
 def selection(args):
@@ -66,12 +69,14 @@ def mode_selection(args):
     upgrade_checks = (UPGRADE,) if args.upgrade_from else ()
     not_applicable = () if args.upgrade_from else (UPGRADE,)
     if args.role_only:
-        return check_result(args, (*upgrade_checks, ROLE), mode="role-only",
-                            skipped=(WRITE, ALLOW, DENY, BACKGROUND, RESUME), not_applicable=not_applicable)
+        return check_result(args, (*upgrade_checks, REFUSE, ROLE), mode="role-only",
+                            skipped=(WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
+                            not_applicable=not_applicable)
     if args.background_only:
         return check_result(args, (*upgrade_checks, WRITE, ALLOW, BACKGROUND), mode="background-only",
-                            skipped=(ROLE, DENY, RESUME), not_applicable=not_applicable)
-    return check_result(args, (*upgrade_checks, ROLE, WRITE, ALLOW, DENY, BACKGROUND, RESUME), not_applicable=not_applicable)
+                            skipped=(REFUSE, ROLE, DENY, SHADE, RESUME, DELETE), not_applicable=not_applicable)
+    return check_result(args, (*upgrade_checks, REFUSE, ROLE, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
+                        not_applicable=not_applicable)
 
 
 def trigger(host, command):
@@ -444,10 +449,11 @@ def onboard(lab, host):
     tap_foreground(lab, "Create device key", below=(DEVICE_KEY, 500), save="before-create-key")
     public = wait_for(lab.device_key, "real Android public device key")
     config, pin = host.prepare_ssh(public)
+    host.remote = config, pin
     sshd = host.start_ssh("sshd")
     lab.command("forward owned SSH endpoint", *lab.adb, "reverse", f"tcp:{SSH_PORT}", f"tcp:{SSH_PORT}")
     config["address"] = f"localhost:{SSH_PORT}"
-    lab.edit_host(config, pin, replace=False, label="consent-host")
+    lab.add_host(config, pin, label="consent-host")
     tap_foreground(lab, "Off")
     foreground_control(lab, SESSION, save="connected-session")
     tap_foreground(lab, SESSION)
@@ -571,6 +577,90 @@ def resume_pane(lab, host, previous, proof):
                             "views_after": sorted(views), "typed": "x", "echoes": echoes}
 
 
+def decide_role(lab, host, proof):
+    """Refuse one Coordinator request, then approve another; the daemon must record exactly those answers."""
+    def ask(name):
+        request = proof[f"{name}_request"] = host.role("coordinator")
+        require(request["state"] == "pending", f"The daemon did not ask for approval: {request}")
+        foreground_control(lab, ROLE_HEADING, text_only=True, save=f"android-{name}-consent")
+        return request["request_id"]
+
+    def answered(request, state):
+        def status():
+            role = host.role("coordinator-status")
+            return role if role["request"]["state"] != "pending" else None
+
+        role = wait_for(status, f"the daemon got no answer to the request to be {state}")
+        require(role["request"]["request_id"] == request and role["request"]["state"] == state,
+                f"Expected the request to be {state}: {role}")
+        return role
+
+    refused = ask("refusal")
+    tap_foreground(lab, DENY_BUTTON)
+    proof["refusal"] = answered(refused, "denied")
+    require(proof["refusal"]["grant"] is None, "Refusing on Android granted the role")
+
+    request = ask("role")
+    require(request != refused, "The daemon asked again with the refused request")
+    tap_foreground(lab, "Assign Coordinator")
+    role = proof["role"] = answered(request, "approved")
+    require(role["grant"] and role["grant"]["origin"] == "approval"
+            and role["grant"]["holder"]["launch_id"] == proof["source"]["launch_id"],
+            "Android consent did not grant the exact authenticated requester")
+
+
+def check_shade(lab, host, proof):
+    """Open and close the notification shade over the pane, whose watch must go on throughout."""
+    before = pane_views(pane_state(host))
+    require(before, "The pane had no input-capable watch before the notification shade")
+    lab.shell("expand the fixture notification shade", "cmd", "statusbar", "expand-notifications")
+    focus = wait_for(lambda: (focus := lab.focused_activity()) and "NotificationShade" in focus and focus,
+                     "the notification shade did not open")
+    resumed = lab.top_resumed_activity()
+    require(resumed == ACTIVITY, f"The notification shade left {resumed} resumed")
+    seen, end = [], time.monotonic() + SHADE_SECONDS
+    while time.monotonic() < end:
+        seen.append(pane_views(pane_state(host)))
+        time.sleep(0.2)
+    lab.save("android-shade", lab.screenshot()[0])
+    lab.shell("collapse the fixture notification shade", "cmd", "statusbar", "collapse")
+    wait_for(lambda: lab.focused_activity() == ACTIVITY, "Bkpr did not get the focus back from the shade")
+    show_line(lab, "Clipboard fixture ready", save="android-shade-closed")
+    seen.append(pane_views(pane_state(host)))
+    proof["notification_shade"] = {"focused": focus, "top_resumed": resumed, "views": sorted(before),
+                                   "samples": len(seen)}
+    require(all(views == before for views in seen), f"The notification shade changed the pane's watch: {seen}")
+
+
+def delete_remote(lab, host, proof):
+    """Delete the only remote from its open pane. The device key must stay, and still sign in once it is added again."""
+    key = lab.device_key()
+    require(key, "There was no device key before deleting the remote")
+
+    # The pane, then the workspaces.
+    lab.key("BACK")
+    foreground_control(lab, WORKSPACE, save="android-workspaces-before-delete")
+    lab.key("BACK")
+    foreground_control(lab, MANAGE, edge="bottom")
+    open_manage_sessions(lab)
+    # The device key's card has a button that starts with the same word.
+    tap_foreground(lab, "Delete", beside="Edit", save="android-before-delete")
+    tap_foreground(lab, "Delete remote", beside="Cancel", save="android-confirm-delete")
+    foreground_control(lab, "No saved remotes", text_only=True, save="android-deleted")
+    lab.restart()
+    open_manage_sessions(lab)
+    foreground_control(lab, "No saved remotes", text_only=True, save="android-deleted-after-restart")
+    require(lab.device_key() == key, "Deleting the remote changed the device key")
+    config, pin = host.remote
+    lab.add_host(config, pin, label="android-readd")
+    tap_foreground(lab, "Off")
+    # The fixture's server accepts no other key.
+    foreground_control(lab, SESSION, save="android-readded-session")
+    require(lab.device_key() == key, "Adding the remote again changed the device key")
+    proof["remote_delete"] = {"kept_after_restart": True, "device_key_preserved": True,
+                              "authenticated_with_original_key": True}
+
+
 def close(lab, host, proof):
     proof["final_frame"] = lab.save("android-consent-complete", lab.screenshot()[0])
     lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
@@ -606,18 +696,7 @@ def exercise(args, root, owned, proof):
             upgrade(lab, first, args.apk, proof, screen)
 
         if not args.background_only:
-            proof["role_request"] = host.role("coordinator")
-            foreground_control(lab, "Assign workspace Coordinator?", text_only=True, save="android-role-consent")
-            tap_foreground(lab, "Assign Coordinator")
-
-            def granted():
-                role = host.role("coordinator-status")
-                return role if role["grant"] else None
-
-            role = wait_for(granted, "Android consent did not grant the role")
-            require(role["grant"]["origin"] == "approval" and role["grant"]["holder"]["launch_id"] == proof["source"]["launch_id"],
-                    "Android consent did not grant the exact authenticated requester")
-            proof["role"] = role
+            decide_role(lab, host, proof)
 
         if args.role_only:
             close(lab, host, proof)
@@ -628,6 +707,8 @@ def exercise(args, root, owned, proof):
         tap_foreground(lab, WORKSPACE)
         tap_foreground(lab, "processed-clip-ready")
         show_line(lab, "Clipboard fixture ready", save="android-terminal-ready")
+        if not args.background_only:
+            check_shade(lab, host, proof)
         before = pane_state(host)
 
         check_clipboard(lab, host, proof, deny=not args.background_only)
@@ -655,6 +736,7 @@ def exercise(args, root, owned, proof):
         lab.launch()
         if not args.background_only:
             resume_pane(lab, host, previous, proof)
+            delete_remote(lab, host, proof)
 
         close(lab, host, proof)
     finally:
@@ -670,7 +752,8 @@ def main():
                          help="onboard with this Slint APK, then install the Rune APK given to --apk")
     options.add_argument("--api", default="35", help="Android API level of the system image in --sdk")
     only = options.add_mutually_exclusive_group()
-    only.add_argument("--role-only", action="store_true", help="check only that a finger tap approves a Coordinator")
+    only.add_argument("--role-only", action="store_true",
+                      help="check only that finger taps refuse and approve a Coordinator")
     only.add_argument("--background-only", action="store_true",
                       help="check that a clipboard request ends when the app goes to the background")
     options.add_argument("--small-screen", action="store_true",

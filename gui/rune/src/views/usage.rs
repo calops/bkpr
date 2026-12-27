@@ -1,5 +1,5 @@
 //! Provider usage: Summary tiles in the workspace overview and the quota details that grow from
-//! one of them (`usage.slint`).
+//! one of them.
 
 use super::Insets;
 use crate::app::AppState;
@@ -168,7 +168,7 @@ pub fn grid(s: &AppState, usage: &Usage, p: &Palette, insets: Insets) -> Option<
         return None;
     }
     if projection.accounts.is_empty() {
-        // Slint keeps the gap before its empty grid.
+        // Keep the gap before the empty grid.
         block = block.pb(GAP);
     } else {
         let tiles = Tiles::new(insets.column);
@@ -364,8 +364,7 @@ fn fine_print(label: &str, size: f32, color: Color) -> El {
         .wrap_anywhere()
 }
 
-/// The open tile's quota names, amounts and deadlines, grown from the tile over a frosted page
-/// (Slint `UsageDetails`): the card's four bounds travel between the tile's and its own, clipping
+/// The open tile's quota names, amounts and deadlines, grown from the tile over a frosted page: the card's four bounds travel between the tile's and its own, clipping
 /// the details, which keep their full size. Outside taps, the close button and Back close it.
 pub fn details(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
     let usage = &s.model.visit()?.usage;

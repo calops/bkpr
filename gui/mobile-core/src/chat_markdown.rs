@@ -889,7 +889,7 @@ fn styled_edited<T: InlineText>(
     }
     push_source(&mut markdown, &source[end..]);
 
-    // Slint uses the same CommonMark options. Prove that every recognized action
+    // The app uses the same CommonMark options. Prove that every recognized action
     // link comes from a replacement rather than from authored text or a reference.
     let mut count = 0;
     for (event, range) in Parser::new_ext(&markdown, INLINE_OPTIONS).into_offset_iter() {

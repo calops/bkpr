@@ -70,6 +70,10 @@ struct Args {
     /// instead. Asks for each in a line on stdout and awaits "done" on stdin.
     #[arg(long, requires = "drive")]
     lifecycle: bool,
+    /// With --drive: open the quota details of the session's only account, and follow a changed
+    /// report and the end of its agent, instead. Asks for both as --lifecycle does.
+    #[arg(long, requires = "drive", conflicts_with = "lifecycle")]
+    usage: bool,
     /// Glass appearance preference file (created on first change); not stored without it.
     #[arg(long)]
     appearance: Option<PathBuf>,
@@ -147,6 +151,7 @@ fn main() -> Result<()> {
         expect_echo: args.expect_echo,
         post: args.post,
         lifecycle: args.lifecycle,
+        usage: args.usage,
     };
     let receipt = drive::drive(app, script)?;
     std::fs::write(

@@ -35,8 +35,8 @@ class Collect(unittest.TestCase):
                 "licenses": [{"id": name, "text": text, "source_path": path,
                               "used_by": [{"crate": package}]} for name, text, path in licenses]}
 
-    def collect(self, report, supplements=None, accepted=(), repositories=()):
-        crates, texts = collect.collect_crates([report], supplements or {}, accepted, repositories)
+    def collect(self, report, supplements=None, repositories=()):
+        crates, texts = collect.collect_crates([report], supplements or {}, repositories)
         return crates["demo-1.0.0"], texts
 
     def test_missing_text_fails_until_supplied(self):
@@ -86,16 +86,13 @@ class Collect(unittest.TestCase):
         _, texts = self.collect(report)
         self.assertEqual(set(texts), {"mit text\n", "notice\n", "vendored\n"})
 
-    def test_only_the_selected_slint_grant_is_shipped(self):
-        grant = "LicenseRef-Slint-Royalty-free-2.0"
-        report = self.report(declared=f"GPL-3.0-only OR {grant} OR LicenseRef-Paid", files=[
-            (f"LICENSES/{grant}.md", "royalty-free"), ("LICENSES/LicenseRef-Paid.md", "paid"),
-            ("LICENSES/GPL-3.0-only.txt", "gpl")])
-        record, texts = self.collect(report, accepted=[grant])
-        self.assertEqual(record["selected"], {grant})
-        self.assertEqual(list(texts), ["royalty-free\n"])
+    def test_only_the_selected_license_of_a_reuse_crate_is_shipped(self):
+        report = self.report(("MIT", "mit text", "/LICENSES/MIT.txt"), declared="GPL-3.0-only OR MIT", files=[
+            ("LICENSES/MIT.txt", "mit text"), ("LICENSES/GPL-3.0-only.txt", "gpl")])
+        _, texts = self.collect(report)
+        self.assertEqual(list(texts), ["mit text\n"])
         with self.assertRaisesRegex(SystemExit, "no license selected"):
-            self.collect(report)
+            self.collect(self.report(declared="LicenseRef-Paid"))
 
     def test_listed_source_headers_are_kept_for_the_reviewed_version(self):
         report = self.report(("MIT", "mit text", "/LICENSE"), files=[
@@ -142,7 +139,7 @@ class Check(unittest.TestCase):
     COMPONENT = {"name": "A", "outputs": ["native"], "license": "MIT", "source": "x",
                  "version": "1", "files": ["licenses/README.md", "engine:LICENSE"]}
 
-    def payload(self, linked, drop=(), prefix=b"/x/registry/src/index-1/", suffix=b""):
+    def payload(self, linked, drop=()):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -160,7 +157,7 @@ class Check(unittest.TestCase):
             (root / "n" / name).write_bytes(data)
         (root / "n/inventory.json").write_text(json.dumps(inventory))
         (root / "app").write_bytes(b"\0".join(
-            prefix + name + suffix + b"/src/lib.rs" for name in linked))
+            b"/x/registry/src/index-1/" + name + b"/src/lib.rs" for name in linked))
         return root
 
     def problems(self, root, **components):
@@ -204,12 +201,6 @@ class Check(unittest.TestCase):
             binary.write(b"\0b_symbol_x\0")
         other = {**self.COMPONENT, "outputs": [], "symbols": ["b_symbol_"]}
         self.assertEqual(self.problems(root, b=other), ["app contains b, which has no notice"])
-
-    def test_patched_crate_directories_are_compared(self):
-        layout = {"prefix": b"/target/gui-android/", "suffix": b"-" + b"0f" * 32}
-        self.assertEqual(self.problems(self.payload([b"demo-1.0.0"], **layout)), [])
-        self.assertEqual(self.problems(self.payload([b"demo-1.0.0", b"patched-1.19.1"], **layout)),
-                         ["app contains patched-1.19.1, which has no notice"])
 
     def test_stripped_paths_do_not_pass_silently(self):
         self.assertIn("no crate paths", self.problems(self.payload([]))[0])

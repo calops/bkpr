@@ -32,66 +32,21 @@ pub struct PaneScene {
     pub projected: oneshot::Sender<()>,
 }
 
-/// How to resolve the session for a pane watch.
-#[derive(Clone, Debug)]
-pub enum WatchSession {
-    /// Resolve the explicitly chosen name against the current remote session.
-    Named(String),
-    /// Require the same logical session, daemon and runtime found during discovery.
-    Exact(SessionInfo),
-}
-
-impl From<String> for WatchSession {
-    fn from(name: String) -> Self {
-        Self::Named(name)
-    }
-}
-
-impl From<SessionInfo> for WatchSession {
-    fn from(session: SessionInfo) -> Self {
-        Self::Exact(session)
-    }
-}
-
-/// Observe one exact pane in an existing session without size, input or clipboard authority.
+/// Observe a pane in the exact discovered runtime, permitting deliberate input after projection.
 ///
 /// The caller must supply a dedicated `mpsc::channel(1)` and acknowledge each scene
 /// after projection. While the consumer is backed up, the transport waits without
 /// a projection timeout, and native changes may coalesce. Only the last projected
 /// scene's active image generations may be omitted on the wire.
 /// The keys and runtime requirements match [`inspect_existing`](super::inspect_existing).
-/// Pass the catalog's [`SessionInfo`] for a discovered pane; a replacement is
-/// rejected before any native pane attach. An explicit name instead targets
-/// the session currently open under that name.
+/// Pass the catalog's [`SessionInfo`]; a replacement session is rejected before
+/// any native pane attach.
 ///
 /// A true stop signal, a dropped stop sender, a closed scene receiver or an
 /// abandoned projection receipt stops the watch. Once registered, the transport
 /// attempts a bounded clean detach. Dropping the future immediately shuts down
 /// its owned socket. A finished pane ends this watch; transport or pane faults
 /// are returned without reconnecting.
-pub async fn watch_existing(
-    config: &Config,
-    pin: &HostPin,
-    identity: &UserIdentity,
-    session: impl Into<WatchSession>,
-    pane_id: String,
-    stop: watch::Receiver<bool>,
-    scenes: mpsc::Sender<PaneScene>,
-) -> Result<()> {
-    watch_pane(
-        config,
-        pin,
-        identity,
-        session.into(),
-        pane_id,
-        stop,
-        scenes,
-        None,
-    )
-    .await
-}
-
-/// Observe a pane in the exact discovered runtime, permitting deliberate input after projection.
 ///
 /// The watch initially attaches without input or sizing authority. The sender's
 /// viewport updates independently opt into focused sizing; clipboard consent is
@@ -102,35 +57,11 @@ pub async fn watch_existing_with_input(
     config: &Config,
     pin: &HostPin,
     identity: &UserIdentity,
-    session: SessionInfo,
+    mut session: SessionInfo,
     pane_id: String,
     stop: watch::Receiver<bool>,
     scenes: mpsc::Sender<PaneScene>,
     commands: PaneInputReceiver,
-) -> Result<()> {
-    watch_pane(
-        config,
-        pin,
-        identity,
-        session.into(),
-        pane_id,
-        stop,
-        scenes,
-        Some(commands),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn watch_pane(
-    config: &Config,
-    pin: &HostPin,
-    identity: &UserIdentity,
-    mut session: WatchSession,
-    pane_id: String,
-    stop: watch::Receiver<bool>,
-    scenes: mpsc::Sender<PaneScene>,
-    commands: Option<PaneInputReceiver>,
 ) -> Result<()> {
     validate_identity(&pane_id, "pane ID")?;
     ensure!(
@@ -140,18 +71,13 @@ async fn watch_pane(
     if *stop.borrow() || stop.has_changed().is_err() || scenes.is_closed() {
         return Ok(());
     }
-    let (name, fence) = match &mut session {
-        WatchSession::Named(name) => (std::mem::take(name), None),
-        WatchSession::Exact(session) => (
-            std::mem::take(&mut session.name),
-            Some(SessionFence {
-                session_id: &session.session_id,
-                daemon_id: &session.daemon_id,
-                session_instance_id: Some(&session.session_instance_id),
-            }),
-        ),
+    let name = std::mem::take(&mut session.name);
+    let fence = SessionFence {
+        session_id: &session.session_id,
+        daemon_id: &session.daemon_id,
+        session_instance_id: Some(&session.session_instance_id),
     };
-    let prepared = prepare(config, pin, name, fence)?;
+    let prepared = prepare(config, pin, name, Some(fence))?;
     let scenes = &scenes;
     watch_registered(
         config,
@@ -274,11 +200,11 @@ async fn observe(
     client: &mut NativeClient<'_>,
     pane_id: &str,
     scenes: &mpsc::Sender<PaneScene>,
-    commands: Option<PaneInputReceiver>,
+    commands: PaneInputReceiver,
 ) -> Result<()> {
     let clipboard = commands
+        .clipboard
         .as_ref()
-        .and_then(|commands| commands.clipboard.as_ref())
         .map(|clipboard| clipboard.pending.clone());
     let attach = PaneRequest::Attach {
         spec: pane_view_spec(false, clipboard.is_some()),
@@ -299,9 +225,6 @@ async fn observe(
         .context("native attach omitted view ID")?
         .to_owned();
     drop(receipt);
-    let Some(commands) = commands else {
-        return poll_scenes(client, pane_id, &view_id, scenes, None, None).await;
-    };
     let running = commands.running.clone();
     let input_client = client.fork();
     let mut observing = std::pin::pin!(poll_scenes(
@@ -309,7 +232,7 @@ async fn observe(
         pane_id,
         &view_id,
         scenes,
-        Some(&running),
+        &running,
         clipboard.as_ref()
     ));
     tokio::select! {
@@ -327,7 +250,7 @@ async fn poll_scenes(
     pane_id: &str,
     view_id: &str,
     scenes: &mpsc::Sender<PaneScene>,
-    running: Option<&watch::Sender<bool>>,
+    running: &watch::Sender<bool>,
     clipboard: Option<&watch::Sender<Option<Arc<ClipboardPending>>>>,
 ) -> Result<()> {
     let mut poll = Operation::Pane {
@@ -376,10 +299,7 @@ async fn poll_scenes(
                 true
             });
         }
-        if published_running
-            && !cursor.running
-            && let Some(running) = running
-        {
+        if published_running && !cursor.running {
             running.send_replace(false);
             published_running = false;
         }
@@ -407,11 +327,7 @@ async fn poll_scenes(
             PaneLifecycle::Finished => return Ok(()),
             PaneLifecycle::Fault(error) => bail!("native pane fault: {error}"),
         }
-        if !published_running
-            && cursor.running
-            && cursor.frame != 0
-            && let Some(running) = running
-        {
+        if !published_running && cursor.running && cursor.frame != 0 {
             running.send_replace(true);
             published_running = true;
         }

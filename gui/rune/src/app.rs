@@ -5,7 +5,7 @@
 
 use crate::appearance::{self, GlassPreference, RANGES};
 use crate::back::{BackGesture, BackLayer, Shown};
-use crate::chat::{Chat, editor_selection, retire_editor};
+use crate::chat::{Chat, editor_selection, post_key, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
 use crate::model::{
@@ -36,7 +36,7 @@ pub enum Backend {
     Recorded(Vec<String>),
 }
 
-/// How long a toast stays up, as production's chat toast.
+/// How long a toast stays up.
 const TOAST_SECONDS: f64 = 2.4;
 
 /// Complete state of the Rune client.
@@ -239,7 +239,20 @@ impl AppState {
     /// Apply a backend result as [`Self::handle`] does, animating only what it opens or closes.
     pub(crate) fn receive(&mut self, event: Event, tx: &mut Tx) {
         let (before, jump) = (self.presence(), views::chat::jump_offer(self));
+        let older = match &event {
+            Event::History(read, Ok(_)) => {
+                (self.model.chat.as_ref()).and_then(|chat| chat.oldest_at_top(*read))
+            }
+            _ => None,
+        };
         self.handle(event);
+        if let Some(first) = older
+            && let Some(chat) = &self.model.chat
+            && chat.scroll.is_none()
+            && chat.oldest().is_some_and(|oldest| oldest < first)
+        {
+            tx.keep_on_screen(post_key(first));
+        }
         // Backend results apply instantly unless asked otherwise; pages, dialogs and toasts they
         // open or close still move as they do after a tap.
         if self.presence() != before {
@@ -650,7 +663,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.gesture.present(cx.is_reduced_motion());
     s.jump_hold.present();
     let insets = views::Insets::new([top, right, bottom, left], cx.window_size());
-    // Each page is a card over the one it came from (Slint `RouteCard`): a deeper page grows in
+    // Each page is a card over the one it came from: a deeper page grows in
     // over its parent, and Back recedes it to reveal the parent underneath. Deeper pages paint
     // above shallower ones, including while one of them is leaving.
     let back = s.navigated_back;

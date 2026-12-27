@@ -2968,11 +2968,13 @@ publish**. If dispatch alone fails after tagging, rerun the publish job or
 dispatch `cache.yml` on the existing tag. Do not move the tag.
 
 Only release tags build publishable assets or advance `unstable`. All three
-Nix/Cachix builds and packaged loader checks, the clean macOS installer test,
-and the signed ARM64 phone APK must succeed before either action. The macOS
+Nix/Cachix builds and packaged loader checks, the mobile and release script tests,
+the clean macOS installer test, and the signed ARM64 phone APK must succeed before
+either action. The macOS
 installer and signed APK are release assets; Android preview/debug builds are not.
 
-Ordinary PRs and pushes to `main` run Linux builds and Android preview checks.
+Ordinary PRs and pushes to `main` run Linux builds, the mobile and
+release script tests, and Android preview checks.
 GitHub marks the macOS build and installer check as skipped outside release tags.
 Superseded builds for the same PR or branch are cancelled. The generated release
 PR and its merge skip the duplicate package jobs; preparation validates the

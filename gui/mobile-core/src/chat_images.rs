@@ -317,8 +317,6 @@ pub struct Store<I> {
     total_bytes: usize,
     ready_count: usize,
     visit: i32,
-    /// Images changed since the last [`Store::take_updates`], for a front end that asked for them.
-    updates: Option<Vec<Key>>,
     in_flight: [Option<InFlight>; 2],
     paused: bool,
 }
@@ -334,7 +332,6 @@ impl<I> Default for Store<I> {
             total_bytes: 0,
             ready_count: 0,
             visit: 0,
-            updates: None,
             in_flight: [None, None],
             paused: false,
         }
@@ -352,14 +349,6 @@ impl<I> Drop for Store<I> {
 }
 
 impl<I: Clone> Store<I> {
-    /// A store that records changed images until [`Store::take_updates`] takes them. The front
-    /// end must take them regularly; one that reads [`Store::state`] uses the default store.
-    pub fn reporting() -> Self {
-        let mut store = Self::default();
-        store.updates = Some(Vec::new());
-        store
-    }
-
     /// What to show for an image.
     pub fn state(&self, key: &Key) -> ImageState<I> {
         let mut shown = ImageState {
@@ -432,28 +421,6 @@ impl<I: Clone> Store<I> {
         self.tick
     }
 
-    fn mark(&mut self, key: &Key) {
-        if let Some(updates) = &mut self.updates
-            && !updates.contains(key)
-        {
-            updates.push(key.clone());
-        }
-    }
-
-    /// Images whose state changed since the last call; none unless the store is
-    /// [reporting](Self::reporting).
-    pub fn take_updates(&mut self) -> Vec<(Key, ImageState<I>)> {
-        let updates = self.updates.as_mut().map(std::mem::take);
-        updates
-            .into_iter()
-            .flatten()
-            .map(|key| {
-                let state = self.state(&key);
-                (key, state)
-            })
-            .collect()
-    }
-
     fn remove_slot(&mut self, key: &Key) -> bool {
         let Some(slot) = self.slots.remove(key) else {
             return false;
@@ -475,7 +442,6 @@ impl<I: Clone> Store<I> {
             }
             State::Idle | State::Empty | State::Failed { .. } => {}
         }
-        self.mark(key);
         true
     }
 
@@ -502,7 +468,6 @@ impl<I: Clone> Store<I> {
             {
                 self.in_flight[lane] = None;
             }
-            self.mark(key);
         }
         changed
     }
@@ -638,7 +603,6 @@ impl<I: Clone> Store<I> {
                 last_used: tick,
             },
         );
-        self.mark(key);
         true
     }
 
@@ -668,7 +632,6 @@ impl<I: Clone> Store<I> {
             key: key.clone(),
             attempt,
         });
-        self.mark(key);
         Some(StartRequest {
             key: key.clone(),
             attempt,
@@ -756,7 +719,6 @@ impl<I: Clone> Store<I> {
             )
         {
             slot.state = State::Idle;
-            self.mark(key);
         }
     }
 
@@ -946,9 +908,6 @@ impl<I: Clone> Store<I> {
         self.total_bytes = 0;
         self.ready_count = 0;
         self.in_flight = [None, None];
-        if let Some(updates) = &mut self.updates {
-            updates.clear();
-        }
         self.visit = self.visit.wrapping_add(1);
         changed
     }
@@ -1042,7 +1001,6 @@ impl<I: Clone> Store<I> {
                     slot.last_used = tick;
                     slot.state = State::Ready { image, bytes };
                 }
-                self.mark(key);
             }
             Ok(None) => {
                 let tick = self.next_tick();
@@ -1050,7 +1008,6 @@ impl<I: Clone> Store<I> {
                     slot.last_used = tick;
                     slot.state = State::Empty;
                 }
-                self.mark(key);
             }
             Err(error) => {
                 let tick = self.next_tick();
@@ -1062,7 +1019,6 @@ impl<I: Clone> Store<I> {
                         permanent,
                     };
                 }
-                self.mark(key);
             }
         }
         self.enforce_slot_bound(key);
@@ -1619,36 +1575,14 @@ mod tests {
     }
 
     #[test]
-    fn a_store_without_a_consumer_records_no_updates_however_many_images_pass() {
+    fn a_store_stays_bounded_however_many_images_pass() {
         let mut store = Store::default();
         for index in 0..4 * MAX_CACHE_ENTRIES {
             let post = index.to_string();
             show(&mut store, &mut [], &post, 4);
             store.retain_posts(&HashSet::from([post]));
         }
-        assert!(store.take_updates().is_empty());
         assert!(store.slots.len() <= MAX_CACHE_ENTRIES);
         assert!(store.aspects.len() <= MAX_CACHE_ENTRIES);
-    }
-
-    #[test]
-    fn a_reporting_store_hands_over_each_change_once() {
-        let mut other = [Store::reporting()];
-        let evicted = show(&mut other[0], &mut [], "evicted", MAX_CACHE_BYTES);
-        let updates = other[0].take_updates();
-        assert_eq!(updates.len(), 1);
-        assert!(updates[0].0 == evicted && updates[0].1.available());
-        assert!(other[0].take_updates().is_empty());
-        other[0].retain();
-
-        // Making room for another store's image reports what it cost this one.
-        show(&mut Store::default(), &mut other, "shown", 4);
-        let updates = other[0].take_updates();
-        assert_eq!(updates.len(), 1);
-        assert!(updates[0].0 == evicted && !updates[0].1.available());
-
-        other[0].clear();
-        let again = show(&mut other[0], &mut [], "again", 4);
-        assert!(other[0].take_updates().iter().any(|(key, _)| *key == again));
     }
 }

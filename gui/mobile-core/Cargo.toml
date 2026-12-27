@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Presentation rules shared by the mobile front ends, without a UI toolkit."
+description = "Presentation rules of the mobile app, without a UI toolkit."
 
 [dependencies]
 anyhow = { version = "1", optional = true }
@@ -38,5 +38,5 @@ push = [
     "dep:tokio",
     "tokio/rt",
 ]
-# Durable preferences; the web preview has no file system.
+# Durable preferences.
 storage = ["dep:anyhow", "dep:serde", "dep:serde_json", "dep:tempfile"]

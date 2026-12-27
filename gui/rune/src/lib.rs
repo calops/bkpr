@@ -10,6 +10,8 @@ pub mod back;
 #[cfg(test)]
 mod blur_batch_tests;
 pub mod chat;
+#[cfg(test)]
+mod chat_tests;
 pub mod consent;
 pub mod demo;
 #[cfg(not(target_os = "android"))]

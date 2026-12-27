@@ -46,15 +46,13 @@ def crate_id(package):
     return f"{package['name']}-{package['version']}"
 
 
-def scan(manifest, target, features):
+def scan(manifest, target):
     """Run cargo-about for one root crate and return its JSON report."""
     with tempfile.TemporaryDirectory() as work:
         report = Path(work) / "about.json"
         command = ["cargo-about", "generate", "--offline", "--locked", "--fail", "--format", "json",
                    "--config", str(HERE / "about.toml"), "--manifest-path", str(manifest),
                    "--target", target, "--output-file", str(report)]
-        if features:
-            command += ["--features", " ".join(features)]
         subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
         return json.loads(report.read_text(encoding="utf-8"))
 
@@ -75,7 +73,7 @@ def bundled_files(root, selected):
                 yield relative
 
 
-def collect_crates(reports, supplements, accepted, repositories=()):
+def collect_crates(reports, supplements, repositories=()):
     """Merge reports into crate records and unique texts, failing on any missing text.
 
     A crate taken from one of the Git repositories has its license in a component entry.
@@ -126,10 +124,6 @@ def collect_crates(reports, supplements, accepted, repositories=()):
             missing.add(f"{crate}: review the source headers listed for another version")
         for name in headers:
             add(source_header(record["root"] / name), crate, name)
-        # cargo-about omits LicenseRef identifiers; REUSE packages carry their text.
-        record["selected"].update(
-            name for name in re.findall(r"LicenseRef-[\w.-]+", record["declared"])
-            if name in accepted and any((record["root"] / "LICENSES").glob(f"{name}.*")))
         if not record["selected"]:
             missing.add(f"{crate}: no license selected")
         for relative in bundled_files(record["root"], record["selected"]):
@@ -218,20 +212,18 @@ def main():
     parser.add_argument("--target", required=True, help="Rust target triple")
     parser.add_argument("--manifest", type=Path, action="append", required=True,
                         help="Cargo.toml of a shipped root crate; repeatable")
-    parser.add_argument("--features", action="append", default=[], help="repeatable")
     parser.add_argument("--root", action="append", default=[], metavar="NAME=DIRECTORY",
                         help="directory behind a NAME: prefix in components.toml; repeatable")
     parser.add_argument("destination", type=Path, help="new directory for the notices")
     args = parser.parse_args()
 
     supplements = tomllib.loads((HERE / "crates.toml").read_text(encoding="utf-8"))
-    accepted = tomllib.loads((HERE / "about.toml").read_text(encoding="utf-8"))["accepted"]
     roots = {name: Path(path) for name, _, path in (root.partition("=") for root in args.root)}
     args.destination.mkdir(parents=True)
-    reports = [scan(manifest, args.target, args.features) for manifest in args.manifest]
+    reports = [scan(manifest, args.target) for manifest in args.manifest]
     components = collect_components(args.output_name, roots, args.destination)
     repositories = [component["source"] for component in components]
-    crates, texts = collect_crates(reports, supplements, accepted, repositories)
+    crates, texts = collect_crates(reports, supplements, repositories)
     credit_components(crates, roots, [component for component in table.load().values()
                                       if args.output_name in component["outputs"]])
     notices = render(args.output_name, args.target, crates, components, texts)
@@ -241,7 +233,6 @@ def main():
     inventory = {
         "output": args.output_name,
         "target": args.target,
-        "features": sorted(args.features),
         "components": components,
         "crates": [{"name": record["name"], "version": record["version"],
                     "declared": record["declared"], "selected": sorted(record["selected"])}

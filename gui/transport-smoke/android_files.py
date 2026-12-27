@@ -179,6 +179,8 @@ def exercise(args, root, owned, proof):
     finally:
         with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
             proof["last_frame"] = lab.save("last-android", lab.screenshot()[0])
+        (args.out / "android.log").write_bytes(
+            lab.command("collect owned Android diagnostics", *lab.adb, "logcat", "-d", "-v", "threadtime", timeout=20))
 
 
 def main():

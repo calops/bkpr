@@ -1,4 +1,4 @@
-//! Workspace chat (`workspace-chat.slint`): the floating glass back button, breadcrumb and
+//! Workspace chat: the floating glass back button, breadcrumb and
 //! channel rail over the transcript, and the footer with the draft.
 
 pub mod post;
@@ -452,7 +452,7 @@ fn choose(s: &mut AppState, id: String) {
     s.connected_chat(|chat, generation| chat.choose(generation, &id));
 }
 
-/// A text button without a face of its own (Slint `ChannelTab`), `width` wide with
+/// A text button without a face of its own, `width` wide with
 /// `padding` at its sides.
 fn tab<M>(
     key: &str,
@@ -1049,7 +1049,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rail_slots_follow_the_production_shares() {
+    fn rail_slots_follow_their_shares() {
         let four = slots(1000.0, 3, true);
         let widths: Vec<i32> = four.iter().map(|(_, width)| width.round() as i32).collect();
         assert_eq!(widths, [235, 235, 380, 150]);

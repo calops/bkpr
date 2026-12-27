@@ -24,7 +24,7 @@ use std::{
     },
 };
 
-/// App-private file holding the saved hosts, shared with the Slint app it replaces.
+/// App-private file holding the saved hosts, as the Slint releases up to v0.23.0 stored them.
 const HOSTS: &str = "host-profile.json";
 
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();

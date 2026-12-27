@@ -1,5 +1,4 @@
-//! The session's workspaces: workspace cards and pane rows (`workspaces.slint`, the workspace
-//! layer of `foreground-catalog.slint`).
+//! The session's workspaces: workspace cards and pane rows.
 
 use super::{Insets, catalog_status, floating, pinned_back, scene, usage};
 use crate::app::{AppState, ScrollPlace};
@@ -91,7 +90,7 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
     page
 }
 
-/// Production's deterministic project accent: the hash of the common Git directory.
+/// The accent of a project, always the same one: the hash of the common Git directory.
 fn project_tint(common_dir: &std::path::Path, p: &Palette) -> Color {
     let mut hasher = DefaultHasher::new();
     common_dir.hash(&mut hasher);

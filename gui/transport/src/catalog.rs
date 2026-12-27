@@ -63,7 +63,7 @@ impl SessionEntry {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PaneCatalog {
     /// Full native identity, including the runtime instance. Retain this with a
-    /// selected pane ID when calling [`watch_existing`](super::watch_existing).
+    /// selected pane ID when calling [`watch_existing_with_input`](super::watch_existing_with_input).
     pub session: SessionInfo,
     /// Workspaces in registry order, including ones with no running panes.
     pub workspaces: Vec<WorkspaceEntry>,

@@ -1,4 +1,4 @@
-//! The production mobile icon set, embedded from `gui/ui/icons` and the client assets.
+//! The mobile icon set, embedded from `gui/rune/icons` and the client assets.
 //!
 //! The Codicons glyphs are CC BY 4.0 (Microsoft VS Code Codicons; each SVG keeps its source and
 //! licence in `<metadata>`); the hive mark is Material Design Icons (Apache-2.0), as recorded with
@@ -16,37 +16,35 @@ macro_rules! icons {
 }
 
 icons! {
-    ADD => "../../ui/icons/add.svg",
-    ARROW_LEFT => "../../ui/icons/arrow-left.svg",
-    CANCEL => "../../ui/icons/cancel.svg",
-    CLAUDE => "../../ui/icons/claude.svg",
-    COMMENT => "../../ui/icons/comment.svg",
-    COPY => "../../ui/icons/copy.svg",
-    DEVICES => "../../ui/icons/devices.svg",
-    EDIT => "../../ui/icons/edit.svg",
-    KEY => "../../ui/icons/key.svg",
-    LOCK => "../../ui/icons/lock.svg",
-    OFFLINE => "../../ui/icons/offline.svg",
-    OPENAI => "../../ui/icons/openai.svg",
-    OPENCODE_DARK => "../../ui/icons/opencode-dark.svg",
-    OPENCODE_LIGHT => "../../ui/icons/opencode-light.svg",
-    PI => "../../ui/icons/pi.svg",
-    RETRY => "../../ui/icons/retry.svg",
-    SERVER => "../../ui/icons/server.svg",
-    SETTINGS => "../../ui/icons/settings.svg",
-    TERMINAL => "../../ui/icons/terminal.svg",
-    TRASH => "../../ui/icons/trash.svg",
-    WARNING => "../../ui/icons/warning.svg",
+    ADD => "../icons/add.svg",
+    ARROW_LEFT => "../icons/arrow-left.svg",
+    CANCEL => "../icons/cancel.svg",
+    CLAUDE => "../icons/claude.svg",
+    COMMENT => "../icons/comment.svg",
+    COPY => "../icons/copy.svg",
+    DEVICES => "../icons/devices.svg",
+    EDIT => "../icons/edit.svg",
+    KEY => "../icons/key.svg",
+    LOCK => "../icons/lock.svg",
+    OFFLINE => "../icons/offline.svg",
+    OPENAI => "../icons/openai.svg",
+    OPENCODE_DARK => "../icons/opencode-dark.svg",
+    OPENCODE_LIGHT => "../icons/opencode-light.svg",
+    PI => "../icons/pi.svg",
+    RETRY => "../icons/retry.svg",
+    SERVER => "../icons/server.svg",
+    SETTINGS => "../icons/settings.svg",
+    TERMINAL => "../icons/terminal.svg",
+    TRASH => "../icons/trash.svg",
+    WARNING => "../icons/warning.svg",
     HIVE => "../../../crates/bkpr-client/assets/hive.svg",
 }
 
 /// The Bkpr bee, also the mark of harnesses without one of their own.
 pub static BEE: Icon = Icon::svg("BEE", include_str!(concat!(env!("OUT_DIR"), "/bee.svg")));
 
-/// Stroked paths drawn inline by the Slint components (`AttachmentGlyph`, the composer's send
-/// arrow and the chat disclosure chevron), with stroke widths in units of the 24-unit view box:
-/// Slint strokes in points whatever the glyph's size, and fits the view box inside that stroke, so
-/// an 18-point glyph stroked 2 points wide is drawn at 16 here.
+/// Stroked paths (attachment glyphs, the composer's send arrow and the chat disclosure chevron),
+/// with stroke widths in units of the 24-unit view box.
 macro_rules! stroked {
     ($($name:ident: $doc:literal, $width:literal => $path:literal),* $(,)?) => {
         $(

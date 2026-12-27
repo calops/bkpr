@@ -9,8 +9,8 @@ Run from the checkout as a non-root Linux user inside `nix develop .#mobile-rune
 
 The fixture reuses gui/transport-smoke: a private bkprd with its own HOME/XDG, a
 pinned Ed25519 host key, a client file key, a forced-command allowlist (`bkpr list`
-and `bkpr __remote-helper --stdio` only) and owned-process cleanup. Unlike the Slint
-harness, connections are admitted concurrently, because the client keeps a channel
+and `bkpr __remote-helper --stdio` only) and owned-process cleanup. Unlike in
+`run.py`, connections are admitted concurrently, because the client keeps a channel
 watch open while it posts. The client runs headlessly (`--drive`), tapping its own
 views; captures and the client's receipt land in --out with acceptance.json.
 """
@@ -58,6 +58,7 @@ from run import (  # noqa: E402
     unprivileged_native,
 )
 from runtime import digest, write_json  # noqa: E402
+from usage_agent import UsageAgent, report  # noqa: E402
 
 MARKER = "RUNE FIXTURE PANE READY"
 INPUT = "typed through rune"
@@ -198,15 +199,59 @@ def select_readable(sock, timeout):
     return select.select([sock], [], [], timeout)[0]
 
 
-class Lifecycle:
+class Steps:
+    """Changes to the fixture that the client asks for by name while it runs."""
+
+    def __init__(self, steps):
+        self.steps = steps
+
+    def supervise(self, process, log):
+        """Perform the steps the client asks for until it exits."""
+        for line in process.stdout:
+            log.write(line)
+            step = line.decode().strip()
+            if step in self.steps:
+                self.steps[step]()
+                self.performed(step)
+                process.stdin.write(b"done\n")
+                process.stdin.flush()
+
+    def performed(self, step):
+        pass
+
+
+class Usage(Steps):
+    """Report made-up usage as an agent of the session, change it, and end that agent."""
+
+    BEFORE, AFTER = "28% used", "61% used"
+    OTHERS = {"Five hour", "Weekly", "12000 tokens used · 50000 tokens limit", "Overage",
+              "2 credits used · -2 credits remaining · 0 credits limit", "Limited by provider"}
+
+    def __init__(self, agent):
+        super().__init__({"update-usage": lambda: agent.publish(report(2, 0.61)), "end-agent": agent.leave})
+        agent.publish(report(1, 0.28))
+
+    def verify(self, client, session, logs):
+        require(client["session"]["session_id"] == session["session_id"], "client opened a different session")
+        for shown, present, absent in ((client["before"], self.BEFORE, self.AFTER),
+                                       (client["after"], self.AFTER, self.BEFORE)):
+            missing = {present, *self.OTHERS} - set(shown)
+            require(not missing, f"the quota details lack {missing}: {shown}")
+            require(absent not in shown, f"the quota details still show {absent}")
+            require(not any("example.test" in text for text in shown), "the only account's label is shown")
+        require(client["withdrawn"], "the ended agent's usage is still shown")
+
+
+class Lifecycle(Steps):
     """Restart and stop the fixture session and change the SSH host key when the client asks to."""
 
     def __init__(self, admission, ssh_root, receipt, stop, reopen):
         self.admission, self.ssh_root, self.receipt = admission, ssh_root, receipt
         self.stop, self.reopen = stop, reopen
         self.connections = {}
-        self.steps = {"reopen-session": self.reopen_session, "stop-session": stop,
-                      "replace-host-key": self.replace_host_key, "retired": lambda: None, "settled": lambda: None}
+        super().__init__({"reopen-session": self.reopen_session, "stop-session": stop,
+                          "replace-host-key": self.replace_host_key, "retired": lambda: None,
+                          "settled": lambda: None})
 
     def reopen_session(self):
         self.stop()
@@ -223,16 +268,8 @@ class Lifecycle:
         require(server != self.admission.sshd, "unexpected fixture sshd command")
         self.admission.sshd = server
 
-    def supervise(self, process, log):
-        """Perform the steps the client asks for until it exits."""
-        for line in process.stdout:
-            log.write(line)
-            step = line.decode().strip()
-            if step in self.steps:
-                self.steps[step]()
-                self.connections[step] = len(self.admission.connections)
-                process.stdin.write(b"done\n")
-                process.stdin.flush()
+    def performed(self, step):
+        self.connections[step] = len(self.admission.connections)
 
     def verify(self, client, session, logs):
         reopened, seen = self.receipt["reopened"], self.connections
@@ -253,7 +290,8 @@ class Lifecycle:
                 "the client authenticated to a server with another host key")
 
 
-def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False, lifecycle=False):
+def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False, lifecycle=False,
+        usage=False):
     cwd = Path(owned.env["HOME"])
     receipt["versions"] = pair_versions(owned, bkpr, bkprd, cwd)
     receipt["binaries"] = {exe.name: {"sha256": digest(exe)} for exe in (bkpr, bkprd, client)}
@@ -311,6 +349,10 @@ def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False,
                                           cwd=cwd, stdin=subprocess.DEVNULL),
                     lambda: request(owned, bkpr, family, host, "session_open", name=SESSION,
                                     defaults=defaults, initial=None)["session"])
+            elif usage:
+                argv.append("--usage")
+                changes = Usage(UsageAgent(owned, tools, bkpr, family, endpoint, created["workspace_id"],
+                                           defaults, root / "usage"))
             pipe = subprocess.PIPE if changes else None
             started = time.monotonic()
             with (out / "client.out").open("wb") as stdout, (out / "client.err").open("wb") as stderr:
@@ -408,11 +450,13 @@ def main() -> None:
                        help="add the host through the app's Add host form instead of --config/--pin")
     flows.add_argument("--lifecycle", action="store_true",
                        help="follow the session through a restart, a stop and a changed SSH host key instead")
+    flows.add_argument("--usage", action="store_true",
+                       help="show the made-up usage of a made-up agent, a change to it and its end instead")
     args = parser.parse_args()
     if sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid():
         parser.error("requires the current unprivileged Linux user")
     os.umask(0o077)
-    tools = {name: unprivileged_native(name) for name in ("ssh-keygen", "unshare", "setpriv")}
+    tools = {name: unprivileged_native(name) for name in ("sh", "ssh-keygen", "unshare", "setpriv")}
     tools["sshd"] = unprivileged_native(args.sshd)
     tools["python"] = unprivileged_native(sys.executable)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -428,7 +472,8 @@ def main() -> None:
             client = freeze(args.client, bin_dir / "bkpr-rune")
             owned = OwnedProcesses(private_env(root / "s"), root)
             try:
-                run(owned, tools, bkpr, bkprd, client, root, out, receipt, args.setup_flow, args.lifecycle)
+                run(owned, tools, bkpr, bkprd, client, root, out, receipt, args.setup_flow, args.lifecycle,
+                    args.usage)
             finally:
                 previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
                 try:

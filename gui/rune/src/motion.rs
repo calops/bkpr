@@ -1,19 +1,17 @@
-//! Presence transitions transcribed from the production Slint animations (`route-card.slint`,
-//! `consent-dialog.slint`, `workspace-chat.slint`, `composer.slint`).
+//! Presence transitions of pages, dialogs, menus, toasts and draft chips.
 //!
-//! Durations and the easing are [`theme::FEEDBACK`] / [`theme::NAVIGATION`] with Slint's
-//! `Theme.curve`. Rune applies the platform's Reduce Motion to every presence track (travel
+//! Durations and the easing are [`theme::FEEDBACK`] / [`theme::NAVIGATION`] with
+//! [`theme::CURVE`]. Rune applies the platform's Reduce Motion to every presence track (travel
 //! lands at once and only a short crossfade remains), so callers never branch on it.
 
 use crate::theme;
 use rune::{Color, Curve, Easing, Edge, Effect, El, Spring, StepPosition, Transition, Vec2};
 
-/// Fraction of a route reveal over which the incoming page becomes opaque (Slint
-/// `opacity: min(1, openness / 0.42)`), so the page underneath shows early.
+/// Fraction of a route reveal over which the incoming page becomes opaque, so the page underneath shows early.
 const ROUTE_OPACITY: f32 = 0.42;
-/// How far a receded route sits to the side (Slint `min(24px, width * 0.035)` on a phone).
+/// How far a receded route sits to the side.
 const ROUTE_SHIFT: f32 = 14.0;
-/// Scale of a receded route (Slint `1 - 0.1 * recession`).
+/// Scale of a receded route.
 const ROUTE_SCALE: f32 = 0.9;
 /// Corner radius of a receded route.
 const ROUTE_RADIUS: f32 = 22.0;
@@ -33,7 +31,7 @@ fn receded() -> Effect {
 }
 
 /// A page entering by navigation, or leaving by Back: it grows from a receded card over the
-/// page underneath (Slint `RouteCard`).
+/// page underneath.
 pub fn route() -> Transition {
     Transition {
         insertion: receded(),
@@ -80,7 +78,7 @@ impl Travel {
 }
 
 /// The rest of [`theme::NAVIGATION`] for a surface already `progress` of the way to closing, so a
-/// committed gesture neither restarts the curve nor outlasts it (Slint `settle-back`).
+/// committed gesture neither restarts the curve nor outlasts it.
 pub fn finish(progress: f32) -> Curve {
     if progress <= 0.0 {
         return theme::NAVIGATION;
@@ -117,7 +115,7 @@ pub fn finish(progress: f32) -> Curve {
     )
 }
 
-/// The way back for a surface let go at `progress` (Slint `settle-back`).
+/// The way back for a surface let go at `progress`.
 fn give_back(progress: f32) -> Curve {
     let seconds = theme::NAVIGATION_SECONDS * progress.clamp(0.0, 1.0);
     Curve::tween(seconds.max(0.08), theme::CURVE)
@@ -134,7 +132,7 @@ pub fn follows(surface: El, travel: Travel) -> El {
     }
 }
 
-/// How far a page held at `progress` has receded (Slint `RouteCard.recession`).
+/// How far a page held at `progress` has receded.
 fn recession(progress: f32) -> f32 {
     progress * (1.0 + 0.75 * (1.0 - progress))
 }
@@ -214,8 +212,8 @@ pub fn route_back(paper: Option<Color>, leaving: Curve) -> El {
         }))
 }
 
-/// A parent page reappearing under a page that recedes on Back: whole at once, as Slint keeps it
-/// laid out underneath. The page needs `El::mount_whole` too, or its contents fade in by default.
+/// A parent page reappearing under a page that recedes on Back: whole at once, as if it
+/// had stayed there. The page needs `El::mount_whole` too, or its contents fade in by default.
 pub fn route_underneath() -> Transition {
     Transition::none()
 }
@@ -226,24 +224,23 @@ pub fn route_covered() -> Transition {
     Transition::identity().fade_last(0.001)
 }
 
-/// Rise `dy` points while fading in, and sink back while fading out (Slint toasts and dialog
+/// Rise `dy` points while fading in, and sink back while fading out (toasts and dialog
 /// panels).
 pub fn rise(dy: f32) -> Transition {
     Transition::offset(0.0, dy).combined(Transition::opacity())
 }
 
-/// A plain fade (Slint `presence` and `opacity` animations).
+/// A plain fade.
 pub fn fade() -> Transition {
     Transition::opacity()
 }
 
-/// A menu dropping open from its top edge while fading in (Slint channel menu height and
-/// opacity on `menu-progress`).
+/// A menu dropping open from its top edge while fading in.
 pub fn drop_down() -> Transition {
     Transition::reveal(Edge::Top).combined(Transition::opacity())
 }
 
-/// `element` enters and leaves on `transition` at Slint's navigation pace.
+/// `element` enters and leaves on `transition` at [`theme::NAVIGATION`]'s pace.
 pub fn navigation(element: El, transition: Transition) -> El {
     element
         .transition(transition)
@@ -285,7 +282,7 @@ pub fn around_carried(surface: El, transition: Transition, travel: Travel) -> El
         .transition_motion(theme::NAVIGATION, travel.leaving())
 }
 
-/// `element` enters and leaves on `transition` at Slint's feedback pace.
+/// `element` enters and leaves on `transition` at [`theme::FEEDBACK`]'s pace.
 pub fn feedback(element: El, transition: Transition) -> El {
     element
         .transition(transition)

@@ -1,4 +1,4 @@
-"""Touch and inspect the foreground NativeActivity on the owned API 35 emulator."""
+"""Touch and inspect the Bkpr app on an owned emulator."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import time
 from typing import TYPE_CHECKING
 
 from runtime import digest
-from watch import anchored_scene, label_control, label_matches, ocr_rows
+from labels import label_control, ocr_rows
 
 if TYPE_CHECKING:
     from PIL.Image import Image
@@ -140,9 +140,8 @@ def fixture_scripts() -> dict:
 
 
 class AndroidLab:
-    def __init__(self, adb: Path, aapt2: Path, ocr: Path, port: int, env: dict[str, str],
-                 output: Path, grid: dict[str, int], receipt: dict, *, serial: str, local: bool,
-                 keyboard: str | None, terminal_only: bool, avd: str = AVD):
+    def __init__(self, adb: Path, ocr: Path, port: int, env: dict[str, str], output: Path, *,
+                 serial: str, avd: str = AVD):
         try:
             from PIL import Image, ImageOps
         except ImportError as error:
@@ -153,16 +152,11 @@ class AndroidLab:
         self.adb_server = (adb, "-H", "127.0.0.1", "-P", str(port))
         self.serial = serial
         self.avd = avd
-        self.local = local
-        self.aapt2 = aapt2
-        self.expected_keyboard = keyboard
-        self.terminal_only = terminal_only
+        self.expected_keyboard = None
         self.ocr = ocr
         self.env = env
         self.output = output
-        self.grid = grid
-        self.geometry = None
-        self.receipt = receipt
+        self.receipt = {}
 
     def command(self, label: str, *argv, data: bytes | None = None, timeout: float = 10) -> bytes:
         result = subprocess.run(argv, env=self.env, input=data,
@@ -178,12 +172,6 @@ class AndroidLab:
 
     def verify_emulator(self) -> None:
         self.adb, identity = select_emulator(self.command, self.adb_server, self.serial, self.avd)
-        if self.local:
-            packages = self.shell("check pristine local AVD", "pm", "list", "packages", "-u", "--user", 0)
-            if identity["sdk"] != "35" or any(pkg in packages.splitlines() for pkg in (
-                    "package:dev.bkpr.preview", f"package:{PACKAGE}",
-            )):
-                raise RuntimeError("Local fixture requires a pristine API 35 bkpr-ci AVD")
         configuration = self.shell("read Android keyboard configuration", "am", "get-config")
         match = re.search(r"(?m)^config: ([^\n]+)$", configuration)
         if match is None:
@@ -201,56 +189,12 @@ class AndroidLab:
         self.receipt.update(keyboard=mode, android_configuration=match[1])
         self.receipt.update(identity)
 
-    def check_apk(self, apk: Path) -> None:
-        permissions = self.command("inspect APK permissions", self.aapt2, "dump", "permissions", apk).decode()
-        expected = ["android.permission.INTERNET", "android.permission.POST_NOTIFICATIONS", "android.permission.WAKE_LOCK"]
-        requested = sorted(line.strip() for line in permissions.splitlines() if line.strip().startswith("uses-permission"))
-        badging = self.command("inspect APK identity", self.aapt2, "dump", "badging", apk).decode().splitlines()
-        if (requested != [f"uses-permission: name='{name}'" for name in expected]
-                or not badging or not badging[0].startswith(f"package: name='{PACKAGE}' ")
-                or "application-debuggable" not in badging
-                or not any(line.startswith(f"launchable-activity: name='{ACTIVITY_CLASS}'")
-                           for line in badging)):
-            raise RuntimeError("APK must be the debuggable foreground NativeActivity with the exact push permission set")
-        self.receipt["apk"] = {"package": PACKAGE, "sha256": digest(apk), "permissions": expected}
-
     def installed(self) -> bool:
         packages = self.shell("check package presence", "pm", "list", "packages", "-u", "--user", 0, PACKAGE)
         return f"package:{PACKAGE}" in packages.splitlines()
 
     def device_key(self) -> bytes | None:
         return read_device_public_key(self.shell)
-
-    @contextmanager
-    def installed_fixture(self, apk: Path):
-        self.verify_emulator()
-        self.check_apk(apk)
-        if self.installed():
-            raise RuntimeError("Refusing to overwrite an existing foreground package")
-        failure = None
-        try:
-            report = self.command("install foreground APK", *self.adb, "install", apk, timeout=60)
-            if b"Success" not in report.splitlines() or not self.installed():
-                raise RuntimeError("Foreground package was not installed")
-            yield
-        except BaseException as error:
-            failure = error
-            try:
-                self.receipt["failure_screen"] = self.save("last-android", self.screenshot()[0])
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as capture_error:
-                self.receipt["failure_capture_error"] = str(capture_error)
-            raise
-        finally:
-            try:
-                if self.installed():
-                    result = self.command("uninstall owned package", *self.adb, "uninstall", PACKAGE, timeout=30)
-                    if b"Success" not in result.splitlines() or self.installed():
-                        raise RuntimeError("Foreground package and staged private data were not removed")
-                self.receipt["device_cleanup"] = {"package_absent": True}
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as cleanup_error:
-                self.receipt["device_cleanup"] = {"error": str(cleanup_error)}
-                if failure is None:
-                    raise
 
     def launch(self) -> None:
         output = self.shell("launch foreground activity", "am", "start", "-W", "-a", "android.intent.action.MAIN",
@@ -363,45 +307,6 @@ class AndroidLab:
                 record.write_text("".join(lines))
         return held_once(key_events(lines, key), key, seconds)
 
-    def type_hardware(self, text: str) -> None:
-        if not self.hardware_keyboard or not re.fullmatch(r"[a-z \n]+", text):
-            raise RuntimeError("Physical keystrokes require a hardware fixture and supported input")
-        # A single long console command can overrun qwerty2's kernel event queue.
-        for char in text:
-            if self.focused_activity() != ACTIVITY:
-                raise RuntimeError("Refusing to send physical keystrokes outside the foreground fixture")
-            response = self.command("send real emulator keyboard event", *self.adb_server, "-s", self.serial,
-                                    "emu", "event", "text", rf"\x{ord(char):02x}").decode().splitlines()
-            if response != ["OK"]:
-                raise RuntimeError("Emulator did not accept the physical keystroke")
-
-    def type_ime(self, frame: dict, text: str, scale: float, *, hold_ms: int = 0) -> None:
-        ime = self.shell("identify the fixture keyboard", "settings", "get", "secure", "default_input_method")
-        if ime != "com.android.inputmethod.latin/.LatinIME" or not self.keyboard_visible():
-            raise RuntimeError(f"Expected the API 35 fixture Latin keyboard, got {ime!r}")
-        if not re.fullmatch(r"[A-Za-z ]+", text):
-            raise ValueError("The fixture only types letters and spaces")
-        _, y, _, height = frame["control"]["text_bounds"]
-        width = frame["size"][0]
-        center = y + height / 2
-        top_row = round(center + 111 * scale)
-        q_x = round(width / 20)
-        half = round(10 * scale)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            _, screen, _ = self.screenshot()
-            glyph = screen.crop((q_x - half, top_row - half, q_x + half, top_row + half)).convert("L")
-            if sum(glyph.histogram()[:128]) > half:
-                break
-        else:
-            raise TimeoutError("The real LatinIME keys did not settle beneath the composer")
-        rows = (("qwertyuiop", 0.5, 111), ("asdfghjkl", 1, 174), ("zxcvbnm", 2, 236), (" ", 5, 298))
-        for char in text.casefold():
-            keys, offset, row_y = next(row for row in rows if char in row[0])
-            self.tap({"label": f"soft keyboard {char!r}",
-                      "tap": (round((keys.index(char) + offset) * width / 10),
-                              round(center + row_y * scale))}, hold_ms=hold_ms)
-
     def swipe(self, label: str, start: tuple[int, int], end: tuple[int, int]) -> int:
         if self.focused_activity() != ACTIVITY:
             raise RuntimeError("Refusing to swipe an unfocused foreground fixture")
@@ -431,26 +336,6 @@ class AndroidLab:
         return ocr_rows(self.command("read screen text", self.ocr, "stdin", "stdout", "-l", "eng",
                                      "--psm", "6" if form else "11", "tsv", data=image.getvalue()))
 
-    def button(self, screen: Image, label: str, *, row: bool, bottom: bool | None, beside=None) -> dict | None:
-        left = 0 if row else screen.width // 2
-        if bottom is None:
-            bottom = not row
-        top = screen.height * 3 // 4 if bottom else 0
-        words = self.words(screen.crop((left, top, screen.width, screen.height)), form=beside is not None)
-        return label_control(words, label, left, top, beside=beside)
-
-    def ime_composer(self, screen: Image, label: str) -> dict | None:
-        output = self.shell("read keyboard inset", "dumpsys", "window", "displays")
-        ime = re.search(r"InsetsSource id=\S+ type=ime frame=\[0,(\d+)\]\[\d+,\d+\][^\n]* visible=true\b", output)
-        if ime is None or int(ime[1]) == 0:
-            return None
-        scale = self.display_scale()
-        # Skip the insertion cursor when it can obscure the start of the placeholder.
-        left = round((64 if label == "into pane" else 20) * scale)
-        top, bottom = int(ime[1]) - round(60 * scale), int(ime[1]) - round(22 * scale)
-        words = self.words(screen.crop((left, top, screen.width * 4 // 5, bottom)), form=True)
-        return label_control(words, label, left, top)
-
     def display_scale(self) -> float:
         density = self.shell("read fixture display density", "wm", "density")
         values = re.findall(r"(?m)^(?:Physical|Override) density: (\d+)$", density)
@@ -458,133 +343,42 @@ class AndroidLab:
             raise RuntimeError("Android did not report a display density")
         return int(values[-1]) / 160
 
-    def tap_chat_jump(self, composer: dict, scale: float) -> dict:
-        _, top, _, height = composer["text_bounds"]
-        x = round(composer["size"][0] - 34 * scale)
-        y = round(top + height / 2 - 58 * scale)
-        half = round(10 * scale)
-        crop = (x - half, y - half, x + half, y + half)
-        with self.image.open(self.output / composer["png"]) as screenshot:
-            glyph = screenshot.crop(crop).convert("L")
-        background = glyph.getpixel((0, 0))
-        ink = glyph.point(lambda sample: 255 if abs(sample - background) >= 70 else 0)
-        bounds = ink.getbbox()
-        if bounds is None or min(bounds[2] - bounds[0], bounds[3] - bounds[1]) < 8 * scale:
-            raise RuntimeError(f"No rendered jump arrow above the composer in {composer['png']}: {crop}")
-        return {"glyph_crop": crop, "ink_bounds": bounds,
-                "tap_monotonic_ns": self.tap({"label": "Jump to latest message", "tap": (x, y)})}
-
-    def tap_composer_action(self, draft: dict, scale: float, *, label: str) -> int:
-        _, y, _, height = draft["control"]["text_bounds"]
-        return self.tap({"label": label, "tap": (
-            round(draft["size"][0] - 40 * scale), round(y + height / 2),
-        )})
-
-    def require_single_line(self, frame: dict, text: str) -> None:
-        with self.image.open(self.output / frame["png"]) as screen:
-            matches = label_matches(self.words(screen), text)
-        if len(matches) != 1:
-            raise RuntimeError(f"{frame['png']} did not render exactly one copy of {text!r}")
-
     def screen_text(self, screen: Image) -> str:
         words = " ".join(row["text"] for row in self.words(screen))
         return normalized_text(words)
 
-    def terminal(self, screen: Image, stage: str) -> dict | None:
-        from PIL import ImageChops
-        from watch import ANCHOR_ROWS, COLORS
-
-        if self.geometry is None:
-            return anchored_scene(screen.tobytes(), *screen.size, self.grid, stage)
-        grid = self.geometry()
-        if grid is None:
-            return None
-        self.grid = grid
-        masks = [channel.point([255 if value == target else 0 for value in range(256)])
-                 for channel, target in zip(screen.split(), COLORS["anchor"])]
-        bounds = ImageChops.multiply(ImageChops.multiply(masks[0], masks[1]), masks[2]).getbbox()
-        if bounds is None:
-            return None
-        left, top, _, _ = bounds
-        top -= ANCHOR_ROWS.start * grid["cell_height"]
-        width, height = grid["cols"] * grid["cell_width"], grid["rows"] * grid["cell_height"]
-        if left < 0 or top < 0 or left + width > screen.width or top + height > screen.height:
-            return None
-        cropped = screen.crop((left, top, left + width, top + height))
-        result = anchored_scene(cropped.tobytes(), width, height, grid, stage)
-        if result is None:
-            return None
-        result["grid_origin_y"] += top
-        result["grid_bottom_y"] += top
-        for sample in result["crops"] + result["graphics"]:
-            sample["window_crop"][0] += left
-            sample["window_crop"][1] += top
-        return result
-
-    def capture(self, label: str, button: str | None, deadline: float, stage: str | None = None,
-                *, message: str | None = None, absent: tuple[str, ...] = (), present: tuple[str, ...] = (),
-                row: bool = False, bottom: bool | None = None, beside=None, text_left: int | None = None,
-                text_above: int | None = None, ime_composer: bool = False) -> dict:
-        # Wrapped text can split a word across rows without inserting a hyphen.
-        expected = normalized_text(message).replace(" ", "") if message is not None else None
-        required_text = tuple(map(normalized_text, present))
-        excluded_text = tuple(map(normalized_text, absent))
+    def capture(self, label: str, button: str, deadline: float, *, bottom: bool = False, beside=None) -> dict:
+        """Save the first screenshot that shows `button`, and return where it is."""
         last_png = None
         while time.monotonic() < deadline:
             if self.focused_activity() == ACTIVITY:
-                png, screen, sampled_at = self.screenshot()
-                last_png = png
-                if screen.width >= screen.height:
-                    raise RuntimeError("Expected the fixture emulator in portrait orientation")
-                scene = self.terminal(screen, stage) if stage else {}
-                offline = stage is None and not any(self.terminal(screen, active) for active in ("before", "after"))
-                control = None
-                if scene is not None and (stage or offline) and (
-                        button is None or (
-                            (control := self.ime_composer(screen, button) if ime_composer
-                             else self.button(screen, button, row=row, bottom=bottom, beside=beside))
-                            and (text_left is None or control["text_bounds"][0] == text_left)
-                            and (text_above is None or control["text_bounds"][1] < text_above))):
-                    text = self.screen_text(screen) if message or absent or present else ""
-                    if ((expected is None or expected in text.replace(" ", ""))
-                            and all(required in text for required in required_text)
-                            and all(excluded not in text for excluded in excluded_text)):
-                        evidence = {}
-                        if message is not None:
-                            evidence["visible_text"] = message
-                        if present:
-                            evidence["required_text"] = present
-                        if absent:
-                            evidence["excluded_text"] = absent
-                        return {**self.save(label, png), "size": list(screen.size), "control": control,
-                                "sampled_monotonic_ns": sampled_at, **scene, **evidence}
+                last_png, screen, _ = self.screenshot()
+                top = screen.height * 3 // 4 if bottom else 0
+                words = self.words(screen.crop((0, top, *screen.size)), form=beside is not None)
+                if control := label_control(words, button, 0, top, beside=beside):
+                    self.save(label, last_png)
+                    return control
             time.sleep(max(0, min(0.1, deadline - time.monotonic())))
         if last_png is not None:
             self.save(f"{label}-last", last_png)
-        detail = message or stage or "no live scene"
-        raise TimeoutError(f"No foreground screenshot for {label} with {button} and {detail}")
+        raise TimeoutError(f"No foreground screenshot for {label} with {button}")
 
-    def edit_host(self, config: dict, pin: str | None, *, replace: bool, label: str | None = None):
-        prefix = label or ("android-replace" if replace else "android-add")
-        def find(label, text, **kwargs):
-            return self.capture(prefix + "-" + label, text, time.monotonic() + 30, row=True, **kwargs)["control"]
+    def add_host(self, config: dict, pin: str | None, *, label: str):
+        def find(name, text, **kwargs):
+            return self.capture(f"{label}-{name}", text, time.monotonic() + 30, **kwargs)
         def key(*args):
             if self.focused_activity() != ACTIVITY:
                 raise RuntimeError("Host editor lost focus")
             self.shell("enter fixture field", "input", *args)
-        self.tap(find("open", "Edit" if replace else "Add remote", bottom=not replace))
-        def field(id, label):
-            control = find(id, label)
+        self.tap(find("open", "Add remote", bottom=True))
+        def field(name, text):
+            control = find(name, text)
             control["tap"][1] += round(28 * self.display_scale())
             self.tap(control)
 
         def enter(value):
-            if replace:
-                key("keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
             if value:
                 key("text", shlex.quote(value))
-            elif replace:
-                key("keyevent", "KEYCODE_DEL")
             key("keyevent", "KEYCODE_ENTER")
 
         field("form", "Address")
@@ -595,14 +389,12 @@ class AndroidLab:
             field("binary", "Remote Bkpr binary path")
             enter(config.get("remote_bkpr_bin", ""))
             if pin:
-                if replace:
-                    key("keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
                 algorithm, encoded = pin.split(" ")
                 key("text", algorithm)
                 key("keyevent", "KEYCODE_SPACE")
                 key("text", encoded)
                 key("keyevent", "KEYCODE_MOVE_HOME")
-                self.save(prefix + "-public-pin", self.screenshot()[0])
+                self.save(f"{label}-public-pin", self.screenshot()[0])
                 key("keyevent", "KEYCODE_ENTER")
             else:
                 enter("")
@@ -611,6 +403,4 @@ class AndroidLab:
         else:
             if self.settled_keyboard():
                 self.key("BACK")
-            self.tap(find("save", "Replace profile…" if replace else "Save profile"))
-        if replace:
-            self.tap(find("confirm", "Replace", beside="Keep editing"))
+            self.tap(find("save", "Save profile"))

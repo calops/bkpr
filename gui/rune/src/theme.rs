@@ -1,12 +1,12 @@
-//! The production mobile palette and metrics, transcribed from `gui/ui/components/theme.slint`.
+//! The mobile palette, metrics and pace.
 //!
-//! Slint mixes colours in gamma-encoded sRGB (`a.mix(b, f)` is `f·a + (1 − f)·b`), so derived
-//! tokens are computed the same way here rather than with Rune's linear-light `Color::mix`.
+//! Derived tokens are mixed in gamma-encoded sRGB (`f·a + (1 − f)·b`), not with Rune's
+//! linear-light `Color::mix`.
 
 use crate::appearance::{self, GlassPreference, RANGES, TINT_CAP};
 use rune::{BackdropBlur, Color, Curve, Easing, Shadow, Spring};
 
-/// Every colour token of the Slint `Palette` global for one appearance.
+/// Every colour token of one appearance.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     /// Whether this is the dark appearance.
@@ -60,7 +60,7 @@ const fn rgb(hex: u32) -> Rgb {
     [(hex >> 16) as u8, (hex >> 8) as u8, hex as u8]
 }
 
-/// Slint's `a.mix(b, f)`: `f` of `a` and `1 − f` of `b`, per gamma-encoded channel.
+/// `f` of `a` and `1 − f` of `b`, per gamma-encoded channel.
 fn mix(a: Rgb, b: Rgb, f: f32) -> Rgb {
     let channel = |x: u8, y: u8| (f32::from(x) * f + f32::from(y) * (1.0 - f)).round() as u8;
     [
@@ -128,7 +128,7 @@ impl Palette {
         Some(BackdropBlur::new(self.appearance.blur))
     }
 
-    /// Glass tint opacity over the blur (Slint: 68 % dark, 73 % light), scaled by the user's
+    /// Glass tint opacity over the blur (68 % dark, 73 % light), scaled by the user's
     /// tint percentage.
     pub fn glass_tint(&self) -> f32 {
         self.tint_at(self.appearance.tint_percent)
@@ -143,7 +143,7 @@ impl Palette {
         if self.dark { self.accent } else { self.info }
     }
 
-    /// `tint` over a blurred backdrop (Slint `Theme.glass-face`): translucent, or the opaque tint
+    /// `tint` over a blurred backdrop: translucent, or the opaque tint
     /// itself when glass is off.
     pub fn glass_face(&self, tint: Color) -> Color {
         if self.glass_on() {
@@ -176,8 +176,8 @@ impl Palette {
         }
     }
 
-    /// Drop shadow around a floating surface. As in Slint, the translucent face casts it, so it
-    /// is as much weaker as the face is transparent. A solid face casts that of the default tint.
+    /// Drop shadow around a floating surface. The translucent face casts it, so it is
+    /// as much weaker as the face is transparent. A solid face casts that of the default tint.
     pub fn glass_shadow(&self) -> Shadow {
         let tint = if self.glass_on() {
             self.glass_tint()
@@ -203,12 +203,12 @@ impl Palette {
         u32::from_be_bytes([0, r, g, b])
     }
 
-    /// Ink mixed over the canvas at `strength`, opaque (Slint `ink.mix(canvas, strength)`).
+    /// Ink mixed over the canvas at `strength`, opaque.
     pub fn ink_over_canvas(&self, strength: f32) -> Color {
         color(mix(self.rims.0, self.rims.2, strength))
     }
 
-    /// Face and rim of inline code, as Slint's `StyledText` draws its capsule.
+    /// Face and rim of inline code.
     pub fn code_chip(&self) -> (Color, Color) {
         let gray = |level: u32| Color::srgb(level * 0x01_01_01);
         let rim = if self.dark {
@@ -268,12 +268,12 @@ const RIM_OPACITY: f32 = 0.20;
 /// Side margin of dialogs and other surfaces floating over a page.
 pub const DIALOG_MARGIN: f32 = 14.0;
 
-/// Page gutter for a content area `width` points wide (Slint `root.gutter`).
+/// Page gutter for a content area `width` points wide.
 pub fn gutter(width: f32) -> f32 {
     if width < 345.0 { 14.0 } else { 18.0 }
 }
 
-/// Slint `Theme.curve`: the easing of every production animation.
+/// The easing of every animation.
 pub const CURVE: Easing = Easing::cubic(
     CURVE_POINTS[0][0],
     CURVE_POINTS[0][1],
@@ -282,9 +282,9 @@ pub const CURVE: Easing = Easing::cubic(
 );
 /// The inner control points of [`CURVE`].
 pub const CURVE_POINTS: [[f32; 2]; 2] = [[0.22, 0.80], [0.18, 1.0]];
-/// Slint `Theme.feedback` (240 ms): controls, presence and reveals inside a page.
+/// 240 ms: controls, presence and reveals inside a page.
 pub const FEEDBACK: Curve = Curve::tween(0.24, CURVE);
-/// Slint `Theme.navigation` (300 ms): pages, dialogs, menus and card reveals.
+/// 300 ms: pages, dialogs, menus and card reveals.
 pub const NAVIGATION: Curve = Curve::tween(NAVIGATION_SECONDS, CURVE);
 /// Length of [`NAVIGATION`].
 pub const NAVIGATION_SECONDS: f32 = 0.30;
@@ -292,7 +292,7 @@ pub const NAVIGATION_SECONDS: f32 = 0.30;
 /// `Theme.feedback`, without overshoot.
 pub const FEEDBACK_SPRING: Spring = Spring::new(0.24, 0.0);
 
-/// Terminal ANSI-16 palette (`Palette.terminal-ansi` in `theme.slint`) as packed sRGB.
+/// Terminal ANSI-16 palette as packed sRGB.
 pub fn ansi16(dark: bool) -> [u32; 16] {
     if dark {
         [
@@ -312,7 +312,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixes_follow_slint_semantics() {
+    fn mixes_are_gamma_encoded() {
         assert_eq!(mix(rgb(0xffffff), rgb(0x000000), 0.25), [64, 64, 64]);
         assert_eq!(mix(rgb(0x444444), rgb(0xfafafa), 1.0), rgb(0x444444));
     }

@@ -73,7 +73,7 @@ fn a_long_word_in_the_draft_wraps_and_keeps_its_caret_in_view() {
     assert!(offset(&stepper, "composer-text") > 100.0);
 }
 
-/// As in Slint: a column is at most 252 points wide, and a short one no wider than its text.
+/// A column is at most 252 points wide, and a short one no wider than its text.
 #[test]
 fn a_long_word_in_a_table_breaks_within_its_column() {
     for (word, code) in [("x".repeat(320), ""), ("x".repeat(320), "`")] {

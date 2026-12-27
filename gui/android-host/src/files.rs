@@ -298,11 +298,11 @@ impl AttachmentExportObserver for Files {
     }
 
     fn progress(&self, transfer: u64, copied: u64, total: u64) {
-        let percent = if total == 0 {
-            -1
-        } else {
-            (copied.min(total).saturating_mul(100) / total) as i32
-        };
+        let percent = copied
+            .min(total)
+            .saturating_mul(100)
+            .checked_div(total)
+            .map_or(-1, |percent| percent as i32);
         let now = Instant::now();
         {
             let Ok(mut progress) = self.progress.lock() else {

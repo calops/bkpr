@@ -1,5 +1,4 @@
-//! One live pane: terminal header, terminal well, input status and composer (the `live-pane`
-//! route of `mobile.slint`, `terminal-keys.slint`).
+//! One live pane: terminal header, terminal well, input status and composer.
 
 use crate::app::AppState;
 use crate::back::BackLayer;
@@ -30,7 +29,7 @@ const KEPT_GAP: f32 = 6.0;
 
 /// Rim and padding between the well's edge and the terminal grid.
 const WELL_PADDING: f32 = 5.0;
-/// Width of the breadcrumb's "›" on Android, on the whole points Slint measures one-line text in.
+/// Width of the breadcrumb's "›" on Android, rounded up to whole points.
 const SEPARATOR_WIDTH: f32 = 5.0;
 
 /// Key of the terminal, which takes focus while a hardware keyboard types into it.
@@ -321,8 +320,7 @@ pub fn breadcrumb(session: &str, workspace: &str, pane: Option<&str>, p: &Palett
         )
 }
 
-/// Map a hardware key, or the `repeat` of a held one, to pane input exactly as production's
-/// `TerminalKeys` does.
+/// Map a hardware key, or the `repeat` of a held one, to pane input.
 pub fn key_input(event: &KeyEvent, repeat: bool) -> Option<PaneInput> {
     let mods = event.mods;
     let ctrl = mods.ctrl || (mods.cmd && !cfg!(target_os = "macos"));
@@ -628,7 +626,7 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
             move |s: &mut AppState| s.lines.editor_mut(id),
         )
         .on_submit(move |s: &mut AppState, tx: &mut Tx| {
-            // A held Return submits once, as in Slint.
+            // A held Return submits once.
             if !tx.key_repeat() {
                 submit_line(s, id);
             }
@@ -692,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn hardware_keys_follow_production_codes() {
+    fn hardware_keys_send_terminal_codes() {
         let none = Mods::default();
         assert!(matches!(
             key_input(&event(Key::Text("a".into()), none), false),

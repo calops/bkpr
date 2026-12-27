@@ -16,11 +16,9 @@ import zipfile
 
 import table
 
-# Panic locations keep the registry or Nix vendor directory of each crate. build-apk.sh
-# compiles patched Slint crates from NAME-VERSION-SHA256 directories instead.
+# Panic locations keep the registry or Nix vendor directory of each crate.
 CRATE_PATH = re.compile(
     rb"(?:registry/src/[^/\0]{1,80}|cargo-vendor-dir)/([A-Za-z0-9_-]+-\d+\.\d+\.\d+[A-Za-z0-9.+-]*)/")
-PATCHED_PATH = re.compile(rb"/([A-Za-z0-9_-]+-\d+\.\d+\.\d+[A-Za-z0-9.+]*)-[0-9a-f]{64}/")
 NOTICES = "THIRD-PARTY-NOTICES.txt"
 
 
@@ -62,8 +60,7 @@ def problems(notices, binaries, output, target, components):
             if key not in present and any(name.encode() in data
                                           for name in component.get("symbols", [])):
                 yield f"{binary.name} contains {key}, which has no notice"
-        linked = {match.decode() for pattern in (CRATE_PATH, PATCHED_PATH)
-                  for match in pattern.findall(data)}
+        linked = {match.decode() for match in CRATE_PATH.findall(data)}
         if not linked:
             yield f"{binary.name} has no crate paths to compare"
         for crate in sorted(linked - listed):

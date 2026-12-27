@@ -1,7 +1,7 @@
 //! One workspace's chat: the shared reader, drafts and image store of `bkpr_mobile_core`, and
 //! the transport commands their transitions need.
 //!
-//! What to read, retain, retry or refuse is decided by the shared state the Slint app uses too;
+//! What to read, retain, retry or refuse is decided by the shared state in `bkpr-mobile-core`;
 //! this module only turns it into [`Command`]s and takes their [`Event`]s back.
 
 use crate::markdown::Rich;
@@ -432,7 +432,7 @@ impl Chat {
     /// Replace the reader, preserving the remote's drafts and their exact pending post receipt.
     pub(crate) fn reset(&mut self, place: Place) {
         self.cancel_post();
-        self.composer.cancel_uploading(None, false);
+        self.composer.cancel_uploading(None);
         let composer = std::mem::take(&mut self.composer);
         let post = self.post.take();
         *self = Self {
@@ -621,6 +621,19 @@ impl Chat {
     /// The watch of the open channel, or zero while there is none. Every watch has its own.
     pub fn watching(&self) -> u64 {
         self.watch_generation
+    }
+
+    /// The oldest shown post.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        self.rows().next().map(|row| row.sequence)
+    }
+
+    /// The oldest shown post if `read` is the awaited read of older ones and the reader is at the
+    /// very top, the one place where the view's scroll anchor does not hold.
+    pub(crate) fn oldest_at_top(&self, read: u64) -> Option<u64> {
+        let older = matches!(self.reading, Some((HistoryBound::Before(_), _)));
+        let at_top = !self.position.follows && self.position.offset <= 0.5;
+        (older && read == self.history_request && at_top).then(|| self.oldest())?
     }
 
     /// The history read in flight, or zero while there is none.
@@ -820,8 +833,7 @@ impl Chat {
         else {
             return;
         };
-        self.composer.request_removal(target, key);
-        if let Some((cancel, _)) = self.composer.apply_removals(target, &mut selection) {
+        if let Some(cancel) = self.composer.remove(target, key, &mut selection) {
             self.dismiss();
             self.restore_text(Some(selection));
             if let Some(id) = cancel {
@@ -1103,7 +1115,7 @@ impl Chat {
         self.waiting = None;
         self.upload = None;
         let selected = writable_target(&self.place.session, self.reader.selected.as_ref());
-        if self.composer.cancel_uploading(selected, false).is_some() {
+        if self.composer.cancel_uploading(selected).is_some() {
             self.restore_text(None);
         }
     }
