@@ -298,6 +298,8 @@ struct State {
     push: Option<oneshot::Sender<()>>,
     clipboard_busy: Arc<AtomicBool>,
     staging_busy: Arc<AtomicBool>,
+    /// Whether chat widgets can run here, for the agents of every watched session.
+    widgets: watch::Sender<bool>,
 }
 
 impl State {
@@ -408,10 +410,13 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
             }
             Command::FindWidgetPrograms => {
                 let cache = services.cache.join("widget-gpu");
+                let report = state.widgets.clone();
                 tokio::task::spawn_local(async move {
                     let support =
                         blocking(move || Ok(bkpr_widget_client::probe(Some(cache)))).await;
-                    sink(Event::WidgetPrograms(support.unwrap_or(Support::Missing)));
+                    let support = support.unwrap_or(Support::Missing);
+                    report.send_replace(matches!(support, Support::Ready(_)));
+                    sink(Event::WidgetPrograms(support));
                 });
             }
             Command::CreateKey => {
@@ -1442,6 +1447,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
             );
             let (updates, mut received) = mpsc::channel::<Vec<RoleApproval>>(1);
             let session_id = session.session_id.clone();
+            let widgets = state.widgets.subscribe();
             tokio::task::spawn_local(async move {
                 let Endpoint {
                     config,
@@ -1450,7 +1456,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 } = &*endpoint;
                 // Approval watches end with their session; nothing reconnects them implicitly.
                 let watched = watch_role_approvals(
-                    config, pin, identity, &session, stopped, updates, decided,
+                    config, pin, identity, &session, stopped, updates, decided, widgets,
                 );
                 let forward = async {
                     while let Some(approvals) = received.recv().await {
