@@ -501,7 +501,7 @@ impl Plan {
 }
 
 // Renderer resources are scoped by attachment and pane, not by each observer.
-fn next_generation() -> Result<u64> {
+pub(crate) fn next_generation() -> Result<u64> {
     static GENERATION: AtomicU64 = AtomicU64::new(1);
     GENERATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {

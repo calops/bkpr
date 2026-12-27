@@ -1,0 +1,77 @@
+// Solids to turn with the pointer. The script projects them itself, so any computer can draw it.
+const ui = require("@rune/ui");
+const c = (hex) => ui.hex(hex);
+
+const G = (1 + Math.sqrt(5)) / 2, S = [-1, 1];
+const cube = S.flatMap((x) => S.flatMap((y) => S.map((z) => [x, y, z])));
+const cyclic = (a, b) => S.flatMap((s) => S.flatMap((t) => [[0, s * a, t * b], [s * a, t * b, 0], [t * b, 0, s * a]]));
+const SOLIDS = {
+  Tetrahedron: [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]],
+  Cube: cube,
+  Octahedron: S.flatMap((s) => [[s, 0, 0], [0, s, 0], [0, 0, s]]),
+  Dodecahedron: cube.concat(cyclic(1 / G, G)),
+  Icosahedron: cyclic(1, G),
+};
+const sub = (a, b) => a.map((v, i) => v - b[i]), dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = (a) => a.map((v) => v / Math.hypot(...a));
+
+// Every plane through three corners with all others behind it holds a face.
+function build(raw) {
+  const points = raw.map(unit), faces = new Map();
+  for (let i = 0; i < points.length; i++) for (let j = 0; j < i; j++) for (let k = 0; k < j; k++) {
+    let n = cross(sub(points[j], points[i]), sub(points[k], points[i]));
+    n = unit(dot(n, points[i]) < 0 ? n.map((v) => -v) : n);
+    const far = dot(n, points[i]), on = points.map((_, m) => m).filter((m) => Math.abs(dot(n, points[m]) - far) < 1e-6);
+    if (points.some((p) => dot(n, p) > far + 1e-6)) continue;
+    const right = unit(sub(points[on[0]], n.map((v) => v * far))), up = cross(n, right);
+    const angle = (m) => Math.atan2(dot(points[m], up), dot(points[m], right));
+    faces.set(on.join(), { n, corners: on.sort((a, b) => angle(a) - angle(b)) });
+  }
+  const list = [...faces.values()];
+  return { points, faces: list, edges: list.reduce((sum, f) => sum + f.corners.length, 0) / 2 };
+}
+const made = {};
+let name = "Dodecahedron", a = 0.6, b = -0.45, held = null, spin = true, clear = false;
+setInterval(() => { if (spin && !held) a += 0.012; }, 16);
+
+const W = 330, H = 236;
+function turn([x, y, z]) {
+  const [ca, sa, cb, sb] = [Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b)], x1 = x * ca + z * sa, z1 = z * ca - x * sa;
+  return [x1, y * cb - z1 * sb, y * sb + z1 * cb];
+}
+const put = ([x, y, z]) => { const scale = 104 * 4 / (4 - z); return `${(W / 2 + x * scale).toFixed(2)} ${(H / 2 - y * scale).toFixed(2)}`; };
+const LIGHT = unit([-0.5, 0.8, 0.9]);
+
+module.exports = { render() {
+  const solid = made[name] || (made[name] = build(SOLIDS[name]));
+  const points = solid.points.map(turn), items = [];
+  const faces = solid.faces.map((f) => {
+    const n = turn(f.n), at = points[f.corners[0]];
+    return { d: "M" + f.corners.map((i) => put(points[i])).join("L") + "Z", front: dot(n, sub([0, 0, 4], at)) > 0, light: Math.max(0, dot(n, LIGHT)) };
+  });
+  // The solid is convex: its far faces first, then its near ones, is always the right order.
+  if (clear) for (const f of faces) if (!f.front) items.push({ d: f.d, stroke: "#475569", width: 1.5, join: "round" });
+  const shade = (light) => "#" + [60, 80, 190].map((v, i) => Math.round(v + ([150, 160, 60][i]) * light).toString(16).padStart(2, "0")).join("");
+  for (const f of faces) if (f.front) items.push({ d: f.d, fill: shade(f.light) + (clear ? "66" : ""), stroke: "#e0e7ff", width: 1.5 });
+  const button = (label, on, press) => ui.row({ key: label, w: "full", h: 27, px: 12, radius: 8, align: "center", role: "button", label, fill: c(on ? "#4f46e5" : "#1e293b"), onPress: press },
+    [ui.text(label, { size: 12, weight: "medium", color: c("#f1f5f9") })]);
+  const fact = (label, value) => ui.row({ key: label, gap: 5 }, [ui.text(String(value), { size: 13, weight: "semibold", color: c("#f8fafc") }), ui.text(label, { size: 13, color: c("#94a3b8") })]);
+  return ui.col({ w: "full", pad: 16, gap: 10, radius: 14, fill: c("#0b1120") }, [
+    ui.row({ w: "full", gap: 18 }, [
+      ui.box({ key: "stage", w: W, h: H, clip: 12, radius: 12, fill: c("#111a2e"), cursor: "grab", label: "Turn the solid",
+        onDrag(e) {
+          if (held && e.phase !== "down") { a += (e.x - held[0]) * 0.012; b = Math.max(-1.5, Math.min(1.5, b + (e.y - held[1]) * 0.012)); }
+          held = e.phase === "up" ? null : [e.x, e.y];
+        } }, [ui.draw({ w: W, h: H, items })]),
+      ui.col({ grow: 1, w: 10, gap: 5 }, [
+        ...Object.keys(SOLIDS).map((other) => button(other, other === name, () => { name = other; })),
+        ui.box({ h: 6 }),
+        button(clear ? "Solid faces" : "See through", false, () => { clear = !clear; }),
+        button(spin ? "Pause" : "Turn", false, () => { spin = !spin; }),
+      ]),
+    ]),
+    ui.row({ w: "full", gap: 16 }, [fact("corners", solid.points.length), fact("edges", solid.edges), fact("faces", solid.faces.length), ui.spacer(),
+      ui.text("Drag to turn", { size: 12, color: c("#64748b") })]),
+  ]);
+} };

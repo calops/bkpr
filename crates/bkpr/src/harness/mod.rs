@@ -315,6 +315,7 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
                 .and_then(|value| HarnessKind::from_command(&value))
                 .filter(|kind| kind.is_managed())
                 .context("invalid MCP harness")?;
+            let mut widgets = None;
             let capture_file = match arguments.next() {
                 None => None,
                 Some(flag) if flag == "--capture-file" => Some(
@@ -322,6 +323,16 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
                         .next()
                         .context("--capture-file needs a private credential file")?,
                 ),
+                // Only Pi's launcher tells its agent before the MCP starts.
+                Some(flag) if flag == "--widgets" && kind == HarnessKind::Pi => {
+                    widgets = Some(
+                        arguments
+                            .next()
+                            .and_then(|value| value.to_str()?.parse().ok())
+                            .context("--widgets needs true or false")?,
+                    );
+                    None
+                }
                 Some(_) => bail!("unexpected MCP argument"),
             };
             if arguments.next().is_some() {
@@ -333,7 +344,7 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
             if kind == HarnessKind::Agy {
                 agy::mcp()
             } else {
-                agent::mcp(kind)
+                agent::mcp(kind, widgets)
             }
         }
         _ => bail!("unknown internal capture command"),
@@ -860,6 +871,19 @@ pub(crate) fn terminate(code: i32) -> ! {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn only_pi_accepts_a_widget_answer_from_its_launcher() {
+        let error = |harness: &str, answer: &str| {
+            let arguments = ["mcp", "--harness", harness, "--widgets", answer];
+            let error = capture_command(arguments.map(OsString::from).to_vec());
+            format!("{:#}", error.unwrap_err())
+        };
+        for harness in ["claude", "codex", "omp", "opencode", "agy"] {
+            assert_eq!(error(harness, "true"), "unexpected MCP argument");
+        }
+        assert_eq!(error("pi", "maybe"), "--widgets needs true or false");
+    }
 
     fn executable(path: &Path, text: &str) {
         fs::write(path, text).unwrap();

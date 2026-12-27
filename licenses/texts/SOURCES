@@ -15,6 +15,10 @@ objc2-LICENSE-MIT.txt https://raw.githubusercontent.com/madsmtm/objc2/ee9a7ada21
 objc2-LICENSE.md https://raw.githubusercontent.com/madsmtm/objc2/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md
 objc2-historical-LICENSE.txt https://raw.githubusercontent.com/madsmtm/objc2/757cd841d0293341dbefd9b99d7548dec244ffde/LICENSE.txt (the grant of the original author, removed upstream by cfb199226661ec6e4939fcd7cd7531b3c5453076)
 opencode-LICENSE https://raw.githubusercontent.com/anomalyco/opencode/2c1ecf7ecb26da7f02de8993a211f57bd636bb97/LICENSE
+oxc-LICENSE https://raw.githubusercontent.com/oxc-project/oxc/d9483516f84068f867e0a3949ac0ec53ef82aa63/LICENSE
+oxc-THIRD-PARTY-LICENSE https://raw.githubusercontent.com/oxc-project/oxc/d9483516f84068f867e0a3949ac0ec53ef82aa63/THIRD-PARTY-LICENSE
+rune-LICENSE https://raw.githubusercontent.com/anomalyco/rune/5de132dcdcbfde5220b676dc88312c1f6c92bc75/LICENSE (PsychoScript 8e22e3f360341c831c7483b6fa3589da310fd180 has the same file)
+rune-THIRD_PARTY_NOTICES.md https://raw.githubusercontent.com/anomalyco/rune/5de132dcdcbfde5220b676dc88312c1f6c92bc75/THIRD_PARTY_NOTICES.md
 russh-LICENSE.txt https://raw.githubusercontent.com/warp-tech/russh/4977b1afba8802137ac93f3e2c8bf916c35f437c/LICENSE.txt
 rust-skia-LICENSE https://raw.githubusercontent.com/rust-skia/rust-skia/30669978c3f39a73e8a7ac74eead8d414eb1891d/LICENSE
 sec1_decode-MIT.txt Written for Bkpr: neither the crate nor its repository has a license file. Cargo.toml declares Apache-2.0 OR MIT; MIT is selected.

@@ -990,6 +990,12 @@ fn every_operation_and_optional_presence_roundtrips() {
     assert_request(Operation::ClientActivate {
         detach_others: true,
         agent_socket: None,
+        widgets: false,
+    });
+    assert_request(Operation::ClientActivate {
+        detach_others: false,
+        agent_socket: None,
+        widgets: true,
     });
     assert_request(Operation::ClientDetach);
     assert_request(Operation::Inspect);
@@ -1161,6 +1167,7 @@ fn every_operation_and_optional_presence_roundtrips() {
     assert_request(Operation::ClientActivate {
         detach_others: true,
         agent_socket: Some("/tmp/native".into()),
+        widgets: false,
     });
     assert_request(Operation::ClientDetach);
     assert_request(Operation::Inspect);
@@ -2429,6 +2436,7 @@ fn non_utf8_spawn_recovery_and_agent_socket_paths_are_raw_and_lossless() {
     assert_request(Operation::ClientActivate {
         detach_others: false,
         agent_socket: Some(path.clone()),
+        widgets: false,
     });
     assert_request(Operation::PaneResume {
         pane_id: "pane".into(),

@@ -106,6 +106,10 @@ fn committed_after_cancel(harness: &str) -> Result<()> {
     } else {
         &identity
     };
+    if harness == "agy" {
+        // Asks whether a client can show widgets.
+        exchange(&server, Payload::Control(identity.clone()))?;
+    }
     exchange(&server, Payload::Control(initial.clone()))?;
     send(
         &mut mcp,

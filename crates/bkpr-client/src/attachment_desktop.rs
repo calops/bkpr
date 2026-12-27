@@ -73,7 +73,7 @@ pub(super) fn run(
                     .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty())),
                 "No client desktop display is available; save a copy or run Bkpr from a desktop terminal"
             );
-            let cache = cache_root();
+            let cache = cache_root().map(|path| path.join("attachments"));
             let target = client.open_path(channel, descriptor, cache.as_deref(), cancel)?;
             let opener = desktop_opener(target.plain_text())?;
             dispatch(opener, &target, endpoint, cancel)?;
@@ -103,7 +103,8 @@ fn finish_download(
     }
 }
 
-fn cache_root() -> Option<PathBuf> {
+/// Bkpr's own directory for data that can be deleted at any time.
+pub(super) fn cache_root() -> Option<PathBuf> {
     env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -113,7 +114,7 @@ fn cache_root() -> Option<PathBuf> {
                 .filter(|path| path.is_absolute())
                 .map(|path| path.join(".cache"))
         })
-        .map(|path| path.join("bkpr/attachments"))
+        .map(|path| path.join("bkpr"))
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<()> {

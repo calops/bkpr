@@ -1359,6 +1359,7 @@ async fn with_registration<T>(
                     &Operation::ClientActivate {
                         detach_others: false,
                         agent_socket: None,
+                        widgets: false,
                     },
                     MAX_ACK,
                 )

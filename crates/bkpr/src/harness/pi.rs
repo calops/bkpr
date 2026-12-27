@@ -121,9 +121,9 @@ fn interactive_arguments(arguments: &[OsString]) -> bool {
     true
 }
 
-fn write_guide(directory: &Path) -> Result<PathBuf> {
+fn write_guide(directory: &Path, widgets: bool) -> Result<PathBuf> {
     let guide = directory.join("bkpr-instructions.md");
-    assets::write_private(&guide, agent::managed_instructions().as_bytes())?;
+    assets::write_private(&guide, agent::managed_instructions(widgets).as_bytes())?;
     Ok(guide)
 }
 
@@ -166,8 +166,11 @@ pub(super) fn launch(executable: PathBuf, arguments: Vec<OsString>) -> Result<i3
         }
         Some(extension)
     };
-    assets::write_credentials(&capture, &directory.join("capture.json"))?;
-    let guide = write_guide(directory)?;
+    // Pi leaves MCP instructions out of its prompt, so the guide carries the widget hint. Its MCP
+    // starts later and must serve the same answer.
+    let widgets = agent::widgets_offered(&capture);
+    assets::write_launch(&capture, Some(widgets), &directory.join("capture.json"))?;
+    let guide = write_guide(directory, widgets)?;
     let mut command = Command::new(executable);
     scrub(&mut command);
     command.env("BKPR_INTEGRATION_FILE", directory.join("capture.json"));
@@ -184,7 +187,7 @@ mod tests {
     #[test]
     fn managed_guide_reaches_native_arguments_and_carries_context() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let guide = write_guide(directory.path())?;
+        let guide = write_guide(directory.path(), false)?;
         let extension = directory.path().join("extension.ts");
         let mut command = Command::new("pi");
         append_managed_arguments(
@@ -224,9 +227,15 @@ mod tests {
             .unwrap();
         assert_eq!(supplied, guide);
         let text = std::fs::read_to_string(&supplied)?;
-        assert_eq!(text, agent::managed_instructions());
+        assert_eq!(text, agent::managed_instructions(false));
         assert_eq!(text.matches(agent::CONTEXT_PREAMBLE).count(), 1);
         assert!(text.contains(agent::INSTRUCTIONS));
+        assert!(!text.contains("bkpr://widgets/guide"));
+
+        let capable = tempfile::tempdir()?;
+        let capable = std::fs::read_to_string(write_guide(capable.path(), true)?)?;
+        let hint = capable.strip_prefix(&text).unwrap();
+        assert_eq!(hint.matches("bkpr://widgets/guide").count(), 1);
         Ok(())
     }
 

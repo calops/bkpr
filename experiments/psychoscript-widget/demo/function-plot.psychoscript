@@ -1,0 +1,94 @@
+// Function plotter: pick a curve, drag its parameters, drag on the plot to read a point and its slope.
+const ui = require("@rune/ui");
+const c = (hex) => ui.hex(hex);
+
+const W = 520, H = 208, XS = 26, YS = 26; // points, and points per unit
+const trim = (v, digits = 2) => (Math.abs(v) < 0.005 ? "0" : String(+v.toFixed(digits))).replace("-", "−");
+const times = (v, tail) => (v === 1 ? "" : v === -1 ? "−" : trim(v)) + tail;
+const plus = (v, tail) => (v === 0 ? "" : (v < 0 ? " − " : " + ") + (tail && Math.abs(v) === 1 ? "" : trim(Math.abs(v))) + tail);
+
+const CURVES = [
+  { name: "Wave", text: (a, b, k) => `y = ${trim(a)} · sin(${times(b, "x")}${plus(k, "")})`,
+    at: (x, a, b, k) => a * Math.sin(b * x + k), start: [2, 1, 0],
+    says: (a, b) => b === 0 ? "With b at 0 nothing repeats: the line is flat." : `Height ${trim(Math.abs(a))}. It repeats every ${trim(2 * Math.PI / Math.abs(b))}.`,
+    names: ["a · height", "b · speed", "c · shift"] },
+  { name: "Parabola", text: (a, b, k) => `y = ${times(a, "x²")}${plus(b, "x")}${plus(k, "")}`,
+    at: (x, a, b, k) => a * x * x + b * x + k, start: [0.5, -1, -2],
+    says(a, b, k) {
+      if (a === 0) return "With a at 0 it is a straight line.";
+      const d = b * b - 4 * a * k;
+      const root = (sign) => (-b + sign * Math.sqrt(d)) / (2 * a);
+      if (d < 0) return "It never crosses the x axis.";
+      if (d === 0) return `It touches the x axis at ${trim(-b / (2 * a))}.`;
+      return `It crosses the x axis at ${[root(-1), root(1)].sort((p, q) => p - q).map((v) => trim(v)).join(" and ")}.`;
+    },
+    names: ["a · width", "b · slant", "c · lift"] },
+  { name: "Bell", text: (a, b, k) => `y = ${trim(a)} · e^(−(x${plus(-k, "")})² / ${trim(2 * b * b)})`,
+    at: (x, a, b, k) => b === 0 ? (x === k ? a : 0) : a * Math.exp(-((x - k) ** 2) / (2 * b * b)), start: [3, 1.5, 0],
+    says: (a, b, k) => `The peak is at x = ${trim(k)}. About 68% of the area is within ${trim(Math.abs(b))} of it.`,
+    names: ["a · peak", "b · spread", "c · centre"] },
+];
+let curve = 0, params = CURVES[0].start.slice(), point = 1.6;
+
+function slider(i) {
+  const [min, max] = [-4, 4], part = ((params[i] - min) / (max - min)) * 100;
+  return ui.col({ key: "p" + i, grow: 1, w: 10, gap: 2 }, [
+    ui.row({ w: "full" }, [
+      ui.text(CURVES[curve].names[i], { size: 12, color: c("#a1a1aa") }), ui.spacer(),
+      ui.text(trim(params[i]), { size: 13, weight: "semibold", tabular: true, color: c("#fafafa") }),
+    ]),
+    ui.box({ key: "track", w: "full", h: 22, role: "slider", label: CURVES[curve].names[i], cursor: "pointer",
+      onDrag(e) { params[i] = Math.round((min + e.fx * (max - min)) * 10) / 10; } }, [
+      ui.box({ pin: { left: 0, right: 0, top: 9, bottom: 9 }, radius: 2, fill: c("#3f3f46") }),
+      ui.row({ pin: { left: 0, right: 0, top: 0, bottom: 0 }, align: "center" }, [
+        ui.box({ w: part + "%", h: 4, radius: 2, fill: c("#a78bfa"), shrink: true }),
+        ui.box({ w: 14, h: 14, ml: part > 50 ? -14 : -4, radius: 7, shrink: false, fill: c("#fafafa") }),
+      ]),
+    ]),
+  ]);
+}
+
+function plot(f) {
+  const px = (x) => W / 2 + x * XS, py = (y) => Math.max(-2000, Math.min(2000, H / 2 - y * YS));
+  let grid = "", curve = "M";
+  for (let x = 0; x <= W; x += XS) grid += `M${x} 0V${H}`;
+  for (let y = 0; y <= H; y += YS) grid += `M0 ${y}H${W}`;
+  for (let x = 0; x <= W; x += 2) curve += `${x} ${py(f((x - W / 2) / XS)).toFixed(2)} `;
+  const y = py(f(point)), slope = (f(point + 1e-4) - f(point - 1e-4)) / 2e-4;
+  // The tangent, 60 points to each side.
+  const reach = 60 / Math.hypot(1, slope), dx = reach, dy = -slope * reach;
+  const labels = [-8, -4, 4, 8].map((x) => ui.text(trim(x), { key: "x" + x, pin: { left: px(x) + 3, top: H / 2 + 2 }, size: 10, color: c("#71717a") }))
+    .concat([-2, 2].map((v) => ui.text(trim(v), { key: "y" + v, pin: { left: W / 2 + 4, top: py(v) + 1 }, size: 10, color: c("#71717a") })));
+  return ui.box({ key: "plot", w: W, h: H, clip: 8, radius: 8, fill: c("#18181b"), cursor: "crosshair", label: "Plot",
+    onDrag(e) { point = Math.round((e.x - W / 2) / XS * 20) / 20; point = Math.max(-10, Math.min(10, point)); } }, [
+    ui.draw({ w: W, h: H, items: [
+      { d: grid, stroke: "#27272a", width: 1 },
+      { d: `M0 ${H / 2}H${W}M${W / 2} 0V${H}`, stroke: "#71717a", width: 1 },
+      { d: `${curve}L${W} ${H / 2}L0 ${H / 2}Z`, fill: "#a78bfa22" },
+      { d: curve, stroke: "#a78bfa", width: 2.5 },
+      { d: `M${px(point)} 0V${H}`, stroke: "#fbbf24", width: 1, dash: [3, 4] },
+      { d: `M${px(point) - dx} ${y - dy}L${px(point) + dx} ${y + dy}`, stroke: "#fbbf24", width: 2 },
+      { d: `M${px(point) - 5} ${y}a5 5 0 1 1 10 0a5 5 0 1 1 -10 0Z`, fill: "#fbbf24", stroke: "#18181b", width: 2 },
+    ] }), ...labels]);
+}
+
+module.exports = {
+  render() {
+    const it = CURVES[curve], f = (x) => it.at(x, ...params);
+    const slope = (f(point + 1e-4) - f(point - 1e-4)) / 2e-4;
+    return ui.col({ w: "full", pad: 16, gap: 10, radius: 14, align: "center", fill: c("#0c0a14") }, [
+      ui.row({ w: "full", align: "center", gap: 6 }, [
+        ui.text(it.text(...params), { size: 17, weight: "semibold", color: c("#ddd6fe") }), ui.spacer(),
+        ...CURVES.map((other, i) => ui.row({ key: other.name, px: 10, h: 26, radius: 13, align: "center", role: "button", label: other.name,
+          fill: c(i === curve ? "#6d28d9" : "#27272a"), onPress() { curve = i; params = other.start.slice(); } },
+          [ui.text(other.name, { size: 12, color: c("#fafafa") })])),
+      ]),
+      plot(f),
+      ui.row({ w: "full" }, [
+        ui.text(it.says(...params), { size: 12, color: c("#d4d4d8") }), ui.spacer(),
+        ui.text(`x ${trim(point)}   y ${trim(f(point))}   slope ${trim(slope)}`, { size: 12, tabular: true, color: c("#fbbf24") }),
+      ]),
+      ui.row({ w: "full", gap: 24 }, [0, 1, 2].map(slider)),
+    ]);
+  },
+};

@@ -200,6 +200,7 @@ pub(super) fn write_operation(
         Operation::ClientActivate {
             detach_others,
             agent_socket,
+            widgets,
         } => {
             let detach_others = *detach_others;
             let agent_socket = agent_socket
@@ -212,7 +213,8 @@ pub(super) fn write_operation(
                     })
                 })
                 .transpose()?;
-            let offset = g::OperationClientActivate::create(builder, detach_others, agent_socket);
+            let offset =
+                g::OperationClientActivate::create(builder, detach_others, agent_socket, *widgets);
             g::Operation::create_operation_client_activate(builder, offset)
         }
         Operation::ClientDetach => {
@@ -846,6 +848,7 @@ pub(super) fn read_operation(
                     })
                 })
                 .transpose()?,
+            widgets: value.widgets()?,
         },
         g::OperationRef::OperationClientDetach(_value) => Operation::ClientDetach,
         g::OperationRef::OperationInspect(_value) => Operation::Inspect,

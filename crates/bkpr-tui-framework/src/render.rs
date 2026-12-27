@@ -8,7 +8,8 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
-    time::Instant,
+    os::fd::{AsRawFd, BorrowedFd},
+    time::{Duration, Instant},
 };
 use termwiz::input::{InputEvent, InputParser, KeyCode, Modifiers};
 
@@ -46,6 +47,8 @@ struct TextState {
     scaled_uncertain: bool,
 }
 
+/// Longest wait for a terminal to process large pictures.
+const FENCE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CACHED_PROJECTIONS: usize = 512;
 const MAX_CACHED_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum canonical image bytes admitted by one composed graphics frame surface.
@@ -217,6 +220,8 @@ pub struct TerminalGuard {
     observed_focus: Option<bool>,
     drop_device: crate::dnd::Device,
     scaled_text: scaled_text::Probe,
+    /// When to stop waiting for the terminal to catch up.
+    fence: Option<Instant>,
 }
 impl TerminalGuard {
     /// Whether this physical terminal demonstrated OSC 66 text scaling.
@@ -227,7 +232,91 @@ impl TerminalGuard {
     /// Consume private cursor-position replies framed by [`ReplyDemux`].
     /// Only the current startup probe can establish scaling support.
     pub fn observe_scaled_text_reply(&mut self, packet: &[u8], now: Instant) -> bool {
+        if self.fence.is_some()
+            && let Some(params) = packet.strip_prefix(scaled_text::REPLY_PREFIX)
+            && scaled_text::parse_private_position(params).is_some()
+        {
+            self.fence = None;
+        }
         self.scaled_text.consume(packet, now)
+    }
+
+    /// Ask the terminal to answer once it has processed everything written so far.
+    ///
+    /// A terminal that gets large pictures faster than it can show them spends its time on
+    /// ones nobody sees. Hold the next one back while [`Self::fenced`] says so.
+    pub fn fence(&mut self, out: &mut impl Write, now: Instant) -> io::Result<()> {
+        // The startup probe reads the same kind of answer.
+        if self.fence.is_none() && !self.scaled_text.pending() {
+            out.write_all(b"\x1b[?6n")?;
+            self.fence = Some(now + FENCE_TIMEOUT);
+            // The frame before it is flushed already, and nothing else may be due for a while.
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    /// How much longer to wait for the answer to [`Self::fence`], if at all. A terminal
+    /// that doesn't answer in time isn't asked again until it does.
+    pub fn fenced(&self, now: Instant) -> Option<Duration> {
+        self.fence?
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Take in the answer to a pending [`Self::fence`] before the terminal goes back to
+    /// another program, which would get it as typed text. Call it once nothing else reads
+    /// `input`, with the events already read from it. It returns at once when no answer is
+    /// due, and otherwise waits no longer than [`Self::fenced`] says.
+    ///
+    /// Only the answer counts: everything else in `read` or before the answer is dropped.
+    /// A terminal's input can't be put back, so that includes keys meant for the next
+    /// program. Whatever follows the answer stays unread. An answer later than the limit
+    /// still reaches the next program.
+    pub fn finish_fence(
+        &mut self,
+        input: BorrowedFd<'_>,
+        demux: &mut ReplyDemux,
+        read: impl IntoIterator<Item = ClientEvent>,
+    ) {
+        for event in read {
+            if let ClientEvent::Reply(reply) = event {
+                self.observe_scaled_text_reply(&reply, Instant::now());
+            }
+        }
+        while let Some(left) = self.fenced(Instant::now()) {
+            let mut ready = libc::pollfd {
+                fd: input.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut byte = 0u8;
+            // SAFETY: `ready` is one valid pollfd and `byte` one writable byte.
+            let count = unsafe {
+                match libc::poll(&mut ready, 1, left.as_millis() as i32 + 1) {
+                    1 => libc::read(ready.fd, (&raw mut byte).cast(), 1),
+                    0 => continue,
+                    _ => -1,
+                }
+            };
+            match count {
+                1 => {}
+                -1 if matches!(
+                    io::Error::last_os_error().kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+                {
+                    continue;
+                }
+                // The terminal is gone, and so is its answer.
+                _ => return,
+            }
+            for part in demux.feed(&[byte]) {
+                if let InputPart::Reply(reply) = part {
+                    self.observe_scaled_text_reply(&reply, Instant::now());
+                }
+            }
+        }
     }
 
     /// Access the physical terminal's OSC 72 state through the existing writer.
@@ -2842,21 +2931,144 @@ mod tests {
         );
     }
 
-    #[test]
-    fn notification_subscription_requires_confirmed_mutable_support() {
-        let mut guard = std::mem::ManuallyDrop::new(TerminalGuard {
+    fn guard() -> std::mem::ManuallyDrop<TerminalGuard> {
+        std::mem::ManuallyDrop::new(TerminalGuard {
             graphics: GraphicsState::new(1000),
             kitty_keyboard: false,
             clipboard_mode: None,
             requested_clipboard_mode: None,
             theme_mode: None,
             scaled_text: scaled_text::Probe::default(),
+            fence: None,
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
-        });
+        })
+    }
+
+    #[test]
+    fn a_fence_ends_with_the_answer_and_a_silent_terminal_waits_only_once() {
+        let mut guard = guard();
+        let (now, late) = (Instant::now(), Duration::from_secs(1));
+        let answer = [scaled_text::REPLY_PREFIX, b"1;1"].concat();
+        let mut out = Vec::new();
+        guard.fence(&mut out, now).unwrap();
+        assert!(guard.fenced(now).is_some());
+        assert!(guard.observe_scaled_text_reply(&answer, now));
+        assert_eq!(guard.fenced(now), None);
+
+        guard.fence(&mut out, now).unwrap();
+        assert_eq!(guard.fenced(now + late), None);
+        out.clear();
+        guard.fence(&mut out, now + late).unwrap();
+        assert!(out.is_empty());
+        guard.observe_scaled_text_reply(&answer, now + late);
+        guard.fence(&mut out, now + late).unwrap();
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn a_fragmented_fence_report_does_not_eat_keyboard_input_or_end_early() {
+        let mut guard = guard();
+        let now = Instant::now();
+        guard.fence(&mut io::sink(), now).unwrap();
+        let mut demux = ReplyDemux::default();
+        let mut keys = Vec::new();
+        let mut feed = |guard: &mut TerminalGuard, chunk: &[u8]| {
+            for part in demux.feed(chunk) {
+                match part {
+                    InputPart::Keys(bytes) => keys.extend(bytes),
+                    InputPart::Reply(packet) => {
+                        assert!(guard.observe_scaled_text_reply(&packet, now));
+                    }
+                    _ => panic!("unexpected input part"),
+                }
+            }
+        };
+        feed(&mut guard, b"a\x1b[?0;0Rb\x1b[?12;");
+        assert!(guard.fenced(now).is_some());
+        feed(&mut guard, b"18Rc");
+        assert!(guard.fenced(now).is_none());
+        assert_eq!(keys, b"abc");
+    }
+
+    #[test]
+    fn leaving_takes_the_fence_answer_and_nothing_after_it() {
+        use std::{io::Read, os::fd::AsFd, os::unix::net::UnixStream};
+
+        let (mut input, mut terminal) = UnixStream::pair().unwrap();
+        input.set_nonblocking(true).unwrap();
+        let rest = |input: &mut UnixStream| {
+            let mut bytes = [0; 64];
+            let count = input.read(&mut bytes).unwrap_or(0);
+            bytes[..count].to_vec()
+        };
+
+        // Nothing is due: no wait, and nothing is read.
+        let mut idle = guard();
+        terminal.write_all(b"ls\r").unwrap();
+        idle.finish_fence(input.as_fd(), &mut ReplyDemux::default(), []);
+        assert_eq!(rest(&mut input), b"ls\r");
+
+        // Keys before the answer are dropped, even inside an unfinished answer's chunk.
+        let mut split = guard();
+        split.fence(&mut io::sink(), Instant::now()).unwrap();
+        let mut demux = ReplyDemux::default();
+        assert!(demux.feed(b"\x1b[?12;").is_empty());
+        terminal.write_all(b"18Rls\r").unwrap();
+        split.finish_fence(input.as_fd(), &mut demux, []);
+        assert!(split.fence.is_none());
+        assert_eq!(rest(&mut input), b"ls\r");
+
+        let mut typed = guard();
+        typed.fence(&mut io::sink(), Instant::now()).unwrap();
+        terminal.write_all(b"xy\x1b[?12;18Rls\r").unwrap();
+        typed.finish_fence(input.as_fd(), &mut ReplyDemux::default(), []);
+        assert!(typed.fence.is_none());
+        assert_eq!(rest(&mut input), b"ls\r");
+
+        // The answer was read together with the key that detached.
+        let mut queued = guard();
+        queued.fence(&mut io::sink(), Instant::now()).unwrap();
+        terminal.write_all(b"ls\r").unwrap();
+        let answer = [scaled_text::REPLY_PREFIX, b"12;18"].concat();
+        let read = [
+            ClientEvent::Reply(b"key;97".to_vec()),
+            ClientEvent::Reply(answer),
+        ];
+        queued.finish_fence(input.as_fd(), &mut ReplyDemux::default(), read);
+        assert!(queued.fence.is_none());
+        assert_eq!(rest(&mut input), b"ls\r");
+
+        // A silent terminal ends the wait at the limit, a closed one at once.
+        let mut silent = guard();
+        silent.fence = Some(Instant::now() + Duration::from_millis(20));
+        silent.finish_fence(input.as_fd(), &mut ReplyDemux::default(), []);
+        assert!(silent.fence.is_some() && silent.fenced(Instant::now()).is_none());
+        let mut closed = guard();
+        closed.fence = Some(Instant::now() + Duration::from_secs(3600));
+        drop(terminal);
+        closed.finish_fence(input.as_fd(), &mut ReplyDemux::default(), []);
+    }
+
+    #[test]
+    fn a_fence_leaves_at_once_and_an_unneeded_one_sends_nothing() {
+        let mut guard = guard();
+        let now = Instant::now();
+        let mut out = std::io::BufWriter::new(Vec::new());
+        guard.fence(&mut out, now).unwrap();
+        assert_eq!(out.get_ref(), b"\x1b[?6n");
+
+        out.write_all(b"later").unwrap();
+        guard.fence(&mut out, now).unwrap();
+        assert_eq!(out.get_ref(), b"\x1b[?6n");
+    }
+
+    #[test]
+    fn notification_subscription_requires_confirmed_mutable_support() {
+        let mut guard = guard();
         let mut out = Vec::new();
         for reply in [
             b"theme-cap;?2031;0$".as_slice(),
@@ -3345,6 +3557,7 @@ mod material_cache_tests {
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
             scaled_text: scaled_text::Probe::default(),
+            fence: None,
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
@@ -3417,6 +3630,7 @@ mod notification_host_tests {
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
             scaled_text: scaled_text::Probe::default(),
+            fence: None,
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
@@ -3726,6 +3940,7 @@ mod prepared_png_tests {
             background: background::Background::default(),
             notification_probe: crate::notification::Probe::default(),
             scaled_text: scaled_text::Probe::default(),
+            fence: None,
             notifications: VecDeque::new(),
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),

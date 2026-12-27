@@ -1,0 +1,41 @@
+// Diagrams from Mermaid text, in the colors of the user's theme.
+const ui = require("@rune/ui");
+
+const DIAGRAMS = {
+  Decide: `flowchart LR
+    A([Phone broken]) --> B{Under warranty?}
+    B -->|yes| C[Claim it]
+    B -->|no| D{Repair under half the price of a new one?}
+    D -->|yes| E[Repair]
+    D -->|no| F[Replace]`,
+  Sequence: `sequenceDiagram
+    participant You
+    participant Shop
+    participant Bank
+    You->>Shop: Tap card
+    Shop->>Bank: Is this payment OK?
+    Bank-->>Shop: Approved
+    Shop-->>You: Receipt`,
+  States: `stateDiagram-v2
+    [*] --> Ordered
+    Ordered --> Packed
+    Packed --> Shipped
+    Shipped --> Delivered
+    Ordered --> Cancelled
+    Delivered --> [*]`,
+};
+let shown = "Decide", source = false;
+
+module.exports = { render() {
+  const button = (name, on, press) => ui.row({ key: name, h: 26, px: 11, radius: 13, center: true, role: "button", label: name,
+    fill: on ? "press" : "hover", border: on ? "accent" : "hover", onPress: press }, [ui.text(name, { size: 12, weight: "medium" })]);
+  return ui.col({ w: "full", pad: 16, gap: 14 }, [
+    ui.row({ w: "full", gap: 6, align: "center" }, [
+      ...Object.keys(DIAGRAMS).map((name) => button(name, shown === name, () => { shown = name; })), ui.spacer(),
+      button(source ? "Show diagram" : "Show text", false, () => { source = !source; }),
+    ]),
+    ui.col({ key: "body", w: "full", minH: 170, center: true }, [source
+      ? ui.text(DIAGRAMS[shown], { size: 12, mono: true, w: "full" })
+      : ui.mermaid({ text: DIAGRAMS[shown] })]),
+  ]);
+} };

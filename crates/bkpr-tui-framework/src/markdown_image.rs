@@ -16,6 +16,11 @@ pub enum IllustrationImage {
         /// Original image height in pixels.
         height: u32,
     },
+    /// Full-width content of its own height, never sharing a row with an image.
+    Block {
+        /// Rows to reserve, at least one.
+        rows: u16,
+    },
 }
 
 /// One resolved image's placement within a Markdown layout.

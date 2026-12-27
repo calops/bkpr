@@ -87,7 +87,7 @@ fn initial_snapshot_shutdown_and_rollback_failures_keep_separate_provenance() {
     }
 }
 
-fn remote_test_client() -> (
+pub(super) fn remote_test_client() -> (
     crate::transport::client_lifetime::RegisteredClient,
     Endpoint,
     std::os::unix::net::UnixStream,

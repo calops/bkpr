@@ -25,14 +25,24 @@ if [[ -d "$dir/bin" && ! -L "$dir/bin" ]]; then
 fi
 
 mkdir -p "$dir/pairs"
+# Chat widgets need these next to bkpr. Older pairs don't have them.
+optional=(bkpr-widget-host bkpr-widget-gpu)
+widgets=()
+for file in "${optional[@]}"; do
+    if [[ -f "$source/$file" ]]; then widgets+=("$file"); fi
+done
+same() {
+    for file in bkpr bkprd "${widgets[@]}"; do cmp -s "$source/$file" "$dir/bin/$file" || return 1; done
+    # A program that the source no longer has must go too.
+    for file in "${optional[@]}"; do [[ -f "$source/$file" || ! -e "$dir/bin/$file" ]] || return 1; done
+}
 previous=$(readlink "$dir/bin" 2>/dev/null || true)
-if [[ -n $previous ]] && cmp -s "$source/bkpr" "$dir/bin/bkpr" && cmp -s "$source/bkprd" "$dir/bin/bkprd"; then
+if [[ -n $previous ]] && same; then
     selected=$previous
 else
     rm -rf "${dir:?}/pairs/".staged.*
     staged=$(mktemp -d "$dir/pairs/.staged.XXXXXX")
-    cp -L "$source/bkpr" "$source/bkprd" "$staged/"
-    chmod 500 "$staged/bkpr" "$staged/bkprd"
+    for file in bkpr bkprd "${widgets[@]}"; do install -m 500 "$source/$file" "$staged/$file"; done
     selected=pairs/${staged##*.staged.}
     mv "$staged" "$dir/$selected"
     ln -sfn "$selected" "$dir/.bin.next"

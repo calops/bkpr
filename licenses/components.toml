@@ -1,6 +1,6 @@
 # Redistributed code, data and artwork that Cargo cannot see, by shipped output.
 # native: the Nix package and the macOS installer. android: both Android flavors.
-# android-foreground: only the connected app.
+# android-foreground: only the connected app. widgets: the two programs that run chat widgets.
 #
 # Files are relative to the repository root, or to a directory the build passes as
 # --root NAME=DIRECTORY when written NAME:PATH. A pinned dependency's notice must come
@@ -11,14 +11,14 @@
 
 [bkpr]
 name = "Bkpr"
-outputs = ["native", "android", "android-foreground"]
+outputs = ["native", "android", "android-foreground", "widgets"]
 license = "MIT"
 source = "https://github.com/calops/bkpr"
 files = ["LICENSE"]
 
 [rust-std]
 name = "Rust standard library"
-outputs = ["native", "android", "android-foreground"]
+outputs = ["native", "android", "android-foreground", "widgets"]
 license = "MIT OR Apache-2.0, with the exceptions listed in its notice"
 source = "https://github.com/rust-lang/rust"
 files = ["rust:COPYRIGHT-library.html"]
@@ -106,6 +106,24 @@ outputs = ["native"]
 license = "Public domain"
 source = "https://sqlite.org/copyright.html"
 files = []
+
+# Chat widget programs
+
+[rune-assets]
+name = "Third-party assets and code in Rune"
+version = "5de132dcdcbfde5220b676dc88312c1f6c92bc75"
+outputs = ["widgets"]
+license = "BSD-3-Clause and MIT, as listed in its notice"
+source = "https://github.com/anomalyco/rune"
+files = ["licenses/texts/rune-THIRD_PARTY_NOTICES.md"]
+
+[oxc-ported]
+name = "Code that Oxc ports from other projects"
+version = "0.159.0"
+outputs = ["widgets"]
+license = "MIT, Apache-2.0 and BSD, as listed in its notice"
+source = "https://github.com/oxc-project/oxc"
+files = ["licenses/texts/oxc-THIRD-PARTY-LICENSE"]
 
 # Android native library
 

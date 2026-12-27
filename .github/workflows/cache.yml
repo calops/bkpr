@@ -90,12 +90,35 @@ jobs:
           authToken: ${{ needs.prepare.outputs.upload_cache == 'true' && secrets.CACHIX_AUTH_TOKEN || '' }}
           skipPush: ${{ needs.prepare.outputs.upload_cache != 'true' }}
       - name: Build native packages
-        run: nix build --no-link .#bkpr .#libghostty-vt
+        shell: bash
+        run: |
+          outputs=(.#bkpr .#libghostty-vt)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            outputs+=(.#bkpr-widget-host^testPrograms)
+          fi
+          nix build --no-link "${outputs[@]}"
       - name: Exercise packaged executable loaders
         run: |
           package=$(nix path-info .#bkpr)
           "$package/bin/bkpr" --help
           "$package/bin/bkprd" --help
+          if [ "$RUNNER_OS" = Linux ]; then
+            bash .github/scripts/check-widget-gpu-loader.sh "$(nix path-info .#bkpr.binaries)/bin/bkpr-widget-gpu"
+          fi
+      - name: Test widgets and their sandboxes without a GPU
+        if: runner.os == 'Linux'
+        run: |
+          export BKPR_WIDGET_BIN="$(nix path-info .#bkpr.binaries)/bin"
+          tests=$(nix path-info .#bkpr-widget-host^testPrograms)
+          # A script may only run for a short real time, so tests don't compete for the CPU.
+          export RUST_TEST_THREADS=1
+          timeout --kill-after=5s 120s "$tests/bin/bkpr_widget_host"
+          timeout --kill-after=5s 60s "$tests/bin/sandbox"
+      - name: Draw a widget with the packaged host
+        if: runner.os == 'Linux'
+        run: |
+          python3 .github/scripts/smoke-widget-host.py "$(nix path-info .#bkpr.binaries)/bin" \
+            experiments/psychoscript-widget/fixture/ci-card.psychoscript
       - name: Check packaged license notices
         run: |
           case "$(uname -sm)" in
@@ -109,6 +132,11 @@ jobs:
           diff -r "$(nix path-info .#bkpr)/share/licenses/bkpr" "$binaries/share/licenses/bkpr"
           python3 licenses/check.py --output-name native --target "$target" \
             --notices share/licenses/bkpr/third-party --binary bin/bkpr --binary bin/bkprd "$binaries"
+          if [ "$RUNNER_OS" = Linux ]; then
+            python3 licenses/check.py --output-name widgets --target "$target" \
+              --notices share/licenses/bkpr-widget-host/third-party \
+              --binary bin/bkpr-widget-host --binary bin/bkpr-widget-gpu "$binaries"
+          fi
       - name: Build standalone Apple Silicon installer
         if: runner.os == 'macOS'
         run: |

@@ -132,6 +132,8 @@ pub(crate) struct ClientLease {
     agent_socket: std::sync::OnceLock<Option<PathBuf>>,
     activation_order: std::sync::atomic::AtomicU64,
     role_events: AtomicBool,
+    /// This frontend said it can show chat widgets.
+    widgets: AtomicBool,
     pub(super) gui_selection: Mutex<Option<GuiSelection>>,
 }
 impl ClientLease {
@@ -336,6 +338,7 @@ impl Registry {
             agent_socket: std::sync::OnceLock::new(),
             activation_order: std::sync::atomic::AtomicU64::new(0),
             role_events: AtomicBool::new(false),
+            widgets: AtomicBool::new(false),
             gui_selection: Mutex::new(None),
         });
         let mut clients = self.inner.clients.lock().unwrap();
@@ -420,8 +423,9 @@ impl Registry {
             Operation::ClientActivate {
                 detach_others,
                 agent_socket,
+                widgets,
             } => self
-                .activate_client(&client, detach_others, agent_socket)
+                .activate_client(&client, detach_others, agent_socket, widgets)
                 .map(Payload::Control),
             Operation::ClientDetach => {
                 self.detach_client(&client, "detached");
@@ -510,11 +514,19 @@ impl Registry {
             }
         }
     }
+    /// Whether an attached frontend says it can show chat widgets. Others may not.
+    pub(super) fn shows_widgets(&self) -> bool {
+        let clients = self.inner.clients.lock().unwrap();
+        clients
+            .values()
+            .any(|client| client.widgets.load(Ordering::Acquire) && client.role_connected())
+    }
     fn activate_client(
         &self,
         client: &Arc<ClientLease>,
         detach_others: bool,
         agent_socket: Option<PathBuf>,
+        widgets: bool,
     ) -> Result<Value> {
         if let Some(path) = &agent_socket {
             ensure!(
@@ -547,6 +559,7 @@ impl Registry {
                 crate::transport::lifetime_connected(&client.lifetime),
                 "client lifetime stream disconnected before activation"
             );
+            client.widgets.store(widgets, Ordering::Release);
             if client.activated.swap(true, Ordering::AcqRel) {
                 return Ok(json!({"activated":true,"already_active":true}));
             }
@@ -656,7 +669,7 @@ impl Registry {
             )
             .unwrap();
         lease.handshake_complete();
-        self.activate_client(&lease, false, None).unwrap();
+        self.activate_client(&lease, false, None, false).unwrap();
         (lease, client)
     }
 }

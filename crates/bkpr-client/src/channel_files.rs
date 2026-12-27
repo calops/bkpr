@@ -35,11 +35,16 @@ impl OpenTarget {
     }
 }
 
+/// Media type of a PsychoScript widget source file, given to `.psychoscript` names.
+pub const WIDGET_MIME: &str = "text/x-psychoscript";
+
 /// Guess an advisory MIME type from the display basename, never from file contents.
 /// Unknown extensions use `application/octet-stream`.
 pub fn mime_from_name(name: &str) -> &'static str {
-    if python_source_extension(python_extension(name)) {
+    if python_source_extension(trimmed_extension(name)) {
         "text/x-python"
+    } else if trimmed_extension(name).eq_ignore_ascii_case("psychoscript") {
+        WIDGET_MIME
     } else {
         mime_guess::from_path(name)
             .first_raw()
@@ -47,7 +52,7 @@ pub fn mime_from_name(name: &str) -> &'static str {
     }
 }
 
-fn python_extension(name: &str) -> &str {
+fn trimmed_extension(name: &str) -> &str {
     name.trim_end_matches([' ', '.'])
         .rsplit_once('.')
         .map_or("", |(_, ext)| ext)
@@ -60,7 +65,7 @@ fn python_source_extension(ext: &str) -> bool {
 }
 
 fn is_python_label(name: &str, media_type: &str) -> bool {
-    let ext = python_extension(name);
+    let ext = trimmed_extension(name);
     python_source_extension(ext)
         || ["pyc", "pyo", "pyz", "pyzw"]
             .iter()

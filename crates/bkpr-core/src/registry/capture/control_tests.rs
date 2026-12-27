@@ -1213,6 +1213,7 @@ fn managed_and_unmanaged_headless_requests_preserve_input_and_cleanup_receipts()
             Operation::ClientActivate {
                 detach_others: false,
                 agent_socket: None,
+                widgets: false,
             },
             &stream,
             Default::default(),
@@ -1399,6 +1400,7 @@ fn queued_managed_headless_key_loses_its_client_grant_on_takeover() {
             Operation::ClientActivate {
                 detach_others: false,
                 agent_socket: None,
+                widgets: false,
             },
             &stream,
             Default::default(),
@@ -1480,6 +1482,7 @@ fn queued_managed_headless_key_loses_its_client_grant_on_takeover() {
         Operation::ClientActivate {
             detach_others: true,
             agent_socket: None,
+            widgets: false,
         },
         &new_stream,
         Default::default(),
@@ -1528,6 +1531,7 @@ fn managed_headless_read_cannot_complete_after_client_detachment() {
             Operation::ClientActivate {
                 detach_others: false,
                 agent_socket: None,
+                widgets: false,
             },
             &stream,
             Default::default(),
@@ -1696,6 +1700,84 @@ fn authenticated_end_revokes_control_before_automatic_intent_durability_finishes
         .automatic
         .contains_key(&f.pane);
     assert!(!automatic_after);
+}
+
+#[test]
+fn whoami_reports_widgets_only_while_a_client_that_shows_them_is_attached() {
+    let f = ControlFixture::new();
+    let registry = &f.fixture.registry;
+    let widgets = || {
+        registry
+            .request_authenticated_cancellable(
+                Request::new(Operation::Agent {
+                    launch_id: f.grant.launch_id.clone(),
+                    token: f.grant.token.clone(),
+                    guard: None,
+                    request: AgentRequest::Whoami { detail: false },
+                }),
+                &f.peer,
+                &|| true,
+                Default::default(),
+            )
+            .unwrap()
+            .into_json()
+            .unwrap()
+            .get("widgets")
+            .cloned()
+    };
+    let attach = || {
+        let session = registry.session_info();
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (_, registered) = registry
+            .register_client(
+                &stream,
+                &session.session_id,
+                &session.daemon_id,
+                &session.session_instance_id,
+            )
+            .unwrap();
+        let authority: ClientAuthority =
+            serde_json::from_value(registered["client"].clone()).unwrap();
+        (authority, stream, peer)
+    };
+    let report = |(authority, stream, _): &(ClientAuthority, UnixStream, UnixStream), widgets| {
+        let activate = Operation::ClientActivate {
+            detach_others: false,
+            agent_socket: None,
+            widgets,
+        };
+        registry
+            .client_request(authority.clone(), activate, stream, Default::default())
+            .unwrap();
+    };
+    assert_eq!(widgets(), None);
+    // Nobody opens a pane here: a client may show only the chat.
+    let (plain, fancy) = (attach(), attach());
+    report(&plain, false);
+    report(&fancy, false);
+    assert_eq!(widgets(), None, "older and plain clients");
+    report(&fancy, true);
+    assert_eq!(widgets(), Some(true.into()));
+    report(&plain, false);
+    assert_eq!(widgets(), Some(true.into()), "another client's answer");
+    report(&fancy, false);
+    assert_eq!(widgets(), None, "taken back");
+    report(&fancy, true);
+    drop(fancy.2);
+    assert_eq!(widgets(), None, "connection lost");
+    let fancy = attach();
+    report(&fancy, true);
+    assert_eq!(widgets(), Some(true.into()));
+    let (authority, stream, _peer) = &fancy;
+    registry
+        .client_request(
+            authority.clone(),
+            Operation::ClientDetach,
+            stream,
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(widgets(), None, "detached");
 }
 
 #[test]

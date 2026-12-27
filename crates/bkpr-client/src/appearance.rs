@@ -649,6 +649,81 @@ pub(crate) fn update_chat_theme(
     })
 }
 
+/// The chat's own surfaces and theme, which a maximized widget also lies on.
+pub(crate) struct ChatPalette {
+    source: Option<ChatColors>,
+    surface: Option<[u8; 3]>,
+    /// List, composer and parent fills, see [`chat_backgrounds`].
+    pub(crate) backgrounds: [ColorSource; 3],
+    pub(crate) theme: Theme,
+}
+
+/// What the fills are mixed from: truecolor support, foreground, background and cyan.
+type ChatColors = (bool, Option<[u8; 3]>, Option<[u8; 3]>, Option<[u8; 3]>);
+
+impl Default for ChatPalette {
+    fn default() -> Self {
+        Self {
+            source: None,
+            surface: None,
+            backgrounds: [ColorSource::Default; 3],
+            theme: Theme::default(),
+        }
+    }
+}
+
+impl ChatPalette {
+    /// Follow the terminal's colors. Call it before painting anything that uses them.
+    pub(crate) fn update(&mut self, host: &ColorProbe) {
+        let source = (
+            host.truecolor,
+            host.foreground,
+            host.background,
+            host.palette.get(&6).copied(),
+        );
+        if self.source != Some(source) {
+            self.source = Some(source);
+            let fills = chat_backgrounds(host);
+            self.backgrounds = fills.map_or([ColorSource::Default; 3], |fills| {
+                fills.map(ColorSource::Rgb)
+            });
+            self.surface = fills.map(|fills| fills[0]);
+        }
+        update_chat_theme(&mut self.theme, host, self.surface);
+    }
+}
+
+/// The colors a chat widget starts from, in the order its host names them: background, card,
+/// text, secondary text, separator, hover, press, accent, success, warning, error, second
+/// accent, info. `None` without evidence of the terminal's own colors.
+pub(crate) fn widget_colors(theme: &Theme) -> Option<[[u8; 3]; 13]> {
+    let ink = |role| theme.ink(role, false);
+    let face = |role| theme.background(role, false);
+    let colors = [
+        face(Role::Base),
+        theme.panel_style(Role::Base).background_source,
+        ink(Role::Base),
+        ink(Role::Muted),
+        ink(Role::Border),
+        face(Role::Hover),
+        face(Role::Selected),
+        ink(Role::Accent),
+        ink(Role::Success),
+        ink(Role::Warning),
+        ink(Role::Error),
+        ink(Role::Secondary),
+        ink(Role::Info),
+    ];
+    let mut known = [[0; 3]; 13];
+    for (known, color) in known.iter_mut().zip(colors) {
+        let ColorSource::Rgb(color) = color else {
+            return None;
+        };
+        *known = color;
+    }
+    Some(known)
+}
+
 /// Section fills over either the card frames or their inset text bodies.
 pub(crate) fn picker_backgrounds(
     host: &ColorProbe,
@@ -1440,6 +1515,82 @@ mod tests {
             for role in [Role::MarkdownHeading, Role::MarkdownStrong] {
                 assert_eq!(theme.ink(role, false), ColorSource::Default);
             }
+        }
+    }
+
+    #[test]
+    fn widgets_get_readable_colors_from_every_bundled_theme_or_none() {
+        for &(id, name) in crate::themes::THEMES {
+            let Some(preset) = id.supported_preset(true) else {
+                continue;
+            };
+            let mut probe = ColorProbe {
+                truecolor: true,
+                foreground: Some(preset.foreground),
+                background: Some(preset.background),
+                palette: preset.ansi.into_iter().enumerate().collect(),
+                ..Default::default()
+            };
+            let mut theme = Theme::default();
+            let fill = chat_backgrounds(&probe).unwrap()[0];
+            update_chat_theme(&mut theme, &probe, Some(fill));
+            let [bg, card, text, secondary, _, hover, press, ..] = widget_colors(&theme).unwrap();
+            assert_eq!(bg, fill, "{name}");
+            for (ink, face) in [
+                (text, bg),
+                (text, card),
+                (text, hover),
+                (text, press),
+                (secondary, bg),
+                (secondary, card),
+            ] {
+                let contrast = Metric::Contrast.measure(ink, face);
+                assert!(contrast >= 3.0, "{name}: {ink:?} on {face:?} is {contrast}");
+            }
+            probe.truecolor = false;
+            update_chat_theme(&mut theme, &probe, None);
+            assert_eq!(widget_colors(&theme), None);
+        }
+    }
+
+    #[test]
+    fn widgets_get_a_theme_from_text_and_background_colors_alone() {
+        let mut palette = ChatPalette::default();
+        for (foreground, background) in [([216, 222, 233], [16, 20, 24]), ([31, 35, 40], [255; 3])]
+        {
+            let probe = ColorProbe {
+                truecolor: true,
+                foreground: Some(foreground),
+                background: Some(background),
+                ..Default::default()
+            };
+            palette.update(&probe);
+            let [bg, _, text, ..] = widget_colors(&palette.theme).unwrap();
+            assert_eq!(Some(bg), chat_backgrounds(&probe).map(|fills| fills[0]));
+            assert!(Metric::Contrast.measure(text, bg) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn a_maximized_widget_lies_on_the_new_theme_in_the_first_frame_after_a_switch() {
+        use bkpr_tui_framework::{UiSurface, image_viewer::ImageViewer};
+        let size = Size {
+            cols: 20,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let viewer = ImageViewer::live("Widget".into());
+        let mut palette = ChatPalette::default();
+        for (foreground, background) in [([220; 3], [20; 3]), ([20; 3], [240; 3])] {
+            let probe = palette_probe(foreground, background);
+            // One update before the viewer, and no chat painted in between.
+            palette.update(&probe);
+            let mut surface = UiSurface::new(size);
+            viewer.paint(&mut surface, &palette.theme, |_, _| false);
+            let fill = chat_backgrounds(&probe).unwrap()[0];
+            let cell = &surface.frame.rows[2].cells[5];
+            assert_eq!(cell.style.background, fill);
         }
     }
 

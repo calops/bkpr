@@ -1,0 +1,17 @@
+// Every kind of drawing on one card, for comparing the CPU and GPU painters.
+const ui = require("@rune/ui");
+module.exports = { render() { return ui.col({ w: "full", h: 224, pad: 8, gap: 8, fill: ui.hex("#0b1120") }, [
+  ui.row({ w: "full", gap: 12 }, [
+    ui.col({ w: 10, grow: 1 }, [ui.chart({ key: "a", type: "area", h: 60, labels: ["a", "b", "c", "d"], series: [{ values: [-4, 3, null, 5] }, { values: [6, 2, 1, 7] }] })]),
+    ui.col({ w: 10, grow: 1 }, [ui.chart({ key: "b", type: "bar", h: 60, labels: ["a", "b"], series: [{ values: [3, -2] }] })]),
+  ]),
+  ui.row({ w: "full", gap: 12 }, [
+    ui.draw({ w: 230, h: 110, clip: 6, items: [
+      { d: "M10 50 C80 -40 140 0 200 140", stroke: "#fbbf24", width: 3, dash: [8, 6] },
+      { d: "M20 90 L50 20 L80 90 L110 20", stroke: "#f472b680", width: 8, join: "miter", cap: "square" },
+      { d: "M120 10 H190 V50 H120 Z M135 20 V40 H175 V20 Z", rule: "evenodd", fill: { from: "#22d3ee", to: "#a78bfa", angle: 90 } },
+      { d: "M130 80 a20 20 0 1 1 40 0 a20 20 0 1 1 -40 0Z", fill: "#22c55e", stroke: "#ffffff", width: 1.5 },
+    ] }),
+    ui.col({ w: 10, grow: 1 }, [ui.mermaid({ text: "flowchart LR\n A[One] --> B{Two}\n B -->|yes| C[(Three)]", maxW: 210 })]),
+  ]),
+]); } };
