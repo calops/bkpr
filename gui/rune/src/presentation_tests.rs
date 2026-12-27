@@ -4386,6 +4386,55 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
     }
 }
 
+/// A field that has the focus before the keyboard opens is whole above it, each time it opens: in
+/// a phone's landscape window, with too little room for the page to pass under the bars and with
+/// enough.
+#[test]
+fn a_focused_field_stays_whole_as_the_keyboard_opens() {
+    const WINDOW: (f32, f32) = (822.9, 411.4);
+    const STATUS: f32 = 24.0;
+    let mut cut = Vec::new();
+    for keyboard in [270.5, 200.0] {
+        for (name, scroller, field) in [
+            ("new-workspace", "new-workspace-form", "workspace-name"),
+            ("profile", "profile", "address"),
+            ("profile", "profile", "username"),
+        ] {
+            let mut stepper = scene(name, WINDOW, false, glass(true));
+            (stepper.runtime_mut()).set_safe_area([STATUS, 0.0, NAVIGATION_BAR, 0.0]);
+            stepper.step_frames(30).expect("landscape");
+            tab_to(&mut stepper, field);
+            stepper.step_frames(60).expect("focus");
+            for time in ["first", "second"] {
+                // It slides in over several frames.
+                for part in 1..=5 {
+                    let inset = keyboard * part as f32 / 5.0;
+                    stepper.runtime_mut().set_keyboard_inset(inset);
+                    stepper.step_frames(3).expect("keyboard");
+                }
+                stepper.step_frames(60).expect("rest");
+                assert_eq!(focused(&stepper).as_deref(), Some(field));
+                let shown = elements(&stepper);
+                let input = keyed(&shown, field);
+                let [_, y, _, height] = input.rect;
+                let whole = input.visible[3] >= height - 0.5;
+                let start = span(&stepper, scroller)[0].max(STATUS);
+                let end = WINDOW.1 - keyboard;
+                if !whole || y < start - 0.5 || y + height > end + 0.5 {
+                    cut.push(format!(
+                        "{field}, {time} keyboard of {keyboard}: {y} to {}, {} of it seen, not in {start} to {end}",
+                        y + height,
+                        input.visible[3]
+                    ));
+                }
+                stepper.runtime_mut().set_keyboard_inset(0.0);
+                stepper.step_frames(60).expect("closed");
+            }
+        }
+    }
+    assert!(cut.is_empty(), "{cut:#?}");
+}
+
 /// Part of the path of everything on the page or form of scene `name`.
 fn scroller_page(name: &str) -> &'static str {
     match name {

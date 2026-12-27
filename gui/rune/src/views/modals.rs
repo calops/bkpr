@@ -11,7 +11,7 @@ use crate::motion;
 use crate::theme::{self, Palette};
 use crate::ui::{
     BAR_FADES, Dialog, DialogLook, DialogPlace, actions, announced, body, checkbox, form_field,
-    form_heading, in_view_between, modal, mono, page_scroll, panel, pill, sans, scroll_view,
+    form_heading, form_scroll, in_view_between, modal, mono, panel, pill, sans, scroll_view,
     section_title, spinner,
 };
 use rune::{El, ElementInfo, Runtime, col, row, text};
@@ -271,7 +271,7 @@ pub fn new_workspace(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
             .child(
                 framed(
                     col()
-                        .child(page_scroll(
+                        .child(form_scroll(
                             "new-workspace-form",
                             f32::MAX,
                             col()
@@ -280,9 +280,7 @@ pub fn new_workspace(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
                                 .child(form_heading("New workspace", 24.0, 10.0, p))
                                 .child(form),
                             insets.bars,
-                            p.backdrop,
                             p,
-                            |viewport| viewport,
                         ))
                         .child(pinned_back(
                             "Back to session",

@@ -506,7 +506,7 @@ pub fn form_field<S: 'static>(
     lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
     entered: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let input = text_input(edit, mono(15.0, 400.0))
+    let input = text_input(edit, mono(FIELD_TEXT, 400.0))
         .key(key.to_owned())
         .label(label.to_owned())
         .single_line()
@@ -514,7 +514,7 @@ pub fn form_field<S: 'static>(
         .autocorrect(false)
         .color(p.ink)
         .w_full()
-        .h(44.0)
+        .h(FIELD_HEIGHT)
         .align_y(rune::Align::Center)
         .px(10.0)
         .radius(theme::TILE_RADIUS)
@@ -864,6 +864,22 @@ pub fn page_scroll(
     under_bars(scroller(key, column, content, bars, p, finish), bars, paper)
 }
 
+/// Height of a [`form_field`], in points.
+const FIELD_HEIGHT: f32 = 44.0;
+/// Size of its text.
+const FIELD_TEXT: f32 = 15.0;
+/// The most of a field there is above or below its caret, which is centred in it and at least as
+/// tall as the text's size.
+const FIELD_REST: f32 = (FIELD_HEIGHT - FIELD_TEXT) / 2.0;
+
+/// The [`page_scroll`] of a page of [`form_field`]s. As the keyboard opens, Rune keeps only the
+/// caret above it, so this leaves room for the rest of the field too.
+pub fn form_scroll(key: &str, column: f32, content: El, bars: Bars, p: &Palette) -> El {
+    page_scroll(key, column, content, bars, p.backdrop, p, |viewport| {
+        viewport.scroll_margin(covered(bars).max(FIELD_REST))
+    })
+}
+
 /// How far past a system bar the paper over it fades out, in points. Android draws its icons down
 /// to near the end of the bar, so the paper only starts to clear there.
 const BAR_FADE_REACH: f32 = 12.0;
@@ -914,6 +930,14 @@ pub fn under_bars(view: El, bars: Bars, paper: Color) -> El {
         }))
 }
 
+/// How far in from its ends `bars` and their paper cover a viewport, at most.
+fn covered(bars: Bars) -> f32 {
+    match bars.top.max(bars.bottom) {
+        bar if bar > 0.0 => bar + BAR_FADE_REACH,
+        _ => 0.0,
+    }
+}
+
 fn scroller(
     key: &str,
     column: f32,
@@ -924,10 +948,6 @@ fn scroller(
 ) -> El {
     let thumb = Live::new([0.0; 4]);
     let moved = thumb.clone();
-    let covered = match bars.top.max(bars.bottom) {
-        bar if bar > 0.0 => bar + BAR_FADE_REACH,
-        _ => 0.0,
-    };
     // A row, so the viewport stretches to the height this gets, or gives it its own.
     row()
         .w_full()
@@ -941,7 +961,7 @@ fn scroller(
                 .items_center()
                 .scroll(ScrollSpec::default())
                 // What takes the focus comes to rest clear of the bars and their paper.
-                .scroll_margin(covered)
+                .scroll_margin(covered(bars))
                 .on_scroll_offset(move |at| {
                     let (top, height) = thumb_span(at, [bars.top + THUMB, bars.bottom + THUMB]);
                     let width = at.viewport[0];

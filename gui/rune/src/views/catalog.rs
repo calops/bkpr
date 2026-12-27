@@ -8,7 +8,7 @@ use crate::model::{Conn, Load, Page, ProfileFields, Remote, Summary};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
-    form_field, form_heading, glass_button, host_label, mono, page_header, page_scroll, panel,
+    form_field, form_heading, form_scroll, glass_button, host_label, mono, page_header, panel,
     pill, sans, section_title, spinner, switch, toggle,
 };
 use bkpr_foreground_transport::SessionEntry;
@@ -848,7 +848,7 @@ pub fn profile(s: &AppState, p: &Palette, insets: Insets) -> El {
                     .child(heading),
             ),
         )
-        .child(page_scroll(
+        .child(form_scroll(
             "profile",
             super::COLUMN,
             col().padding(14.0).child(form),
@@ -857,9 +857,7 @@ pub fn profile(s: &AppState, p: &Palette, insets: Insets) -> El {
                 top: 0.0,
                 ..insets.bars
             },
-            p.backdrop,
             p,
-            |viewport| viewport,
         ))
         .child(pinned_back(
             "Back to manage sessions",
