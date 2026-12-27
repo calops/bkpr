@@ -462,10 +462,6 @@ fn trusted(path: &Path) -> Result<Program> {
 
 /// Find a program next to this one, or where its variable says.
 fn program((name, variable): (&str, &str)) -> Option<PathBuf> {
-    // Only Linux has a sandbox for them.
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
     let path = match std::env::var_os(variable) {
         Some(path) => path.into(),
         None => std::env::current_exe()
@@ -496,35 +492,51 @@ pub(super) enum Support {
     /// Nobody has looked yet.
     #[default]
     Unknown,
-    /// The user didn't turn widgets on.
+    /// An explicit setting disabled widgets.
     Off,
     /// Something needed is missing.
     Missing,
     Ready(Arc<Programs>),
 }
 
-fn opted_in(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
+impl Support {
+    fn available(&self, graphics: bool) -> bool {
+        graphics && matches!(self, Self::Ready(_))
+    }
+}
+
+fn probe_support(
+    linux: bool,
+    value: Option<&OsStr>,
+    programs: impl FnOnce() -> Option<Programs>,
+) -> Support {
+    if !linux {
+        return Support::Missing;
+    }
+    if value.is_some_and(|value| value != "1") {
+        return Support::Off;
+    }
+    match programs() {
+        Some(programs) => Support::Ready(Arc::new(programs)),
+        None => Support::Missing,
+    }
 }
 
 /// Look for a host program that `trusted` accepts and a kernel with the filter it locks
 /// itself into. It opens files, so keep it off the interface's thread.
 pub(super) fn probe() -> Support {
-    // Nothing to turn on elsewhere.
-    if !cfg!(target_os = "linux") {
-        return Support::Missing;
-    }
-    if !opted_in(std::env::var_os("BKPR_WIDGETS").as_deref()) {
-        return Support::Off;
-    }
-    let find = |name| program(name).filter(|path| trusted(path).is_ok());
-    match find(HOST).filter(|_| kernel_filters()) {
-        Some(host) => Support::Ready(Arc::new(Programs {
-            host,
-            gpu: find(GPU),
-        })),
-        None => Support::Missing,
-    }
+    probe_support(
+        cfg!(target_os = "linux"),
+        std::env::var_os("BKPR_WIDGETS").as_deref(),
+        || {
+            let find = |name| program(name).filter(|path| trusted(path).is_ok());
+            let host = find(HOST).filter(|_| kernel_filters())?;
+            Some(Programs {
+                host,
+                gpu: find(GPU),
+            })
+        },
+    )
 }
 
 /// As if `probe` had found only this host.
@@ -564,7 +576,7 @@ impl App {
     /// don't hear of widgets, which still run.
     pub(super) fn offer_widgets(&mut self, graphics: bool, support: &Support) {
         self.chat.offer_widgets(support);
-        let widgets = graphics && matches!(support, Support::Ready(_));
+        let widgets = support.available(graphics);
         if widgets == self.widgets_reported || self.jobs.is_full() || self.jobs.contains(REPORT) {
             return;
         }
@@ -1553,8 +1565,7 @@ impl InlineWidgets {
         limit: u16,
     ) -> bool {
         self.running(key)
-            || matches!(self.support, Support::Ready(_))
-                && graphics
+            || self.support.available(graphics)
                 && limit >= MIN_ROWS
                 && runnable(file)
                 && self.has_room()
@@ -1603,7 +1614,7 @@ impl InlineWidgets {
             } else if !running && self.support == Support::Unknown {
                 "Widget".into()
             } else if !running && self.support == Support::Off {
-                "Widget off (BKPR_WIDGETS=1)".into()
+                "Widget off (set BKPR_WIDGETS=1)".into()
             } else if !running && self.support == Support::Missing {
                 "Widget: can't run on this computer".into()
             } else if limit < MIN_ROWS {
@@ -2127,20 +2138,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_exact_opt_in_enables_widgets() {
+    fn widget_defaults_and_overrides_respect_platform_and_support() {
         use std::os::unix::ffi::OsStrExt;
 
         for (value, enabled) in [
-            (None, false),
-            (Some(b"".as_slice()), false),
+            (None, true),
+            (Some(b"1".as_slice()), true),
             (Some(b"0".as_slice()), false),
+            (Some(b"".as_slice()), false),
             (Some(b"true".as_slice()), false),
             (Some(b"01".as_slice()), false),
             (Some(b"1 ".as_slice()), false),
             (Some(b"1\xff".as_slice()), false),
-            (Some(b"1".as_slice()), true),
         ] {
-            assert_eq!(opted_in(value.map(OsStr::from_bytes)), enabled, "{value:?}");
+            let value = value.map(OsStr::from_bytes);
+            let skip = || panic!("disabled widgets shouldn't probe programs");
+            assert_eq!(probe_support(false, value, skip), Support::Missing);
+
+            if enabled {
+                let found = || {
+                    Some(Programs {
+                        host: "/widget-host".into(),
+                        gpu: None,
+                    })
+                };
+                assert!(probe_support(true, value, found).available(true));
+                assert_eq!(probe_support(true, value, || None), Support::Missing);
+            } else {
+                assert_eq!(probe_support(true, value, skip), Support::Off);
+            }
         }
     }
 
