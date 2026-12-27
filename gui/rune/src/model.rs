@@ -1,7 +1,6 @@
 //! Navigation and data state for the Rune client, independent of any widget.
 //!
-//! The flow follows the production Slint mobile app (`gui/ui/mobile.slint` with
-//! `gui/foreground-runtime`): Sessions home → Manage sessions / Settings / SSH host profile, and
+//! The flow: Sessions home → Manage sessions / Settings / SSH host profile, and
 //! Sessions → Workspaces → Pane or Chat. The model never performs I/O. Intents queue
 //! [`Command`]s for the host, and results return as [`Event`]s tagged with the generation that
 //! requested them, so a late result for an abandoned screen never overwrites the current one.
@@ -737,7 +736,7 @@ pub enum Event {
     },
 }
 
-/// Connection state of one remote (Slint `RemoteConnection`).
+/// Connection state of one remote.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Conn {
     /// Switched off.
@@ -980,7 +979,7 @@ impl Usage {
         self.projection = Some(projection);
     }
 
-    /// The notice above the tiles, as production words it.
+    /// The notice above the tiles.
     pub fn notice(&self) -> String {
         match (&self.projection, &self.error) {
             (Some(_), Some(error)) => format!("Cached observations · {error}"),
@@ -1427,7 +1426,7 @@ pub struct Downloads {
     pub system: bool,
 }
 
-/// Number of retained session visits per app, as production keeps.
+/// Number of retained session visits per app.
 const RETAINED_VISITS: usize = 4;
 
 /// What the user does first without a device key.
@@ -2483,7 +2482,7 @@ impl Model {
         usage
             .projection
             .as_mut()
-            .and_then(|projection| projection.refresh_time(now_ms, sources, open, |_| {}))
+            .and_then(|projection| projection.refresh_time(now_ms, sources, open))
     }
 
     /// Whether a shell or workspace of the presented session is being created. Its outcome is
@@ -3864,7 +3863,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bkpr_foreground_transport::HostProfile;
+    use bkpr_foreground_transport::SavedProfile;
     use bkpr_mobile_core::chat_draft::Selection;
 
     fn key() -> DeviceKey {
@@ -3922,10 +3921,11 @@ mod tests {
         assert!(model.take_commands().is_empty());
     }
 
+    const PIN: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
     fn fixed() -> HostEntry {
-        let pin =
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
-        HostEntry::fixed(HostProfile::new("tower.example.org", "me", "", pin).unwrap())
+        HostEntry::fixed(HostProfile::new("tower.example.org", "me", "", PIN).unwrap())
     }
 
     fn session(id: &str) -> SessionEntry {
@@ -4767,25 +4767,71 @@ mod tests {
         assert!(!model.modal.as_ref().expect("form").same_form(&opened));
     }
 
-    /// The saved remotes of a store holding only `profile`.
-    fn stored(name: &str, profile: HostProfile, enabled: bool) -> Vec<HostEntry> {
-        let dir = format!("bkpr-rune-model-{name}-{}", std::process::id());
-        let dir = std::env::temp_dir().join(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("hosts.json");
-        crate::hosts::apply(&path, Change::Add(profile)).unwrap();
-        let load = || crate::hosts::load(Some(&path), &[]).unwrap();
-        if enabled {
-            let change = Change::Enable {
-                saved: load()[0].saved.clone().unwrap(),
+    /// A private hosts file with one saved remote, removed when dropped.
+    struct HostsFile(std::path::PathBuf);
+
+    impl HostsFile {
+        fn new(name: &str, profile: HostProfile) -> Self {
+            let dir = format!("bkpr-rune-model-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = Self(dir);
+            file.apply(Change::Add(profile));
+            file
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            self.0.join("hosts.json")
+        }
+
+        fn apply(&self, change: Change) {
+            crate::hosts::apply(&self.path(), change).unwrap();
+        }
+
+        fn load(&self) -> Vec<HostEntry> {
+            crate::hosts::load(Some(&self.path()), &[]).unwrap()
+        }
+
+        fn saved(&self) -> SavedProfile {
+            self.load()[0].saved.clone().unwrap()
+        }
+
+        fn enable(&self, enabled: bool) {
+            self.apply(Change::Enable {
+                saved: self.saved(),
                 credential: key().fingerprint,
                 enabled,
-            };
-            crate::hosts::apply(&path, change).unwrap();
+            });
         }
-        let hosts = load();
-        std::fs::remove_dir_all(&dir).unwrap();
-        hosts
+
+        fn listed(&self) -> Event {
+            Event::Hosts {
+                hosts: Ok(self.load()),
+                writable: true,
+            }
+        }
+
+        /// The app started anew with this file and the device key.
+        fn start(&self) -> Model {
+            let mut model = ready();
+            model.apply(self.listed());
+            model
+        }
+    }
+
+    impl Drop for HostsFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The saved remotes of a store holding only `profile`.
+    fn stored(name: &str, profile: HostProfile, enabled: bool) -> Vec<HostEntry> {
+        let file = HostsFile::new(name, profile);
+        if enabled {
+            file.enable(true);
+        }
+        file.load()
     }
 
     #[test]
@@ -5909,5 +5955,573 @@ mod tests {
         assert!(shown(&model, &thumbnail).available());
         assert!(shown(&model, &original).available());
         assert!(!kept(&model, &thumbnail));
+    }
+
+    /// The IDs of a remote's sessions on Home.
+    fn attached<'a>(model: &'a Model, remote: &str) -> Vec<&'a str> {
+        let remote = model.remote(remote).expect("remote");
+        let shown = remote.shown().into_iter();
+        shown.map(|session| session.session_id.as_str()).collect()
+    }
+
+    fn discovery(remote: &str, generation: u64, status: Discovery) -> Event {
+        Event::Discovery {
+            remote: remote.into(),
+            generation,
+            status,
+        }
+    }
+
+    #[test]
+    fn attached_sessions_come_back_by_id_after_switching_off_and_restarting() {
+        let file = HostsFile::new("picks", fixed().profile);
+        file.enable(true);
+        file.apply(Change::Session {
+            saved: file.saved(),
+            credential: key().fingerprint,
+            session: "kept".into(),
+            enabled: true,
+        });
+        let listed = || {
+            Discovery::Connected(vec![
+                session("other"),
+                SessionEntry {
+                    name: "another name".into(),
+                    daemon_id: Some("another-daemon".into()),
+                    ..session("kept")
+                },
+            ])
+        };
+        let id = file.load()[0].id.clone();
+
+        let mut model = file.start();
+        assert!(attached(&model, &id).is_empty(), "nothing confirmed yet");
+        let (first, _) = connecting(&mut model);
+        model.apply(discovery(&id, first, listed()));
+        assert_eq!(attached(&model, &id), ["kept"]);
+
+        file.enable(false);
+        model.apply(file.listed());
+        model.apply(discovery(&id, first, listed()));
+        assert_eq!(model.remote(&id).unwrap().conn, Conn::Off);
+        assert!(attached(&model, &id).is_empty());
+
+        let mut model = file.start();
+        assert_eq!(model.remote(&id).unwrap().conn, Conn::Off);
+        file.enable(true);
+        model.apply(file.listed());
+        assert!(attached(&model, &id).is_empty(), "nothing confirmed yet");
+        let (again, _) = connecting(&mut model);
+        model.apply(discovery(&id, again, listed()));
+        assert_eq!(attached(&model, &id), ["kept"]);
+        assert_eq!(model.page, Page::Home);
+    }
+
+    #[test]
+    fn another_device_key_or_profile_never_takes_over_the_old_connection() {
+        type Replace = fn(&HostsFile) -> Event;
+        let replacements: [Replace; 2] = [
+            |_| {
+                Event::Key(Ok(Some(DeviceKey {
+                    fingerprint: "SHA256:another".into(),
+                    public_line: None,
+                })))
+            },
+            |file| {
+                let profile = HostProfile::new("new.example.org", "me", "", PIN).unwrap();
+                file.apply(Change::Replace(file.saved(), profile));
+                file.listed()
+            },
+        ];
+        for (case, replace) in replacements.into_iter().enumerate() {
+            let file = HostsFile::new(&format!("replaced-{case}"), fixed().profile);
+            file.enable(true);
+            file.apply(Change::Session {
+                saved: file.saved(),
+                credential: key().fingerprint,
+                session: "s1".into(),
+                enabled: true,
+            });
+            let id = file.load()[0].id.clone();
+            let mut model = file.start();
+            let (generation, cancel) = connecting(&mut model);
+            let replaced = replace(&file);
+            model.apply(replaced);
+            assert!(cancel.is_cancelled());
+            let sessions = Discovery::Connected(vec![session("s1")]);
+            model.apply(discovery(&id, generation, sessions));
+            let remote = model.remote(&id).unwrap();
+            assert!(remote.conn == Conn::Off && !remote.enabled);
+            assert!(remote.sessions.is_none() && remote.picks.is_empty());
+            assert!(
+                !(model.take_commands().iter())
+                    .any(|command| matches!(command, Command::Connect { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_pane_goes_on_while_another_remote_reconnects_or_is_switched_off() {
+        let (mut model, watch) = typing();
+        let mut other = fixed();
+        other.id = "other".into();
+        model.apply(Event::Hosts {
+            hosts: Ok(vec![fixed(), other]),
+            writable: false,
+        });
+        model.toggle_connection("other", true);
+        let (generation, _) = connecting(&mut model);
+        type Step = Box<dyn Fn(&mut Model)>;
+        let report = |status: Discovery| -> Step {
+            Box::new(move |model| model.apply(discovery("other", generation, status.clone())))
+        };
+        let steps: [Step; 4] = [
+            report(Discovery::Retrying("transport closed".into())),
+            report(Discovery::Connected(vec![session("s1")])),
+            report(Discovery::Failed(Fault::other("transport closed"))),
+            Box::new(|model| model.toggle_connection("other", false)),
+        ];
+        for step in steps {
+            step(&mut model);
+            assert!(model.pane_input(PaneInput::Text("a".into())));
+            model.apply(Event::Input(watch, PaneInputOutcome::Accepted, None));
+            let pane = model.pane.as_ref().expect("pane");
+            assert_eq!((pane.generation, pane.input), (watch, InputState::Enabled));
+            assert_eq!(pane.message(), None);
+            assert_eq!(model.page, Page::Pane);
+            assert!(model.remote("cli").unwrap().connected());
+            let disturbs = |command: &Command| match command {
+                Command::StopPane => true,
+                Command::Disconnect(id) => id == "cli",
+                _ => false,
+            };
+            assert!(!model.take_commands().iter().any(disturbs));
+        }
+        assert_eq!(model.remote("other").unwrap().conn, Conn::Off);
+    }
+
+    #[test]
+    fn a_session_that_refuses_its_summary_keeps_its_remote_connected() {
+        let mut model = ready();
+        connected(&mut model);
+        model.toggle_session("cli", "s1", true);
+        let summary = (model.take_commands().iter()).find_map(|command| match command {
+            Command::Summary { generation, .. } => Some(*generation),
+            _ => None,
+        });
+        model.apply(Event::Summary {
+            remote: "cli".into(),
+            generation: summary.expect("summary"),
+            session_id: "s1".into(),
+            result: Err(Fault {
+                message: "session startup failed".into(),
+                kind: FaultKind::Refused,
+            }),
+        });
+        let remote = model.remote("cli").unwrap();
+        assert!(remote.connected());
+        assert_eq!(
+            remote.summaries.get("s1"),
+            Some(&Summary::Unavailable("session startup failed".into()))
+        );
+        assert_eq!(attached(&model, "cli"), ["s1"]);
+    }
+
+    #[test]
+    fn settings_stay_open_while_the_app_is_away() {
+        let mut model = ready();
+        connected(&mut model);
+        model.open_settings();
+        // Android's permission dialog takes the foreground.
+        model.set_foreground(false);
+        assert_eq!(model.page, Page::Settings);
+        assert!(!model.remote("cli").unwrap().connected());
+        model.take_commands();
+        model.set_foreground(true);
+        discovered(&mut model);
+        assert_eq!(model.page, Page::Settings);
+        assert!(model.back());
+        assert_eq!(model.page, Page::Home);
+    }
+
+    #[test]
+    fn a_creation_settled_after_leaving_shows_at_the_next_visit() {
+        let mut model = workspaces();
+        model.new_shell("workspace-docs");
+        let created = model.visit().unwrap().creation_request.unwrap();
+        model.go_home();
+        let mut catalog = crate::fixtures::catalog();
+        let mut workspace = catalog.workspaces[0].clone();
+        workspace.workspace_id = "new".into();
+        catalog.workspaces.push(workspace);
+        model.apply(Event::Created {
+            generation: created,
+            outcome: CreationOutcome::Accepted(catalog),
+        });
+        assert_eq!(model.page, Page::Home);
+        model.open_session("cli", "s1", None);
+        let visit = model.visit().unwrap();
+        assert_eq!(visit.creation, Creation::Idle);
+        let workspaces = &visit.catalog.as_ref().unwrap().workspaces;
+        assert_eq!(workspaces.last().unwrap().workspace_id, "new");
+    }
+
+    /// An opened pane that runs and waits for its input grant.
+    fn enabling() -> (Model, u64) {
+        let mut model = workspaces();
+        model.open_pane("pane-shell");
+        let watch = model.pane.as_ref().unwrap().generation;
+        model.apply(Event::Running(watch, true));
+        assert_eq!(model.pane.as_ref().unwrap().input, InputState::Enabling);
+        model.take_commands();
+        (model, watch)
+    }
+
+    #[test]
+    fn a_grant_that_comes_after_leaving_the_app_enables_nothing() {
+        let (mut model, watch) = enabling();
+        let late = |model: &mut Model| {
+            model.apply(Event::Input(watch, PaneInputOutcome::Enabled, None));
+        };
+        model.set_foreground(false);
+        late(&mut model);
+        assert_eq!(model.pane.as_ref().unwrap().input, InputState::Off);
+        model.take_commands();
+
+        model.set_foreground(true);
+        discovered(&mut model);
+        let watch = model.pane.as_ref().unwrap().generation;
+        model.apply(Event::Running(watch, true));
+        late(&mut model);
+        assert_eq!(model.pane.as_ref().unwrap().input, InputState::Enabling);
+        assert!(!model.pane_input(PaneInput::Text("early".into())));
+        model.apply(Event::Input(watch, PaneInputOutcome::Enabled, None));
+        assert!(model.pane_input(PaneInput::Text("a".into())));
+    }
+
+    #[test]
+    fn input_before_its_grant_is_reported_and_never_queued() {
+        let (mut model, watch) = enabling();
+        assert!(!model.pane_input(PaneInput::Text("early".into())));
+        assert_eq!(model.submit_line("early".into()), None);
+        let pane = model.pane.as_ref().unwrap();
+        assert_eq!((pane.pending, pane.submitting), (0, None));
+        assert_eq!(pane.message(), Some(INPUT_NOT_READY));
+        model.apply(Event::Input(watch, PaneInputOutcome::Enabled, None));
+        assert!(model.take_commands().is_empty());
+    }
+
+    #[test]
+    fn a_key_without_terminal_input_keeps_the_grant() {
+        let (mut model, watch) = typing();
+        assert!(model.pane_input(PaneInput::Text("a".into())));
+        model.apply(Event::Input(watch, PaneInputOutcome::NoBytes, None));
+        let pane = model.pane.as_ref().unwrap();
+        assert_eq!((pane.pending, pane.input), (0, InputState::Enabled));
+        assert_eq!(pane.message(), Some("This key produced no terminal input."));
+        assert!(model.pane_input(PaneInput::Text("b".into())));
+    }
+
+    #[test]
+    fn unconfirmed_input_stays_blocked_and_reported_after_older_receipts() {
+        for (outcome, notice) in [
+            (PaneInputOutcome::Unknown, INPUT_UNKNOWN),
+            (PaneInputOutcome::EnterUnknown, ENTER_UNKNOWN),
+        ] {
+            let (mut model, watch) = typing();
+            for text in ["a", "b"] {
+                assert!(model.pane_input(PaneInput::Text(text.into())));
+            }
+            model.take_commands();
+            model.apply(Event::Input(watch, outcome, None));
+            model.apply(Event::Input(watch, PaneInputOutcome::Canceled, None));
+            let pane = model.pane.as_ref().unwrap();
+            assert_eq!((pane.pending, pane.input), (0, InputState::Blocked));
+            assert_eq!(pane.message(), Some(notice));
+            assert!(!model.pane_input(PaneInput::Text("c".into())));
+            assert!(model.take_commands().is_empty(), "asked for another grant");
+        }
+    }
+
+    #[test]
+    fn only_a_scene_shown_by_its_own_watch_is_acknowledged() {
+        use bkpr_protocol::scene_wire;
+        use tokio::sync::oneshot;
+        // The scene says it is `revision`, and the transport that it is `announced`.
+        let scene = |revision: u64, announced: u64| {
+            let frame = crate::fixtures::terminal_frame();
+            let bytes = scene_wire::encode(&frame, revision, None, revision, &[]).unwrap();
+            let (projected, receipt) = oneshot::channel();
+            let scene = PaneScene {
+                revision: announced,
+                scene: scene_wire::decode(&bytes).unwrap(),
+                projected,
+            };
+            (scene, receipt)
+        };
+        let (mut model, watch) = typing();
+        let (shown, mut receipt) = scene(1, 1);
+        model.apply(Event::Scene(watch, shown));
+        assert_eq!(receipt.try_recv(), Ok(()));
+
+        let closed = Err(oneshot::error::TryRecvError::Closed);
+        let (refused, mut receipt) = scene(2, 3);
+        model.apply(Event::Scene(watch, refused));
+        assert_eq!(receipt.try_recv(), closed);
+
+        model.set_foreground(false);
+        let (late, mut receipt) = scene(2, 2);
+        model.apply(Event::Scene(watch, late));
+        assert_eq!(receipt.try_recv(), closed);
+        let pane = model.pane.as_ref().unwrap();
+        assert_eq!(pane.terminal.revision(), 1);
+    }
+
+    #[test]
+    fn a_paused_usage_watch_changes_nothing_and_a_withdrawal_leaves_no_accounts() {
+        use bkpr_protocol::usage::UsageVersionRequirement;
+        // A harness too old to report, which has no account to show.
+        let outdated = |minimum: &str| {
+            let mut view = crate::fixtures::usage(crate::chat::now_ms());
+            let source = Arc::make_mut(&mut Arc::make_mut(&mut view.sources)[0]);
+            source.report.accounts.clear();
+            source.report.version_requirement = Some(UsageVersionRequirement {
+                actual_version: None,
+                minimum_version: minimum.into(),
+            });
+            view.accounts.clear();
+            view.providers.clear();
+            view.focus[0].clear();
+            view
+        };
+        let usage = |model: &Model| {
+            let usage = &model.visit().unwrap().usage;
+            let shown = usage.projection.as_ref().expect("projection");
+            let messages = shown.requirements.iter().map(|row| row.message.clone());
+            let messages: Vec<String> = messages.collect();
+            (shown.accounts.len(), messages, usage.notice())
+        };
+        let mut model = workspaces();
+        model.receive_usage(crate::fixtures::usage(crate::chat::now_ms()));
+        assert_eq!(usage(&model).0, 1);
+        model.receive_usage(UsageView::default());
+        let none = "No usage reported by native harnesses".to_owned();
+        assert_eq!(usage(&model), (0, Vec::new(), none.clone()));
+
+        model.receive_usage(outdated("2.0.0"));
+        let (accounts, messages, _) = usage(&model);
+        assert_eq!((accounts, messages.len()), (0, 1));
+        assert!(messages[0].contains("2.0.0"));
+        model.receive_usage(UsageView::default());
+        assert_eq!(usage(&model), (0, Vec::new(), none));
+
+        model.receive_usage(outdated("2.0.0"));
+        let watch = model.visit().unwrap().usage.generation;
+        model.set_foreground(false);
+        model.apply(Event::Usage {
+            generation: watch,
+            result: Ok(outdated("3.0.0")),
+        });
+        let (_, messages, notice) = usage(&model);
+        assert!(messages[0].contains("2.0.0"));
+        assert!(notice.starts_with("Cached observations"));
+    }
+
+    /// Two saved remotes that are connected, each with its session "s1" attached, and their IDs.
+    fn two_remotes(name: &str) -> (HostsFile, Model, [String; 2]) {
+        let file = HostsFile::new(name, fixed().profile);
+        let other = HostProfile::new("other.example.org", "me", "", PIN).unwrap();
+        file.apply(Change::Add(other));
+        for index in 0..2 {
+            let saved = || file.load()[index].saved.clone().unwrap();
+            file.apply(Change::Enable {
+                saved: saved(),
+                credential: key().fingerprint,
+                enabled: true,
+            });
+            file.apply(Change::Session {
+                saved: saved(),
+                credential: key().fingerprint,
+                session: "s1".into(),
+                enabled: true,
+            });
+        }
+        let mut model = file.start();
+        let mut remotes = Vec::new();
+        for command in model.take_commands() {
+            if let Command::Connect {
+                host, generation, ..
+            } = command
+            {
+                let sessions = Discovery::Connected(vec![session("s1")]);
+                model.apply(discovery(&host.id, generation, sessions));
+                remotes.push(host.id.clone());
+            }
+        }
+        model.take_commands();
+        let remotes = remotes.try_into().expect("two connections");
+        (file, model, remotes)
+    }
+
+    /// Answer the read of the open session's workspaces, the first of which is called `name`.
+    fn read_workspaces(model: &mut Model, name: &str) {
+        let mut catalog = crate::fixtures::catalog();
+        catalog.workspaces[0].workspace_name = name.into();
+        let generation = model.visit().unwrap().generation;
+        model.apply(Event::Catalog {
+            generation,
+            result: Ok(catalog),
+        });
+    }
+
+    #[test]
+    fn a_reopened_session_shows_its_own_workspaces_until_they_are_read_again() {
+        let (_file, mut model, [one, two]) = two_remotes("kept-workspaces");
+        let shown = |model: &Model| {
+            let visit = model.visit().unwrap();
+            let catalog = visit.catalog.as_ref();
+            (
+                catalog.map(|catalog| catalog.workspaces[0].workspace_name.clone()),
+                model.overview_status(visit).map(str::to_owned),
+            )
+        };
+        let refreshing = Some("Refreshing workspaces…".to_owned());
+        // Both sessions have the same name and ID.
+        for (remote, name) in [(&one, "atlas"), (&two, "birch")] {
+            model.open_session(remote, "s1", None);
+            assert_eq!(shown(&model), (None, None), "{name}");
+            assert!(model.visit().unwrap().refreshing);
+            read_workspaces(&mut model, name);
+            assert_eq!(shown(&model), (Some(name.into()), None));
+            model.back();
+        }
+        for (remote, name) in [(&one, "atlas"), (&two, "birch")] {
+            model.open_session(remote, "s1", None);
+            assert_eq!(shown(&model), (Some(name.into()), refreshing.clone()));
+            read_workspaces(&mut model, "renamed");
+            assert_eq!(shown(&model), (Some("renamed".into()), None));
+            model.back();
+        }
+    }
+
+    #[test]
+    fn deleting_a_connected_remote_leaves_the_other_usable() {
+        let (file, mut model, [deleted, kept]) = two_remotes("two");
+        let (deleted, kept) = (deleted.as_str(), kept.as_str());
+        model.open_manage();
+        model.take_commands();
+
+        model.delete_remote(deleted);
+        let mut commands = model.take_commands();
+        let store = commands
+            .iter()
+            .position(|c| matches!(c, Command::Store { .. }));
+        let Command::Store { generation, change } = commands.remove(store.expect("store")) else {
+            unreachable!()
+        };
+        file.apply(change);
+        model.apply(Event::Stored {
+            generation,
+            result: Ok(None),
+        });
+        model.apply(file.listed());
+        commands.extend(model.take_commands());
+        let ended: Vec<&str> = (commands.iter())
+            .filter_map(|command| match command {
+                Command::Disconnect(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ended, [deleted]);
+        assert!(model.remote(deleted).is_none());
+        assert!(model.remote(kept).unwrap().connected());
+        assert_eq!(attached(&model, kept), ["s1"]);
+
+        model.open_session(kept, "s1", None);
+        let generation = model.visit().unwrap().generation;
+        model.apply(Event::Catalog {
+            generation,
+            result: Ok(crate::fixtures::catalog()),
+        });
+        model.open_pane("pane-shell");
+        let watch = model.pane.as_ref().unwrap().generation;
+        assert!(
+            model.take_commands().iter().any(
+                |command| matches!(command, Command::WatchPane { remote, .. } if remote == kept)
+            )
+        );
+        model.apply(Event::Running(watch, true));
+        model.apply(Event::Input(watch, PaneInputOutcome::Enabled, None));
+        assert!(model.pane_input(PaneInput::Text("a".into())));
+    }
+
+    /// Whatever a lost connection left unconfirmed, the pane opened after reconnecting is only sent
+    /// what is typed there.
+    #[test]
+    fn input_left_unconfirmed_is_not_sent_again_after_reconnecting() {
+        fn inputs(commands: &[Command]) -> usize {
+            let inputs = commands.iter();
+            inputs
+                .filter(|command| matches!(command, Command::PaneInput { .. }))
+                .count()
+        }
+        type Leave = fn(&mut Model, u64);
+        let cases: [(Leave, &str); 3] = [
+            (
+                |model, _| assert!(model.pane_input(PaneInput::Text("a".into()))),
+                QUEUED_INPUT_UNKNOWN,
+            ),
+            (
+                |model, _| assert!(model.submit_line("ls".into()).is_some()),
+                QUEUED_INPUT_UNKNOWN,
+            ),
+            (
+                |model, watch| {
+                    let line = model.submit_line("ls".into());
+                    let unknown = PaneInputOutcome::EnterUnknown;
+                    model.apply(Event::Input(watch, unknown, line));
+                },
+                ENTER_UNKNOWN,
+            ),
+        ];
+        for (leave, warning) in cases {
+            let (mut model, watch) = typing();
+            model.take_commands();
+            leave(&mut model, watch);
+            assert_eq!(inputs(&model.take_commands()), 1);
+            let lost = Err(Fault::other("early eof"));
+            model.apply(Event::PaneEnded(watch, lost));
+            assert!(model.pane.is_none());
+            let message = &model.message.as_ref().expect("a warning").0;
+            assert!(message.contains(warning), "{message}");
+
+            let mut commands = model.take_commands();
+            let connect = commands.iter().find_map(|command| match command {
+                Command::Connect { generation, .. } => Some(*generation),
+                _ => None,
+            });
+            let sessions = Discovery::Connected(vec![session("s1")]);
+            model.apply(discovery("cli", connect.expect("connect"), sessions));
+            model.open_session("cli", "s1", None);
+            let generation = model.visit().unwrap().generation;
+            model.apply(Event::Catalog {
+                generation,
+                result: Ok(crate::fixtures::catalog()),
+            });
+            model.open_pane("pane-shell");
+            let again = model.pane.as_ref().unwrap().generation;
+            assert_ne!(again, watch);
+            model.apply(Event::Running(again, true));
+            model.apply(Event::Input(again, PaneInputOutcome::Enabled, None));
+            commands.extend(model.take_commands());
+            // The request for the grant is input too, but carries nothing.
+            let sent = commands.iter().filter(|command| match command {
+                Command::PaneInput { input, .. } => !matches!(input, PaneInput::Enable),
+                _ => false,
+            });
+            assert_eq!(sent.count(), 0);
+            assert!(model.pane_input(PaneInput::Text("b".into())));
+            assert_eq!(inputs(&model.take_commands()), 1);
+        }
     }
 }

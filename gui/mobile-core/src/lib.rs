@@ -1,8 +1,8 @@
-//! Presentation rules shared by the Slint and Rune mobile front ends.
+//! Presentation rules of the mobile app.
 //!
 //! The crate turns backend facts and stored preferences into plain rows, blocks and values. It
-//! has no UI toolkit or platform dependency; each front end maps the results onto its
-//! own models and components.
+//! has no UI toolkit or platform dependency; the app maps the results onto its own models and
+//! components.
 
 #[cfg(feature = "storage")]
 pub mod appearance;

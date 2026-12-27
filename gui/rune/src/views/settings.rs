@@ -1,4 +1,4 @@
-//! Settings (Slint `settings.slint`): glass appearance, the download folder and per-host
+//! Settings: glass appearance, the download folder and per-host
 //! notifications.
 
 use super::{Insets, pinned_back, scene};

@@ -1,7 +1,7 @@
-//! The glass appearance preference: production's stored schema with this client's slider bounds.
+//! The glass appearance preference: its stored schema and slider bounds.
 //!
-//! `bkpr_mobile_core::appearance` owns the file; an in-place upgrade reads what the Slint app
-//! wrote. The bounds repeat the Slint `Appearance` global (`gui/ui/components/theme.slint`).
+//! `bkpr_mobile_core::appearance` owns the file; an in-place upgrade reads what the
+//! Slint releases up to v0.23.0 wrote.
 
 pub use bkpr_mobile_core::appearance::{FILE, GlassPreference, Range, Ranges};
 

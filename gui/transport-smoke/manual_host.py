@@ -208,8 +208,7 @@ def seed_demo_chat(owned, listener, server, bkpr, ssh, ssh_root, user, session, 
     def commands(label, requests):
         return channel_commands(attempt, label, session, requests)
 
-    _, verify, _ = seed_history(commands, workspace)
-    seeded = verify()["after"]
+    seeded = seed_history(commands, workspace)
     return seeded["last_sequence"], {"argv": argv, "env": env, "session": session, "channel": seeded["id"]}
 
 

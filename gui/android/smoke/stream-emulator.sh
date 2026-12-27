@@ -3,7 +3,7 @@ set -euo pipefail
 
 fail() { echo "stream-emulator: $*" >&2; exit 1; }
 
-(( $# )) || fail 'Usage: stream-emulator.sh PREVIEW_APK [FOREGROUND_APK] [-- COMMAND [ARG...]], or --test-lab FOREGROUND_APK BKPR_BIN_DIR'
+(( $# )) || fail 'Usage: stream-emulator.sh APK [-- COMMAND [ARG...]], or --test-lab APK BKPR_BIN_DIR'
 [[ ${BKPR_ANDROID_EMULATOR_SDK:-} && ${BKPR_ANDROID_NOVNC_WEB_ROOT:-} ]] \
     || fail 'Enter .#mobile-android-stream after explicitly accepting the Android SDK license.'
 [[ -f $BKPR_ANDROID_NOVNC_WEB_ROOT/vnc.html ]] || fail 'The noVNC web assets are incomplete.'
@@ -13,12 +13,12 @@ done
 launcher="$(dirname -- "${BASH_SOURCE[0]}")/local-emulator.sh"
 lab=
 if [[ $1 == --test-lab ]]; then
-    (( $# == 3 )) || fail 'Usage: stream-emulator.sh --test-lab FOREGROUND_APK BKPR_BIN_DIR'
+    (( $# == 3 )) || fail 'Usage: stream-emulator.sh --test-lab APK BKPR_BIN_DIR'
     [[ -r ${BKPR_ANDROID_NTFY_APK:-} && -r ${BKPR_ANDROID_NTFY_SERVER:-} ]] \
         || fail 'Enter .#mobile-android-lab to run the test lab.'
-    [[ -f $2 && -x $3/bkpr && -x $3/bkprd ]] || fail 'Expected a foreground APK and matching bkpr/bkprd binaries.'
+    [[ -f $2 && -x $3/bkpr && -x $3/bkprd ]] || fail 'Expected an APK and matching bkpr/bkprd binaries.'
     lab=1
-    foreground=$(realpath -- "$2")
+    apk=$(realpath -- "$2")
     pair=$(realpath -- "$3")
 fi
 
@@ -142,7 +142,7 @@ if [[ $lab ]]; then
         --net --pid --fork --kill-child=TERM --mount-proc -- bash -eu -c '
             ip link set lo up
             exec bash "$@"
-        ' lab "$launcher" --foreground-only "$foreground" -- \
+        ' lab "$launcher" "$apk" -- \
         python3 -B "$PWD/gui/transport-smoke/interactive_lab.py" run "$pair" "$stream_dir" <&3 3<&- &
 else
     bash "$launcher" "$@" <&3 3<&- &

@@ -1,4 +1,4 @@
-//! Markdown tables (`markdown-table.slint`): a ruled grid sized by its content, scrolling
+//! Markdown tables: a ruled grid sized by its content, scrolling
 //! sideways across the whole screen when it is wider than the text column.
 
 use super::post::{GUTTER, rich_text};

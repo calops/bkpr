@@ -31,7 +31,6 @@ name+=-$origin
 export LC_ALL=C.UTF-8
 android_dir="$host_dir/../android"
 source "$android_dir/apk.sh"
-offline_inputs=1
 entry_time=1980-01-01T00:00:00Z
 set_launcher_style
 use_sdk

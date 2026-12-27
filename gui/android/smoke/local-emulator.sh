@@ -1,33 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() {
-    echo 'Usage: local-emulator.sh {PREVIEW_APK [FOREGROUND_APK] | --foreground-only FOREGROUND_APK} [-- COMMAND [ARG...]]' >&2
-    exit 2
-}
+usage() { echo 'Usage: local-emulator.sh APK [-- COMMAND [ARG...]]' >&2; exit 2; }
 fail() { echo "local-emulator: $*" >&2; exit 1; }
 
 (( $# )) || usage
-preview= foreground=
-if [[ $1 == --foreground-only ]]; then
-    (( $# >= 2 )) || usage
-    foreground=$2
-    shift 2
-else
-    preview=$1
-    shift
-    if (( $# )) && [[ $1 != -- ]]; then
-        foreground=$1
-        shift
-    fi
-fi
+apk=$1
+shift
 if (( $# )); then
     [[ $1 == -- ]] && (( $# > 1 )) || usage
     shift
 fi
-[[ ! $preview || -f $preview ]] || fail "Preview APK not found: $preview"
-[[ $preview || $foreground ]] || usage
-[[ ! $foreground || -f $foreground ]] || fail "Foreground APK not found: $foreground"
+[[ -f $apk ]] || fail "APK not found: $apk"
 keyboard=${BKPR_ANDROID_HARDWARE_KEYBOARD:-yes}
 [[ $keyboard == yes || $keyboard == no ]] || fail 'BKPR_ANDROID_HARDWARE_KEYBOARD must be yes or no.'
 [[ ${BKPR_ANDROID_EMULATOR_SDK:-} ]] || fail 'Enter .#mobile-android-emulator after explicitly accepting the Android SDK license.'
@@ -140,15 +124,10 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/avd-keyboard.sh"
 configure_avd_keyboard "$keyboard" "$adb" "$ANDROID_ADB_SERVER_PORT" "$ANDROID_SERIAL" "$avd"
 device shell input keyevent KEYCODE_WAKEUP
 device shell wm dismiss-keyguard
-if [[ $preview ]]; then device install "$preview"; fi
-app=dev.bkpr.preview
-if [[ $foreground ]]; then
-    device install "$foreground"
-    app=dev.bkpr
-fi
-launch=$(device shell am start -W -n "$app/dev.bkpr.android.BkprActivity")
+device install "$apk"
+launch=$(device shell am start -W -n dev.bkpr/dev.bkpr.android.BkprActivity)
 printf '%s\n' "$launch"
-[[ $launch == *'Status: ok'* ]] || fail "Could not launch $app."
+[[ $launch == *'Status: ok'* ]] || fail 'Could not launch Bkpr.'
 echo "Private ADB: adb -P $ANDROID_ADB_SERVER_PORT -s $ANDROID_SERIAL (keep this launcher running)." >&2
 echo 'Close the emulator window or press Ctrl+C here to shut down and discard the private device.' >&2
 

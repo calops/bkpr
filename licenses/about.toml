@@ -14,8 +14,6 @@ accepted = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "MPL-2.0",
-    # The Android app uses Slint's royalty-free grant, not its GPL or paid licenses.
-    "LicenseRef-Slint-Royalty-free-2.0",
 ]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true

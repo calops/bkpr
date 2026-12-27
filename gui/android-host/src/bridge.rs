@@ -1,10 +1,8 @@
 use jni::{
-    Env, JValue,
+    Env,
     errors::{Error, Result},
-    jni_sig, jni_str,
     objects::JObject,
     refs::Global,
-    strings::JNIStr,
     vm::JavaVM,
 };
 use std::sync::{Arc, Mutex};
@@ -63,19 +61,6 @@ impl Bridge {
             .and_then(|current| current.clone())
     }
 
-    /// Follow the bridge owned by `activity`, whose class has a `bridge()` method.
-    pub fn attach_activity(&self, env: &mut Env<'_>, activity: &JObject<'_>) -> Result<()> {
-        let bridge = env
-            .call_method(
-                activity,
-                jni_str!("bridge"),
-                jni_sig!("()Ldev/bkpr/android/ActivityBridge;"),
-                &[],
-            )?
-            .l()?;
-        self.attach(env, &bridge)
-    }
-
     /// The process's Java VM.
     pub fn vm(&self) -> &JavaVM {
         &self.0.vm
@@ -97,28 +82,5 @@ impl Bridge {
         self.0
             .vm
             .attach_current_thread_for_scope(|env| call(env, bridge.as_ref().as_ref()))
-    }
-
-    /// Ask the visible Activity to open a validated external link.
-    pub fn open_link(&self, url: &str) -> Result<()> {
-        self.call_text(jni_str!("openExternalLink"), url)
-    }
-
-    /// Show a short system message.
-    pub fn notice(&self, text: &str) -> Result<()> {
-        self.call_text(jni_str!("notice"), text)
-    }
-
-    fn call_text(&self, method: &JNIStr, text: &str) -> Result<()> {
-        self.with(|env, bridge| {
-            let text = env.new_string(text)?;
-            env.call_method(
-                bridge,
-                method,
-                jni_sig!("(Ljava/lang/String;)V"),
-                &[JValue::Object(&text)],
-            )?
-            .v()
-        })
     }
 }

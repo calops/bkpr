@@ -1,4 +1,4 @@
-//! Headless checks of the presented view tree: the glass preference, Slint-equivalent motion and
+//! Headless checks of the presented view tree: the glass preference, motion and
 //! scrolling, measured on the elements Rune actually lays out and paints.
 
 use crate::app::{self, AppState, Backend};
@@ -40,6 +40,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "chat_page_tests.rs"]
+mod chat_page_tests;
 #[path = "composer_tests.rs"]
 mod composer_tests;
 #[path = "long_word_tests.rs"]
@@ -354,10 +356,10 @@ fn solid_surfaces_keep_the_shadow_of_the_default_glass() {
     }
 }
 
-/// Slint casts a surface's shadow from its translucent face and blurs it with the backdrop, so
-/// glass is lightest along its top edge. The levels are the production app's on the emulator.
+/// A surface casts its shadow from its translucent face and blurs it with the backdrop, so
+/// glass is lightest along its top edge. The levels were measured on the emulator.
 #[test]
-fn glass_is_shaded_by_its_own_shadow_as_in_slint() {
+fn glass_is_shaded_by_its_own_shadow() {
     let light = [
         (2.0, 0xF3),
         (4.0, 0xF2),
@@ -370,11 +372,11 @@ fn glass_is_shaded_by_its_own_shadow_as_in_slint() {
         let mut on = scene("home", PHONE, night, glass(true));
         let mut off = scene("home", PHONE, night, glass(false));
         let solid = level(&mut off, "manage-sessions", 40.0);
-        for (y, slint) in levels {
+        for (y, expected) in levels {
             let level = level(&mut on, "manage-sessions", y);
             assert!(
-                level.abs_diff(slint) <= 1,
-                "{y}: {level:#x}, not {slint:#x}"
+                level.abs_diff(expected) <= 1,
+                "{y}: {level:#x}, not {expected:#x}"
             );
             assert_eq!(self::level(&mut off, "manage-sessions", y), solid);
         }
@@ -400,7 +402,7 @@ fn glass_face_follows_a_press_on_its_control() {
     assert_eq!(face(&stepper), resting);
 }
 
-/// The public key fills each line as Slint's `char-wrap` does, instead of breaking after the
+/// The public key fills each line instead of breaking after the
 /// algorithm name.
 #[test]
 fn device_key_fills_its_lines() {
@@ -1722,7 +1724,7 @@ fn the_jump_circle_hands_its_keys_to_the_transcript() {
     let end = offset(&stepper, "transcript");
     assert_eq!(end, scroll_max(&stepper, "transcript"));
 
-    // The transcript scrolls with the keys Slint's does.
+    // The transcript scrolls with these keys.
     press_key(&mut stepper, rune::Key::Up);
     stepper.step_frames(60).expect("up");
     assert!((end - offset(&stepper, "transcript") - 40.0).abs() < 1.0);
@@ -2123,10 +2125,10 @@ fn levels<const N: usize>(stepper: &mut Stepper, points: [(f32, f32); N]) -> [f3
     })
 }
 
-/// Slint fades most dialogs over their dimmed page, but the SSH ones together with their scrim.
+/// Most dialogs fade over their dimmed page, but the SSH ones together with their scrim.
 /// The page beside the card tells how open the dialog is; the card must agree.
 #[test]
-fn a_moving_dialog_blends_with_its_page_as_in_slint() {
+fn a_moving_dialog_blends_with_its_page() {
     let mut wrong = Vec::new();
     for (name, button, together) in [
         ("consent", "consent-affirm", false),

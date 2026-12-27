@@ -1,0 +1,1 @@
+../../../../../../target/rune-sdk/source/crates/rune-host/src/platform/text_offsets.rs

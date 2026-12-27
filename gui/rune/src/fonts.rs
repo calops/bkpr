@@ -1,9 +1,8 @@
-//! The production type system: Android's Roboto Flex, DejaVu Sans Mono for monospace interface text
+//! The type system: Android's Roboto Flex, DejaVu Sans Mono for monospace interface text
 //! and JetBrains Mono Nerd Font for the terminal only.
 //!
-//! `build.rs` bundles the same font files the Slint app embeds; their licenses ship in
-//! `assets/licenses`. Line heights are the fonts' natural ones (ascent plus descent), as Slint
-//! lays text out, instead of Rune's 1.25 default.
+//! `build.rs` bundles the font files; their licenses ship in `assets/licenses`. Line heights are
+//! the fonts' natural ones (ascent plus descent) instead of Rune's 1.25 default.
 
 use rune::{Family, OpticalSize, TextStyle};
 
@@ -26,9 +25,8 @@ pub const FILES: &[&[u8]] = &[
     include_bytes!(concat!(env!("OUT_DIR"), "/DejaVuSans-Bold.ttf")),
 ];
 
-/// CSS family lists for sans and monospace text. The sans slot is what Slint's
-/// font matching picks on Android, Roboto Flex, whose widths differ from Roboto's; the terminal
-/// face supplies private-use file glyphs neither covers.
+/// CSS family lists for sans and monospace text. The sans slot is Android's Roboto Flex, whose
+/// widths differ from Roboto's; the terminal face supplies private-use file glyphs neither covers.
 pub const FAMILIES: (&str, &str) = (
     "Roboto Flex, Roboto, DejaVu Sans, sans-serif, JetBrainsMono Nerd Font Mono",
     "DejaVu Sans Mono, JetBrainsMono Nerd Font Mono",
@@ -41,12 +39,12 @@ const MONO_LINE: f32 = 1.164_062_5;
 /// JetBrains Mono's column advance relative to its size.
 const TERMINAL_ADVANCE: f32 = 0.6;
 
-/// Terminal font size in points (Slint `TerminalFont.size`).
+/// Terminal font size in points.
 pub const TERMINAL_SIZE: f32 = 14.0;
-/// Terminal cell in points before rounding up to device pixels (Slint `TerminalFont`).
+/// Terminal cell in points before rounding up to device pixels.
 const TERMINAL_CELL: (f32, f32) = (9.0, 20.0);
 
-/// Sans text at `size` points and `weight`, with the font's default optical size as Slint draws it.
+/// Sans text at `size` points and `weight`, with the font's default optical size.
 pub fn sans(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
         .lh(sans_line(size))
@@ -63,7 +61,7 @@ pub fn mono(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).mono().lh(size * MONO_LINE)
 }
 
-/// Height of one line set in `style`, on the whole points Slint lays a text block out in.
+/// Height of one line set in `style`, rounded up to whole points.
 pub fn block_line(style: &TextStyle) -> f32 {
     style.line_height.ceil()
 }

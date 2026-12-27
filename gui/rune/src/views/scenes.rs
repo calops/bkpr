@@ -1,4 +1,4 @@
-//! Named demo states for headless `--scene` captures, one per production page or dialog.
+//! Named demo states for headless `--scene` captures, one per page or dialog.
 
 use crate::app::AppState;
 use crate::demo;

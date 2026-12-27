@@ -1,6 +1,5 @@
-//! Remote verification and password dialogs (`remote-modal` in `foreground-catalog.slint`), the
-//! profile replacement confirmation, the New workspace page and the consent dialog
-//! (`consent-dialog.slint`).
+//! Remote verification and password dialogs, the
+//! profile replacement confirmation, the New workspace page and the consent dialog.
 
 use super::{Insets, framed, pinned_back};
 use crate::app::AppState;
@@ -339,7 +338,7 @@ pub(crate) fn decision_shown(s: &AppState, rt: &Runtime<AppState>) -> bool {
         && (rt.elements().iter()).any(|e| e.key.as_ref() == Some(&decision) && in_view(e))
 }
 
-/// The consent dialog (Slint `ConsentDialog`) of the request that needs the user next.
+/// The consent dialog of the request that needs the user next.
 pub fn consent(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
     let prompt = s.model.prompt()?;
     let mut buttons = Vec::new();

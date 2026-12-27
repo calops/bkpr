@@ -96,16 +96,6 @@ impl<T: Toolkit> Textures<T> {
         self.resident.contains_key(key)
     }
 
-    /// Whether the frame draws a generation that is neither held nor part of it.
-    pub fn missing(&self, frame: &Frame) -> bool {
-        let incoming: HashSet<_> = frame.images.iter().map(|image| image.key()).collect();
-        frame
-            .placements
-            .iter()
-            .map(image_key)
-            .any(|key| !self.contains(&key) && !incoming.contains(&key))
-    }
-
     /// Check every image and draw of a scene. Nothing is changed.
     ///
     /// # Errors
@@ -284,6 +274,7 @@ mod tests {
         Cell, ColorSource, Cursor, CursorShape, Row, Size, Style,
         scene_wire::{decode, encode},
     };
+    use std::sync::Arc;
 
     const SIDE: u32 = 4096;
 
@@ -414,5 +405,127 @@ mod tests {
     #[test]
     fn the_recent_limit_counts_the_bytes_a_toolkit_keeps() {
         assert_eq!((kept::<3>(), kept::<4>()), (2, 1));
+    }
+
+    /// Keeps a copy of the pixels.
+    struct Copied;
+
+    impl Toolkit for Copied {
+        type Texture = Vec<u8>;
+
+        fn copy(image: &Image) -> Vec<u8> {
+            image.pixels.clone()
+        }
+
+        fn holds(texture: &Vec<u8>, image: &Image) -> bool {
+            *texture == image.pixels
+        }
+    }
+
+    fn pixel(generation: u64) -> Image {
+        Image {
+            id: 1,
+            generation,
+            width: 1,
+            height: 1,
+            format: PixelFormat::Rgb,
+            pixels: vec![generation as u8; 3],
+            source: None,
+        }
+    }
+
+    /// A frame drawing exactly `generations`, with the pixels of `images`.
+    fn drawing(generations: &[u64], images: impl IntoIterator<Item = Image>) -> Frame {
+        let mut drawn = frame(generations.len() as u64);
+        for (placement, &generation) in drawn.placements.iter_mut().zip(generations) {
+            placement.generation = generation;
+        }
+        drawn.images = images.into_iter().map(Arc::new).collect();
+        drawn
+    }
+
+    fn key(generation: u64) -> ImageKey {
+        ImageKey { id: 1, generation }
+    }
+
+    /// Check `frame` as the scene a backend sends that knows `held` generations are kept.
+    fn check(textures: &Textures<Copied>, frame: &Frame, held: &[ImageKey]) -> Result<(), String> {
+        let bytes = encode(frame, 1, None, 0, held).unwrap();
+        textures.validate(&decode(&bytes).unwrap())
+    }
+
+    /// Whether the frame draws a generation that is neither held nor part of it.
+    fn missing(textures: &Textures<Copied>, frame: &Frame) -> bool {
+        let incoming: HashSet<_> = frame.images.iter().map(|image| image.key()).collect();
+        frame
+            .placements
+            .iter()
+            .map(image_key)
+            .any(|key| !textures.contains(&key) && !incoming.contains(&key))
+    }
+
+    #[test]
+    fn a_generation_no_longer_drawn_is_reused_until_newer_ones_replace_it() {
+        let mut textures = Textures::<Copied>::default();
+        assert_eq!(textures.draw(&drawing(&[1], [pixel(1)]), |_, _, _| {}), 1);
+        assert_eq!(textures.draw(&drawing(&[], []), |_, _, _| {}), 0);
+        let again = drawing(&[1], []);
+        assert!(!missing(&textures, &again));
+        let mut shown = Vec::new();
+        let created = textures.draw(&again, |key, texture, _| shown.push((key, texture.clone())));
+        assert_eq!((created, shown), (0, vec![(key(1), vec![1; 3])]));
+
+        let last = RECENT_TEXTURES as u64 + 2;
+        for generation in 2..=last {
+            let next = drawing(&[generation], [pixel(generation)]);
+            assert_eq!(textures.draw(&next, |_, _, _| {}), 1);
+        }
+        assert_eq!(textures.len(), RECENT_TEXTURES + 1);
+        assert!(textures.contains(&key(last)) && !textures.contains(&key(1)));
+        assert!(missing(&textures, &again));
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_drawn_is_refused_and_named() {
+        let mut textures = Textures::<Copied>::default();
+        textures.draw(&drawing(&[1], [pixel(1)]), |_, _, _| {});
+        let refused = |frame: &Frame, held: &[ImageKey], error: &str| {
+            let refusal = check(&textures, frame, held).unwrap_err();
+            assert!(refusal.contains(error), "{refusal}");
+        };
+        assert_eq!(check(&textures, &drawing(&[1], [pixel(1)]), &[]), Ok(()));
+
+        refused(&drawing(&[2], []), &[key(2)], "missing image generation");
+        let empty = Image {
+            width: 0,
+            pixels: Vec::new(),
+            ..pixel(2)
+        };
+        refused(&drawing(&[2], [empty]), &[], "invalid image buffer");
+        let changed = Image {
+            pixels: vec![9; 3],
+            ..pixel(1)
+        };
+        refused(&drawing(&[1], [changed]), &[], "changed pixels or format");
+        let mut outside = drawing(&[1], [pixel(1)]);
+        outside.placements[0].source_width = u32::MAX;
+        refused(&outside, &[], "source rectangle outside image");
+    }
+
+    #[test]
+    fn generations_kept_from_earlier_scenes_count_towards_the_active_limit() {
+        let mut textures = Textures::<Copied>::default();
+        let mut generations: Vec<u64> = (1..=ACTIVE_TEXTURES as u64).collect();
+        let full = drawing(&generations, generations.iter().copied().map(pixel));
+        assert_eq!(check(&textures, &full, &[]), Ok(()));
+        textures.draw(&full, |_, _, _| {});
+
+        let held: Vec<_> = generations.iter().copied().map(key).collect();
+        let next = ACTIVE_TEXTURES as u64 + 1;
+        generations.push(next);
+        assert_eq!(
+            check(&textures, &drawing(&generations, [pixel(next)]), &held),
+            Err("active image cache limit exceeded".into())
+        );
     }
 }

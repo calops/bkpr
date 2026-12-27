@@ -1,5 +1,4 @@
-//! Page views transcribed from the production Slint mobile app (`gui/ui/mobile.slint` and
-//! `gui/ui/components`). Each page reads [`AppState`] and maps gestures to model intents.
+//! Page views. Each page reads [`AppState`] and maps gestures to model intents.
 
 pub mod catalog;
 pub mod chat;
@@ -59,7 +58,7 @@ impl Insets {
     }
 }
 
-/// Widest content column, as the Slint `SceneScroll` caps pages.
+/// Widest content column.
 pub(crate) const COLUMN: f32 = 574.0;
 
 /// `page` in the room between `insets`, which is all a page lays out in: nothing of it shows
@@ -73,7 +72,7 @@ pub fn framed(page: El, insets: Insets) -> El {
         .child(page.w_full().h_full().min_h(0.0).clip_rounded(0.0))
 }
 
-/// A scrolling page column with the Slint gutter and room below for a floating pill. It opens
+/// A scrolling page column with the shared gutter and room below for a floating pill. It opens
 /// where `place` was last scrolled to.
 pub(crate) fn scene(
     key: &'static str,
@@ -127,8 +126,7 @@ pub fn pinned_back(
         )
 }
 
-/// The page's floating glass action with an optional status capsule beside it (Slint
-/// `GlassIconButton` and `CatalogStatus` placement).
+/// The page's floating glass action with an optional status capsule beside it.
 pub fn floating(button: Option<El>, status: Option<El>, insets: Insets) -> El {
     col()
         .items_center()
@@ -146,7 +144,7 @@ pub fn floating(button: Option<El>, status: Option<El>, insets: Insets) -> El {
         )
 }
 
-/// A floating status sentence on glass (Slint `CatalogStatus`).
+/// A floating status sentence on glass.
 pub fn catalog_status(message: impl Into<String>, p: &Palette) -> El {
     announced(
         glass_capsule(p)
@@ -166,8 +164,8 @@ pub fn catalog_status(message: impl Into<String>, p: &Palette) -> El {
     )
 }
 
-/// The production chat toast: an ink capsule with a dismiss cross, above the bottom inset. It
-/// rises 8 points and fades in, and leaves the same way (Slint `toast-progress`).
+/// The chat toast: an ink capsule with a dismiss cross, above the bottom inset. It
+/// rises 8 points and fades in, and leaves the same way.
 pub fn toast(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
     let (occurrence, message) = s.model.toast()?;
     let bottom = insets.bottom

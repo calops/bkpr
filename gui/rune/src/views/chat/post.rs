@@ -1,5 +1,4 @@
-//! Posts of the transcript: header, tags, Markdown blocks and attachments
-//! (`workspace-chat.slint`).
+//! Posts of the transcript: header, tags, Markdown blocks and attachments.
 
 use super::table::table;
 use super::{hold, save};

@@ -1,7 +1,7 @@
 //! Executes [`Command`]s with the existing foreground SSH transport on one dedicated thread.
 //!
 //! The worker owns one endpoint per connected remote and every watch. Only discovery retries
-//! (1/2/4/8/16 s backoff, as production's reconnect loop); mutations, posts and input are never
+//! (1/2/4/8/16 s backoff); mutations, posts and input are never
 //! retried or replayed, and ambiguity is reported as such. Blocking work (keystore, host store,
 //! file copies) runs on Tokio's blocking pool, and the first two one after another, without
 //! holding up other commands. The model revokes approvals and cancels connections itself, so
@@ -63,7 +63,7 @@ const TRANSFER_DEADLINE: Duration = Duration::from_secs(600);
 const ORIGINAL_DEADLINE: Duration = Duration::from_secs(120);
 /// Bound for one answered clipboard request.
 const CLIPBOARD_DEADLINE: Duration = Duration::from_secs(10);
-/// Discovery backoff, as production's reconnect loop.
+/// Seconds between discovery attempts.
 const BACKOFF: [u64; 5] = [1, 2, 4, 8, 16];
 
 /// How the host platform serves push notifications.
@@ -203,7 +203,7 @@ fn fault(error: &anyhow::Error) -> Fault {
             .chain()
             .find_map(|cause| cause.downcast_ref::<SessionRefused>())
             .map_or_else(|| describe(error), ToString::to_string),
-        // The outermost context says what was refused, as in the Slint app.
+        // The outermost context says what was refused.
         FaultKind::Password => error.to_string(),
         _ => describe(error),
     };
@@ -439,7 +439,8 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                 // Saves run on the blocking pool; only the latest request writes, so an older
                 // one finishing late cannot overwrite a newer choice.
                 let ticket = appearance_saves.fetch_add(1, Ordering::SeqCst) + 1;
-                let (latest, lock, sink) = (
+                let (saves, latest, lock, sink) = (
+                    appearance_saves.clone(),
                     appearance_saves.clone(),
                     appearance_lock.clone(),
                     sink.clone(),
@@ -455,9 +456,12 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                         appearance.save(&path)
                     })
                     .await;
-                    sink(Event::AppearanceSaved(
-                        result.map_err(|error| describe(&error)),
-                    ));
+                    // A newer save reports for itself.
+                    if saves.load(Ordering::SeqCst) == ticket {
+                        sink(Event::AppearanceSaved(
+                            result.map_err(|error| describe(&error)),
+                        ));
+                    }
                 });
             }
             Command::Store { generation, change } => {
@@ -1862,7 +1866,10 @@ fn not_connected(command: Command, sink: &Sink) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::appearance::{FILE, GlassPreference, RANGES, defaults};
+    use crate::model::{Model, Occurrence};
     use bkpr_mobile_core::platform::AttachmentExportObserver;
+    use std::cell::Cell;
 
     /// An empty private directory, removed when dropped.
     struct Scratch(PathBuf);
@@ -1894,37 +1901,135 @@ mod tests {
         tokio::task::LocalSet::new().block_on(&runtime, work)
     }
 
+    /// The loopback `address` under a key that is not there.
+    fn loopback(address: &str) -> Endpoint {
+        let pin =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP35c+SPQXKga360JbmcPLQ/6jHe1f/VQY8uLonOcxWz";
+        let profile = HostProfile::new(address, "me", "", pin).unwrap();
+        let (config, pin) = profile.endpoint().unwrap();
+        Endpoint {
+            config,
+            pin,
+            identity: UserIdentity::ed25519_file_pinned("/nonexistent".into(), String::new()),
+        }
+    }
+
+    /// A connection to the loopback `address`, with a password or with a key.
+    fn connection(address: &str, password: Option<&str>) -> Connection {
+        let (built, endpoint) = oneshot::channel();
+        let _ = built.send(Ok(loopback(address)));
+        Connection {
+            remote: "remote".into(),
+            generation: 1,
+            endpoint,
+            password: password.map(Into::into),
+            install: false,
+            cancel: Cancellation::new(),
+            discovered: Discovered::default(),
+        }
+    }
+
+    /// Connect to a loopback server that hangs up on every connection. Returns the reports, how
+    /// long each retry waited, and how often it connected.
+    fn refused(password: Option<&str>) -> (Vec<String>, Vec<Duration>, usize) {
+        let reports = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let log = reports.clone();
+        let waiting = Mutex::new(None::<tokio::time::Instant>);
+        // Tokio's clock is stopped exactly while a retry waits, so it jumps to the end of the wait.
+        // It runs whenever a connection is open, or it could time one out before the socket answers.
+        let sink: Sink = Arc::new(move |event| {
+            let Event::Discovery { status, .. } = event else {
+                panic!("not a discovery");
+            };
+            let (reports, waits) = &mut *log.lock().unwrap();
+            let mut waiting = waiting.lock().unwrap();
+            if let Some(since) = waiting.take() {
+                waits.push(since.elapsed());
+                tokio::time::resume();
+            }
+            reports.push(match status {
+                Discovery::Connecting(status) => status,
+                Discovery::Retrying(status) => {
+                    tokio::time::pause();
+                    *waiting = Some(tokio::time::Instant::now());
+                    status.rsplit_once(" · ").expect("a wait").1.to_owned()
+                }
+                Discovery::Connected(_) => "connected".into(),
+                Discovery::Failed(_) => "failed".into(),
+            });
+        });
+        let connections = Rc::new(Cell::new(0));
+        let counted = connections.clone();
+        block_on(async {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let connection = connection(&server.local_addr().unwrap().to_string(), password);
+            let discovered = connection.discovered.clone();
+            // Goes with the `LocalSet`, also when an assertion fails.
+            tokio::task::spawn_local(async move {
+                while server.accept().await.is_ok() {
+                    counted.set(counted.get() + 1);
+                }
+            });
+            // Longer than all waits together, which count on this clock.
+            let limit = Duration::from_secs(60);
+            let connecting = tokio::time::timeout(limit, connect(connection, sink));
+            connecting.await.expect("discovery ends");
+            assert!(discovered.borrow().is_none());
+        });
+        let (reports, waits) = std::mem::take(&mut *reports.lock().unwrap());
+        (reports, waits, connections.get())
+    }
+
+    #[test]
+    fn a_failing_host_is_retried_five_times_with_growing_waits() {
+        let (reports, waits, connections) = refused(None);
+        assert_eq!(
+            reports,
+            [
+                "Reading sessions…",
+                "Retrying in 1s",
+                "Retry 1 of 5…",
+                "Retrying in 2s",
+                "Retry 2 of 5…",
+                "Retrying in 4s",
+                "Retry 3 of 5…",
+                "Retrying in 8s",
+                "Retry 4 of 5…",
+                "Retrying in 16s",
+                "Retry 5 of 5…",
+                "failed",
+            ]
+        );
+        assert_eq!(waits.len(), 5);
+        for (waited, expected) in waits.into_iter().zip([1, 2, 4, 8, 16]) {
+            let expected = Duration::from_secs(expected);
+            // The timer rounds up to a millisecond.
+            let rounded = expected..expected + Duration::from_millis(5);
+            assert!(rounded.contains(&waited), "{waited:?}");
+        }
+        assert_eq!(connections, 6);
+    }
+
+    /// A typed password is used once and never kept for another attempt.
+    #[test]
+    fn a_failing_password_visit_is_not_retried() {
+        let (reports, waits, connections) = refused(Some("fixture"));
+        assert_eq!(reports, ["Reading sessions…", "failed"]);
+        assert_eq!((waits.len(), connections), (0, 1));
+    }
+
     #[test]
     fn a_cancelled_connection_hangs_up_and_reports_nothing_more() {
         // A server that accepts the connection and never answers.
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = server.local_addr().unwrap().to_string();
-        let pin =
-            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP35c+SPQXKga360JbmcPLQ/6jHe1f/VQY8uLonOcxWz";
-        let profile = HostProfile::new(&address, "me", "", pin).unwrap();
-        let (config, pin) = profile.endpoint().unwrap();
         let reports = Arc::new(AtomicU64::new(0));
         let count = reports.clone();
         let sink: Sink = Arc::new(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
         });
-        let (cancel, discovered) = (Cancellation::new(), Discovered::default());
-        let (built, endpoint) = oneshot::channel();
-        let key = UserIdentity::ed25519_file_pinned("/nonexistent".into(), String::new());
-        let _ = built.send(Ok(Endpoint {
-            config,
-            pin,
-            identity: key,
-        }));
-        let connection = Connection {
-            remote: "remote".into(),
-            generation: 1,
-            endpoint,
-            password: Some("fixture".into()),
-            install: false,
-            cancel: cancel.clone(),
-            discovered: discovered.clone(),
-        };
+        let connection = connection(&address, Some("fixture"));
+        let (cancel, discovered) = (connection.cancel.clone(), connection.discovered.clone());
         let limit = Duration::from_secs(10);
         block_on(async {
             let task = tokio::task::spawn_local(connect(connection, sink));
@@ -2021,6 +2126,76 @@ mod tests {
         });
         seen.retain(|event| *event != "discovery");
         assert_eq!(seen, ["stored", "hosts"]);
+    }
+
+    /// Ask for all of `choices` to be saved at `path` at once. Returns the reports of a worker that
+    /// has finished every save.
+    fn saved(path: &Path, choices: &[GlassPreference]) -> Vec<Result<(), String>> {
+        let services = Services {
+            appearance: Some(path.into()),
+            ..Services::new(
+                Arc::new(crate::identity::FileIdentity("/nonexistent".into())),
+                PathBuf::new(),
+            )
+        };
+        let (report, mut reports) = mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |event| {
+            let Event::AppearanceSaved(result) = event else {
+                panic!("not a save");
+            };
+            report.send(result).unwrap();
+        });
+        let (commands, queue) = mpsc::unbounded_channel();
+        for choice in choices {
+            assert!(commands.send(Command::SaveAppearance(*choice)).is_ok());
+        }
+        drop(commands);
+        block_on(async {
+            run(Arc::new(services), sink, queue).await;
+            // Each save holds the sink until it ends, reported or not.
+            let mut seen = Vec::new();
+            while let Some(result) = reports.recv().await {
+                seen.push(result);
+            }
+            seen
+        })
+    }
+
+    #[test]
+    fn only_the_latest_appearance_is_saved_and_reported() {
+        let scratch = Scratch::new("appearance");
+        let folder = scratch.0.join("settings");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join(FILE);
+        let [first, second, third] =
+            [2.0, 8.0, 16.0].map(|blur| GlassPreference { blur, ..defaults() });
+        let mut model = Model::new();
+        let mut save = |choices: &[GlassPreference]| {
+            let reports = saved(&path, choices);
+            assert_eq!(reports.len(), 1, "one report, of the latest: {reports:?}");
+            for report in reports {
+                model.apply(Event::AppearanceSaved(report));
+            }
+            model.appearance_status.clone()
+        };
+
+        assert_eq!(save(&[first, second]), "");
+        assert_eq!(GlassPreference::load(&path, &RANGES), second);
+
+        // A file in place of the folder fails every save. The one replaced by a newer choice has
+        // nothing to say, or it would clear the failure.
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "not a folder").unwrap();
+        let status = save(&[first, third]);
+        assert!(
+            status.starts_with("Could not save appearance: "),
+            "{status}"
+        );
+
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(save(&[third]), "");
+        assert_eq!(GlassPreference::load(&path, &RANGES), third);
     }
 
     #[test]
@@ -2214,6 +2389,64 @@ mod tests {
         }
     }
 
+    /// A finished download of some file.
+    fn downloaded() -> DownloadedAttachment {
+        DownloadedAttachment {
+            file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
+            name: "a.txt".into(),
+            mime_type: "text/plain".into(),
+        }
+    }
+
+    #[test]
+    fn a_save_with_nowhere_to_go_fails() {
+        let scratch = Scratch::new("save-nowhere");
+        let (_, key) = std::sync::mpsc::channel();
+        let identities = Arc::new(SlowKey(Mutex::new(key)));
+        let services = Arc::new(Services::new(identities, scratch.0.clone()));
+        let mut state = State::default();
+        let endpoint = Discovered::default();
+        endpoint.replace(Some(Arc::new(loopback("127.0.0.1:1"))));
+        let cancel = Cancellation::new();
+        state
+            .remotes
+            .insert("remote".into(), Slot { cancel, endpoint });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let reported = events.clone();
+        let sink: Sink = Arc::new(move |event| reported.lock().unwrap().push(event));
+        let request = Occurrence::fresh();
+        let save = Command::Save {
+            request,
+            at: ChannelRef {
+                remote: "remote".into(),
+                session: crate::fixtures::catalog().session,
+                channel: crate::fixtures::channels().remove(0),
+            },
+            key: Key::full("message", "attachment"),
+            name: "a.txt".into(),
+            destination: None,
+            cancel: Cancellation::new(),
+        };
+        connected(save, &mut state, sink, &services);
+        let events = events.lock().unwrap();
+        let [Event::Saved(saved, Err(fault))] = events.as_slice() else {
+            panic!("{} reports, or no failure", events.len());
+        };
+        assert_eq!(*saved, request);
+        assert_eq!(
+            fault.message,
+            "Saving files is not available on this device."
+        );
+
+        // The folder of a picked file can also be gone by the time its download ends.
+        let picked = scratch.0.join("gone").join("a.txt");
+        let destination = Destination::Picked(FileHandle::from_path(&picked));
+        let error = hand_over(destination, None, downloaded(), &Cancellation::new()).unwrap_err();
+        assert!(describe(&error).contains("opening the destination"));
+        assert!(!picked.exists());
+        assert_eq!(scratch.files(), 0);
+    }
+
     #[test]
     fn cancelling_stops_a_download_only_before_its_handoff() {
         for (cancelled, handed_over, log) in [(true, false, "ended"), (false, true, "saved")] {
@@ -2223,13 +2456,8 @@ mod tests {
             }
             let export = Arc::new(Export(cancel.clone(), Mutex::default()));
             let transfer = ExportTransfer::start(1, "a.txt", export.clone());
-            let attachment = DownloadedAttachment {
-                file: std::fs::File::open(std::env::current_exe().unwrap()).unwrap(),
-                name: "a.txt".into(),
-                mime_type: "text/plain".into(),
-            };
             let destination = Destination::Platform(export.clone(), "a.txt".into());
-            let result = hand_over(destination, Some(transfer), attachment, &cancel).unwrap();
+            let result = hand_over(destination, Some(transfer), downloaded(), &cancel).unwrap();
             assert_eq!(result, handed_over);
             assert_eq!(*export.1.lock().unwrap(), [log]);
         }

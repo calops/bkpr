@@ -1,6 +1,4 @@
-//! Sessions home, Manage sessions, the SSH host profile editor and Settings
-//! (`foreground-catalog.slint`, `session-card.slint`, `host-card.slint`, `host-profile.slint`,
-//! `settings.slint`).
+//! Sessions home, Manage sessions, the SSH host profile editor and Settings.
 
 use super::{Insets, catalog_status, floating, pinned_back, scene};
 use crate::app::{AppState, ScrollPlace};
@@ -16,7 +14,7 @@ use crate::ui::{
 use bkpr_foreground_transport::SessionEntry;
 use rune::{El, col, row, text};
 
-/// The Slint `remote-notice`: what the connected remotes are doing, one line per remote.
+/// What the connected remotes are doing, one line per remote.
 fn connection_notice(s: &AppState) -> Vec<String> {
     s.model
         .remotes

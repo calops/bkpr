@@ -30,7 +30,7 @@ pulldown-cmark = { version = "=0.13.6", default-features = false }
 rune = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
 # Same pin as `rune`, which already builds it: CSS colors of `<font>` in chat.
 rune-svg = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
-# The tokenizer Slint reads the HTML of styled text with, so chat takes the same tags.
+# HTML tags inside chat text.
 htmlparser = "0.2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,9 +39,10 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 [dev-dependencies]
 # Same pin as `rune`: its test hooks expose the backdrop-blur batch plan to the headless checks.
 rune-render-fx = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75", features = ["test-hooks"] }
+tokio = { version = "1", features = ["net", "test-util"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-bkpr-android-host = { path = "../android-host", features = ["foreground"] }
+bkpr-android-host = { path = "../android-host" }
 # Same pin as gui/android-host.
 jni = { version = "=0.22.4", default-features = false }
 

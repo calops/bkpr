@@ -1,8 +1,8 @@
-//! Shared controls transcribed from `gui/ui/components/controls.slint` and friends.
+//! Shared controls.
 //!
 //! Each builder takes the content, semantic intent and action once and owns layout, colours and
-//! interaction feedback, so screens compose the same glass surfaces, pills and cards the Slint
-//! app uses. Accessibility keys and labels stay stable for the smoke drivers.
+//! interaction feedback, so screens compose the same glass surfaces, pills and
+//! cards. Accessibility keys and labels stay stable for the smoke drivers.
 
 use crate::app::AppState;
 use crate::fonts::block_line;
@@ -18,7 +18,7 @@ use rune::{
 
 pub use crate::fonts::{mono, sans};
 
-/// The Slint `Caps` label: bold small monospace with tracking, muted.
+/// A label in bold small monospace with tracking, muted, for compact metadata.
 pub fn caps(label: impl Into<String>, p: &Palette) -> El {
     let font = mono(11.0, 700.0).tracking(0.8);
     text(label.into())
@@ -28,7 +28,7 @@ pub fn caps(label: impl Into<String>, p: &Palette) -> El {
         .truncate()
 }
 
-/// The Slint `SectionTitle`.
+/// A section heading.
 pub fn section_title(label: impl Into<String>, p: &Palette) -> El {
     let font = sans(16.0, 700.0);
     text(label.into())
@@ -38,11 +38,11 @@ pub fn section_title(label: impl Into<String>, p: &Palette) -> El {
         .wrap()
 }
 
-/// Mean room, in points, that Slint's rounding of a text block up to whole points leaves below it.
+/// Mean room, in points, that rounding a text block up to whole points leaves below it.
 pub const BLOCK_ROUNDING: f32 = 0.5;
 
 /// Wrapping body copy in `color`, breaking a word longer than its line. The number of lines is not
-/// known before layout, so the block takes the mean rounding: within half a point of Slint's,
+/// known before layout, so the block takes the mean rounding: within half a point,
 /// without drifting down a page.
 pub fn body(label: impl Into<String>, size: f32, color: Color) -> El {
     text(label.into())
@@ -62,12 +62,12 @@ pub enum Blur {
 }
 
 /// The glass material: a backdrop blur under a translucent canvas tint, a hairline rim and a
-/// floating drop shadow (Slint `GlassSurface`). Callers give it a size; the radius is a pill.
+/// floating drop shadow. Callers give it a size; the radius is a pill.
 pub fn glass(height: f32, p: &Palette, blur: Blur) -> El {
     glass_tinted(height, p.canvas, p, blur)
 }
 
-/// [`glass`] tinted with `tint` instead of the canvas (Slint `GlassSurface.tint`).
+/// [`glass`] tinted with `tint` instead of the canvas.
 pub fn glass_tinted(height: f32, tint: Color, p: &Palette, blur: Blur) -> El {
     material(row().h(height), height / 2.0, tint, p, blur, Taps::Stop)
 }
@@ -85,7 +85,7 @@ pub fn glass_control(height: f32, p: &Palette, blur: Blur) -> El {
     )
 }
 
-/// A glass surface as tall as its content (Slint `GlassSurface` around text).
+/// A glass surface as tall as its content.
 pub fn glass_capsule(p: &Palette) -> El {
     material(
         row(),
@@ -100,7 +100,7 @@ pub fn glass_capsule(p: &Palette) -> El {
 /// What a tap on the bare face of a glass surface does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Taps {
-    /// Nothing, and what the surface covers never gets it (Slint `GlassSurface.tap-barrier`).
+    /// Nothing, and what the surface covers never gets it.
     Stop,
     /// It presses the surface, which is a control.
     Control,
@@ -199,7 +199,7 @@ impl<'p> GlassLayer<'p> {
     }
 }
 
-/// Hover and press feedback of a plain control (Slint `ActionSurface`): the opaque hover and
+/// Hover and press feedback of a plain control: the opaque hover and
 /// pressed faces fade in under its content, and keyboard focus draws an accent rim.
 fn interactive(element: El, p: &Palette) -> El {
     paced(element.hover(p.hover).press(p.pressed)).focus_ring(1.0, 0.0, p.accent)
@@ -216,7 +216,7 @@ fn paced(element: El) -> El {
         .press_motion(theme::FEEDBACK, theme::FEEDBACK)
 }
 
-/// A whole-surface button around `content` (Slint `ActionSurface`): role, label, focus and
+/// A whole-surface button around `content`: role, label, focus and
 /// feedback. The caller sizes it and sets its radius.
 pub fn action_surface<M>(
     content: El,
@@ -239,7 +239,7 @@ pub fn action_surface<M>(
     }
 }
 
-/// A pressable glass pill with an icon and optional caption (Slint `GlassIconButton`). Icon-only
+/// A pressable glass pill with an icon and optional caption. Icon-only
 /// buttons are circles of `GLASS_HEIGHT`.
 pub fn glass_button<M>(
     key: &str,
@@ -270,7 +270,7 @@ pub fn glass_button<M>(
     interactive_glass(button, p)
 }
 
-/// The pinned circular back button (Slint `BackButton`).
+/// The pinned circular back button.
 pub fn back_button<M>(
     label: &str,
     p: &Palette,
@@ -289,7 +289,7 @@ pub fn back_button<M>(
     interactive_glass(button, p)
 }
 
-/// A tinted pill (Slint `PillButton`): a 38-point face in a 44-point target. Primary pills use the
+/// A tinted pill: a 38-point face in a 44-point target. Primary pills use the
 /// accent ink.
 pub fn pill<M>(
     key: &str,
@@ -364,7 +364,7 @@ fn pill_with<M>(
 /// Height of a [`pill`]'s target.
 pub const PILL_HEIGHT: f32 = 44.0;
 
-/// An icon-only pill (Slint `PillButton` without a caption): a 28-point disc in a 36-point target.
+/// An icon-only pill: a 28-point disc in a 36-point target.
 pub fn icon_pill<M>(
     key: &str,
     glyph: &'static Icon,
@@ -397,7 +397,7 @@ fn pill_tint(primary: bool, p: &Palette) -> Color {
     }
 }
 
-/// A raised card (Slint `Panel`).
+/// A raised card.
 pub fn panel(p: &Palette) -> El {
     col()
         .w_full()
@@ -414,7 +414,7 @@ pub fn panel(p: &Palette) -> El {
         })
 }
 
-/// A one-point rule inside a card, inset from its sides (Slint `CardDivider`).
+/// A one-point rule inside a card, inset from its sides.
 pub fn divider(p: &Palette) -> El {
     row()
         .w_full()
@@ -423,7 +423,7 @@ pub fn divider(p: &Palette) -> El {
         .child(rune::el().grow(1.0).h(1.0).fill(p.rule))
 }
 
-/// Content that opens and closes by height (Slint `CardReveal`). It stays mounted while closed,
+/// Content that opens and closes by height. It stays mounted while closed,
 /// hidden from input and assistive technology.
 pub fn card_reveal(key: &str, open: bool, content: El) -> El {
     let content = if open {
@@ -438,7 +438,7 @@ pub fn card_reveal(key: &str, open: bool, content: El) -> El {
         .child(content)
 }
 
-/// The server glyph and host address caption (Slint `HostLabel`).
+/// The server glyph and host address caption.
 pub fn host_label(address: impl Into<String>, p: &Palette) -> El {
     row()
         .gap(5.0)
@@ -448,7 +448,7 @@ pub fn host_label(address: impl Into<String>, p: &Palette) -> El {
         .child(caps(address, p).color(p.secondary).min_w(0.0))
 }
 
-/// A page title with an optional host caption (Slint `PageHeader`). With `back`, it leaves room
+/// A page title with an optional host caption. With `back`, it leaves room
 /// for the pinned back button.
 pub fn page_header(title: &str, back: bool, host: Option<String>, p: &Palette) -> El {
     let mut header = row()
@@ -496,7 +496,7 @@ pub fn form_heading(title: &str, size: f32, gap: f32, p: &Palette) -> El {
         )
 }
 
-/// A labelled text field (Slint `FormField`); Return runs `entered`.
+/// A labelled text field; Return runs `entered`.
 pub fn form_field<S: 'static>(
     edit: &TextEdit,
     key: &str,
@@ -536,7 +536,7 @@ pub fn focus_next<S>(key: &'static str) -> impl Fn(&mut S, &mut Tx) {
     move |_, tx| tx.focus(key, true)
 }
 
-/// A switch with an "On"/"Off" caption (Slint `SwitchControl` in a host card).
+/// A switch with an "On"/"Off" caption.
 pub fn switch<M>(
     key: &str,
     label: &str,
@@ -553,7 +553,7 @@ pub fn switch<M>(
     toggle(key, label, caption, checked, enabled, p, action).h_full()
 }
 
-/// A whole-row switch: `leading` content, then the track (Slint `SwitchControl` with children).
+/// A whole-row switch: `leading` content, then the track.
 pub fn toggle<M>(
     key: &str,
     label: &str,
@@ -610,7 +610,7 @@ pub enum SliderEdit {
 }
 
 /// A labelled slider over a bounded [`Range`](crate::appearance::Range), showing its value as
-/// `shown` text (Slint `SliderControl`). Its touch drag is horizontal only, so a vertical pan
+/// `shown` text. Its touch drag is horizontal only, so a vertical pan
 /// over it still scrolls the page.
 #[allow(clippy::too_many_arguments)]
 pub fn slider<S: 'static>(
@@ -782,7 +782,7 @@ pub fn spinner_ink(size: f32, ink: Color) -> El {
         })
 }
 
-/// The "Advanced options" disclosure row (Slint `AdvancedOptions`).
+/// The "Advanced options" disclosure row.
 pub fn advanced_disclosure<M>(
     key: &str,
     open: bool,
@@ -839,7 +839,7 @@ fn thumb_span(at: ScrollPos, inset: f32) -> (f32, f32) {
 }
 
 /// A vertical scroll viewport over `content`, a centred column at most `column` points wide with
-/// the thumb at its right edge (Slint `SceneScroll`). It is as tall as its content where its
+/// the thumb at its right edge. It is as tall as its content where its
 /// parent allows, and scrolls beside the column too. The thumb follows the scroll without
 /// rebuilding the view.
 pub fn scroll_view(key: &str, column: f32, content: El, p: &Palette) -> El {
@@ -901,7 +901,7 @@ pub enum DialogPlace {
 pub struct DialogLook {
     /// Where the card rests.
     pub place: DialogPlace,
-    /// Card and scrim fade as one, as Slint's SSH dialogs do. Otherwise the card fades over the
+    /// Card and scrim fade as one, as the SSH dialogs do. Otherwise the card fades over the
     /// page its scrim has already dimmed.
     pub fades_with_scrim: bool,
     /// A press beside the card dismisses the dialog.
@@ -916,7 +916,7 @@ pub struct Dialog {
     pub surface: El,
 }
 
-/// A modal card over a scrim (Slint `ConsentDialog` and the remote dialogs). Presses beside the
+/// A modal card over a scrim. Presses beside the
 /// card never reach the page. The scrim fades in while the card rises 24 points; the card is no
 /// taller than the room between `insets`, so `content` holds what may need to scroll in a
 /// [`scroll_view`]. The dialog holds focus while open, and Back or Escape runs `dismiss`. A Back
@@ -994,7 +994,7 @@ pub fn actions(children: impl IntoIterator<Item = El>) -> El {
     row().w_full().gap(8.0).justify_end().children(children)
 }
 
-/// A composer action disc (Slint `ComposerActionButton`): a 44-point target around a 38-point
+/// A composer action disc: a 44-point target around a 38-point
 /// disc. The primary disc is ink with a canvas arrow; the secondary one a faint tint.
 pub fn composer_action<M>(
     key: &str,
@@ -1021,7 +1021,7 @@ pub fn composer_action<M>(
         .radius(19.0)
         .fill(face)
         .center()
-        // Slint fits the glyph with its 2-point stroke inside an 18-point box.
+        // The glyph fits with its 2-point stroke inside an 18-point box.
         .child(icon(glyph, 16.0).color(ink));
     if enabled {
         disc = disc
@@ -1051,7 +1051,7 @@ pub fn composer_action<M>(
     target
 }
 
-/// The glass composer bubble (Slint `Composer`): optional draft chips above, then the editor
+/// The glass composer bubble: optional draft chips above, then the editor
 /// with its trailing actions on one blurred surface. `room` is the height left for the editor.
 pub fn composer_bubble(editor: El, room: f32, actions: Vec<El>, chips: Vec<El>, p: &Palette) -> El {
     // Keyed so a status line inserted above it never remounts the editor and drops its focus
@@ -1255,7 +1255,6 @@ pub fn draft_chip<M>(
                 .color(p.secondary),
         );
     }
-    // Slint fades staged attachments in and out over `Theme.feedback`.
     motion::feedback(
         chip.child(
             text(name.to_owned())
@@ -1273,7 +1272,7 @@ pub fn draft_chip<M>(
 mod tests {
     use super::*;
 
-    /// As in Slint: one row at least, and never more than leave room for a one-line composer.
+    /// One row at least, and never more than leave room for a one-line composer.
     #[test]
     fn draft_chips_take_only_the_rows_there_is_room_for() {
         let height = |files: usize, room: f32| {

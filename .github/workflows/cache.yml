@@ -157,6 +157,44 @@ jobs:
     needs: prepare
     runs-on: macos-15
     steps: *native_build
+  mobile-checks:
+    name: Mobile and release script tests
+    if: needs.prepare.outputs.build == 'true'
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # A cold build that keeps no artifacts needs neither.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: .github/package-lock.json
+      - run: npm --prefix .github ci
+      - run: node --test .github/scripts/*.test.cjs .github/scripts/*.test.mjs
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            max-jobs = 1
+            cores = 8
+      - uses: actions/cache@v6
+        with:
+          path: target/gui-android/unifiedpush
+          key: android-maven-${{ hashFiles('gui/android/unifiedpush-maven.lock') }}
+      - name: Fetch the pinned inputs
+        run: nix develop .#mobile-rune -c gui/rune/prepare.sh
+      - name: Check the mobile app
+        run: nix develop .#mobile-rune -c gui/check.sh
+      - name: Report the space left
+        if: always()
+        run: df -h /
   android-preview:
     name: Android
     if: github.ref_type != 'tag' && needs.prepare.outputs.build == 'true'
@@ -201,13 +239,15 @@ jobs:
     if: >-
       always() && !cancelled() && github.ref_type == 'tag' && needs.prepare.outputs.release == 'true' &&
       needs.build.result == 'success' && needs.build-macos.result == 'success' &&
-      needs.verify-macos-installer.result == 'success' && needs.android-phone-test.result == 'success'
+      needs.verify-macos-installer.result == 'success' && needs.android-phone-test.result == 'success' &&
+      needs.mobile-checks.result == 'success'
     needs:
       - prepare
       - build
       - build-macos
       - verify-macos-installer
       - android-phone-test
+      - mobile-checks
     runs-on: ubuntu-24.04
     concurrency:
       group: unstable-tag-promotion
@@ -231,6 +271,7 @@ jobs:
       - build-macos
       - verify-macos-installer
       - android-phone-test
+      - mobile-checks
     runs-on: ubuntu-24.04
     permissions:
       contents: write

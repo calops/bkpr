@@ -1,6 +1,6 @@
 //! Headless frame-cost measurement of the glass material.
 //!
-//! Renders the demo scenes on the GPU at phone size and 3× scale with the production glass
+//! Renders the demo scenes on the GPU at phone size and 3× scale with the default glass
 //! (backdrop blur, tint and drop shadow) at its default and lightest blur, and with opaque faces
 //! (which keep the shadow), while scrolling content under the floating glass every frame.
 //! Reports cold first-frame time and steady-state CPU and GPU frame times per configuration.

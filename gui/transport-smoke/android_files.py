@@ -6,6 +6,7 @@ Run it like android_prompts.py, inside the same private namespace wrapper.
 
 import argparse
 import contextlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -18,24 +19,29 @@ from run import require, wait_for
 from android import PACKAGE
 from android_chat import COMPOSER, store_path
 from android_checks import check_result, run
+from android_images import picture_box
 from android_prompts import onboard
-from push import (ACTIVITY, app_nodes, boot_device, choose_download_folder, foreground_control, install, middle,
-                  native_step, node_labelled, select_text, tap_foreground)
+from download import make_png
+from push import (ACTIVITY, app_nodes, boot_device, choose_download_folder, foreground_control, install, labelled,
+                  middle, native_step, node_labelled, select_text, tap_foreground, tap_shown)
 from push_host import Host, SESSION
 from runtime import digest, native
 
-NAME = "bkpr-pick.txt"
+NAME, PICTURE = "bkpr-pick.txt", "bkpr-pick.png"
 FOLDER = "BkprPicked"
 PICK, SAVE = "pick and post a file", "choose the download folder and save"
+CAPTIONS = "tapped captions show a picture and save a file"
 FITTING, SCROLLED = "attachments in a chat that fits", "jump after chat grows and scrolls"
 
 
 def selection(args):
     if args.row_only:
-        return check_result(args, (PICK, FITTING), mode="row-only", skipped=(SCROLLED, SAVE))
+        return check_result(args, (PICK, FITTING), mode="row-only", skipped=(SCROLLED, SAVE, CAPTIONS))
     if args.jump_only:
-        return check_result(args, (PICK, FITTING, SCROLLED), mode="jump-only", skipped=(SAVE,))
-    return check_result(args, (PICK, SAVE), mode="save-only", skipped=(FITTING, SCROLLED))
+        return check_result(args, (PICK, FITTING, SCROLLED), mode="jump-only", skipped=(SAVE, CAPTIONS))
+    if args.captions_only:
+        return check_result(args, (PICK, CAPTIONS), mode="captions-only", skipped=(FITTING, SCROLLED, SAVE))
+    return check_result(args, (PICK, SAVE), mode="save-only", skipped=(FITTING, SCROLLED, CAPTIONS))
 
 
 def posted_file(host):
@@ -43,7 +49,7 @@ def posted_file(host):
     with contextlib.closing(sqlite3.connect(f"file:{store_path(host)}?mode=ro", uri=True, timeout=10)) as store:
         # A file stops expiring once a post carries it.
         return store.execute("SELECT json_extract(descriptor,'$.file.display_name'), byte_len FROM channel_files"
-                             " WHERE expires_ms IS NULL").fetchall()
+                             " WHERE expires_ms IS NULL ORDER BY 1").fetchall()
 
 
 def last_post(host):
@@ -95,6 +101,53 @@ def check_jump(lab, host, proof, *, row_only=False):
     proof["jump"] = "only with somewhere to go, and it goes there"
 
 
+def check_captions(lab, source, proof):
+    """Tap each caption in the post body: it opens the picture's card and preview, and saves the other file."""
+    require(picture_box(lab.screenshot()[1]) is None, "The picture showed before its caption was tapped")
+
+    def tap_link(name):
+        """Tap the one link that is called exactly `name`. Plain text and split links have no such node."""
+        def link():
+            found = [node for node in app_nodes(lab)
+                     if node.get("content-desc") == name and node["clickable"] == "true"]
+            return found[0] if len(found) == 1 else None
+
+        lab.tap({"label": name, "tap": middle(wait_for(link, f"the post has no single link {name!r}"))})
+
+    tap_link("Image 2")
+
+    def shown():
+        # The card also has a thumbnail, beside its buttons. The preview is below them.
+        node = labelled(lab, "Hide preview")
+        if not node:
+            return None
+        png, screen, _ = lab.screenshot()
+        top = int(re.findall(r"-?\d+", node["bounds"])[3])
+        box = picture_box(screen.crop((0, top, screen.width, screen.height)))
+        return box and ((box[0], box[1] + top, box[2], box[3] + top), png)
+
+    box, png = wait_for(shown, "tapping the picture's caption did not show it", 40)
+    lab.save("caption-picture", png)
+    tap_link("File 1")
+    require_saved(lab, source)
+    lab.save("caption-file", lab.screenshot()[0])
+    proof["captions"] = {"picture": box, "saved": source.name}
+
+
+def require_saved(lab, source):
+    """Answer Android's question about notifications if it asks, then require the exact file in the chosen folder."""
+    with contextlib.suppress(TimeoutError):
+        select_text(lab, "Allow", resource=":id/permission_allow_button")
+
+    def saved():
+        with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
+            return lab.shell("hash the saved file", "sha256sum", f"/sdcard/{FOLDER}/{source.name}").split()[0]
+        return None
+
+    require(wait_for(saved, "the file was not saved in the chosen folder", 40) == digest(source),
+            "The saved file differs from the picked one")
+
+
 def exercise(args, root, owned, proof):
     host_root = root / "h"
     ca = host_root / "ca.pem"
@@ -108,7 +161,12 @@ def exercise(args, root, owned, proof):
         proof["apk_sha256"] = digest(args.apk)
         source = root / NAME
         source.write_bytes(b"picked through Android\n" * 4096)
-        lab.command("copy the fixture file to the emulator", *lab.adb, "push", source, f"/sdcard/Download/{NAME}")
+        sources = [source]
+        if args.captions_only:
+            sources.append(root / PICTURE)
+            make_png(sources[-1], 0)
+        for each in sources:
+            lab.command("copy a fixture file to the emulator", *lab.adb, "push", each, f"/sdcard/Download/{each.name}")
         lab.shell("make a folder to choose", "mkdir", "-p", f"/sdcard/{FOLDER}")
         lab.shell("index the fixture file", "content", "call", "--uri", "content://media", "--method", "scan_volume",
                   "--arg", "external_primary")
@@ -118,7 +176,6 @@ def exercise(args, root, owned, proof):
 
         composer = foreground_control(lab, COMPOSER, save="files-chat")
         screen = lab.screenshot()[1]
-        side = lambda points: round(screen.width - points * lab.display_scale())
         lab.tap(composer)
         wait_for(lab.settled_keyboard, "the keyboard did not open")
         # The emulator's own keyboard decides the case, so tap its letters instead of injecting them.
@@ -129,23 +186,23 @@ def exercise(args, root, owned, proof):
         lab.key("BACK")
         wait_for(lambda: not lab.settled_keyboard(), "the keyboard did not close")
 
-        lab.tap({"label": "Attach a file", "tap": (side(90), composer["tap"][1])})
-        wait_for(lambda: lab.focused_activity() not in (None, ACTIVITY), "the document picker did not open")
-        time.sleep(1)
-        native_step(lab, "files-picker", lambda: select_text(lab, NAME))
-        wait_for(lambda: lab.focused_activity() == ACTIVITY, "the document picker did not return")
-        # The chip shows the name while uploading too; Send works only once it is staged.
-        foreground_control(lab, NAME, save="files-draft", text_only=True)
+        for each in sources:
+            tap_shown(lab, "Attach file")
+            wait_for(lambda: lab.focused_activity() not in (None, ACTIVITY), "the document picker did not open")
+            native_step(lab, f"files-picker-{each.suffix[1:]}", lambda: select_text(lab, each.name))
+            wait_for(lambda: lab.focused_activity() == ACTIVITY, "the document picker did not return")
+            foreground_control(lab, each.name, save=f"files-draft-{each.suffix[1:]}", text_only=True)
 
-        def posted():
-            lab.tap({"label": "Send", "tap": (side(40), composer["tap"][1])})
-            time.sleep(1)
-            return posted_file(host)
-
-        proof["attached"] = wait_for(posted, "the picked file was not posted", 60)
-        require(proof["attached"] == [(NAME, source.stat().st_size)], "Another file was posted")
+        # The app keeps Attach and Send disabled until the last file is uploaded.
+        tap_shown(lab, "Send message")
+        proof["attached"] = wait_for(lambda: posted_file(host), "the picked file was not posted", 60)
+        require(proof["attached"] == sorted((each.name, each.stat().st_size) for each in sources),
+                "Other files were posted")
         proof["body"] = body = last_post(host)
-        require(body.startswith("Hi") and "File 1" in body, f"Expected a capital and the file marker, got {body!r}")
+        # One count numbers all files of a post.
+        markers = ("File 1", "Image 2")[:len(sources)]
+        require(body.startswith("Hi") and all(marker in body for marker in markers),
+                f"Expected a capital and {markers}, got {body!r}")
         foreground_control(lab, "Attachments", save="files-posted", text_only=True)
         if args.jump_only or args.row_only:
             check_jump(lab, host, proof, row_only=args.row_only)
@@ -155,30 +212,28 @@ def exercise(args, root, owned, proof):
 
         lab.shell("restart Bkpr at Home", "am", "force-stop", PACKAGE)
         lab.launch()
+        # Android's picker opens in the folder used last, so choosing this one earlier would hide the files to attach.
         choose_download_folder(lab, FOLDER, save="files")
 
         lab.shell("restart Bkpr with its saved folder", "am", "force-stop", PACKAGE)
         lab.launch()
         tap_foreground(lab, SESSION)
         tap_foreground(lab, "Open chat")
-        tap_foreground(lab, "Attachments")
-        tap_foreground(lab, "Save file", save="files-save")
-        with contextlib.suppress(TimeoutError):
-            select_text(lab, "Allow", resource=":id/permission_allow_button")
-
-        def saved():
-            with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
-                return lab.shell("hash the saved file", "sha256sum", f"/sdcard/{FOLDER}/{NAME}").split()[0]
-            return None
-
-        require(wait_for(saved, "the file was not saved in the chosen folder", 40) == digest(source),
-                "The saved file differs from the picked one")
-        proof["saved_in_folder"] = FOLDER
+        if args.captions_only:
+            foreground_control(lab, "Attachments", text_only=True)
+            check_captions(lab, source, proof)
+        else:
+            tap_foreground(lab, "Attachments")
+            tap_foreground(lab, "Save file", save="files-save")
+            require_saved(lab, source)
+            proof["saved_in_folder"] = FOLDER
         lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
         host.stop()
     finally:
         with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
             proof["last_frame"] = lab.save("last-android", lab.screenshot()[0])
+        (args.out / "android.log").write_bytes(
+            lab.command("collect owned Android diagnostics", *lab.adb, "logcat", "-d", "-v", "threadtime", timeout=20))
 
 
 def main():
@@ -186,6 +241,7 @@ def main():
     modes = options.add_mutually_exclusive_group()
     modes.add_argument("--jump-only", action="store_true", help="After posting, check only the attachments and jump circle")
     modes.add_argument("--row-only", action="store_true", help="After posting, check only the attachments of a chat that fits")
+    modes.add_argument("--captions-only", action="store_true", help="After posting, check only the captions in its body")
     run(exercise, __doc__, options, select=selection)
 
 

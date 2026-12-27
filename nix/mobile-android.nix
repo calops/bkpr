@@ -45,12 +45,10 @@ pkgs.mkShell (
       pkgs.unzip
       pkgs.curl
       pkgs.git
-      pkgs.ninja
       pkgs.python3
     ];
     CARGO_BUILD_JOBS = "8";
     JAVA_HOME = "${pkgs.jdk17.home}";
-    LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
     BKPR_GUI_FONTS = "${pkgs.dejavu_fonts}/share/fonts/truetype";
     BKPR_GUI_TERMINAL_FONTS = "${pkgs.nerd-fonts.jetbrains-mono}/share/fonts/truetype/NerdFonts/JetBrainsMono";
   }

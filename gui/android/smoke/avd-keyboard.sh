@@ -1,4 +1,4 @@
-# Sourced by the private API 35 x86_64 AVD launchers after boot.
+# Sourced by local-emulator.sh once its private API 35 x86_64 AVD has booted.
 configure_avd_keyboard() (
     set -euo pipefail
     local mode=$1 adb=$2 port=$3 serial=$4 avd=$5 config

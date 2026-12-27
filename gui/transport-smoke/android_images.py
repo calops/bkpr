@@ -24,7 +24,7 @@ from download import make_png
 from push import ACTIVITY, boot_device, foreground_control, install, tap_foreground
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
-from watch import label_control
+from labels import label_control
 
 BODY = "Fixture picture below"
 FILE = "bkpr-inline.png"

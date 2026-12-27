@@ -1,4 +1,4 @@
-//! The full-screen image viewer (`image-viewer.slint`): pinch or double-tap to zoom, drag to pan.
+//! The full-screen image viewer: pinch or double-tap to zoom, drag to pan.
 
 use crate::app::AppState;
 use crate::back::BackLayer;
@@ -326,7 +326,7 @@ pub fn view(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
             .w(108.0)
         });
     let travel = s.travel(BackLayer::Viewer);
-    // Slint fades the viewer in over 300 ms and closes it at once, unless a Back gesture is
+    // The viewer fades in over 300 ms and closes at once, unless a Back gesture is
     // already carrying it away.
     let leave = if travel.held().is_some() {
         travel.leaving().into()

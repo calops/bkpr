@@ -22,6 +22,7 @@ from run import require, wait_for
 from android import PACKAGE, normalized_text
 from android_checks import check_result, run
 from android_prompts import onboard
+from labels import label_control
 from push import background, boot_device, close_keyboard, editor, foreground_control, install, tap_foreground
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
@@ -29,15 +30,20 @@ from runtime import digest, native
 COMPOSER = "Message #desk"
 UNCONFIRMED = "Delivery unconfirmed"
 BENCH = "Typing bench"
-CHAT, SHELLS, HELD_KEYS = "chat delivery and resume", "shell creation and reconnect", "held hardware keys"
+CHAT, HISTORY = "chat delivery and resume", "older posts read at the very top"
+SHELLS, HELD_KEYS = "shell creation and reconnect", "held hardware keys"
+# The app reads 64 posts at a time, so this many leave a second page.
+ARCHIVED, PAGE = 80, 64
 
 
 def selection(args):
     if args.shells_only:
-        return check_result(args, (SHELLS, HELD_KEYS), mode="shells-only", skipped=(CHAT,))
+        return check_result(args, (SHELLS, HELD_KEYS), mode="shells-only", skipped=(CHAT, HISTORY))
     if args.held_keys_only:
-        return check_result(args, (HELD_KEYS,), mode="held-keys-only", skipped=(CHAT, SHELLS))
-    return check_result(args, (CHAT, SHELLS, HELD_KEYS))
+        return check_result(args, (HELD_KEYS,), mode="held-keys-only", skipped=(CHAT, HISTORY, SHELLS))
+    if args.history_only:
+        return check_result(args, (HISTORY,), mode="history-only", skipped=(CHAT, SHELLS, HELD_KEYS))
+    return check_result(args, (CHAT, HISTORY, SHELLS, HELD_KEYS))
 
 
 def store_path(host):
@@ -88,6 +94,16 @@ def sever(sshd):
     return len(sessions)
 
 
+@contextlib.contextmanager
+def frozen(host):
+    """Keep the daemon from answering anything."""
+    os.kill(host.daemon.pid, signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        os.kill(host.daemon.pid, signal.SIGCONT)
+
+
 def panes(host):
     return host.request(host.session_endpoint, "inspect")["registry"]["panes"]
 
@@ -106,7 +122,7 @@ def shell_ready(text, header, state, earlier):
 
     `state` is the daemon's own view of that exact pane. Views in `earlier` predate this opening.
     """
-    # Both apps draw the pane before its input grant, and say so in these notices.
+    # The app draws the pane before its input grant, and says so in these notices.
     if any(notice in text for notice in ("opening pane", "enabling input", "input is not ready")):
         return False
     rows = ["".join(cell["text"] or " " for cell in row["cells"]).strip() for row in state["frame"]["rows"]]
@@ -122,6 +138,25 @@ def open_shell(lab, host, pane, workspace, save=None):
     lab.tap(row)
     wait_for(lambda: shell_ready(lab.screen_text(lab.screenshot()[1]), f"{workspace} bash", inspect_pane(host, pane), earlier),
              "the pane did not become ready for input", 30)
+
+
+def shell_line(host, pane):
+    """What the last row of the shell in `pane` holds after its prompt."""
+    rows = ["".join(cell["text"] or " " for cell in row["cells"]).strip()
+            for row in inspect_pane(host, pane)["frame"]["rows"]]
+    return next((row for row in reversed(rows) if row), "").partition("$")[2].strip()
+
+
+def type_into_shell(lab, host, pane, *parts):
+    """Type `parts` on one shell line, each once the shell shows the one before.
+
+    Injected keys have no gaps, and the app refuses keys while 16 wait to be sent. No part may be longer.
+    """
+    typed = ""
+    for part in parts:
+        lab.shell("type into the pane", "input", "text", shlex.quote(part.replace(" ", "%s")))
+        typed += part
+        wait_for(lambda: shell_line(host, pane) == typed.strip(), f"the shell does not show {typed!r}")
 
 
 def write(lab, text, label=COMPOSER):
@@ -155,14 +190,11 @@ def check_chat(args, lab, host, sshd, proof):
 
     # A frozen daemon can't accept the connection a post needs, so nothing was dispatched.
     write(lab, "frozen alder post")
-    os.kill(host.daemon.pid, signal.SIGSTOP)
-    try:
+    with frozen(host):
         send(lab, "frozen alder post")
         time.sleep(1.5)
         proof["severed_connecting"] = sever(sshd)
         time.sleep(0.5)
-    finally:
-        os.kill(host.daemon.pid, signal.SIGCONT)
     foreground_control(lab, "early eof", save="chat-not-sent", text_only=True, timeout=60)
     require(stored(host, "frozen alder post") == 0, "A post reported as not sent was stored")
     tap_foreground(lab, "frozen alder")
@@ -228,17 +260,12 @@ def check_chat(args, lab, host, sshd, proof):
 
 def check_held_keys(lab, host, pane, out):
     """A held letter repeats until its release, and a held Backspace then erases all of it."""
-    def line():
-        rows = ["".join(cell["text"] or " " for cell in row["cells"]).strip()
-                for row in inspect_pane(host, pane)["frame"]["rows"]]
-        return next((row for row in reversed(rows) if row), "").partition("$")[2].strip()
-
     def settled():
-        seen = line()
+        seen = shell_line(host, pane)
         time.sleep(1)
-        return seen if line() == seen else None
+        return seen if shell_line(host, pane) == seen else None
 
-    require(line() == "", f"The shell already holds {line()!r}")
+    require((held := shell_line(host, pane)) == "", f"The shell already holds {held!r}")
     letter = lab.hold_hardware("KEY_X", 1.5, out / "held-letter-kernel.txt")
     # Android's own recent key events show whether it repeated the key, whatever the app made of them.
     (out / "held-letter-android.txt").write_text(lab.shell("read Android's recent input", "dumpsys", "input", timeout=20))
@@ -252,13 +279,95 @@ def check_held_keys(lab, host, pane, out):
     return {"letter": letter, "typed": len(held), "backspace": erase, "left_after_backspace": len(left)}
 
 
-def bench_shell(host):
-    """Start a shell in a workspace of its own through the daemon, as making one in the app is checked elsewhere."""
+def check_history(lab, host, proof):
+    """Read older posts by dragging to the very top, where the post shown first must stay in place as they arrive."""
+    archived = "Archive {}".format
+    for number in range(1, ARCHIVED + 1):
+        host.post_report(archived(number))
+    # An open chat keeps every post it saw arrive. A new start reads only the last page.
+    lab.shell("restart Bkpr at Home", "am", "force-stop", PACKAGE)
+    lab.launch()
+    tap_foreground(lab, SESSION)
+    tap_foreground(lab, "Open chat")
+    foreground_control(lab, archived(ARCHIVED), save="history-latest", text_only=True, timeout=60)
+    width, height = lab.screenshot()[1].size
+
+    def pull(milliseconds, share=0.55):
+        """Drag the posts down by `share` of the screen."""
+        lab.shell("drag the chat down", "input", "swipe", width // 2, round(height * 0.25),
+                  width // 2, round(height * (0.25 + share)), milliseconds)
+
+    def tops(screen):
+        """The top of each archived post in view by its number, or nothing unless the numbers follow each other."""
+        # A number partly under the glass bars can read as another.
+        words = [row for row in lab.words(screen) if height * 0.17 <= int(row["top"])
+                 and int(row["top"]) + int(row["height"]) <= height * 0.85]
+        found = {number: control["text_bounds"][1] for number in range(1, ARCHIVED + 1)
+                 if (control := label_control(words, archived(number)))}
+        numbers = sorted(found, key=found.get)
+        return found if numbers == list(range(min(numbers, default=0), max(numbers, default=-1) + 1)) else {}
+
+    def waiting(screen):
+        return label_control(lab.words(screen), "Loading older messages…")
+
+    def at_rest(name):
+        """The posts in view once they wait for older ones and stay in place for a second.
+
+        Dragged past the top they spring back, and a slow emulator can stop on one frame of a fling for a moment.
+        """
+        band = (0, height // 4, width, height * 3 // 4)
+        png, kept, since = None, None, 0
+
+        def still():
+            nonlocal png, kept, since
+            png, screen, _ = lab.screenshot()
+            posts = screen.crop(band).tobytes()
+            if posts != kept:
+                kept, since = posts, time.monotonic()
+            return tops(screen) if time.monotonic() - since >= 1 and waiting(screen) else None
+
+        try:
+            return wait_for(still, "the dragged posts did not come to rest while older ones were awaited", 8)
+        finally:
+            lab.save(name, png)
+
+    oldest = ARCHIVED - PAGE + 1
+    while not (seen := tops(lab.screenshot()[1])) or min(seen) > oldest + 8:
+        require(proof.setdefault("history_drags", 0) < 40, "Dragging did not reach the oldest shown posts")
+        proof["history_drags"] += 1
+        # Slow enough to end without a fling, which could read the older posts too early.
+        pull(1200)
+    require(min(seen) > oldest, f"The drags reached the oldest shown post too early: {sorted(seen)}")
+    # The read starts near the top. Without an answer it still waits once the drags have ended at the very top.
+    with frozen(host):
+        pull(300)
+        pull(300)
+        first = at_rest("history-top")
+        pull(300)
+        second = at_rest("history-held")
+    require(min(second, default=None) == oldest, f"Expected {archived(oldest)} first, got {sorted(second)}")
+    require(first.get(oldest) == second[oldest], "Another drag still moved the chat, so it was not at the very top")
+
+    def arrived():
+        png, screen, _ = lab.screenshot()
+        return None if waiting(screen) or not (seen := tops(screen)) else (png, seen)
+
+    png, after = wait_for(arrived, "the older posts did not arrive", 40)
+    lab.save("history-arrived", png)
+    require(oldest in after and abs(after[oldest] - second[oldest]) <= 4,
+            f"The post being read moved from {second[oldest]} to {after.get(oldest)}")
+    pull(1200, 0.2)
+    foreground_control(lab, archived(oldest - 1), save="history-older", text_only=True)
+    proof["history"] = {"oldest_before": oldest, "top_before": second[oldest], "top_after": after[oldest]}
+
+
+def bench_shell(host, name=BENCH):
+    """Start a shell in a workspace `name` of its own through the daemon. Making one in the app is checked elsewhere."""
     spec = {"argv": [str(native("bash")), "--noprofile", "--norc"], "cwd": str(host.root), "title": "bash",
             "home": str(host.root / "bench-home"), "isolated_environment": True,
             "size": {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}}
     known = {pane["id"] for pane in panes(host)}
-    host.request(host.session_endpoint, "workspace_create", name=BENCH, initial=spec)
+    host.request(host.session_endpoint, "workspace_create", name=name, initial=spec)
     pane, = {pane["id"] for pane in panes(host)} - known
     return pane
 
@@ -283,9 +392,7 @@ def check_shells(args, lab, host, sshd, proof):
     for attempt in ("first", "after-cut"):
         # The fixture's hardware keyboard types straight into the terminal.
         open_shell(lab, host, bench, BENCH, save=f"bench-{attempt}")
-        # Injected keys have no gaps, and the shared transport refuses more than 16 at once.
-        for part in ("echo%s", attempt, "-$((40+2))"):
-            lab.shell("type into the pane", "input", "text", shlex.quote(part))
+        type_into_shell(lab, host, bench, "echo ", attempt, "-$((40+2))")
         lab.key("ENTER")
         foreground_control(lab, f"{attempt}-42", save=f"terminal-{attempt}", text_only=True)
         if attempt == "first":
@@ -331,13 +438,16 @@ def exercise(args, root, owned, proof):
             tap_foreground(lab, SESSION)
             tap_foreground(lab, "Open chat")
             foreground_control(lab, COMPOSER, save="chat-empty", text_only=True)
-            if not args.shells_only:
+            if CHAT in proof["selected_checks"]:
                 check_chat(args, lab, host, sshd, proof)
-            # The resumed draft leaves the keyboard open.
-            close_keyboard(lab)
-            lab.key("BACK")
-            foreground_control(lab, "New workspace", edge="bottom")
-            check_shells(args, lab, host, sshd, proof)
+                # The resumed draft leaves the keyboard open.
+                close_keyboard(lab)
+            if HISTORY in proof["selected_checks"]:
+                check_history(lab, host, proof)
+            if SHELLS in proof["selected_checks"]:
+                lab.key("BACK")
+                foreground_control(lab, "New workspace", edge="bottom")
+                check_shells(args, lab, host, sshd, proof)
         lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
         host.stop()
     finally:
@@ -353,6 +463,7 @@ def main():
     modes.add_argument("--shells-only", action="store_true", help="Open the chat, but check only shells and workspaces")
     modes.add_argument("--held-keys-only", action="store_true",
                        help="Check only held hardware keys, in a shell the daemon starts")
+    modes.add_argument("--history-only", action="store_true", help="Check only older posts read at the top of the chat")
     run(exercise, __doc__, options, select=selection)
 
 

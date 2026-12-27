@@ -62,8 +62,8 @@ fn straight_rgba(image: &Image) -> impl Iterator<Item = u8> + '_ {
         })
 }
 
-/// The app theme's terminal colors: production resolves default and ANSI-16 cells per window,
-/// while literal and extended colors keep their canonical RGB.
+/// The app theme's terminal colors, for default and ANSI-16 cells. Literal and extended colors keep
+/// their canonical RGB.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
     /// ANSI-16 palette.

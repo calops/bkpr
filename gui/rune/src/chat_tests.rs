@@ -1,0 +1,760 @@
+//! Recovery of a chat's reads, notification targets, posts and transfers, driven by the results
+//! its commands would get.
+
+use crate::chat::{CardContent, Chat, Place, Scroll, Status, card_key, post_key};
+use crate::fixtures;
+use crate::model::{Command, Event, Fault, FaultKind, UploadSource};
+use bkpr_foreground_transport::{
+    AttachmentDescriptor, AuthorityChanged, ChannelEntry, ChannelId, ChannelPage, ChannelUpdate,
+    HistoryBound, HistoryPage, PostOutcome,
+};
+use bkpr_mobile_core::chat_draft::{Composer, Phase, Selection, Target};
+use bkpr_mobile_core::chat_images::{Key, LoadError};
+use bkpr_mobile_core::chat_reader::{ChatTarget, LookupState};
+use bkpr_protocol::channels::{
+    AttachmentFile, AttachmentId, AttachmentMediaType, ChannelCursor, MessageId,
+};
+use rune::FileHandle;
+use std::ops::RangeInclusive;
+
+const GONE: &str = "Channel is no longer available.";
+
+fn channel(name: &str) -> ChannelEntry {
+    ChannelEntry {
+        workspace_id: "workspace-rune".into(),
+        id: ChannelId(name.into()),
+        name: format!("#{name}"),
+        direct: false,
+        can_post: true,
+    }
+}
+
+fn channels(names: &[&str], next_after: Option<&str>) -> ChannelPage {
+    ChannelPage {
+        channels: names.iter().map(|name| channel(name)).collect(),
+        next_after: next_after.map(|name| ChannelId(name.into())),
+    }
+}
+
+fn history(sequences: RangeInclusive<u64>, next_before: Option<u64>) -> HistoryPage {
+    let sequence = *sequences.end();
+    let messages = sequences
+        .map(|sequence| {
+            let mut message = fixtures::messages().remove(0);
+            message.sequence = sequence;
+            message.text = sequence.to_string();
+            message.presentation.id = Some(MessageId(format!("message-{sequence}")));
+            message
+        })
+        .collect();
+    HistoryPage {
+        messages,
+        next_before,
+        next_after: None,
+        cursor: ChannelCursor {
+            channel_id: ChannelId("desk".into()),
+            sequence,
+        },
+    }
+}
+
+fn target(channel: &str, message: &str, sequence: u64) -> ChatTarget {
+    ChatTarget {
+        channel_id: channel.into(),
+        message_id: message.into(),
+        sequence,
+    }
+}
+
+fn authority() -> Fault {
+    Fault {
+        message: "session changed".into(),
+        kind: FaultKind::Authority,
+    }
+}
+
+fn end_of(text: &str) -> Selection {
+    let end = text.len() as i32;
+    Selection {
+        anchor: end,
+        caret: end,
+    }
+}
+
+fn warning(message: &str, retry: bool) -> Option<Status> {
+    Some(Status::Warning(message.into(), retry))
+}
+
+/// The generation of the only command, which must read the channels after `after`.
+fn listed(commands: &[Command], after: Option<&str>) -> u64 {
+    match commands {
+        [
+            Command::ListChannels {
+                generation,
+                after: from,
+                ..
+            },
+        ] if from.as_ref().map(AsRef::as_ref) == after => *generation,
+        _ => panic!("expected to list the channels after {after:?}"),
+    }
+}
+
+/// The generation of the only command, which must look for channel `id`.
+fn sought(commands: &[Command], id: &str) -> u64 {
+    match commands {
+        [
+            Command::FindChannel {
+                generation,
+                channel,
+                ..
+            },
+        ] if channel.as_ref() == id => *generation,
+        _ => panic!("expected to look for {id}"),
+    }
+}
+
+/// The generation of the only command, which must watch channel `id`.
+fn watched(commands: &[Command], id: &str) -> u64 {
+    match commands {
+        [Command::WatchChannel { at, generation }] if at.channel.id.as_ref() == id => *generation,
+        _ => panic!("expected to watch {id}"),
+    }
+}
+
+/// The generation of the only command, which must read history at `bound`.
+fn read(commands: &[Command], bound: HistoryBound) -> u64 {
+    match commands {
+        [
+            Command::History {
+                generation,
+                bound: at,
+                ..
+            },
+        ] if *at == bound => *generation,
+        _ => panic!("expected to read {bound:?}"),
+    }
+}
+
+/// A chat whose reads each get a generation of their own.
+struct Reading {
+    chat: Chat,
+    generation: u64,
+}
+
+impl Reading {
+    fn new() -> Self {
+        let place = Place {
+            remote: "remote".into(),
+            session: fixtures::catalog().session,
+            session_name: "session".into(),
+            workspace_id: "workspace-rune".into(),
+            workspace_name: "rune".into(),
+        };
+        Self {
+            chat: Chat::new(place, Composer::default()),
+            generation: 0,
+        }
+    }
+
+    /// A chat catching up with #desk, the only channel of a page others follow.
+    fn opening() -> Self {
+        let mut reading = Self::new();
+        let list = listed(&reading.act(Chat::enter), None);
+        let page = channels(&["desk"], Some("desk"));
+        watched(&reading.apply(Event::Channels(list, Ok(page))), "desk");
+        reading
+    }
+
+    /// A chat caught up with #desk, showing `page`.
+    fn live(page: HistoryPage) -> Self {
+        let mut reading = Self::opening();
+        reading.update(ChannelUpdate::Snapshot(page));
+        reading.update(ChannelUpdate::Current);
+        assert!(reading.chat.live());
+        reading
+    }
+
+    /// A chat entered from a notification, its channels still being read.
+    fn pointed(target: ChatTarget) -> (Self, u64) {
+        let mut reading = Self::new();
+        let list = reading.act(|chat, generation| chat.enter_at(generation, target));
+        let list = listed(&list, None);
+        (reading, list)
+    }
+
+    /// A chat entered from a notification of a post in #desk, before any history arrived.
+    fn pointed_at_post(message: &str, sequence: u64) -> Self {
+        let (mut reading, list) = Self::pointed(target("desk", message, sequence));
+        let page = channels(&["desk"], None);
+        watched(&reading.apply(Event::Channels(list, Ok(page))), "desk");
+        reading
+    }
+
+    fn act(&mut self, intent: impl FnOnce(&mut Chat, u64) -> Vec<Command>) -> Vec<Command> {
+        self.generation += 1;
+        intent(&mut self.chat, self.generation)
+    }
+
+    fn apply(&mut self, event: Event) -> Vec<Command> {
+        self.act(|chat, generation| chat.apply(generation, event))
+    }
+
+    fn update(&mut self, update: ChannelUpdate) -> Vec<Command> {
+        let watch = self.chat.watching();
+        self.apply(Event::Channel(watch, update))
+    }
+
+    fn end_watch(&mut self, fault: Fault) {
+        let watch = self.chat.watching();
+        assert!(
+            self.apply(Event::ChannelEnded(watch, Err(fault)))
+                .is_empty()
+        );
+    }
+
+    /// Start reading the page after the one of [`Self::opening`].
+    fn list_more(&mut self) -> u64 {
+        listed(&self.act(Chat::page_channels), Some("desk"))
+    }
+
+    fn fail_list(&mut self, list: u64, error: &str) {
+        assert!(
+            self.apply(Event::Channels(list, Err(Fault::other(error))))
+                .is_empty()
+        );
+    }
+
+    fn fail_history(&mut self, request: u64, error: &str) {
+        assert!(
+            self.apply(Event::History(request, Err(Fault::other(error))))
+                .is_empty()
+        );
+    }
+
+    fn shown(&self) -> Vec<u64> {
+        self.chat.rows().map(|row| row.sequence).collect()
+    }
+
+    fn choices(&self) -> Vec<&str> {
+        let channels = self.chat.reader.channels.as_ref().expect("channels");
+        channels
+            .choices()
+            .map(|channel| channel.id.as_ref())
+            .collect()
+    }
+
+    fn write(&mut self, text: &str) {
+        self.chat.edit(text.into(), end_of(text));
+    }
+}
+
+#[test]
+fn a_paused_chat_keeps_edits_but_sends_nothing() {
+    let mut reading = Reading::live(history(1..=1, None));
+    reading.chat.pause();
+    reading.write("新 candidate");
+    assert_eq!(reading.chat.draft().unwrap().text, "新 candidate");
+    assert!(reading.chat.send().is_empty());
+    reading.write("new text");
+    assert_eq!(reading.chat.draft().unwrap().text, "new text");
+}
+
+#[test]
+fn a_refused_watch_keeps_the_transcript_and_retries_the_same_channel() {
+    let mut reading = Reading::opening();
+    reading.write("draft");
+    reading.update(ChannelUpdate::Retrying);
+    reading.update(ChannelUpdate::Snapshot(history(1..=3, None)));
+    let resyncing = Status::Loading("Resyncing cached messages…");
+    assert_eq!(reading.chat.status(), Some(resyncing));
+    assert!(!reading.chat.live() && !reading.chat.can_send());
+
+    reading.update(ChannelUpdate::Current);
+    assert_eq!(reading.chat.status(), None);
+    assert!(reading.chat.can_send());
+
+    reading.end_watch(Fault::other("channel store busy"));
+    assert_eq!(
+        reading.chat.status(),
+        warning("Live updates stopped: channel store busy", true)
+    );
+    assert!(!reading.chat.live() && !reading.chat.can_send());
+    assert!(!reading.chat.authority_lost);
+    assert_eq!(reading.shown(), [1, 2, 3]);
+    watched(&reading.act(Chat::retry), "desk");
+    assert_eq!(reading.shown(), [1, 2, 3]);
+}
+
+#[test]
+fn coming_back_watches_again_after_listing_channels_failed() {
+    let mut reading = Reading::live(history(1..=3, None));
+    let list = reading.list_more();
+    reading.fail_list(list, "catalog unavailable");
+    let failed = warning("Channels unavailable: catalog unavailable", true);
+    assert_eq!(reading.chat.status(), failed);
+
+    reading.chat.pause();
+    assert!(!reading.chat.live() && !reading.chat.can_send());
+    watched(&reading.act(Chat::resume), "desk");
+    assert_eq!(reading.shown(), [1, 2, 3]);
+    assert_eq!(reading.chat.status(), failed);
+    listed(&reading.act(Chat::retry), Some("desk"));
+}
+
+#[test]
+fn followed_history_crosses_a_gap_and_pages_while_channels_are_listed() {
+    let mut reading = Reading::live(history(1..=3, None));
+    reading.list_more();
+    reading.update(ChannelUpdate::Retrying);
+    reading.update(ChannelUpdate::Snapshot(history(10..=12, Some(10))));
+    reading.update(ChannelUpdate::Current);
+    assert_eq!(reading.shown(), [10, 11, 12]);
+    assert!(!reading.chat.may_load_newer());
+    read(&reading.chat.load_older(), HistoryBound::Before(10));
+    assert!(reading.chat.reader.catalog_lookup.pending());
+}
+
+#[test]
+fn a_failed_jump_to_the_latest_post_is_forgotten_once_updates_catch_up() {
+    let mut reading = Reading::live(history(1..=3, None));
+    reading.update(ChannelUpdate::Appended(history(5..=5, None)));
+    assert!(reading.chat.may_load_newer());
+    let request = read(&reading.chat.load_latest(), HistoryBound::Latest);
+    reading.fail_history(request, "latest page refused");
+    assert_eq!(
+        reading.chat.status(),
+        warning("History unavailable: latest page refused", true)
+    );
+
+    reading.update(ChannelUpdate::Appended(history(4..=5, None)));
+    assert!(!reading.chat.may_load_newer());
+    assert_eq!(reading.chat.status(), None);
+    assert_eq!(reading.shown(), [1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn replacing_the_history_keeps_an_unrelated_channel_failure() {
+    let mut reading = Reading::live(history(3..=4, Some(3)));
+    let list = reading.list_more();
+    reading.fail_list(list, "catalog refused");
+    let request = read(&reading.chat.load_older(), HistoryBound::Before(3));
+    reading.fail_history(request, "older page refused");
+    assert_eq!(
+        reading.chat.status(),
+        warning("History unavailable: older page refused", true)
+    );
+
+    reading.update(ChannelUpdate::Snapshot(history(10..=11, Some(10))));
+    assert_eq!(
+        reading.chat.status(),
+        warning("Channels unavailable: catalog refused", true)
+    );
+    read(&reading.chat.load_older(), HistoryBound::Before(10));
+}
+
+#[test]
+fn channels_can_still_be_listed_after_the_open_one_closed() {
+    let mut reading = Reading::live(history(1..=3, None));
+    let list = reading.list_more();
+    reading.update(ChannelUpdate::Closed);
+    assert_eq!(reading.chat.status(), warning(GONE, false));
+    assert!(reading.chat.reader.catalog_lookup.pending());
+
+    reading.fail_list(list, "catalog refused");
+    assert_eq!(
+        reading.chat.status(),
+        warning("Channels unavailable: catalog refused", true)
+    );
+    assert!(reading.choices().is_empty());
+
+    // The host may still list the closed channel for a moment.
+    let list = listed(&reading.act(Chat::retry), Some("desk"));
+    let page = channels(&["desk", "other"], None);
+    assert!(reading.apply(Event::Channels(list, Ok(page))).is_empty());
+    assert_eq!(reading.choices(), ["other"]);
+    assert_eq!(reading.chat.channel_name(), "");
+}
+
+#[test]
+fn a_closed_channel_takes_its_history_and_reads_with_it() {
+    let mut reading = Reading::live(history(2..=3, Some(2)));
+    reading.write("draft");
+    let request = read(&reading.chat.load_older(), HistoryBound::Before(2));
+    reading.update(ChannelUpdate::Retrying);
+    reading.update(ChannelUpdate::Closed);
+    let ended = |reading: &Reading| {
+        assert_eq!(reading.chat.status(), warning(GONE, false));
+        assert!(!reading.chat.live() && !reading.chat.can_send());
+        assert!(reading.shown().is_empty() && reading.choices().is_empty());
+        assert_eq!(reading.chat.channel_name(), "");
+    };
+    ended(&reading);
+    let late = Event::History(request, Ok(history(1..=1, None)));
+    assert!(reading.apply(late).is_empty());
+    ended(&reading);
+}
+
+#[test]
+fn only_the_current_watch_can_report_lost_authority() {
+    // Also once its channel closed, or while it recovers with a read under way.
+    for closed in [true, false] {
+        let mut reading = Reading::live(history(2..=3, Some(2)));
+        if closed {
+            reading.update(ChannelUpdate::Closed);
+            reading.end_watch(Fault::other("end of stream"));
+            assert_eq!(reading.chat.status(), warning(GONE, false));
+        } else {
+            read(&reading.chat.load_older(), HistoryBound::Before(2));
+            reading.update(ChannelUpdate::Retrying);
+        }
+        let other = reading.chat.watching() + 100;
+        reading.apply(Event::ChannelEnded(other, Err(authority())));
+        assert!(!reading.chat.authority_lost, "closed {closed}");
+        reading.end_watch(authority());
+        assert!(reading.chat.authority_lost, "closed {closed}");
+    }
+}
+
+#[test]
+fn a_history_retry_keeps_its_direction_while_the_watch_recovers() {
+    let mut reading = Reading::live(history(3..=4, Some(3)));
+    let request = read(&reading.chat.load_older(), HistoryBound::Before(3));
+    reading.update(ChannelUpdate::Retrying);
+    reading.fail_history(request, "older page refused");
+    assert!(!reading.chat.live());
+    let request = read(&reading.act(Chat::retry), HistoryBound::Before(3));
+    reading.fail_history(request, "refused again");
+    let failed = warning("History unavailable: refused again", true);
+    assert_eq!(reading.chat.status(), failed);
+    reading.update(ChannelUpdate::Current);
+    assert!(reading.chat.live());
+    assert_eq!(reading.chat.status(), failed);
+}
+
+#[test]
+fn a_history_read_and_a_recovering_watch_finish_independently() {
+    for current_first in [true, false] {
+        let mut reading = Reading::live(history(3..=4, Some(3)));
+        reading.write("unsent draft");
+        assert!(reading.chat.can_send());
+        let request = read(&reading.chat.load_older(), HistoryBound::Before(3));
+        reading.update(ChannelUpdate::Retrying);
+        reading.update(ChannelUpdate::Appended(history(5..=5, None)));
+        let loading = Some(Status::Loading("Loading older messages…"));
+        assert_eq!(reading.chat.status(), loading);
+        assert!(!reading.chat.can_send());
+
+        let older = Event::History(request, Ok(history(1..=2, None)));
+        if current_first {
+            reading.update(ChannelUpdate::Appended(history(6..=6, None)));
+            assert!(!reading.chat.can_send());
+            reading.update(ChannelUpdate::Current);
+            assert!(reading.chat.live());
+            assert_eq!(reading.chat.status(), loading);
+            reading.apply(older);
+        } else {
+            reading.apply(older);
+            let paused = Status::Offline("Cached · Updates paused");
+            assert_eq!(reading.chat.status(), Some(paused));
+            reading.update(ChannelUpdate::Appended(history(6..=6, None)));
+            assert!(!reading.chat.can_send());
+            reading.update(ChannelUpdate::Current);
+        }
+        assert_eq!(reading.chat.status(), None);
+        assert!(reading.chat.can_send());
+        assert_eq!(reading.shown(), [1, 2, 3, 4, 5, 6]);
+    }
+}
+
+#[test]
+fn a_notification_opens_its_channel_instead_of_the_first() {
+    let (mut reading, list) = Reading::pointed(target("zebra", "message-9", 9));
+    let page = channels(&["other", "zebra"], None);
+    watched(&reading.apply(Event::Channels(list, Ok(page))), "zebra");
+    assert!(reading.chat.reader.target.is_none());
+    let message = reading.chat.reader.message_target.as_ref();
+    assert_eq!(message, Some(&target("zebra", "message-9", 9)));
+}
+
+#[test]
+fn a_notification_reveals_its_message_or_says_it_is_gone() {
+    let mut reading = Reading::pointed_at_post("message-2", 2);
+    let snapshot = ChannelUpdate::Snapshot(history(1..=3, None));
+    assert!(reading.update(snapshot).is_empty());
+    assert_eq!(reading.chat.scroll, Some(Scroll::Reveal(post_key(2))));
+    assert!(!reading.chat.position.follows);
+    assert!(reading.chat.reader.message_target.is_none());
+
+    // Another message took its place in the channel.
+    let mut reading = Reading::pointed_at_post("message-missing", 2);
+    let snapshot = ChannelUpdate::Snapshot(history(1..=3, None));
+    assert!(reading.update(snapshot).is_empty());
+    reading.update(ChannelUpdate::Current);
+    assert_eq!(
+        reading.chat.status(),
+        warning("Notification message is no longer available.", false)
+    );
+    assert_eq!(reading.chat.scroll, Some(Scroll::Latest));
+    assert!(reading.chat.reader.message_target.is_none());
+}
+
+#[test]
+fn a_notification_of_an_old_message_reads_straight_to_it() {
+    let mut reading = Reading::pointed_at_post("message-2", 2);
+    let commands = reading.update(ChannelUpdate::Snapshot(history(5..=6, Some(5))));
+    let request = read(&commands, HistoryBound::After(1));
+    let page = history(2..=4, Some(2));
+    assert!(reading.apply(Event::History(request, Ok(page))).is_empty());
+    assert_eq!(reading.chat.scroll, Some(Scroll::Reveal(post_key(2))));
+    assert!(reading.chat.reader.message_target.is_none());
+    assert_eq!(reading.shown(), [2, 3, 4]);
+    assert_eq!(reading.chat.reader.history.older, Some(2));
+    reading.update(ChannelUpdate::Current);
+    assert!(reading.chat.may_load_newer());
+}
+
+#[test]
+fn leaving_a_chat_forgets_what_a_notification_pointed_at() {
+    // Its message could not be read.
+    let mut reading = Reading::pointed_at_post("message-2", 2);
+    let commands = reading.update(ChannelUpdate::Snapshot(history(5..=6, Some(5))));
+    let request = read(&commands, HistoryBound::After(1));
+    reading.fail_history(request, "history refused");
+    let failed = warning("History unavailable: history refused", true);
+    assert_eq!(reading.chat.status(), failed);
+    reading.chat.leave();
+    assert!(reading.chat.reader.message_target.is_none());
+    assert!(matches!(
+        reading.chat.reader.history_lookup,
+        LookupState::Idle
+    ));
+    watched(&reading.act(Chat::enter), "desk");
+    let snapshot = ChannelUpdate::Snapshot(history(5..=6, Some(5)));
+    assert!(reading.update(snapshot).is_empty(), "still looks for it");
+
+    // Its channel could not be read.
+    let (mut reading, list) = Reading::pointed(target("target", "message-9", 9));
+    let page = channels(&["other"], Some("other"));
+    let find = sought(&reading.apply(Event::Channels(list, Ok(page))), "target");
+    reading.apply(Event::ChannelFound(find, Err(Fault::other("refused"))));
+    let failed = warning("Channel lookup failed: refused", true);
+    assert_eq!(reading.chat.status(), failed);
+    reading.chat.leave();
+    assert!(reading.chat.reader.target.is_none());
+    assert_eq!(reading.chat.status(), None);
+    listed(&reading.act(Chat::enter), None);
+}
+
+#[test]
+fn a_notification_finds_its_channel_beyond_the_listed_ones() {
+    let find = || {
+        let (mut reading, list) = Reading::pointed(target("target", "message-9", 9));
+        let page = channels(&["other"], Some("other"));
+        let find = sought(&reading.apply(Event::Channels(list, Ok(page))), "target");
+        (reading, find)
+    };
+    let (mut reading, request) = find();
+    let found = Event::ChannelFound(request, Ok(Some(channel("target"))));
+    watched(&reading.apply(found), "target");
+    assert!(reading.chat.reader.target.is_none());
+    assert!(reading.chat.reader.message_target.is_some());
+    let choose = |chat: &mut Chat, generation| chat.choose(generation, "other");
+    watched(&reading.act(choose), "other");
+
+    // A channel the user chooses meanwhile wins over a late answer.
+    let (mut reading, request) = find();
+    watched(&reading.act(choose), "other");
+    assert!(reading.chat.reader.target.is_none());
+    let late = Event::ChannelFound(request, Ok(Some(channel("target"))));
+    assert!(reading.apply(late).is_empty());
+    assert_eq!(reading.chat.channel_name(), "#other");
+
+    let (mut reading, request) = find();
+    assert!(
+        reading
+            .apply(Event::ChannelFound(request, Ok(None)))
+            .is_empty()
+    );
+    assert!(reading.chat.reader.target.is_none());
+    assert_eq!(
+        reading.chat.status(),
+        warning("Notification channel is no longer available.", false)
+    );
+
+    let (mut reading, request) = find();
+    reading.apply(Event::ChannelFound(request, Err(authority())));
+    assert!(reading.chat.authority_lost);
+}
+
+#[test]
+fn a_notification_goes_on_after_the_app_was_away() {
+    // While its channels were read, even if the app is paused twice.
+    let (mut reading, stale) = Reading::pointed(target("target", "message-9", 9));
+    reading.chat.pause();
+    reading.chat.pause();
+    let list = listed(&reading.act(Chat::resume), None);
+    let page = || Ok(channels(&["other"], Some("other")));
+    assert!(reading.apply(Event::Channels(stale, page())).is_empty());
+    let stale = sought(&reading.apply(Event::Channels(list, page())), "target");
+
+    // And while its own channel was sought.
+    reading.chat.pause();
+    assert!(reading.chat.reader.target.is_some());
+    let find = sought(&reading.act(Chat::resume), "target");
+    let found = |request| Event::ChannelFound(request, Ok(Some(channel("target"))));
+    assert!(reading.apply(found(stale)).is_empty());
+    watched(&reading.apply(found(find)), "target");
+    let message = reading.chat.reader.message_target.as_ref();
+    assert_eq!(message, Some(&target("target", "message-9", 9)));
+}
+
+#[test]
+fn a_post_accepted_after_leaving_or_pausing_clears_its_draft() {
+    let ends: [fn(&mut Chat); 2] = [Chat::leave, Chat::pause];
+    for end in ends {
+        let mut reading = Reading::live(history(1..=1, None));
+        reading.write("one post");
+        let commands = reading.chat.send();
+        let [Command::Post { at, request, .. }] = commands.as_slice() else {
+            panic!("expected one post");
+        };
+        end(&mut reading.chat);
+        let accepted = PostOutcome::Accepted(fixtures::messages().remove(0));
+        reading.chat.posted(*request, accepted);
+        let target = Target::new(&at.session, &at.channel);
+        let draft = reading.chat.composer.draft(target).expect("draft");
+        assert!(matches!(draft.phase, Phase::Accepted));
+        assert!(draft.text.is_empty());
+    }
+}
+
+fn pick_text_file(reading: &mut Reading, request: i64) -> Vec<Command> {
+    let file = FileHandle::from_bytes("notes.txt", b"notes".to_vec()).with_mime("text/plain");
+    let file = Ok(Some(UploadSource::File(file)));
+    reading.apply(Event::AttachmentPicked { request, file })
+}
+
+#[test]
+fn a_picked_file_is_refused_once_the_draft_changed() {
+    let mut reading = Reading::live(history(1..=1, None));
+    let (request, _) = reading.chat.begin_pick().expect("a picker");
+    assert!(!reading.chat.can_attach() && !reading.chat.can_send());
+    // The same text again is still another draft than the one it was picked for.
+    reading.write("temporary edit");
+    reading.write("");
+    assert!(pick_text_file(&mut reading, request).is_empty());
+    assert_eq!(
+        reading.chat.post_status().as_deref(),
+        Some("Draft changed while choosing the attachment; choose it again.")
+    );
+    let text = reading.chat.draft().map(|draft| draft.text.as_str());
+    assert_eq!(text.unwrap_or_default(), "");
+    assert!(reading.chat.can_attach() && reading.chat.can_send());
+}
+
+#[test]
+fn an_upload_finished_after_pausing_can_still_be_sent() {
+    let mut reading = Reading::live(history(1..=1, None));
+    let (request, _) = reading.chat.begin_pick().expect("a picker");
+    let commands = pick_text_file(&mut reading, request);
+    let [Command::Upload { at, request, .. }] = commands.as_slice() else {
+        panic!("expected one upload");
+    };
+    let status = reading.chat.post_status();
+    assert_eq!(status.as_deref(), Some("Uploading notes.txt…"));
+    assert_eq!(reading.chat.selection, end_of("[File 1]"));
+    assert!(!reading.chat.can_attach() && !reading.chat.can_send());
+
+    reading.chat.pause();
+    let uploaded = AttachmentDescriptor {
+        id: AttachmentId("attachment-notes".into()),
+        media_type: AttachmentMediaType::File,
+        alt_text: None,
+        byte_len: 5,
+        file: Some(AttachmentFile {
+            session_id: at.session.session_id.clone(),
+            host_path: "/tmp/notes.txt".into(),
+            display_name: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            sha256: "0".repeat(64),
+            download_only: false,
+        }),
+    };
+    reading.chat.uploaded(at, *request, Ok(uploaded.clone()));
+    watched(&reading.act(Chat::resume), "desk");
+    reading.update(ChannelUpdate::Current);
+    let commands = reading.chat.send();
+    let [Command::Post { post, .. }] = commands.as_slice() else {
+        panic!("expected one post");
+    };
+    assert_eq!(post.text.as_str(), "[File 1]");
+    assert_eq!(post.attachments, [uploaded]);
+}
+
+#[test]
+fn a_password_visit_explains_why_it_attaches_nothing() {
+    let mut reading = Reading::live(history(1..=1, None));
+    reading.chat.password_visit = true;
+    assert!(!reading.chat.can_attach());
+    assert!(reading.chat.begin_pick().is_none());
+    assert_eq!(
+        reading.chat.post_status().as_deref(),
+        Some("File attachments require a saved SSH key.")
+    );
+    assert!(reading.chat.can_send());
+}
+
+/// A live chat of the fixture posts, whose second one has the screenshot.
+fn illustrated() -> Reading {
+    let mut page = history(1..=3, None);
+    page.messages = fixtures::messages();
+    Reading::live(page)
+}
+
+#[test]
+fn a_caption_keeps_an_open_preview_but_its_button_closes_it() {
+    let mut reading = illustrated();
+    let (post, image) = ("message-2", fixtures::SCREENSHOT);
+    let commands = reading.chat.toggle_preview(post, image);
+    assert!(matches!(commands[..], [Command::Image { .. }]));
+    assert!(reading.chat.expanded.is_empty());
+
+    assert!(reading.chat.reveal_preview(post, image).is_empty());
+    let card = reading.chat.card_of(post, image).expect("card");
+    assert_eq!(card.shows, CardContent::Preview);
+    assert!(reading.chat.expanded.contains(&2));
+    let reveal = Scroll::Reveal(card_key(post, image));
+    assert_eq!(reading.chat.scroll, Some(reveal));
+
+    reading.chat.toggle_preview(post, image);
+    assert!(reading.chat.card.is_none());
+}
+
+#[test]
+fn only_the_current_load_of_an_image_can_report_lost_authority() {
+    let mut reading = illustrated();
+    let key = Key::full("message-2", fixtures::SCREENSHOT);
+    let load = |reading: &mut Reading| {
+        let visit = reading.chat.reader.images.visit();
+        let commands = reading.chat.image_seen(&key, 0, true, visit);
+        let [Command::Image { attempt, .. }] = commands.as_slice() else {
+            panic!("expected one image load");
+        };
+        *attempt
+    };
+    let lost = |attempt| {
+        let error = AuthorityChanged("SSH host key pin mismatch").into();
+        let error = LoadError::from_transport("image", error);
+        Event::Image(key.clone(), attempt, Err(error))
+    };
+    let retired = load(&mut reading);
+    reading.update(ChannelUpdate::Retrying);
+    reading.update(ChannelUpdate::Current);
+    let current = load(&mut reading);
+    assert_ne!(retired, current);
+    reading.apply(lost(retired));
+    assert!(!reading.chat.authority_lost);
+    assert!(reading.chat.image(&key).busy);
+    reading.apply(lost(current));
+    assert!(reading.chat.authority_lost);
+}

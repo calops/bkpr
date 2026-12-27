@@ -10,8 +10,8 @@ import android.widget.Toast;
 
 /**
  * Android services the native client reaches through its Activity: notification permission,
- * attachments, download folder, links and clipboard. It extends no Activity, so either front
- * end's host class can own one. The owner forwards its lifecycle and results.
+ * attachments, download folder and clipboard. The owning Activity forwards its lifecycle and
+ * results.
  */
 final class ActivityBridge {
     private static final int NOTIFICATION_PERMISSION = 31;
@@ -143,29 +143,6 @@ final class ActivityBridge {
 
     /** Deliver one picker result; an empty path without an error is a cancellation. */
     native void attachmentPicked(long owner, long request, String path, String name, String mime, String error);
-
-    private void openExternalLink(String url) {
-        activity.runOnUiThread(() -> {
-            String target = ExternalLinkPolicy.externalLink(url);
-            if (target == null) {
-                notice("Unsupported link.");
-                return;
-            }
-            if (!interactive()) {
-                notice("Links can only be opened while Bkpr is active.");
-                return;
-            }
-            Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(target))
-                    .addCategory(Intent.CATEGORY_BROWSABLE);
-            try {
-                activity.startActivity(open);
-            } catch (android.content.ActivityNotFoundException unavailable) {
-                notice("No browser can open this link.");
-            } catch (RuntimeException unavailable) {
-                notice("Could not open this link.");
-            }
-        });
-    }
 
     private void configureDownloads(boolean useDefault) {
         activity.runOnUiThread(() -> {

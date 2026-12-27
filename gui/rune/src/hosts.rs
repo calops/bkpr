@@ -31,7 +31,7 @@ impl HostEntry {
         }
     }
 
-    /// The address as Slint shows it: `host` or `host:port`, port 22 omitted.
+    /// The address as shown: `host` or `host:port`, port 22 omitted.
     pub fn address(&self) -> String {
         self.profile.address().to_string()
     }

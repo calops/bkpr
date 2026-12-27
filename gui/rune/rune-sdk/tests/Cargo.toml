@@ -1,0 +1,26 @@
+[package]
+name = "rune-sdk-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+# The features Rune builds its own tests with.
+rune = { path = "../../../../target/rune-sdk/source/crates/rune" }
+rune-devtools = { path = "../../../../target/rune-sdk/source/crates/rune-devtools", features = ["test-hooks"] }
+rune-el = { path = "../../../../target/rune-sdk/source/crates/rune-el", features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
+rune-host = { path = "../../../../target/rune-sdk/source/crates/rune-host", features = ["test-hooks"] }
+rune-runtime = { path = "../../../../target/rune-sdk/source/crates/rune-runtime", features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-edit", "text-selection", "virtual-list"] }
+rune-runtime-a11y = { path = "../../../../target/rune-sdk/source/crates/rune-runtime-a11y", features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
+rune-runtime-paint = { path = "../../../../target/rune-sdk/source/crates/rune-runtime-paint", features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection"] }
+rune-shell = { path = "../../../../target/rune-sdk/source/crates/rune-shell", features = ["test-hooks"] }
+rune-window = { path = "../../../../target/rune-sdk/source/crates/rune-window" }
+
+[profile.test]
+debug = 0
+strip = "debuginfo"
+
+[workspace]

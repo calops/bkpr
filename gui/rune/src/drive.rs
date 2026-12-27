@@ -1,12 +1,13 @@
 //! Scripted headless run of the live app for end-to-end smoke tests.
 //!
 //! Drives the real views with pointer taps through Rune's offscreen stepper, following the
-//! production mobile flow (Manage sessions → connect → attach → Home → workspaces → pane →
+//! mobile flow (Manage sessions → connect → attach → Home → workspaces → pane →
 //! chat), captures each screen as a PNG and returns a JSON receipt. The app talks to the
 //! endpoint exactly as it does when windowed: this module only replaces the finger and display.
 
 use crate::app::{AppState, PHONE};
 use crate::model::{Conn, FaultKind, InputState, Load, Modal, Page, Summary, Visit};
+use crate::ui::in_view;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bkpr_foreground_transport::SessionEntry;
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
@@ -49,6 +50,9 @@ pub struct Script {
     /// using its pane and chat. Each change is asked for in a line on standard output and awaited
     /// as a line on standard input.
     pub lifecycle: bool,
+    /// Follow the quotas of the session's only account through a new report and the end of its
+    /// agent instead, asking for each change in the same way.
+    pub usage: bool,
 }
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(40);
@@ -313,6 +317,62 @@ fn lifecycle(driver: &mut Driver, host: &str, session: &SessionEntry) -> Result<
     }))
 }
 
+/// The first quota amounts of the open session, while its usage is current.
+fn first_amounts(state: &AppState) -> Option<&str> {
+    let usage = &state.model.visit()?.usage;
+    let accounts = &usage
+        .projection
+        .as_ref()
+        .filter(|_| usage.current)?
+        .accounts;
+    Some(&accounts.first()?.windows.first()?.amounts)
+}
+
+/// Follow the quotas of the only account of `session`, which is shown on Home, through a new
+/// report and the end of its agent. Returns the texts in view each time.
+fn usage(driver: &mut Driver, session: &SessionEntry) -> Result<Value> {
+    let retired =
+        |s: &AppState| (s.model.page != Page::Workspaces).then(|| "the session closed".to_owned());
+    let texts = |driver: &Driver| -> Vec<String> {
+        let elements = driver.stepper.runtime().elements();
+        let shown = elements.into_iter().filter(in_view);
+        shown.filter_map(|element| element.text).collect()
+    };
+    driver.tap(&format!("open-session-{}", session.session_id))?;
+    driver.wait("usage_ms", |s| first_amounts(s).is_some(), retired)?;
+    driver.snap("04-usage")?;
+    driver.tap("usage-tile-0")?;
+    driver.snap("05-quotas")?;
+    let before = texts(driver);
+
+    let first = first_amounts(driver.state()).map(str::to_owned);
+    ask("update-usage")?;
+    driver.wait(
+        "usage_update_ms",
+        |s| first_amounts(s).is_some_and(|now| Some(now) != first.as_deref()),
+        retired,
+    )?;
+    driver.snap("06-updated-quotas")?;
+    let after = texts(driver);
+
+    ask("end-agent")?;
+    let withdrawn = |s: &AppState| {
+        (s.model.visit()).is_some_and(|visit| {
+            let accounts = visit.usage.projection.as_ref().map(|now| &now.accounts);
+            visit.usage.current && accounts.is_none_or(Vec::is_empty)
+        })
+    };
+    driver.wait("usage_withdrawal_ms", withdrawn, retired)?;
+    driver.snap("07-withdrawn")?;
+    let left = texts(driver);
+    Ok(json!({
+        "session": session,
+        "before": before,
+        "after": after,
+        "withdrawn": !left.iter().any(|text| text.ends_with("% used")),
+    }))
+}
+
 /// Run the script against a live app and return the receipt.
 pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
     std::fs::create_dir_all(&script.out)?;
@@ -480,8 +540,12 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
         |s| remote_failure(s, &host),
     )?;
     driver.snap("03-home")?;
-    if script.lifecycle {
-        let mut receipt = lifecycle(&mut driver, &host, &session)?;
+    if script.lifecycle || script.usage {
+        let mut receipt = if script.usage {
+            usage(&mut driver, &session)?
+        } else {
+            lifecycle(&mut driver, &host, &session)?
+        };
         driver.leave()?;
         receipt["timings_ms"] = Value::Object(driver.timings);
         return Ok(receipt);
@@ -491,7 +555,7 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
     driver.wait(
         "session_to_catalog_ms",
         |s| s.model.visit().is_some_and(|visit| visit.catalog.is_some()),
-        |s| s.model.message.as_ref().map(|(message, _)| message.clone()),
+        |s| remote_failure(s, &host),
     )?;
     let (workspace, pane_id) = {
         let visit = driver.state().model.visit().context("visit closed")?;

@@ -570,4 +570,50 @@ mod tests {
             [127, 0, 255, 128, 9, 9, 9, 255, 0, 0, 0, 0]
         );
     }
+
+    /// A tapped alert of a connector this installation does not know.
+    fn unknown_tap() -> PushTap {
+        PushTap {
+            instance: "unknown".into(),
+            store_id: "store".into(),
+            session_id: "session".into(),
+            notification_id: "notification".into(),
+            destination: None,
+            workspace_id: None,
+            channel_id: None,
+            message_id: None,
+            sequence: None,
+        }
+    }
+
+    #[test]
+    fn a_tap_that_opens_nothing_says_why() {
+        let (mut model, _) = alert("workspace-rune");
+        model.open_tap(unknown_tap());
+        assert_eq!(model.page, Page::Home);
+        assert_eq!(model.push.notice, TAP_UNAVAILABLE);
+
+        model.page = Page::Profile;
+        model.open_tap(unknown_tap());
+        assert_eq!(model.page, Page::Profile, "the unsaved form was left");
+        assert_eq!(model.push.notice, TAP_WHILE_EDITING);
+    }
+
+    #[test]
+    fn a_pane_alert_opens_its_workspace() {
+        for (workspace, status) in [
+            ("workspace-rune", None),
+            ("gone", Some(TAP_WORKSPACE_UNAVAILABLE)),
+        ] {
+            let (mut model, mut visit) = alert(workspace);
+            visit.destination = NotificationDestination::Workspace {
+                workspace_id: Some(workspace.into()),
+            };
+            model.open_alert(visit);
+            assert_eq!(model.page, Page::Workspaces);
+            let visit = model.visit().expect("visit");
+            assert_eq!(visit.status.as_deref(), status);
+            assert_eq!(visit.expanded.contains(workspace), status.is_none());
+        }
+    }
 }

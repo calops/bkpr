@@ -614,3 +614,69 @@ impl<R: PostRows, A, I> Reader<R, A, I> {
         self.notice = Some(MESSAGE_GONE.into());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_access_stays_put_until_an_overflow_channel_is_opened() {
+        let entry = |name: &str| ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId(name.into()),
+            name: name.into(),
+            direct: false,
+            can_post: true,
+        };
+        let mut channels = Channels {
+            first: ChannelPage {
+                channels: ["desk", "team", "coordinator", "extra", "another"]
+                    .map(entry)
+                    .into(),
+                next_after: None,
+            },
+            page: None,
+            recent: VecDeque::new(),
+        };
+        let names = |channels: &Channels| {
+            channels
+                .choices()
+                .map(|channel| channel.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        for name in ["desk", "team", "coordinator", "desk"] {
+            channels.visit(entry(name));
+            assert_eq!(
+                names(&channels),
+                ["desk", "team", "coordinator", "extra", "another"]
+            );
+        }
+
+        channels.page = Some(ChannelPage {
+            channels: vec![entry("later")],
+            next_after: None,
+        });
+        assert_eq!(names(&channels), ["desk", "team", "coordinator", "later"]);
+        channels.page = None;
+
+        channels.visit(entry("extra"));
+        assert_eq!(
+            names(&channels),
+            ["extra", "desk", "team", "coordinator", "another"]
+        );
+        for name in ["team", "desk", "extra"] {
+            channels.visit(entry(name));
+            assert_eq!(
+                names(&channels),
+                ["extra", "desk", "team", "coordinator", "another"]
+            );
+        }
+
+        channels.visit(entry("coordinator"));
+        assert_eq!(
+            names(&channels),
+            ["coordinator", "extra", "desk", "team", "another"]
+        );
+    }
+}

@@ -85,12 +85,6 @@ struct DraftAttachment {
     row: DraftFile,
     range: Range<usize>,
     stage: Stage,
-    removal: Option<Removal>,
-}
-
-enum Removal {
-    Requested,
-    Failed(String),
 }
 
 enum Stage {
@@ -537,7 +531,6 @@ impl Composer {
             },
             range: caret..end,
             stage: Stage::Uploading,
-            removal: None,
         });
         self.draft_revision += 1;
         Ok((id, end as i32))
@@ -568,25 +561,8 @@ impl Composer {
         }
     }
 
-    /// Mark a failed upload for removal after the visible native editor settles.
-    pub fn defer_upload_failure(&mut self, target: Target<'_>, upload: u64, error: String) {
-        if let Some(index) = self.index(target)
-            && let Some(file) = self.drafts[index]
-                .files
-                .iter_mut()
-                .find(|file| file.id == upload && matches!(file.stage, Stage::Uploading))
-        {
-            file.removal = Some(Removal::Failed(error));
-        }
-    }
-
     /// Remove cancelled upload markers, returning the selected draft's old range.
-    /// The visible draft can defer its removal until native input settles.
-    pub fn cancel_uploading(
-        &mut self,
-        selected: Option<Target<'_>>,
-        defer_selected: bool,
-    ) -> Option<Range<usize>> {
+    pub fn cancel_uploading(&mut self, selected: Option<Target<'_>>) -> Option<Range<usize>> {
         let mut selected_range = None;
         let mut index = 0;
         while index < self.drafts.len() {
@@ -597,13 +573,6 @@ impl Composer {
                 .position(|file| matches!(file.stage, Stage::Uploading))
             {
                 let is_selected = Some(draft.target()) == selected;
-                if is_selected && defer_selected {
-                    self.drafts[index].files[slot]
-                        .removal
-                        .get_or_insert(Removal::Requested);
-                    index += 1;
-                    continue;
-                }
                 let (file, pruned) = self.remove_file(index, slot);
                 if is_selected {
                     selected_range = Some(file.range);
@@ -628,48 +597,24 @@ impl Composer {
         (file, pruned)
     }
 
-    /// Ask to remove a file; [`Composer::apply_removals`] does it once native input settles.
-    pub fn request_removal(&mut self, target: Target<'_>, key: &str) {
-        if let Some(index) = self.index(target) {
-            let draft = &mut self.drafts[index];
-            if draft.editable()
-                && let Some(file) = draft.files.iter_mut().find(|file| file.row.key == key)
-            {
-                file.removal.get_or_insert(Removal::Requested);
-            }
-        }
-    }
-
-    /// Remove files with a pending removal, moving `selection` with the text.
+    /// Remove the file `key` and its marker, moving `selection` with the text.
     ///
-    /// Returns the cancelled upload and the failure to report when anything was removed.
-    pub fn apply_removals(
+    /// Returns `None` when nothing was removed, otherwise the upload to cancel, if it still ran.
+    pub fn remove(
         &mut self,
         target: Target<'_>,
+        key: &str,
         selection: &mut Selection,
-    ) -> Option<(Option<u64>, Option<String>)> {
+    ) -> Option<Option<u64>> {
         let index = self.index(target)?;
-        let mut outcome = None;
-        while let Some(slot) = self.drafts[index]
-            .files
-            .iter()
-            .position(|file| file.removal.is_some())
-        {
-            let (file, pruned) = self.remove_file(index, slot);
-            selection.remove(&file.range);
-            let (cancel, error) = outcome.get_or_insert((None, None));
-            match file.removal.expect("pending removal") {
-                Removal::Requested if matches!(file.stage, Stage::Uploading) => {
-                    *cancel = Some(file.id);
-                }
-                Removal::Failed(reason) => *error = Some(reason),
-                Removal::Requested => {}
-            }
-            if pruned {
-                break;
-            }
+        let draft = &self.drafts[index];
+        if !draft.editable() {
+            return None;
         }
-        outcome
+        let slot = draft.files.iter().position(|file| file.row.key == key)?;
+        let (file, _) = self.remove_file(index, slot);
+        selection.remove(&file.range);
+        Some(matches!(file.stage, Stage::Uploading).then_some(file.id))
     }
 
     /// The draft text, if there is a draft.
@@ -1097,9 +1042,9 @@ mod tests {
 
         let first_key = format!("instance:{pdf}");
         let second_key = format!("instance:{image}");
-        composer.request_removal(desk, &first_key);
-        composer.apply_removals(desk, &mut Selection::default());
-        composer.request_removal(desk, &first_key);
+        let selection = &mut Selection::default();
+        assert_eq!(composer.remove(desk, &first_key, selection), Some(None));
+        assert_eq!(composer.remove(desk, &first_key, selection), None);
         let index = composer.index(desk).unwrap();
         assert_eq!(composer.drafts[index].files[0].row.key, second_key.as_str());
         let post = composer.begin(desk).unwrap();
@@ -1114,18 +1059,13 @@ mod tests {
             }]
         );
         composer.finish(Phase::Unknown);
-        composer.request_removal(desk, &second_key);
-        assert!(
-            composer
-                .apply_removals(desk, &mut Selection::default())
-                .is_none()
-        );
+        assert_eq!(composer.remove(desk, &second_key, selection), None);
         assert_eq!(composer.text(desk).unwrap(), "[Image 1]猫 [File 1]");
     }
 
     #[test]
-    fn native_replacement_settles_before_manual_or_failed_upload_removal() {
-        for failure in [false, true] {
+    fn removing_a_file_keeps_text_typed_beside_it() {
+        for uploading in [false, true] {
             let mut composer = Composer::default();
             let desk = target("desk");
             composer.edit(desk, "漢字 hello".into()).unwrap();
@@ -1137,17 +1077,14 @@ mod tests {
             let (removed, start) = composer
                 .begin_upload(desk, "gone.txt".into(), next, "text/plain")
                 .unwrap();
-            if failure {
-                composer.defer_upload_failure(desk, removed, "disconnected".into());
-            } else {
+            if !uploading {
                 composer.finish_upload(desk, removed, Ok(descriptor("gone.txt", 20)));
-                composer.request_removal(desk, &format!("instance:{removed}"));
             }
+            let key = format!("instance:{removed}");
             assert_eq!(composer.text(desk).unwrap(), "漢字 [File 1][File 2]hello");
-            assert!(
-                composer
-                    .apply_removals(target("other"), &mut Selection::default())
-                    .is_none()
+            assert_eq!(
+                composer.remove(target("other"), &key, &mut Selection::default()),
+                None
             );
             let mut after = selection(start + 9, start + 9);
             composer
@@ -1158,8 +1095,10 @@ mod tests {
                     after,
                 )
                 .unwrap();
-            let (_, error) = composer.apply_removals(desk, &mut after).unwrap();
-            assert_eq!(error.as_deref(), failure.then_some("disconnected"));
+            assert_eq!(
+                composer.remove(desk, &key, &mut after),
+                Some(uploading.then_some(removed))
+            );
             let post = composer.begin(desk).unwrap();
             assert_eq!(post.text.as_str(), "漢字 [File 1]candidate");
             assert_eq!(after.range(&post.text), Some(24..24));
@@ -1264,7 +1203,7 @@ mod tests {
         composer
             .begin_upload(desk, "notes.txt".into(), 1, "text/plain")
             .unwrap();
-        assert_eq!(composer.cancel_uploading(Some(desk), false), Some(1..9));
+        assert_eq!(composer.cancel_uploading(Some(desk)), Some(1..9));
         let post = composer.begin(desk).unwrap();
         assert_eq!(post.text.as_str(), "h[File 1]ello");
         assert!(post.attachment_spans.is_empty());

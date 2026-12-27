@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["mobile-core", "preview", "android", "android-host", "transport", "foreground", "foreground-runtime"]
-default-members = ["preview"]
+members = ["mobile-core", "android-host", "transport"]
 
 [profile.dev]
 debug = 0

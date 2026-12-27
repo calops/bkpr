@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch what gui/rune needs, so that Cargo commands and build-apk.sh then work offline: the
-# modified Rune source, the crates of Cargo.lock and the pinned Android archives.
+# modified Rune source, the locked crates and the pinned Android archives.
 # Usage (inside `nix develop --impure .#mobile-rune`): gui/rune/prepare.sh [RUNE_REPOSITORY]
 # RUNE_REPOSITORY is another place to fetch Rune's pinned commit from, such as a local clone.
 set -euo pipefail
@@ -31,4 +31,6 @@ check_rune
 printf 'Rune source ready: %s\n' "$rune_source"
 
 bash "$rune_host/../android/fetch-maven.sh" "$rune_host/../../target/gui-android/unifiedpush"
-cargo fetch --locked --manifest-path "$rune_host/Cargo.toml"
+for manifest in "$rune_host/../Cargo.toml" "$rune_host/Cargo.toml" "$rune_host/rune-sdk/tests/Cargo.toml"; do
+    cargo fetch --locked --manifest-path "$manifest"
+done

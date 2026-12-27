@@ -15,8 +15,6 @@ Every distributed build carries the notices of the code, fonts, icons and data i
 | Chat widget programs, in the Linux Nix package | `share/licenses/bkpr-widget-host/third-party` | `widgets` |
 | macOS installer | `/usr/local/share/licenses/bkpr/third-party`; OpenSSL's is in `share/licenses/openssl` | `native` |
 | Android app APK, including releases | `assets/licenses` | `android-rune` |
-| Slint app APK, in releases up to v0.23.0 | `assets/licenses` | `android-foreground` |
-| Slint preview APK | `assets/licenses` | `android` |
 
 Not covered, because these outputs do not ship the code:
 
@@ -24,14 +22,12 @@ Not covered, because these outputs do not ship the code:
   They are separate Nix packages. The macOS installer does bundle OpenSSL.
 - `bkpr-xvnc-host`, a small script that refers to separate TigerVNC, xauth and font packages.
 - Compilers, SDKs and crates used only by build scripts. Procedural macros are listed anyway.
-- The browser preview and the Linux foreground app, which are not distributed.
 
 ## Rust crates
 
 [cargo-about](https://github.com/EmbarkStudios/cargo-about) resolves each target's locked graph with
 its real features. [`about.toml`](about.toml) is the license policy: a crate that offers a choice gets
-the first accepted license, and a crate with no accepted license fails the build. Slint is used under
-its royalty-free license only.
+the first accepted license, and a crate with no accepted license fails the build.
 
 cargo-about substitutes a generic text when a crate ships none, which would lose the copyright line.
 `collect.py` refuses that. Add the missing file to [`crates.toml`](crates.toml) from the crate's exact
@@ -54,7 +50,7 @@ reviewed again.
 
 Add native libraries, fonts, icons, Java archives and generated files to
 [`components.toml`](components.toml), with the outputs that contain them. Take the notice from the exact
-version shipped, never from a `main` branch. When updating Skia, the NDK, the terminal engine, a font or
+version shipped, never from a `main` branch. When updating the NDK, the terminal engine, a font or
 a Maven archive, update its entry and texts in the same change.
 
 `check.py` derives the required files, versions and licenses from this table, not from the package's own
@@ -70,7 +66,6 @@ its build, and run `check.py` on the result in CI.
 Slint's royalty-free license requires its attribution badge on a public page that is easy to find. The
 Android releases up to v0.23.0 use Slint and stay available, so the README keeps the badge and their
 release notes keep theirs. New releases don't contain Slint, so `release-notes.mjs` no longer adds it.
-Remove the `LicenseRef-Slint-Royalty-free-2.0` policy entry together with the Slint sources.
 
 ## Tests
 

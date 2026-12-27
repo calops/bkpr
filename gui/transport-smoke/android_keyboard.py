@@ -313,7 +313,7 @@ class Typist:
 
 
 def send_by_keyboard(lab, host, typist):
-    """Send the draft with the keyboard's action. The chat then takes the focus and the keyboard closes, as in Slint."""
+    """Send the draft with the keyboard's action. The chat then takes the focus and the keyboard closes."""
     typist.key("send")
     wait_for(lambda: stored(host, typist.text), f"The IME Send action did not post {typist.text!r}")
     left = wait_for(lambda: (seen := editor(lab, COMPOSER)) and seen["text"] == "" and not seen["focused"] and seen,

@@ -508,7 +508,7 @@ fn cells(stepper: &Stepper) -> (u16, u16) {
     (size.cols, size.rows)
 }
 
-/// As in Slint: the whole line stays in view and the terminal gives it the room meanwhile.
+/// The whole line stays in view and the terminal gives it the room meanwhile.
 #[test]
 fn a_long_line_wraps_and_gives_its_rows_back_once_sent() {
     let words = "one two three four five six seven eight nine ten eleven twelve ".repeat(4);

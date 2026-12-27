@@ -32,12 +32,12 @@ import time
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from run import SIZE, private_env, require, wait_for
+from run import private_env, require, wait_for
 from android import ACTIVITY, AVD, PACKAGE, SERIAL, AndroidLab, fixture_scripts
 from android_checks import check_result, finish_checks
 from push_host import Host, PROMPT, SESSION, SSH_PORT, WORKSPACE, ssh_connections, ssh_listening
 from runtime import OwnedProcesses, digest, native, write_json
-from watch import label_control, label_matches
+from labels import label_control, label_matches
 
 DISTRO = "io.heckel.ntfy"
 DISTRO_APK_SHA256 = "8a1075c0963caa1e0dc404996531bc641cb2b982f92a4bc692d4999f9eb53f39"
@@ -154,9 +154,7 @@ PlayStore.enabled=false
     finally:
         owned.env = previous
     ocr = Path(shutil.which(args.ocr) or args.ocr).resolve(strict=True)
-    lab = AndroidLab(adb, Path("/dev/null"), ocr, ADB_PORT, device_env, log, SIZE, {},
-                     serial=SERIAL, local=False,
-                     keyboard=None, terminal_only=True)
+    lab = AndroidLab(adb, ocr, ADB_PORT, device_env, log, serial=SERIAL)
     lab.machine = machine
     def device_ready():
         require(emulator.poll() is None, "Owned emulator exited before Android was ready")
@@ -289,6 +287,15 @@ def node_labelled(nodes, label):
 def middle(node):
     left, top, right, bottom = map(int, re.findall(r"-?\d+", node["bounds"]))
     return (left + right) // 2, (top + bottom) // 2
+
+
+def tap_shown(lab, label, timeout=40):
+    """Tap the control `label` where it is, once it takes taps."""
+    def ready():
+        node = labelled(lab, label)
+        return node if node and node["enabled"] == "true" else None
+
+    lab.tap({"label": label, "tap": middle(wait_for(ready, f"{label} is not shown or stays disabled", timeout))})
 
 
 def native_tap(lab, label, predicate, timeout=18):
@@ -497,8 +504,8 @@ def connect_host(lab, host, receipt, *, enable_session=False, password=None):
     config, _ = host.prepare_ssh(public, password=password)
     ssh_bridge = f"tcp:{SSH_PORT}"
     lab.command("open owned SSH transport", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
-    lab.edit_host({"address": f"localhost:{SSH_PORT}", "username": config["username"]}, None,
-                  replace=False, label="bkpr-private-host")
+    lab.add_host({"address": f"localhost:{SSH_PORT}", "username": config["username"]}, None,
+                 label="bkpr-private-host")
     with socket.socket() as stalled:
         stalled.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         stalled.bind(("127.0.0.1", SSH_PORT))

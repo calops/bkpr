@@ -192,40 +192,6 @@
             ];
           }
           // widgetEnv);
-          mobile = pkgs.mkShell ({
-            name = "bkpr-mobile-design";
-            BKPR_GUI_FONTS = "${pkgs.dejavu_fonts}/share/fonts/truetype";
-            BKPR_GUI_TERMINAL_FONTS = "${pkgs.nerd-fonts.jetbrains-mono}/share/fonts/truetype/NerdFonts/JetBrainsMono";
-            packages = [
-              ((toolchainFor pkgs).override { targets = [ "wasm32-unknown-unknown" ]; })
-              pkgs.trunk
-              pkgs.wasm-bindgen-cli
-              pkgs.pkg-config
-              pkgs.nodejs
-              pkgs.imagemagick
-              (pkgs.writeShellScriptBin "mobile-preview" ''
-                cd "$(${pkgs.git}/bin/git rev-parse --show-toplevel)/gui/preview" || exit 1
-                # Trunk parses NO_COLOR as a boolean, unlike other CLI tools.
-                unset NO_COLOR
-                exec trunk serve "$@"
-              '')
-            ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-              pkgs.fontconfig
-              pkgs.libxkbcommon
-              pkgs.libx11
-              pkgs.xorg-server
-              pkgs.xwininfo
-              pkgs.xdotool
-              pkgs.tesseract.tesseractBase
-              pkgs.openssh
-              pkgs.util-linux
-              (pkgs.python3.withPackages (ps: [ ps.python-xlib ps.pillow ]))
-            ];
-            CARGO_BUILD_JOBS = "8";
-          } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            TESSDATA_PREFIX = "${pkgs.tesseract.override { enableLanguages = [ "eng" ]; }}/share/tessdata";
-            NIX_LDFLAGS = "-rpath ${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.libx11 pkgs.libxcursor pkgs.libxi pkgs.libxrandr ]}";
-          });
           # `inputsFrom` passes on packages, not variables.
           harnesses = pkgs.mkShell ({
             name = "bkpr-harnesses";
@@ -234,10 +200,6 @@
           } // widgetEnv);
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          mobile-android = import ./nix/mobile-android.nix {
-            inherit pkgs;
-            toolchain = toolchainFor pkgs;
-          };
           mobile-rune = import ./nix/mobile-rune.nix { inherit pkgs; };
           mobile-android-emulator = import ./nix/mobile-android-emulator.nix {
             inherit pkgs;

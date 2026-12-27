@@ -1,27 +1,25 @@
-# APK assembly shared by the Slint (gui/android) and Rune (gui/rune) hosts. Source it from a
+# APK assembly for gui/rune/build-apk.sh. Source it from a
 # `set -euo pipefail` script after setting:
 #   android_dir  this directory
 #   stage        private staging directory of this build
 #   manifest     the staged AndroidManifest.xml these functions extend
 #   abi profile  target ABI (arm64-v8a or x86_64) and debug or release
+#   entry_time   UTC time for every entry these functions add, so that equal contents make equal
+#                archives
 #   ANDROID_JAR ANDROID_D8_JAR build_tools  verified SDK inputs
 # Callers may add to the `java_*` and `extra_link` arrays and set the options below. `use_sdk`
 # sets the three SDK variables and may run before the others exist.
 
 repo_dir=$(cd -- "$android_dir/../.." && pwd -P)
-# Verified third-party inputs, shared by both hosts.
+# Verified third-party inputs.
 android_cache="$repo_dir/target/gui-android"
-# Host classes every flavor contains; each front end adds its own BkprActivity.
-java_sources=("$android_dir"/java/dev/bkpr/android/{ActivityBridge,AttachmentDownloads,AttachmentPicker,AttachmentOpenActivity,ClipboardBridge,ExternalLinkPolicy}.java)
+# Host classes; the caller adds its BkprActivity.
+java_sources=("$android_dir"/java/dev/bkpr/android/{ActivityBridge,AttachmentDownloads,AttachmentPicker,AttachmentOpenActivity,ClipboardBridge}.java)
 java_deps=()
 extra_link=()
-# Set to 1 to require the third-party inputs instead of downloading them.
-offline_inputs=
 # A stylesheet that recolors the launcher icon: one rule whose selector is a [fill="…"] that
 # the artwork uses exactly once.
 launcher_style=
-# A UTC time for every entry this script adds, so that equal contents make equal archives.
-entry_time=
 
 # Check and export the pinned Android SDK and NDK; see gui/android/README.md.
 use_sdk() {
@@ -67,7 +65,7 @@ PY
 add_foreground() {
     local cache="$android_cache/unifiedpush" sha path file
     mkdir -p "$stage/connector" "$stage/generated" "$stage/res/drawable-nodpi"
-    bash "$android_dir/fetch-maven.sh" ${offline_inputs:+--offline} "$cache"
+    bash "$android_dir/fetch-maven.sh" --offline "$cache"
     while read -r sha path; do
         [[ $sha && $sha != \#* ]] || continue
         file=${path##*/}
@@ -104,7 +102,7 @@ for permission in ("INTERNET", "POST_NOTIFICATIONS"):
     root.insert(1, ET.Element("uses-permission", {android + "name": "android.permission." + permission}))
 
 # Carry the verified AAR's receiver, package-visibility queries and library permissions
-# into the foreground flavor. The offline flavor never downloads or links the AAR.
+# into the app.
 connector = ET.parse(sys.argv[2]).getroot()
 for node in connector:
     if node.tag in ("uses-permission", "queries"):
@@ -190,23 +188,21 @@ compile_java() {
 
 # Add the code and native library SO, align, sign debug builds, and publish as OUTPUT-<profile>.apk.
 package_apk() {
-    local so=$1 output=$2 library apk keystore zip_flags=(-q) added
+    local so=$1 output=$2 library apk keystore added
+    : "${entry_time:?Set entry_time before packaging}"
     library="lib/$abi/$(basename "$so")"
     mkdir -p "$stage/$(dirname "$library")"
     ln -s "$so" "$stage/$library"
     (
         cd "$stage"
-        if [[ $entry_time ]]; then
-            # ZIP stores local time; -X leaves out the access times and owner.
-            export TZ=UTC
-            zip_flags+=(-X)
-            added=(classes*.dex "$library")
-            if [[ -d java-resources ]]; then added+=(java-resources); fi
-            find -L "${added[@]}" -exec touch -d "$entry_time" {} +
-        fi
-        zip "${zip_flags[@]}" unaligned.apk classes*.dex
-        zip "${zip_flags[@]}" -0 unaligned.apk "$library"
-        if [[ -d java-resources ]]; then (cd java-resources && zip "${zip_flags[@]}" -r ../unaligned.apk .); fi
+        # ZIP stores local time; -X leaves out the access times and owner.
+        export TZ=UTC
+        added=(classes*.dex "$library")
+        if [[ -d java-resources ]]; then added+=(java-resources); fi
+        find -L "${added[@]}" -exec touch -d "$entry_time" {} +
+        zip -qX unaligned.apk classes*.dex
+        zip -qX -0 unaligned.apk "$library"
+        if [[ -d java-resources ]]; then (cd java-resources && zip -qX -r ../unaligned.apk .); fi
     )
     "$build_tools/zipalign" -P 16 -f 4 "$stage/unaligned.apk" "$stage/aligned.apk"
     if [[ $profile == release ]]; then
@@ -216,8 +212,7 @@ package_apk() {
         printf 'Unsigned release APK: %s\n' "$apk"
         return
     fi
-    # One throwaway key for every debug host of this checkout, so either front end installs over
-    # the other and keeps its data.
+    # One throwaway key per checkout, so a rebuilt debug APK installs over the last and keeps its data.
     keystore="$android_cache/debug.keystore"
     if [[ ! -f "$keystore" ]]; then
         mkdir -p "$android_cache"

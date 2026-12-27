@@ -532,6 +532,46 @@ mod tests {
         }
     }
 
+    /// A request to coordinate a workspace, which `holder` coordinates now.
+    fn decision(holder: Option<&str>) -> Approval {
+        Approval {
+            remote: demo::HOST.into(),
+            session_id: crate::fixtures::sessions()[0].session_id.clone(),
+            context: String::new(),
+            approval: serde_json::from_value(serde_json::json!({
+                "id": "request", "decision_generation": 1,
+                "workspace_id": "workspace", "workspace_name": "Workspace",
+                "role": "coordinator",
+                "requester": {
+                    "participant_id": "agent", "launch_id": "launch", "binding_generation": 1
+                },
+                "participant": { "id": "agent", "kind": "agent", "display_name": "Requester" },
+                "prior_holder": holder.map(|name| serde_json::json!({
+                    "id": "grant", "workspace_id": "workspace", "role": "coordinator",
+                    "holder": {
+                        "participant_id": "holder", "launch_id": "launch", "binding_generation": 1
+                    },
+                    "display_name": name, "origin": "approval", "granted_at_ms": 1,
+                    "channel_id": "thread"
+                })),
+                "expires_at_ms": 2
+            }))
+            .expect("approval"),
+        }
+    }
+
+    #[test]
+    fn a_role_request_names_the_holder_it_replaces() {
+        for holder in [None, Some("Birch")] {
+            let mut model = demo::model();
+            model.approvals.push(decision(holder));
+            let message = model.prompt().expect("prompt").message;
+            assert!(message.starts_with("Requester requests"), "{message}");
+            assert_eq!(message.ends_with(" This replaces Birch."), holder.is_some());
+            assert_eq!(message.contains("replaces"), holder.is_some());
+        }
+    }
+
     #[test]
     fn losing_the_remote_or_the_foreground_revokes_a_queued_decision() {
         type Leave = fn(&mut Model);
@@ -541,22 +581,7 @@ mod tests {
         ];
         for leave in leave {
             let mut model = demo::model();
-            model.approvals.push(Approval {
-                remote: demo::HOST.into(),
-                session_id: crate::fixtures::sessions()[0].session_id.clone(),
-                context: String::new(),
-                approval: serde_json::from_value(serde_json::json!({
-                    "id": "request", "decision_generation": 1,
-                    "workspace_id": "workspace", "workspace_name": "Workspace",
-                    "role": "coordinator",
-                    "requester": {
-                        "participant_id": "agent", "launch_id": "launch", "binding_generation": 1
-                    },
-                    "participant": {"id": "agent", "kind": "agent", "display_name": "Requester"},
-                    "prior_holder": null, "expires_at_ms": 2
-                }))
-                .expect("approval"),
-            });
+            model.approvals.push(decision(None));
             model.answer_prompt(true);
             let access = queued_access(&mut model);
             assert!(access.is_current());
