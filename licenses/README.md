@@ -15,6 +15,7 @@ Every distributed build carries the notices of the code, fonts, icons and data i
 | Chat widget programs, in the Linux Nix package | `share/licenses/bkpr-widget-host/third-party` | `widgets` |
 | macOS installer | `/usr/local/share/licenses/bkpr/third-party`; OpenSSL's is in `share/licenses/openssl` | `native` |
 | Android app APK, including releases | `assets/licenses` | `android-rune` |
+| Chat widget library in that APK | `assets/licenses-widgets` | `widgets-android` |
 
 Not covered, because these outputs do not ship the code:
 

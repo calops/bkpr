@@ -355,39 +355,37 @@ fn gpu_filters(own: u32) -> std::io::Result<Vec<seccompiler::BpfProgram>> {
 }
 
 /// An `fcntl` command that libc has no name for.
-#[cfg(target_os = "linux")]
-const F_SETOWN_EX: u64 = 15;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) const F_SETOWN_EX: u64 = 15;
 
-/// Newer calls that libc doesn't name everywhere. Their numbers are the same on x86-64 and ARM64.
-#[cfg(target_os = "linux")]
-const SYS_FCHMODAT2: i64 = 452;
-#[cfg(target_os = "linux")]
-const SYS_SETXATTRAT: i64 = 463;
-#[cfg(target_os = "linux")]
-const SYS_REMOVEXATTRAT: i64 = 466;
-#[cfg(target_os = "linux")]
-const SYS_FILE_SETATTR: i64 = 469;
+// Newer calls that libc doesn't name everywhere. Their numbers are the same on x86-64 and ARM64.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) const SYS_FCHMODAT2: i64 = 452;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) const SYS_SETXATTRAT: i64 = 463;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) const SYS_REMOVEXATTRAT: i64 = 466;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) const SYS_FILE_SETATTR: i64 = 469;
 
 /// Kills for any call by its x32 number. Some x86-64 kernels take those too, and rules for
 /// the usual numbers don't match them.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn no_x32() -> seccompiler::BpfProgram {
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    target_arch = "x86_64"
+))]
+pub(super) fn no_x32() -> seccompiler::BpfProgram {
     const X32: u32 = 0x4000_0000;
-    let step = |code: u32, jt, k| seccompiler::sock_filter {
-        code: code as u16,
-        jt,
-        jf: 0,
-        k,
-    };
+    // Linux UAPI instruction encodings. Android's libc bindings omit the BPF constants.
+    const LD_W_ABS: u16 = 0x20;
+    const JMP_JGE_K: u16 = 0x35;
+    const RET_K: u16 = 0x06;
+    let step = |code, jt, k| seccompiler::sock_filter { code, jt, jf: 0, k };
     vec![
-        step(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-        step(libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 1, X32),
-        step(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
-        step(
-            libc::BPF_RET | libc::BPF_K,
-            0,
-            libc::SECCOMP_RET_KILL_PROCESS,
-        ),
+        step(LD_W_ABS, 0, 0),
+        step(JMP_JGE_K, 1, X32),
+        step(RET_K, 0, libc::SECCOMP_RET_ALLOW),
+        step(RET_K, 0, libc::SECCOMP_RET_KILL_PROCESS),
     ]
 }
 
