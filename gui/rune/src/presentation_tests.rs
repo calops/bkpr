@@ -4345,7 +4345,7 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
         ("new-workspace", "new-workspace-form"),
         ("profile", "profile"),
     ] {
-        for room in [70.0, 110.0, 159.0, 160.0, 200.0] {
+        for room in [70.0, 80.0, 110.0, 159.0, 160.0, 200.0] {
             let window = (PHONE.0, STATUS_BAR + room + KEYBOARD);
             let mut stepper = scene(name, window, true, glass(true));
             let runtime = stepper.runtime_mut();
@@ -4362,7 +4362,8 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
                 else {
                     continue;
                 };
-                // Profile's fixed heading can leave its form less room than a field needs.
+                // Profile's fixed heading can leave its form less room than a field needs. Then a
+                // line of it shows, or as much as there is room for.
                 let [start, end] = span(&stepper, scroller);
                 let (start, end) = (start.max(STATUS_BAR), end.min(STATUS_BAR + room));
                 let [_, y, _, height] = at.rect;
@@ -4370,7 +4371,8 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
                 let clear = if end - start >= height {
                     middle - HALF_LINE >= start && middle + HALF_LINE <= end
                 } else {
-                    y < end && y + height > start
+                    let seen = (y + height).min(end) - y.max(start);
+                    seen.min(at.visible[3]) >= (end - start).min(2.0 * HALF_LINE) - 0.5
                 };
                 assert!(
                     clear,
