@@ -167,6 +167,7 @@ mod tests {
             request: Box::new(crate::Operation::ClientActivate {
                 detach_others: true,
                 agent_socket: Some("/private/source-agent.sock".into()),
+                widgets: false,
             }),
         });
         assert!(!format!("{request:?}").contains("secret-token"));
@@ -178,6 +179,7 @@ mod tests {
         let request = crate::Request::new(crate::Operation::ClientActivate {
             detach_others: false,
             agent_socket: None,
+            widgets: false,
         });
         let value = serde_json::to_value(request).unwrap();
         assert!(value["agent_socket"].is_null());
@@ -209,6 +211,7 @@ mod tests {
         let request = crate::Request::new(crate::Operation::ClientActivate {
             detach_others: false,
             agent_socket: Some(path.clone()),
+            widgets: false,
         });
         let value = serde_json::to_value(&request).unwrap();
         assert!(value["agent_socket"]["unix_bytes"].is_array());

@@ -16,6 +16,8 @@
   cargo-about,
   python3,
   libghostty-vt,
+  # Runs chat widgets. Without it, `bkpr` doesn't offer them.
+  bkpr-widget-host ? null,
 }:
 stdenvNoCC.mkDerivation (
   finalAttrs:
@@ -131,6 +133,12 @@ stdenvNoCC.mkDerivation (
         ''
           test -x "$out/bin/bkpr"
           test -x "$out/bin/bkprd"
+          ${lib.optionalString (bkpr-widget-host != null) ''
+            # `bkpr` looks for them next to its own file.
+            ln -s ${bkpr-widget-host}/bin/bkpr-widget-host ${bkpr-widget-host}/bin/bkpr-widget-gpu "$out/bin/"
+            mkdir -p "$out/share/licenses"
+            cp -R --no-preserve=mode ${bkpr-widget-host}/share/licenses/. "$out/share/licenses/"
+          ''}
           install -Dm444 LICENSE "$out/share/licenses/bkpr/LICENSE"
           install -Dm444 vendor/libghostty-rs/LICENSE "$out/share/licenses/libghostty-rs/LICENSE"
           cp -R ${libghostty-vt}/share/licenses/libghostty-vt "$out/share/licenses/"

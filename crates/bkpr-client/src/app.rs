@@ -250,6 +250,8 @@ mod graphical_input;
 mod graphical_ui;
 #[path = "identity_copy.rs"]
 mod identity_copy;
+#[path = "inline_widget.rs"]
+mod inline_widget;
 #[path = "jobs.rs"]
 mod jobs;
 #[path = "management.rs"]
@@ -288,6 +290,8 @@ enum Background {
     ComposerPaste(Vec<composer_files::DraftFile>),
     ComposerPastePaths(Arc<[(PathBuf, String)]>),
     Role(bkpr_protocol::roles::RoleResponse),
+    WidgetPrograms(inline_widget::Support),
+    WidgetReport,
     CiRefresh {
         owner: TreeOwner,
         target: bkpr_protocol::CiRefreshTarget,
@@ -733,6 +737,8 @@ struct App {
     chat: chat::Chat,
     usage: crate::usage::State,
     roles: roles_ui::State,
+    /// Last answer sent by `offer_widgets`.
+    widgets_reported: bool,
     views: HashMap<String, Attached>,
     display_runtime: Option<String>,
     graphical_views: HashMap<String, GraphicalView>,
@@ -823,6 +829,8 @@ impl App {
         self.button_pointer = None;
         self.popover_button = None;
         self.chat.cancel_button_press();
+        self.chat.widgets().release(None);
+        self.chat.widgets().pointer(None);
         self.chat.cancel_editor_press();
         self.recovery.cancel_button_press();
         if let Some(form) = &mut self.state.form {
@@ -2807,8 +2815,41 @@ impl App {
             chat::Effect::None => {}
             chat::Effect::Notify(message) => self.notify(message.into()),
             chat::Effect::Submit(kind, job) => self.submit_chat(kind, job),
+            chat::Effect::MaximizeWidget(key) => self.maximize_widget(key),
         }
     }
+
+    fn maximize_widget(&mut self, key: inline_widget::Key) {
+        if self.chat.widgets().maximize(key) {
+            self.retire_display_inspection();
+            self.image_viewer = Some(image_viewer::ImageViewer::live("Widget".into()));
+            self.chat.redraw();
+        }
+    }
+
+    fn close_image_viewer(&mut self) -> Result<()> {
+        self.image_viewer = None;
+        self.overlays.remove("ui:image-viewer");
+        self.chat.widgets().restore();
+        self.chat.redraw();
+        self.notify_focus()
+    }
+
+    /// Keep a maximized widget and the viewer around it together.
+    fn sync_widget_viewer(&mut self, size: Size) -> Result<()> {
+        let live = self
+            .image_viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.is_live());
+        let content = image_viewer::ImageViewer::content(size).size(size);
+        if live != self.chat.widgets().maximized().is_some() {
+            self.close_image_viewer()?;
+        } else if live && self.chat.widgets().resize_maximized(content) {
+            self.chat.redraw();
+        }
+        Ok(())
+    }
+
     fn select_current_lease(&mut self) {
         if self.host_focused
             && let Some(pane) = &self.state.focused
@@ -3059,6 +3100,9 @@ impl App {
                 self.complete_roles(completion);
                 continue;
             }
+            if completion.key == inline_widget::REPORT {
+                continue;
+            }
             if completion.key.starts_with("recovery:") {
                 self.complete_recovery(completion);
                 continue;
@@ -3124,6 +3168,9 @@ impl App {
                     bail!("clipboard receipt escaped its owner")
                 }
                 Ok(Background::Role(_)) => bail!("role receipt escaped its owner"),
+                Ok(Background::WidgetPrograms(_) | Background::WidgetReport) => {
+                    bail!("widget receipt escaped its owner")
+                }
                 Ok(Background::Attached { pane, attached }) => {
                     if self.views.contains_key(&pane) || attached.retirement_requested {
                         self.retiring_candidates.push(RetiringCandidate {
@@ -6233,9 +6280,7 @@ impl App {
             if crate::keyguide::lookup(self.guide_context(), &event)
                 == Some(crate::keyguide::Action::Cancel)
             {
-                self.image_viewer = None;
-                self.overlays.remove("ui:image-viewer");
-                self.notify_focus()?;
+                self.close_image_viewer()?;
             }
             self.state.suppressed.insert(event.key);
             return Ok(false);
@@ -6875,6 +6920,7 @@ impl App {
         let chat_target = self.chat.visible()
             && match scene_target {
                 Some(CHAT_CELLS | "ui:chat-picker") => true,
+                Some(id) if inline_widget::SURFACES.contains(&id) => true,
                 Some("ui:resize:edges") => self.chat.divider(point).is_some(),
                 _ => false,
             };
@@ -7016,6 +7062,21 @@ impl App {
             && let Some(viewer) = &mut self.image_viewer
         {
             let close = viewer.route_pointer(size, point.0, point.1, phase, event_button);
+            if let Some(key) = self.chat.widgets().maximized() {
+                let content = image_viewer::ImageViewer::content(size);
+                let at = content
+                    .contains(point.0, point.1)
+                    .then(|| (key, (point.0 - content.x, point.1 - content.y)));
+                let widgets = self.chat.widgets();
+                widgets.pointer(at);
+                match (action, event_button) {
+                    (MouseAction::Press, MouseButton::Left) => {
+                        at.into_iter().for_each(|at| widgets.press(at));
+                    }
+                    (MouseAction::Release, MouseButton::Left) => widgets.release(at),
+                    _ => {}
+                }
+            }
             if !wheel {
                 self.last_button = button;
                 if action == MouseAction::Release {
@@ -7025,9 +7086,7 @@ impl App {
                 }
             }
             if close {
-                self.image_viewer = None;
-                self.overlays.remove("ui:image-viewer");
-                self.notify_focus()?;
+                self.close_image_viewer()?;
             }
             self.clear_tree_pointer();
             return Ok(());
@@ -7668,6 +7727,15 @@ impl App {
                 }
                 if pick_image
                     && !picker_target
+                    && let Some(key) = self.chat.hovered_widget()
+                {
+                    self.last_button = button;
+                    self.pointer_capture = Some(PointerCapture::Ui);
+                    self.maximize_widget(key);
+                    return Ok(());
+                }
+                if pick_image
+                    && !picker_target
                     && let Some(image) = self.chat.image_at((mouse.x, mouse.y))
                 {
                     self.chat.hover_channel(None);
@@ -8131,6 +8199,7 @@ impl App {
             chat,
             usage: crate::usage::State::new(bkpr_protocol::usage::UsageThresholds::default()),
             roles: roles_ui::State::default(),
+            widgets_reported: false,
             views: HashMap::new(),
             display_runtime: None,
             graphical_views: HashMap::new(),
@@ -8341,10 +8410,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut last_input = Instant::now();
         let mut theme = Theme::default();
         let mut ui_palette = crate::themes::Palette::default();
-        let mut chat_palette = None;
-        let mut chat_backgrounds = [ColorSource::Default; 3];
-        let mut chat_surface = None;
-        let mut chat_theme = Theme::default();
+        let mut chat_palette = crate::appearance::ChatPalette::default();
         let mut project_palette = crate::project_colors::ProjectPalette::default();
         let mut chrome_projects = Vec::new();
         let mut chrome_foregrounds = Vec::new();
@@ -8526,6 +8592,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             };
             let chat_rect = chat_frame.map(|outer| app.chat_content(outer));
             app.poll_graphical_views(&mut graphical_transports);
+            if chat_rect.is_none() {
+                app.chat.widgets().retire_all();
+            }
+            let fenced = terminal.fenced(Instant::now());
+            app.chat
+                .poll_widget(&mut graphical_transports, fenced.is_some());
+            app.sync_widget_viewer(size)?;
             app.sync_views(
                 size,
                 &layout_rects,
@@ -9231,6 +9304,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.popover_button = None;
                 app.overlays.remove(crate::popover::SURFACE_ID);
             }
+            chat_palette.update(ui_colors);
             if let Some(viewer) = &app.image_viewer {
                 let outer = Rect {
                     x: 0,
@@ -9243,7 +9317,13 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
                 let mut close = None;
                 let mut place = graphics.button_painter(true);
-                viewer.paint(&mut image_surface, &theme, |rect, state| {
+                // A widget keeps the background it has in the chat.
+                let theme = if viewer.is_live() {
+                    &chat_palette.theme
+                } else {
+                    &theme
+                };
+                viewer.paint(&mut image_surface, theme, |rect, state| {
                     close = Some(rect);
                     place(&mut image_effects, rect, state)
                 });
@@ -9444,28 +9524,21 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 && !app.state.prefix
                 && app.sidebar_menu.is_none();
             if let Some(chat_rect) = chat_rect {
-                let palette = (
-                    ui_colors.truecolor,
-                    ui_colors.foreground,
-                    ui_colors.background,
-                    ui_colors.palette.get(&6).copied(),
-                );
-                if chat_palette != Some(palette) {
-                    chat_palette = Some(palette);
-                    let rgb = crate::appearance::chat_backgrounds(ui_colors);
-                    chat_backgrounds =
-                        rgb.map_or([ColorSource::Default; 3], |rgb| rgb.map(ColorSource::Rgb));
-                    chat_surface = rgb.map(|rgb| rgb[0]);
+                let covered = app
+                    .image_viewer
+                    .as_ref()
+                    .is_some_and(|viewer| !viewer.is_live());
+                if app.chat.widgets().set_covered(covered) {
+                    app.chat.redraw();
                 }
-                crate::appearance::update_chat_theme(&mut chat_theme, ui_colors, chat_surface);
                 app.chat.paint(
                     chat_rect,
                     size,
-                    &chat_theme,
+                    &chat_palette.theme,
                     app.options.read_only,
                     ui_colors.graphics.supported(),
                     chat_focused,
-                    chat_backgrounds,
+                    chat_palette.backgrounds,
                 );
                 let ready = graphics.decorate_chat_panes(
                     &mut chrome_surface.frame,
@@ -9474,9 +9547,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     PANE_PLACEMENT_BASE + (rects.len() as u32 + 1) * 128,
                     app.chat.decoration_cutouts(),
                 );
-                app.chat.set_graphical_inlays(ready, &chat_theme);
+                app.chat.set_graphical_inlays(ready, &chat_palette.theme);
                 app.chat
-                    .paint_buttons(&mut chat_button_effects, &chat_theme, &graphics);
+                    .paint_buttons(&mut chat_button_effects, &chat_palette.theme, &graphics);
                 let transports = app.chat.transports();
                 if !transports.is_empty() {
                     terminal.register_prepared_transports(&transports);
@@ -9572,6 +9645,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     revents: 0,
                 });
             }
+            fds.extend(app.chat.widgets().wake_fds().map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }));
             fds.extend(app.graphical_views.values().filter_map(|graphical| {
                 Some(libc::pollfd {
                     fd: graphical.view.as_ref()?.wake_fd()?,
@@ -9585,6 +9663,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             } else {
                 escape.as_millis().max(1) as i32
             };
+            let timeout = fenced.map_or(timeout, |left| timeout.min(left.as_millis() as i32 + 1));
             let timeout = app.selection_timeout(timeout);
             let timeout = app.pane_feedback_timeout(timeout, Instant::now());
             let timeout = composer_drop.timeout(timeout, Instant::now());
@@ -9639,6 +9718,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 terminal.register_prepared_transports(&graphical_transports);
                 graphical_transports.clear();
             }
+            let mut large_widgets = app.chat.widgets().take_large();
             let mut hits = None;
             let hits = loop {
                 title_animation.apply(&mut chrome_surface.frame);
@@ -9828,6 +9908,14 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             faint: faint_background,
                         });
                     }
+                    surfaces.extend(
+                        app.chat
+                            .widget_surfaces(None, &chat_palette.theme, &app.colors)
+                            .map(|mut surface| {
+                                surface.faint = faint_background;
+                                surface
+                            }),
+                    );
                 }
                 if chat_rect.is_some()
                     && let Some((rect, frame)) = app.chat.picker_surface()
@@ -9967,6 +10055,11 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                             focused: true,
                             faint: false,
                         });
+                        surfaces.extend(app.chat.widget_surfaces(
+                            Some(image_viewer::ImageViewer::content(size)),
+                            &chat_palette.theme,
+                            &app.colors,
+                        ));
                         surfaces.push(Surface {
                             palette: None,
                             id: "ui:image-viewer:graphics",
@@ -10356,9 +10449,12 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     chat_rect.map(|_| (CHAT_CELLS, app.chat.scaled_file_icons())),
                 ) {
                     if error.is::<bkpr_tui_framework::SceneResourceLimit>()
-                        && !pane_graphics.is_empty()
+                        && !chrome_surface.frame.placements.is_empty()
                     {
                         drop(scene);
+                        if chat_rect.is_some() {
+                            app.chat.set_graphical_inlays(0, &chat_palette.theme);
+                        }
                         chrome_surface.frame.images.clear();
                         chrome_surface.frame.placements.clear();
                         pane_graphics.clear();
@@ -10402,10 +10498,22 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     }
                     return Err(error);
                 }
+                if std::mem::take(&mut large_widgets) {
+                    terminal.fence(&mut out, Instant::now())?;
+                }
                 for graphical in app.graphical_views.values() {
                     graphical.submitted.set(None);
                 }
+                let mut submitted = [""; inline_widget::SURFACES.len()];
                 for (index, surface) in scene.surfaces.iter().enumerate() {
+                    if matches!(surface.content, SurfaceContent::LivePixels(_))
+                        && renderer.pixel_view_presented(index)
+                        && let Some(slot) = inline_widget::SURFACES
+                            .iter()
+                            .position(|id| *id == surface.id)
+                    {
+                        submitted[slot] = inline_widget::SURFACES[slot];
+                    }
                     if let SurfaceContent::LivePixels(_) = surface.content
                         && let Some(graphical) = app.graphical_views.get(surface.id)
                         && let Some(view) = graphical.view.as_ref()
@@ -10420,6 +10528,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 }
                 let ready_hits =
                     (hits.is_none() || renderer.hits_changed()).then(|| renderer.hit_map(&scene));
+                app.chat.widgets_submitted(&submitted);
                 app.external_warning_presented = external_warning_visible
                     && app.image_viewer.is_none()
                     && !app.diagnostic_active();
@@ -10754,7 +10863,9 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
         match app.jobs.finish() {
             Ok(completions) => {
                 for completion in completions {
-                    if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                    if completion.key.starts_with(composer_paste::JOB_PREFIX)
+                        || completion.key == inline_widget::REPORT
+                    {
                         continue;
                     }
                     if completion.key.starts_with("chat:") {
@@ -10841,7 +10952,9 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
     match app.jobs.finish() {
         Ok(completions) => {
             for completion in completions {
-                if completion.key.starts_with(composer_paste::JOB_PREFIX) {
+                if completion.key.starts_with(composer_paste::JOB_PREFIX)
+                    || completion.key == inline_widget::REPORT
+                {
                     continue;
                 }
                 if completion.key.starts_with("chat:") {
@@ -10873,7 +10986,12 @@ fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
                         | Background::Resize(_)
                         | Background::DisplayControl(_),
                     ) => {}
-                    Ok(Background::ComposerPaste(_) | Background::ComposerPastePaths(_)) => {}
+                    Ok(
+                        Background::ComposerPaste(_)
+                        | Background::ComposerPastePaths(_)
+                        | Background::WidgetPrograms(_)
+                        | Background::WidgetReport,
+                    ) => {}
                     Ok(Background::Chat(_)) => accumulate_cleanup(
                         &mut cleanup,
                         Err(anyhow::anyhow!("chat receipt escaped its owner")),
@@ -11252,6 +11370,7 @@ pub(super) mod tests {
                 chat: chat::Chat::default(),
                 usage: crate::usage::State::default(),
                 roles: roles_ui::State::default(),
+                widgets_reported: false,
                 views: HashMap::new(),
                 display_runtime: None,
                 graphical_views: HashMap::new(),

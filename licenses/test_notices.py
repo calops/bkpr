@@ -43,6 +43,15 @@ class Collect(unittest.TestCase):
         _, texts = self.collect(report, {"demo-1.0.0": {"MIT": ["crate:COPY"]}})
         self.assertEqual(list(texts), ["Copyright Demo\n"])
 
+    def test_a_git_revision_can_cover_its_crates(self):
+        report = self.report(("MIT", "generic", None), source="git+https://x/y?rev=1#1",
+                             files=[("COPY", "Copyright Demo")])
+        text = {"MIT": ["crate:COPY"]}
+        _, texts = self.collect(report, {"git+https://x/y?rev=1": text})
+        self.assertEqual(list(texts), ["Copyright Demo\n"])
+        with self.assertRaisesRegex(SystemExit, "demo-1.0.0: MIT"):
+            self.collect(report, {"git+https://x/y?rev=2": text})
+
     def test_unfilled_template_needs_a_copyright_line(self):
         report = self.report(("MIT", "Copyright (c) <year> <copyright holders>", "/LICENSE"))
         with self.assertRaises(SystemExit):

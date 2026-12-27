@@ -48,6 +48,10 @@ impl Probe {
         })
     }
 
+    pub(super) fn pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+
     pub(super) fn supported(&self) -> bool {
         matches!(self, Self::Supported)
     }

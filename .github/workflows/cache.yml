@@ -96,6 +96,11 @@ jobs:
           package=$(nix path-info .#bkpr)
           "$package/bin/bkpr" --help
           "$package/bin/bkprd" --help
+      - name: Draw a widget with the packaged host
+        if: runner.os == 'Linux'
+        run: |
+          python3 .github/scripts/smoke-widget-host.py "$(nix path-info .#bkpr.binaries)/bin" \
+            experiments/psychoscript-widget/fixture/ci-card.psychoscript
       - name: Check packaged license notices
         run: |
           case "$(uname -sm)" in
@@ -109,6 +114,11 @@ jobs:
           diff -r "$(nix path-info .#bkpr)/share/licenses/bkpr" "$binaries/share/licenses/bkpr"
           python3 licenses/check.py --output-name native --target "$target" \
             --notices share/licenses/bkpr/third-party --binary bin/bkpr --binary bin/bkprd "$binaries"
+          if [ "$RUNNER_OS" = Linux ]; then
+            python3 licenses/check.py --output-name widgets --target "$target" \
+              --notices share/licenses/bkpr-widget-host/third-party \
+              --binary bin/bkpr-widget-host --binary bin/bkpr-widget-gpu "$binaries"
+          fi
       - name: Build standalone Apple Silicon installer
         if: runner.os == 'macOS'
         run: |

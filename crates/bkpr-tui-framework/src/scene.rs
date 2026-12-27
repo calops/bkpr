@@ -645,6 +645,7 @@ impl TerminalGuard {
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
             scaled_text: scaled_text::Probe::default(),
+            fence: None,
         };
         let mut out = std::io::stdout();
         out.write_all(b"\x1b[?1049h\x1b[?2004h")?;
@@ -1997,7 +1998,9 @@ mod scene_tests {
             let source = (u32::from(bounds.width) * size.cell_width, 32);
             let fit = crate::pixel_view::Fit::new(source, bounds.size(size)).unwrap();
             let mut view = crate::pixel_view::View::new(fit);
-            let baseline = crate::pixel_view::TileDamage::new(fit)
+            let mut damage = crate::pixel_view::TileDamage::new(fit);
+            damage.set_fixed(true);
+            let baseline = damage
                 .rasterize(&vec![255; (source.0 * source.1 * 4) as usize], PixelFormat::Rgba, 1)
                 .unwrap().expect("baseline pixels");
             view.apply(baseline, &mut Vec::new());
@@ -2005,6 +2008,8 @@ mod scene_tests {
         };
         let a = fit_view(left);
         let b = fit_view(right);
+        let mut mounted = graphics_frame(right.size(size));
+        assert!(b.mount(&mut mounted, (0, 0)));
         let small = fit_view(right_small);
         let mut host = ColorProbe::default();
         let query = host.graphics.begin();
@@ -2034,7 +2039,7 @@ mod scene_tests {
                 surfaces: vec![
                     surface("terminal", &pane, ordinary, SurfaceContent::All),
                     a.surface("left", left, size, &host).unwrap(),
-                    b.surface("right", right, size, &host).unwrap(),
+                    b.mounted_surface("right", right, &mounted, host.background, host.foreground).unwrap(),
                 ],
             };
             let mut renderer = Renderer::default();
@@ -3716,6 +3721,7 @@ mod scene_tests {
             observed_focus: None,
             drop_device: crate::dnd::Device::default(),
             scaled_text: scaled_text::Probe::default(),
+            fence: None,
         })
     }
 

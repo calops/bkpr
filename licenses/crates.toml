@@ -2,6 +2,8 @@
 # Each crate version maps the selected SPDX identifiers to files: a path in this
 # directory, or crate:PATH for a file in the package. A new version needs a new entry,
 # checked against that version; texts/SOURCES records where each copy was taken.
+# A git source in place of the crate version covers the crates of that revision that have no
+# text of their own.
 #
 # headers lists source files whose first copyright comment grants a license to other authors
 # that the crate's license files do not reproduce.
@@ -28,7 +30,22 @@
 "objc2-0.6.5".MIT = ["texts/objc2-LICENSE.md", "texts/objc2-historical-LICENSE.txt", "texts/objc2-LICENSE-MIT.txt"]
 "objc2-encode-4.1.0".MIT = ["texts/objc2-LICENSE.md", "texts/objc2-historical-LICENSE.txt", "texts/objc2-LICENSE-MIT.txt"]
 "objc2-foundation-0.3.2".MIT = ["texts/objc2-LICENSE.md", "texts/objc2-historical-LICENSE.txt", "texts/objc2-LICENSE-MIT.txt"]
+"oxc_allocator-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_ast-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_ast_macros-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_ast_visit-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_data_structures-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_diagnostics-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_ecmascript-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_estree-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_parser-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_regular_expression-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_semantic-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_span-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_str-0.159.0".MIT = ["texts/oxc-LICENSE"]
+"oxc_syntax-0.159.0".MIT = ["texts/oxc-LICENSE"]
 "palette_math-0.7.7".MIT = ["crate:LICENSE_MIT"]
+"rune-text-fonts-0.0.1"."OFL-1.1" = ["crate:assets/Inter-LICENSE.txt", "crate:assets/IBMPlexMono-LICENSE.txt"]
 "russh-0.65.4"."Apache-2.0" = ["texts/russh-LICENSE.txt"]
 "russh-cryptovec-0.62.0"."Apache-2.0" = ["texts/russh-LICENSE.txt"]
 "russh-util-0.52.0"."Apache-2.0" = ["texts/russh-LICENSE.txt"]
@@ -49,11 +66,15 @@
 "wezterm-input-types-0.1.0".MIT = ["texts/wezterm-LICENSE.md"]
 "yamux-0.14.1".MIT = ["texts/yamux-LICENSE-MIT"]
 
+"git+https://github.com/anomalyco/psychoscript?rev=8e22e3f360341c831c7483b6fa3589da310fd180".MIT = ["texts/rune-LICENSE"]
+"git+https://github.com/anomalyco/rune?rev=5de132dcdcbfde5220b676dc88312c1f6c92bc75".MIT = ["texts/rune-LICENSE"]
+
 "color_quant-1.1.0".headers = ["src/lib.rs"]
 "dtoa-1.0.11".headers = ["src/dtoa.rs"]
 "futures-channel-0.3.34".headers = ["src/mpsc/queue.rs"]
 "image-0.25.10".headers = ["src/codecs/jpeg/transform.rs"]
 "lab-0.11.0".headers = ["src/simd/math.rs"]
+"oxc_allocator-0.159.0".headers = ["src/arena/bumpalo_alloc.rs", "src/vec2/mod.rs", "src/vec2/raw_vec.rs"]
 "ring-0.17.14".headers = [
     "crypto/fipsmodule/aes/aes_nohw.c",
     "crypto/fipsmodule/ec/ecp_nistz.c",
@@ -71,4 +92,6 @@
     "src/digest/sha1.rs",
     "src/limb.rs",
 ]
+"rune-unicode-0.1.0".headers = ["src/tables/ascii.rs"]
+"rune-xkb-0.1.0".headers = ["src/keysyms.rs"]
 "x11rb-0.13.2".headers = ["src/cursor/find_cursor.rs"]

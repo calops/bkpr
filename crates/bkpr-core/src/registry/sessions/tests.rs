@@ -108,6 +108,7 @@ impl Server {
             Operation::ClientActivate {
                 detach_others,
                 agent_socket: None,
+                widgets: false,
             },
         )
     }
@@ -402,6 +403,7 @@ fn lost_file_finalize_and_post_replies_recover_one_attachment_and_one_message() 
             request: Box::new(Operation::ClientActivate {
                 detach_others: false,
                 agent_socket: None,
+                widgets: false,
             }),
         },
     );
@@ -947,6 +949,7 @@ fn registration_is_not_activation_and_bad_handshakes_never_displace_clients() {
                 request: Box::new(Operation::ClientActivate {
                     detach_others: true,
                     agent_socket: None,
+                    widgets: false,
                 })
             }
         )["ok"],
@@ -959,6 +962,7 @@ fn registration_is_not_activation_and_bad_handshakes_never_displace_clients() {
             Operation::ClientActivate {
                 detach_others: true,
                 agent_socket: None,
+                widgets: false,
             }
         )["ok"],
         false
@@ -1400,6 +1404,7 @@ fn inherited_lifetime_fixture() {
                 request: Box::new(Operation::ClientActivate {
                     detach_others: false,
                     agent_socket: None,
+                    widgets: false,
                 })
             }
         )["ok"],
@@ -1517,6 +1522,7 @@ fn simultaneous_takeovers_have_one_exact_survivor_and_never_reactivate_a_retired
                     request: Box::new(Operation::ClientActivate {
                         detach_others: true,
                         agent_socket: None,
+                        widgets: false,
                     }),
                 },
             )
@@ -1800,6 +1806,7 @@ fn a_closed_pending_attachment_cannot_take_over_existing_clients() {
                 request: Box::new(Operation::ClientActivate {
                     detach_others: true,
                     agent_socket: None,
+                    widgets: false,
                 }),
             }
         )["ok"],
@@ -1843,6 +1850,7 @@ fn forwarding_ignores_attachments_without_an_agent_offer() {
             Operation::ClientActivate {
                 detach_others: false,
                 agent_socket: path,
+                widgets: false,
             },
         );
         assert_eq!(result["ok"], true, "{result}");
@@ -1923,6 +1931,7 @@ fn isolated_panes_do_not_gain_agent_credentials_after_client_activation() {
         Operation::ClientActivate {
             detach_others: false,
             agent_socket: Some(upstream),
+            widgets: false,
         },
     );
     assert_eq!(activated["ok"], true, "{activated}");

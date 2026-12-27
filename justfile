@@ -14,6 +14,7 @@ build profile="debug":
         *) echo "unknown profile: $1 (expected debug or release)" >&2; exit 2 ;;
     esac
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+    [[ $CARGO_TARGET_DIR == /* ]] || CARGO_TARGET_DIR=$PWD/$CARGO_TARGET_DIR
     mkdir -p "$CARGO_TARGET_DIR"
     if ! bash scripts/prepare-ghostty-vt.sh --reuse >/dev/null 2>&1; then
         bash scripts/prepare-ghostty-vt.sh
@@ -21,6 +22,15 @@ build profile="debug":
     export BKPR_GHOSTTY_VT_DIR="$(bash scripts/prepare-ghostty-vt.sh --print-prefix)"
     export GHOSTTY_INSTALL_DIR="$BKPR_GHOSTTY_VT_DIR"
     cargo build --locked --workspace "${release[@]}"
+    # Chat widgets run in programs next to bkpr, which only the Linux shell can build.
+    if [[ -n "${BKPR_WIDGET_RUST:-}" ]]; then
+        experiments/psychoscript-widget/cargo.sh build --locked --bins "${release[@]}"
+        for program in bkpr-widget-host bkpr-widget-gpu; do
+            built="$CARGO_TARGET_DIR/widget-host/$1/$program"
+            # bkpr refuses programs that can be written to.
+            cmp -s "$built" "$CARGO_TARGET_DIR/$1/$program" || install -m 555 "$built" "$CARGO_TARGET_DIR/$1/$program"
+        done
+    fi
 
 # Build and run the native daemon, TUI or request client.
 run *args: build

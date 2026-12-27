@@ -340,6 +340,13 @@ pub struct PixelUpdate {
     generation: u64,
 }
 
+impl PixelUpdate {
+    /// Uncompressed bytes in the published tiles, including pixels outside the damage.
+    pub fn tile_bytes(&self) -> usize {
+        self.tiles.iter().map(|tile| tile.image.pixels.len()).sum()
+    }
+}
+
 /// Shared immutable crops from one complete native-size pixel publication.
 pub struct Complete {
     fit: Fit,
@@ -594,13 +601,39 @@ impl View {
         {
             return None;
         }
-        Some(Surface {
+        Some(self.live_surface(id, body, &self.frame, host.background, host.foreground))
+    }
+
+    /// Present this fixed-tile view's sole mount in a scrolled frame. `body` must
+    /// be the visible intersection, with the mount translated into its local cells.
+    /// Adaptive views require their full viewport for previous-frame admission.
+    pub fn mounted_surface<'a>(
+        &'a self,
+        id: &'a str,
+        body: Rect,
+        frame: &'a Frame,
+        paper: Option<[u8; 3]>,
+        ink: Option<[u8; 3]>,
+    ) -> Option<Surface<'a>> {
+        (self.ready && !self.adaptive && !frame.placements.is_empty())
+            .then(|| self.live_surface(id, body, frame, paper, ink))
+    }
+
+    fn live_surface<'a>(
+        &'a self,
+        id: &'a str,
+        body: Rect,
+        frame: &'a Frame,
+        background: Option<[u8; 3]>,
+        foreground: Option<[u8; 3]>,
+    ) -> Surface<'a> {
+        Surface {
             id,
             rect: body,
-            frame: &self.frame,
+            frame,
             palette: Some(PaletteOverride {
-                background: host.background,
-                foreground: host.foreground,
+                background,
+                foreground,
                 palette: &[],
                 preserve_ansi: 0,
             }),
@@ -609,7 +642,27 @@ impl View {
             search: &[],
             focused: false,
             faint: false,
-        })
+        }
+    }
+
+    /// Add the retained tiles to a larger graphics frame at a possibly negative cell
+    /// origin, for a view that scrolls inside other content. The compositor clips them.
+    /// Reports whether a complete baseline was available.
+    pub fn mount(&self, frame: &mut Frame, origin: (i32, i32)) -> bool {
+        if !self.ready {
+            return false;
+        }
+        frame
+            .images
+            .extend(self.frame.images.iter().map(Arc::clone));
+        frame
+            .placements
+            .extend(self.frame.placements.iter().map(|placement| Placement {
+                col: placement.col + origin.0,
+                row: placement.row + origin.1,
+                ..placement.clone()
+            }));
+        true
     }
 
     /// Resolve a cell center against the submitted scene containing this view.

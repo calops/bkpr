@@ -161,6 +161,14 @@ if command -v just >/dev/null 2>&1; then
     expect_status 0 "a complete pair is installed" install_pair
     check_eq "new new" "$(cat "$envdir/bin/bkpr" "$envdir/bin/bkprd" | paste -sd' ')" "the installed pair is the given one"
 
+    # Widget programs come and go with the source, also when bkpr itself didn't change.
+    printf 'widget\n' > "$root/pair/bkpr-widget-host"; chmod +x "$root/pair/bkpr-widget-host"
+    install_pair >/dev/null 2>&1
+    if [[ -x $envdir/bin/bkpr-widget-host ]]; then ok "an added widget program is installed"; else fail "an added widget program is installed"; fi
+    rm "$root/pair/bkpr-widget-host"
+    install_pair >/dev/null 2>&1
+    if [[ -x $envdir/bin/bkpr && ! -e $envdir/bin/bkpr-widget-host ]]; then ok "a dropped widget program is removed"; else fail "a dropped widget program is removed"; fi
+
     # A reader never sees a missing or mixed pair while pairs are swapped.
     pair_dir() { (cd "$envdir/bin" && pwd -P); }
     set_pair() { for file in bkpr bkprd; do printf '%s\n' "$1" > "$root/pair/$file"; done; }

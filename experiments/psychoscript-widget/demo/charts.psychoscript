@@ -1,0 +1,33 @@
+// A year of spending in four charts, in the colors of the user's theme. Point at one for
+// its values.
+const ui = require("@rune/ui");
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const SPENT = [
+  { name: "Home", values: [1290, 1310, 1240, 1190, 1150, 1130, 1120, 1130, 1160, 1220, 1280, 1330] },
+  { name: "Food", values: [410, 390, 430, 420, 460, 480, 350, 330, 440, 430, 420, 610] },
+  { name: "Travel", values: [60, 240, 80, 310, 120, 180, 1240, 960, 90, 140, 70, 420] },
+  { name: "Fun", values: [120, 90, 150, 170, 210, 260, 310, 280, 160, 140, 130, 340] },
+];
+const sum = (list) => list.reduce((a, b) => a + b, 0);
+const TOTALS = SPENT.map((s) => sum(s.values));
+const VIEWS = {
+  Trend: () => ui.chart({ key: "trend", type: "line", h: 170, prefix: "€", labels: MONTHS, series: SPENT }),
+  Total: () => ui.chart({ key: "total", type: "area", h: 170, prefix: "€", labels: MONTHS,
+    series: [{ name: "All spending", color: "accent-2", values: MONTHS.map((_, i) => sum(SPENT.map((s) => s.values[i]))) }] }),
+  Compare: () => ui.chart({ key: "bars", type: "bar", h: 170, prefix: "€", labels: SPENT.map((s) => s.name), series: [{ values: TOTALS }] }),
+  Share: () => ui.chart({ key: "share", type: "pie", h: 170, prefix: "€", labels: SPENT.map((s) => s.name), series: [{ values: TOTALS }] }),
+};
+let view = "Trend";
+
+module.exports = { render() {
+  return ui.col({ w: "full", pad: 16, gap: 14 }, [
+    ui.row({ w: "full", gap: 6, align: "center" }, [
+      ui.text("Where the money went", { size: 16, weight: "semibold" }), ui.spacer(),
+      ...Object.keys(VIEWS).map((name) => ui.row({ key: name, h: 26, px: 11, radius: 13, center: true, role: "button", label: name,
+        fill: view === name ? "press" : "hover", border: view === name ? "accent" : "hover", onPress() { view = name; } }, [ui.text(name, { size: 12, weight: "medium" })])),
+    ]),
+    ui.box({ key: "view", w: "full", h: 212 }, [VIEWS[view]()]),
+    ui.text("Made-up numbers.", { size: 11, color: "text-secondary" }),
+  ]);
+} };

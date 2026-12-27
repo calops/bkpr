@@ -1,0 +1,33 @@
+[package]
+name = "bkpr-widget-host"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Draws one PsychoScript widget for the Bkpr TUI in a sandbox."
+
+# Needs rustc 1.99.1 and Rune's lockfile, so it stays outside the Bkpr workspace.
+[workspace]
+
+[dependencies]
+bytemuck = "1"
+rune = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75", default-features = false, features = ["cpu-boot", "css-grid", "embedded-fonts", "layer-effects", "uber-shaders", "virtual-list"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75", default-features = false, features = ["chart"] }
+rune-mermaid = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+rune-paint = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+landlock = "0.4"
+seccompiler = "0.5"
+
+[profile.dev]
+debug = false
+# Comparing and copying whole pictures is unusably slow without it.
+opt-level = 2
+# Rasterizing and script code are unusably slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2

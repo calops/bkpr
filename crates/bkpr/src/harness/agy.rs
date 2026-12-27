@@ -416,7 +416,7 @@ fn call_tool(
 fn serve(
     input: impl Read + AsRawFd,
     output: &mut impl Write,
-    instructions: &str,
+    (instructions, widgets): (&str, bool),
     authenticate: impl Fn() -> Result<()> + Sync,
     call: impl Fn(Value, &CancellationToken) -> agent::ToolResult + Sync,
 ) -> Result<()> {
@@ -542,7 +542,8 @@ fn serve(
                                 )
                             })
                             .unwrap_or("2025-11-25");
-                        let mut advertised = agent::mcp_instructions(HarnessKind::Agy, true);
+                        let mut advertised =
+                            agent::mcp_instructions(HarnessKind::Agy, true, widgets);
                         advertised.push('\n');
                         advertised.push_str(instructions);
                         json!({"jsonrpc":"2.0","id":id,"result":{
@@ -554,13 +555,16 @@ fn serve(
                     "ping" if initialized => json!({"jsonrpc":"2.0","id":id,"result":{}}),
                     "tools/list" if ready => json!({"jsonrpc":"2.0","id":id,"result":tools()}),
                     "resources/list" if ready => {
-                        json!({"jsonrpc":"2.0","id":id,"result":agent::resources()})
+                        json!({"jsonrpc":"2.0","id":id,"result":agent::resources(widgets)})
                     }
                     "resources/templates/list" if ready => {
                         json!({"jsonrpc":"2.0","id":id,"result":{"resourceTemplates":[]}})
                     }
                     "resources/read" if ready => {
-                        match agent::resource(message["params"]["uri"].as_str().unwrap_or("")) {
+                        match agent::resource(
+                            message["params"]["uri"].as_str().unwrap_or(""),
+                            widgets,
+                        ) {
                             Some(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
                             None => rpc_error(id, -32002, "resource not found"),
                         }
@@ -596,12 +600,13 @@ fn serve(
 pub(super) fn mcp() -> Result<i32> {
     let capture = Capture::from_environment()?;
     let instructions = bootstrap(&capture)?;
+    let widgets = agent::widgets_offered(&capture);
     let pages = agent::output::Pages::default();
     let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
     serve(
         input,
         &mut io::stdout().lock(),
-        &instructions,
+        (&instructions, widgets),
         || live_context(&capture).map(|_| ()),
         |message, cancel| call_tool(&capture, &pages, &instructions, message, cancel),
     )?;
@@ -764,7 +769,7 @@ mod tests {
                 serve(
                     server.try_clone().unwrap(),
                     &mut server,
-                    "",
+                    ("", false),
                     || Ok(()),
                     |message, cancel| {
                         assert_eq!(root_metadata(&message).unwrap(), ROOT);
@@ -851,7 +856,7 @@ mod tests {
                     serve(
                         server.try_clone().unwrap(),
                         &mut server,
-                        "",
+                        ("", false),
                         || Ok(()),
                         |_, cancel| {
                             started.send(cancel.clone()).unwrap();
@@ -887,7 +892,7 @@ mod tests {
                 serve(
                     server.try_clone().unwrap(),
                     &mut server,
-                    "RECEIVER_BOOTSTRAP",
+                    ("RECEIVER_BOOTSTRAP", false),
                     || Ok(()),
                     |_, _| json!({}).into(),
                 )

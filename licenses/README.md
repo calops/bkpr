@@ -12,6 +12,7 @@ Every distributed build carries the notices of the code, fonts, icons and data i
 | Output | Where the notices are | Name in `components.toml` |
 | --- | --- | --- |
 | Nix package | `share/licenses/bkpr/third-party` | `native` |
+| Chat widget programs, in the Linux Nix package | `share/licenses/bkpr-widget-host/third-party` | `widgets` |
 | macOS installer | `/usr/local/share/licenses/bkpr/third-party`; OpenSSL's is in `share/licenses/openssl` | `native` |
 | Android preview APK | `assets/licenses` | `android` |
 | Android app APK, including releases | `assets/licenses` | `android-foreground` |
@@ -33,7 +34,8 @@ its royalty-free license only.
 
 cargo-about substitutes a generic text when a crate ships none, which would lose the copyright line.
 `collect.py` refuses that. Add the missing file to [`crates.toml`](crates.toml) from the crate's exact
-source revision, and record its address in [`texts/SOURCES`](texts/SOURCES). It also copies the `NOTICE`,
+source revision, and record its address in [`texts/SOURCES`](texts/SOURCES). An entry can also name a
+git source, for repositories that keep one license file for all their crates. It also copies the `NOTICE`,
 `COPYRIGHT` and vendored license files that cargo-about leaves out.
 
 Some crates contain files under a separate grant to other authors, for example the BoringSSL code in

@@ -919,7 +919,7 @@ explicit passthrough invocations remain unchanged.
 
 | Tool | Purpose |
 | --- | --- |
-| `whoami` | Compact launch/binding/ownership/readiness facts and serving daemon `protocol_version` (native wire family); `detail:true` adds context/project |
+| `whoami` | Compact launch/binding/ownership/readiness facts and serving daemon `protocol_version` (native wire family); `widgets: true` while an attached client can run chat widgets; `detail:true` adds context/project |
 | `set_title` | Discoverable agent label, separate from the pane name |
 | `discover_agents` | Live peers with IDs, label, status and cached CWD/project name/branch; not channel membership |
 | `channel_list`, `channel_members` | Accessible workspace channels and policy; exact channel roster and member IDs |
@@ -1068,6 +1068,17 @@ permissions; an SSH client must not interpret a remote path as local.
 `ResolveAttachment` checks current channel access and returns metadata without
 sending the file. For an old PNG this operation creates a read-only snapshot
 on demand; reading history does not.
+
+Chat widgets are off by default. Start the viewing client with `BKPR_WIDGETS=1 bkpr`
+to opt in on Linux. Run requires confirmed terminal graphics, the packaged widget
+host and kernel sandbox support. Other clients, including macOS, keep the file and
+description. Nothing runs when you open Chat.
+
+To share a widget, attach a UTF-8 `.psychoscript` file (1 byte through 64 KiB)
+and reference it in the same post with `![description](attachment:ID)`. Press
+**Run** on that reference to fetch the script with current channel access and
+run it locally in isolation. Widget input stays local. A managed MCP launch
+that sees a capable viewer offers `bkpr://widgets/guide` for explicit reading.
 
 The file store accepts empty files and files through 1 GiB inclusive.
 Four streams may reserve space per session, with up to 4 GiB and 4096 unposted

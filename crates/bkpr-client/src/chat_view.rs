@@ -1,6 +1,7 @@
 use super::super::roles_ui;
 use super::upload::UploadProgress;
 use super::{Active, Anchor, Chat, CopyAction, Draft, Picker, Roster, Send, chat_images};
+use crate::app::inline_widget;
 use bkpr_protocol::{
     ColorSource, Cursor, CursorShape, Frame, Image, ImageKey, SelectionSpan, Size, Style,
     channels::*,
@@ -48,7 +49,7 @@ pub(in crate::app) struct Entry {
     cells: (u32, u32),
     geometry: Vec<Option<markdown::IllustrationImage>>,
     resolved: Vec<InlineResolution>,
-    inline_observed: Option<(bool, u64)>,
+    inline_observed: Option<(bool, (u64, bool))>,
     layout: markdown::Layout,
     files: Vec<tile::Content<'static>>,
     file_grid: Vec<Rect>,
@@ -177,10 +178,10 @@ impl Entry {
             .iter()
             .map(|image| {
                 let id = image.destination.strip_prefix("attachment:")?;
-                message
-                    .attachments
-                    .iter()
-                    .position(|file| file.id.as_ref() == id && file.may_have_thumbnail())
+                message.attachments.iter().position(|file| {
+                    file.id.as_ref() == id
+                        && (file.may_have_thumbnail() || inline_widget::is_widget(file))
+                })
             })
             .collect();
         let geometry = inline_files
@@ -211,11 +212,11 @@ impl Entry {
 
     fn wrap(
         &mut self,
-        width: u16,
-        graphics: bool,
-        cells: (u32, u32),
-        revision: u64,
+        (width, graphics, cells): (u16, bool, (u32, u32)),
+        // Whether a widget has room changes with the history's height, not with `images`.
+        revision @ (images, _): (u64, bool),
         mut dimensions: impl FnMut(&AttachmentId) -> Option<(u32, u32)>,
+        widget_rows: impl Fn(usize) -> u16,
     ) {
         let size_changed = self.width != width || self.graphics != graphics || self.cells != cells;
         let revision_changed = self.inline_observed != Some((graphics, revision));
@@ -227,15 +228,19 @@ impl Entry {
             for index in 0..self.inline_files.len() {
                 let next = if let Some(slot) = self.inline_files[index] {
                     let previous = self.geometry[index];
-                    if matches!(previous, Some(markdown::IllustrationImage::Sized { .. })) {
+                    if inline_widget::is_widget(&self.message.attachments[slot]) {
+                        // One line for its name and buttons.
+                        let rows = 1 + if graphics { widget_rows(index) } else { 0 };
+                        Some(markdown::IllustrationImage::Block { rows })
+                    } else if matches!(previous, Some(markdown::IllustrationImage::Sized { .. })) {
                         previous
                     } else if !graphics {
                         Some(markdown::IllustrationImage::Pending)
                     } else {
                         let resolution = &mut self.resolved[slot];
-                        if resolution.dimensions.is_none() && resolution.probed != Some(revision) {
+                        if resolution.dimensions.is_none() && resolution.probed != Some(images) {
                             resolution.dimensions = dimensions(&self.message.attachments[slot].id);
-                            resolution.probed = Some(revision);
+                            resolution.probed = Some(images);
                         }
                         Some(
                             resolution
@@ -373,6 +378,18 @@ pub(super) enum Hit {
     File(CardKey),
     FileAction(CardKey, usize),
     FileReference(CardKey),
+    Widget(inline_widget::Key),
+    /// Run or stop one widget; `index` only picks its button's paint slot.
+    WidgetControl {
+        key: inline_widget::Key,
+        index: usize,
+        running: bool,
+    },
+    /// Fill the screen with one widget; `index` as above.
+    WidgetMaximize {
+        key: inline_widget::Key,
+        index: usize,
+    },
     Composer,
     Attach,
     Send,
@@ -399,7 +416,7 @@ impl Paint {
     }
 }
 
-const BUTTON_SLOTS: usize = 6 + MAX_ATTACHMENTS;
+const BUTTON_SLOTS: usize = 6 + MAX_ATTACHMENTS + 2 * inline_widget::CONTROLS;
 const REMOVE_FILE: &str = "Remove";
 
 const MEMBER_BACK: &str = "Back";
@@ -425,6 +442,14 @@ impl Hit {
             Self::CancelUpload => Some((4, "Cancel upload")),
             Self::RetryPost => Some((4, "Retry post")),
             Self::RemoveFile(index) => Some((6 + index, REMOVE_FILE)),
+            Self::WidgetControl { index, running, .. } => Some((
+                6 + MAX_ATTACHMENTS + index,
+                if running { "Stop" } else { "Run" },
+            )),
+            Self::WidgetMaximize { index, .. } => Some((
+                6 + MAX_ATTACHMENTS + inline_widget::CONTROLS + index,
+                "Maximize",
+            )),
             _ => None,
         }
     }
@@ -439,6 +464,7 @@ fn button_hit(hit: Hit) -> bool {
                 | Hit::PickerBody
                 | Hit::PickerOption(_)
                 | Hit::FileReference(_)
+                | Hit::Widget(_)
         )
 }
 
@@ -676,12 +702,6 @@ impl ImageShards {
             .map(|shard| (shard.id.as_str(), &shard.frame))
     }
 
-    fn is_empty(&self) -> bool {
-        self.shards
-            .iter()
-            .all(|shard| shard.frame.placements.is_empty())
-    }
-
     fn hit_test(&self, x: f32, y: f32) -> Option<Arc<Image>> {
         self.shards
             .iter()
@@ -712,6 +732,7 @@ pub(super) struct Paint {
     inlay_mask: Option<u8>,
     outer: Rect,
     images: ImageShards,
+    widget: inline_widget::InlineWidgets,
     history: Rect,
     completion_capacity: usize,
     mention_visible: bool,
@@ -989,6 +1010,7 @@ impl Default for Paint {
             inlay_mask: None,
             outer: Rect::default(),
             images: ImageShards::new(initial),
+            widget: inline_widget::InlineWidgets::default(),
             history: Rect::default(),
             completion_capacity: 0,
             mention_visible: false,
@@ -1016,6 +1038,95 @@ impl Default for Paint {
 }
 
 impl Paint {
+    pub(super) fn with_widget(endpoint: &crate::transport::Endpoint) -> Self {
+        Self {
+            widget: inline_widget::InlineWidgets::new(endpoint),
+            ..Self::default()
+        }
+    }
+
+    /// The widget under an outer-local point, and the history cell there.
+    fn widget_cell(&self, point: Option<(u16, u16)>) -> Option<inline_widget::Point> {
+        let (x, y) = point?;
+        let Some(Hit::Widget(key)) = self.hit(x, y) else {
+            return None;
+        };
+        Some((key, (x - self.history.x, y - self.history.y)))
+    }
+
+    /// Draw a widget reference: a line with its buttons and name, then the widget itself
+    /// once it runs.
+    #[allow(clippy::too_many_arguments)]
+    fn widget_slot(
+        &mut self,
+        theme: &Theme,
+        key: inline_widget::Key,
+        file: &AttachmentDescriptor,
+        alt: &str,
+        (x, origin, width): (u16, i32, u16),
+        graphics: bool,
+        background: ColorSource,
+    ) {
+        let area = self.history;
+        let limit = area.height.saturating_sub(1);
+        let running = self.widget.running(key);
+        let note = self.widget.note(key, file, graphics, limit);
+        let line = u16::try_from(origin).ok().filter(|&y| y < area.height);
+        if let Some(mut bounds) = line.map(|y| row(x, area.y + y, width)) {
+            let control = |(_, hit): &&(Rect, Hit)| matches!(hit, Hit::WidgetControl { .. });
+            let index = self.hits.iter().filter(control).count();
+            let mut hits = Vec::new();
+            let assigned = self
+                .hits
+                .iter()
+                .filter(|(_, hit)| matches!(hit, Hit::WidgetControl { running: true, .. }))
+                .count();
+            let reserved = self.widget.running_count().saturating_sub(assigned);
+            if index < inline_widget::CONTROLS
+                && (running || index + reserved < inline_widget::CONTROLS)
+                && self.widget.controllable(key, file, graphics, limit)
+            {
+                hits.push(Hit::WidgetControl {
+                    key,
+                    index,
+                    running,
+                });
+                if self.widget.enlargeable(key) {
+                    hits.push(Hit::WidgetMaximize { key, index });
+                }
+            }
+            for hit in hits {
+                let (_, label) = hit.button().expect("widget button");
+                let button = Rect {
+                    width: Button::new(label).width().min(bounds.width),
+                    ..bounds
+                };
+                if button.width == 0 {
+                    break;
+                }
+                self.target(button, hit);
+                bounds.x += button.width + 1;
+                bounds.width = bounds.width.saturating_sub(button.width + 1);
+            }
+            // A problem comes first, so a long name can't hide it.
+            let text = match note {
+                Some(note) if note == inline_widget::IDLE => format!("{} · {note}", safe_text(alt)),
+                Some(note) => format!("{note} · {}", safe_text(alt)),
+                None => safe_text(alt),
+            };
+            self.card_line(theme, bounds, &text, Role::Muted, false, background);
+        }
+        let origin = (i32::from(x - area.x), origin + 1);
+        let history = area.size(self.images.size);
+        if graphics
+            && let Some(shown) = self
+                .widget
+                .place(key, origin, (width, limit), area, history)
+        {
+            self.target(shown, Hit::Widget(key));
+        }
+    }
+
     fn button_at(&self, (x, y): (u16, u16)) -> Option<(Rect, Hit)> {
         self.hits.iter().rev().find_map(|&(rect, hit)| {
             ((button_hit(hit) || matches!(hit, Hit::FileAction(..))) && rect.contains(x, y))
@@ -1186,6 +1297,8 @@ impl Paint {
         self.inlays.clear();
         self.inlay_mask = None;
         self.images.reset();
+        self.widget.begin();
+        self.widget.set_theme(theme);
         self.start = 0;
         self.tail = 0;
         self.surface.paint(key.size, Vec::new(), None);
@@ -1588,6 +1701,74 @@ impl Chat {
             self.redraw();
         }
         self.paint.button_pointer = pointer;
+        let cell = self.paint.widget_cell(pointer);
+        self.paint.widget.chat_pointer(cell);
+    }
+
+    /// Retarget a stationary pointer only after its new placement has been submitted.
+    pub(in crate::app) fn widgets_submitted(&mut self, surfaces: &[&str]) {
+        self.paint.widget.submitted(surfaces);
+        let cell = self.paint.widget_cell(self.paint.button_pointer);
+        self.paint.widget.chat_pointer(cell);
+    }
+
+    pub(in crate::app) fn widgets(&mut self) -> &mut inline_widget::InlineWidgets {
+        &mut self.paint.widget
+    }
+
+    /// Offer widgets as `support` allows. Posts already on screen may gain or lose Run.
+    pub(in crate::app) fn offer_widgets(&mut self, support: &inline_widget::Support) {
+        if self.paint.widget.set_support(support) {
+            self.redraw();
+        }
+    }
+
+    /// The widget under the pointer.
+    pub(in crate::app) fn hovered_widget(&self) -> Option<inline_widget::Key> {
+        Some(self.paint.widget_cell(self.paint.button_pointer)?.0)
+    }
+
+    /// Live mounts in the history or, when supplied, the viewer's content area.
+    pub(in crate::app) fn widget_surfaces(
+        &self,
+        viewer: Option<Rect>,
+        theme: &Theme,
+        host: &bkpr_tui_framework::ColorProbe,
+    ) -> impl Iterator<Item = bkpr_tui_framework::Surface<'_>> {
+        let matching = viewer.is_some() == self.paint.widget.maximized().is_some();
+        let body = viewer.unwrap_or_else(|| self.history_area());
+        self.paint
+            .widget
+            .surfaces(body, theme, host)
+            .filter(move |_| matching)
+    }
+
+    /// Take the widgets' latest frames.
+    pub(in crate::app) fn poll_widget(
+        &mut self,
+        transports: &mut Vec<bkpr_tui_framework::PreparedTransport>,
+        fenced: bool,
+    ) {
+        if self.paint.widget.poll_with_fence(transports, fenced) {
+            self.redraw();
+        }
+    }
+
+    fn toggle_widget(&mut self, key: inline_widget::Key, running: bool) {
+        if running {
+            self.paint.widget.retire(key);
+        } else if let Some(active) = &self.active
+            && let Some(entry) = active
+                .history
+                .entries
+                .iter()
+                .find(|entry| entry.sequence() == key.sequence)
+            && let Some(&Some(slot)) = entry.inline_files.get(key.image)
+        {
+            let file = &entry.message.attachments[slot];
+            self.paint.widget.start(key, &active.id, file);
+        }
+        self.redraw();
     }
 
     /// Retire old index-based hits before a removal shifts file rows.
@@ -1603,6 +1784,11 @@ impl Chat {
             .paint
             .button_pointer
             .and_then(|point| self.paint.button_at(point));
+        if matches!(self.paint.button_press, Some((_, Hit::Widget(_))))
+            && let Some(cell) = self.paint.widget_cell(self.paint.button_pointer)
+        {
+            self.paint.widget.press(cell);
+        }
         self.paint.button_press.is_some()
     }
 
@@ -1657,6 +1843,8 @@ impl Chat {
     pub(in crate::app) fn release_button(&mut self, read_only: bool) -> super::Effect {
         let hit = self.released_button_hit();
         self.paint.button_press = None;
+        let cell = self.paint.widget_cell(self.paint.button_pointer);
+        self.paint.widget.chat_release(cell);
         if let Some(hit) = hit {
             if let Hit::FileAction(key, action) = hit {
                 return self.activate_file(key, action);
@@ -1675,6 +1863,10 @@ impl Chat {
                     return self.send(false, read_only);
                 }
                 Hit::RemoveFile(index) => self.remove_draft_file(index, read_only),
+                Hit::WidgetControl { key, running, .. } => self.toggle_widget(key, running),
+                Hit::WidgetMaximize { key, .. } => {
+                    return super::Effect::MaximizeWidget(key);
+                }
                 Hit::CancelUpload if self.supports(ChatAction::CancelUpload, read_only) => {
                     self.cancel_composer_upload();
                 }
@@ -1690,6 +1882,7 @@ impl Chat {
 
     pub(in crate::app) fn cancel_button_press(&mut self) {
         self.paint.button_press = None;
+        self.paint.widget.chat_release(None);
         self.update_button_pointer(None);
     }
 
@@ -1926,28 +2119,25 @@ impl Chat {
         self.paint.outer
     }
 
-    fn image_area(&self) -> Option<Rect> {
-        if self.paint.images.is_empty() {
-            return None;
-        }
+    fn history_area(&self) -> Rect {
         let history = self.paint.history;
-        Some(Rect {
+        Rect {
             x: self.paint.outer.x + history.x,
             y: self.paint.outer.y + history.y,
             ..history
-        })
+        }
     }
 
     pub(in crate::app) fn image_surfaces(&self) -> impl Iterator<Item = (Rect, &str, &Frame)> {
-        let area = self.image_area();
+        let area = self.history_area();
         self.paint
             .images
             .surfaces()
-            .filter_map(move |(id, frame)| area.map(|rect| (rect, id, frame)))
+            .map(move |(id, frame)| (area, id, frame))
     }
 
     pub(in crate::app) fn image_at(&self, (x, y): (u16, u16)) -> Option<Arc<Image>> {
-        let area = self.image_area()?;
+        let area = self.history_area();
         if !area.contains(x, y) {
             return None;
         }
@@ -2312,6 +2502,7 @@ impl Chat {
         self.paint.begin(key, theme);
         self.paint.upload_progress = progress;
         let composer_text = self.paint_contents(screen, key, theme);
+        self.paint.widget.commit();
         self.cancel_stale_image_jobs();
         self.paint.cards.discard_hidden_focus();
         if let Some(text) = composer_text {
@@ -3711,11 +3902,13 @@ fn paint_history(
     let background = paint.surface.frame.rows[usize::from(area.y)].cells[usize::from(area.x)]
         .style
         .background_source;
+    paint.widget.select(channel);
     let (body, nick) = history_body(area);
     let compact = nick == 0;
     let width = body.width;
     let cells = (paint.images.size.cell_width, paint.images.size.cell_height);
-    let revision = images.inline_revision();
+    // Both only grow, so the sum changes whenever either does.
+    let revision = images.inline_revision() + paint.widget.revision();
     let mut total = 0;
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
@@ -3729,9 +3922,17 @@ fn paint_history(
                     && anchor.line < prefix + old_layout_len
             })
             .map(|anchor| layout_anchor_target(&entry.layout, anchor.line - prefix));
-        entry.wrap(width, graphics, cells, revision, |id| {
-            images.inline_dimensions(channel, id)
-        });
+        let sequence = entry.sequence();
+        entry.wrap(
+            (width, graphics, cells),
+            (revision, inline_widget::has_room(area.height)),
+            |id| images.inline_dimensions(channel, id),
+            |image| {
+                paint
+                    .widget
+                    .rows(inline_widget::Key { sequence, image }, area.height)
+            },
+        );
         if let Some(anchor) = anchor
             .as_mut()
             .filter(|anchor| anchor.sequence == entry.sequence())
@@ -4045,6 +4246,24 @@ fn paint_history(
             let slot = entry.inline_files[block.image].expect("resolved inline attachment");
             let file = &entry.message.attachments[slot];
             let origin = image_line as i32 - start as i32;
+            if inline_widget::is_widget(file) {
+                let key = inline_widget::Key {
+                    sequence,
+                    image: block.image,
+                };
+                let alt = &entry.document.images()[block.image].alt_text;
+                let alt = alt
+                    .strip_prefix("[image: ")
+                    .and_then(|alt| alt.strip_suffix(']'))
+                    .unwrap_or(alt);
+                let slot = (
+                    x + block.columns.start,
+                    origin,
+                    block.columns.end - block.columns.start,
+                );
+                paint.widget_slot(theme, key, file, alt, slot, graphics, background);
+                continue;
+            }
             let mounted = if graphics {
                 chat_images::want(wanted, &file.id, chat_images::ImageRequest::inline(file));
                 images
@@ -4232,6 +4451,20 @@ fn style_cells(frame: &mut Frame, x: u16, y: u16, width: u16, style: &Style) {
 }
 
 #[cfg(test)]
+impl Chat {
+    /// Open a channel with one posted widget.
+    pub(in crate::app) fn open_widget_post(&mut self) {
+        tests::open_widget_post(self);
+    }
+
+    /// Whether the last paint offers Run.
+    pub(in crate::app) fn offers_run(&self) -> bool {
+        let run = |hit| matches!(hit, Hit::WidgetControl { running: false, .. });
+        self.paint.hits.iter().any(|&(_, hit)| run(hit))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::{
@@ -4270,6 +4503,19 @@ mod tests {
                 unread_attention_count: 0,
             },
         )]));
+    }
+
+    pub(super) fn open_widget_post(chat: &mut Chat) {
+        open_channel(chat, 1);
+        let mut entry = attachment_post(1, &["card.psychoscript"]);
+        entry.message.text = "![card](attachment:file-1-0)".into();
+        entry.message.attachments[0]
+            .file
+            .as_mut()
+            .unwrap()
+            .mime_type = crate::channel_files::WIDGET_MIME.into();
+        let entry = Entry::new(CopyAction::Save, entry.message);
+        chat.active.as_mut().unwrap().history.entries = VecDeque::from([entry]);
     }
 
     fn hit_rect(chat: &Chat, hit: Hit) -> Option<Rect> {
@@ -4720,7 +4966,12 @@ mod tests {
         history.width = 46;
         history.height = 6;
         let gutter = history_columns(history.width).1;
-        entries[0].wrap(history.width - gutter, false, (8, 16), 0, |_| None);
+        entries[0].wrap(
+            (history.width - gutter, false, (8, 16)),
+            (0, true),
+            |_| None,
+            |_| 0,
+        );
         let clipped_start = 1;
         anchor = Some(Anchor {
             sequence: 1,
@@ -6504,7 +6755,7 @@ mod tests {
             layer: ImageLayer::AboveText,
             z: 0,
         });
-        let area = app.chat.image_area().unwrap();
+        let area = app.chat.history_area();
         let hits = Scene {
             size,
             surfaces: vec![Surface {
@@ -6612,7 +6863,7 @@ mod tests {
         );
 
         shards.begin_frame(size);
-        assert!(shards.is_empty());
+        assert!(shards.surfaces().next().is_none());
         mount(&mut shards, &first, 0);
         mount(&mut shards, &second, 1);
         assert_eq!(shards.shards.len(), 2);
@@ -6809,6 +7060,283 @@ mod tests {
     }
 
     #[test]
+    fn a_running_widget_keeps_stop_and_its_state_readable_in_any_slot() {
+        let key = inline_widget::Key {
+            sequence: 1,
+            image: 0,
+        };
+        for (width, height, graphics, state) in [
+            (80, 40, true, None),
+            (80, 3, true, Some("Paused: needs more room")),
+            (80, 40, false, Some("Paused: needs Kitty graphics")),
+        ] {
+            let mut message = attachment_post(1, &["card.psychoscript"]).message;
+            message.text = format!("![{}](attachment:file-1-0)", "long name ".repeat(12));
+            message.attachments[0].file.as_mut().unwrap().mime_type =
+                crate::channel_files::WIDGET_MIME.into();
+            let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+            let area = Rect {
+                x: 2,
+                y: 1,
+                width,
+                height,
+            };
+            let screen = Size {
+                cols: width + 4,
+                rows: 44,
+                ..size()
+            };
+            let mut paint = Paint {
+                history: area,
+                surface: UiSurface::new(screen),
+                images: ImageShards::new(area.size(screen)),
+                widget: inline_widget::InlineWidgets::unanswered(key, Some(5)),
+                ..Paint::default()
+            };
+            let _ = paint_history(
+                &mut paint,
+                &mut entries,
+                &[],
+                &mut chat_images::Cache::default(),
+                &mut Vec::new(),
+                &ChannelId("fixture-channel".into()),
+                Some(Anchor {
+                    sequence: 1,
+                    line: 0,
+                }),
+                &Theme::default(),
+                graphics,
+            );
+            let has = |wanted: fn(&Hit) -> bool| paint.hits.iter().any(|(_, hit)| wanted(hit));
+            assert!(has(|hit| matches!(
+                hit,
+                Hit::WidgetControl { running: true, .. }
+            )));
+            assert_eq!(
+                has(|hit| matches!(hit, Hit::Widget(_))),
+                state.is_none(),
+                "{state:?}"
+            );
+            if let Some(state) = state {
+                let rows = &paint.surface.frame.rows;
+                assert!(rows.iter().any(|row| {
+                    let line: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+                    line.contains(state)
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_widget_keeps_stop_after_a_full_page_of_run_buttons() {
+        let key = inline_widget::Key {
+            sequence: 1,
+            image: inline_widget::CONTROLS,
+        };
+        let mut message = attachment_post(1, &["card.psychoscript"]).message;
+        message.attachments[0].file.as_mut().unwrap().mime_type =
+            crate::channel_files::WIDGET_MIME.into();
+        message.attachments[0].byte_len = 128;
+        message.text =
+            "![card](attachment:file-1-0)\n\n".repeat(key.image) + "> ![last](attachment:file-1-0)";
+        let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        let screen = Size {
+            cols: 84,
+            rows: 100,
+            ..size()
+        };
+        let history = Rect {
+            x: 2,
+            y: 1,
+            width: 80,
+            height: 96,
+        };
+        let mut paint = Paint {
+            history,
+            surface: UiSurface::new(screen),
+            images: ImageShards::new(history.size(screen)),
+            widget: inline_widget::InlineWidgets::unanswered(key, Some(5)),
+            ..Paint::default()
+        };
+        paint
+            .widget
+            .set_support(&inline_widget::ready("/nonexistent/host"));
+        let _ = paint_history(
+            &mut paint,
+            &mut entries,
+            &[],
+            &mut chat_images::Cache::default(),
+            &mut Vec::new(),
+            &ChannelId("fixture".into()),
+            None,
+            &Theme::default(),
+            true,
+        );
+        let controls = paint
+            .hits
+            .iter()
+            .filter(|(_, hit)| matches!(hit, Hit::WidgetControl { .. }))
+            .count();
+        assert_eq!(controls, inline_widget::CONTROLS);
+        let columns = &entries[0].layout.illustrations()[key.image].columns;
+        assert!(columns.start > 0);
+        let x = history_body(history).0.x + columns.start;
+        assert!(paint.hits.iter().any(|(rect, hit)| rect.x == x
+            && matches!(hit, Hit::WidgetControl { key: own, running: true, .. } if *own == key)));
+        assert!(
+            paint
+                .hits
+                .iter()
+                .any(|(rect, hit)| rect.x == x && matches!(hit, Hit::Widget(own) if *own == key))
+        );
+    }
+
+    #[test]
+    fn a_widget_gets_its_rows_back_when_the_history_grows_again() {
+        let key = inline_widget::Key {
+            sequence: 1,
+            image: 0,
+        };
+        let mut message = attachment_post(1, &["card.psychoscript"]).message;
+        message.text = "![card](attachment:file-1-0)\n\nAfter".into();
+        message.attachments[0].file.as_mut().unwrap().mime_type =
+            crate::channel_files::WIDGET_MIME.into();
+        let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+        let mut paint = Paint {
+            widget: inline_widget::InlineWidgets::unanswered(key, Some(5)),
+            ..Paint::default()
+        };
+        // The second height stops something else, so only the last change is a height.
+        for (height, rows) in [(20, 6), (3, 1), (20, 6), (12, 6)] {
+            let area = Rect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height,
+            };
+            let screen = Size { rows: 44, ..size() };
+            paint.history = area;
+            paint.surface = UiSurface::new(screen);
+            paint.images = ImageShards::new(area.size(screen));
+            if height == 3 {
+                paint.widget.retire(inline_widget::Key {
+                    sequence: 9,
+                    image: 0,
+                });
+            }
+            let _ = paint_history(
+                &mut paint,
+                &mut entries,
+                &[],
+                &mut chat_images::Cache::default(),
+                &mut Vec::new(),
+                &ChannelId("fixture-channel".into()),
+                None,
+                &Theme::default(),
+                true,
+            );
+            let slots = entries[0].layout.illustrations();
+            assert_eq!(slots[0].rows.len(), rows, "{height} rows of history");
+        }
+    }
+
+    #[test]
+    fn a_posted_widget_offers_run_and_starts_nothing_by_itself() {
+        let mime = crate::channel_files::WIDGET_MIME;
+        for (mime, bytes, graphics, offered, shown) in [
+            (
+                mime,
+                900,
+                true,
+                true,
+                "card · can't use files, the network or Bkpr",
+            ),
+            (
+                mime,
+                900,
+                false,
+                false,
+                "Widget: needs Kitty graphics · card",
+            ),
+            (mime, 65_537, true, false, "Widget: too large"),
+            (mime, 901, true, false, "can't run on this computer"),
+            (mime, 902, true, false, "Widget off (BKPR_WIDGETS=1) · card"),
+            ("text/javascript", 900, true, false, "[image: card]"),
+        ] {
+            let mut message = attachment_post(1, &["card.psychoscript"]).message;
+            message.text = "Before\n\n![card](attachment:file-1-0)\n\nAfter".into();
+            message.attachments[0].byte_len = bytes;
+            message.attachments[0].file.as_mut().unwrap().mime_type = mime.into();
+            let mut entries = VecDeque::from([Entry::new(CopyAction::Save, message)]);
+            let area = Rect {
+                x: 2,
+                y: 1,
+                width: 80,
+                height: 40,
+            };
+            let screen = Size {
+                cols: 84,
+                rows: 44,
+                ..size()
+            };
+            let host = std::path::PathBuf::from("/nonexistent/host");
+            let mut paint = Paint {
+                history: area,
+                surface: UiSurface::new(screen),
+                images: ImageShards::new(area.size(screen)),
+                widget: inline_widget::InlineWidgets::with_host(
+                    host,
+                    crate::transport::Endpoint::unmanaged(std::path::Path::new(
+                        "/nonexistent/socket",
+                    )),
+                ),
+                ..Paint::default()
+            };
+            if bytes == 901 {
+                paint.widget.set_support(&inline_widget::Support::Missing);
+            }
+            if bytes == 902 {
+                paint.widget.set_support(&inline_widget::Support::Off);
+            }
+            let mut wanted = Vec::new();
+            let _ = paint_history(
+                &mut paint,
+                &mut entries,
+                &[],
+                &mut chat_images::Cache::default(),
+                &mut wanted,
+                &ChannelId("fixture-channel".into()),
+                None,
+                &Theme::default(),
+                graphics,
+            );
+            let run = paint
+                .hits
+                .iter()
+                .any(|(_, hit)| matches!(hit, Hit::WidgetControl { running: false, .. }));
+            assert_eq!(run, offered, "{mime} {bytes} {graphics}");
+            for slot in entries[0].layout.illustrations() {
+                assert_eq!(slot.rows.len(), 1, "no space is reserved before Run");
+            }
+            assert!(wanted.is_empty(), "nothing is fetched before Run");
+            assert_eq!(
+                paint.widget.wake_fds().next(),
+                None,
+                "nothing runs before Run"
+            );
+            assert_eq!(entries[0].file_grid.len(), 1, "the source stays a file");
+            let rows = &paint.surface.frame.rows;
+            assert!(
+                rows.iter().any(|row| {
+                    let line: String = row.cells.iter().map(|cell| cell.text.as_str()).collect();
+                    line.contains(shown)
+                }),
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
     fn inline_images_keep_attachment_authority_actions_and_following_prose() {
         let mut message = attachment_post(1, &["diagram.png", "report.pdf"]).message;
         message.attachments[0].file.as_mut().unwrap().mime_type = "image/png".into();
@@ -6968,7 +7496,7 @@ mod tests {
         let mut unowned = attachment_post(2, &[]).message;
         unowned.text = "![not in this post](attachment:file-1-0)".into();
         let mut entry = Entry::new(CopyAction::Save, unowned);
-        entry.wrap(40, true, (8, 16), 0, |_| None);
+        entry.wrap((40, true, (8, 16)), (0, true), |_| None, |_| 0);
         assert!(entry.layout.illustrations().is_empty());
         assert_eq!(entry.inline_files, [None]);
         assert!(entry.file_grid.is_empty());
@@ -7266,25 +7794,45 @@ mod tests {
         message.text = "![diagram](attachment:file-1-0)".into();
         let mut entry = Entry::new(CopyAction::Save, message);
         let mut lookups = 0usize;
-        entry.wrap(40, true, (8, 16), 3, |_| {
-            lookups += 1;
-            None
-        });
+        entry.wrap(
+            (40, true, (8, 16)),
+            (3, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 1);
-        entry.wrap(40, true, (8, 16), 3, |_| {
-            lookups += 1;
-            None
-        });
+        entry.wrap(
+            (40, true, (8, 16)),
+            (3, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 1);
-        entry.wrap(32, true, (8, 16), 3, |_| {
-            lookups += 1;
-            None
-        });
+        entry.wrap(
+            (32, true, (8, 16)),
+            (3, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 1);
-        entry.wrap(32, true, (8, 16), 4, |_| {
-            lookups += 1;
-            None
-        });
+        entry.wrap(
+            (32, true, (8, 16)),
+            (4, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 2);
     }
 
@@ -7295,10 +7843,15 @@ mod tests {
         message.text = "![one](attachment:file-1-0)\n\n![two](attachment:file-1-0)".into();
         let mut entry = Entry::new(CopyAction::Save, message.clone());
         let mut lookups = 0;
-        entry.wrap(40, true, (8, 16), 1, |_| {
-            lookups += 1;
-            Some((100, 200))
-        });
+        entry.wrap(
+            (40, true, (8, 16)),
+            (1, true),
+            |_| {
+                lookups += 1;
+                Some((100, 200))
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 1);
         assert!(entry.geometry.iter().all(|geometry| matches!(
             geometry,
@@ -7307,27 +7860,47 @@ mod tests {
                 height: 200
             })
         )));
-        entry.wrap(40, true, (8, 16), 2, |_| {
-            lookups += 1;
-            None
-        });
+        entry.wrap(
+            (40, true, (8, 16)),
+            (2, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 1);
-        entry.wrap(40, false, (8, 16), 3, |_| {
-            lookups += 1;
-            None
-        });
-        entry.wrap(40, true, (8, 16), 4, |_| {
-            lookups += 1;
-            None
-        });
+        entry.wrap(
+            (40, false, (8, 16)),
+            (3, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
+        entry.wrap(
+            (40, true, (8, 16)),
+            (4, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 1);
 
         let mut unresolved = Entry::new(CopyAction::Save, message);
         let mut lookups = 0;
-        unresolved.wrap(40, true, (8, 16), 1, |_| {
-            lookups += 1;
-            None
-        });
+        unresolved.wrap(
+            (40, true, (8, 16)),
+            (1, true),
+            |_| {
+                lookups += 1;
+                None
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 1);
         assert!(
             unresolved
@@ -7335,10 +7908,15 @@ mod tests {
                 .iter()
                 .all(|geometry| matches!(geometry, Some(markdown::IllustrationImage::Pending)))
         );
-        unresolved.wrap(40, true, (8, 16), 2, |_| {
-            lookups += 1;
-            Some((80, 40))
-        });
+        unresolved.wrap(
+            (40, true, (8, 16)),
+            (2, true),
+            |_| {
+                lookups += 1;
+                Some((80, 40))
+            },
+            |_| 0,
+        );
         assert_eq!(lookups, 2);
         assert!(unresolved.geometry.iter().all(|geometry| matches!(
             geometry,
@@ -7666,7 +8244,7 @@ mod tests {
                 .iter()
                 .any(|want| want.request.class() == chat_images::ImageClass::Inline)
         );
-        assert!(paint.images.is_empty());
+        assert!(paint.images.surfaces().next().is_none());
     }
 
     #[test]

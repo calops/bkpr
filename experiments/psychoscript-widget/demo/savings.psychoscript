@@ -1,0 +1,89 @@
+// How savings grow: drag the sliders, or point at a year in the chart.
+const ui = require("@rune/ui");
+const c = (hex) => ui.hex(hex);
+
+let start = 2000, monthly = 200, rate = 5, years = 25, picked = null;
+
+const money = (value) => "€" + Math.round(value).toString().replace(/\B(?=(\d{3})+$)/g, " ");
+
+function grow() {
+  const rows = [];
+  let total = start, paid = start;
+  for (let year = 1; year <= years; year++) {
+    for (let month = 0; month < 12; month++) {
+      total = total * (1 + rate / 1200) + monthly;
+      paid += monthly;
+    }
+    rows.push({ year, total, paid });
+  }
+  return rows;
+}
+
+function slider(key, label, value, text, min, max, step, set) {
+  const part = ((value - min) / (max - min)) * 100;
+  return ui.col({ key, grow: 1, w: 10, gap: 2 }, [
+    ui.row({ w: "full", align: "center" }, [
+      ui.text(label, { size: 12, color: c("#94a3b8") }),
+      ui.spacer(),
+      ui.text(text, { size: 13, weight: "semibold", tabular: true, color: c("#f8fafc") }),
+    ]),
+    ui.box({ key: "track", w: "full", h: 22, role: "slider", label, cursor: "pointer",
+      onDrag(e) { set(Math.round((min + e.fx * (max - min)) / step) * step); picked = null; } }, [
+      ui.box({ pin: { left: 0, right: 0, top: 9, bottom: 9 }, radius: 2, fill: c("#334155") }),
+      ui.row({ pin: { left: 0, right: 0, top: 0, bottom: 0 }, align: "center" }, [
+        ui.box({ w: part + "%", h: 4, radius: 2, fill: c("#22c55e"), shrink: true }),
+        ui.box({ w: 14, h: 14, ml: part > 50 ? -14 : -4, radius: 7, shrink: false, fill: c("#f8fafc") }),
+      ]),
+    ]),
+  ]);
+}
+
+function legend(color, label, value) {
+  return ui.row({ align: "center", gap: 6 }, [
+    ui.box({ w: 10, h: 10, radius: 3, fill: c(color) }),
+    ui.text(label, { size: 12, color: c("#94a3b8") }),
+    ui.text(money(value), { size: 12, tabular: true, color: c("#e2e8f0") }),
+  ]);
+}
+
+module.exports = {
+  render() {
+    const rows = grow();
+    const last = rows[rows.length - 1];
+    const shown = rows[picked === null ? rows.length - 1 : picked];
+    return ui.col({ w: "full", pad: 16, gap: 12, radius: 14, fill: c("#0f172a") }, [
+      ui.row({ w: "full", align: "end" }, [
+        ui.col({ gap: 2 }, [
+          ui.text(`After ${shown.year} ${shown.year === 1 ? "year" : "years"} you'd have`, { size: 13, color: c("#94a3b8") }),
+          ui.text(money(shown.total), { size: 30, weight: "bold", tabular: true, color: c("#f8fafc") }),
+        ]),
+        ui.spacer(),
+        ui.col({ gap: 4 }, [
+          legend("#3b82f6", "You put in", shown.paid),
+          legend("#22c55e", "Growth", shown.total - shown.paid),
+        ]),
+      ]),
+      ui.row({ key: "chart", w: "full", h: 150, gap: years > 28 ? 2 : 4, align: "end", cursor: "crosshair",
+        onDrag(e) { picked = Math.min(years - 1, Math.floor(e.fx * years)); } },
+        rows.map((row, i) => ui.col({ key: "y" + row.year, grow: 1, w: 1, h: "full", justify: "end",
+          opacity: picked === null || picked === i ? 1 : 0.45,
+          onHover(e) { if (e.entered) picked = i; else if (picked === i) picked = null; } }, [
+          ui.box({ w: "full", h: Math.max(0, 148 * (row.total - row.paid) / last.total), corners: [3, 3, 0, 0], fill: c("#22c55e") }),
+          ui.box({ w: "full", h: 148 * row.paid / last.total, fill: c("#3b82f6") }),
+        ]))),
+      ui.row({ w: "full" }, [
+        ui.text("Year 1", { size: 11, color: c("#64748b") }), ui.spacer(),
+        ui.text(`Year ${years}`, { size: 11, color: c("#64748b") }),
+      ]),
+      ui.row({ w: "full", gap: 24 }, [
+        slider("start", "Starting with", start, money(start), 0, 20000, 500, (v) => { start = v; }),
+        slider("monthly", "Every month", monthly, money(monthly), 0, 1000, 10, (v) => { monthly = v; }),
+      ]),
+      ui.row({ w: "full", gap: 24 }, [
+        slider("rate", "Yearly return", rate, rate.toFixed(1) + "%", 0, 10, 0.5, (v) => { rate = v; }),
+        slider("years", "For", years, years + " years", 1, 40, 1, (v) => { years = v; }),
+      ]),
+      ui.text("Assumes the same return every year, before tax and inflation.", { size: 11, color: c("#64748b") }),
+    ]);
+  },
+};

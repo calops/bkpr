@@ -2041,6 +2041,7 @@ fn activate_channel_client(
             Operation::ClientActivate {
                 detach_others: false,
                 agent_socket: None,
+                widgets: false,
             },
         ),
     );

@@ -106,12 +106,27 @@ pub(super) fn managed_instructions() -> String {
     format!("{CONTEXT_PREAMBLE}\n\n{INSTRUCTIONS}")
 }
 
+const WIDGET_URI: &str = "bkpr://widgets/guide";
+const WIDGET_GUIDE: &str = include_str!("../../../../integration/widgets/guide.md");
+const WIDGET_POINTER: &str =
+    "\n\nTo show something interactive in chat, attach a widget (bkpr://widgets/guide).";
+
+fn offers_widgets(identity: &Value) -> bool {
+    identity["widgets"] == true
+}
+
+/// Check the authenticated viewer capability, treating unavailable identity as unsupported.
+pub(super) fn widgets_offered(capture: &Capture) -> bool {
+    call_request(capture, json!({"method":"whoami"}))
+        .is_ok_and(|identity| offers_widgets(&identity))
+}
+
 /// MCP initialize instructions for a harness launch; unmanaged MCP stays inert.
-pub(super) fn mcp_instructions(kind: HarnessKind, authorized: bool) -> String {
+pub(super) fn mcp_instructions(kind: HarnessKind, authorized: bool, widgets: bool) -> String {
     if !authorized {
         return INACTIVE_INSTRUCTIONS.into();
     }
-    match kind {
+    let mut instructions = match kind {
         // Claude caps the entire MCP instruction at 4,096 characters.
         HarnessKind::Claude => {
             format!("{CONTEXT_PREAMBLE}\n\n{CLAUDE_WAKE_GUIDANCE}\n\n{CLAUDE_INSTRUCTIONS}")
@@ -120,28 +135,41 @@ pub(super) fn mcp_instructions(kind: HarnessKind, authorized: bool) -> String {
         // guide, so repeating it in MCP instructions would duplicate it.
         HarnessKind::Pi => INSTRUCTIONS.into(),
         _ => managed_instructions(),
+    };
+    if widgets {
+        instructions.push_str(WIDGET_POINTER);
     }
+    instructions
 }
 
 const WINDOW_CREATE_EXAMPLE: &str = r#"{"operation":"window.create","arguments":{"workspace_id":"00000000-0000-4000-8000-000000000001","expected_revision":7,"spec":{"argv":["bkpr","run","omp"],"cwd":"/home/you/project","home":"/home/you","size":{"cols":100,"rows":30,"cell_width":8,"cell_height":16}}}}"#;
 
 pub(super) const CONTROL_SKILL: &str = include_str!("../../../../integration/omp/SKILL.md");
 
-pub(super) fn resources() -> Value {
-    json!({"resources":[
-        {"uri":"bkpr://agents/usage","name":"Bkpr agent communication","mimeType":"text/plain"},
-        {"uri":"bkpr://control/skill","name":"Bkpr control skill","mimeType":"text/markdown"},
-        {"uri":"bkpr://control/reference","name":"Bkpr control reference","mimeType":"text/plain"}
-    ]})
+/// List the resources available at this launch's capability snapshot.
+pub(super) fn resources(widgets: bool) -> Value {
+    let mut resources = vec![
+        json!({"uri":"bkpr://agents/usage","name":"Bkpr agent communication","mimeType":"text/plain"}),
+        json!({"uri":"bkpr://control/skill","name":"Bkpr control skill","mimeType":"text/markdown"}),
+        json!({"uri":"bkpr://control/reference","name":"Bkpr control reference","mimeType":"text/plain"}),
+    ];
+    if widgets {
+        resources.push(
+            json!({"uri":WIDGET_URI,"name":"Bkpr chat widget guide","mimeType":"text/markdown"}),
+        );
+    }
+    json!({"resources": resources})
 }
 
-pub(super) fn resource(uri: &str) -> Option<Value> {
+/// Read only resources advertised for the same launch.
+pub(super) fn resource(uri: &str, widgets: bool) -> Option<Value> {
     let (text, mime) = match uri {
         "bkpr://agents/usage" | "bkpr://control/reference" => (
             format!("{CONTEXT_PREAMBLE}\n\n{FULL_INSTRUCTIONS}"),
             "text/plain",
         ),
         "bkpr://control/skill" => (CONTROL_SKILL.to_owned(), "text/markdown"),
+        WIDGET_URI if widgets => (WIDGET_GUIDE.to_owned(), "text/markdown"),
         _ => return None,
     };
     let mut content = serde_json::Map::with_capacity(3);
@@ -1240,18 +1268,18 @@ pub(super) fn mcp(kind: HarnessKind) -> Result<i32> {
     if identity["harness"] != kind.as_str() {
         bail!("authenticated MCP identity does not match requested harness");
     }
-    serve_mcp(kind, true)
+    serve_mcp(kind, true, offers_widgets(&identity))
 }
 
 /// Serve the common MCP without tools or daemon access outside a managed launch.
 pub(super) fn inactive_mcp(kind: HarnessKind) -> Result<i32> {
-    serve_mcp(kind, false)
+    serve_mcp(kind, false, false)
 }
 
-fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
+fn serve_mcp(kind: HarnessKind, authorized: bool, widgets: bool) -> Result<i32> {
     serve_mcp_io(
         kind,
-        authorized,
+        (authorized, widgets),
         &mut io::stdin().lock(),
         Arc::new(Mutex::new(io::stdout())),
     )
@@ -1259,7 +1287,7 @@ fn serve_mcp(kind: HarnessKind, authorized: bool) -> Result<i32> {
 
 fn serve_mcp_io<W: Write + Send + 'static>(
     kind: HarnessKind,
-    authorized: bool,
+    (authorized, widgets): (bool, bool),
     input: &mut impl BufRead,
     output: Arc<Mutex<W>>,
 ) -> Result<i32> {
@@ -1394,7 +1422,7 @@ fn serve_mcp_io<W: Write + Send + 'static>(
         }
         let result = match method {
             "initialize" => {
-                let instructions = mcp_instructions(kind, authorized);
+                let instructions = mcp_instructions(kind, authorized, widgets);
                 let mut result = json!({
                     "protocolVersion":message["params"]["protocolVersion"].as_str().filter(|v| matches!(*v,"2024-11-05"|"2025-03-26"|"2025-06-18"|"2025-11-25")).unwrap_or("2025-11-25"),
                     "capabilities":{"tools":{},"resources":{}},
@@ -1414,14 +1442,14 @@ fn serve_mcp_io<W: Write + Send + 'static>(
                 json!({"tools":[]})
             }),
             "resources/list" if initialized => Ok(if authorized {
-                resources()
+                resources(widgets)
             } else {
                 json!({"resources":[]})
             }),
             "resources/templates/list" if initialized => Ok(json!({"resourceTemplates":[]})),
             "resources/read" if initialized => {
                 if authorized {
-                    resource(message["params"]["uri"].as_str().unwrap_or(""))
+                    resource(message["params"]["uri"].as_str().unwrap_or(""), widgets)
                         .ok_or((-32002, "resource not found"))
                 } else {
                     Err((-32002, "resource not found"))
@@ -1645,13 +1673,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_capable_managed_launch_discovers_the_widget_guide() {
+        for identity in [
+            json!({}),
+            json!({"widgets":false}),
+            json!({"widgets":"true"}),
+        ] {
+            assert!(!offers_widgets(&identity));
+        }
+        assert!(offers_widgets(&json!({"widgets":true})));
+        for kind in [
+            HarnessKind::Claude,
+            HarnessKind::Codex,
+            HarnessKind::Omp,
+            HarnessKind::Agy,
+            HarnessKind::Opencode,
+            HarnessKind::Pi,
+        ] {
+            let enabled = mcp_initialize_with(kind, true, true);
+            let text = enabled["instructions"].as_str().unwrap();
+            assert!(text.contains(WIDGET_URI));
+            assert!(!text.contains(WIDGET_GUIDE));
+            if kind == HarnessKind::Claude {
+                assert!(text.encode_utf16().count() <= 4096);
+            }
+            let off = mcp_initialize(kind, true);
+            assert_eq!(
+                text.strip_suffix(WIDGET_POINTER),
+                off["instructions"].as_str()
+            );
+            assert_eq!(
+                mcp_initialize_with(kind, false, true),
+                mcp_initialize(kind, false)
+            );
+        }
+        assert!(resource(WIDGET_URI, false).is_none());
+        assert!(!resources(false).to_string().contains(WIDGET_URI));
+        assert!(resources(true).to_string().contains(WIDGET_URI));
+        assert_eq!(
+            resource(WIDGET_URI, true).unwrap()["contents"][0]["text"],
+            WIDGET_GUIDE
+        );
+    }
+
     fn mcp_initialize(kind: HarnessKind, authorized: bool) -> Value {
+        mcp_initialize_with(kind, authorized, false)
+    }
+
+    fn mcp_initialize_with(kind: HarnessKind, authorized: bool, widgets: bool) -> Value {
         let mut input = io::Cursor::new(
             b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n"
                 .to_vec(),
         );
         let output = Arc::new(Mutex::new(Vec::new()));
-        serve_mcp_io(kind, authorized, &mut input, Arc::clone(&output)).unwrap();
+        serve_mcp_io(kind, (authorized, widgets), &mut input, Arc::clone(&output)).unwrap();
         let bytes = output.lock().unwrap();
         assert_eq!(bytes.iter().filter(|byte| **byte == b'\n').count(), 1);
         let response: Value = serde_json::from_slice(&bytes).unwrap();
@@ -1710,14 +1786,14 @@ mod tests {
             assert!(claude.contains(rule), "Claude would lose: {rule}");
         }
         for uri in ["bkpr://agents/usage", "bkpr://control/reference"] {
-            let guide = resource(uri).unwrap();
+            let guide = resource(uri, false).unwrap();
             let text = guide["contents"][0]["text"].as_str().unwrap();
             assert!(text.starts_with(CONTEXT_PREAMBLE));
             assert!(text.contains("![description](attachment:ATTACHMENT_ID)"));
             assert!(text.ends_with(FULL_INSTRUCTIONS));
         }
         assert_eq!(
-            resource("bkpr://control/skill").unwrap()["contents"][0]["text"],
+            resource("bkpr://control/skill", false).unwrap()["contents"][0]["text"],
             CONTROL_SKILL
         );
         for kind in [

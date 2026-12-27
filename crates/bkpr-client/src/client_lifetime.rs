@@ -879,6 +879,7 @@ impl RegisteredClient {
         let value = self.endpoint.checked(Operation::ClientActivate {
             detach_others,
             agent_socket: self.agent_socket.take(),
+            widgets: false,
         })?;
         Self::validate_activation(value)
     }
@@ -911,6 +912,7 @@ impl RegisteredClient {
         let operation = Operation::ClientActivate {
             detach_others,
             agent_socket: self.agent_socket.take(),
+            widgets: false,
         };
         let value = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1889,6 +1891,7 @@ mod tests {
                 let Operation::ClientActivate {
                     detach_others,
                     agent_socket,
+                    widgets: false,
                 } = *request
                 else {
                     panic!("expected activation");

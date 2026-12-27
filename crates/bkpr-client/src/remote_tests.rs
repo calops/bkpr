@@ -803,6 +803,7 @@ fn transport_failure_retires_every_endpoint_without_reconnect_or_empty_inspectio
             .checked(bkpr_protocol::Operation::ClientActivate {
                 detach_others: true,
                 agent_socket: None,
+                widgets: false,
             })
             .is_err()
     );

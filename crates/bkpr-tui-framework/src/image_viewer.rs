@@ -11,7 +11,7 @@ use std::sync::Arc;
 /// A caller-controlled viewer retaining the original immutable image resource.
 /// Input, visibility and surface ownership remain with the caller.
 pub struct ImageViewer {
-    image: Arc<Image>,
+    image: Option<Arc<Image>>,
     title: String,
     pointer: Option<(u16, u16)>,
     close_press: Option<Rect>,
@@ -22,11 +22,32 @@ impl ImageViewer {
     pub fn new(image: Arc<Image>) -> Self {
         let title = format!("Image · {}×{}", image.width, image.height);
         Self {
-            image,
+            image: Some(image),
             title,
             pointer: None,
             close_press: None,
         }
+    }
+
+    /// View content that the caller draws itself, over [`Self::content`]. It lies on the
+    /// ordinary surface of the theme given to [`Self::paint`].
+    pub fn live(title: String) -> Self {
+        Self {
+            image: None,
+            title,
+            pointer: None,
+            close_press: None,
+        }
+    }
+
+    /// Whether the caller draws the content.
+    pub fn is_live(&self) -> bool {
+        self.image.is_none()
+    }
+
+    /// Cells inside the border at these dimensions.
+    pub fn content(size: Size) -> Rect {
+        window::content(size)
     }
 
     /// Paint a rounded, themed viewer using the surface's current dimensions.
@@ -61,11 +82,19 @@ impl ImageViewer {
             });
         }
         surface.paint(size, lines, None);
-        surface.apply_theme(theme, Role::Panel, &spans);
+        // Live content was made for the surface it came from, not for a panel.
+        let face = if self.is_live() {
+            Role::Base
+        } else {
+            Role::Panel
+        };
+        surface.apply_theme(theme, face, &spans);
         surface.frame.images.clear();
         surface.frame.placements.clear();
-        if let Some(placement) = aspect_fit(&self.image, size) {
-            surface.frame.images.push(Arc::clone(&self.image));
+        if let Some(image) = &self.image
+            && let Some(placement) = aspect_fit(image, size)
+        {
+            surface.frame.images.push(Arc::clone(image));
             surface.frame.placements.push(placement);
         }
         if let Some(rect) = close {
@@ -407,6 +436,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_live_viewer_leaves_its_content_to_the_caller() {
+        let viewer = ImageViewer::live("Widget".into());
+        assert!(viewer.is_live());
+        let mut surface = UiSurface::new(size());
+        viewer.paint(&mut surface, &Theme::default(), |_, _| false);
+        assert!(surface.frame.images.is_empty() && surface.frame.placements.is_empty());
+        let content = ImageViewer::content(size());
+        assert!(!content.contains(0, 0) && content.contains(1, 1));
     }
 
     #[test]

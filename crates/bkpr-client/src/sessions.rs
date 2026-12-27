@@ -1,3 +1,4 @@
+use super::inline_widget::{PROBE, Support};
 use super::*;
 use crate::attachments::SessionTarget;
 use crate::transport::Lifecycle;
@@ -358,6 +359,8 @@ pub(super) struct Coordinator {
     channel_activation: Option<ChannelActivation>,
     stops: HashMap<String, PendingStop>,
     stop_error: Option<anyhow::Error>,
+    /// Widget programs on this computer, looked for once a terminal can show widgets.
+    widgets: Support,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -704,6 +707,7 @@ impl Coordinator {
             channel_activation: None,
             stops: HashMap::new(),
             stop_error: None,
+            widgets: Support::Unknown,
         })
     }
 
@@ -1359,6 +1363,34 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Offer widgets in every attached session once this terminal confirmed graphics, also
+    /// those in the background: their agents can post widgets for a user who looks at
+    /// another. Only the shown session has the terminal's answers.
+    fn offer_widgets(&mut self, probe: impl FnOnce() -> Support + Send + 'static) {
+        let graphics = &self.app().colors.graphics;
+        if !graphics.resolved() {
+            return;
+        }
+        let graphics = graphics.supported();
+        if graphics
+            && self.widgets == Support::Unknown
+            && !self.jobs.is_full()
+            && !self.jobs.contains(PROBE)
+        {
+            // Later passes try again if it can't start now.
+            let _ = self.jobs.submit(PROBE.into(), move || {
+                Ok(Background::WidgetPrograms(probe()))
+            });
+        }
+        for session in &mut self.sessions {
+            if session.stop != StopState::Pending
+                && let Some(app) = &mut session.app
+            {
+                app.offer_widgets(graphics, &self.widgets);
+            }
+        }
+    }
+
     fn activate_selected_session(&mut self) {
         if let Some(app) = self.sessions[self.selected].app.as_mut() {
             app.activate_layout();
@@ -1460,6 +1492,13 @@ impl Coordinator {
             None => {}
         }
         for completion in self.jobs.latest()? {
+            if completion.key == PROBE {
+                self.widgets = match completion.result {
+                    Ok(Background::WidgetPrograms(support)) => support,
+                    _ => Support::Missing,
+                };
+                continue;
+            }
             self.complete_stop(completion, size)?;
         }
         for completion in self.retirement_jobs.as_mut().unwrap().latest()? {
@@ -1698,6 +1737,7 @@ impl Coordinator {
                 }
             }
         }
+        self.offer_widgets(super::inline_widget::probe);
         self.complete_channel_activation(size)?;
         if self.started {
             for remote in [false, true] {
@@ -2612,6 +2652,9 @@ impl Coordinator {
         match jobs.finish() {
             Ok(completions) => {
                 for completion in completions {
+                    if completion.key == PROBE {
+                        continue;
+                    }
                     let pending = self.stops.remove(&completion.key);
                     let result = match completion.result {
                         Ok(Background::SessionStop(result)) => result,
@@ -2901,6 +2944,125 @@ mod tests {
             session.app = Some(app);
         }
         (coordinator, [first_input, second_input])
+    }
+
+    /// Let this terminal confirm Kitty graphics.
+    fn confirm_graphics(coordinator: &mut Coordinator) {
+        let graphics = &mut coordinator.app_mut().colors.graphics;
+        let query = String::from_utf8(graphics.begin()).unwrap();
+        let id = &query[query.find("i=").unwrap() + 2..query.find(',').unwrap()];
+        assert!(graphics.consume_tagged(format!("graphics;Gi={id};OK").as_bytes()));
+    }
+
+    #[test]
+    fn a_painted_widget_gains_run_when_the_late_probe_answers() {
+        let (mut coordinator, _input) = coordinator_fixture();
+        coordinator.app_mut().chat.open_widget_post();
+        confirm_graphics(&mut coordinator);
+        let paint = |coordinator: &mut Coordinator| {
+            let outer = Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 40,
+            };
+            let screen = Size {
+                cols: 100,
+                rows: 40,
+                ..size()
+            };
+            let backgrounds = [bkpr_protocol::ColorSource::Default; 3];
+            let chat = &mut coordinator.app_mut().chat;
+            let theme = Theme::default();
+            chat.paint(outer, screen, &theme, false, true, true, backgrounds);
+            chat.offers_run()
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        coordinator.offer_widgets(move || {
+            held.recv().unwrap();
+            super::super::inline_widget::ready("/nonexistent/host")
+        });
+        for _ in 0..3 {
+            coordinator.tick(size()).unwrap();
+            assert!(!paint(&mut coordinator));
+        }
+        release.send(()).unwrap();
+        // Nothing listens for the session's report, and Run doesn't wait for it.
+        let end = Instant::now() + Duration::from_secs(5);
+        while !paint(&mut coordinator) {
+            assert!(Instant::now() < end, "Run never appeared");
+            std::thread::sleep(Duration::from_millis(1));
+            coordinator.tick(size()).unwrap();
+        }
+    }
+
+    #[test]
+    fn every_attached_session_hears_whether_this_terminal_shows_widgets() {
+        let (mut coordinator, _input) = coordinator_fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let listen = |app: &mut App, name: &str| {
+            let socket = directory.path().join(name);
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            app.socket = transport::Endpoint::unmanaged(&socket);
+            listener
+        };
+        let mut listeners: Vec<_> = (0..2)
+            .map(|index| {
+                let app = coordinator.sessions[index].app.as_mut().unwrap();
+                listen(app, &format!("session-{index}"))
+            })
+            .collect();
+        let told = |coordinator: &mut Coordinator, listener: &std::os::unix::net::UnixListener| {
+            for _ in 0..300 {
+                coordinator.offer_widgets(|| panic!("already known"));
+                for session in &mut coordinator.sessions {
+                    if let Some(app) = &mut session.app {
+                        app.complete_background().unwrap();
+                    }
+                }
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream.set_nonblocking(false).unwrap();
+                    let request = transport::test_wire::read_request(&mut stream).unwrap();
+                    let Operation::ClientActivate {
+                        detach_others: false,
+                        agent_socket: None,
+                        widgets,
+                    } = request.operation
+                    else {
+                        panic!("expected the widget report");
+                    };
+                    return Some(widgets);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
+        };
+        coordinator.widgets = super::super::inline_widget::ready("/nonexistent/host");
+        // Nothing is said before the terminal answers.
+        assert_eq!(told(&mut coordinator, &listeners[0]), None);
+        confirm_graphics(&mut coordinator);
+        // The second session was never shown.
+        assert_eq!(told(&mut coordinator, &listeners[0]), Some(true));
+        assert_eq!(told(&mut coordinator, &listeners[1]), Some(true));
+        // Showing it moves the terminal's answers there, and says nothing new.
+        coordinator.select(1, size()).unwrap();
+        for listener in &listeners {
+            assert_eq!(told(&mut coordinator, listener), None);
+        }
+        // The first one, now in the background, comes back with a new attachment.
+        let (mut app, _capture) = fixture();
+        app.backgrounded = true;
+        listeners[0] = listen(&mut app, "again");
+        coordinator.sessions[0].app = Some(app);
+        assert_eq!(told(&mut coordinator, &listeners[0]), Some(true));
+        assert_eq!(told(&mut coordinator, &listeners[1]), None);
+        // A terminal that lost its graphics takes the offer back everywhere.
+        coordinator.app_mut().colors.graphics.begin();
+        let late = Instant::now() + Duration::from_secs(3);
+        assert!(coordinator.app_mut().colors.graphics.expire(late));
+        assert_eq!(told(&mut coordinator, &listeners[0]), Some(false));
+        assert_eq!(told(&mut coordinator, &listeners[1]), Some(false));
     }
 
     #[test]

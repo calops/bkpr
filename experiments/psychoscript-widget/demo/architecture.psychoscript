@@ -1,0 +1,99 @@
+// A web shop's architecture: follow a request, click a part, or take one offline.
+const ui = require("@rune/ui");
+const c = (hex) => ui.hex(hex);
+
+const NODES = {
+  browser: { name: "Browser", at: [0, 1], color: "#94a3b8", text: "What the customer sees. It only ever talks to the gateway." },
+  gateway: { name: "API gateway", at: [1, 1], color: "#38bdf8", text: "The single way in. Checks who is asking, then passes requests on." },
+  auth: { name: "Accounts", at: [2, 0], color: "#a78bfa", text: "Signs people in and tells the gateway who they are." },
+  catalog: { name: "Catalog", at: [2, 1], color: "#a78bfa", text: "Products, prices and stock. Mostly read, so it leans on the cache." },
+  orders: { name: "Orders", at: [2, 2], color: "#a78bfa", text: "Records orders, then leaves the slow work to the queue." },
+  cache: { name: "Cache", at: [3, 0], color: "#fbbf24", text: "Keeps popular products in memory. Without it, pages still work, but slower." },
+  database: { name: "Database", at: [3, 1], color: "#fbbf24", text: "The only place that must never lose anything." },
+  queue: { name: "Queue", at: [3, 2], color: "#fbbf24", text: "Holds jobs until a worker has time, so checkout stays quick." },
+  mailer: { name: "Mailer", at: [4, 2], color: "#4ade80", text: "Sends the confirmation. If it is down, mails wait in the queue." },
+};
+const EDGES = [["browser", "gateway"], ["gateway", "auth"], ["gateway", "catalog"], ["gateway", "orders"],
+  ["catalog", "cache"], ["catalog", "database"], ["orders", "database"], ["orders", "queue"], ["queue", "mailer"]];
+const FLOWS = [
+  { name: "View a product", steps: [["browser", "gateway", "The browser asks for the product page."], ["gateway", "catalog", "The gateway sends it to the catalog."],
+    ["catalog", "cache", "The catalog looks in the cache first.", "soft"], ["catalog", "database", "If it isn't there, it asks the database."]], done: "The page appears." },
+  { name: "Place an order", steps: [["browser", "gateway", "The customer presses Buy."], ["gateway", "auth", "The gateway checks who they are."], ["gateway", "orders", "The order goes to the order service."],
+    ["orders", "database", "It is saved. From here on it can't get lost."], ["orders", "queue", "A “send confirmation” job goes into the queue."], ["queue", "mailer", "The mailer picks it up when it has time.", "soft"]], done: "The customer gets a confirmation." },
+];
+const W = 544, H = 212, BOX = [88, 40], COL = 114, ROW = 72, LEG = 26;
+let picked = "gateway", offline = new Set(), flow = null, step = 0, along = 0, note = null, bad = false, timer = null;
+
+const corner = (id) => [NODES[id].at[0] * COL, NODES[id].at[1] * ROW + 14];
+// Right angles only: out of the right side, up or down between the columns, in on the left.
+function path(from, to) {
+  const [[ax, ay], [bx, by]] = [corner(from), corner(to)], y0 = ay + 20, y1 = by + 20, x0 = ax + BOX[0], mid = bx - LEG / 2;
+  return [[x0, y0], [mid, y0], [mid, y1], [bx, y1]];
+}
+// The same way as SVG path data, with round corners.
+function route(from, to) {
+  const [[x0, y0], [mid], , [x1, y1]] = path(from, to);
+  if (y0 === y1) return `M${x0} ${y0}H${x1 - 2}`;
+  const r = 9, s = Math.sign(y1 - y0) * r;
+  return `M${x0} ${y0}H${mid - r}Q${mid} ${y0} ${mid} ${y0 + s}V${y1 - s}Q${mid} ${y1} ${mid + r} ${y1}H${x1 - 2}`;
+}
+function arrow(from, to, color, width) {
+  const [x, y] = path(from, to)[3];
+  return [{ d: route(from, to), stroke: color, width }, { d: `M${x - 8} ${y - 5}L${x - 1} ${y}L${x - 8} ${y + 5}Z`, fill: color }];
+}
+function dot(from, to, part) {
+  const points = path(from, to), lengths = points.slice(1).map((p, i) => Math.abs(p[0] - points[i][0]) + Math.abs(p[1] - points[i][1]));
+  let left = part * lengths.reduce((a, b) => a + b, 0), i = 0;
+  while (i < 2 && left > lengths[i]) left -= lengths[i++];
+  const f = lengths[i] ? left / lengths[i] : 0, x = points[i][0] + (points[i + 1][0] - points[i][0]) * f, y = points[i][1] + (points[i + 1][1] - points[i][1]) * f;
+  return { d: `M${x - 6} ${y}a6 6 0 1 1 12 0a6 6 0 1 1 -12 0Z`, fill: "#f8fafc", stroke: "#0ea5e9", width: 3 };
+}
+function stop() { if (timer) clearInterval(timer); timer = null; flow = null; }
+function run(which) {
+  stop(); flow = which; step = 0; along = 0; bad = false; note = FLOWS[which].steps[0][2];
+  timer = setInterval(() => {
+    const steps = FLOWS[flow].steps, [, to, , soft] = steps[step];
+    along += 0.02;
+    if (along < 1.25) return;
+    if (offline.has(to) && !soft) { bad = true; picked = to; note = `${NODES[to].name} is offline, so this stops here.`; stop(); return; }
+    along = 0;
+    if (++step < steps.length) { note = (offline.has(to) ? `${NODES[to].name} is offline, but that isn't fatal. ` : "") + steps[step][2]; return; }
+    note = offline.has(to) ? `${NODES[to].name} is offline: the work waits, and nothing is lost.` : FLOWS[flow].done;
+    stop();
+  }, 16);
+}
+const button = (key, label, on, press) => ui.row({ key, h: 26, px: 11, radius: 13, center: true, role: "button", label, fill: c(on ? "#0284c7" : "#1e293b"), onPress: press },
+  [ui.text(label, { size: 12, weight: "medium", color: c("#f1f5f9") })]);
+
+module.exports = {
+  render() {
+    const node = NODES[picked], down = offline.has(picked), lines = [], parts = [];
+    const near = ([a, b]) => a === picked || b === picked;
+    for (const edge of EDGES) if (!near(edge)) lines.push(...arrow(...edge, "#475569", 1.5));
+    for (const edge of EDGES) if (near(edge)) lines.push(...arrow(...edge, "#7dd3fc", 2));
+    if (flow !== null) { const [a, b] = FLOWS[flow].steps[step]; lines.push(...arrow(a, b, "#0ea5e9", 3.5), dot(a, b, Math.min(1, along))); }
+    parts.push(ui.draw({ key: "lines", pin: { left: 0, top: 0 }, w: W, h: H, items: lines }));
+    for (const id in NODES) {
+      const it = NODES[id], [x, y] = corner(id), off = offline.has(id);
+      parts.push(ui.row({ key: id, pin: { left: x, top: y }, w: BOX[0], h: BOX[1], radius: 9, center: true, cursor: "pointer", role: "button", label: it.name,
+        fill: c(off ? "#3f1d1d" : "#1e293b"), border: c(off ? "#ef4444" : id === picked ? "#f8fafc" : it.color), borderWidth: id === picked ? 2 : 1.5, onPress() { picked = id; } },
+        [ui.text(it.name, { size: 12, weight: "medium", color: c(off ? "#fca5a5" : "#f1f5f9") })]));
+    }
+    return ui.col({ w: "full", pad: 16, gap: 10, radius: 14, fill: c("#0b1220") }, [
+      ui.row({ w: "full", gap: 6, align: "center" }, [
+        ui.text("How the shop works", { size: 16, weight: "semibold", color: c("#f8fafc") }), ui.spacer(),
+        ...FLOWS.map((f, i) => button("f" + i, "▶ " + f.name, flow === i, () => run(i))),
+      ]),
+      ui.box({ key: "diagram", w: W, h: H }, parts),
+      ui.row({ key: "note", w: "full", h: 30, px: 12, radius: 8, align: "center", fill: c(bad ? "#3f1d1d" : "#111c30") }, [
+        ui.text(note || "Press ▶ to follow a request, or click any part.", { size: 12, truncate: true, color: c(bad ? "#fca5a5" : "#bae6fd") })]),
+      ui.row({ w: "full", gap: 12, align: "center" }, [
+        ui.col({ grow: 1, w: 10, gap: 2 }, [
+          ui.text(node.name + (down ? " · offline" : ""), { size: 14, weight: "semibold", color: c(down ? "#fca5a5" : "#f8fafc") }),
+          ui.text(node.text, { size: 12, color: c("#94a3b8") }),
+        ]),
+        picked !== "browser" && button("toggle", down ? "Bring back" : "Take offline", false, () => { if (!offline.delete(picked)) offline.add(picked); note = null; bad = false; }),
+      ]),
+    ]);
+  },
+};

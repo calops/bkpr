@@ -58,13 +58,19 @@ pub enum Operation {
         /// Operation submitted on behalf of the attachment.
         request: Box<Operation>,
     },
-    /// One-shot readiness and source publication; repeated activation changes neither.
+    /// One-shot readiness and source publication; repeated activation changes neither, only
+    /// `widgets`.
     ClientActivate {
         /// Whether activation should revoke other attachments.
         detach_others: bool,
         /// Launch-local SSH agent offer. Omit it to leave other sources eligible.
         #[serde(with = "crate::path_wire::optional")]
         agent_socket: Option<PathBuf>,
+        /// Whether this frontend can show chat widgets now: confirmed Kitty graphics, a kernel
+        /// sandbox and an installed host program. Only a hint for agents. It permits nothing
+        /// and ends with the attachment.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        widgets: bool,
     },
     /// Revoke the authenticated client attachment without terminating panes.
     ClientDetach,
