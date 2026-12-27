@@ -462,6 +462,17 @@ fn older_posts_read_at_the_very_top_come_in_above_the_one_shown() {
     older_posts_arrive(&mut chat_with_older_posts(), 0.0);
 }
 
+/// The transcript starts under the status bar, but the post being read is below the header.
+#[test]
+fn older_posts_keep_the_one_shown_in_place_under_the_system_bars() {
+    for from_top in [0.0, 10.0, 60.0] {
+        let mut stepper = chat_with_older_posts();
+        (stepper.runtime_mut()).set_safe_area([40.0, 0.0, 24.0, 0.0]);
+        stepper.step_frames(30).expect("bars");
+        older_posts_arrive(&mut stepper, from_top);
+    }
+}
+
 /// Scroll the chat to its very top; returns the read of older posts this starts.
 fn reading_older(stepper: &mut Stepper) -> u64 {
     let travel = offset(stepper, "transcript");

@@ -11,6 +11,7 @@ use crate::hosts;
 use crate::model::{
     Approval, Command, Event, Fault, Modal, Model, Occurrence, Page, UploadSource, Visit,
 };
+use crate::ui::BAR_FADES;
 use crate::views::chat::jump_offer;
 use crate::views::modals;
 use crate::views::scenes::SCENES;
@@ -776,7 +777,8 @@ fn every_overflowing_page_scrolls_by_touch_and_wheel() {
 fn scroll_part_way(stepper: &mut Stepper, key: &str) -> f64 {
     let max = scroll_max(stepper, key);
     assert!(max > 80.0, "{key} overflows by {max}");
-    stepper.runtime_mut().wheel(200.0, 150.0, -60.0);
+    // Over the content: beside the back button and above the floating pill, with bars or without.
+    stepper.runtime_mut().wheel(200.0, 120.0, -60.0);
     stepper.step_frames(60).expect("wheel");
     let rested = offset(stepper, key);
     assert!(
@@ -3033,6 +3035,66 @@ fn a_short_window_takes_presses_once_its_question_scrolled_into_view() {
     assert!(!verifying(&stepper));
 }
 
+/// The paper over a system bar hides what a form asks as well as the end of its viewport does.
+#[test]
+fn a_question_under_a_system_bar_is_not_shown() {
+    let mut stepper = scene("new-workspace", SHORT, true, glass(true));
+    (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+    stepper.step_frames(60).expect("settled");
+    let clear = [STATUS_BAR + REACH, SHORT.1 - NAVIGATION_BAR - REACH];
+    let end = scroll_max(&stepper, "new-workspace-form");
+    let (mut shown, mut covered) = (0, 0);
+    for step in 0..=40 {
+        let y = (end * f64::from(step) / 40.0) as f32;
+        stepper.update(move |_: &mut AppState, tx: &mut Tx| {
+            tx.scroll_to_instant("new-workspace-form", 0.0, y);
+        });
+        stepper.step_frames(30).expect("scrolled");
+        let elements = elements(&stepper);
+        let question = (elements.iter())
+            .find(|e| (e.key.as_deref()).is_some_and(|key| key.ends_with("-decision")))
+            .expect("a question");
+        let [_, y, _, tall] = question.visible;
+        let readable = (y + tall).min(clear[1]) - y.max(clear[0]);
+        let is_shown = modals::decision_shown(stepper.state(), stepper.runtime());
+        assert_eq!(is_shown, readable >= 13.0, "at {y}, {tall} tall");
+        shown += usize::from(is_shown);
+        covered += usize::from(!is_shown && tall >= 13.0);
+    }
+    assert!(shown > 0 && covered > 0, "{shown} shown, {covered} covered");
+}
+
+/// A dialog lies over the system bars of the page below it and of one that is leaving.
+#[test]
+fn the_bars_of_other_pages_hide_no_question() {
+    let mut stepper = framed_scene("home", true);
+    record(&mut stepper);
+    stepper.update(|s: &mut AppState, tx: &mut Tx| {
+        // Opens Manage with the dialog over it, so Home leaves.
+        verification(s);
+        tx.animated();
+    });
+    let clear = |stepper: &Stepper| {
+        let elements = elements(stepper);
+        let question = (elements.iter())
+            .find(|e| (e.key.as_deref()).is_some_and(|key| key.ends_with("-decision")))
+            .expect("a question");
+        modals::clear_of_bars(&elements, question)
+    };
+    let fades = |stepper: &Stepper, leaving: bool| {
+        (elements(stepper).iter())
+            .filter(|e| e.key.as_deref() == Some(BAR_FADES[0]) && e.exiting == leaving)
+            .count()
+    };
+    stepper.step_frames(2).expect("leaving");
+    assert_eq!((fades(&stepper, true), fades(&stepper, false)), (1, 1));
+    assert_eq!(clear(&stepper), [f32::MIN, f32::MAX]);
+    stepper.step_frames(60).expect("shown");
+    assert_eq!((fades(&stepper, true), fades(&stepper, false)), (0, 1));
+    assert_eq!(clear(&stepper), [f32::MIN, f32::MAX]);
+    assert!(modals::decision_shown(stepper.state(), stepper.runtime()));
+}
+
 #[test]
 fn a_form_still_fading_in_takes_typing_but_not_return() {
     let mut stepper = scene("workspaces", PHONE, true, glass(true));
@@ -4167,6 +4229,204 @@ fn framed_scene(name: &str, on: bool) -> Stepper {
     }
     stepper.step_frames(30).expect("settled");
     stepper
+}
+
+/// What each page scrolls, and whether it reaches the status bar.
+const PAGE_SCROLLS: [(&str, &str, bool); 7] = [
+    ("home", "home", true),
+    ("manage", "manage", true),
+    ("settings", "settings", true),
+    ("workspaces", "workspaces", true),
+    ("new-workspace", "new-workspace-form", true),
+    ("profile", "profile", false),
+    ("chat", "transcript", true),
+];
+/// The system bars of [`framed_scene`].
+const STATUS_BAR: f32 = 40.0;
+const NAVIGATION_BAR: f32 = 24.0;
+/// How far past them their paper fades out.
+const REACH: f32 = 12.0;
+
+/// Top and bottom of the element `key`.
+fn span(stepper: &Stepper, key: &str) -> [f32; 2] {
+    let [_, y, _, height] = keyed(&elements(stepper), key).rect;
+    [y, y + height]
+}
+
+#[test]
+fn pages_scroll_under_the_system_bars() {
+    for (name, scroller, tops) in PAGE_SCROLLS {
+        let mut stepper = framed_scene(name, true);
+        let [top, bottom] = span(&stepper, scroller);
+        assert_eq!(top == 0.0, tops, "{name}: from {top}");
+        assert!((bottom - PHONE.1).abs() < 0.01, "{name}: to {bottom}");
+        let bars = [
+            (BAR_FADES[0], [0.0, STATUS_BAR + REACH], tops),
+            (
+                BAR_FADES[1],
+                [PHONE.1 - NAVIGATION_BAR - REACH, PHONE.1],
+                true,
+            ),
+        ];
+        for (fade, at, there) in bars {
+            let elements = elements(&stepper);
+            let fades: Vec<_> = (elements.iter())
+                .filter(|e| e.key.as_deref() == Some(fade) && e.path.contains(scroller_page(name)))
+                .collect();
+            assert_eq!(fades.len(), usize::from(there), "{name}: {fade}");
+            for fade in fades {
+                assert!(fade.inert, "{name}: takes input");
+                let [_, y, _, height] = fade.rect;
+                assert!((y - at[0]).abs() < 0.01 && (y + height - at[1]).abs() < 0.01);
+            }
+        }
+
+        // The keyboard covers the navigation bar, and nothing scrolls under it.
+        stepper.runtime_mut().set_keyboard_inset(300.0);
+        stepper.step_frames(60).expect("keyboard");
+        let [_, bottom] = span(&stepper, scroller);
+        assert!(
+            (bottom - (PHONE.1 - 300.0)).abs() < 0.01,
+            "{name}: to {bottom}"
+        );
+        assert!(
+            !(elements(&stepper).iter())
+                .any(|e| e.key.as_deref() == Some(BAR_FADES[1]) && !e.exiting),
+            "{name}: a fade over the keyboard"
+        );
+    }
+}
+
+/// The bars and the keyboard take their room once, and a visit keeps its place through both.
+#[test]
+fn system_bars_and_keyboard_keep_where_a_visit_is_scrolled() {
+    const KEYBOARD: f32 = 60.0;
+    let mut stepper = scene("workspaces", SHORT, true, glass(true));
+    let plain = scroll_max(&stepper, "workspaces");
+    let visit = stepper.state().model.visits[0].occurrence;
+    let frame = [STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0];
+    stepper.runtime_mut().set_safe_area(frame);
+    stepper.step_frames(30).expect("bars");
+    let rested = scroll_part_way(&mut stepper, "workspaces");
+    for (keyboard, below) in [
+        (0.0, NAVIGATION_BAR),
+        (KEYBOARD, KEYBOARD),
+        (0.0, NAVIGATION_BAR),
+    ] {
+        stepper.runtime_mut().set_keyboard_inset(keyboard);
+        stepper.step_frames(60).expect("keyboard");
+        let taken = scroll_max(&stepper, "workspaces") - plain;
+        let wanted = f64::from(STATUS_BAR + below);
+        assert!(
+            (taken - wanted).abs() < 1.0,
+            "keyboard {keyboard}: {taken}, not {wanted}"
+        );
+        assert_offset(&stepper, "workspaces", rested, "under the bars");
+        stepper.update(|s: &mut AppState, _: &mut Tx| {
+            s.act(|model| model.open_pane("pane-shell"));
+        });
+        stepper.step_frames(90).expect("open");
+        stepper.update(|s: &mut AppState, _: &mut Tx| assert!(s.back()));
+        stepper.step_frames(90).expect("back");
+        assert_offset(&stepper, "workspaces", rested, "after Back");
+        let shown = &stepper.state().model.visits[0];
+        assert_eq!(shown.occurrence, visit);
+        assert!((f64::from(shown.scroll) - rested).abs() < 1.0);
+    }
+}
+
+/// Part of the path of everything on the page or form of scene `name`.
+fn scroller_page(name: &str) -> &'static str {
+    match name {
+        "home" => "page-Home",
+        "manage" => "page-Manage",
+        "settings" => "page-Settings",
+        "workspaces" => "page-Workspaces",
+        "new-workspace" => "new-workspace-",
+        "profile" => "page-Profile",
+        "chat" => "page-Chat",
+        _ => panic!("no page for {name}"),
+    }
+}
+
+#[test]
+fn system_bars_leave_controls_and_resting_content_in_place() {
+    // As far from the bars as from the window's edges without them.
+    let controls = [
+        ("home", "manage-sessions", false),
+        ("home", "settings", true),
+        ("chat", "channel-rail", true),
+        ("chat", "composer", false),
+        ("new-workspace", "create-workspace", true),
+    ];
+    for (name, key, above) in controls {
+        let plain = scene(name, PHONE, false, glass(true));
+        let framed = framed_scene(name, true);
+        let there = |stepper: &Stepper| {
+            (elements(stepper).iter()).any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        };
+        assert!(there(&plain) && there(&framed), "{name}: no {key}");
+        let ([before, _], [after, _]) = (span(&plain, key), span(&framed, key));
+        let moved = if above { STATUS_BAR } else { -NAVIGATION_BAR };
+        assert!(
+            (after - before - moved).abs() < 0.51,
+            "{name}: {key} from {before} to {after}"
+        );
+    }
+}
+
+#[test]
+fn what_scrolls_under_a_bar_fades_into_the_paper() {
+    for dark in [false, true] {
+        let mut stepper = scene("chat", PHONE, dark, glass(true));
+        let frame = [STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0];
+        stepper.runtime_mut().set_safe_area(frame);
+        stepper.step_frames(30).expect("settled");
+        let end = scroll_max(&stepper, "transcript");
+        assert!(end > 120.0, "nothing to scroll: {end}");
+        // How far from the paper anything gets, over many positions: in the rows that hold the
+        // system's icons, down to near the end of the bar, and in one just before the fade ends.
+        let (mut edge, mut inner) = ([0_u8; 2], [0_u8; 2]);
+        for step in 0..24 {
+            let y = (end * f64::from(step) / 24.0) as f32;
+            stepper.update(move |_: &mut AppState, tx: &mut Tx| {
+                tx.scroll_to_instant("transcript", 0.0, y);
+            });
+            stepper.step_frames(3).expect("scrolled");
+            let levels = picture(&mut stepper);
+            let width = PHONE.0 as usize;
+            let mut counts = [0_usize; 256];
+            levels
+                .iter()
+                .for_each(|level| counts[usize::from(*level)] += 1);
+            let paper = (0..=255_u8).max_by_key(|level| counts[usize::from(*level)]);
+            let paper = paper.expect("pixels");
+            let apart = |row: f32| {
+                let row = row as usize * width;
+                let row = &levels[row..row + width];
+                (row.iter().map(|level| level.abs_diff(paper)).max()).expect("a row")
+            };
+            for (at, rows) in [
+                (0, [1.0, 0.75 * STATUS_BAR, STATUS_BAR + REACH - 2.0]),
+                (
+                    1,
+                    [
+                        PHONE.1 - 2.0,
+                        PHONE.1 - 0.75 * NAVIGATION_BAR,
+                        PHONE.1 - NAVIGATION_BAR - REACH + 2.0,
+                    ],
+                ),
+            ] {
+                let [outer, icons, page] = rows.map(apart);
+                edge[at] = edge[at].max(outer).max(icons);
+                inner[at] = inner[at].max(page);
+            }
+        }
+        for at in 0..2 {
+            assert!(edge[at] <= 24, "dark {dark}: {edge:?} behind the icons");
+            assert!(inner[at] > 40, "dark {dark}: only {inner:?} shows");
+        }
+    }
 }
 
 /// Holds the page as far as each of `steps`, a frame each.

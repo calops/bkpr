@@ -12,8 +12,17 @@ pub mod workspaces;
 use crate::app::{AppState, ScrollPlace};
 use crate::motion;
 use crate::theme::{self, Palette};
-use crate::ui::{Blur, announced, back_button, glass_capsule, sans, scroll_view_with};
+use crate::ui::{Blur, announced, back_button, glass_capsule, page_scroll, sans};
 use rune::{El, col, row, text};
+
+/// Heights of the system bars that what a page scrolls passes under, in points.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bars {
+    /// Status bar.
+    pub top: f32,
+    /// Navigation bar, or 0 while the software keyboard covers it.
+    pub bottom: f32,
+}
 
 /// Safe-area and keyboard insets of the window, in points.
 #[derive(Clone, Copy, Debug, Default)]
@@ -30,6 +39,8 @@ pub struct Insets {
     pub width: f32,
     /// Usable height between the status bar and the navigation bar or keyboard.
     pub height: f32,
+    /// The system bars above and below that height.
+    pub bars: Bars,
     /// Side margin of page content at this width.
     pub gutter: f32,
     /// Width of page content between its gutters.
@@ -39,8 +50,18 @@ pub struct Insets {
 }
 
 impl Insets {
-    /// Insets around a `(width, height)` window with `[top, right, bottom, left]` obstructed.
-    pub fn new([top, right, bottom, left]: [f32; 4], (width, height): (f32, f32)) -> Self {
+    /// Insets of a `(width, height)` window with `[top, right, bottom, left]` under system bars
+    /// and cutouts, and `keyboard` points under the software keyboard. Both count from the edge.
+    pub fn new(
+        [top, right, bar, left]: [f32; 4],
+        keyboard: f32,
+        (width, height): (f32, f32),
+    ) -> Self {
+        let bottom = bar.max(keyboard);
+        let bars = Bars {
+            top,
+            bottom: if keyboard > bar { 0.0 } else { bar },
+        };
         let width = (width - left - right).max(0.0);
         let height = (height - top - bottom).max(0.0);
         let gutter = theme::gutter(width);
@@ -51,6 +72,7 @@ impl Insets {
             left,
             width,
             height,
+            bars,
             gutter,
             compact: height < 630.0,
             column: (width.min(COLUMN) - 2.0 * gutter).max(0.0),
@@ -61,15 +83,19 @@ impl Insets {
 /// Widest content column.
 pub(crate) const COLUMN: f32 = 574.0;
 
-/// `page` in the room between `insets`, which is all a page lays out in: nothing of it shows
-/// under the system bars or the keyboard.
+/// `page` in the room between `insets`, which is all a page lays out in. Only what it scrolls in a
+/// [`page_scroll`] or [`crate::ui::under_bars`] also shows under the system bars.
 pub fn framed(page: El, insets: Insets) -> El {
-    col()
-        .pt(insets.top)
-        .pr(insets.right)
-        .pb(insets.bottom)
-        .pl(insets.left)
-        .child(page.w_full().h_full().min_h(0.0).clip_rounded(0.0))
+    col().pr(insets.right).pl(insets.left).child(
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .clip_rounded(0.0)
+            .pt(insets.top)
+            .pb(insets.bottom)
+            .child(page.w_full().h_full().min_h(0.0)),
+    )
 }
 
 /// A scrolling page column with the shared gutter and room below for a floating pill. It opens
@@ -97,12 +123,12 @@ pub(crate) fn scene(
         })
         .gap(13.0)
         .children(children);
-    scroll_view_with(key, COLUMN, column, p, |viewport| {
+    let follow = move |viewport: El| {
         viewport.on_scroll_offset_state(move |s: &mut AppState, at, tx| {
             s.scrolled(place, key, at, tx);
         })
-    })
-    .h_full()
+    };
+    page_scroll(key, COLUMN, column, insets.bars, p.backdrop, p, follow)
 }
 
 /// The page's back button, drawn over its content at the start of a centred column at most

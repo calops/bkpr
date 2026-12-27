@@ -10,10 +10,11 @@ use crate::model::Modal;
 use crate::motion;
 use crate::theme::{self, Palette};
 use crate::ui::{
-    Dialog, DialogLook, DialogPlace, actions, announced, body, checkbox, form_field, form_heading,
-    in_view, modal, mono, panel, pill, sans, scroll_view, section_title, spinner,
+    BAR_FADES, Dialog, DialogLook, DialogPlace, actions, announced, body, checkbox, form_field,
+    form_heading, in_view_between, modal, mono, page_scroll, panel, pill, sans, scroll_view,
+    section_title, spinner,
 };
-use rune::{El, Runtime, col, row, text};
+use rune::{El, ElementInfo, Runtime, col, row, text};
 
 /// The open remote or profile dialog, if any.
 pub fn modal_view(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
@@ -270,19 +271,19 @@ pub fn new_workspace(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
             .child(
                 framed(
                     col()
-                        .child(
-                            scroll_view(
-                                "new-workspace-form",
-                                f32::MAX,
-                                col()
-                                    .padding(theme::BACK_INSET)
-                                    .gap(14.0)
-                                    .child(form_heading("New workspace", 24.0, 10.0, p))
-                                    .child(form),
-                                p,
-                            )
-                            .h_full(),
-                        )
+                        .child(page_scroll(
+                            "new-workspace-form",
+                            f32::MAX,
+                            col()
+                                .padding(theme::BACK_INSET)
+                                .gap(14.0)
+                                .child(form_heading("New workspace", 24.0, 10.0, p))
+                                .child(form),
+                            insets.bars,
+                            p.backdrop,
+                            p,
+                            |viewport| viewport,
+                        ))
                         .child(pinned_back(
                             "Back to session",
                             f32::MAX,
@@ -317,9 +318,32 @@ fn decision_key(surface: &str) -> String {
     format!("{surface}-decision")
 }
 
+/// Top and bottom of the window's part where `e` can be read. The paper over the system bars covers
+/// only what scrolls beside it: bars of an underlying or leaving page say nothing about `e`.
+pub(crate) fn clear_of_bars(elements: &[ElementInfo], e: &ElementInfo) -> [f32; 2] {
+    let [mut top, mut bottom] = [f32::MIN, f32::MAX];
+    for fade in elements {
+        let Some(key) = (fade.key.as_deref()).filter(|key| BAR_FADES.contains(key)) else {
+            continue;
+        };
+        let beside = (fade.path.rsplit_once('/'))
+            .and_then(|(scroller, _)| e.path.strip_prefix(scroller))
+            .is_some_and(|rest| rest.starts_with('/'));
+        if beside {
+            let [_, y, _, height] = fade.rect;
+            if key == BAR_FADES[0] {
+                top = y + height;
+            } else {
+                bottom = y;
+            }
+        }
+    }
+    [top, bottom]
+}
+
 /// Whether the last frame of `rt` had the text of what the dialog or form on top asks in view: faded
 /// in, at rest, and about a line's height of it inside whatever scrolls it. A long text may still
-/// be partly out of view.
+/// be partly out of view, or under a system bar.
 pub(crate) fn decision_shown(s: &AppState, rt: &Runtime<AppState>) -> bool {
     /// Fades end at 1, but for rounding.
     const OPAQUE: f32 = 0.999;
@@ -333,9 +357,12 @@ pub(crate) fn decision_shown(s: &AppState, rt: &Runtime<AppState>) -> bool {
     };
     // Fading in takes many frames, and listing every element is for the last one.
     let opaque = (rt.presented(&decision)).is_some_and(|(_, opacity)| opacity >= OPAQUE);
-    opaque
-        && rt.core().find_shown(&decision).is_ok()
-        && (rt.elements().iter()).any(|e| e.key.as_ref() == Some(&decision) && in_view(e))
+    opaque && rt.core().find_shown(&decision).is_ok() && {
+        let elements = rt.elements();
+        (elements.iter()).any(|e| {
+            e.key.as_ref() == Some(&decision) && in_view_between(e, clear_of_bars(&elements, e))
+        })
+    }
 }
 
 /// The consent dialog of the request that needs the user next.

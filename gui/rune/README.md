@@ -27,6 +27,7 @@ Notifications, clipboard consent and downloads use the shared Android host code 
 
 Deliberate:
 
+- What a page scrolls passes under the status and navigation bars and fades into the page's colour there. Slint cuts it off at the bars. Buttons, the composer and content scrolled to either end stay clear of them.
 - The device key wraps, and text uses real monospace and italic faces.
 - The chat and pane headers show the session name before the workspace.
 - Status pills wrap instead of running off the screen.

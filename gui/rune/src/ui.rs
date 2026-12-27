@@ -9,7 +9,7 @@ use crate::fonts::block_line;
 use crate::icons;
 use crate::motion;
 use crate::theme::{self, Palette};
-use crate::views::Insets;
+use crate::views::{Bars, Insets};
 use rune::{
     Autocapitalize, Color, Cycle, El, ElementInfo, Icon, IntoPressHandler, Live, LiveRegion,
     Pixels, ScrollPos, ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, col, icon, row,
@@ -823,19 +823,19 @@ const THUMB: f32 = 3.0;
 /// Shortest scroll thumb.
 const THUMB_MIN: f32 = 24.0;
 
-/// Top and height of the thumb of a viewport scrolled to `at`, on a track inset by `inset` at
-/// both ends. A viewport that shows all its content has none.
-fn thumb_span(at: ScrollPos, inset: f32) -> (f32, f32) {
+/// Top and height of the thumb of a viewport scrolled to `at`, on a track `start` and `end` short
+/// of its two ends. A viewport that shows all its content has none.
+fn thumb_span(at: ScrollPos, [start, end]: [f32; 2]) -> (f32, f32) {
     let (visible, hidden) = (at.viewport[1], at.max[1]);
-    let track = (visible - 2.0 * inset).max(0.0);
+    let track = (visible - start - end).max(0.0);
     if hidden <= 0.0 {
-        return (inset, 0.0);
+        return (start, 0.0);
     }
     let height = (track * visible / (visible + hidden))
         .max(THUMB_MIN)
         .min(track);
     let progress = (at.offset[1] / hidden).clamp(0.0, 1.0);
-    (inset + (track - height) * progress, height)
+    (start + (track - height) * progress, height)
 }
 
 /// A vertical scroll viewport over `content`, a centred column at most `column` points wide with
@@ -843,19 +843,91 @@ fn thumb_span(at: ScrollPos, inset: f32) -> (f32, f32) {
 /// parent allows, and scrolls beside the column too. The thumb follows the scroll without
 /// rebuilding the view.
 pub fn scroll_view(key: &str, column: f32, content: El, p: &Palette) -> El {
-    scroll_view_with(key, column, content, p, |viewport| viewport)
+    scroller(key, column, content, Bars::default(), p, |viewport| {
+        viewport
+    })
 }
 
-/// [`scroll_view`] with its viewport passed through `finish`, such as to follow its position.
-pub fn scroll_view_with(
+/// A [`scroll_view`] that fills the rest of its page and passes [`under_bars`]. Scrolled to
+/// either end, `content` rests clear of them. The viewport passes through `finish`, such as to
+/// follow its position.
+pub fn page_scroll(
     key: &str,
     column: f32,
     content: El,
+    bars: Bars,
+    paper: Color,
+    p: &Palette,
+    finish: impl FnOnce(El) -> El,
+) -> El {
+    let content = col().pt(bars.top).pb(bars.bottom).child(content.w_full());
+    under_bars(scroller(key, column, content, bars, p, finish), bars, paper)
+}
+
+/// How far past a system bar the paper over it fades out, in points. Android draws its icons down
+/// to near the end of the bar, so the paper only starts to clear there.
+const BAR_FADE_REACH: f32 = 12.0;
+
+/// Keys of the paper over what scrolls under the status bar and the navigation bar.
+pub const BAR_FADES: [&str; 2] = ["status-bar-fade", "navigation-bar-fade"];
+
+/// The scroll viewport `view`, filling the rest of its page and reaching `bars` beyond it. What
+/// passes under a bar fades into the page's `paper`, so that the system's icons stay readable.
+/// `view` must keep its content clear of the bars at both ends.
+pub fn under_bars(view: El, bars: Bars, paper: Color) -> El {
+    let fade = |key: &'static str, bar: f32, angle: f32| {
+        let height = bar + BAR_FADE_REACH;
+        // Nearly solid over the bar's icons, then eased out to clear.
+        let at = |past: f32| (bar + past * BAR_FADE_REACH) / height;
+        let stops = [
+            (0.0, 0.97),
+            (0.75 * bar / height, 0.92),
+            (at(0.0), 0.74),
+            (at(0.5), 0.26),
+            (1.0, 0.0),
+        ]
+        .map(|(at, alpha)| (at, paper.alpha(alpha)));
+        rune::el()
+            .key(key)
+            .h(height)
+            .linear_gradient(angle, stops)
+            .inert()
+            .a11y_hidden()
+            .occludes(false)
+    };
+    let [status, navigation] = BAR_FADES;
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(view.pin(Some(0.0), Some(-bars.top), Some(0.0), Some(-bars.bottom)))
+        .children((bars.top > 0.0).then(|| {
+            fade(status, bars.top, std::f32::consts::PI).pin(
+                Some(0.0),
+                Some(-bars.top),
+                Some(0.0),
+                None,
+            )
+        }))
+        .children((bars.bottom > 0.0).then(|| {
+            fade(navigation, bars.bottom, 0.0).pin(Some(0.0), None, Some(0.0), Some(-bars.bottom))
+        }))
+}
+
+fn scroller(
+    key: &str,
+    column: f32,
+    content: El,
+    bars: Bars,
     p: &Palette,
     finish: impl FnOnce(El) -> El,
 ) -> El {
     let thumb = Live::new([0.0; 4]);
     let moved = thumb.clone();
+    let covered = match bars.top.max(bars.bottom) {
+        bar if bar > 0.0 => bar + BAR_FADE_REACH,
+        _ => 0.0,
+    };
     // A row, so the viewport stretches to the height this gets, or gives it its own.
     row()
         .w_full()
@@ -868,8 +940,10 @@ pub fn scroll_view_with(
                 .min_w(0.0)
                 .items_center()
                 .scroll(ScrollSpec::default())
+                // What takes the focus comes to rest clear of the bars and their paper.
+                .scroll_margin(covered)
                 .on_scroll_offset(move |at| {
-                    let (top, height) = thumb_span(at, THUMB);
+                    let (top, height) = thumb_span(at, [bars.top + THUMB, bars.bottom + THUMB]);
                     let width = at.viewport[0];
                     let right = (width + width.min(column)) / 2.0;
                     moved.snap([right - 2.0 * THUMB, top, THUMB, height]);
@@ -979,8 +1053,14 @@ pub fn modal<S: 'static>(
 
 /// Whether a drawn element is at rest with about a line's height of it in view.
 pub(crate) fn in_view(e: &ElementInfo) -> bool {
+    in_view_between(e, [f32::MIN, f32::MAX])
+}
+
+/// [`in_view`], counting only what lies between the heights `top` and `bottom` of the window.
+pub(crate) fn in_view_between(e: &ElementInfo, [top, bottom]: [f32; 2]) -> bool {
     const LINE: f32 = 13.0;
-    let ([_, _, _, height], [_, _, wide, tall]) = (e.rect, e.visible);
+    let ([_, _, _, height], [_, y, wide, tall]) = (e.rect, e.visible);
+    let tall = (y + tall).min(bottom) - y.max(top);
     !(e.exiting || e.moving || e.scrolling) && wide > 0.0 && tall > 0.0 && tall >= height.min(LINE)
 }
 
@@ -1200,7 +1280,7 @@ fn composer_text(editor: El, room: f32, p: &Palette) -> El {
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |at| {
             let left = at.viewport[0] + 1.0;
-            let (top, height) = thumb_span(at, INSET);
+            let (top, height) = thumb_span(at, [INSET, INSET]);
             let length = if height > 0.0 {
                 at.viewport[1] - 2.0 * INSET
             } else {

@@ -1,6 +1,6 @@
 //! Sessions home, Manage sessions, the SSH host profile editor and Settings.
 
-use super::{Insets, catalog_status, floating, pinned_back, scene};
+use super::{Bars, Insets, catalog_status, floating, pinned_back, scene};
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
 use crate::icons;
@@ -8,8 +8,8 @@ use crate::model::{Conn, Load, Page, ProfileFields, Remote, Summary};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
-    form_field, form_heading, glass_button, host_label, mono, page_header, panel, pill, sans,
-    scroll_view, section_title, spinner, switch, toggle,
+    form_field, form_heading, glass_button, host_label, mono, page_header, page_scroll, panel,
+    pill, sans, section_title, spinner, switch, toggle,
 };
 use bkpr_foreground_transport::SessionEntry;
 use rune::{El, col, row, text};
@@ -700,7 +700,7 @@ fn key_panel(s: &AppState, p: &Palette) -> El {
 }
 
 /// The SSH host profile editor.
-pub fn profile(s: &AppState, p: &Palette) -> El {
+pub fn profile(s: &AppState, p: &Palette, insets: Insets) -> El {
     let editor = &s.model.editor;
     let editing = editor.editing.is_some();
     let ready = !editor.saving && s.model.modal.is_none();
@@ -848,7 +848,19 @@ pub fn profile(s: &AppState, p: &Palette) -> El {
                     .child(heading),
             ),
         )
-        .child(scroll_view("profile", super::COLUMN, col().padding(14.0).child(form), p).grow(1.0))
+        .child(page_scroll(
+            "profile",
+            super::COLUMN,
+            col().padding(14.0).child(form),
+            // The heading is between it and the status bar.
+            Bars {
+                top: 0.0,
+                ..insets.bars
+            },
+            p.backdrop,
+            p,
+            |viewport| viewport,
+        ))
         .child(pinned_back(
             "Back to manage sessions",
             super::COLUMN,

@@ -636,7 +636,7 @@ fn view_page(s: &AppState, page: Page, p: &Palette, insets: views::Insets, scale
     let content = match page {
         Page::Home => views::catalog::home(s, p, insets),
         Page::Manage => views::catalog::manage(s, p, insets),
-        Page::Profile => views::catalog::profile(s, p),
+        Page::Profile => views::catalog::profile(s, p, insets),
         Page::Settings => views::settings::settings(s, p, insets),
         Page::Workspaces => views::workspaces::workspaces(s, p, insets),
         Page::Pane => views::pane::pane(s, p, insets, CellMetrics::new(scale)),
@@ -658,11 +658,9 @@ fn page_paper(page: Page, p: &Palette) -> rune::Color {
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.press_on_return();
     let p = Palette::with(cx.system_dark(), s.model.appearance);
-    let [top, right, bottom, left] = cx.safe_area();
-    let bottom = bottom.max(cx.keyboard_inset());
     s.gesture.present(cx.is_reduced_motion());
     s.jump_hold.present();
-    let insets = views::Insets::new([top, right, bottom, left], cx.window_size());
+    let insets = views::Insets::new(cx.safe_area(), cx.keyboard_inset(), cx.window_size());
     // Each page is a card over the one it came from: a deeper page grows in
     // over its parent, and Back recedes it to reveal the parent underneath. Deeper pages paint
     // above shallower ones, including while one of them is leaving.

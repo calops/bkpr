@@ -5,8 +5,8 @@ pub mod post;
 pub(crate) mod table;
 pub mod viewer;
 
-use super::Insets;
 use super::pane::breadcrumb;
+use super::{Bars, Insets};
 use crate::app::AppState;
 use crate::back::BackLayer;
 use crate::chat::{Chat, Scroll, Status};
@@ -20,6 +20,7 @@ use crate::ui::{
     Blur, CHIPS_GAP, COMPOSER_RADIUS, COMPOSER_RIM, ComposerText, GlassLayer, action_surface,
     announced, back_button, body, caps, composer_action, composer_chips, composer_editor,
     composer_face, draft_chip, glass, glass_control, glass_tinted, in_view, sans, spinner,
+    under_bars,
 };
 use bkpr_foreground_transport::ChannelEntry;
 use bkpr_mobile_core::chat_images::{Cancellation, Key as ImageKey};
@@ -150,7 +151,11 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets) -> El {
     let mut page = col()
         .w_full()
         .h_full()
-        .child(transcript(s, chat, p, insets))
+        .child(under_bars(
+            transcript(s, chat, p, insets),
+            insets.bars,
+            p.card_face,
+        ))
         .children(plates)
         .children(faces.next());
     // The status pill sizes itself, so it keeps its own blur. It paints over the rail's shadow,
@@ -209,18 +214,20 @@ fn close_channels(s: &mut AppState) {
 
 // ---- transcript -------------------------------------------------------------------------------
 
+/// The posts, laid out for a viewport that reaches under the system bars.
 fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
+    let bars = insets.bars;
     let width = insets.width - 2.0 * post::GUTTER;
     let mut content = col()
         .key("transcript-content")
         .w_full()
         .px(post::GUTTER)
-        .pt(HEADER + post::GUTTER)
-        .pb(footer_top(s, insets) + FOOTER_GAP)
+        .pt(bars.top + HEADER + post::GUTTER)
+        .pb(bars.bottom + footer_top(s, insets) + FOOTER_GAP)
         .gap(19.0)
         .children(chat.rows().map(|row| post::post(s, chat, row, width, p)));
     if chat.reader.history.older.is_some() {
-        content = content.min_h(insets.height + OLDER_TRAVEL);
+        content = content.min_h(bars.top + insets.height + bars.bottom + OLDER_TRAVEL);
     }
     if let Some(empty) = chat.empty() {
         content = content.child(body(empty, 14.0, p.muted));
@@ -233,16 +240,18 @@ fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
         .keyboard_focus_only()
         .tab_index(-1)
         .no_focus_ring()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .scroll(ScrollSpec::stick_bottom())
         .scroll_anchor()
-        .scroll_margin(HEADER.max(footer_top(s, insets)) + FOOTER_MARGIN)
-        .on_scroll_offset_state(scrolled)
+        .scroll_margin((bars.top + HEADER).max(bars.bottom + footer_top(s, insets)) + FOOTER_MARGIN)
+        .on_scroll_offset_state(move |s: &mut AppState, at: ScrollPos, tx: &mut Tx| {
+            scrolled(s, at, bars, tx);
+        })
         .child(content)
 }
 
 /// The transcript moved.
-fn scrolled(s: &mut AppState, at: ScrollPos, tx: &mut Tx) {
+fn scrolled(s: &mut AppState, at: ScrollPos, bars: Bars, tx: &mut Tx) {
+    s.chat_viewport = at.viewport[1] - bars.top - bars.bottom;
     let offered = offers_jump(s);
     let paged = follow(s, at);
     if offers_jump(s) != offered {
@@ -355,7 +364,6 @@ fn offers_jump(s: &AppState) -> bool {
 /// Remember where the transcript is, and read the next page at either end. Returns whether it
 /// asked for one.
 fn follow(s: &mut AppState, at: ScrollPos) -> bool {
-    s.chat_viewport = at.viewport[1];
     let Some(chat) = &mut s.model.chat else {
         return false;
     };
