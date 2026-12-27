@@ -84,6 +84,60 @@ fn resume_watching_is_centred() {
     assert!((middle - PHONE.0 / 2.0).abs() < 1.0, "centred on {middle}");
 }
 
+#[test]
+fn a_refused_key_stops_the_keyboard_until_continue_is_pressed() {
+    let mut stepper = scene("pane", PHONE, true, glass(true));
+    record(&mut stepper);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.model.hardware_keyboard = true;
+        let pane = s.model.pane.as_mut().expect("pane");
+        (pane.input, pane.pending) = (InputState::Enabled, 0);
+    });
+    settle(&mut stepper);
+    let sent = |stepper: &Stepper| {
+        let log = recorded(stepper).iter();
+        let keys = log.filter(|line| line.starts_with("send ") || *line == "enable input");
+        keys.cloned().collect::<Vec<_>>()
+    };
+    press_key(&mut stepper, rune::Key::Text("a".into()));
+    press_key(&mut stepper, rune::Key::Text("b".into()));
+    assert_eq!(sent(&stepper), ["send text"; 2]);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        let full = PaneInputSubmitError::Full;
+        s.handle(Event::InputRefused(watch(s), full, None));
+    });
+    settle(&mut stepper);
+    let InputState::Refused(refusal) = stepper.state().model.pane.as_ref().expect("pane").input
+    else {
+        panic!("input was not refused");
+    };
+    let button = format!("continue-input-{refusal}");
+    let ready = |stepper: &Stepper| !keyed(&elements(stepper), &button).disabled;
+    assert!(!ready(&stepper), "a key is still on its way");
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.handle(Event::Input(watch(s), PaneInputOutcome::Accepted, None));
+    });
+    settle(&mut stepper);
+    assert!(ready(&stepper));
+    // No key presses Continue, and Escape does not leave the pane.
+    let space = rune::Key::Text(" ".into());
+    for key in [rune::Key::Tab, rune::Key::Enter, space, rune::Key::Escape] {
+        press_key(&mut stepper, key);
+    }
+    assert_eq!(sent(&stepper), ["send text"; 2]);
+    assert_eq!(stepper.state().model.page, Page::Pane);
+
+    tap(&mut stepper, &button);
+    settle(&mut stepper);
+    assert_eq!(sent(&stepper), ["send text", "send text", "enable input"]);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.handle(Event::Input(watch(s), PaneInputOutcome::Enabled, None));
+    });
+    settle(&mut stepper);
+    press_key(&mut stepper, rune::Key::Enter);
+    assert_eq!(sent(&stepper).last().unwrap(), "send key Enter");
+}
+
 /// The label of the line kept beside the editor, whose two actions fit the page.
 fn kept(stepper: &Stepper) -> Option<String> {
     let elements = elements(stepper);

@@ -538,7 +538,7 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
                 .is_some_and(|pane| pane.input == InputState::Enabled)
         },
         |s| match s.model.pane.as_ref().map(|pane| pane.input) {
-            Some(InputState::Blocked) => Some("input blocked".into()),
+            Some(InputState::Blocked | InputState::Refused(_)) => Some("input blocked".into()),
             _ => pane_failure(s),
         },
     )?;
