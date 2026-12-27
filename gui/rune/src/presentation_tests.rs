@@ -4234,7 +4234,9 @@ const HOLDS: [&[f32]; 4] = [&[0.4, 0.2, 0.05, 0.0], &[0.4], &[0.75], &[0.0]];
 fn framed_scene(name: &str, on: bool) -> Stepper {
     let mut stepper = scene(name, PHONE, false, glass(on));
     if on {
-        stepper.runtime_mut().set_safe_area([40.0, 0.0, 24.0, 0.0]);
+        stepper
+            .runtime_mut()
+            .set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
     }
     stepper.step_frames(30).expect("settled");
     stepper
@@ -4307,7 +4309,7 @@ fn pages_scroll_under_the_system_bars() {
 }
 
 /// The red, green and blue of a colour for the device.
-fn levels(color: u32) -> [u8; 3] {
+fn device_rgb(color: u32) -> [u8; 3] {
     let [_, r, g, b] = color.to_be_bytes();
     [r, g, b]
 }
@@ -4346,7 +4348,7 @@ fn the_device_papers_the_bars_a_page_scrolls_under() {
                 };
                 let paper = papers[edge];
                 assert_eq!(
-                    (paper.bar, levels(paper.color)),
+                    (paper.bar, device_rgb(paper.color)),
                     (bar, page),
                     "{name}: {}",
                     BAR_FADES[edge]
@@ -4365,12 +4367,12 @@ fn the_device_papers_the_bars_as_a_dialog_dims_them() {
         (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
         stepper.step_frames(60).expect("shown");
         let frame = stepper.read_rgba_buffer().expect("frame");
-        // Beside the page and above the dialog, where shadows hardly reach.
-        let at = 4 * (PHONE.0 as usize * 150 + 2);
+        // In the page's margin, half way down.
+        let at = 4 * (PHONE.0 as usize * (PHONE.1 as usize / 2) + 4);
         for paper in stepper.state().bar_papers.get() {
-            for (paper, page) in levels(paper.color).into_iter().zip(&frame.bytes[at..]) {
+            for (paper, page) in device_rgb(paper.color).into_iter().zip(&frame.bytes[at..]) {
                 assert!(
-                    paper.abs_diff(*page) <= 2,
+                    paper.abs_diff(*page) <= 1,
                     "{name}, glass {on}: {paper}, not {page}"
                 );
             }
