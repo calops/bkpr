@@ -4,6 +4,12 @@
 
 Use the workspace revision to create a window and the window revision to split or change an existing window. All four `spec.size` fields are required for new terminals. Launch managed agents with `argv: ["bkpr","run",HARNESS,...]`; process creation, conversation binding, receiver readiness and OSC status are distinct. Never replay an uncertain mutation or input. Inspect the actual state instead. `terminal_input` requires explicit user authority, never inserts Enter implicitly, and isn't for peer delivery or wake recovery.
 
+## Launch an agent for a branch
+
+1. Choose or create the worktree first. In `window.create` or `pane.create`, set the agent's `spec.cwd` to the absolute worktree path on the owning host.
+2. Once the agent is bound, call `discover_agents` with its `pane_id` and `detail: true`. Check `project.repository.root` and `project.repository.branch`. Once a PR exists, check `project.ci.change_request` against the intended repository and PR number.
+3. If the pane still points elsewhere, launch in the right checkout rather than relying on `git -C` or a subshell. Missing or stale CI data doesn't confirm tracking. Check the PR directly if needed, especially after CI finishes and automatic refresh stops.
+
 ## Show something beside the workspace chat
 
 Use the place the user named if there is one. Otherwise, `whoami.workspace_chat` provides `pane_id`, `window_id`, `window_revision`, `displayed` and `alone` (or is null when Chat is closed). If Chat is displayed and alone, split next to it unless the content clearly needs a full window. In the other cases, open a window in the same workspace. Don't guess Chat from pane titles or positions. `session.inspect` also identifies it as `content: "workspace_chat"`.
