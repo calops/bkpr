@@ -8,9 +8,10 @@ use wasm_bindgen::prelude::*;
 
 slint::include_modules!();
 mod chat_markdown;
-mod links;
-pub use chat_markdown::{AttachmentCaption, chat_markdown, chat_markdown_with_attachments};
-pub use links::external_link_url;
+pub use bkpr_mobile_core::links::external_link_url;
+pub use chat_markdown::{
+    AttachmentCaption, Styled, chat_blocks, chat_markdown, chat_markdown_with_attachments,
+};
 mod usage;
 pub use usage::{UsageProjection, usage_projection};
 mod recording;

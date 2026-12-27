@@ -1,0 +1,228 @@
+package dev.bkpr.android;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.view.Window;
+import android.widget.Toast;
+
+/**
+ * Android services the native client reaches through its Activity: notification permission,
+ * attachments, download folder, links and clipboard. It extends no Activity, so either front
+ * end's host class can own one. The owner forwards its lifecycle and results.
+ */
+final class ActivityBridge {
+    private static final int NOTIFICATION_PERMISSION = 31;
+    private static final int CHOOSE_DOWNLOAD_FOLDER = 32;
+
+    private final Activity activity;
+    private volatile boolean resumed;
+    private final java.util.List<Runnable> notificationPermissionCallbacks = new java.util.ArrayList<>();
+    private final AttachmentDownloads downloads;
+    private final AttachmentPicker attachments;
+
+    ActivityBridge(Activity activity) {
+        this.activity = activity;
+        downloads = new AttachmentDownloads(activity, this);
+        attachments = new AttachmentPicker(activity, this);
+    }
+
+    /** Let the app's own background show behind transparent system bars. */
+    static void clearSystemBarScrims(Window window) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.setStatusBarContrastEnforced(false);
+            window.setNavigationBarContrastEnforced(false);
+        }
+    }
+
+    void setResumed(boolean value) {
+        resumed = value;
+    }
+
+    void close() {
+        attachments.close();
+        downloads.close();
+    }
+
+    private Context context() {
+        return activity.getApplicationContext();
+    }
+
+    private boolean interactive() {
+        return resumed && activity.hasWindowFocus() && !activity.isDestroyed();
+    }
+
+    void openDistributorListing() {
+        activity.runOnUiThread(() -> {
+            Uri listing = Uri.parse("https://play.google.com/store/apps/details?id=io.heckel.ntfy");
+            try {
+                activity.startActivity(new Intent(Intent.ACTION_VIEW, listing));
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                new android.app.AlertDialog.Builder(activity).setTitle("ntfy on Google Play")
+                        .setMessage(listing.toString()).setPositiveButton(android.R.string.ok, null).show();
+            }
+        });
+    }
+
+    void requestNotificationPermission(Runnable changed) {
+        activity.runOnUiThread(() -> {
+            if (!interactive()) {
+                changed.run();
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                boolean prompt = notificationPermissionCallbacks.isEmpty();
+                notificationPermissionCallbacks.add(changed);
+                if (prompt) {
+                    try {
+                        activity.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                                NOTIFICATION_PERMISSION);
+                    } catch (RuntimeException unavailable) {
+                        Runnable[] pending = notificationPermissionCallbacks.toArray(new Runnable[0]);
+                        notificationPermissionCallbacks.clear();
+                        for (Runnable callback : pending) {
+                            callback.run();
+                        }
+                    }
+                }
+            } else {
+                changed.run();
+            }
+        });
+    }
+
+    /** Forward the owning Activity's permission result. */
+    void onRequestPermissionsResult(int code) {
+        if (code == NOTIFICATION_PERMISSION && !notificationPermissionCallbacks.isEmpty()) {
+            Runnable[] pending = notificationPermissionCallbacks.toArray(new Runnable[0]);
+            notificationPermissionCallbacks.clear();
+            for (Runnable changed : pending) {
+                changed.run();
+            }
+        }
+    }
+
+    private boolean exportAttachment(int fd, String name, String mime, long transfer) {
+        return downloads.save(fd, name, mime, transfer);
+    }
+
+    private void attachmentTransferStarted(long transfer, String name) {
+        downloads.started(transfer, name);
+    }
+
+    private void attachmentTransferProgress(long transfer, long copied, long total) {
+        downloads.progress(transfer, copied, total);
+    }
+
+    private void attachmentTransferEnded(long transfer) {
+        downloads.ended(transfer);
+    }
+
+    private void initializeDownloads(long owner) {
+        downloads.initialize(owner);
+    }
+
+    private void launchAttachmentPicker(long owner, long request) {
+        activity.runOnUiThread(() -> {
+            if (!attachmentPickerActive(owner, request)) return;
+            if (!interactive()) {
+                attachmentPicked(owner, request, "", "", "", "Document picker is not available while backgrounded.");
+                return;
+            }
+            attachments.launch(owner, request);
+        });
+    }
+
+    private void cancelAttachmentPicker(long owner, long request) {
+        activity.runOnUiThread(() -> attachments.retire(owner, request));
+    }
+
+    native boolean attachmentPickerActive(long owner, long request);
+
+    /** Deliver one picker result; an empty path without an error is a cancellation. */
+    native void attachmentPicked(long owner, long request, String path, String name, String mime, String error);
+
+    private void openExternalLink(String url) {
+        activity.runOnUiThread(() -> {
+            String target = ExternalLinkPolicy.externalLink(url);
+            if (target == null) {
+                notice("Unsupported link.");
+                return;
+            }
+            if (!interactive()) {
+                notice("Links can only be opened while Bkpr is active.");
+                return;
+            }
+            Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(target))
+                    .addCategory(Intent.CATEGORY_BROWSABLE);
+            try {
+                activity.startActivity(open);
+            } catch (android.content.ActivityNotFoundException unavailable) {
+                notice("No browser can open this link.");
+            } catch (RuntimeException unavailable) {
+                notice("Could not open this link.");
+            }
+        });
+    }
+
+    private void configureDownloads(boolean useDefault) {
+        activity.runOnUiThread(() -> {
+            if (!interactive()) {
+                return;
+            }
+            if (useDefault) {
+                downloads.reset();
+            } else {
+                try {
+                    activity.startActivityForResult(AttachmentDownloads.folderPicker(), CHOOSE_DOWNLOAD_FOLDER);
+                } catch (RuntimeException e) {
+                    notice("No folder picker is available.");
+                }
+            }
+        });
+    }
+
+    native void downloadFolderChanged(long owner, String label);
+
+    /** Forward the owning Activity's results. Returns whether the request was this bridge's own. */
+    boolean onActivityResult(int request, int result, Intent data) {
+        if (attachments.onActivityResult(request, result, data)) return true;
+        if (request == CHOOSE_DOWNLOAD_FOLDER) {
+            if (result == Activity.RESULT_OK && data != null) {
+                downloads.choose(data);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void notice(String text) {
+        activity.runOnUiThread(() -> {
+            if (!activity.isDestroyed()) {
+                Toast.makeText(activity, text, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private android.content.ClipData clipboardSnapshot() {
+        return interactive() ? ClipboardBridge.snapshot(activity) : null;
+    }
+
+    private String[] clipboardFormats(android.content.ClipData clip) throws java.nio.charset.CharacterCodingException {
+        return ClipboardBridge.formats(clip);
+    }
+
+    private byte[] clipboardRepresentation(android.content.ClipData clip, boolean html, int maximum)
+            throws java.nio.charset.CharacterCodingException {
+        return ClipboardBridge.representation(clip, html, maximum);
+    }
+
+    private void clipboardReplace(String plain, String html, String[] formats) {
+        if (!interactive()) {
+            throw new IllegalStateException("Clipboard is not available while backgrounded.");
+        }
+        ClipboardBridge.replace(activity, plain, html, formats);
+    }
+}

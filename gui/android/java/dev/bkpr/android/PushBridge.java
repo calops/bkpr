@@ -63,20 +63,8 @@ final class PushBridge {
     private static native void dispatchChange();
     private static void changed() { if (changesBound) dispatchChange(); }
 
-    static void requestPermission(BkprActivity activity) {
-        activity.requestNotificationPermission(PushBridge::changed);
-    }
-
-    static void openDistributorListing(BkprActivity activity) {
-        activity.runOnUiThread(() -> {
-            Uri listing = Uri.parse("https://play.google.com/store/apps/details?id=io.heckel.ntfy");
-            try {
-                activity.startActivity(new Intent(Intent.ACTION_VIEW, listing));
-            } catch (android.content.ActivityNotFoundException unavailable) {
-                new android.app.AlertDialog.Builder(activity).setTitle("ntfy on Google Play")
-                        .setMessage(listing.toString()).setPositiveButton(android.R.string.ok, null).show();
-            }
-        });
+    static void requestPermission(ActivityBridge bridge) {
+        bridge.requestNotificationPermission(PushBridge::changed);
     }
 
     static boolean notificationsAllowed(Context context) {

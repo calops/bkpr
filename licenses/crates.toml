@@ -10,6 +10,7 @@
 
 "blake2b_simd-1.0.5".MIT = ["texts/blake2_simd-LICENSE"]
 "chrono-0.4.45".MIT = ["crate:LICENSE.txt"]
+"chrono-0.4.46".MIT = ["crate:LICENSE.txt"]
 "const-field-offset-0.2.1".MIT = ["texts/slint-helpers-COPYRIGHT"]
 "const-field-offset-macro-0.2.1".MIT = ["texts/slint-helpers-COPYRIGHT"]
 "delegate-0.13.5".MIT = ["texts/delegate-LICENSE-MIT"]

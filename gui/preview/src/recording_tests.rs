@@ -1,5 +1,6 @@
 use super::super::{INITIAL, Reduced, Replay, Scene};
 use super::*;
+use bkpr_mobile_core::terminal_images::{ACTIVE_TEXTURES, RECENT_TEXTURES, image_key};
 use bkpr_protocol::scene_wire::{self, DecodedScene};
 use std::sync::Arc;
 
@@ -105,7 +106,7 @@ fn inactive_generations_are_reused_then_evicted_without_affecting_active_draws()
             .all(|layer| layer.draws.row_count() == 0)
     );
     frame.placements.push(placement.clone());
-    assert!(!images.missing_resources(&frame));
+    assert!(!images.textures.missing(&frame));
     assert_eq!(images.update_draws(&frame), 0);
 
     for generation in 1..=RECENT_TEXTURES as u64 + 1 {
@@ -120,10 +121,27 @@ fn inactive_generations_are_reused_then_evicted_without_affecting_active_draws()
         frame.images.clear();
     }
     assert_eq!(images.textures.len(), RECENT_TEXTURES + 1);
-    assert!(!images.textures.contains_key(&key));
-    assert!(images.textures.contains_key(&image_key(&placement)));
+    assert!(!images.textures.contains(&key));
+    assert!(images.textures.contains(&image_key(&placement)));
     frame.placements[0].generation = key.generation;
-    assert!(images.missing_resources(&frame));
+    assert!(images.textures.missing(&frame));
+}
+
+#[test]
+fn recent_rgb_textures_count_their_three_stored_bytes() {
+    let mut frame = initial_frame();
+    let side = 4500;
+    let image = Arc::make_mut(&mut frame.images[0]);
+    (image.width, image.height, image.format) = (side, side, PixelFormat::Rgb);
+    image.pixels = vec![0; side as usize * side as usize * 3];
+    image.source = None;
+    let mut images = Images::default();
+    images.update_draws(&frame);
+    let key = image_key(&frame.placements[0]);
+    // About 58 MiB as RGB, but over the 64 MiB kept for recent images if counted as RGBA.
+    frame.placements.clear();
+    images.update_draws(&frame);
+    assert!(images.textures.contains(&key));
 }
 
 fn initial_frame() -> Frame {

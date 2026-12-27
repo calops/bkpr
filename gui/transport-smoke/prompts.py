@@ -157,14 +157,12 @@ def main():
                                        observe_only=True, absent=("This replaces",))
             window.command("xdotool", "mousemove", "--window", identifier, *fresh["tap"], "mouseup", "1",
                            deadline=time.monotonic() + 10)
-            host.emit("coordinator-status")
-            held = json.loads(host.fifo.with_name(host.fifo.name + ".role.json").read_text())
+            held = host.role("coordinator-status")
             require(held["grant"] is None and held["request"]["state"] == "pending",
                     "A held press approved a replacement prompt")
             proof["held_stale_press"] = held
             window.click_label(ui, identifier, "Deny", "role-deny", time.monotonic() + 20)
-            host.emit("coordinator-status")
-            denied = json.loads(host.fifo.with_name(host.fifo.name + ".role.json").read_text())
+            denied = host.role("coordinator-status")
             require(denied["grant"] is None and denied["request"]["state"] == "denied", "Backend did not deny the request")
             proof["denied"] = denied
             proof["window"] = opened

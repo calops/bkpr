@@ -34,7 +34,8 @@ Nix. The installer is unsigned and may require Gatekeeper approval. Once
 installed, run `bkpr` in a new terminal.
 
 The Android app is an early ARM64 build for sideloading: download
-`bkpr-mobile-phone-test-arm64-v8a-<tag>.apk` from the same page.
+`bkpr-mobile-phone-test-arm64-v8a-<tag>.apk` from the same page. Releases up to
+v0.23.0 were made with Slint; later ones use Rune.
 
 <a href="https://slint.dev/"><img src="https://raw.githubusercontent.com/slint-ui/slint/v1.19.1/logo/MadeWithSlint-logo-whitebg.png" alt="Made with Slint" width="160"></a>
 

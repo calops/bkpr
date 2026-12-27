@@ -1,0 +1,1587 @@
+//! One workspace's chat: the shared reader, drafts and image store of `bkpr_mobile_core`, and
+//! the transport commands their transitions need.
+//!
+//! What to read, retain, retry or refuse is decided by the shared state the Slint app uses too;
+//! this module only turns it into [`Command`]s and takes their [`Event`]s back.
+
+use crate::markdown::Rich;
+use crate::model::{ChannelRef, Command, Event, Fault, FaultKind, Occurrence, UploadSource};
+use bkpr_foreground_transport::{
+    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelUpdate, HistoryBound, PostOutcome,
+    SessionInfo,
+};
+use bkpr_mobile_core::chat_draft::{Composer, Draft, Phase, Selection, Target, UploadCompletion};
+use bkpr_mobile_core::chat_history::{LiveChange, Post, PostAttachment};
+use bkpr_mobile_core::chat_images::{
+    Cancellation, ImageState, Key, LoadError, StartRequest, Store, source_limit_status,
+};
+use bkpr_mobile_core::chat_reader::{
+    self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, WatchState,
+};
+use rune::{FileHandle, Pixels, TextEdit};
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Instant;
+
+/// One projected post.
+pub type Row = Post<Rich>;
+/// Channels, history, live delivery and images of one workspace.
+pub type Reader = chat_reader::Reader<Vec<Row>, Position, Store<Pixels>>;
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Where the reader is in the transcript.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    /// Points scrolled from the first post.
+    pub offset: f32,
+    /// At the latest post, and staying there as posts arrive.
+    pub follows: bool,
+}
+
+impl Default for Position {
+    fn default() -> Self {
+        Self {
+            offset: 0.0,
+            follows: true,
+        }
+    }
+}
+
+/// A transcript movement the view performs once.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scroll {
+    /// Show the latest post.
+    Latest,
+    /// Show this position again.
+    To(f32),
+    /// Bring the element with this key into view.
+    Reveal(String),
+}
+
+/// The attachment card whose lower part is open.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Card {
+    /// Message ID.
+    pub post: String,
+    /// Attachment ID.
+    pub attachment: String,
+    /// What it shows.
+    pub shows: CardContent,
+}
+
+/// What an open attachment card shows below its details.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CardContent {
+    /// The image itself, from the image store.
+    Preview,
+    /// A download in progress.
+    Saving,
+    /// Why the download failed.
+    SaveFailed(String),
+}
+
+/// The image open in the full-screen viewer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Viewer {
+    /// Which image.
+    pub key: Key,
+    /// File name.
+    pub title: String,
+    /// The sender's description, or the file name without one.
+    pub fallback: String,
+}
+
+/// What the status pill under the channel rail reports.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Status {
+    /// Reading.
+    Loading(&'static str),
+    /// A failure, and whether it can be retried.
+    Warning(String, bool),
+    /// Not receiving updates.
+    Offline(&'static str),
+    /// The channel accepts no posts from here.
+    ReadOnly,
+}
+
+/// The draft state an attachment pick started from.
+struct Pick {
+    request: i64,
+    /// Closes the picker, or stops it copying, once nothing waits for its answer.
+    _cancel: CancelOnDrop,
+    channel: ChannelId,
+    caret: i32,
+    revision: u64,
+}
+
+struct Upload {
+    request: Occurrence,
+    marker: u64,
+    cancel: CancelOnDrop,
+}
+
+struct PostAttempt {
+    request: Occurrence,
+    cancel: CancelOnDrop,
+}
+
+/// Cancels work when what waits for it goes, whichever way that happens.
+struct CancelOnDrop(Cancellation);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// The download behind a [`CardContent::Saving`] card.
+struct Download {
+    request: Occurrence,
+    /// Stops what has not been handed to the platform yet.
+    _cancel: CancelOnDrop,
+}
+
+/// A history request unlike any other of this process, so a late answer names no read of another
+/// channel or visit.
+fn history_request() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The workspace a chat belongs to.
+#[derive(Clone, Debug)]
+pub struct Place {
+    /// Remote ID.
+    pub remote: String,
+    /// Exact session runtime.
+    pub session: SessionInfo,
+    /// Session name.
+    pub session_name: String,
+    /// Workspace ID.
+    pub workspace_id: String,
+    /// Workspace name.
+    pub workspace_name: String,
+}
+
+/// An edit that a draft refused. What was sent for before a frame showed what it left was meant for
+/// other text.
+struct Refusal {
+    /// Why, until something else takes its place after it was shown.
+    message: Option<String>,
+    /// When a frame first showed the message with the draft.
+    shown: Cell<Option<Instant>>,
+}
+
+/// One workspace's chat, with the drafts of every channel of its remote.
+pub struct Chat {
+    /// Its workspace.
+    pub place: Place,
+    /// This visit to it, from opening its page to leaving it.
+    pub occurrence: Occurrence,
+    /// Connected with a visit-only password: attachments are refused.
+    pub password_visit: bool,
+    /// Channels, history and images.
+    pub reader: Reader,
+    /// Unsent drafts.
+    pub composer: Composer,
+    /// Where the reader is.
+    pub position: Position,
+    /// Movement the view has not performed yet.
+    pub scroll: Option<Scroll>,
+    /// Sequences of the posts whose attachments are listed.
+    pub expanded: BTreeSet<u64>,
+    /// The open attachment card.
+    pub card: Option<Card>,
+    /// The image viewer.
+    pub viewer: Option<Viewer>,
+    /// A notice for the app toast.
+    pub toast: Option<String>,
+    /// Draft text and selection the editor must take over.
+    pub restore: Option<(String, Selection)>,
+    /// The editor's current selection.
+    pub selection: Selection,
+    /// The editor of the selected draft, lent only while a change runs and only if it has focus
+    /// or an unfinished word.
+    pub editor: Option<TextEdit>,
+    /// Authority changed; the model retires the remote.
+    pub authority_lost: bool,
+    notice: Option<String>,
+    /// The last edit the open draft refused.
+    refusal: Option<Refusal>,
+    pick: Option<Pick>,
+    upload: Option<Upload>,
+    /// An upload staged while disconnected, for when the channel is live again.
+    waiting: Option<Command>,
+    post: Option<PostAttempt>,
+    download: Option<Download>,
+    /// Bound and last shown post of the history read in flight, `history_request`.
+    reading: Option<(HistoryBound, u64)>,
+    /// Purpose of the catalog read in flight, and whether it reads the first page.
+    listing: Option<(CatalogLookup, bool)>,
+    catalog_generation: u64,
+    watch_generation: u64,
+    history_request: u64,
+}
+
+impl Chat {
+    /// A chat continuing the remote's `composer`; nothing is read until [`Chat::enter`].
+    pub fn new(place: Place, composer: Composer) -> Self {
+        Self {
+            place,
+            occurrence: Occurrence::fresh(),
+            password_visit: false,
+            reader: Reader::default(),
+            composer,
+            position: Position::default(),
+            scroll: None,
+            expanded: BTreeSet::new(),
+            card: None,
+            viewer: None,
+            toast: None,
+            restore: None,
+            selection: Selection::default(),
+            editor: None,
+            authority_lost: false,
+            notice: None,
+            refusal: None,
+            pick: None,
+            upload: None,
+            waiting: None,
+            post: None,
+            download: None,
+            reading: None,
+            listing: None,
+            catalog_generation: 0,
+            watch_generation: 0,
+            history_request: 0,
+        }
+    }
+
+    // ---- what the view shows ----------------------------------------------------------------
+
+    /// Shown posts, oldest first.
+    pub fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.reader.history.pages.iter().flat_map(|page| &page.rows)
+    }
+
+    /// The selected channel's name, or empty.
+    pub fn channel_name(&self) -> &str {
+        self.reader
+            .selected
+            .as_ref()
+            .map_or("", |channel| channel.name.as_str())
+    }
+
+    /// Whether the watch is caught up; actions on the channel need it.
+    pub fn live(&self) -> bool {
+        matches!(self.reader.watch, WatchState::Current)
+    }
+
+    /// Whether the selected channel accepts posts.
+    pub fn writable(&self) -> bool {
+        self.target().is_some()
+    }
+
+    fn target(&self) -> Option<Target<'_>> {
+        writable_target(&self.place.session, self.reader.selected.as_ref())
+    }
+
+    /// The selected channel's draft.
+    pub fn draft(&self) -> Option<&Draft> {
+        self.composer.draft(self.target()?)
+    }
+
+    /// Whether the draft text may change.
+    pub fn editable(&self) -> bool {
+        self.writable() && self.draft().is_none_or(Draft::editable)
+    }
+
+    /// Whether a draft with content can be sent now.
+    pub fn can_send(&self) -> bool {
+        self.live()
+            && self.editable()
+            && self.composer.sending().is_none()
+            && self.pick.is_none()
+            && !self.draft().is_some_and(Draft::is_uploading)
+    }
+
+    /// Whether a file can be attached now.
+    pub fn can_attach(&self) -> bool {
+        self.live()
+            && !self.password_visit
+            && self.pick.is_none()
+            && self
+                .target()
+                .is_some_and(|target| self.composer.can_upload(target))
+    }
+
+    /// Whether only discarding the draft is left, after an unconfirmed delivery.
+    pub fn can_discard(&self) -> bool {
+        self.draft()
+            .is_some_and(|draft| matches!(draft.phase, Phase::Unknown))
+    }
+
+    /// The line above the composer.
+    pub fn post_status(&self) -> Option<String> {
+        const PASSWORD: &str = "File attachments require a saved SSH key.";
+        let refusal = (self.refusal.as_ref()).and_then(|refusal| refusal.message.as_ref());
+        if let Some(notice) = refusal.or(self.notice.as_ref()) {
+            return Some(notice.clone());
+        }
+        let status = self.draft().map(Draft::status).unwrap_or_default();
+        match (status.is_empty(), self.password_visit) {
+            (true, false) => None,
+            (true, true) => Some(PASSWORD.into()),
+            (false, false) => Some(status),
+            (false, true) => Some(format!("{status} · {PASSWORD}")),
+        }
+    }
+
+    /// What the status pill reports, if anything.
+    pub fn status(&self) -> Option<Status> {
+        let cached = !self.live() && self.reader.history.loaded;
+        if let Some((error, retry)) = self.reader.failure() {
+            Some(Status::Warning(error.to_owned(), retry))
+        } else if self.reader.history_busy() || self.reader.catalog_lookup.pending() {
+            Some(Status::Loading(match self.reading {
+                Some((HistoryBound::Before(_), _)) => "Loading older messages…",
+                Some((HistoryBound::Latest, _)) => "Loading newer messages…",
+                _ if cached => "Resyncing cached messages…",
+                _ => "Loading messages…",
+            }))
+        } else if self.reader.selected.is_none() {
+            None
+        } else if !self.live() {
+            Some(Status::Offline(if cached {
+                "Cached · Updates paused"
+            } else {
+                "Updates paused"
+            }))
+        } else if !self.writable() {
+            Some(Status::ReadOnly)
+        } else {
+            None
+        }
+    }
+
+    /// The sentence shown instead of posts, once it is known that there are none.
+    pub fn empty(&self) -> Option<String> {
+        let reader = &self.reader;
+        let busy = reader.history_busy() || reader.catalog_lookup.pending();
+        if !reader.history.pages.is_empty()
+            || reader.failure().is_some()
+            || (busy && !reader.history.loaded && !self.live())
+        {
+            return None;
+        }
+        Some(match &reader.selected {
+            Some(channel) => format!("No messages in {} yet.", channel.name),
+            None => "No accessible channels in this workspace.".into(),
+        })
+    }
+
+    /// State of an attachment's image.
+    pub fn image(&self, key: &Key) -> ImageState<Pixels> {
+        self.reader.images.state(key)
+    }
+
+    /// An attachment of a shown post.
+    pub fn attachment(&self, post: &str, id: &str) -> Option<&PostAttachment> {
+        self.rows()
+            .find(|row| row.id == post)?
+            .attachments
+            .iter()
+            .find(|attachment| attachment.id == id)
+    }
+
+    fn channel_ref(&self) -> Option<ChannelRef> {
+        Some(ChannelRef {
+            remote: self.place.remote.clone(),
+            session: self.place.session.clone(),
+            channel: self.reader.selected.clone()?,
+        })
+    }
+
+    // ---- entering and leaving ---------------------------------------------------------------
+
+    /// Show the chat: read its channels, or watch the selected one again.
+    pub fn enter(&mut self, generation: u64) -> Vec<Command> {
+        self.restore_text(None);
+        if self.reader.channels.is_none() {
+            return self.list(generation, CatalogLookup::Initial);
+        }
+        if self.reader.selected.is_some() {
+            self.scroll = Some(self.saved_scroll());
+            return self.watch(generation);
+        }
+        if self.reader.target.is_some() {
+            return self.find_target(generation);
+        }
+        self.list(generation, CatalogLookup::Initial)
+    }
+
+    /// Replace the reader, preserving the remote's drafts and their exact pending post receipt.
+    pub(crate) fn reset(&mut self, place: Place) {
+        self.cancel_post();
+        self.composer.cancel_uploading(None, false);
+        let composer = std::mem::take(&mut self.composer);
+        let post = self.post.take();
+        *self = Self {
+            password_visit: self.password_visit,
+            post,
+            ..Self::new(place, composer)
+        };
+    }
+
+    /// Show the message a notification points at.
+    pub fn enter_at(&mut self, generation: u64, target: ChatTarget) -> Vec<Command> {
+        self.reset(self.place.clone());
+        self.reader.target = Some(target);
+        self.enter(generation)
+    }
+
+    /// Leave the chat, keeping channels, posts and drafts for the next visit.
+    pub fn leave(&mut self) {
+        self.finish_word();
+        self.cancel_post();
+        self.cancel_uploads();
+        self.pick = None;
+        self.stop_reading();
+        self.reader.images.retain();
+        self.viewer = None;
+        self.expanded.clear();
+        self.end_refusal_message();
+        self.notice = None;
+        if self.reader.channels.is_some() {
+            self.reader.retain();
+        } else {
+            self.reader = Reader::default();
+        }
+    }
+
+    /// The app went to the background: stop transfers and updates. A picker may stay open.
+    pub fn pause(&mut self) {
+        self.cancel_post();
+        if let Some(upload) = &self.upload {
+            upload.cancel.0.cancel();
+        }
+        self.stop_reading();
+        self.reader.images.pause_loading();
+        if self.reader.watch.active() {
+            self.reader.watch = WatchState::Stopped;
+        }
+        self.reader.cancel_pending_lookups();
+    }
+
+    /// The app came back.
+    pub fn resume(&mut self, generation: u64) -> Vec<Command> {
+        if self.reader.channels.is_none() {
+            self.list(generation, CatalogLookup::Initial)
+        } else if self.reader.selected.is_some() {
+            self.watch(generation)
+        } else if self.reader.target.is_some() {
+            self.find_target(generation)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn stop_reading(&mut self) {
+        self.reading = None;
+        self.listing = None;
+        self.watch_generation = 0;
+        self.history_request = 0;
+        self.catalog_generation = 0;
+        self.close_card();
+    }
+
+    fn saved_scroll(&self) -> Scroll {
+        if self.position.follows {
+            Scroll::Latest
+        } else {
+            Scroll::To(self.position.offset)
+        }
+    }
+
+    // ---- channels ---------------------------------------------------------------------------
+
+    fn list(&mut self, generation: u64, lookup: CatalogLookup) -> Vec<Command> {
+        if self.reader.catalog_lookup.pending() {
+            return Vec::new();
+        }
+        let after = match (lookup, &self.reader.channels) {
+            (CatalogLookup::Initial, _) => None,
+            (_, Some(channels)) => channels.current().next_after.clone(),
+            (_, None) => return Vec::new(),
+        };
+        self.reader.catalog_lookup = LookupState::Pending;
+        self.catalog_generation = generation;
+        self.listing = Some((lookup, after.is_none()));
+        vec![Command::ListChannels {
+            remote: self.place.remote.clone(),
+            generation,
+            session: self.place.session.clone(),
+            workspace: self.place.workspace_id.clone(),
+            after,
+        }]
+    }
+
+    /// Show the next catalog page, or return to the first.
+    pub fn page_channels(&mut self, generation: u64) -> Vec<Command> {
+        self.list(generation, CatalogLookup::Page)
+    }
+
+    fn find_target(&mut self, generation: u64) -> Vec<Command> {
+        if self.reader.catalog_lookup.pending() {
+            return Vec::new();
+        }
+        let Some(target) = &self.reader.target else {
+            return Vec::new();
+        };
+        let Some(channels) = &self.reader.channels else {
+            return self.list(generation, CatalogLookup::Initial);
+        };
+        let Some(after) = channels.current().next_after.clone() else {
+            self.reader.target_channel_gone();
+            return Vec::new();
+        };
+        let command = Command::FindChannel {
+            remote: self.place.remote.clone(),
+            generation,
+            session: self.place.session.clone(),
+            workspace: self.place.workspace_id.clone(),
+            channel: ChannelId(target.channel_id.clone()),
+            after,
+        };
+        self.reader.catalog_lookup = LookupState::Pending;
+        self.catalog_generation = generation;
+        vec![command]
+    }
+
+    /// Switch to a listed channel the user chose.
+    pub fn choose(&mut self, generation: u64, id: &str) -> Vec<Command> {
+        if self
+            .reader
+            .target
+            .as_ref()
+            .is_some_and(|target| target.channel_id != id)
+        {
+            self.reader.target = None;
+            self.reader.catalog_lookup = LookupState::Idle;
+        }
+        self.open(generation, id)
+    }
+
+    /// Whether opening `id` selects another channel: it is listed and not the selected one.
+    fn switches_to(&self, id: &str) -> bool {
+        let (selected, channels) = (&self.reader.selected, &self.reader.channels);
+        (selected.as_ref()).is_none_or(|channel| channel.id.as_ref() != id)
+            && (channels.as_ref()).is_some_and(|channels| channels.find(id).is_some())
+    }
+
+    fn open(&mut self, generation: u64, id: &str) -> Vec<Command> {
+        if self.switches_to(id) {
+            self.finish_word();
+            self.refusal = None;
+        }
+        let Some(restored) = self.reader.open(id, self.position) else {
+            return self.advance_target();
+        };
+        self.cancel_uploads();
+        self.pick = None;
+        self.stop_reading();
+        self.viewer = None;
+        self.expanded.clear();
+        self.dismiss();
+        self.reader.images.clear();
+        self.position = restored.unwrap_or_default();
+        self.scroll = Some(self.saved_scroll());
+        self.restore_text(None);
+        self.watch(generation)
+    }
+
+    fn watch(&mut self, generation: u64) -> Vec<Command> {
+        let Some(at) = self.channel_ref() else {
+            return Vec::new();
+        };
+        self.reader.watch = WatchState::Opening;
+        self.watch_generation = generation;
+        vec![Command::WatchChannel { at, generation }]
+    }
+
+    /// The watch of the open channel, or zero while there is none. Every watch has its own.
+    pub fn watching(&self) -> u64 {
+        self.watch_generation
+    }
+
+    /// The history read in flight, or zero while there is none.
+    #[cfg(test)]
+    pub(crate) fn history_reading(&self) -> u64 {
+        if self.reading.is_some() {
+            self.history_request
+        } else {
+            0
+        }
+    }
+
+    /// The post whose receipt is awaited.
+    #[cfg(test)]
+    pub(crate) fn posting(&self) -> Option<Occurrence> {
+        self.post.as_ref().map(|post| post.request)
+    }
+
+    /// Repeat what failed first: the watch, then history, then the catalog.
+    pub fn retry(&mut self, generation: u64) -> Vec<Command> {
+        match self.reader.retry().map(|(retry, _)| retry) {
+            Some(Retry::Watch) => self.watch(generation),
+            Some(Retry::Catalog(CatalogLookup::Target)) => self.find_target(generation),
+            Some(Retry::Catalog(lookup)) => self.list(generation, lookup),
+            Some(Retry::History(bound)) => self.read(bound),
+            None => Vec::new(),
+        }
+    }
+
+    // ---- history ----------------------------------------------------------------------------
+
+    fn may_page(&self) -> bool {
+        self.live() && matches!(self.reader.history_lookup, LookupState::Idle)
+    }
+
+    /// Whether older posts can be read now.
+    pub fn may_load_older(&self) -> bool {
+        self.may_page() && self.reader.history.older.is_some()
+    }
+
+    /// Whether the latest posts can be read now, past a gap after the shown ones.
+    pub fn may_load_newer(&self) -> bool {
+        self.may_page() && self.reader.history.newer
+    }
+
+    /// Read the page before the oldest shown post.
+    pub fn load_older(&mut self) -> Vec<Command> {
+        self.page(-1)
+    }
+
+    /// Follow the latest post, reading it first when the shown posts end before it.
+    pub fn load_latest(&mut self) -> Vec<Command> {
+        self.position.follows = true;
+        self.scroll = Some(Scroll::Latest);
+        self.page(1)
+    }
+
+    fn page(&mut self, direction: i32) -> Vec<Command> {
+        if !self.may_page() {
+            return Vec::new();
+        }
+        self.reader
+            .history
+            .bound(direction)
+            .map(|bound| self.read(bound))
+            .unwrap_or_default()
+    }
+
+    fn read(&mut self, bound: HistoryBound) -> Vec<Command> {
+        if !self.reader.may_read(bound) {
+            return Vec::new();
+        }
+        let Some(at) = self.channel_ref() else {
+            return Vec::new();
+        };
+        self.reading = Some((bound, self.reader.history.last()));
+        self.reader.history_lookup = LookupState::Pending;
+        self.history_request = history_request();
+        vec![Command::History {
+            at,
+            generation: self.history_request,
+            bound,
+        }]
+    }
+
+    /// The set of shown pages changed; `keeps` holds the reader where they are.
+    fn window_changed(&mut self, keeps: bool) {
+        if !keeps {
+            self.position.follows = true;
+            self.scroll = Some(Scroll::Latest);
+        }
+        let present: HashSet<String> = self.rows().map(|row| row.id.clone()).collect();
+        let (preview, viewer) = self.reader.images.retain_posts(&present);
+        let gone = (self.card.as_ref()).is_some_and(|card| !present.contains(&card.post));
+        // Scrolling a post out of the window is no reason to give up the file it is saving.
+        if (preview || gone) && !self.saving() {
+            self.close_card();
+        }
+        if viewer {
+            self.viewer = None;
+        }
+    }
+
+    fn advance_target(&mut self) -> Vec<Command> {
+        match self
+            .reader
+            .advance_target(|rows, id| rows.iter().any(|row| row.id == id))
+        {
+            TargetStep::Found(target) => {
+                let sequence = self
+                    .rows()
+                    .find(|row| row.id == target.message_id)
+                    .map(|row| row.sequence);
+                if let Some(sequence) = sequence {
+                    self.position.follows = false;
+                    self.scroll = Some(Scroll::Reveal(post_key(sequence)));
+                }
+                Vec::new()
+            }
+            TargetStep::Read(bound) => self.read(bound),
+            TargetStep::Wait | TargetStep::Gone => Vec::new(),
+        }
+    }
+
+    // ---- drafts -----------------------------------------------------------------------------
+
+    /// Give the editor the selected draft, with the caret at its end or at `selection`.
+    fn restore_text(&mut self, selection: Option<Selection>) {
+        let text = self
+            .target()
+            .and_then(|target| self.composer.text(target))
+            .unwrap_or_default()
+            .to_owned();
+        let end = i32::try_from(text.len()).unwrap_or(i32::MAX);
+        let end = Selection {
+            anchor: end,
+            caret: end,
+        };
+        self.selection = selection.unwrap_or(end);
+        self.restore = Some((text, self.selection));
+    }
+
+    /// Save an unfinished word in the draft it was typed into, and end what the input method had
+    /// marked there. Call it while that draft is still selected and holds its uploads. Returns
+    /// whether the draft has all that was written.
+    fn finish_word(&mut self) -> bool {
+        let Some(editor) = &mut self.editor else {
+            return true;
+        };
+        let finished = editor.finish_composition();
+        editor.clear_composing_region();
+        if finished {
+            let (text, selection) = (editor.text.clone(), editor_selection(editor));
+            return self.edit(text, selection);
+        }
+        true
+    }
+
+    /// Take the editor's text after it changed, leaving the selection at `after`. Returns whether
+    /// the draft accepted it.
+    pub fn edit(&mut self, text: String, after: Selection) -> bool {
+        let before = std::mem::replace(&mut self.selection, after);
+        let Some(target) = writable_target(&self.place.session, self.reader.selected.as_ref())
+        else {
+            self.restore_text(Some(before));
+            return false;
+        };
+        let edited = self.composer.edit_at(target, text.clone(), before, after);
+        let kept = self.composer.text(target).unwrap_or_default() == text;
+        match edited {
+            Ok(removed) => {
+                self.dismiss();
+                if !kept {
+                    self.restore_text(Some(before));
+                }
+                if let Some(id) = removed {
+                    self.cancel_upload(id);
+                }
+                true
+            }
+            Err(message) => {
+                self.notice = None;
+                self.refusal = Some(Refusal {
+                    message: Some(message),
+                    shown: Cell::default(),
+                });
+                self.restore_text(Some(before));
+                false
+            }
+        }
+    }
+
+    /// Remove a staged file and its marker, keeping the caret in place.
+    pub fn remove_file(&mut self, key: &str) {
+        let mut selection = self.selection;
+        let Some(target) = writable_target(&self.place.session, self.reader.selected.as_ref())
+        else {
+            return;
+        };
+        self.composer.request_removal(target, key);
+        if let Some((cancel, _)) = self.composer.apply_removals(target, &mut selection) {
+            self.dismiss();
+            self.restore_text(Some(selection));
+            if let Some(id) = cancel {
+                self.cancel_upload(id);
+            }
+        }
+    }
+
+    /// Discard a draft whose delivery stayed unconfirmed.
+    pub fn discard(&mut self) {
+        if let Some(target) = writable_target(&self.place.session, self.reader.selected.as_ref()) {
+            self.composer.discard_unknown(target);
+            self.refusal = None;
+            self.restore_text(None);
+        }
+    }
+
+    /// Send the draft once, with the word still unfinished in its editor.
+    pub fn send(&mut self) -> Vec<Command> {
+        if !self.can_send() {
+            return Vec::new();
+        }
+        if !self.finish_word() {
+            return Vec::new();
+        }
+        let Some(at) = self.channel_ref() else {
+            return Vec::new();
+        };
+        let Some(post) = self.composer.begin(Target::new(&at.session, &at.channel)) else {
+            return Vec::new();
+        };
+        self.refusal = None;
+        self.dismiss();
+        let request = Occurrence::fresh();
+        let cancel = Cancellation::new();
+        self.post = Some(PostAttempt {
+            request,
+            cancel: CancelOnDrop(cancel.clone()),
+        });
+        vec![Command::Post {
+            at,
+            request,
+            post,
+            cancel,
+        }]
+    }
+
+    /// Whether a send asked for by input that `began` then was meant for text the draft refused.
+    /// Input of no known time is only held until the text it left is on the screen.
+    pub(crate) fn precedes_refusal(&self, began: Option<Instant>) -> bool {
+        self.refusal.as_ref().is_some_and(|refusal| {
+            (refusal.shown.get()).is_none_or(|shown| began.is_some_and(|began| began <= shown))
+        })
+    }
+
+    /// Why the draft refused its last edit, while no frame has shown that with what the edit left.
+    pub(crate) fn unseen_refusal(&self) -> Option<&str> {
+        (self.refusal.as_ref())
+            .filter(|refusal| refusal.shown.get().is_none())
+            .and_then(|refusal| refusal.message.as_deref())
+    }
+
+    /// A frame has just shown the refusal and what the edit left.
+    pub(crate) fn showed_refusal(&self) {
+        if let Some(refusal) = &self.refusal {
+            refusal.shown.set(Some(Instant::now()));
+        }
+    }
+
+    fn cancel_post(&self) {
+        // Only the transport knows if cancellation happened before or after dispatch.
+        if let Some(post) = &self.post {
+            post.cancel.0.cancel();
+        }
+    }
+
+    /// Settle the draft only with the receipt of its own submission.
+    pub fn posted(&mut self, request: Occurrence, outcome: PostOutcome) {
+        if self.post.take_if(|post| post.request == request).is_none() {
+            return;
+        }
+        let Some(sent) = self.composer.sending() else {
+            return;
+        };
+        let selected = self.target() == Some(sent.target());
+        let phase = match outcome {
+            // The live watch alone adds new posts to the timeline.
+            PostOutcome::Accepted(_) => Phase::Accepted,
+            PostOutcome::Rejected(error) => Phase::Rejected(error),
+            PostOutcome::Unknown(_) => Phase::Unknown,
+            PostOutcome::AuthorityChanged(error) => {
+                self.authority_lost = true;
+                Phase::Rejected(error)
+            }
+            PostOutcome::CannotPost(error) => {
+                self.refuse_posts(selected, &error);
+                return;
+            }
+        };
+        let accepted = matches!(phase, Phase::Accepted);
+        self.composer.finish(phase);
+        if selected && accepted {
+            self.dismiss();
+            self.restore_text(None);
+            self.toast = Some("Message sent".into());
+        }
+    }
+
+    /// The channel stopped accepting posts: drop its draft and mark it read-only everywhere.
+    fn refuse_posts(&mut self, selected: bool, error: &str) {
+        let Some(denied) = self.composer.take_sending() else {
+            return;
+        };
+        let session = &self.place.session;
+        let pages = self.reader.channels.iter_mut().flat_map(|channels| {
+            channels
+                .recent
+                .iter_mut()
+                .chain(&mut channels.first.channels)
+                .chain(channels.page.iter_mut().flat_map(|page| &mut page.channels))
+        });
+        for channel in pages.chain(&mut self.reader.selected) {
+            if Target::new(session, channel) == denied.target() {
+                channel.can_post = false;
+            }
+        }
+        if selected {
+            self.restore_text(None);
+            self.refusal = None;
+            self.notify(format!("Not sent: {error}"));
+        }
+    }
+
+    // ---- attaching --------------------------------------------------------------------------
+
+    /// Remember the draft a picked file goes into. Returns the request to open a picker with and
+    /// what ends it early, or `None` if none may open.
+    pub fn begin_pick(&mut self) -> Option<(i64, Cancellation)> {
+        static NEXT: AtomicI64 = AtomicI64::new(1);
+        if !self.can_attach() {
+            return None;
+        }
+        let channel = self.reader.selected.as_ref()?;
+        let request = NEXT.fetch_add(1, Ordering::Relaxed);
+        let cancel = Cancellation::new();
+        self.pick = Some(Pick {
+            request,
+            _cancel: CancelOnDrop(cancel.clone()),
+            channel: channel.id.clone(),
+            caret: self.selection.caret,
+            revision: self.composer.draft_revision(),
+        });
+        Some((request, cancel))
+    }
+
+    /// Take the result of the picker opened for `request`: upload the file into the draft it was
+    /// picked for. The answer to an earlier request is dropped, and its private copy with it.
+    pub fn picked(
+        &mut self,
+        request: i64,
+        picked: Result<Option<UploadSource>, String>,
+    ) -> Vec<Command> {
+        let Some(pick) = self.pick.take_if(|pick| pick.request == request) else {
+            return Vec::new();
+        };
+        let Some(at) = self
+            .channel_ref()
+            .filter(|at| at.channel.id == pick.channel && at.channel.can_post)
+        else {
+            return Vec::new();
+        };
+        let file = match picked {
+            Ok(Some(file)) => file,
+            Ok(None) => return Vec::new(),
+            Err(error) => {
+                self.notify(format!("Attachment picker failed: {error}"));
+                return Vec::new();
+            }
+        };
+        if self.composer.draft_revision() != pick.revision {
+            self.notify("Draft changed while choosing the attachment; choose it again.");
+            return Vec::new();
+        }
+        let name = match file.name() {
+            "" => "attachment".to_owned(),
+            name => name.to_owned(),
+        };
+        let mime = file.mime().unwrap_or("application/octet-stream").to_owned();
+        let target = Target::new(&at.session, &at.channel);
+        match self
+            .composer
+            .begin_upload(target, name.clone(), pick.caret, &mime)
+        {
+            Ok((marker, caret)) => {
+                let request = Occurrence::fresh();
+                let cancel = Cancellation::new();
+                self.upload = Some(Upload {
+                    request,
+                    marker,
+                    cancel: CancelOnDrop(cancel.clone()),
+                });
+                self.dismiss();
+                self.restore_text(Some(Selection {
+                    anchor: caret,
+                    caret,
+                }));
+                self.waiting = Some(Command::Upload {
+                    at,
+                    request,
+                    file,
+                    name,
+                    mime,
+                    cancel,
+                });
+                self.start_waiting()
+            }
+            Err(error) => {
+                self.notify(error);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Start an upload staged while the app was behind the picker, once the channel is live.
+    fn start_waiting(&mut self) -> Vec<Command> {
+        if self.live() {
+            self.waiting.take().into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Apply an upload receipt only to the marker reserved by that request.
+    pub fn uploaded(
+        &mut self,
+        at: &ChannelRef,
+        request: Occurrence,
+        result: Result<AttachmentDescriptor, Fault>,
+    ) {
+        let Some(upload) = self.upload.take_if(|upload| upload.request == request) else {
+            return;
+        };
+        let failure = result.as_ref().err().cloned();
+        let target = Target::new(&at.session, &at.channel);
+        let selected = self.target() == Some(target);
+        let completion = self.composer.finish_upload(
+            target,
+            upload.marker,
+            result.map_err(|fault| fault.message),
+        );
+        if matches!(completion, UploadCompletion::Stale) {
+            return;
+        }
+        if selected && let UploadCompletion::Removed(range) = completion {
+            let mut selection = self.selection;
+            selection.remove(&range);
+            self.restore_text(Some(selection));
+        }
+        if let Some(fault) = failure {
+            if fault.kind == FaultKind::Authority {
+                self.authority_lost = true;
+            } else if selected {
+                self.notify(format!("Attachment upload failed: {}", fault.message));
+            }
+        }
+    }
+
+    fn cancel_upload(&mut self, marker: u64) {
+        if self
+            .upload
+            .take_if(|upload| upload.marker == marker)
+            .is_some()
+        {
+            self.waiting = None;
+        }
+    }
+
+    fn cancel_uploads(&mut self) {
+        self.waiting = None;
+        self.upload = None;
+        let selected = writable_target(&self.place.session, self.reader.selected.as_ref());
+        if self.composer.cancel_uploading(selected, false).is_some() {
+            self.restore_text(None);
+        }
+    }
+
+    // ---- images and downloads ---------------------------------------------------------------
+
+    /// An occurrence of an image came on or went off screen during `visit`.
+    pub fn image_seen(
+        &mut self,
+        key: &Key,
+        occurrence: i32,
+        visible: bool,
+        visit: i32,
+    ) -> Vec<Command> {
+        if visible && !self.live() {
+            return Vec::new();
+        }
+        if visible {
+            self.reader.images.resume();
+        }
+        let requests = self
+            .reader
+            .images
+            .set_visible(key, occurrence, visible, visit);
+        self.load_images(requests)
+    }
+
+    fn load_images(&mut self, requests: Vec<StartRequest>) -> Vec<Command> {
+        let mut commands = Vec::new();
+        let mut queue = requests;
+        while let Some(request) = queue.pop() {
+            let size = self
+                .attachment(&request.key.post, &request.key.attachment)
+                .filter(|attachment| attachment.previewable)
+                .map(|attachment| u64::from(attachment.byte_len));
+            let (Some(size), Some(at)) = (size, self.channel_ref()) else {
+                queue.extend(self.reader.images.abort_request(&request));
+                continue;
+            };
+            if request.key.full
+                && let Some(status) = source_limit_status(size)
+            {
+                let refused = Err(LoadError::permanent(status));
+                let (_, next) = self
+                    .reader
+                    .images
+                    .finish(&request.key, request.attempt, refused);
+                queue.extend(next);
+                continue;
+            }
+            commands.push(Command::Image {
+                at,
+                key: request.key,
+                attempt: request.attempt,
+                cancel: request.cancel,
+            });
+        }
+        commands
+    }
+
+    /// Open an image full screen.
+    pub fn open_image(&mut self, post: &str, id: &str) -> Vec<Command> {
+        if !self.live() {
+            return Vec::new();
+        }
+        let Some(attachment) = self
+            .attachment(post, id)
+            .filter(|attachment| attachment.previewable)
+        else {
+            return Vec::new();
+        };
+        let key = Key::full(post, id);
+        self.viewer = Some(Viewer {
+            key: key.clone(),
+            title: attachment.name.clone(),
+            fallback: if attachment.description.is_empty() {
+                attachment.name.clone()
+            } else {
+                attachment.description.clone()
+            },
+        });
+        self.reader.images.resume();
+        let requests = self.reader.images.set_viewer(Some(key));
+        self.load_images(requests)
+    }
+
+    /// Close the full-screen image.
+    pub fn close_image(&mut self) -> Vec<Command> {
+        self.viewer = None;
+        let requests = self.reader.images.set_viewer(None);
+        self.load_images(requests)
+    }
+
+    fn saving(&self) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(|card| card.shows == CardContent::Saving)
+    }
+
+    /// Whether attachment actions are available: the channel is live and nothing is saving.
+    pub fn may_transfer(&self) -> bool {
+        self.live() && !self.saving()
+    }
+
+    /// The open card of this attachment.
+    pub fn card_of(&self, post: &str, attachment: &str) -> Option<&Card> {
+        self.card
+            .as_ref()
+            .filter(|card| card.post == post && card.attachment == attachment)
+    }
+
+    /// Close the open card, cancelling the download it was showing.
+    fn close_card(&mut self) {
+        self.card = None;
+        self.download = None;
+        self.reader.images.clear_preview_pin();
+    }
+
+    /// Open or close a post's attachment list.
+    pub fn toggle_attachments(&mut self, sequence: u64) -> Vec<Command> {
+        if !self.expanded.remove(&sequence) {
+            self.expanded.insert(sequence);
+            return Vec::new();
+        }
+        let owns = self.rows().any(|row| {
+            row.sequence == sequence && self.card.as_ref().is_some_and(|c| c.post == row.id)
+        });
+        if !owns || self.saving() {
+            return Vec::new();
+        }
+        self.close_card();
+        let requests = self.reader.images.start_wanted();
+        self.load_images(requests)
+    }
+
+    /// Open or close the image inside its attachment card.
+    pub fn toggle_preview(&mut self, post: &str, id: &str) -> Vec<Command> {
+        self.preview(post, id, false)
+    }
+
+    fn preview(&mut self, post: &str, id: &str, reveal: bool) -> Vec<Command> {
+        if !self.may_transfer() {
+            return Vec::new();
+        }
+        let open = self
+            .card_of(post, id)
+            .is_some_and(|card| card.shows == CardContent::Preview);
+        if open && !reveal {
+            self.close_card();
+            let requests = self.reader.images.start_wanted();
+            return self.load_images(requests);
+        }
+        let mut commands = Vec::new();
+        if !open {
+            if self
+                .attachment(post, id)
+                .is_none_or(|attachment| !attachment.previewable)
+            {
+                return Vec::new();
+            }
+            self.card = Some(Card {
+                post: post.to_owned(),
+                attachment: id.to_owned(),
+                shows: CardContent::Preview,
+            });
+            self.reader.images.resume();
+            let requests = self.reader.images.set_preview(Some(Key::full(post, id)));
+            commands = self.load_images(requests);
+        }
+        if reveal {
+            self.reveal_card();
+        }
+        commands
+    }
+
+    /// List the open card's post attachments and bring the card into view.
+    fn reveal_card(&mut self) {
+        let Some(card) = self.card.clone() else {
+            return;
+        };
+        let sequence = self
+            .rows()
+            .find(|row| row.id == card.post)
+            .map(|row| row.sequence);
+        if let Some(sequence) = sequence {
+            self.expanded.insert(sequence);
+            self.position.follows = false;
+            self.scroll = Some(Scroll::Reveal(card_key(&card.post, &card.attachment)));
+        }
+    }
+
+    /// The attachment a caption link in a post body names.
+    pub fn caption(&self, action: &str) -> Option<(&Row, &PostAttachment)> {
+        self.rows().find_map(|row| {
+            let attachment = row
+                .attachments
+                .iter()
+                .find(|attachment| attachment.inline_action == action)?;
+            Some((row, attachment))
+        })
+    }
+
+    /// Show the image a caption names inside its card.
+    pub fn reveal_preview(&mut self, post: &str, id: &str) -> Vec<Command> {
+        self.preview(post, id, true)
+    }
+
+    /// Download an attachment into a file the user picked, or with `None` into the platform's
+    /// own downloads.
+    pub fn save(&mut self, post: &str, id: &str, destination: Option<FileHandle>) -> Vec<Command> {
+        if self.saving() {
+            return Vec::new();
+        }
+        let (Some(at), Some(name)) = (
+            self.channel_ref(),
+            self.attachment(post, id)
+                .map(|attachment| attachment.name.clone()),
+        ) else {
+            return Vec::new();
+        };
+        self.reader.images.clear_preview_pin();
+        self.card = Some(Card {
+            post: post.to_owned(),
+            attachment: id.to_owned(),
+            shows: CardContent::Saving,
+        });
+        let (request, cancel) = (Occurrence::fresh(), Cancellation::new());
+        self.download = Some(Download {
+            request,
+            _cancel: CancelOnDrop(cancel.clone()),
+        });
+        vec![Command::Save {
+            at,
+            request,
+            key: Key::full(post, id),
+            name,
+            destination,
+            cancel,
+        }]
+    }
+
+    /// Report why a download could not start or finish.
+    pub fn save_failed(&mut self, post: &str, id: &str, error: &str) {
+        let error = format!("Could not save file: {error}");
+        // The card shows inside its post, which may have left the window meanwhile.
+        if self.attachment(post, id).is_none() {
+            self.close_card();
+            self.notify(error);
+            return;
+        }
+        self.download = None;
+        self.reader.images.clear_preview_pin();
+        self.card = Some(Card {
+            post: post.to_owned(),
+            attachment: id.to_owned(),
+            shows: CardContent::SaveFailed(error),
+        });
+        self.reveal_card();
+    }
+
+    // ---- results ----------------------------------------------------------------------------
+
+    /// Whether `fault` ends this chat's authority, recording it.
+    fn retires(&mut self, fault: &Fault) -> bool {
+        let lost = fault.kind == FaultKind::Authority;
+        self.authority_lost |= lost;
+        lost
+    }
+
+    /// Show a failure above the composer, after a refusal no frame has shown yet.
+    pub fn notify(&mut self, notice: impl Into<String>) {
+        self.end_refusal_message();
+        self.notice = Some(notice.into());
+    }
+
+    /// Take away the message above the composer. A refusal stays until a frame has shown it, and
+    /// what came meanwhile follows it.
+    fn dismiss(&mut self) {
+        if !self.end_refusal_message() {
+            self.notice = None;
+        }
+    }
+
+    /// Stop showing the refusal if a frame has shown it. Returns whether that ended its message.
+    fn end_refusal_message(&mut self) -> bool {
+        (self.refusal.as_mut())
+            .filter(|refusal| refusal.shown.get().is_some())
+            .is_some_and(|refusal| refusal.message.take().is_some())
+    }
+
+    /// Apply a worker result; `generation` names the reads it starts.
+    pub fn apply(&mut self, generation: u64, event: Event) -> Vec<Command> {
+        match event {
+            Event::Channels(read, result) if read == self.catalog_generation => {
+                let Some((lookup, first)) = self.listing.take() else {
+                    return Vec::new();
+                };
+                match result {
+                    Ok(page) => match self.reader.catalog_read(page, first, lookup) {
+                        CatalogNext::Open(id) => self.open(generation, id.as_ref()),
+                        CatalogNext::FindTarget => self.find_target(generation),
+                        CatalogNext::Stay => Vec::new(),
+                    },
+                    Err(fault) => {
+                        if !self.retires(&fault) {
+                            self.reader.catalog_lookup = LookupState::Failed(
+                                lookup,
+                                format!("Channels unavailable: {}", fault.message),
+                            );
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            Event::ChannelFound(read, result) if read == self.catalog_generation => {
+                self.reader.catalog_lookup = LookupState::Idle;
+                match result {
+                    Ok(Some(channel)) => {
+                        let id = channel.id.clone();
+                        if let Some(channels) = &mut self.reader.channels {
+                            channels.insert(channel);
+                        }
+                        self.open(generation, id.as_ref())
+                    }
+                    Ok(None) => {
+                        self.reader.target_channel_gone();
+                        Vec::new()
+                    }
+                    Err(fault) => {
+                        if !self.retires(&fault) {
+                            self.reader.catalog_lookup = LookupState::Failed(
+                                CatalogLookup::Target,
+                                format!("Channel lookup failed: {}", fault.message),
+                            );
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            Event::Channel(watch, update) if watch == self.watch_generation => self.updated(update),
+            Event::ChannelEnded(watch, result) if watch == self.watch_generation => {
+                if let Err(fault) = result
+                    && !self.retires(&fault)
+                    && self.reader.watch.active()
+                {
+                    self.reader.watch =
+                        WatchState::Failed(format!("Live updates stopped: {}", fault.message));
+                    self.reader.images.pause_loading();
+                }
+                Vec::new()
+            }
+            Event::History(read, result) if read == self.history_request => {
+                let Some((bound, tail)) = self.reading.take() else {
+                    return Vec::new();
+                };
+                if let Err(fault) = &result
+                    && self.retires(fault)
+                {
+                    return Vec::new();
+                }
+                let result = result.map_err(|fault| fault.message);
+                if let Some(inserted) = self.reader.history_read(result, bound, tail) {
+                    self.window_changed(inserted);
+                }
+                self.advance_target()
+            }
+            Event::Image(key, attempt, result) => {
+                if !self.reader.images.is_live_attempt(&key, attempt) {
+                    return Vec::new();
+                }
+                self.authority_lost |= result.as_ref().is_err_and(LoadError::is_authority);
+                let (_, next) = self.reader.images.finish(&key, attempt, result);
+                self.load_images(next)
+            }
+            Event::AttachmentPicked { request, file } => self.picked(request, file),
+            Event::Saved(request, result) => {
+                // An export accepted before its card went still finishes, but reports to no card.
+                let current = (self.download.as_ref()).is_some_and(|save| save.request == request);
+                if let Some(card) = self.card.clone().filter(|_| current) {
+                    match result {
+                        Ok(()) => self.close_card(),
+                        Err(fault) => {
+                            self.save_failed(&card.post, &card.attachment, &fault.message)
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn updated(&mut self, update: ChannelUpdate) -> Vec<Command> {
+        let (page, snapshot) = match update {
+            ChannelUpdate::Snapshot(page) => (page, true),
+            ChannelUpdate::Appended(page) => (page, false),
+            ChannelUpdate::Retrying => {
+                if self.live() {
+                    self.reader.watch = WatchState::Recovering;
+                    self.reader.images.pause_loading();
+                }
+                return Vec::new();
+            }
+            ChannelUpdate::Current => {
+                self.reader.watch = WatchState::Current;
+                self.reader.images.resume();
+                let wanted = self.reader.images.start_wanted();
+                let mut commands = self.load_images(wanted);
+                commands.extend(self.start_waiting());
+                return commands;
+            }
+            ChannelUpdate::Closed => {
+                self.closed();
+                return Vec::new();
+            }
+        };
+        let change = self.reader.live_page(page, snapshot, self.position.follows);
+        if change == LiveChange::Replace {
+            self.window_changed(false);
+        }
+        self.reader.clear_obsolete_history_failure();
+        self.advance_target()
+    }
+
+    fn closed(&mut self) {
+        self.cancel_uploads();
+        let Some(closed) = self.reader.close() else {
+            return;
+        };
+        // The draft ends with its channel, so its word and focus must not reach the next one.
+        if let Some(editor) = &mut self.editor {
+            retire_editor(editor);
+        }
+        if self.composer.close(&self.place.session, &closed) {
+            self.post = None;
+        }
+        self.refusal = None;
+        self.pick = None;
+        self.reading = None;
+        self.close_card();
+        self.viewer = None;
+        self.expanded.clear();
+        self.dismiss();
+        self.reader.images.clear();
+        self.restore_text(None);
+    }
+}
+
+fn writable_target<'a>(
+    session: &'a SessionInfo,
+    selected: Option<&'a ChannelEntry>,
+) -> Option<Target<'a>> {
+    let channel = selected.filter(|channel| channel.can_post)?;
+    Some(Target::new(session, channel))
+}
+
+/// End input in the draft's editor: its focus, unfinished word and the input method's mark.
+pub fn retire_editor(editor: &mut TextEdit) {
+    editor.cancel_composition();
+    editor.clear_composing_region();
+    editor.focused = false;
+}
+
+/// The selection of the draft's editor.
+pub fn editor_selection(editor: &TextEdit) -> Selection {
+    let offset = |byte: usize| i32::try_from(byte).unwrap_or(i32::MAX);
+    Selection {
+        anchor: offset(editor.anchor),
+        caret: offset(editor.focus),
+    }
+}
+
+/// Key of a post's element in the transcript.
+pub fn post_key(sequence: u64) -> String {
+    format!("message-{sequence}")
+}
+
+/// Key of an attachment card's element in the transcript.
+pub fn card_key(post: &str, attachment: &str) -> String {
+    format!("attachment-{post}-{attachment}")
+}

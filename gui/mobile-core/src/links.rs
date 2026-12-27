@@ -1,3 +1,5 @@
+//! Validation of links authored in chat posts.
+
 const MAX_LINK_BYTES: usize = 4096;
 
 /// Validate an authored chat link for external platform activation.

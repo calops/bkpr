@@ -7,6 +7,12 @@ function assertVersion(version) {
   }
 }
 
+// Locks of separate workspaces, and the release packages each of them uses by path.
+const dependentLocks = {
+  'gui/Cargo.lock': ['bkpr-protocol', 'bkpr-file-icons'],
+  'gui/rune/Cargo.lock': ['bkpr-protocol', 'bkpr-file-icons'],
+};
+
 function versionFiles(cwd, version, validateOnly) {
     assertVersion(version);
     const manifestPath = resolve(cwd, 'Cargo.toml');
@@ -30,16 +36,19 @@ function versionFiles(cwd, version, validateOnly) {
       return name;
     });
     const rootLock = resolve(cwd, 'Cargo.lock');
-    const guiLock = resolve(cwd, 'gui/Cargo.lock');
-    const gui = readFileSync(guiLock, 'utf8');
-    const guiPackages = packages.filter(name => gui.includes(`\nname = "${name}"\n`));
-    if (!guiPackages.includes('bkpr-protocol')) {
-      throw new Error('gui/Cargo.lock: missing workspace protocol dependency');
-    }
     const updates = new Map([
       [rootLock, bumpLock('Cargo.lock', readFileSync(rootLock, 'utf8'), packages, oldVersion, version)],
-      [guiLock, bumpLock('gui/Cargo.lock', gui, guiPackages, oldVersion, version)],
     ]);
+    for (const [file, required] of Object.entries(dependentLocks)) {
+      const path = resolve(cwd, file);
+      const lock = readFileSync(path, 'utf8');
+      const used = packages.filter(name => lock.includes(`\nname = "${name}"\n`));
+      const missing = required.filter(name => !used.includes(name));
+      if (missing.length) {
+        throw new Error(`${file}: missing workspace dependency ${missing.join(', ')}`);
+      }
+      updates.set(path, bumpLock(file, lock, used, oldVersion, version));
+    }
     updates.set(manifestPath, manifest.replace(
       /(\[workspace\.package\]\s*\nversion = ")[^"]+(")/,
       (_, prefix, suffix) => `${prefix}${version}${suffix}`,
@@ -50,10 +59,10 @@ function versionFiles(cwd, version, validateOnly) {
 function bumpLock(file, lock, packages, oldVersion, version) {
     for (const name of packages) {
       const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const pattern = new RegExp(`(\\[\\[package\\]\\]\\nname = "${escapedName}"\\nversion = ")([^"]+)(")`, 'g');
+      const pattern = new RegExp(`(\\[\\[package\\]\\]\\nname = "${escapedName}"\\nversion = ")([^"]+)("\\n)(source = )?`, 'g');
       const matches = [...lock.matchAll(pattern)];
-      if (matches.length !== 1 || matches[0][2] !== oldVersion) {
-        throw new Error(`${file}: expected one workspace package ${name} at ${oldVersion}`);
+      if (matches.length !== 1 || matches[0][2] !== oldVersion || matches[0][4]) {
+        throw new Error(`${file}: expected one workspace package ${name} at ${oldVersion} from this repository`);
       }
       lock = lock.replace(pattern, (_, prefix, _version, suffix) => `${prefix}${version}${suffix}`);
     }

@@ -126,6 +126,16 @@ fn connected(profile: &SavedProfile, sessions: Vec<SessionEntry>) -> DiscoveryRe
     ))
 }
 
+/// Save one host under a loaded device key and return its notification instance.
+pub(in crate::browser) fn notified_host(owner: &Rc<PaneBrowser>) -> String {
+    let settings = Settings::new();
+    let profile = settings.add("127.0.0.1");
+    owner.configure(SavedHost::idle(), |_, _| anyhow::bail!("unused"));
+    owner.replace_saved(settings.saved().entries());
+    owner.set_identity(Some(KEY.into()));
+    profile.notification_instance(KEY)
+}
+
 pub(in crate::browser) fn workspace_visit(
     owner: &PaneBrowser,
 ) -> (SharedString, Arc<EndpointRequest>, Arc<PaneCatalog>) {

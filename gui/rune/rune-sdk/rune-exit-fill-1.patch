@@ -1,0 +1,88 @@
+diff -ruN rune-v15/crates/rune-el/src/el/motion.rs rune-v16/crates/rune-el/src/el/motion.rs
+--- rune-v15/crates/rune-el/src/el/motion.rs	2026-12-26 07:38:55.638330486 +0100
++++ rune-v16/crates/rune-el/src/el/motion.rs	2026-12-26 11:02:53.472829509 +0100
+@@ -608,6 +608,12 @@
+         /// The flight's spring takes it to the destination's own fill, including its alpha.
+         /// A fully transparent destination stays clear: its children may own the visible surface.
+         [vis_cold(launch_fill)] launch_fill(color: Color) => Some(color);
++        /// Take `color` as this element's fill from the commit that removes it until it has left,
++        /// so a surface that rests clear over the same colour leaves opaque, its contents and
++        /// fill as one. It has no effect while the element is present, when the commit removes
++        /// it at once, or when it leaves inside a removed parent. Coming back by key while it
++        /// leaves takes the fill of that build again.
++        [vis_cold(exit_fill)] exit_fill(color: Color) => Some(color);
+         /// When an animated commit changes this element's width (a side panel springing open
+         /// beside a column of text), it and everything in it take the layout they land at in
+         /// that frame, so text wraps once rather than on every frame of the travel, and the whole
+diff -ruN rune-v15/crates/rune-el/src/el/visual/cold.rs rune-v16/crates/rune-el/src/el/visual/cold.rs
+--- rune-v15/crates/rune-el/src/el/visual/cold.rs	2026-12-26 07:38:55.639716413 +0100
++++ rune-v16/crates/rune-el/src/el/visual/cold.rs	2026-12-26 11:02:53.474259688 +0100
+@@ -218,6 +218,8 @@
+     #[doc(hidden)] pub flight_in_place: bool,
+     /// Initial destination fill for launches from this keyed source.
+     #[doc(hidden)] pub launch_fill: Option<Color>,
++    /// `El::exit_fill`: the fill a removed element leaves with.
++    #[doc(hidden)] pub exit_fill: Option<Color>,
+     /// `El::hold_landing_width`: an animated width change lands its contents and slides them.
+     #[doc(hidden)] pub hold_landing: bool,
+     pub row_face: Option<&'static str>,
+@@ -531,6 +533,7 @@
+         flight_fit: FlightFit::Cover,
+         flight_in_place: false,
+         launch_fill: None,
++        exit_fill: None,
+         hold_landing: false,
+         row_face: None,
+         adaptive_stream: None,
+diff -ruN rune-v15/crates/rune-el/src/memo/verify/diff/visuals.rs rune-v16/crates/rune-el/src/memo/verify/diff/visuals.rs
+--- rune-v15/crates/rune-el/src/memo/verify/diff/visuals.rs	2026-12-26 07:38:55.640793989 +0100
++++ rune-v16/crates/rune-el/src/memo/verify/diff/visuals.rs	2026-12-26 11:02:53.474410826 +0100
+@@ -140,6 +140,7 @@
+         flight_fit,
+         flight_in_place,
+         launch_fill,
++        exit_fill,
+         hold_landing,
+         row_face,
+         adaptive_stream,
+@@ -293,6 +294,7 @@
+     cmp_eq!(a.flight_fit, flight_fit, "flight_fit");
+     cmp_eq!(a.flight_in_place, flight_in_place, "flight_in_place");
+     cmp_opt_eq!(a.launch_fill, launch_fill, "launch_fill");
++    cmp_opt_eq!(a.exit_fill, exit_fill, "exit_fill");
+     cmp_eq!(a.hold_landing, hold_landing, "hold_landing");
+     cmp_opt_str!(a.row_face, row_face, "row_face", is_secure);
+     cmp_opt_f32!(a.adaptive_stream, adaptive_stream, "adaptive_stream");
+diff -ruN rune-v15/crates/rune-runtime/src/runtime/commit/apply/exits/retire.rs rune-v16/crates/rune-runtime/src/runtime/commit/apply/exits/retire.rs
+--- rune-v15/crates/rune-runtime/src/runtime/commit/apply/exits/retire.rs	2026-12-26 07:38:55.703037199 +0100
++++ rune-v16/crates/rune-runtime/src/runtime/commit/apply/exits/retire.rs	2026-12-26 11:03:47.971519590 +0100
+@@ -310,6 +310,10 @@
+                     }
+                     collapse = Some(plan.local);
+                 }
++                if !is_exiting && let Some(fill) = old.vis.exit_fill {
++                    old.vis.fill = fill;
++                    scene.snap(old.id, P_FILL, fill);
++                }
+             }
+         } else if !tx.commit.lands() && !old.vis.flight_in_place && flying.contains(old.id) {
+             // A lifted flight paints outside its ancestors, so it can't fade with an exiting one.
+diff -ruN rune-v15/crates/rune-runtime/src/runtime/commit/memo_reuse/same.rs rune-v16/crates/rune-runtime/src/runtime/commit/memo_reuse/same.rs
+--- rune-v15/crates/rune-runtime/src/runtime/commit/memo_reuse/same.rs	2026-12-26 07:38:55.703773818 +0100
++++ rune-v16/crates/rune-runtime/src/runtime/commit/memo_reuse/same.rs	2026-12-26 11:02:53.474587715 +0100
+@@ -125,6 +125,7 @@
+         flight_fit,
+         flight_in_place,
+         launch_fill,
++        exit_fill,
+         hold_landing,
+         row_face,
+         adaptive_stream,
+@@ -236,6 +237,7 @@
+         && a.flight_fit == *flight_fit
+         && a.flight_in_place == *flight_in_place
+         && a.launch_fill == *launch_fill
++        && a.exit_fill == *exit_fill
+         && a.row_face == *row_face && a.adaptive_stream == *adaptive_stream
+         && a.hold_landing == *hold_landing && a.press_color == *press_color
+         && a.hover_border == *hover_border && a.press_border == *press_border

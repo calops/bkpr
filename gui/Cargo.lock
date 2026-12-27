@@ -518,6 +518,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bkpr-android-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bkpr-foreground-transport",
+ "bkpr-mobile-core",
+ "bkpr-protocol",
+ "jni 0.22.4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bkpr-file-icons"
 version = "0.23.0"
 dependencies = [
@@ -540,8 +553,8 @@ name = "bkpr-foreground-runtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bkpr-file-icons",
  "bkpr-foreground-transport",
+ "bkpr-mobile-core",
  "bkpr-mobile-preview",
  "bkpr-protocol",
  "chrono",
@@ -577,25 +590,39 @@ name = "bkpr-mobile-android"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bkpr-android-host",
  "bkpr-foreground-runtime",
  "bkpr-mobile-preview",
- "bkpr-protocol",
  "i-slint-backend-android-activity",
  "jni 0.22.4",
+ "slint",
+]
+
+[[package]]
+name = "bkpr-mobile-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bkpr-file-icons",
+ "bkpr-foreground-transport",
+ "bkpr-protocol",
+ "chrono",
+ "pulldown-cmark",
  "serde",
  "serde_json",
- "slint",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]
 name = "bkpr-mobile-preview"
 version = "0.1.0"
 dependencies = [
+ "bkpr-mobile-core",
  "bkpr-protocol",
- "pulldown-cmark",
  "slint",
  "slint-build",
- "url",
  "wasm-bindgen",
  "web-time",
 ]

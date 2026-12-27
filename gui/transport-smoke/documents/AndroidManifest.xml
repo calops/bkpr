@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Test-only document provider for the private emulator. Never part of Bkpr. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.bkpr.fixture" android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application android:label="Bkpr fixture" android:allowBackup="false">
+        <provider android:name="dev.bkpr.fixture.Documents" android:authorities="dev.bkpr.fixture.documents"
+            android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
+        </provider>
+        <provider android:name="dev.bkpr.fixture.Control" android:authorities="dev.bkpr.fixture.control" android:exported="true" />
+    </application>
+</manifest>

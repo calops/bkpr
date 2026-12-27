@@ -42,15 +42,8 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-/// An explicit foreground SSH account, endpoint and its trust material.
-pub struct EndpointRequest {
-    /// Numeric SSH endpoint, account and absolute remote Bkpr executable.
-    pub config: Config,
-    /// Validated out-of-band Ed25519 host public key.
-    pub pin: HostPin,
-    /// SSH user identity used only after host verification.
-    pub identity: UserIdentity,
-}
+pub use bkpr_foreground_transport::Endpoint as EndpointRequest;
+pub use bkpr_mobile_core::platform::AttachmentExport;
 
 /// One explicitly selected remote pane.
 pub struct PaneRequest {

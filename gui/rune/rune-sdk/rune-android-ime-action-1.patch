@@ -1,0 +1,162 @@
+--- a/crates/rune/src/platform/android/ime_session_tests.rs
++++ b/crates/rune/src/platform/android/ime_session_tests.rs
+@@ -174,7 +174,7 @@
+ /// Done on the action button of the connection opened as `session`.
+ fn done(session: i64) -> ImeEdit {
+     let event = map_editor_action(IME_ACTION_DONE).unwrap();
+-    down(session, MappedKey { event, physical: None, base: None })
++    ImeEdit::Action { session, key: MappedKey { event, physical: None, base: None } }
+ }
+ 
+ /// `sendKeyEvent` of Return on that connection.
+@@ -213,6 +213,78 @@
+ }
+ 
+ #[test]
++fn the_action_button_of_an_older_connection_leaves_a_newer_ones_word_open() {
++    for closed in [false, true] {
++        for marked in [false, true] {
++            let case = format!("closed {closed}, marked {marked}");
++            let mut page = Page::new(Form::default());
++            page.focus("a");
++            let (old, new) = (page.window.open(), page.window.open());
++            open_word(&mut page, new, marked);
++            page.frames(2);
++            if closed {
++                page.window.close(old);
++            }
++            assert!(!page.ime(done(old)), "{case}");
++            page.frames(3);
++            assert!(page.rt.state.submitted.is_empty(), "{case}");
++
++            assert!(page.ime(compose(new, "help")));
++            page.frames(2);
++            assert!(page.ime(commit(new, "helped")));
++            page.frames(3);
++            assert!(page.holds("a", "helped"), "{case}: its word went on");
++            assert!(page.ime(done(new)));
++            page.frames(3);
++            assert_eq!(page.rt.state.submitted, ["a"], "{case}");
++        }
++    }
++
++    // Without an open word, any connection still open may act.
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let (old, new) = (page.window.open(), page.window.open());
++    assert!(page.ime(compose(new, "ka")));
++    assert!(page.ime(commit(new, "ka")));
++    page.frames(2);
++    assert!(page.ime(done(old)));
++    page.frames(3);
++    assert_eq!(page.rt.state.submitted, ["a"]);
++}
++
++#[test]
++fn the_action_button_submits_the_word_left_open_and_return_leaves_it_to_the_keyboard() {
++    for drawn in [false, true] {
++        for marked in [false, true] {
++            let mut page = Page::new(Form::default());
++            page.focus("a");
++            let session = page.window.open();
++            open_word(&mut page, session, marked);
++            if drawn {
++                page.frames(2);
++            }
++            assert!(page.ime(done(session)));
++            page.frames(3);
++            assert!(page.holds("a", "hello"), "drawn {drawn}, marked {marked}");
++            assert_eq!(page.rt.state.submitted, ["a"], "drawn {drawn}, marked {marked}");
++            assert!(page.rt.state.fields[0].preedit().is_none());
++        }
++
++        let mut page = Page::new(Form::default());
++        page.focus("a");
++        let session = page.window.open();
++        open_word(&mut page, session, false);
++        if drawn {
++            page.frames(2);
++        }
++        assert!(page.ime(enter(session)));
++        page.frames(3);
++        assert!(page.rt.state.submitted.is_empty(), "drawn {drawn}");
++        assert!(page.rt.state.fields[0].preedit().is_some());
++    }
++}
++
++#[test]
+ fn an_unused_connection_does_not_interrupt_the_ime_that_kept_its_connection() {
+     let mut page = Page::new(Form::default());
+     page.focus("a");
+@@ -542,15 +614,17 @@
+ 
+ #[test]
+ fn return_meant_for_a_composition_never_submits_once_rune_finished_it() {
+-    for key in [done, enter] {
++    for (key, confirms) in [(done as fn(i64) -> ImeEdit, false), (enter, true)] {
+         let mut page = Page::new(Form::default());
+         page.focus("b");
+         let session = page.window.open();
+         assert!(page.ime(compose(session, "ka")));
+         page.frames(2);
+-        assert!(page.ime(key(session)), "it confirms the composition");
+-        page.frames(2);
+-        assert!(page.rt.state.submitted.is_empty());
++        if confirms {
++            assert!(page.ime(key(session)), "it confirms the composition");
++            page.frames(2);
++            assert!(page.rt.state.submitted.is_empty());
++        }
+ 
+         page.rt.core_mut().finish_composition();
+         for edit in [key(session), delete(session, 1), compose(session, "x"), commit(session, "s")] {
+--- a/crates/rune/src/platform/android/ime_window.rs
++++ b/crates/rune/src/platform/android/ime_window.rs
+@@ -90,6 +90,11 @@
+     Served { session: i64, edit: Box<ImeEdit> },
+     /// A key pressed by the connection opened as `session`.
+     KeyDown { session: i64, key: MappedKey, repeat: bool },
++    /// The keyboard's action button (`performEditorAction`), on the connection opened as `session`.
++    /// It acts on all the text the field shows, so it ends an open word first. Return typed as a
++    /// key is the input method's while a word is open. A word another connection has open is not
++    /// this one's to end, so then it does nothing.
++    Action { session: i64, key: MappedKey },
+     /// The release of a [`Self::KeyDown`] of the same connection.
+     KeyUp { session: i64, key: MappedKey },
+     /// Android is closing the connection opened as `session`: ends the word it left open, unless
+@@ -357,7 +362,6 @@
+         !matches!(self.phase, WindowPhase::Inactive)
+     }
+ 
+-    #[cfg(test)]
+     pub(crate) fn is_composing(&self) -> bool {
+         matches!(self.phase, WindowPhase::Composing { .. })
+     }
+@@ -646,6 +650,16 @@
+                 }
+                 vec![TextInputAction::ServedKey { target, key, repeat }]
+             }
++            ImeEdit::Action { session, key } => {
++                let word_open = self.region.is_some() || self.is_composing();
++                if word_open && self.composer != Some(session) {
++                    return Vec::new();
++                }
++                let finish = Box::new(ImeEdit::FinishComposingText);
++                let mut actions = self.apply_edit(ImeEdit::Served { session, edit: finish });
++                actions.extend(self.apply_edit(ImeEdit::KeyDown { session, key, repeat: false }));
++                actions
++            }
+             // Releasing a key can press what it armed, so it takes the press it belongs to.
+             ImeEdit::KeyUp { session, key } => {
+                 let Some(target) = self.editor.as_ref().filter(|_| self.is_open(session)).cloned() else {
+--- a/crates/rune/src/platform/android/input.rs
++++ b/crates/rune/src/platform/android/input.rs
+@@ -606,7 +606,7 @@
+                 return JNI_FALSE;
+             };
+             let key = MappedKey { event, physical: None, base: None };
+-            if host::deliver_ime_edit(env, ImeEdit::KeyDown { session, key, repeat: false }) {
++            if host::deliver_ime_edit(env, ImeEdit::Action { session, key }) {
+                 JNI_TRUE
+             } else {
+                 JNI_FALSE

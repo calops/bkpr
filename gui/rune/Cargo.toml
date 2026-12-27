@@ -1,0 +1,65 @@
+[package]
+name = "bkpr-mobile-rune"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "The Bkpr mobile client, drawn with Rune over the foreground SSH transport."
+
+# Rune needs Cargo >= 1.99 and its own large dependency graph, so this client is a
+# separate workspace with its own lock file instead of a member of `gui/`.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "bkpr-rune"
+path = "src/bin/bkpr-rune.rs"
+
+[dependencies]
+anyhow = "1"
+bkpr-foreground-transport = { path = "../transport" }
+bkpr-mobile-core = { path = "../mobile-core", features = ["history", "platform", "push", "storage"] }
+bkpr-protocol = { path = "../../crates/bkpr-protocol" }
+# Same pin and features as bkpr-foreground-transport: key parsing and fingerprints only.
+russh = { version = "=0.65.4", default-features = false, features = ["ring"] }
+# Same pin as the shared crate's chat projection.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+# Pinned dev revision: Rune publishes no releases or crates.io packages (see README.md).
+rune = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+# Same pin as `rune`, which already builds it: CSS colors of `<font>` in chat.
+rune-svg = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+# The tokenizer Slint reads the HTML of styled text with, so chat takes the same tags.
+htmlparser = "0.2.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+# Same pin as `rune`: its test hooks expose the backdrop-blur batch plan to the headless checks.
+rune-render-fx = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75", features = ["test-hooks"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+bkpr-android-host = { path = "../android-host", features = ["foreground"] }
+# Same pin as gui/android-host.
+jni = { version = "=0.22.4", default-features = false }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+clap = { version = "4", features = ["derive"] }
+# Same pin as `rune`: stamps synthetic input with an arrival time, as a window does.
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+
+# Bkpr's modified copy of that revision. prepare.sh writes it from rune-sdk/ (see README.md).
+[patch."https://github.com/anomalyco/rune"]
+rune = { path = "../../target/rune-sdk/source/crates/rune" }
+rune-core = { path = "../../target/rune-sdk/source/crates/rune-core" }
+rune-render-fx = { path = "../../target/rune-sdk/source/crates/rune-render-fx" }
+rune-svg = { path = "../../target/rune-sdk/source/crates/rune-svg" }
+
+[profile.dev]
+# Rune's own guidance: full debuginfo makes Android .so files exceed 800 MiB.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

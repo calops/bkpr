@@ -7,9 +7,9 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-bkpr-file-icons = { path = "../../crates/bkpr-file-icons" }
 bkpr-foreground-transport = { path = "../transport" }
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
+bkpr-mobile-core = { path = "../mobile-core", features = ["history", "platform", "push", "storage"] }
 bkpr-mobile-preview = { path = "../preview", features = ["foreground"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,57 @@
+diff -ruN a/crates/rune/tests/integration/caret_follow.rs b/crates/rune/tests/integration/caret_follow.rs
+--- a/crates/rune/tests/integration/caret_follow.rs	2026-12-27 06:10:24.823355964 +0100
++++ b/crates/rune/tests/integration/caret_follow.rs	2026-12-27 06:10:40.748578674 +0100
+@@ -100,6 +100,30 @@
+     assert!((c[0] - field[0]).abs() < 4.0, "caret {c:?} back at the start of {field:?}");
+ }
+ 
++#[test]
++fn a_wrapping_single_line_grows_and_still_takes_no_line_break() {
++    let mut draft = TextEdit::new("");
++    draft.focused = true;
++    let view = |s: &S, _: &mut rune::Cx<S>| {
++        col().w_full().h_full().child(
++            text_input(&s.draft, TextStyle::new(14.0, 400.0).lh(20.0)).key("input").w(120.0)
++                .single_line().wrap().wrap_anywhere().on_edit(|s: &mut S| &mut s.draft),
++        )
++    };
++    let mut rt = Runtime::new(S { draft }, view, (300.0, 300.0), Env::new(true, 2.0));
++    rt.frame(0.0);
++    let word = "x".repeat(60);
++    rt.ime(Ime::Commit(word.clone()));
++    rt.frame(1.0 / 60.0);
++    let field = find(&rt, "input").rect;
++    assert!(field[2] <= 120.5 && field[3] >= 60.0, "one long word wraps inside the field: {field:?}");
++    let c = find(&rt, "input").caret.expect("caret");
++    assert!(c[1] >= field[1] + 40.0 && c[0] + c[2] <= field[0] + field[2] + 2.0, "caret {c:?} on the last row of {field:?}");
++    rt.paste("a\nb");
++    key(&mut rt, Key::Enter);
++    assert_eq!(rt.state.draft.text, word + "ab");
++}
++
+ fn popup_view(s: &S, cx: &mut rune::Cx<S>) -> El {
+     let mut root = view(s);
+     if let Some([x, y, _, h]) = cx.caret("input") {
+diff -ruN a/crates/rune-el/src/el/text/wrap.rs b/crates/rune-el/src/el/text/wrap.rs
+--- a/crates/rune-el/src/el/text/wrap.rs	2026-12-27 06:10:24.813355760 +0100
++++ b/crates/rune-el/src/el/text/wrap.rs	2026-12-27 06:10:24.852479748 +0100
+@@ -176,13 +176,18 @@
+     /// lowering the text's min-content width. Does not change flex shrinking; use
+     /// [`El::shrink`] to allow a flex row to narrow the element.
+     ///
++    /// On a [`El::single_line`] input it has an effect only after [`El::wrap`], which lets the
++    /// field's one logical line wrap and grow instead of scrolling sideways.
++    ///
+     /// Only affects text elements (`text(..)`, `rich(..)`, `text_input(..)`). To wrap flex
+     /// container children onto new lines, use [`El::flex_wrap`]. In debug builds, calling this
+     /// on a non-text element logs a once-per-call-site warning on stderr (silenced by
+     /// `RUNE_PERF_WARN=0`).
+     #[cfg_attr(debug_assertions, track_caller)]
+     pub fn wrap_anywhere(mut self) -> Self {
+-        if self.cold.input.as_ref().is_some_and(|i| i.single_line) {
++        if self.cold.input.as_ref().is_some_and(|i| i.single_line)
++            && !self.text.as_ref().is_some_and(|t| t.wrap)
++        {
+             return self;
+         }
+         if let Some(t) = &mut self.text {

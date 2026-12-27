@@ -1,0 +1,1290 @@
+//! Shared controls transcribed from `gui/ui/components/controls.slint` and friends.
+//!
+//! Each builder takes the content, semantic intent and action once and owns layout, colours and
+//! interaction feedback, so screens compose the same glass surfaces, pills and cards the Slint
+//! app uses. Accessibility keys and labels stay stable for the smoke drivers.
+
+use crate::app::AppState;
+use crate::fonts::block_line;
+use crate::icons;
+use crate::motion;
+use crate::theme::{self, Palette};
+use crate::views::Insets;
+use rune::{
+    Autocapitalize, Color, Cycle, El, ElementInfo, Icon, IntoPressHandler, Live, LiveRegion,
+    Pixels, ScrollPos, ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, col, icon, row,
+    text, text_input,
+};
+
+pub use crate::fonts::{mono, sans};
+
+/// The Slint `Caps` label: bold small monospace with tracking, muted.
+pub fn caps(label: impl Into<String>, p: &Palette) -> El {
+    let font = mono(11.0, 700.0).tracking(0.8);
+    text(label.into())
+        .min_h(block_line(&font))
+        .font(font)
+        .color(p.muted)
+        .truncate()
+}
+
+/// The Slint `SectionTitle`.
+pub fn section_title(label: impl Into<String>, p: &Palette) -> El {
+    let font = sans(16.0, 700.0);
+    text(label.into())
+        .min_h(block_line(&font))
+        .font(font)
+        .color(p.ink)
+        .wrap()
+}
+
+/// Mean room, in points, that Slint's rounding of a text block up to whole points leaves below it.
+pub const BLOCK_ROUNDING: f32 = 0.5;
+
+/// Wrapping body copy in `color`, breaking a word longer than its line. The number of lines is not
+/// known before layout, so the block takes the mean rounding: within half a point of Slint's,
+/// without drifting down a page.
+pub fn body(label: impl Into<String>, size: f32, color: Color) -> El {
+    text(label.into())
+        .font(sans(size, 400.0))
+        .color(color)
+        .pb(BLOCK_ROUNDING)
+        .wrap_anywhere()
+}
+
+/// Where a glass surface's backdrop blur comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blur {
+    /// The surface blurs its own backdrop.
+    Own,
+    /// A [`GlassLayer`] plate drawn earlier in the same place blurs it; the face only tints.
+    Plate,
+}
+
+/// The glass material: a backdrop blur under a translucent canvas tint, a hairline rim and a
+/// floating drop shadow (Slint `GlassSurface`). Callers give it a size; the radius is a pill.
+pub fn glass(height: f32, p: &Palette, blur: Blur) -> El {
+    glass_tinted(height, p.canvas, p, blur)
+}
+
+/// [`glass`] tinted with `tint` instead of the canvas (Slint `GlassSurface.tint`).
+pub fn glass_tinted(height: f32, tint: Color, p: &Palette, blur: Blur) -> El {
+    material(row().h(height), height / 2.0, tint, p, blur, Taps::Stop)
+}
+
+/// [`glass`] for a surface that is itself a control. The caller gives it the press handler, which
+/// takes every tap on it.
+pub fn glass_control(height: f32, p: &Palette, blur: Blur) -> El {
+    material(
+        row().h(height),
+        height / 2.0,
+        p.canvas,
+        p,
+        blur,
+        Taps::Control,
+    )
+}
+
+/// A glass surface as tall as its content (Slint `GlassSurface` around text).
+pub fn glass_capsule(p: &Palette) -> El {
+    material(
+        row(),
+        theme::CAPSULE_RADIUS,
+        p.canvas,
+        p,
+        Blur::Own,
+        Taps::Stop,
+    )
+}
+
+/// What a tap on the bare face of a glass surface does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taps {
+    /// Nothing, and what the surface covers never gets it (Slint `GlassSurface.tap-barrier`).
+    Stop,
+    /// It presses the surface, which is a control.
+    Control,
+}
+
+/// The glass material on `element`, rounded to `radius`: a backdrop blur (its own, or a plate's)
+/// under a drop shadow, then a face with a translucent `tint` and a hairline rim. When the user
+/// turned glass off, the face is opaque and keeps its shadow, with no blur pass. Every glass
+/// surface goes through here so the preference reaches all of them. Content goes in as further
+/// children, over the face, and gets its own taps whatever `taps` says.
+fn material(element: El, radius: f32, tint: Color, p: &Palette, blur: Blur, taps: Taps) -> El {
+    let mut element = element.radius(radius);
+    if let (Blur::Own, Some(backdrop)) = (blur, p.backdrop()) {
+        element = element.backdrop_blur(backdrop);
+    }
+    let cover = |key: &str| {
+        rune::el()
+            .key(key.to_owned())
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(radius)
+            .a11y_hidden()
+    };
+    // On an unfilled box of its own the shadow also shades the inside, over the blur.
+    let mut shadow = cover("glass-shadow").box_shadow(p.glass_shadow());
+    if taps == Taps::Stop {
+        // On a child hidden from accessibility, so no screen reader finds a button there. A drag
+        // still scrolls what is behind, and a field keeps the focus and its keyboard.
+        shadow = shadow
+            .on_background_press(|_: &mut AppState| {})
+            .preserve_focus_on_press(true)
+            .wheel_passes_below();
+    }
+    element.child(shadow).child(
+        cover("glass-face")
+            .fill(p.glass_face(tint))
+            .border(1.0, p.glass_rim())
+            .group_fill(p.glass_face(p.hover))
+            .group_press()
+            .press_fill(p.glass_face(p.pressed))
+            .press_motion(theme::FEEDBACK, theme::FEEDBACK),
+    )
+}
+
+/// Neighbouring glass surfaces drawn so Rune blurs them together.
+///
+/// Rune shares one backdrop copy, blur pyramid and render-pass split among consecutive blurs
+/// unless something drawn between them touches the later one's sampled region. A surface's own
+/// rim, shadow and glyphs do whenever surfaces sit close, so each would pay that fixed cost
+/// again. The layer instead draws every surface's plate (a bare blur of the same shape) first and
+/// the [`Blur::Plate`] faces after, in their original order. With glass off it holds only faces.
+pub struct GlassLayer<'p> {
+    palette: &'p Palette,
+    plates: Vec<El>,
+    faces: Vec<El>,
+}
+
+impl<'p> GlassLayer<'p> {
+    /// An empty layer in palette `p`.
+    pub fn new(p: &'p Palette) -> Self {
+        Self {
+            palette: p,
+            plates: Vec::new(),
+            faces: Vec::new(),
+        }
+    }
+
+    /// Adds the [`Blur::Plate`] `face` keyed `key`, with corner `radius`. `place` sizes and
+    /// positions it, and its plate (keyed `{key}-plate`) identically, so the blur stays under the
+    /// face through layout, scrolling and presence transitions.
+    pub fn surface(&mut self, key: &str, radius: f32, place: impl Fn(El) -> El, face: El) {
+        if let Some(backdrop) = self.palette.backdrop() {
+            self.plates.push(place(
+                rune::el()
+                    .key(format!("{key}-plate"))
+                    .a11y_hidden()
+                    .radius(radius)
+                    .backdrop_blur(backdrop),
+            ));
+        }
+        self.faces.push(place(face.key(key.to_owned())));
+    }
+
+    /// Adds `element`, which is not glass, among the faces in order.
+    pub fn plain(&mut self, element: El) {
+        self.faces.push(element);
+    }
+
+    /// The plates and the faces, for a caller that draws something between them.
+    pub fn into_parts(self) -> (Vec<El>, Vec<El>) {
+        (self.plates, self.faces)
+    }
+
+    /// Every plate, then every face.
+    pub fn into_children(self) -> impl Iterator<Item = El> {
+        self.plates.into_iter().chain(self.faces)
+    }
+}
+
+/// Hover and press feedback of a plain control (Slint `ActionSurface`): the opaque hover and
+/// pressed faces fade in under its content, and keyboard focus draws an accent rim.
+fn interactive(element: El, p: &Palette) -> El {
+    paced(element.hover(p.hover).press(p.pressed)).focus_ring(1.0, 0.0, p.accent)
+}
+
+/// Hover and press feedback of a glass control: its face moves to the hover and pressed tints.
+fn interactive_glass(element: El, p: &Palette) -> El {
+    paced(element.hover_group_pointer().press_group()).focus_ring(1.0, 0.0, p.glass_focus_rim(1.0))
+}
+
+fn paced(element: El) -> El {
+    element
+        .hover_motion(theme::FEEDBACK, theme::FEEDBACK)
+        .press_motion(theme::FEEDBACK, theme::FEEDBACK)
+}
+
+/// A whole-surface button around `content` (Slint `ActionSurface`): role, label, focus and
+/// feedback. The caller sizes it and sets its radius.
+pub fn action_surface<M>(
+    content: El,
+    key: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let surface = content
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(enabled)
+        .disabled(!enabled);
+    if enabled {
+        interactive(surface.on_press(action), p)
+    } else {
+        surface
+    }
+}
+
+/// A pressable glass pill with an icon and optional caption (Slint `GlassIconButton`). Icon-only
+/// buttons are circles of `GLASS_HEIGHT`.
+pub fn glass_button<M>(
+    key: &str,
+    glyph: &'static Icon,
+    caption: Option<&str>,
+    label: &str,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let mut button = glass_control(theme::GLASS_HEIGHT, p, Blur::Own)
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .center_y()
+        .gap(8.0)
+        .on_press(action)
+        .child(icon(glyph, 18.0).color(p.ink));
+    button = match caption {
+        Some(caption) => button.px(16.0).child(
+            text(caption.to_owned())
+                .font(sans(14.0, 600.0))
+                .color(p.ink)
+                .truncate(),
+        ),
+        None => button.w(theme::GLASS_HEIGHT).justify_center(),
+    };
+    interactive_glass(button, p)
+}
+
+/// The pinned circular back button (Slint `BackButton`).
+pub fn back_button<M>(
+    label: &str,
+    p: &Palette,
+    blur: Blur,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let button = glass_control(theme::BACK_SIZE, p, blur)
+        .key("back")
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .w(theme::BACK_SIZE)
+        .center()
+        .on_press(action)
+        .child(icon(&icons::ARROW_LEFT, 18.0).color(p.ink));
+    interactive_glass(button, p)
+}
+
+/// A tinted pill (Slint `PillButton`): a 38-point face in a 44-point target. Primary pills use the
+/// accent ink.
+pub fn pill<M>(
+    key: &str,
+    glyph: Option<&'static Icon>,
+    caption: &str,
+    primary: bool,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let ink = if primary { p.primary() } else { p.secondary };
+    let leading = glyph.map(|glyph| icon(glyph, 15.0).color(ink));
+    pill_with(key, leading, caption, primary, enabled, p, action)
+}
+
+/// A [`pill`] led by a full-colour picture, such as another app's icon.
+pub fn picture_pill<M>(
+    key: &str,
+    picture: Option<&Pixels>,
+    caption: &str,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let leading = picture.map(|picture| {
+        rune::el()
+            .size(22.0, 22.0)
+            .pixels_fit(picture, SurfaceFit::Fit)
+    });
+    pill_with(key, leading, caption, false, enabled, p, action)
+}
+
+fn pill_with<M>(
+    key: &str,
+    leading: Option<El>,
+    caption: &str,
+    primary: bool,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let ink = if primary { p.primary() } else { p.secondary };
+    let face = row()
+        .h(38.0)
+        .px(10.0)
+        .gap(6.0)
+        .center()
+        .grow(1.0)
+        .radius(19.0)
+        .fill(pill_tint(primary, p))
+        .children(leading)
+        .child(
+            text(caption.to_owned())
+                .font(sans(14.0, 600.0))
+                .color(ink)
+                .truncate(),
+        );
+    action_surface(
+        row()
+            .h(PILL_HEIGHT)
+            .radius(PILL_HEIGHT / 2.0)
+            .center_y()
+            .child(face),
+        key,
+        caption,
+        enabled,
+        p,
+        action,
+    )
+}
+
+/// Height of a [`pill`]'s target.
+pub const PILL_HEIGHT: f32 = 44.0;
+
+/// An icon-only pill (Slint `PillButton` without a caption): a 28-point disc in a 36-point target.
+pub fn icon_pill<M>(
+    key: &str,
+    glyph: &'static Icon,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let face = row()
+        .size(28.0, 28.0)
+        .radius(14.0)
+        .center()
+        .fill(pill_tint(false, p))
+        .child(icon(glyph, 15.0).color(p.secondary));
+    action_surface(
+        row().size(36.0, 36.0).radius(18.0).center().child(face),
+        key,
+        label,
+        enabled,
+        p,
+        action,
+    )
+}
+
+fn pill_tint(primary: bool, p: &Palette) -> Color {
+    if primary {
+        p.primary().alpha(if p.dark { 0.14 } else { 0.08 })
+    } else {
+        p.pill_tint
+    }
+}
+
+/// A raised card (Slint `Panel`).
+pub fn panel(p: &Palette) -> El {
+    col()
+        .w_full()
+        .radius(theme::CARD_RADIUS)
+        .fill(p.card_face)
+        .border(1.0, p.card_border())
+        .box_shadow(Shadow {
+            x: 1.0,
+            y: 3.0,
+            blur: 6.0,
+            spread: 0.0,
+            color: p.card_shadow(),
+            inset: false,
+        })
+}
+
+/// A one-point rule inside a card, inset from its sides (Slint `CardDivider`).
+pub fn divider(p: &Palette) -> El {
+    row()
+        .w_full()
+        .h(1.0)
+        .px(12.0)
+        .child(rune::el().grow(1.0).h(1.0).fill(p.rule))
+}
+
+/// Content that opens and closes by height (Slint `CardReveal`). It stays mounted while closed,
+/// hidden from input and assistive technology.
+pub fn card_reveal(key: &str, open: bool, content: El) -> El {
+    let content = if open {
+        content
+    } else {
+        content.a11y_hidden().disabled(true)
+    };
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .animated_height_auto(open, theme::NAVIGATION)
+        .child(content)
+}
+
+/// The server glyph and host address caption (Slint `HostLabel`).
+pub fn host_label(address: impl Into<String>, p: &Palette) -> El {
+    row()
+        .gap(5.0)
+        .center_y()
+        .min_w(0.0)
+        .child(icon(&icons::SERVER, 14.0).color(p.muted))
+        .child(caps(address, p).color(p.secondary).min_w(0.0))
+}
+
+/// A page title with an optional host caption (Slint `PageHeader`). With `back`, it leaves room
+/// for the pinned back button.
+pub fn page_header(title: &str, back: bool, host: Option<String>, p: &Palette) -> El {
+    let mut header = row()
+        .key("page-header")
+        .w_full()
+        .h(if back { 44.0 } else { 53.0 })
+        .gap(10.0)
+        .center_y();
+    if back {
+        header = header.child(rune::el().w(theme::BACK_SIZE));
+    }
+    header = header.child(
+        text(title.to_owned())
+            .key("title")
+            .font(if back {
+                sans(24.0, 650.0).tracking(-0.5)
+            } else {
+                sans(32.0, 650.0).tracking(-0.5)
+            })
+            .color(p.ink)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if let Some(host) = host {
+        header = header.child(host_label(host, p).max_w_frac(0.5));
+    }
+    header
+}
+
+/// The title of a form page, `gap` points after the room it leaves for the pinned back button.
+pub fn form_heading(title: &str, size: f32, gap: f32, p: &Palette) -> El {
+    row()
+        .w_full()
+        .h(theme::BACK_SIZE)
+        .pl(theme::BACK_SIZE + gap)
+        .center_y()
+        .child(
+            text(title.to_owned())
+                .key("title")
+                .font(sans(size, 650.0))
+                .color(p.ink)
+                .truncate()
+                .min_w(0.0),
+        )
+}
+
+/// A labelled text field (Slint `FormField`); Return runs `entered`.
+pub fn form_field<S: 'static>(
+    edit: &TextEdit,
+    key: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+    entered: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let input = text_input(edit, mono(15.0, 400.0))
+        .key(key.to_owned())
+        .label(label.to_owned())
+        .single_line()
+        .autocapitalize(Autocapitalize::None)
+        .autocorrect(false)
+        .color(p.ink)
+        .w_full()
+        .h(44.0)
+        .align_y(rune::Align::Center)
+        .px(10.0)
+        .radius(theme::TILE_RADIUS)
+        .fill(p.canvas)
+        .border(1.0, p.rule)
+        .focus_border(p.accent)
+        .disabled(!enabled)
+        .on_edit(lens)
+        .on_submit(entered);
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(caps(label, p).a11y_hidden())
+        .child(input)
+}
+
+/// Moves keyboard focus to the control `key`: what Return does in most fields of a form.
+pub fn focus_next<S>(key: &'static str) -> impl Fn(&mut S, &mut Tx) {
+    move |_, tx| tx.focus(key, true)
+}
+
+/// A switch with an "On"/"Off" caption (Slint `SwitchControl` in a host card).
+pub fn switch<M>(
+    key: &str,
+    label: &str,
+    checked: bool,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let caption = text(if checked { "On" } else { "Off" })
+        .font(sans(13.0, 400.0))
+        .color(if enabled { p.ink } else { p.muted })
+        .align(rune::Align::End)
+        .w(30.0);
+    toggle(key, label, caption, checked, enabled, p, action).h_full()
+}
+
+/// A whole-row switch: `leading` content, then the track (Slint `SwitchControl` with children).
+pub fn toggle<M>(
+    key: &str,
+    label: &str,
+    leading: El,
+    checked: bool,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let track = row()
+        .w(42.0)
+        .h(24.0)
+        .radius(12.0)
+        .px(3.0)
+        .center_y()
+        .fill(if checked { p.accent } else { p.ink.alpha(0.18) })
+        .opacity(if enabled { 1.0 } else { 0.62 })
+        .motion(theme::FEEDBACK_SPRING)
+        .child(
+            rune::el()
+                .w(if checked { 18.0 } else { 0.0 })
+                .frame_motion(theme::FEEDBACK),
+        )
+        .child(rune::el().size(18.0, 18.0).radius(9.0).fill(p.canvas));
+    let mut control = row()
+        .key(key.to_owned())
+        .role("switch")
+        .label(label.to_owned())
+        .checked(checked)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .gap(8.0)
+        .pr(8.0)
+        .center_y()
+        .radius(theme::TILE_RADIUS)
+        .child(leading)
+        .child(track);
+    if enabled {
+        control = interactive(control.on_press(action), p);
+    }
+    control
+}
+
+/// Diameter of the slider knob; the value maps onto the travel between its two rests.
+const KNOB: f32 = 22.0;
+
+/// What a slider gesture reports.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SliderEdit {
+    /// The value moved; more edits may follow.
+    Moved(f32),
+    /// The gesture or keyboard step ended on this value.
+    Committed(f32),
+}
+
+/// A labelled slider over a bounded [`Range`](crate::appearance::Range), showing its value as
+/// `shown` text (Slint `SliderControl`). Its touch drag is horizontal only, so a vertical pan
+/// over it still scrolls the page.
+#[allow(clippy::too_many_arguments)]
+pub fn slider<S: 'static>(
+    key: &str,
+    label: &str,
+    value: f32,
+    range: crate::appearance::Range,
+    shown: String,
+    enabled: bool,
+    p: &Palette,
+    edit: impl Fn(&mut S, SliderEdit) + 'static,
+) -> El {
+    let fraction = range.fraction(value);
+    let edit = std::rc::Rc::new(edit);
+    let rail = |fill: Color| rune::el().h(4.0).radius(2.0).fill(fill).min_w(0.0);
+    let track = row()
+        .w_full()
+        .h(40.0)
+        .px(KNOB / 2.0)
+        .center_y()
+        .opacity(if enabled { 1.0 } else { 0.62 })
+        .child(
+            rail(p.ink.alpha(0.18))
+                .grow(1.0)
+                .child(rail(if enabled { p.accent } else { p.muted }).w_frac(fraction)),
+        )
+        .child(
+            row()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center_y()
+                .child(rune::el().grow(fraction).min_w(0.0))
+                .child(
+                    rune::el()
+                        .size(KNOB, KNOB)
+                        .radius(KNOB / 2.0)
+                        .fill(p.canvas)
+                        .border(1.0, if enabled { p.accent } else { p.rule })
+                        .shadow(
+                            1.0,
+                            3.0,
+                            Color::BLACK.alpha(if p.dark { 0.48 } else { 0.18 }),
+                        ),
+                )
+                .child(rune::el().grow(1.0 - fraction).min_w(0.0)),
+        );
+    let caption = row()
+        .w_full()
+        .h(20.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(label.to_owned())
+                .font(sans(15.0, 600.0))
+                .color(if enabled { p.ink } else { p.muted })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(shown)
+                .key(format!("{key}-value"))
+                .font(mono(13.0, 400.0))
+                .color(if enabled { p.secondary } else { p.muted }),
+        );
+    let mut control = track
+        .key(key.to_owned())
+        .role("slider")
+        .label(label.to_owned())
+        .range_value(
+            f64::from(value),
+            f64::from(range.minimum),
+            f64::from(range.maximum),
+        )
+        .range_step(f64::from(range.step))
+        .focusable(enabled)
+        .disabled(!enabled)
+        .focus_ring(1.0, 0.0, p.accent);
+    if enabled {
+        let (drag, step, limit) = (edit.clone(), edit.clone(), edit);
+        control = control
+            .touch_drag_axis(true)
+            .on_drag(move |s: &mut S, d: &mut rune::Drag, _: &mut rune::Tx| {
+                let value = range.at((d.x - KNOB / 2.0) / (d.w - KNOB).max(1.0));
+                drag(
+                    s,
+                    if d.phase == rune::Phase::Up {
+                        SliderEdit::Committed(value)
+                    } else {
+                        SliderEdit::Moved(value)
+                    },
+                );
+            })
+            .on_step(move |s: &mut S, n: i32, _: &mut rune::Tx| {
+                let value = range.clamp(value + n as f32 * range.step);
+                step(s, SliderEdit::Committed(value));
+            })
+            .on_step_limit(move |s: &mut S, end: bool, _: &mut rune::Tx| {
+                let value = if end { range.maximum } else { range.minimum };
+                limit(s, SliderEdit::Committed(value));
+            });
+    }
+    col()
+        .w_full()
+        .h(68.0)
+        .px(12.0)
+        .pt(6.0)
+        .child(caption)
+        .child(control)
+}
+
+/// A checkbox row (the password modal's "Install this device’s public key").
+pub fn checkbox<M>(
+    key: &str,
+    label: &str,
+    checked: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    row()
+        .key(key.to_owned())
+        .role("checkbox")
+        .label(label.to_owned())
+        .checked(checked)
+        .focusable(true)
+        .radius(theme::TILE_RADIUS)
+        .min_h(44.0)
+        .padding(4.0)
+        .gap(8.0)
+        .center_y()
+        .on_press(action)
+        .child(
+            row()
+                .size(18.0, 18.0)
+                .radius(3.0)
+                .border(1.0, p.accent)
+                .fill(if checked {
+                    p.accent.alpha(0.18)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .center()
+                .child(
+                    text(if checked { "✓" } else { "" })
+                        .font(sans(13.0, 400.0))
+                        .color(p.ink),
+                ),
+        )
+        .child(body(label, 13.0, p.ink).grow(1.0).min_w(0.0))
+}
+
+/// A busy indicator: a ring breathing on the shared wall clock.
+pub fn spinner(size: f32, p: &Palette) -> El {
+    spinner_ink(size, p.secondary)
+}
+
+/// A [`spinner`] drawn in `ink`.
+pub fn spinner_ink(size: f32, ink: Color) -> El {
+    static STOPS: [(f32, f32); 3] = [(0.0, 0.25), (0.5, 1.0), (1.0, 0.25)];
+    rune::el()
+        .size(size, size)
+        .radius(size / 2.0)
+        .border(2.0, ink)
+        .cycle(Cycle {
+            period: 1.0,
+            phase: 0.0,
+            stops: &STOPS,
+            still: 0.7,
+            fps: Cycle::DISPLAY_RATE,
+        })
+}
+
+/// The "Advanced options" disclosure row (Slint `AdvancedOptions`).
+pub fn advanced_disclosure<M>(
+    key: &str,
+    open: bool,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let content = row()
+        .w_full()
+        .h(40.0)
+        .radius(theme::TILE_RADIUS)
+        .pl(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text("›")
+                .font(sans(19.0, 400.0))
+                .color(p.secondary)
+                .a11y_hidden()
+                .rotate(if open {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                })
+                .rotate_motion(theme::FEEDBACK),
+        )
+        .child(section_title("Advanced options", p));
+    let label = if open {
+        "Collapse advanced options"
+    } else {
+        "Expand advanced options"
+    };
+    action_surface(content, key, label, enabled, p, action).expanded(open)
+}
+
+/// Thickness of a scroll thumb.
+const THUMB: f32 = 3.0;
+/// Shortest scroll thumb.
+const THUMB_MIN: f32 = 24.0;
+
+/// Top and height of the thumb of a viewport scrolled to `at`, on a track inset by `inset` at
+/// both ends. A viewport that shows all its content has none.
+fn thumb_span(at: ScrollPos, inset: f32) -> (f32, f32) {
+    let (visible, hidden) = (at.viewport[1], at.max[1]);
+    let track = (visible - 2.0 * inset).max(0.0);
+    if hidden <= 0.0 {
+        return (inset, 0.0);
+    }
+    let height = (track * visible / (visible + hidden))
+        .max(THUMB_MIN)
+        .min(track);
+    let progress = (at.offset[1] / hidden).clamp(0.0, 1.0);
+    (inset + (track - height) * progress, height)
+}
+
+/// A vertical scroll viewport over `content`, a centred column at most `column` points wide with
+/// the thumb at its right edge (Slint `SceneScroll`). It is as tall as its content where its
+/// parent allows, and scrolls beside the column too. The thumb follows the scroll without
+/// rebuilding the view.
+pub fn scroll_view(key: &str, column: f32, content: El, p: &Palette) -> El {
+    scroll_view_with(key, column, content, p, |viewport| viewport)
+}
+
+/// [`scroll_view`] with its viewport passed through `finish`, such as to follow its position.
+pub fn scroll_view_with(
+    key: &str,
+    column: f32,
+    content: El,
+    p: &Palette,
+    finish: impl FnOnce(El) -> El,
+) -> El {
+    let thumb = Live::new([0.0; 4]);
+    let moved = thumb.clone();
+    // A row, so the viewport stretches to the height this gets, or gives it its own.
+    row()
+        .w_full()
+        .min_h(0.0)
+        .shrink()
+        .child(finish(
+            col()
+                .key(key.to_owned())
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .scroll(ScrollSpec::default())
+                .on_scroll_offset(move |at| {
+                    let (top, height) = thumb_span(at, THUMB);
+                    let width = at.viewport[0];
+                    let right = (width + width.min(column)) / 2.0;
+                    moved.snap([right - 2.0 * THUMB, top, THUMB, height]);
+                })
+                .child(content.w_full().max_w(column)),
+        ))
+        .child(
+            rune::el()
+                .key(format!("{key}-thumb"))
+                .absolute(0.0, 0.0)
+                .live_rect(&thumb)
+                .radius(2.0)
+                .fill(p.muted.alpha(0.52))
+                .a11y_hidden(),
+        )
+}
+
+/// Where a dialog card rests over its scrim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DialogPlace {
+    /// Centred in the window.
+    Center,
+    /// Resting on the window's bottom margin.
+    Bottom,
+}
+
+/// How a dialog sits on the page below it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DialogLook {
+    /// Where the card rests.
+    pub place: DialogPlace,
+    /// Card and scrim fade as one, as Slint's SSH dialogs do. Otherwise the card fades over the
+    /// page its scrim has already dimmed.
+    pub fades_with_scrim: bool,
+    /// A press beside the card dismisses the dialog.
+    pub closes_beside: bool,
+}
+
+/// A dialog's layers, bottom first.
+pub struct Dialog {
+    /// The scrim, unless it is part of `surface`.
+    pub scrim: Option<El>,
+    /// The modal surface holding the card.
+    pub surface: El,
+}
+
+/// A modal card over a scrim (Slint `ConsentDialog` and the remote dialogs). Presses beside the
+/// card never reach the page. The scrim fades in while the card rises 24 points; the card is no
+/// taller than the room between `insets`, so `content` holds what may need to scroll in a
+/// [`scroll_view`]. The dialog holds focus while open, and Back or Escape runs `dismiss`. A Back
+/// gesture sinks the card and lifts the scrim.
+pub fn modal<S: 'static>(
+    key: &str,
+    look: DialogLook,
+    content: El,
+    p: &Palette,
+    insets: Insets,
+    travel: motion::Travel,
+    dismiss: impl Fn(&mut S) + Clone + 'static,
+) -> Dialog {
+    let layer = |key: String| {
+        col()
+            .key(key)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    };
+    let mut card = panel(p)
+        .key(format!("{key}-panel"))
+        .w_full()
+        .max_w(420.0)
+        .max_h_full()
+        .min_h(0.0)
+        .child(content.w_full().min_h(0.0).shrink());
+    let mut surface = layer(key.to_owned());
+    if look.closes_beside {
+        card = card.on_background_press(|_: &mut S| {});
+        surface = surface.on_background_press(dismiss.clone());
+    }
+    let scrim = if look.fades_with_scrim {
+        surface = surface.fill(p.scrim());
+        None
+    } else {
+        let scrim = layer(format!("{key}-scrim")).fill(p.scrim());
+        Some(motion::carried(scrim, motion::fade(), travel))
+    };
+    let surface = surface
+        .items_center()
+        .pt(insets.top + theme::DIALOG_MARGIN)
+        .pr(insets.right + theme::DIALOG_MARGIN)
+        .pb(insets.bottom + theme::DIALOG_MARGIN)
+        .pl(insets.left + theme::DIALOG_MARGIN)
+        .modal(false, dismiss)
+        .child(motion::carried(
+            card,
+            // The surface already fades it.
+            Transition::offset(0.0, 24.0),
+            travel,
+        ));
+    let surface = match look.place {
+        DialogPlace::Center => surface.justify_center(),
+        DialogPlace::Bottom => surface.justify_end(),
+    };
+    Dialog {
+        scrim,
+        surface: motion::carried(surface, motion::fade(), travel),
+    }
+}
+
+/// Whether a drawn element is at rest with about a line's height of it in view.
+pub(crate) fn in_view(e: &ElementInfo) -> bool {
+    const LINE: f32 = 13.0;
+    let ([_, _, _, height], [_, _, wide, tall]) = (e.rect, e.visible);
+    !(e.exiting || e.moving || e.scrolling) && wide > 0.0 && tall > 0.0 && tall >= height.min(LINE)
+}
+
+/// Status text assistive technology announces when it changes.
+pub fn announced(element: El) -> El {
+    element.live_region(LiveRegion::Polite)
+}
+
+/// A row of trailing actions.
+pub fn actions(children: impl IntoIterator<Item = El>) -> El {
+    row().w_full().gap(8.0).justify_end().children(children)
+}
+
+/// A composer action disc (Slint `ComposerActionButton`): a 44-point target around a 38-point
+/// disc. The primary disc is ink with a canvas arrow; the secondary one a faint tint.
+pub fn composer_action<M>(
+    key: &str,
+    glyph: &'static Icon,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let face = match (primary, enabled) {
+        (true, true) => p.ink,
+        (true, false) => p.ink.alpha(0.08),
+        (false, true) => p.ink.alpha(if p.dark { 0.10 } else { 0.07 }),
+        (false, false) => Color::TRANSPARENT,
+    };
+    let ink = match (primary, enabled) {
+        (_, false) => p.muted,
+        (true, true) => p.canvas,
+        (false, true) => p.secondary,
+    };
+    let mut disc = row()
+        .size(38.0, 38.0)
+        .radius(19.0)
+        .fill(face)
+        .center()
+        // Slint fits the glyph with its 2-point stroke inside an 18-point box.
+        .child(icon(glyph, 16.0).color(ink));
+    if enabled {
+        disc = disc
+            .hover(if primary {
+                p.ink_over_canvas(0.82)
+            } else {
+                p.ink.alpha(if p.dark { 0.18 } else { 0.14 })
+            })
+            .press(if primary {
+                p.ink_over_canvas(0.68)
+            } else {
+                p.ink.alpha(if p.dark { 0.26 } else { 0.22 })
+            });
+    }
+    let mut target = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .focusable(enabled)
+        .disabled(!enabled)
+        .size(COMPOSER_ACTION, COMPOSER_ACTION)
+        .center()
+        .child(disc);
+    if enabled {
+        target = target.on_press(action);
+    }
+    target
+}
+
+/// The glass composer bubble (Slint `Composer`): optional draft chips above, then the editor
+/// with its trailing actions on one blurred surface. `room` is the height left for the editor.
+pub fn composer_bubble(editor: El, room: f32, actions: Vec<El>, chips: Vec<El>, p: &Palette) -> El {
+    // Keyed so a status line inserted above it never remounts the editor and drops its focus
+    // (and the soft keyboard) mid-conversation.
+    col()
+        .key("composer")
+        .w_full()
+        .gap(CHIPS_GAP)
+        .children(composer_chips(chips, f32::INFINITY).map(|(chips, _)| chips))
+        .child(composer_face(editor, room, actions, p, Blur::Own))
+}
+
+/// The composer's draft chips and their height, right-aligned in one column, or nothing without
+/// chips. It scrolls past three rows, or past the fewer that leave a composer in `room` points.
+pub fn composer_chips(chips: Vec<El>, room: f32) -> Option<(El, f32)> {
+    const STRIDE: f32 = CHIP_HEIGHT + 2.0;
+    (!chips.is_empty()).then(|| {
+        let most = chips.len().min(3) as f32;
+        let rows = ((room - COMPOSER_HEIGHT - CHIPS_GAP) / STRIDE).floor();
+        let height = rows.clamp(1.0, most) * STRIDE;
+        let chips = col()
+            .role("region")
+            .label("Draft attachments")
+            .w_full()
+            .max_h(height)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .w_full()
+                    .py(1.0)
+                    .gap(STRIDE - CHIP_HEIGHT)
+                    .items_end()
+                    .children(chips),
+            );
+        (chips, height)
+    })
+}
+
+/// Height of a draft chip.
+const CHIP_HEIGHT: f32 = 26.0;
+/// Distance from the draft chips to the composer.
+pub const CHIPS_GAP: f32 = 6.0;
+/// Height of a composer holding one line.
+pub const COMPOSER_HEIGHT: f32 = 56.0;
+/// What a composer adds to the height of its editor.
+pub const COMPOSER_RIM: f32 = COMPOSER_HEIGHT - COMPOSER_ACTION;
+
+/// Height of a composer action, and of its editor holding one line.
+const COMPOSER_ACTION: f32 = 44.0;
+/// Tallest composer editor before its text scrolls.
+const COMPOSER_TEXT_MAX: f32 = 156.0;
+
+/// Corner radius of [`composer_face`].
+pub const COMPOSER_RADIUS: f32 = 28.0;
+
+/// The composer's glass surface: the editor, which scrolls past `room` points or
+/// [`COMPOSER_TEXT_MAX`], with its trailing actions.
+pub fn composer_face(editor: El, room: f32, actions: Vec<El>, p: &Palette, blur: Blur) -> El {
+    material(
+        row().w_full().min_h(COMPOSER_HEIGHT),
+        COMPOSER_RADIUS,
+        p.canvas,
+        p,
+        blur,
+        Taps::Stop,
+    )
+    .focus_within_ring(1.0, 0.0, p.glass_focus_rim(0.65))
+    .pl(20.0)
+    .pr(6.0)
+    .py(COMPOSER_RIM / 2.0)
+    .gap(4.0)
+    .items_end()
+    .child(composer_text(editor, room, p).grow(1.0).min_w(0.0))
+    .children(actions)
+}
+
+/// What a composer editor accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComposerText {
+    /// Prose, with the keyboard's capitalization and corrections, over several lines.
+    Message,
+    /// One literal line for a terminal, wrapped over several rows and never holding a break.
+    Literal,
+}
+
+/// The editor of a [`composer_face`]: one line centred in the bubble, growing with its text.
+pub fn composer_editor<S: 'static>(
+    edit: &TextEdit,
+    key: &str,
+    label: &str,
+    kind: ComposerText,
+    enabled: bool,
+    p: &Palette,
+    lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
+) -> El {
+    let style = sans(15.0, 400.0);
+    let editor = text_input(edit, style)
+        .key(key.to_owned())
+        .label(label.to_owned())
+        .placeholder(label.to_owned(), p.muted)
+        .color(p.ink)
+        .w_full()
+        .min_h(COMPOSER_ACTION)
+        .py((COMPOSER_ACTION - crate::fonts::sans_line(15.0)) / 2.0)
+        .disabled(!enabled)
+        .on_edit(lens);
+    match kind {
+        ComposerText::Message => editor
+            .wrap_anywhere()
+            .autocapitalize(Autocapitalize::Sentences)
+            .autocorrect(true),
+        ComposerText::Literal => editor
+            .single_line()
+            // A single line shrinks to its viewport, which then has nothing to scroll.
+            .shrink_by(0.0)
+            .wrap()
+            .wrap_anywhere()
+            .autocapitalize(Autocapitalize::None)
+            .autocorrect(false),
+    }
+}
+
+/// `editor` in a viewport of at most `room` points with its scroll thumb in the gutter beside it.
+fn composer_text(editor: El, room: f32, p: &Palette) -> El {
+    /// Inset of the track from the ends of the viewport.
+    const INSET: f32 = 2.0;
+    let track = Live::new([0.0; 4]);
+    let thumb = Live::new([0.0; 4]);
+    let bar = |at: &Live<[f32; 4]>, fill| {
+        rune::el()
+            .absolute(0.0, 0.0)
+            .live_rect(at)
+            .radius(2.0)
+            .fill(fill)
+            .a11y_hidden()
+    };
+    let bars = [
+        bar(&track, p.ink.alpha(0.06)).key("composer-track"),
+        bar(&thumb, p.muted.alpha(0.68)).key("composer-thumb"),
+    ];
+    let viewport = col()
+        .key("composer-text")
+        .grow(1.0)
+        .min_w(0.0)
+        .max_h(room.clamp(COMPOSER_ACTION, COMPOSER_TEXT_MAX))
+        .scroll(ScrollSpec::default())
+        .on_scroll_offset(move |at| {
+            let left = at.viewport[0] + 1.0;
+            let (top, height) = thumb_span(at, INSET);
+            let length = if height > 0.0 {
+                at.viewport[1] - 2.0 * INSET
+            } else {
+                0.0
+            };
+            track.snap([left, INSET, THUMB, length]);
+            thumb.snap([left, top, THUMB, height]);
+        })
+        .child(editor);
+    // The gutter the thumb is drawn in, and the gap before the first action.
+    row().pr(6.0).child(viewport).children(bars)
+}
+
+/// A draft attachment chip with its remove cross.
+pub fn draft_chip<M>(
+    key: &str,
+    glyph: &str,
+    name: &str,
+    enabled: bool,
+    p: &Palette,
+    remove: impl IntoPressHandler<M>,
+) -> El {
+    let mut cross = row()
+        .key(format!("remove-{key}"))
+        .role("button")
+        .label(format!("Remove attachment {name}"))
+        .focusable(enabled)
+        .disabled(!enabled)
+        .size(32.0, CHIP_HEIGHT)
+        .center()
+        .child(text("×").font(sans(17.0, 400.0)).color(if enabled {
+            p.secondary
+        } else {
+            p.muted
+        }));
+    if enabled {
+        cross = cross.on_press(remove);
+    }
+    let mut chip = row()
+        .key(format!("chip-{key}"))
+        .h(CHIP_HEIGHT)
+        .max_w_full()
+        .radius(CHIP_HEIGHT / 2.0)
+        .fill(p.pill_tint)
+        .pl(10.0)
+        .gap(5.0)
+        .center_y();
+    if !glyph.is_empty() {
+        chip = chip.child(
+            text(glyph.to_owned())
+                .font(mono(13.0, 400.0))
+                .color(p.secondary),
+        );
+    }
+    // Slint fades staged attachments in and out over `Theme.feedback`.
+    motion::feedback(
+        chip.child(
+            text(name.to_owned())
+                .font(sans(13.0, 400.0))
+                .color(p.secondary)
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(cross),
+        motion::rise(6.0),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As in Slint: one row at least, and never more than leave room for a one-line composer.
+    #[test]
+    fn draft_chips_take_only_the_rows_there_is_room_for() {
+        let height = |files: usize, room: f32| {
+            let chips = (0..files).map(|_| row()).collect();
+            composer_chips(chips, room).map(|(_, height)| height)
+        };
+        assert_eq!(height(0, 500.0), None);
+        assert_eq!(height(1, 500.0), Some(28.0));
+        assert_eq!(height(7, 500.0), Some(84.0));
+        assert_eq!(height(7, 56.0 + 6.0 + 56.0), Some(56.0));
+        assert_eq!(height(7, 100.0), Some(28.0));
+        assert_eq!(height(7, 0.0), Some(28.0));
+    }
+}

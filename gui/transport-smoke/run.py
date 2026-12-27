@@ -455,7 +455,6 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str, *, fixtur
     require(len(registry["workspaces"]) == len(fixture_workspaces) + 1,
             "unexpected number of native fixture workspaces")
     workspace, = (entry for entry in registry["workspaces"] if entry["id"] not in fixture_workspaces)
-    window, = workspace["windows"]
     panes = registry["panes"]
     retired = [item for item in panes if item["id"] in retired_fixture_panes]
     require(len(retired) == len(retired_fixture_panes)
@@ -463,6 +462,8 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str, *, fixtur
             "a temporary direct fixture pane retained a live window")
     pane, = (item for item in panes if item["id"] not in retired_fixture_panes)
     pane_id = created["pane_id"]
+    # The daemon lists the workspace's own chat window beside the fixture pane's.
+    window, = (entry for entry in workspace["windows"] if entry["id"] == pane["window_id"])
     require(workspace["id"] == created["workspace_id"] and workspace["name"] == workspace_name,
             "inspect did not return the fixture workspace")
     require(window["layout"] == {"kind": "leaf", "pane_id": pane_id},

@@ -31,9 +31,9 @@ local debug keystore. The foreground app's launcher name is `bkpr` in both modes
 
 Both flavors launch `dev.bkpr.android.BkprActivity`, a small `NativeActivity` subclass, and still render with Slint. The APK builder applies the [Slint Android Back patch](slint-android-1.19.1-back.patch) and [touch cancellation fix](slint-core-1.19.1-touch-cancel.patch) to private copies of the locked Slint 1.19.1 sources. The native patch leaves Android in charge at the app root and lets touchscreen moves reach `DecorView`, where Android 15+ generates gesture progress. Once Android starts Back, Slint yields its touch stream; the core patch ensures a cancelled touch never acts like a tap, including when Android dismisses or restores the IME. Slint still handles keyboard input, IME composition and insets. Use the APK builder rather than invoking Cargo directly for Android.
 
-The **Android preview** GitHub Actions workflow builds the offline and foreground ARM64 debug APKs, verifies the NativeActivity entrypoint, signatures and permissions, and retains both APKs for three days. It does not run an emulator or upload to Play.
+CI no longer builds these Slint apps. The **Android APKs** GitHub Actions workflow builds and verifies the [official Rune app](../rune/README.md#reproducing-a-build) and retains its ARM64 debug APK for three days. The workflow does not run an emulator or upload to Play.
 
-Ordinary PRs and pushes to `main` call the Android workflow from **Build, cache and publish**. **Android preview** also supports manual dispatch. The tagged build compiles only the foreground app in release mode, signs it with the existing phone-test identity and attaches `bkpr-mobile-phone-test-arm64-v8a-<tag>.apk` (for example, `bkpr-mobile-phone-test-arm64-v8a-v0.13.2.apk`) to the GitHub Release after the build gates pass. The release tag in each asset's filename keeps downloads from different versions separate; internal CI artifact names stay unchanged. Tagged builds are optimized and non-debuggable; PR and manual preview builds remain debug packages. Subsequent tagged APKs can update the app without deleting its SSH key or pairing. An older APK installed from a PR or local build has a different signer and must be removed before the first tagged install. The APK is for sideloading, not a Play bundle.
+Ordinary PRs and pushes to `main` call the Android workflow from **Build, cache and publish**. **Android APKs** also supports manual dispatch. The tagged build compiles the app in release mode, signs it with the existing phone-test identity and attaches `bkpr-mobile-phone-test-arm64-v8a-<tag>.apk` (for example, `bkpr-mobile-phone-test-arm64-v8a-v0.13.2.apk`) to the GitHub Release after the build gates pass. The release tag in each asset's filename keeps downloads from different versions separate; internal CI artifact names stay unchanged. Tagged builds are optimized and non-debuggable; PR and manual builds remain debug packages. Subsequent tagged APKs can update the app without deleting its SSH key or pairing. An older APK installed from a PR or local build has a different signer and must be removed before the first tagged install. The APK is for sideloading, not a Play bundle.
 
 The tagged job needs the repository Actions secrets `ANDROID_TEST_KEYSTORE` (base64 of a PKCS#12 keystore with alias `bkpr-phone-test`) and `ANDROID_TEST_STORE_PASSWORD`. Keep a private backup and don't rotate this test key between builds; PR and branch builds don't use it.
 
@@ -278,7 +278,7 @@ After building the native pair and Linux foreground client, the private real-SSH
 ```sh
 nix develop .#mobile -c bash -eu -c '
   unshare --map-current-user --keep-caps --mount --propagation private \
-    --net --pid --fork --kill-child=TERM --mount-proc -- \
+    --net --pid --fork --kill-child=KILL --mount-proc -- \
     python3 -I -B gui/transport-smoke/prompts.py \
       --pair "$PWD/target/debug" \
       --client "$PWD/gui/target/debug/bkpr-foreground-pane" \
@@ -286,7 +286,7 @@ nix develop .#mobile -c bash -eu -c '
 '
 ```
 
-`gui/transport-smoke/android_prompts.py` additionally drives a fresh API 35 emulator through AndroidKeyStore enrollment, role consent and real OS clipboard decisions. It takes `--sdk`, `--pair`, `--apk` and a new `--out` directory under the same private namespace wrapper in `.#mobile-android-lab`. It uses synthetic harness actors, not model services; receipts, screenshots and owned-process cleanup are retained with the result.
+`gui/transport-smoke/android_prompts.py` additionally drives a fresh API 35 emulator through AndroidKeyStore enrollment, role consent and real OS clipboard decisions. It takes `--sdk`, `--pair`, `--apk` and a new `--out` directory under the same private namespace wrapper in `.#mobile-android-lab`. It uses synthetic harness actors, not model services; receipts, screenshots and owned-process cleanup are retained with the result. `gui/transport-smoke/android_chat.py` takes the same arguments and covers posting, lost receipts, new panes and reconnection. `android_prompts.py` and `push.py` also take `--upgrade-from APK` to install that build first and `--apk` over it.
 
 ### Scrolling measurements
 

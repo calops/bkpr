@@ -1,0 +1,1224 @@
+diff --git a/crates/rune-edit/src/composing_region.rs b/crates/rune-edit/src/composing_region.rs
+index 2e9d165a5c83172ac028269f5058b256053050f0..e6c17e463931f714c604261de3a0ec998db1d5ac 100644
+--- a/crates/rune-edit/src/composing_region.rs
++++ b/crates/rune-edit/src/composing_region.rs
+@@ -34,6 +34,17 @@ pub enum RegionEdit {
+     Replace(Box<Ime>),
+     /// Deletes the selection, or the composition and what it replaces.
+     DeleteSelection,
++    /// Deletes the two byte ranges around `selection`, preserving the selection itself. `extra`
++    /// counts units outside the window before and after the ranges, in code points or UTF-16.
++    /// All ranges must still be placeable before any text is deleted.
++    DeleteSurrounding {
++        before: Range<usize>,
++        selection: Range<usize>,
++        after: Range<usize>,
++        extra: (usize, usize),
++        in_code_points: bool,
++        seen: SeenText,
++    },
+     /// Selects a byte range for what follows. When its text cannot be told, nothing changes, and
+     /// further input method edits are refused until [`TextEdit::track_edits`].
+     Select { range: Range<usize>, seen: SeenText },
+@@ -47,7 +58,7 @@ pub struct RegionReport {
+     pub range: Option<Range<usize>>,
+     /// Whether [`TextEdit::track_edits`] is in effect.
+     pub tracked: bool,
+-    /// Marks and replacements refused so far; when it grows the input method must read again.
++    /// Refusals so far; when it changes the input method must read again.
+     pub refused: u32,
+ }
+ 
+@@ -62,36 +73,38 @@ struct Splice {
+ struct State {
+     range: Option<Range<usize>>,
+     journal: VecDeque<Splice>,
+-    refused: u32,
+     /// Set by a refused replacement: what follows is based on text the field never took.
+     refusing: bool,
+ }
+ 
+ /// Compared and hashed without the journal, which is not shown.
+ #[derive(Clone, Default)]
+-pub(crate) struct ComposingRegion(Option<Box<State>>);
++pub(crate) struct ComposingRegion {
++    state: Option<Box<State>>,
++    refused: u32,
++}
+ 
+ impl ComposingRegion {
+     fn range(&self) -> Option<&Range<usize>> {
+-        self.0.as_deref()?.range.as_ref()
++        self.state.as_deref()?.range.as_ref()
+     }
+ 
+     fn shown(&self) -> (Option<&Range<usize>>, u32) {
+-        self.0.as_deref().map_or((None, 0), |s| (s.range.as_ref(), s.refused))
++        (self.range(), self.refused)
+     }
+ 
+     pub(crate) fn is_tracked(&self) -> bool {
+-        self.0.is_some()
++        self.state.is_some()
+     }
+ 
+     /// Ends the mark and tracking.
+     pub(crate) fn clear(&mut self) {
+-        self.0 = None;
++        self.state = None;
+     }
+ 
+     /// Ends the mark and forgets the edits that led here, as replacing the document does.
+     pub(crate) fn forget(&mut self) {
+-        if let Some(state) = self.0.as_deref_mut() {
++        if let Some(state) = self.state.as_deref_mut() {
+             state.range = None;
+             state.journal.clear();
+         }
+@@ -99,18 +112,20 @@ impl ComposingRegion {
+ 
+     /// The mark without its journal, for a detached snapshot.
+     pub(crate) fn view(&self) -> Self {
+-        Self(self.0.as_deref().map(|s| {
+-            let (range, refused, refusing) = (s.range.clone(), s.refused, s.refusing);
+-            Box::new(State { range, journal: VecDeque::new(), refused, refusing })
+-        }))
++        Self {
++            state: self.state.as_deref().map(|s| {
++                Box::new(State { range: s.range.clone(), journal: VecDeque::new(), refusing: s.refusing })
++            }),
++            refused: self.refused,
++        }
+     }
+ 
+     fn unmark(&mut self) -> Option<Range<usize>> {
+-        self.0.as_deref_mut()?.range.take()
++        self.state.as_deref_mut()?.range.take()
+     }
+ 
+     fn splice(&mut self, rev: u64, shift: TransformShift) {
+-        let Some(state) = self.0.as_deref_mut() else { return };
++        let Some(state) = self.state.as_deref_mut() else { return };
+         if shift.del == 0 && shift.ins == 0 {
+             return;
+         }
+@@ -125,27 +140,65 @@ impl ComposingRegion {
+     /// `range` as `seen` had it, in the text at revision `now`. `None` when its text is gone, an
+     /// edit in between is unknown, or the edits `seen` counts are not exactly those in between.
+     fn place(&self, mut range: Range<usize>, seen: &SeenText, now: u64) -> Option<Range<usize>> {
++        self.reconcile(seen, now, |shift| {
++            range = move_range(range.clone(), shift)?;
++            Some(())
++        })?;
++        Some(range)
++    }
++
++    /// Verifies the input method's optimistic edits or rebases unchanged offsets across the
++    /// editor's own edits. Mixing the two histories would make the offsets ambiguous.
++    fn reconcile(
++        &self,
++        seen: &SeenText,
++        now: u64,
++        mut rebase: impl FnMut(TransformShift) -> Option<()>,
++    ) -> Option<()> {
+         let start = seen.revision?;
+         let mut at = start;
+         let mut own = seen.edits.iter();
+-        for Splice { rev, shift } in self.0.iter().flat_map(|s| &s.journal).filter(|s| s.rev > start) {
++        for Splice { rev, shift } in self.state.iter().flat_map(|s| &s.journal).filter(|s| s.rev > start) {
+             if *rev > at + 1 {
+                 return None;
+             }
+             at = *rev;
+-            if seen.edits.is_empty() && range.is_empty() && shift.at < range.start {
+-                let at = range.start.checked_sub(shift.del).filter(|at| *at >= shift.at)? + shift.ins;
+-                range = at..at;
+-            } else if seen.edits.is_empty() {
+-                range = shift_range(range, shift.at, shift.del, shift.ins)?;
++            if seen.edits.is_empty() {
++                rebase(*shift)?;
+             } else if own.next() != Some(&(shift.at..shift.at + shift.del, shift.ins)) {
+                 return None;
+             }
+         }
+-        (at == now && own.next().is_none()).then_some(range)
++        (at == now && own.next().is_none()).then_some(())
++    }
++}
++
++fn move_range(range: Range<usize>, shift: TransformShift) -> Option<Range<usize>> {
++    if range.is_empty() && shift.at < range.start {
++        let at = range.start.checked_sub(shift.del).filter(|at| *at >= shift.at)? + shift.ins;
++        Some(at..at)
++    } else {
++        shift_range(range, shift.at, shift.del, shift.ins)
+     }
+ }
+ 
++/// A delete must not consume newly inserted text or guess at a range an edit overlapped.
++fn move_delete(range: Range<usize>, shift: TransformShift) -> Option<Range<usize>> {
++    if !range.is_empty() && shift.at < range.end && shift.at + shift.del > range.start {
++        return None;
++    }
++    move_range(range, shift)
++}
++
++fn extra_bytes(mut chars: impl Iterator<Item = char>, mut units: usize, in_code_points: bool) -> usize {
++    let mut bytes = 0;
++    while units != 0 && let Some(ch) = chars.next() {
++        bytes += ch.len_utf8();
++        units = units.saturating_sub(if in_code_points { 1 } else { ch.len_utf16() });
++    }
++    bytes
++}
++
+ impl PartialEq for ComposingRegion {
+     fn eq(&self, other: &Self) -> bool {
+         self.shown() == other.shown()
+@@ -198,7 +251,7 @@ impl TextEdit {
+             revision: self.content_revision(),
+             range: self.composing_region(),
+             tracked: self.region.is_tracked(),
+-            refused: self.region.0.as_deref().map_or(0, |s| s.refused),
++            refused: self.region.refused,
+         }
+     }
+ 
+@@ -206,7 +259,7 @@ impl TextEdit {
+     /// method edits again after a refusal. A host calls it once it has read the field's text.
+     #[doc(hidden)]
+     pub fn track_edits(&mut self) {
+-        self.region.0.get_or_insert_default().refusing = false;
++        self.region.state.get_or_insert_default().refusing = false;
+     }
+ 
+     /// Moves the mark through an edit just made to `text`, in the order edits were made.
+@@ -255,13 +308,12 @@ impl TextEdit {
+     /// Whether an input method event is based on a replacement this field refused.
+     #[doc(hidden)]
+     pub fn refuses_ime(&self) -> bool {
+-        self.region.0.as_deref().is_some_and(|s| s.refusing)
++        self.region.state.as_deref().is_some_and(|s| s.refusing)
+     }
+ 
+     fn refuse(&mut self, refusing: bool) {
+-        let state = self.region.0.get_or_insert_default();
+-        state.refused = state.refused.wrapping_add(1);
+-        state.refusing |= refusing;
++        self.region.refused = self.region.refused.wrapping_add(1);
++        self.region.state.get_or_insert_default().refusing |= refusing;
+     }
+ 
+     pub(crate) fn edit_region(&mut self, edit: &RegionEdit) -> EditOutcome {
+@@ -274,7 +326,7 @@ impl TextEdit {
+                 let placed = self.region.place(range.clone(), seen, self.content_revision());
+                 let valid = |r: &Range<usize>| self.text.get(r.clone()).is_some_and(|t| !t.is_empty());
+                 match placed.filter(valid) {
+-                    Some(range) => self.region.0.get_or_insert_default().range = Some(range),
++                    Some(range) => self.region.state.get_or_insert_default().range = Some(range),
+                     None => self.refuse(false),
+                 }
+             }
+@@ -292,6 +344,13 @@ impl TextEdit {
+                 }
+             }
+             RegionEdit::DeleteSelection => self.delete_selection_for_ime(),
++            RegionEdit::DeleteSurrounding { before, selection, after, extra, in_code_points, seen } => {
++                if !self.delete_surrounding_for_ime(
++                    [before.clone(), selection.clone(), after.clone()], *extra, *in_code_points, seen,
++                ) {
++                    self.refuse(true);
++                }
++            }
+             RegionEdit::Select { range, seen } => {
+                 let placed = self.region.place(range.clone(), seen, self.content_revision());
+                 match placed.filter(|r| !self.is_composing() && self.text.get(r.clone()).is_some()) {
+@@ -306,6 +365,59 @@ impl TextEdit {
+         EditOutcome::default()
+     }
+ 
++    fn delete_surrounding_for_ime(
++        &mut self,
++        [mut before, mut selection, mut after]: [Range<usize>; 3],
++        extra: (usize, usize),
++        in_code_points: bool,
++        seen: &SeenText,
++    ) -> bool {
++        if self.is_composing() || self.region.reconcile(seen, self.content_revision(), |shift| {
++            // The input method has no offsets for the portion outside its window.
++            if extra != (0, 0) {
++                return None;
++            }
++            before = move_delete(before.clone(), shift)?;
++            selection = move_range(selection.clone(), shift)?;
++            after = move_delete(after.clone(), shift)?;
++            Some(())
++        }).is_none() {
++            return false;
++        }
++        let Some(prefix) = self.text.get(..before.start) else { return false };
++        let Some(suffix) = self.text.get(after.end..) else { return false };
++        before.start -= extra_bytes(prefix.chars().rev(), extra.0, in_code_points);
++        after.end += extra_bytes(suffix.chars(), extra.1, in_code_points);
++        let cover = |r: Range<usize>| {
++            if r.is_empty() { r } else {
++                let (a, b) = self.cover_pills(r.start, r.end);
++                a..b
++            }
++        };
++        let (before, after) = (cover(before), cover(after));
++        if before.end > selection.start || after.start < selection.end
++            || [&before, &selection, &after].into_iter().any(|r| self.text.get(r.clone()).is_none())
++        {
++            return false;
++        }
++        if before.is_empty() && after.is_empty() {
++            return true;
++        }
++        if before.end == after.start {
++            self.replace((before.start, after.end), "", EditKind::Delete);
++        } else {
++            if !after.is_empty() {
++                self.replace((after.start, after.end), "", EditKind::Delete);
++            }
++            if !before.is_empty() {
++                self.replace((before.start, before.end), "", EditKind::Delete);
++            }
++        }
++        let removed = before.len();
++        self.set_selection(selection.start - removed, selection.end - removed);
++        true
++    }
++
+     fn delete_selection_for_ime(&mut self) {
+         self.cancel_composition();
+         let (a, b) = self.range();
+diff --git a/crates/rune-el/src/edit_stub/types.rs b/crates/rune-el/src/edit_stub/types.rs
+index 9b663d2bc3c5ed28462e76b9f2424d598aa1936e..c508399be06a29225f9fd460d34e1ebcedbb3560 100644
+--- a/crates/rune-el/src/edit_stub/types.rs
++++ b/crates/rune-el/src/edit_stub/types.rs
+@@ -316,6 +316,15 @@ pub enum RegionEdit {
+     Mark { range: Range<usize>, seen: SeenText },
+     Replace(Box<Ime>),
+     DeleteSelection,
++    /// Deletes the ranges before and after the editor selection.
++    DeleteSurrounding {
++        before: Range<usize>,
++        selection: Range<usize>,
++        after: Range<usize>,
++        extra: (usize, usize),
++        in_code_points: bool,
++        seen: SeenText,
++    },
+     Select { range: Range<usize>, seen: SeenText },
+ }
+ 
+diff --git a/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt b/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt
+index 73554435d9350e0ecf7e6209daeaae0a68ea4059..58320702463acc2a3a3058f334dc797970f4c89a 100644
+--- a/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt
+@@ -12,6 +12,8 @@ import android.view.inputmethod.ExtractedTextRequest
+ import android.view.inputmethod.InputConnection
+ import android.view.inputmethod.InputContentInfo
+ import android.view.inputmethod.SurroundingText
++import java.lang.ref.ReferenceQueue
++import java.lang.ref.WeakReference
+ 
+ /**
+  * [InputConnection] bridging Android soft keyboards (IME) to [RuneView].
+@@ -31,14 +33,18 @@ internal class RuneInputConnection(
+ ) : InputConnection {
+ 
+     private var batchDepth: Int = 0
+-    private var open: Boolean = true
++    private var closed: Boolean = false
++    private val open: Boolean
++        get() = !closed && view.isImeOpen(session)
+ 
+     override fun beginBatchEdit(): Boolean {
+-        if (open) batchDepth += 1
+-        return open
++        if (!open) return false
++        batchDepth += 1
++        return true
+     }
+ 
+     override fun endBatchEdit(): Boolean {
++        if (!open) return false
+         if (batchDepth > 0) {
+             batchDepth -= 1
+         }
+@@ -182,7 +188,7 @@ internal class RuneInputConnection(
+         flags: Int,
+         opts: Bundle?,
+     ): Boolean {
+-        return open && view.onImeCommitContent(inputContentInfo, flags)
++        return open && view.onImeCommitContent(inputContentInfo, flags, session)
+     }
+ 
+     /** Rune reports selection updates via `InputMethodManager.updateSelection`. */
+@@ -193,26 +199,45 @@ internal class RuneInputConnection(
+     override fun reportFullscreenMode(enabled: Boolean): Boolean = false
+ 
+     override fun closeConnection() {
++        if (closed) return
++        closed = true
+         batchDepth = 0
+-        open = false
++        view.closeImeConnection(session)
+     }
+ }
+ 
+-/** Keeps one [RuneInputConnection] open for [view]. Its predecessors are closed. */
++/** Reclaims native connection IDs Android discards without calling `closeConnection`. */
+ internal class RuneInputConnectionOwner(private val view: RuneView) {
+-    private var current: RuneInputConnection? = null
++    private class Tracked(
++        connection: RuneInputConnection,
++        val session: Long,
++        discarded: ReferenceQueue<RuneInputConnection>,
++    ) : WeakReference<RuneInputConnection>(connection, discarded)
++
++    private val discarded = ReferenceQueue<RuneInputConnection>()
++    private val connections = mutableMapOf<Long, Tracked>()
++
++    fun open(): RuneInputConnection? {
++        while (true) {
++            val unused = discarded.poll() as? Tracked ?: break
++            close(unused.session)
++        }
++        val session = view.openIme()
++        if (session == 0L) return null
++        // Android can create a connection on bind, discard it, and keep the previous one.
++        return RuneInputConnection(view, session).also {
++            connections[session] = Tracked(it, session, discarded)
++        }
++    }
+ 
+-    fun open(): RuneInputConnection {
+-        close()
+-        return RuneInputConnection(view, view.openIme()).also { current = it }
++    /** Retires only the connection Android closed or discarded. */
++    fun close(session: Long) {
++        if (connections.remove(session) != null) view.retireIme(session)
+     }
+ 
+-    /**
+-     * Closes the connection from Rune's side. `InputMethodManager.restartInput` closes it too, but
+-     * returns early when it is not serving [view].
+-     */
++    /** Explicitly ends this view's connections, even if `restartInput` does not close one. */
+     fun close() {
+-        current?.closeConnection()
+-        current = null
++        for (session in connections.keys) view.retireIme(session)
++        connections.clear()
+     }
+ }
+diff --git a/crates/rune/android/src/main/java/dev/rune/RuneView.kt b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+index c4857df0f54f721067a98e80595bcaa98b053385..55da830b60f536e5c127fcdb491504abd16d66f2 100644
+--- a/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -651,7 +651,7 @@ open class RuneView @JvmOverloads constructor(
+                 outAttrs.setInitialSurroundingText(text)
+             }
+         }
+-        val connection = inputConnections.open()
++        val connection = inputConnections.open() ?: return null
+         outAttrs.initialCapsMode = connection.getCursorCapsMode(imeInputType)
+         return connection
+     }
+@@ -884,7 +884,7 @@ open class RuneView @JvmOverloads constructor(
+         if (!detached) nativeImeCommitText(text, session)
+     }
+ 
+-    internal fun onImeCommitContent(inputContentInfo: InputContentInfo, flags: Int): Boolean {
++    internal fun onImeCommitContent(inputContentInfo: InputContentInfo, flags: Int, session: Long): Boolean {
+         if (Build.VERSION.SDK_INT < 25) return false
+         if (detached || !imeEnabled || !imeAcceptsContent || isSensitiveInputType(imeInputType)) {
+             return false
+@@ -911,7 +911,7 @@ open class RuneView @JvmOverloads constructor(
+             } ?: return false
+             if (bytes.isEmpty()) return false
+             val linkUri = inputContentInfo.linkUri?.toString()?.takeIf { it.isNotEmpty() }
+-            nativeCommitContent(mime, bytes, linkUri)
++            isImeOpen(session) && nativeCommitContent(mime, bytes, linkUri)
+         } finally {
+             if (permissionGranted) {
+                 try {
+@@ -985,9 +985,20 @@ open class RuneView @JvmOverloads constructor(
+         return !detached && nativeEditorAction(editorAction, session)
+     }
+ 
+-    /** Names the editor a new connection serves, for all it sends. */
++    /** Opens a new connection to the current native editor. */
+     internal fun openIme(): Long = if (detached) 0L else nativeOpenIme()
+ 
++    internal fun isImeOpen(session: Long): Boolean = !detached && imeEnabled && nativeIsImeOpen(session)
++
++    internal fun closeImeConnection(session: Long) {
++        inputConnections.close(session)
++    }
++
++    /** Retires the named native connection. */
++    internal fun retireIme(session: Long) {
++        if (!detached) nativeCloseIme(session)
++    }
++
+     @Suppress("DEPRECATION")
+     internal fun onImeKeyEvent(event: KeyEvent, session: Long): Boolean {
+         if (detached) return false
+@@ -2988,8 +2999,8 @@ open class RuneView @JvmOverloads constructor(
+     }
+ 
+     private fun teardownViewCallbacks() {
+-        detached = true
+         inputConnections.close()
++        detached = true
+         unregisterClockReceiver()
+         unregisterComponentCallbacks()
+         mousePrimaryPressed = false
+@@ -3225,6 +3236,8 @@ open class RuneView @JvmOverloads constructor(
+     private external fun nativeGetSelection(): IntArray?
+     private external fun nativeAutofill(text: String)
+     private external fun nativeOpenIme(): Long
++    private external fun nativeIsImeOpen(session: Long): Boolean
++    private external fun nativeCloseIme(session: Long)
+     private external fun nativeEditorAction(actionCode: Int, session: Long): Boolean
+     private external fun nativeImeKey(
+         keyCode: Int,
+diff --git a/crates/rune/src/platform/android/host/jni.rs b/crates/rune/src/platform/android/host/jni.rs
+index a7f23ee3d7b0fd9acf678f631c6b76790370773f..a8c2da1ff62e74961bac1240d9045142ee659e09 100644
+--- a/crates/rune/src/platform/android/host/jni.rs
++++ b/crates/rune/src/platform/android/host/jni.rs
+@@ -164,9 +164,20 @@ pub(crate) fn deliver_ime_edit(env: *mut JNIEnv, edit: ImeEdit) -> bool {
+     accepted
+ }
+ 
+-/// Names the editor the soft keyboard now serves, or 0 without a page.
++/// Opens an input connection to the current editor, or returns zero when there is none.
+ pub(crate) fn open_ime() -> i64 {
+-    HOST.with(|slot| slot.borrow_mut().as_mut().map_or(0, |host| host.stack.open_ime()))
++    HOST.with(|slot| {
++        let mut borrow = slot.borrow_mut();
++        borrow.as_mut().filter(|host| !host.state.is_inactive()).map_or(0, |host| host.stack.open_ime())
++    })
++}
++
++pub(crate) fn close_ime(session: i64) {
++    HOST.with(|slot| {
++        if let Some(host) = slot.borrow_mut().as_mut() {
++            host.stack.close_ime(session);
++        }
++    });
+ }
+ 
+ pub(crate) fn query_ime_window<R>(f: impl FnOnce(&ImeWindow) -> R) -> Option<R> {
+diff --git a/crates/rune/src/platform/android/host/mod.rs b/crates/rune/src/platform/android/host/mod.rs
+index 8566ac88cc65af3b96e24d5639e70e850681c75a..d5ea14b1acc53eaace0cc4e2de05323438c28ee3 100644
+--- a/crates/rune/src/platform/android/host/mod.rs
++++ b/crates/rune/src/platform/android/host/mod.rs
+@@ -53,7 +53,7 @@ pub(super) use self::emit::schedule_a11y_wake;
+ pub(super) use self::jni::{
+     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
+     deliver_user_presence_from_jni,
+-    open_ime, query_ime_window,
++    close_ime, open_ime, query_ime_window,
+ };
+ pub(super) use self::selection::{
+     handle_selection_caret_tap, handle_selection_grab, handle_selection_move,
+diff --git a/crates/rune/src/platform/android/ime_session_tests.rs b/crates/rune/src/platform/android/ime_session_tests.rs
+index dd72577975f6e9bec3d5f6d6f3c10b09fe393106..cadde0981358d243afe6452951871b8e5331ddf2 100644
+--- a/crates/rune/src/platform/android/ime_session_tests.rs
++++ b/crates/rune/src/platform/android/ime_session_tests.rs
+@@ -212,6 +212,54 @@ fn a_key_of_a_connection_still_open_reaches_only_the_editor_it_was_opened_for()
+     }
+ }
+ 
++#[test]
++fn an_unused_connection_does_not_interrupt_the_ime_that_kept_its_connection() {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let kept = page.window.open();
++    assert!(page.ime(compose(kept, "ka")));
++    page.frames(2);
++
++    let unused = page.window.open();
++    assert_ne!(kept, unused);
++    for edit in [
++        compose(kept, "kana"),
++        commit(kept, "kana "),
++        delete(kept, 1),
++        done(kept),
++    ] {
++        assert!(page.ime(edit));
++    }
++    page.frames(3);
++    assert!(page.holds("a", "kana"));
++    assert_eq!(page.rt.state.submitted, ["a"]);
++}
++
++#[test]
++fn closing_one_connection_or_restarting_the_editor_retires_only_the_expected_connections() {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let old = page.window.open();
++    let new = page.window.open();
++    page.window.close(old);
++    assert!(!page.ime(commit(old, "old")));
++    assert!(page.ime(commit(new, "new")));
++    let another = page.window.open();
++
++    page.window.close_all();
++    let restarted = page.window.open();
++    // Android may close an earlier connection only after accepting the replacement.
++    page.window.close(new);
++    for retired in [old, new, another] {
++        assert!(!page.ime(commit(retired, "stale")));
++        assert!(!page.ime(done(retired)));
++    }
++    assert!(page.ime(commit(restarted, "!")));
++    page.frames(3);
++    assert!(page.holds("a", "new!"));
++    assert!(page.rt.state.submitted.is_empty());
++}
++
+ #[test]
+ fn a_secure_field_keeps_its_connection_from_frame_to_frame() {
+     let mut page = Page::new(Form::default());
+@@ -348,12 +396,19 @@ fn text_goes_on_in_its_field_after_either_side_finishes_the_composition() {
+         assert!(page.ime(commit(session, "s")));
+         page.frames(3);
+         assert!(page.holds("b", "kas"), "in the same frame, by_rune {by_rune}");
++        let session = if by_rune {
++            assert!(!page.ime(commit(session, "x")), "Rune restarted input");
++            page.window.open()
++        } else {
++            session
++        };
+         assert!(page.ime(commit(session, "h")));
+         assert!(page.ime(delete(session, 1)));
+         assert!(page.ime(commit(session, "t")));
+         page.frames(3);
+         assert!(page.holds("b", "kast"), "before the connection restarts, by_rune {by_rune}");
+ 
++        page.window.close_all();
+         let fresh = page.window.open();
+         assert!(!page.ime(commit(session, "x")));
+         assert!(page.ime(commit(fresh, "!")));
+@@ -515,6 +570,75 @@ fn text_for_a_selection_that_cannot_be_told_goes_nowhere() {
+     }
+ }
+ 
++#[test]
++fn a_refusal_after_clearing_tracking_still_restarts_and_recovers() {
++    let mut page = Page::new(Form::default());
++    page.focus("b");
++    let mut session = page.window.open();
++    assert!(page.ime(commit(session, "original")));
++    page.frames(2);
++
++    for (n, replacement) in ["first", "second"].into_iter().enumerate() {
++        page.rt.state.fields[1].clear_composing_region();
++        page.rt.state.fields[1].replace_text(replacement);
++        assert!(page.ime(select(session, 0, 1)));
++        assert!(page.ime(commit(session, "stale")));
++        page.frames(2);
++        assert!(page.holds("b", replacement));
++        assert_eq!(page.rereads, n as u32 + 1);
++        assert!(!page.ime(commit(session, "old connection")));
++
++        session = page.window.open();
++        let end = replacement.len() as i32;
++        assert!(page.ime(select(session, end, end)));
++        assert!(page.ime(commit(session, "!")));
++        page.frames(2);
++        assert!(page.holds("b", &format!("{replacement}!")));
++    }
++}
++
++#[test]
++fn surrounding_delete_follows_the_bytes_that_the_keyboard_saw() {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let session = page.window.open();
++    assert!(page.ime(commit(session, "abcdef")));
++    assert!(page.ime(select(session, 3, 4)));
++    page.frames(3);
++
++    // Delete 'a' before applying the keyboard's deletion of 'c' and 'e' around 'd'.
++    page.rt.core_mut().ime(Ime::Select(0..0));
++    page.rt.core_mut().key(KeyEvent::from(Key::Delete));
++    assert!(page.ime(served(session, ImeEdit::DeleteSurrounding {
++        before: 1, after: 1, in_code_points: false,
++    })));
++    page.frames(3);
++    assert!(page.holds("a", "bdf"));
++    assert_eq!(page.window.selected_text().as_deref(), Some("d"));
++    assert_eq!(page.rereads, 0);
++}
++
++#[test]
++fn surrounding_delete_with_an_overlapped_range_never_takes_the_other_side() {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let session = page.window.open();
++    assert!(page.ime(commit(session, "abcdef")));
++    assert!(page.ime(select(session, 4, 4)));
++    page.frames(3);
++
++    // The queued physical Backspace already deletes the character the IME has before its caret.
++    page.rt.core_mut().key(KeyEvent::from(Key::Backspace));
++    assert!(page.ime(served(session, ImeEdit::DeleteSurrounding {
++        before: 1, after: 1, in_code_points: true,
++    })));
++    assert!(page.ime(commit(session, "not at the old caret")));
++    page.frames(3);
++    assert!(page.holds("a", "abcef"));
++    assert_eq!(page.rereads, 1);
++    assert!(!page.ime(delete(session, 1)));
++}
++
+ #[test]
+ fn a_selection_follows_text_typed_before_it() {
+     for (range, at, moved) in [(3..3, 0, (5, 5)), (1..3, 0, (3, 5)), (3..3, 4, (3, 3))] {
+@@ -647,17 +771,21 @@ fn a_release_belongs_to_the_connection_that_pressed_the_key() {
+     let old = page.window.open();
+     assert!(page.ime(down(old, space())));
+     let session = page.window.open();
+-    assert!(page.ime(down(session, space())));
+     page.frames(2);
+-    assert!(!page.ime(up(old, space())));
+-    assert!(!page.ime(up(session, map_key(KEYCODE_ENTER, 0, 0, 0).unwrap())), "another key");
++    assert!(!page.ime(up(session, space())), "another connection");
++    assert!(!page.ime(up(old, map_key(KEYCODE_ENTER, 0, 0, 0).unwrap())), "another key");
+     page.frames(2);
+     assert_eq!(page.rt.state.pressed, 0);
+ 
+-    assert!(page.ime(up(session, space())));
++    assert!(page.ime(up(old, space())));
+     page.frames(2);
+     assert_eq!(page.rt.state.pressed, 1);
+-    assert!(!page.ime(up(session, space())), "released once");
++    assert!(!page.ime(up(old, space())), "released once");
++
++    assert!(page.ime(down(session, space())));
++    assert!(page.ime(up(session, space())));
++    page.frames(2);
++    assert_eq!(page.rt.state.pressed, 2);
+ }
+ 
+ #[test]
+diff --git a/crates/rune/src/platform/android/ime_window.rs b/crates/rune/src/platform/android/ime_window.rs
+index d2e8c46b2c2c818aacb3480dcc884b1c0216bb4c..f90a3f376f6a12eceea690f90fbad8d41f9fbe31 100644
+--- a/crates/rune/src/platform/android/ime_window.rs
++++ b/crates/rune/src/platform/android/ime_window.rs
+@@ -16,7 +16,7 @@ use crate::{Key, KeyEvent};
+ 
+ use super::editor::EditorSnapshot;
+ use super::input::{
+-    MAX_DELETE_SURROUNDING, MappedKey, TextInputAction, apply_text_input, clamp_delete_count,
++    MappedKey, TextInputAction, apply_text_input, clamp_delete_count,
+     commit_text_event, composing_text_event,
+ };
+ 
+@@ -160,21 +160,14 @@ pub(crate) struct ImeWindow {
+     last_reported: Option<SelectionState>,
+     /// The editor that had the keyboard as of the last frame.
+     editor: Option<KeyboardTarget>,
+-    served: Option<Served>,
++    /// Every live connection for `editor`, including predecessors Android can still use.
++    connections: Vec<i64>,
++    /// Keys down on the input method, with the connection that owns each release.
++    held: Vec<(i64, MappedKey)>,
+     /// Keys down on the hardware keyboard, whose releases are its own.
+     hardware: Vec<MappedKey>,
+ }
+ 
+-/// What the open connection serves.
+-#[derive(Clone, Debug, PartialEq)]
+-struct Served {
+-    /// The connection's name.
+-    session: i64,
+-    target: KeyboardTarget,
+-    /// Keys it pressed and has yet to release.
+-    held: Vec<MappedKey>,
+-}
+-
+ // The same UTF-16 <-> UTF-8 conversions the Windows and iOS bridges use
+ // (`platform::text_offsets`), re-exported so this module's tests keep their names.
+ pub(crate) use crate::platform::text_offsets::{
+@@ -237,15 +230,23 @@ impl ImeWindow {
+         }
+     }
+ 
+-    /// Clears all cached window and selection state (on blur, on pause, or for a secure field,
+-    /// which shows none). The open connection goes on serving its editor, and keys stay down.
++    /// Clears cached offsets without retiring connections to an editor that isn't readable.
++    fn clear_window(&mut self) {
++        self.phase = WindowPhase::Inactive;
++        self.region = None;
++        self.seen = SeenText::default();
++        self.replacing = false;
++        self.reread = false;
++        self.track = false;
++        self.last_reported = None;
++    }
++
++    /// Ends the current editor and clears cached offsets.
+     pub(crate) fn clear(&mut self) {
+-        *self = Self {
+-            editor: self.editor.take(),
+-            served: self.served.take(),
+-            hardware: std::mem::take(&mut self.hardware),
+-            ..Self::default()
+-        };
++        self.clear_window();
++        self.close_all();
++        self.editor = None;
++        self.refused = 0;
+     }
+ 
+     /// [`Self::clear`] for a page that is hidden, which hears no more releases.
+@@ -254,41 +255,70 @@ impl ImeWindow {
+         self.hardware.clear();
+     }
+ 
+-    /// Takes in the frame `rt` just finished, whose editor is `editor`. A connection to any other
+-    /// editor is over.
++    /// Updates the editor and retires its connections if focus or the offset basis changed.
+     pub(crate) fn after_frame(&mut self, rt: &RuntimeCore, editor: &EditorSnapshot) -> WindowSync {
+         let allowed = editor.config.is_some();
++        let target = if allowed { rt.keyboard_target() } else { None };
++        let changed = match (&self.editor, &target) {
++            (Some(old), Some(new)) => !old.same_editor(new),
++            (None, None) => false,
++            _ => true,
++        };
++        let switched = changed && self.editor.is_some() && target.is_some();
++        let field = rt.focused_region_report();
++        if changed {
++            self.clear();
++            self.refused = field.refused;
++        }
++        self.editor = target;
+         let prev_start = if editor.reset { None } else { self.origin() };
+         let text = if allowed { rt.ime_text_window(prev_start) } else { None };
+         let preedit = if allowed { rt.focused_preedit() } else { None };
+-        self.note_field(rt.focused_region_report());
+-        let sync = self.sync_after_frame(allowed, text, preedit, editor.reset);
+-        self.editor = rt.keyboard_target();
+-        let editor = self.editor.as_ref();
+-        self.served.take_if(|served| !editor.is_some_and(|now| now.same_editor(&served.target)));
++        self.note_field(field);
++        let mut sync = self.sync_after_frame(allowed, text, preedit, editor.reset || switched);
++        if switched && !editor.reset {
++            sync.restart_input = true;
++        }
++        if editor.reset || sync.restart_input {
++            self.close_all();
++        }
+         sync
+     }
+ 
+-    /// A new connection serves the editor of the last frame. Returns a name for it that no other
+-    /// connection ever has; every earlier one is over.
++    /// Names a new connection to the last frame's editor, or returns zero without an editor.
+     pub(crate) fn open(&mut self) -> i64 {
++        if self.editor.is_none() {
++            return 0;
++        }
+         static NEXT: AtomicI64 = AtomicI64::new(1);
+         let session = NEXT.fetch_add(1, Ordering::Relaxed);
+-        self.served = self.editor.clone().map(|target| Served { session, target, held: Vec::new() });
++        self.connections.push(session);
+         session
+     }
+ 
+-    /// What the connection opened as `session` serves, unless it is over.
+-    fn served(&mut self, session: i64) -> Option<&mut Served> {
+-        self.served.as_mut().filter(|served| served.session == session)
++    /// Whether `session` still serves this editor.
++    pub(crate) fn is_open(&self, session: i64) -> bool {
++        self.connections.contains(&session)
++    }
++
++    /// Retires just this connection, without affecting peers Android may still be using.
++    pub(crate) fn close(&mut self, session: i64) {
++        if let Some(at) = self.connections.iter().position(|&id| id == session) {
++            self.connections.swap_remove(at);
++            self.held.retain(|(id, _)| *id != session);
++        }
++    }
++
++    /// Ends all the current connections before an explicit input restart.
++    pub(crate) fn close_all(&mut self) {
++        self.connections.clear();
++        self.held.clear();
+     }
+ 
+     /// A hardware key did `action`. A key it presses is no longer the input method's to release.
+     pub(crate) fn hardware_key(&mut self, action: &TextInputAction) {
+         let TextInputAction::KeyDown { event, physical, base, .. } = action else { return };
+-        if let Some(served) = &mut self.served {
+-            served.held.retain(|held| !held.is(*physical, &event.key));
+-        }
++        self.held.retain(|(_, held)| !held.is(*physical, &event.key));
+         if !self.hardware.iter().any(|down| down.is(*physical, &event.key)) {
+             self.hardware.push(MappedKey { event: event.clone(), physical: *physical, base: *base });
+         }
+@@ -303,7 +333,7 @@ impl ImeWindow {
+     pub(crate) fn note_field(&mut self, field: RegionReport) {
+         let told = self.last_reported.is_some_and(|s| s.composing_start >= 0);
+         let lost = self.region.is_some() && field.range.is_none() && !told;
+-        self.reread = lost || field.refused > self.refused;
++        self.reread = lost || field.refused != self.refused;
+         self.track = self.reread || !field.tracked;
+         self.seen = SeenText { revision: Some(field.revision), edits: Vec::new() };
+         (self.region, self.replacing, self.refused) = (field.range, false, field.refused);
+@@ -441,7 +471,7 @@ impl ImeWindow {
+         host_restarted: bool,
+     ) -> WindowSync {
+         if !ime_allowed {
+-            self.clear();
++            self.clear_window();
+             return WindowSync::NONE;
+         }
+ 
+@@ -490,7 +520,7 @@ impl ImeWindow {
+                 false
+             }
+             (None, None) => {
+-                self.clear();
++                self.clear_window();
+                 return WindowSync::NONE;
+             }
+         };
+@@ -588,29 +618,33 @@ impl ImeWindow {
+             ImeEdit::ReplaceAll(text) => self.edit_replace_all(text),
+             // From a connection that is over, nothing is for whatever has focus now.
+             ImeEdit::Served { session, edit } => {
+-                let Some(served) = self.served(session) else { return Vec::new() };
+-                let target = served.target.clone();
+-                let actions = self.apply_edit(*edit).into_iter();
+-                actions.map(|action| TextInputAction::Served { target: target.clone(), action: Box::new(action) }).collect()
++                let Some(target) = self.editor.as_ref().filter(|_| self.is_open(session)).cloned() else {
++                    return Vec::new();
++                };
++                self.apply_edit(*edit).into_iter().map(|action| TextInputAction::Served {
++                    target: target.clone(), action: Box::new(action),
++                }).collect()
+             }
+             ImeEdit::KeyDown { session, key, repeat } => {
++                let Some(target) = self.editor.as_ref().filter(|_| self.is_open(session)).cloned() else {
++                    return Vec::new();
++                };
+                 let same = |down: &MappedKey| down.is(key.physical, &key.event.key);
+-                let elsewhere = self.hardware.iter().any(same);
+-                let Some(served) = self.served(session) else { return Vec::new() };
+-                // Only a press of its own is the connection's to release.
+-                if !repeat && !elsewhere && !served.held.iter().any(same) {
+-                    served.held.push(key.clone());
++                if !repeat && !self.hardware.iter().any(same) && !self.held.iter().any(|(_, held)| same(held)) {
++                    self.held.push((session, key.clone()));
+                 }
+-                vec![TextInputAction::ServedKey { target: served.target.clone(), key, repeat }]
++                vec![TextInputAction::ServedKey { target, key, repeat }]
+             }
+             // Releasing a key can press what it armed, so it takes the press it belongs to.
+             ImeEdit::KeyUp { session, key } => {
+-                let Some(served) = self.served(session) else { return Vec::new() };
+-                let Some(at) = served.held.iter().position(|held| held.is(key.physical, &key.event.key)) else {
++                let Some(target) = self.editor.as_ref().filter(|_| self.is_open(session)).cloned() else {
+                     return Vec::new();
+                 };
+-                served.held.swap_remove(at);
+-                vec![TextInputAction::ServedKeyUp { target: served.target.clone(), key }]
++                let Some(at) = self.held.iter().position(|(id, held)| *id == session && held.is(key.physical, &key.event.key)) else {
++                    return Vec::new();
++                };
++                self.held.swap_remove(at);
++                vec![TextInputAction::ServedKeyUp { target, key }]
+             }
+         }
+     }
+@@ -752,137 +786,60 @@ impl ImeWindow {
+             return vec![TextInputAction::DeleteSurrounding { before, after }];
+         };
+ 
+-        let mut actions = Vec::with_capacity(usize::from(was_composing) + 1);
+-        let WindowPhase::Committed(mut base) = std::mem::take(&mut self.phase) else {
+-            return vec![TextInputAction::DeleteSurrounding { before, after }];
+-        };
+-
+-        if was_composing {
+-            actions.push(TextInputAction::FinishCompositionFromIme);
+-        }
+-        // Text beyond the window is only reached by keys, which a refusing field would misplace.
+-        let beyond = usize::from(!self.replacing);
+-
++        let WindowPhase::Committed(base) = &mut self.phase else { unreachable!() };
+         let sel_start = clamp_char_boundary(&base.text, base.selection.start);
+         let sel_end = clamp_char_boundary(&base.text, base.selection.end).max(sel_start);
+-
+-        let (del_start, excess_before, del_end, excess_after) = if in_code_points {
+-            let (ds, consumed_b) = step_back_chars(&base.text, sel_start, before);
+-            let eb = if before <= consumed_b {
+-                0
+-            } else if base.start == 0 {
+-                usize::from(sel_start == 0)
+-            } else {
+-                before - consumed_b
+-            };
+-            let (de, consumed_a) = step_forward_chars(&base.text, sel_end, after);
+-            let ea = after.saturating_sub(consumed_a);
+-            (ds, eb, de, ea)
++        let (del_start, used_before, del_end, used_after) = if in_code_points {
++            let (start, used_before) = step_back_chars(&base.text, sel_start, before);
++            let (end, used_after) = step_forward_chars(&base.text, sel_end, after);
++            (start, used_before, end, used_after)
+         } else {
+-            let sel_start_u16 = byte_to_utf16(&base.text, sel_start);
+-            let sel_end_u16 = byte_to_utf16(&base.text, sel_end);
+-            let total_u16 = utf16_len(&base.text);
+-            let after_u16 = total_u16.saturating_sub(sel_end_u16);
+-            let ds = utf16_to_byte_floor(&base.text, sel_start_u16.saturating_sub(before))
+-                .min(sel_start);
+-            let eb = if before <= sel_start_u16 {
+-                0
+-            } else if base.start == 0 {
+-                usize::from(sel_start == 0)
+-            } else {
+-                before - sel_start_u16
+-            };
+-            let de = utf16_to_byte_ceil(&base.text, sel_end_u16.saturating_add(after).min(total_u16))
+-                .max(sel_end);
+-            let ea = after.saturating_sub(after_u16);
+-            (ds, eb, de, ea)
++            let start = byte_to_utf16(&base.text, sel_start);
++            let end = byte_to_utf16(&base.text, sel_end);
++            let total = utf16_len(&base.text);
++            (
++                utf16_to_byte_floor(&base.text, start.saturating_sub(before)),
++                start,
++                utf16_to_byte_ceil(&base.text, end.saturating_add(after).min(total)),
++                total - end,
++            )
+         };
+-
+-        let (excess_before, excess_after) = (excess_before * beyond, excess_after * beyond);
+-        if excess_before + excess_after > 0 {
++        let extra = (
++            if base.start == 0 { 0 } else { before.saturating_sub(used_before) },
++            after.saturating_sub(used_after),
++        );
++        let absolute = |a, b| base.start + a..base.start + b;
++        let edit = RegionEdit::DeleteSurrounding {
++            before: absolute(del_start, sel_start),
++            selection: absolute(sel_start, sel_end),
++            after: absolute(sel_end, del_end),
++            extra,
++            in_code_points,
++            seen: self.seen.clone(),
++        };
++        if extra != (0, 0) {
+             self.seen.revision = None;
+         }
+-        let backspace = self.delete_selection();
+-
+-        if sel_start == sel_end {
+-            // Collapsed caret: merge before+after inside the window into one single range delete.
+-            if del_start < del_end {
+-                actions.push(TextInputAction::Ime(Ime::Select(
+-                    (base.start + del_start)..(base.start + del_end),
+-                )));
+-                actions.push(backspace.clone());
+-                self.seen.edits.extend(own_edit(&base, del_start..del_end, ""));
+-                base.text.replace_range(del_start..del_end, "");
+-                self.region = self.region.take().and_then(|r| shift_range(r, del_start, del_end - del_start, 0));
+-                base.selection = del_start..del_start;
+-            }
+-            if excess_before > 0 {
+-                actions.push(TextInputAction::DeleteSurrounding {
+-                    before: excess_before.min(MAX_DELETE_SURROUNDING),
+-                    after: 0,
+-                });
+-            }
+-            if excess_after > 0 {
+-                actions.push(TextInputAction::DeleteSurrounding {
+-                    before: 0,
+-                    after: excess_after.min(MAX_DELETE_SURROUNDING),
+-                });
+-            }
++        // Match the editor's splices, deleting after first when there is a selection to preserve.
++        let ranges = if sel_start == sel_end {
++            [del_start..del_end, 0..0]
+         } else {
+-            // Non-empty selection: Android excludes the selection itself. Delete after first so
+-            // `sel_start`/`sel_end` stay valid, then delete before, then restore the selection.
+-            let sel_len = sel_end - sel_start;
+-            if sel_end < del_end {
+-                actions.push(TextInputAction::Ime(Ime::Select(
+-                    (base.start + sel_end)..(base.start + del_end),
+-                )));
+-                actions.push(backspace.clone());
+-                self.seen.edits.extend(own_edit(&base, sel_end..del_end, ""));
+-                base.text.replace_range(sel_end..del_end, "");
+-                self.region = self.region.take().and_then(|r| shift_range(r, sel_end, del_end - sel_end, 0));
+-            }
+-            if excess_after > 0 {
+-                if sel_end == del_end {
+-                    actions.push(TextInputAction::Ime(Ime::Select(
+-                        (base.start + sel_end)..(base.start + sel_end),
+-                    )));
+-                }
+-                actions.push(TextInputAction::DeleteSurrounding {
+-                    before: 0,
+-                    after: excess_after.min(MAX_DELETE_SURROUNDING),
+-                });
+-            }
+-            if del_start < sel_start {
+-                actions.push(TextInputAction::Ime(Ime::Select(
+-                    (base.start + del_start)..(base.start + sel_start),
+-                )));
+-                actions.push(backspace.clone());
+-                self.seen.edits.extend(own_edit(&base, del_start..sel_start, ""));
+-                base.text.replace_range(del_start..sel_start, "");
+-                self.region = self.region.take().and_then(|r| shift_range(r, del_start, sel_start - del_start, 0));
+-            }
+-            if excess_before > 0 {
+-                if del_start == sel_start {
+-                    actions.push(TextInputAction::Ime(Ime::Select(
+-                        (base.start + del_start)..(base.start + del_start),
+-                    )));
+-                }
+-                actions.push(TextInputAction::DeleteSurrounding {
+-                    before: excess_before.min(MAX_DELETE_SURROUNDING),
+-                    after: 0,
+-                });
+-            }
+-            if excess_before == 0 {
+-                let new_start = del_start;
+-                let new_end = del_start + sel_len;
+-                actions.push(TextInputAction::Ime(Ime::Select(
+-                    (base.start + new_start)..(base.start + new_end),
+-                )));
+-                base.selection = new_start..new_end;
++            [sel_end..del_end, del_start..sel_start]
++        };
++        for range in ranges {
++            if !range.is_empty() {
++                self.seen.edits.extend(own_edit(base, range.clone(), ""));
++                self.region = self.region.take().and_then(|r| shift_range(r, range.start, range.len(), 0));
++                base.text.replace_range(range, "");
+             }
+         }
++        base.selection = del_start..del_start + (sel_end - sel_start);
+ 
+-        self.phase = WindowPhase::Committed(base);
++        let mut actions = Vec::with_capacity(usize::from(was_composing) + 1);
++        if was_composing {
++            actions.push(TextInputAction::FinishCompositionFromIme);
++        }
++        actions.push(TextInputAction::Ime(Ime::Region(edit)));
+         actions
+     }
+ }
+diff --git a/crates/rune/src/platform/android/ime_window_tests.rs b/crates/rune/src/platform/android/ime_window_tests.rs
+index 77ffb61a8f0a6d2881efe633e9226ad08889b7ff..388f6a8773f8d607c43628cbedc36d0425f2fb22 100644
+--- a/crates/rune/src/platform/android/ime_window_tests.rs
++++ b/crates/rune/src/platform/android/ime_window_tests.rs
+@@ -759,7 +759,7 @@ fn window_origin_holds_across_lines_inside_budget_and_slides_on_long_doc() {
+     assert!(!sync.restart_input);
+     assert_eq!(h.ime_window.origin(), Some(new_origin));
+ 
+-    // Deleting before offset 0 of a non-zero window falls back to Key::Backspace across the edge.
++    // An anchored delete can extend past offset 0 of a non-zero window.
+     assert!(h.ime_edit(ImeEdit::SetSelection { start: 0, end: 0 }));
+     assert!(h.ime_edit(ImeEdit::DeleteSurrounding { before: 1, after: 0, in_code_points: false }));
+     let _ = h.step_frame();
+diff --git a/crates/rune/src/platform/android/input.rs b/crates/rune/src/platform/android/input.rs
+index 516638b3550fe3de25f37ba34af75f4f085e1ffc..7f2d6f0424e610adb2fab40aa68b38ab3aa624f9 100644
+--- a/crates/rune/src/platform/android/input.rs
++++ b/crates/rune/src/platform/android/input.rs
+@@ -323,6 +323,16 @@ pub(super) mod jni {
+                 c"()J",
+                 native_open_ime as *const () as *mut c_void,
+             ),
++            bridge::jni_method(
++                c"nativeIsImeOpen",
++                c"(J)Z",
++                native_is_ime_open as *const () as *mut c_void,
++            ),
++            bridge::jni_method(
++                c"nativeCloseIme",
++                c"(J)V",
++                native_close_ime as *const () as *mut c_void,
++            ),
+             bridge::jni_method(
+                 c"nativeImeKey",
+                 c"(IIIIZZJ)Z",
+@@ -592,6 +602,20 @@ pub(super) mod jni {
+         bridge::jni_guard(0, host::open_ime)
+     }
+ 
++    unsafe extern "system" fn native_is_ime_open(_env: *mut JNIEnv, _this: jobject, session: jlong) -> jboolean {
++        bridge::jni_guard(JNI_FALSE, || {
++            if host::query_ime_window(|window| window.is_open(session)) == Some(true) {
++                JNI_TRUE
++            } else {
++                JNI_FALSE
++            }
++        })
++    }
++
++    unsafe extern "system" fn native_close_ime(_env: *mut JNIEnv, _this: jobject, session: jlong) {
++        bridge::jni_guard((), || host::close_ime(session));
++    }
++
+     unsafe extern "system" fn native_ime_key(
+         env: *mut JNIEnv,
+         _this: jobject,
+diff --git a/crates/rune/src/platform/android/page.rs b/crates/rune/src/platform/android/page.rs
+index dd9949c8eb6e8b8104560223c6fb2501a43cc24e..26b72473655866bd86f9e0c366f5e105917aec5a 100644
+--- a/crates/rune/src/platform/android/page.rs
++++ b/crates/rune/src/platform/android/page.rs
+@@ -159,6 +159,8 @@ pub(super) trait AndroidPage {
+     #[cfg(target_os = "android")]
+     fn open_ime(&mut self) -> i64;
+     #[cfg(target_os = "android")]
++    fn close_ime(&mut self, session: i64);
++    #[cfg(target_os = "android")]
+     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool;
+     #[cfg(any(target_os = "android", test))]
+     fn finish_composition(&mut self);
+@@ -576,6 +578,11 @@ impl AndroidPage for TypedPage {
+         self.ime_window.open()
+     }
+ 
++    #[cfg(target_os = "android")]
++    fn close_ime(&mut self, session: i64) {
++        self.ime_window.close(session);
++    }
++
+     #[cfg(target_os = "android")]
+     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool {
+         self.note_input_dispatch_now();
+diff --git a/crates/rune/src/platform/android/stack.rs b/crates/rune/src/platform/android/stack.rs
+index 4eb57fe3d85fc4d62d61b0c562d709f998447873..2f7b74b697936c8c75c9b2c1a73fbe979cadb91f 100644
+--- a/crates/rune/src/platform/android/stack.rs
++++ b/crates/rune/src/platform/android/stack.rs
+@@ -313,6 +313,13 @@ impl PageStack {
+         self.top_page_mut().map_or(0, |p| p.open_ime())
+     }
+ 
++    #[cfg(target_os = "android")]
++    pub(crate) fn close_ime(&mut self, session: i64) {
++        if let Some(page) = self.top_page_mut() {
++            page.close_ime(session);
++        }
++    }
++
+     #[cfg(target_os = "android")]
+     pub(crate) fn ime_edit(&mut self, edit: ImeEdit) -> bool {
+         let env = self.env.clone();

@@ -10,8 +10,11 @@ use crate::EndpointRequest;
 use bkpr_foreground_transport::{
     AttachmentId, ChannelEntry, PaneCatalog, read_attachment, read_attachment_preview,
 };
+use bkpr_mobile_core::chat_images::{
+    self, Cancellation, ImageState, Key, LoadError, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES,
+    MAX_SOURCE_BYTES, Raster, StartRequest, decode_original, original_size, source_limit_status,
+};
 use bkpr_mobile_preview::{ChatImageState, ChatImages, ChatPreview};
-use bkpr_protocol::{PixelFormat, image_source::decode_png_rgba_into};
 use slint::{
     ComponentHandle as _, Image, Model as _, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
 };
@@ -28,48 +31,14 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
-const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_DIMENSION: u32 = 4096;
-const MAX_DECODED_BYTES: usize = 48 * 1024 * 1024;
-const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_PENDING_JOBS: usize = 4;
 const THUMBNAIL_DEADLINE: Duration = Duration::from_secs(30);
 const FULL_DEADLINE: Duration = Duration::from_secs(120);
-const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
 
-static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROJECTION: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 static NEXT_IMAGES: AtomicU64 = AtomicU64::new(1);
-static NEXT_USE: AtomicU64 = AtomicU64::new(1);
-
-/// Channel- and post-scoped image identity. Keys never cross an immutable post.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Key {
-    post: String,
-    attachment: String,
-    full: bool,
-}
-
-impl Key {
-    fn new(post: &str, attachment: &str, full: bool) -> Self {
-        Self {
-            post: post.to_owned(),
-            attachment: attachment.to_owned(),
-            full,
-        }
-    }
-
-    fn full(post: &str, attachment: &str) -> Self {
-        Self::new(post, attachment, true)
-    }
-
-    fn lane(&self) -> usize {
-        usize::from(self.full)
-    }
-}
 
 #[derive(Clone)]
 struct ImageTarget {
@@ -132,173 +101,39 @@ enum Loaded {
     Empty,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LoadErrorKind {
-    Permanent,
-    Transient,
-    Authority,
-}
-
-struct LoadError {
-    status: String,
-    kind: LoadErrorKind,
-}
-
-impl LoadError {
-    fn permanent(status: impl Into<String>) -> Self {
-        Self {
-            status: status.into(),
-            kind: LoadErrorKind::Permanent,
-        }
-    }
-
-    fn transient(status: impl Into<String>) -> Self {
-        Self {
-            status: status.into(),
-            kind: LoadErrorKind::Transient,
-        }
-    }
-
-    fn from_transport(context: &str, error: anyhow::Error) -> Self {
-        if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
-            Self {
-                status: format!("{error:#}"),
-                kind: LoadErrorKind::Authority,
-            }
-        } else {
-            Self {
-                status: format!("{context}: {error:#}"),
-                kind: LoadErrorKind::Transient,
-            }
-        }
-    }
-
-    fn is_authority(&self) -> bool {
-        self.kind == LoadErrorKind::Authority
-    }
-
-    fn is_permanent(&self) -> bool {
-        self.kind == LoadErrorKind::Permanent
-    }
-}
-
 type ImageFuture = Pin<Box<dyn Future<Output = Result<Loaded, LoadError>>>>;
 type ImageOp = Box<dyn FnOnce() -> ImageFuture + Send>;
 type ImageOutcome = Result<Loaded, LoadError>;
-type ProjectedOutcome = Result<Option<(Image, usize)>, LoadError>;
+type ProjectedOutcome = Result<Option<Raster<Image>>, LoadError>;
+type Store = chat_images::Store<Image>;
 
-fn empty_image_state() -> ChatImageState {
+fn image_state(state: ImageState<Image>) -> ChatImageState {
     ChatImageState {
-        image: Image::default(),
-        available: false,
-        busy: false,
-        failed: false,
-        status: "".into(),
-        aspect: 0.0,
+        available: state.available(),
+        image: state.image.unwrap_or_default(),
+        busy: state.busy,
+        failed: state.failed,
+        status: state.status.into(),
+        aspect: state.aspect,
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    const GIB: u64 = 1024 * MIB;
-    if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
-    } else if bytes >= MIB {
-        format!("{:.1} MiB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KiB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
+fn raster(pixels: SharedPixelBuffer<Rgba8Pixel>, bytes: usize) -> Raster<Image> {
+    Raster {
+        aspect: pixels.height() as f32 / pixels.width().max(1) as f32,
+        image: Image::from_rgba8(pixels),
+        bytes,
     }
-}
-
-fn source_limit_status(bytes: u64) -> Option<String> {
-    if bytes == 0 {
-        return Some("Original image is empty; use Save file instead.".into());
-    }
-    (bytes > MAX_SOURCE_BYTES).then(|| {
-        format!(
-            "Original image is {}, above the {} MiB preview limit; use Save file instead.",
-            human_bytes(bytes),
-            MAX_SOURCE_BYTES / (1024 * 1024)
-        )
-    })
 }
 
 fn decode_original_png(bytes: &[u8]) -> Result<Loaded, LoadError> {
-    if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err(LoadError::permanent(format!(
-            "Original image is above the {} MiB preview limit; use Save file instead.",
-            MAX_SOURCE_BYTES / (1024 * 1024)
-        )));
-    }
-    let header = bytes
-        .strip_prefix(PNG_HEADER)
-        .and_then(|header| header.get(..8))
-        .ok_or_else(|| LoadError::permanent("Original attachment is not a PNG image."))?;
-    let width = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-    let height = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
-    if !(1..=MAX_DIMENSION).contains(&width) || !(1..=MAX_DIMENSION).contains(&height) {
-        return Err(LoadError::permanent(format!(
-            "Image is {width}×{height}, above the {MAX_DIMENSION} px preview limit; use Save file instead."
-        )));
-    }
-    let decoded_len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| LoadError::permanent("Image dimensions overflow; use Save file instead."))?;
-    if decoded_len > MAX_DECODED_BYTES {
-        return Err(LoadError::permanent(format!(
-            "Image decode needs {}, above the {} MiB preview limit; use Save file instead.",
-            human_bytes(decoded_len as u64),
-            MAX_DECODED_BYTES / (1024 * 1024)
-        )));
-    }
-    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
-    decode_png_rgba_into(
-        bytes,
-        width,
-        height,
-        PixelFormat::Rgba,
-        decoded_len,
-        pixels.make_mut_bytes(),
-    )
-    .map_err(|error| LoadError::permanent(format!("Could not decode PNG image: {error:#}")))?;
+    let size = original_size(bytes)?;
+    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(size.0, size.1);
+    decode_original(bytes, size, pixels.make_mut_bytes())?;
     Ok(Loaded::Pixels(Pixels {
         pixels,
-        bytes: decoded_len,
+        bytes: size.2,
     }))
-}
-
-#[derive(Clone)]
-struct Cancellation(Arc<watch::Sender<bool>>);
-
-impl Cancellation {
-    fn new() -> Self {
-        let (sender, _) = watch::channel(false);
-        Self(Arc::new(sender))
-    }
-
-    fn cancel(&self) {
-        self.0.send_replace(true);
-    }
-
-    fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    async fn cancelled(&self) {
-        let mut receiver = self.0.subscribe();
-        if *receiver.borrow() {
-            return;
-        }
-        while receiver.changed().await.is_ok() {
-            if *receiver.borrow() {
-                return;
-            }
-        }
-    }
 }
 
 struct Job {
@@ -457,741 +292,6 @@ fn lane_loop(shared: Arc<LaneShared>) {
     }
 }
 
-#[derive(Clone)]
-struct StartRequest {
-    key: Key,
-    attempt: u64,
-    cancel: Cancellation,
-    explicit: bool,
-}
-
-enum State {
-    Idle,
-    Loading { attempt: u64, cancel: Cancellation },
-    Ready { image: Image, bytes: usize },
-    Empty,
-    Failed { status: String, permanent: bool },
-}
-
-struct Slot {
-    state: State,
-    visible: HashSet<i32>,
-    last_used: u64,
-}
-
-struct InFlight {
-    key: Key,
-    attempt: u64,
-}
-
-#[derive(Default)]
-struct Store {
-    slots: HashMap<Key, Slot>,
-    aspects: HashMap<Key, f32>,
-    preview: Option<Key>,
-    viewer: Option<Key>,
-    tick: u64,
-    total_bytes: usize,
-    ready_count: usize,
-    visit: i32,
-    dirty: Vec<Key>,
-    in_flight: [Option<InFlight>; 2],
-    paused: bool,
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        for slot in self.slots.values() {
-            if let State::Loading { cancel, .. } = &slot.state {
-                cancel.cancel();
-            }
-        }
-    }
-}
-
-impl Store {
-    fn state(&self, key: &Key) -> ChatImageState {
-        let aspect = self.aspects.get(key).copied().unwrap_or(0.0);
-        match self.slots.get(key).map(|slot| &slot.state) {
-            Some(State::Ready { image, .. }) => ChatImageState {
-                image: image.clone(),
-                available: true,
-                busy: false,
-                failed: false,
-                status: "".into(),
-                aspect,
-            },
-            Some(State::Loading { .. }) => ChatImageState {
-                busy: true,
-                aspect,
-                ..empty_image_state()
-            },
-            Some(State::Failed { status, .. }) => ChatImageState {
-                failed: true,
-                status: status.as_str().into(),
-                aspect,
-                ..empty_image_state()
-            },
-            _ => ChatImageState {
-                aspect,
-                ..empty_image_state()
-            },
-        }
-    }
-
-    fn roles_explicit(&self, key: &Key) -> bool {
-        self.preview.as_ref() == Some(key) || self.viewer.as_ref() == Some(key)
-    }
-
-    fn wanted(&self, key: &Key) -> bool {
-        self.roles_explicit(key)
-            || self
-                .slots
-                .get(key)
-                .is_some_and(|slot| !slot.visible.is_empty())
-    }
-
-    fn pinned(&self, key: &Key) -> bool {
-        self.wanted(key)
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.tick = NEXT_USE.fetch_add(1, Ordering::Relaxed);
-        self.tick
-    }
-
-    fn mark(&mut self, key: &Key) {
-        if !self.dirty.iter().any(|dirty| dirty == key) {
-            self.dirty.push(key.clone());
-        }
-    }
-
-    fn take_updates(&mut self) -> Vec<(Key, ChatImageState)> {
-        std::mem::take(&mut self.dirty)
-            .into_iter()
-            .map(|key| {
-                let state = self.state(&key);
-                (key, state)
-            })
-            .collect()
-    }
-
-    fn remove_slot(&mut self, key: &Key) -> bool {
-        let Some(slot) = self.slots.remove(key) else {
-            return false;
-        };
-        match slot.state {
-            State::Ready { bytes, .. } => {
-                self.total_bytes = self.total_bytes.saturating_sub(bytes);
-                self.ready_count = self.ready_count.saturating_sub(1);
-            }
-            State::Loading { cancel, attempt } => {
-                cancel.cancel();
-                let lane = key.lane();
-                if self.in_flight[lane]
-                    .as_ref()
-                    .is_some_and(|running| running.key == *key && running.attempt == attempt)
-                {
-                    self.in_flight[lane] = None;
-                }
-            }
-            State::Idle | State::Empty | State::Failed { .. } => {}
-        }
-        self.mark(key);
-        true
-    }
-
-    fn cancel_loading_to_idle(&mut self, key: &Key) -> bool {
-        let changed = if let Some(slot) = self.slots.get_mut(key) {
-            if matches!(&slot.state, State::Loading { .. }) {
-                let State::Loading { cancel, .. } = std::mem::replace(&mut slot.state, State::Idle)
-                else {
-                    unreachable!();
-                };
-                cancel.cancel();
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if changed {
-            let lane = key.lane();
-            if self.in_flight[lane]
-                .as_ref()
-                .is_some_and(|running| running.key == *key)
-            {
-                self.in_flight[lane] = None;
-            }
-            self.mark(key);
-        }
-        changed
-    }
-
-    fn evict_slot(&mut self, keep: &Key, stage: u8) -> bool {
-        let mut victim: Option<(u64, Key)> = None;
-        for (key, slot) in &self.slots {
-            if key == keep {
-                continue;
-            }
-            let ready = matches!(&slot.state, State::Ready { .. });
-            let loading = matches!(&slot.state, State::Loading { .. });
-            let pinned = self.pinned(key);
-            let matches_stage = match stage {
-                0 => !ready && !loading && !pinned,
-                1 => ready && !pinned,
-                2 => !ready && !loading,
-                3 => ready,
-                _ => false,
-            };
-            if !matches_stage {
-                continue;
-            }
-            let candidate = (slot.last_used, key.clone());
-            if victim.as_ref().is_none_or(|current| {
-                candidate.0 < current.0
-                    || (candidate.0 == current.0 && candidate.1.post < current.1.post)
-                    || (candidate.0 == current.0
-                        && candidate.1.post == current.1.post
-                        && candidate.1.attachment < current.1.attachment)
-            }) {
-                victim = Some(candidate);
-            }
-        }
-        let Some((_, victim)) = victim else {
-            return false;
-        };
-        self.remove_slot(&victim)
-    }
-
-    fn ensure_slot_capacity(&mut self, keep: &Key) -> bool {
-        while self.slots.len() >= MAX_CACHE_ENTRIES {
-            let mut evicted = false;
-            for stage in 0..=3 {
-                if self.evict_slot(keep, stage) {
-                    evicted = true;
-                    break;
-                }
-            }
-            if !evicted {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn enforce_slot_bound(&mut self, keep: &Key) {
-        while self.slots.len() > MAX_CACHE_ENTRIES {
-            let mut evicted = false;
-            for stage in 0..=3 {
-                if self.evict_slot(keep, stage) {
-                    evicted = true;
-                    break;
-                }
-            }
-            if !evicted {
-                break;
-            }
-        }
-    }
-
-    fn evict_ready(&mut self, keep: &Key) {
-        while self.total_bytes > MAX_CACHE_BYTES || self.ready_count > MAX_CACHE_ENTRIES {
-            if !self.evict_slot(keep, 1) {
-                break;
-            }
-        }
-    }
-
-    fn unpinned_ready_totals(&self) -> (usize, usize) {
-        let mut bytes = 0usize;
-        let mut count = 0usize;
-        for (key, slot) in &self.slots {
-            if let State::Ready { bytes: size, .. } = &slot.state
-                && !self.pinned(key)
-            {
-                bytes = bytes.saturating_add(*size);
-                count += 1;
-            }
-        }
-        (bytes, count)
-    }
-
-    fn oldest_unpinned_ready_victim(&self) -> Option<(u64, Key)> {
-        let mut victim: Option<(u64, Key)> = None;
-        for (key, slot) in &self.slots {
-            if !matches!(&slot.state, State::Ready { .. }) || self.pinned(key) {
-                continue;
-            }
-            let candidate = (slot.last_used, key.clone());
-            if victim.as_ref().is_none_or(|current| {
-                candidate.0 < current.0
-                    || (candidate.0 == current.0 && candidate.1.post < current.1.post)
-                    || (candidate.0 == current.0
-                        && candidate.1.post == current.1.post
-                        && candidate.1.attachment < current.1.attachment)
-            }) {
-                victim = Some(candidate);
-            }
-        }
-        victim
-    }
-
-    fn oldest_unpinned_ready_tick(&self) -> Option<u64> {
-        self.oldest_unpinned_ready_victim().map(|(tick, _)| tick)
-    }
-
-    fn evict_oldest_unpinned_ready(&mut self) -> bool {
-        let Some((_, key)) = self.oldest_unpinned_ready_victim() else {
-            return false;
-        };
-        self.remove_slot(&key)
-    }
-
-    fn ensure_slot(&mut self, key: &Key) -> bool {
-        if self.slots.contains_key(key) {
-            return true;
-        }
-        if !self.ensure_slot_capacity(key) {
-            return false;
-        }
-        let tick = self.next_tick();
-        self.slots.insert(
-            key.clone(),
-            Slot {
-                state: State::Idle,
-                visible: HashSet::new(),
-                last_used: tick,
-            },
-        );
-        self.mark(key);
-        true
-    }
-
-    fn begin_request(&mut self, key: &Key) -> Option<StartRequest> {
-        let lane = key.lane();
-        if self.in_flight[lane].is_some() {
-            return None;
-        }
-        let can_start = self
-            .slots
-            .get(key)
-            .is_some_and(|slot| matches!(slot.state, State::Idle));
-        if !can_start {
-            return None;
-        }
-        let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
-        let cancel = Cancellation::new();
-        let explicit = self.roles_explicit(key);
-        let tick = self.next_tick();
-        let slot = self.slots.get_mut(key)?;
-        slot.state = State::Loading {
-            attempt,
-            cancel: cancel.clone(),
-        };
-        slot.last_used = tick;
-        self.in_flight[lane] = Some(InFlight {
-            key: key.clone(),
-            attempt,
-        });
-        self.mark(key);
-        Some(StartRequest {
-            key: key.clone(),
-            attempt,
-            cancel,
-            explicit,
-        })
-    }
-
-    fn pump(&mut self) -> Vec<StartRequest> {
-        if self.paused {
-            return Vec::new();
-        }
-        let mut requests = Vec::new();
-        for full in [true, false] {
-            let lane = usize::from(full);
-            if self.in_flight[lane].is_some() {
-                continue;
-            }
-            let mut chosen: Option<(u8, u64, Key)> = None;
-            for (key, slot) in &self.slots {
-                if key.full != full {
-                    continue;
-                }
-                if !matches!(slot.state, State::Idle) || !self.wanted(key) {
-                    continue;
-                }
-                let priority = if self.roles_explicit(key) { 0 } else { 1 };
-                let candidate = (priority, slot.last_used, key.clone());
-                let better = match &chosen {
-                    None => true,
-                    Some(current) => {
-                        candidate.0 < current.0
-                            || (candidate.0 == current.0 && candidate.1 < current.1)
-                            || (candidate.0 == current.0
-                                && candidate.1 == current.1
-                                && (candidate.2.post < current.2.post
-                                    || (candidate.2.post == current.2.post
-                                        && candidate.2.attachment < current.2.attachment)))
-                    }
-                };
-                if better {
-                    chosen = Some(candidate);
-                }
-            }
-            if let Some((_, _, key)) = chosen
-                && let Some(request) = self.begin_request(&key)
-            {
-                requests.push(request);
-            }
-        }
-        requests
-    }
-
-    fn cancel_current_lane_background(&mut self, lane: usize) {
-        let Some(inflight) = self.in_flight[lane].take() else {
-            return;
-        };
-        if self.roles_explicit(&inflight.key) {
-            self.in_flight[lane] = Some(inflight);
-            return;
-        }
-        self.cancel_loading_to_idle(&inflight.key);
-        self.in_flight[lane] = None;
-    }
-
-    fn cancel_if_unwanted(&mut self, key: &Key) -> bool {
-        if self.wanted(key) {
-            return false;
-        }
-        let remove = self
-            .slots
-            .get(key)
-            .is_some_and(|slot| matches!(&slot.state, State::Loading { .. } | State::Idle));
-        remove && self.remove_slot(key)
-    }
-
-    fn retry_transient(&mut self, key: &Key) {
-        if let Some(slot) = self.slots.get_mut(key)
-            && matches!(
-                slot.state,
-                State::Failed {
-                    permanent: false,
-                    ..
-                }
-            )
-        {
-            slot.state = State::Idle;
-            self.mark(key);
-        }
-    }
-
-    fn set_visible(
-        &mut self,
-        key: &Key,
-        occurrence: i32,
-        visible: bool,
-        visit: i32,
-    ) -> Vec<StartRequest> {
-        if visit != self.visit {
-            return Vec::new();
-        }
-        if visible {
-            let was_wanted = self.wanted(key);
-            if !self.slots.contains_key(key) && !self.ensure_slot(key) {
-                return Vec::new();
-            }
-            if let Some(slot) = self.slots.get_mut(key) {
-                slot.visible.insert(occurrence);
-            }
-            if !was_wanted {
-                self.retry_transient(key);
-            }
-        } else {
-            let explicit = self.roles_explicit(key);
-            let remove = if let Some(slot) = self.slots.get_mut(key) {
-                slot.visible.remove(&occurrence);
-                slot.visible.is_empty()
-                    && !explicit
-                    && matches!(&slot.state, State::Loading { .. } | State::Idle)
-            } else {
-                false
-            };
-            if remove {
-                self.remove_slot(key);
-            }
-        }
-        self.pump()
-    }
-
-    fn set_preview(&mut self, key: Option<Key>) -> Vec<StartRequest> {
-        self.change_preview(key, true)
-    }
-
-    fn clear_preview_pin(&mut self) {
-        let _ = self.change_preview(None, false);
-    }
-
-    fn needs_explicit_start(&self, key: &Key) -> bool {
-        self.slots
-            .get(key)
-            .is_some_and(|slot| matches!(slot.state, State::Idle))
-    }
-
-    fn change_preview(&mut self, key: Option<Key>, pump: bool) -> Vec<StartRequest> {
-        let old = self.preview.take();
-        if old == key {
-            self.preview = old;
-            return Vec::new();
-        }
-        self.preview = key.clone();
-        if let Some(old_key) = old {
-            self.cancel_if_unwanted(&old_key);
-        }
-        if let Some(key) = &key {
-            if !self.ensure_slot(key) {
-                self.preview = None;
-                return if pump { self.pump() } else { Vec::new() };
-            }
-            self.retry_transient(key);
-            if self.needs_explicit_start(key) {
-                self.cancel_current_lane_background(key.lane());
-            }
-        }
-        if pump { self.pump() } else { Vec::new() }
-    }
-
-    fn set_viewer(&mut self, key: Option<Key>) -> Vec<StartRequest> {
-        let old = self.viewer.take();
-        if old == key {
-            self.viewer = old;
-            return Vec::new();
-        }
-        self.viewer = key.clone();
-        if let Some(old_key) = old {
-            self.cancel_if_unwanted(&old_key);
-        }
-        if let Some(key) = &key {
-            if !self.ensure_slot(key) {
-                self.viewer = None;
-                return self.pump();
-            }
-            self.retry_transient(key);
-            if self.needs_explicit_start(key) {
-                self.cancel_current_lane_background(key.lane());
-            }
-        }
-        self.pump()
-    }
-
-    #[cfg(test)]
-    fn fence_views(&mut self) -> bool {
-        self.visit = self.visit.wrapping_add(1);
-        let keys: Vec<Key> = self.slots.keys().cloned().collect();
-        let mut changed = false;
-        for key in keys {
-            if let Some(slot) = self.slots.get_mut(&key) {
-                slot.visible.clear();
-            }
-            if !self.roles_explicit(&key) {
-                changed |= self.cancel_loading_to_idle(&key);
-            }
-        }
-        changed
-    }
-
-    fn pause_loading(&mut self) -> bool {
-        self.paused = true;
-        self.visit = self.visit.wrapping_add(1);
-        let keys: Vec<Key> = self.slots.keys().cloned().collect();
-        let mut changed = false;
-        for key in keys {
-            if let Some(slot) = self.slots.get_mut(&key) {
-                slot.visible.clear();
-            }
-            changed |= self.cancel_loading_to_idle(&key);
-        }
-        for lane in &mut self.in_flight {
-            *lane = None;
-        }
-        changed
-    }
-
-    fn resume(&mut self) {
-        self.paused = false;
-    }
-
-    fn retain(&mut self) -> bool {
-        let changed = self.preview.is_some() || self.viewer.is_some();
-        self.preview = None;
-        self.viewer = None;
-        changed | self.pause_loading()
-    }
-
-    fn start_wanted(&mut self) -> Vec<StartRequest> {
-        self.paused = false;
-        self.pump()
-    }
-
-    fn abort_request(&mut self, request: &StartRequest) -> Vec<StartRequest> {
-        let matches = self.slots.get(&request.key).is_some_and(|slot| {
-            matches!(&slot.state, State::Loading { attempt, .. } if *attempt == request.attempt)
-        });
-        if matches {
-            self.remove_slot(&request.key);
-        }
-        self.pump()
-    }
-
-    fn clear(&mut self) -> bool {
-        let changed = !self.slots.is_empty()
-            || self.preview.is_some()
-            || self.viewer.is_some()
-            || !self.aspects.is_empty()
-            || self.total_bytes != 0
-            || self.ready_count != 0;
-        for (_, slot) in self.slots.drain() {
-            if let State::Loading { cancel, .. } = slot.state {
-                cancel.cancel();
-            }
-        }
-        self.aspects.clear();
-        self.preview = None;
-        self.viewer = None;
-        self.paused = false;
-        self.total_bytes = 0;
-        self.ready_count = 0;
-        self.in_flight = [None, None];
-        self.dirty.clear();
-        self.visit = self.visit.wrapping_add(1);
-        changed
-    }
-
-    fn retain_posts(&mut self, present: &HashSet<String>) -> (bool, bool) {
-        self.visit = self.visit.wrapping_add(1);
-        let preview_dropped = self
-            .preview
-            .as_ref()
-            .is_some_and(|key| !present.contains(&key.post));
-        let viewer_dropped = self
-            .viewer
-            .as_ref()
-            .is_some_and(|key| !present.contains(&key.post));
-        if preview_dropped {
-            self.preview = None;
-        }
-        if viewer_dropped {
-            self.viewer = None;
-        }
-        let keys: Vec<Key> = self.slots.keys().cloned().collect();
-        for key in keys {
-            if present.contains(&key.post) {
-                continue;
-            }
-            if let Some(slot) = self.slots.get_mut(&key) {
-                slot.visible.clear();
-            }
-            self.cancel_loading_to_idle(&key);
-            let remove = self.slots.get(&key).is_some_and(|slot| {
-                !matches!(&slot.state, State::Ready { .. }) && !self.roles_explicit(&key)
-            });
-            if remove {
-                self.remove_slot(&key);
-            }
-        }
-        self.aspects.retain(|key, _| {
-            present.contains(&key.post)
-                || self
-                    .slots
-                    .get(key)
-                    .is_some_and(|slot| matches!(slot.state, State::Ready { .. }))
-        });
-        (preview_dropped, viewer_dropped)
-    }
-
-    fn finish(
-        &mut self,
-        key: &Key,
-        attempt: u64,
-        outcome: ProjectedOutcome,
-    ) -> (bool, Vec<StartRequest>) {
-        let lane = key.lane();
-        if self.in_flight[lane]
-            .as_ref()
-            .is_some_and(|running| running.key == *key && running.attempt == attempt)
-        {
-            self.in_flight[lane] = None;
-        }
-        let matches = self.slots.get(key).is_some_and(|slot| {
-            matches!(&slot.state, State::Loading { attempt: running, .. } if *running == attempt)
-        });
-        if !matches {
-            return (false, Vec::new());
-        }
-        match outcome {
-            Ok(Some((image, bytes))) => {
-                let (unpinned_bytes, unpinned_entries) = self.unpinned_ready_totals();
-                let pinned_bytes = self.total_bytes.saturating_sub(unpinned_bytes);
-                let pinned_entries = self.ready_count.saturating_sub(unpinned_entries);
-                let fits = pinned_bytes.saturating_add(bytes) <= MAX_CACHE_BYTES
-                    && pinned_entries.saturating_add(1) <= MAX_CACHE_ENTRIES;
-                let tick = self.next_tick();
-                if !fits {
-                    if let Some(slot) = self.slots.get_mut(key) {
-                        slot.last_used = tick;
-                        slot.state = State::Failed {
-                            status: "Image memory is full; close another image and try again."
-                                .into(),
-                            permanent: false,
-                        };
-                    }
-                } else {
-                    let size = image.size();
-                    let aspect = if size.width > 0 {
-                        size.height as f32 / size.width as f32
-                    } else {
-                        0.0
-                    };
-                    if aspect > 0.0 {
-                        self.aspects.insert(key.clone(), aspect);
-                    }
-                    self.total_bytes = self.total_bytes.saturating_add(bytes);
-                    self.ready_count += 1;
-                    if let Some(slot) = self.slots.get_mut(key) {
-                        slot.last_used = tick;
-                        slot.state = State::Ready { image, bytes };
-                    }
-                    self.evict_ready(key);
-                }
-                self.mark(key);
-            }
-            Ok(None) => {
-                let tick = self.next_tick();
-                if let Some(slot) = self.slots.get_mut(key) {
-                    slot.last_used = tick;
-                    slot.state = State::Empty;
-                }
-                self.mark(key);
-            }
-            Err(error) => {
-                let tick = self.next_tick();
-                let permanent = error.is_permanent();
-                if let Some(slot) = self.slots.get_mut(key) {
-                    slot.last_used = tick;
-                    slot.state = State::Failed {
-                        status: error.status,
-                        permanent,
-                    };
-                }
-                self.mark(key);
-            }
-        }
-        self.enforce_slot_bound(key);
-        (true, self.pump())
-    }
-}
-
 fn full_operation(target: ImageTarget) -> ImageOp {
     Box::new(move || {
         Box::pin(async move {
@@ -1249,7 +349,7 @@ fn thumbnail_operation(target: ImageTarget) -> ImageOp {
 }
 
 /// Per-channel image cache and workers. Dropped with the active or retained chat visit.
-pub(super) struct Images {
+pub(in crate::browser) struct Images {
     id: u64,
     store: RefCell<Store>,
     model: Rc<VecModel<ChatImageState>>,
@@ -1262,7 +362,7 @@ impl Default for Images {
     fn default() -> Self {
         Self {
             id: NEXT_IMAGES.fetch_add(1, Ordering::Relaxed),
-            store: RefCell::new(Store::default()),
+            store: RefCell::new(Store::reporting()),
             model: Rc::new(VecModel::from(Vec::new())),
             rows: RefCell::new(HashMap::new()),
             thumb: RefCell::new(None),
@@ -1282,8 +382,7 @@ impl Images {
     }
 
     fn cache_totals(&self) -> (usize, usize) {
-        let store = self.store.borrow();
-        (store.total_bytes, store.ready_count)
+        self.store.borrow().totals()
     }
 
     fn unpinned_ready_totals(&self) -> (usize, usize) {
@@ -1305,7 +404,7 @@ impl Images {
         if let Some(&index) = self.rows.borrow().get(&key) {
             return i32::try_from(index).unwrap_or(-1);
         }
-        let state = self.store.borrow().state(&key);
+        let state = self.state(&key);
         let index = self.model.row_count();
         self.model.push(state);
         self.rows.borrow_mut().insert(key, index);
@@ -1317,7 +416,7 @@ impl Images {
     }
 
     pub(super) fn visit(&self) -> i32 {
-        self.store.borrow().visit
+        self.store.borrow().visit()
     }
 
     fn flush(&self) {
@@ -1328,23 +427,17 @@ impl Images {
         let rows = self.rows.borrow();
         for (key, state) in updates {
             if let Some(&index) = rows.get(&key) {
-                self.model.set_row_data(index, state);
+                self.model.set_row_data(index, image_state(state));
             }
         }
     }
 
     fn state(&self, key: &Key) -> ChatImageState {
-        self.store.borrow().state(key)
+        image_state(self.store.borrow().state(key))
     }
 
     fn is_live_attempt(&self, key: &Key, attempt: u64) -> bool {
-        let store = self.store.borrow();
-        store.in_flight[key.lane()]
-            .as_ref()
-            .is_some_and(|running| running.key == *key && running.attempt == attempt)
-            && store.slots.get(key).is_some_and(|slot| {
-                matches!(&slot.state, State::Loading { attempt: running, .. } if *running == attempt)
-            })
+        self.store.borrow().is_live_attempt(key, attempt)
     }
 
     fn set_visible(
@@ -1699,7 +792,7 @@ impl PaneBrowser {
             .history
             .pages
             .iter()
-            .flat_map(|page| page.model.iter())
+            .flat_map(|page| page.rows.0.iter())
             .find(|row| row.id.as_str() == post)?;
         let file = row
             .attachments
@@ -1832,7 +925,7 @@ impl PaneBrowser {
                 .history
                 .pages
                 .iter()
-                .flat_map(|page| page.model.iter())
+                .flat_map(|page| page.rows.0.iter())
                 .find(|row| row.id.as_str() == key.post)
                 .and_then(|row| {
                     row.attachments
@@ -1963,7 +1056,7 @@ impl PaneBrowser {
             Ok(Loaded::Empty) => Ok(None),
             Ok(Loaded::Pixels(Pixels { pixels, bytes })) => {
                 if self.ensure_image_room(bytes) {
-                    Ok(Some((Image::from_rgba8(pixels), bytes)))
+                    Ok(Some(raster(pixels, bytes)))
                 } else {
                     Err(LoadError::transient(
                         "Image memory is full; close another image and try again.",
@@ -2203,6 +1296,7 @@ impl PaneBrowser {
 mod tests {
     use super::*;
     use bkpr_foreground_transport::{MessageAttachment, MessageEntry, MessagePresentation};
+    use bkpr_mobile_core::chat_images::LoadErrorKind;
     use bkpr_protocol::channels::{ChannelId, MessageId};
 
     fn pixel_buffer(width: u32, height: u32) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -2243,7 +1337,6 @@ mod tests {
             }],
             attachment_spans: Vec::new(),
         };
-        let row = super::super::Rows::new([message]).expect("one history row");
         let key = Key::full("post", "img");
         let (owner_id, request) = {
             let mut remotes = owner.remotes.borrow_mut();
@@ -2253,7 +1346,7 @@ mod tests {
                 .find(|catalog| catalog.row.id.as_str() == host.as_str())
                 .expect("selected catalog");
             catalog.chat.selected = Some(channel);
-            catalog.chat.history.pages.push_back(row);
+            catalog.chat.history.latest(vec![message], None);
             let images = &catalog.chat.images;
             let owner_id = images.owner();
             let visit = images.visit();
@@ -2277,341 +1370,6 @@ mod tests {
     }
 
     #[test]
-    fn original_bounds_are_checked_before_allocating_and_reject_non_png() {
-        assert!(source_limit_status(0).is_some());
-        assert!(source_limit_status(MAX_SOURCE_BYTES).is_none());
-        assert!(source_limit_status(MAX_SOURCE_BYTES + 1).is_some());
-        let error = decode_original_png(b"not a png").err().unwrap();
-        assert!(error.is_permanent());
-        assert!(error.status.contains("not a PNG"));
-        let mut header = PNG_HEADER.to_vec();
-        header.extend_from_slice(&(MAX_DIMENSION + 1).to_be_bytes());
-        header.extend_from_slice(&1u32.to_be_bytes());
-        let error = decode_original_png(&header).err().unwrap();
-        assert!(error.status.contains("preview limit"));
-        let mut header = PNG_HEADER.to_vec();
-        header.extend_from_slice(&4096u32.to_be_bytes());
-        header.extend_from_slice(&4096u32.to_be_bytes());
-        let error = decode_original_png(&header).err().unwrap();
-        assert!(error.status.contains("decode needs"));
-    }
-
-    #[test]
-    fn cache_evicts_unpinned_and_keeps_pinned_within_budget() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let first = Key::full("post-1", "one");
-        let requests = store.set_visible(&first, 0, true, visit);
-        let request = requests.into_iter().next().unwrap();
-        let (_, requests) = store.finish(
-            &first,
-            request.attempt,
-            Ok(Some((image(1, 1), MAX_CACHE_BYTES - 16))),
-        );
-        assert!(requests.is_empty());
-        assert!(store.state(&first).available);
-        // Unpin the large image; a smaller visible image evicts it instead of
-        // exceeding the retained byte budget.
-        assert!(store.set_visible(&first, 0, false, visit).is_empty());
-        let second = Key::new("post-2", "two", false);
-        let requests = store.set_visible(&second, 0, true, visit);
-        let request = requests.into_iter().next().unwrap();
-        store.finish(&second, request.attempt, Ok(Some((image(1, 1), 32))));
-        assert!(store.state(&second).available);
-        assert!(!store.state(&first).available);
-        assert!(store.total_bytes <= MAX_CACHE_BYTES);
-        assert!(store.ready_count <= MAX_CACHE_ENTRIES);
-
-        // A pinned visible image cannot be evicted to make room for another one.
-        let mut store = Store::default();
-        let visit = store.visit;
-        let pinned = Key::full("post-3", "three");
-        let requests = store.set_visible(&pinned, 0, true, visit);
-        let request = requests.into_iter().next().unwrap();
-        store.finish(
-            &pinned,
-            request.attempt,
-            Ok(Some((image(1, 1), MAX_CACHE_BYTES - 8))),
-        );
-        assert!(store.state(&pinned).available);
-        let other = Key::new("post-4", "four", false);
-        let requests = store.set_visible(&other, 0, true, visit);
-        let request = requests.into_iter().next().unwrap();
-        let (_, requests) = store.finish(&other, request.attempt, Ok(Some((image(1, 1), 64))));
-        assert!(store.state(&other).failed);
-        assert!(requests.is_empty());
-        assert!(store.state(&pinned).available);
-        assert!(store.total_bytes <= MAX_CACHE_BYTES);
-
-        store.set_visible(&pinned, 0, false, visit);
-        store.set_visible(&other, 0, false, visit);
-        let requests = store.set_visible(&other, 0, true, visit);
-        let request = requests.into_iter().next().unwrap();
-        store.finish(&other, request.attempt, Ok(Some((image(1, 1), 64))));
-        assert!(store.state(&other).available);
-        assert!(!store.state(&pinned).available);
-    }
-
-    #[test]
-    fn finish_is_fenced_by_attempt_and_clear_cancels_loading() {
-        let mut store = Store::default();
-        let key = Key::full("post", "attachment");
-        let requests = store.set_viewer(Some(key.clone()));
-        let request = requests.into_iter().next().unwrap();
-        store.finish(&key, request.attempt + 1, Ok(Some((image(1, 1), 4))));
-        assert!(!store.state(&key).available);
-        store.finish(&key, request.attempt, Ok(Some((image(1, 1), 4))));
-        assert!(store.state(&key).available);
-
-        let other = Key::full("post", "other");
-        let requests = store.set_viewer(Some(other.clone()));
-        let request = requests.into_iter().next().unwrap();
-        assert!(store.clear());
-        assert!(request.cancel.is_cancelled());
-        store.finish(&other, request.attempt, Ok(Some((image(1, 1), 4))));
-        assert!(!store.state(&other).available);
-    }
-
-    #[test]
-    fn visibility_counts_occurrences_and_ignores_stale_visits() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let key = Key::full("post", "shared");
-        let first = store.set_visible(&key, 1, true, visit);
-        assert_eq!(first.len(), 1);
-        let running = first.into_iter().next().unwrap();
-        let second = store.set_visible(&key, 2, true, visit);
-        assert!(second.is_empty());
-        // Hiding one occurrence leaves the other demand alive.
-        assert!(store.set_visible(&key, 1, false, visit).is_empty());
-        assert!(!running.cancel.is_cancelled());
-        assert!(matches!(
-            store.slots.get(&key).map(|slot| &slot.state),
-            Some(State::Loading { .. })
-        ));
-        // Hiding the last occurrence cancels and drops the in-flight load.
-        assert!(store.set_visible(&key, 2, false, visit).is_empty());
-        assert!(running.cancel.is_cancelled());
-        assert!(!store.slots.contains_key(&key));
-
-        // A fence clears old visibility and fences callbacks from retired visits.
-        let fresh = Key::full("post", "fresh");
-        let visit = store.visit;
-        let requests = store.set_visible(&fresh, 1, true, visit);
-        let old = requests.into_iter().next().unwrap();
-        assert!(store.fence_views());
-        assert!(old.cancel.is_cancelled());
-        let new_visit = store.visit;
-        assert_ne!(new_visit, visit);
-        assert!(store.set_visible(&fresh, 1, false, visit).is_empty());
-        assert!(store.set_visible(&fresh, 1, true, visit).is_empty());
-        let stale = Key::full("post", "stale");
-        assert!(store.set_visible(&stale, 1, true, visit).is_empty());
-        assert!(!store.slots.contains_key(&stale));
-        let requests = store.set_visible(&fresh, 1, true, new_visit);
-        assert_eq!(requests.len(), 1);
-        assert!(!requests[0].explicit);
-    }
-
-    #[test]
-    fn lane_admission_is_one_per_lane_and_explicit_preempts_background() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let first = Key::full("post", "one");
-        let second = Key::full("post", "two");
-        let requests = store.set_visible(&first, 0, true, visit);
-        let one = requests.into_iter().next().unwrap();
-        assert!(store.set_visible(&second, 0, true, visit).is_empty());
-        assert_eq!(store.in_flight[1].as_ref().unwrap().key, first);
-        // Finishing the first applies and admits the next wanted background read.
-        let (_, requests) = store.finish(&first, one.attempt, Ok(Some((image(1, 1), 4))));
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].key, second);
-
-        // An explicit viewer request preempts a running background read.
-        let explicit = Key::full("post", "viewer");
-        let requests = store.set_viewer(Some(explicit.clone()));
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].key, explicit);
-        assert!(requests[0].explicit);
-        assert!(matches!(
-            store.slots.get(&second).map(|slot| &slot.state),
-            Some(State::Idle)
-        ));
-    }
-
-    #[test]
-    fn thumbnail_and_full_lanes_load_independently() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let full = Key::full("post", "image");
-        let thumb = Key::new("post", "image", false);
-        let full_request = store
-            .set_visible(&full, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        let thumb_request = store
-            .set_visible(&thumb, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        assert_eq!(store.in_flight[1].as_ref().unwrap().key, full);
-        assert_eq!(store.in_flight[0].as_ref().unwrap().key, thumb);
-        assert!(!full_request.cancel.is_cancelled());
-        assert!(!thumb_request.cancel.is_cancelled());
-
-        let viewer = Key::full("post", "viewer");
-        let requests = store.set_viewer(Some(viewer.clone()));
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].key, viewer);
-        assert!(full_request.cancel.is_cancelled());
-        assert!(!thumb_request.cancel.is_cancelled());
-        assert_eq!(store.in_flight[0].as_ref().unwrap().key, thumb);
-    }
-
-    #[test]
-    fn pause_blocks_completed_work_until_resumed() {
-        let mut store = Store::default();
-        let viewer = Key::full("post", "viewer");
-        let request = store
-            .set_viewer(Some(viewer.clone()))
-            .into_iter()
-            .next()
-            .unwrap();
-        assert!(store.pause_loading());
-        assert!(request.cancel.is_cancelled());
-        assert!(store.paused);
-        let (_, requests) = store.finish(
-            &viewer,
-            request.attempt,
-            Err(LoadError::transient("cancelled")),
-        );
-        assert!(requests.is_empty());
-        assert!(store.in_flight.iter().all(Option::is_none));
-        let visible = Key::full("post", "visible");
-        assert!(store.set_visible(&visible, 0, true, store.visit).is_empty());
-        store.resume();
-        let requests = store.start_wanted();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].key, viewer);
-    }
-
-    #[test]
-    fn evicted_image_keeps_known_aspect_ratio() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let first = Key::full("post", "wide");
-        let request = store
-            .set_visible(&first, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(
-            &first,
-            request.attempt,
-            Ok(Some((image(4, 2), MAX_CACHE_BYTES - 16))),
-        );
-        assert_eq!(store.state(&first).aspect, 0.5);
-        assert!(store.set_visible(&first, 0, false, visit).is_empty());
-        let second = Key::new("post", "thumb", false);
-        let request = store
-            .set_visible(&second, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(&second, request.attempt, Ok(Some((image(1, 1), 32))));
-        assert!(!store.state(&first).available);
-        assert!((store.state(&first).aspect - 0.5).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn rejecting_an_unfit_image_does_not_evict_healthy_cache() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let pinned = Key::full("post", "pinned");
-        let request = store
-            .set_visible(&pinned, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(
-            &pinned,
-            request.attempt,
-            Ok(Some((image(1, 1), MAX_CACHE_BYTES - 16))),
-        );
-        let healthy = Key::full("post", "healthy");
-        let request = store
-            .set_visible(&healthy, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(&healthy, request.attempt, Ok(Some((image(1, 1), 16))));
-        assert!(store.state(&healthy).available);
-        assert!(store.set_visible(&healthy, 0, false, visit).is_empty());
-        let unfit = Key::full("post", "unfit");
-        let request = store
-            .set_visible(&unfit, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(&unfit, request.attempt, Ok(Some((image(1, 1), 64))));
-        assert!(store.state(&unfit).failed);
-        assert!(store.state(&healthy).available);
-        assert!(store.state(&pinned).available);
-        assert!(store.total_bytes <= MAX_CACHE_BYTES);
-    }
-
-    #[test]
-    fn opening_cached_original_does_not_preempt_background_load() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let cached = Key::full("post", "cached");
-        let request = store
-            .set_visible(&cached, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(&cached, request.attempt, Ok(Some((image(1, 1), 4))));
-        assert!(store.set_visible(&cached, 0, false, visit).is_empty());
-        let background = Key::full("post", "background");
-        let background_request = store
-            .set_visible(&background, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        let requests = store.set_preview(Some(cached.clone()));
-        assert!(requests.is_empty());
-        assert!(!background_request.cancel.is_cancelled());
-        assert!(matches!(
-            store.slots.get(&background).map(|slot| &slot.state),
-            Some(State::Loading { .. })
-        ));
-        let fresh = Key::full("post", "fresh");
-        let requests = store.set_viewer(Some(fresh.clone()));
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].key, fresh);
-        assert!(background_request.cancel.is_cancelled());
-    }
-
-    #[test]
-    fn transient_failures_retry_on_new_demand() {
-        let mut store = Store::default();
-        let key = Key::full("post", "image");
-        let request = store
-            .set_viewer(Some(key.clone()))
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(&key, request.attempt, Err(LoadError::transient("busy")));
-        assert!(store.state(&key).failed);
-        assert!(store.set_viewer(None).is_empty());
-        let requests = store.set_viewer(Some(key.clone()));
-        assert_eq!(requests.len(), 1);
-        assert!(store.state(&key).busy);
-    }
-
-    #[test]
     fn caption_keeps_an_open_preview_but_its_card_button_closes_it() {
         let (owner, _, _, _) = live_image_request();
         owner.view.set_chat_preview(ChatPreview {
@@ -2626,46 +1384,6 @@ mod tests {
         assert_eq!(still_open.raster.size().height, 5);
         owner.preview_attachment("post", "img", false);
         assert!(owner.view.get_chat_preview().attachment.is_empty());
-    }
-
-    #[test]
-    fn history_retention_releases_absent_preview_and_viewer_pins() {
-        let mut store = Store::default();
-        let visit = store.visit;
-        let present = Key::full("keep", "image");
-        let request = store
-            .set_visible(&present, 0, true, visit)
-            .into_iter()
-            .next()
-            .unwrap();
-        store.finish(&present, request.attempt, Ok(Some((image(2, 1), 8))));
-        let preview = Key::full("gone-preview", "image");
-        let viewer = Key::full("gone-viewer", "image");
-        let _ = store.set_preview(Some(preview.clone()));
-        let _ = store.set_viewer(Some(viewer.clone()));
-        let present_posts = HashSet::from(["keep".to_owned()]);
-        let (preview_dropped, viewer_dropped) = store.retain_posts(&present_posts);
-        assert!(preview_dropped);
-        assert!(viewer_dropped);
-        assert!(store.preview.is_none());
-        assert!(store.viewer.is_none());
-        assert!(store.state(&present).available);
-        assert!(!store.slots.contains_key(&preview));
-        assert!(!store.slots.contains_key(&viewer));
-    }
-
-    #[test]
-    fn transport_authority_errors_are_typed_separately() {
-        let authority = LoadError::from_transport(
-            "Could not load image",
-            anyhow::Error::new(bkpr_foreground_transport::AuthorityChanged("pin mismatch")),
-        );
-        assert!(authority.is_authority());
-        assert!(!authority.is_permanent());
-        let transient =
-            LoadError::from_transport("Could not load image", anyhow::anyhow!("network"));
-        assert!(!transient.is_authority());
-        assert!(!transient.is_permanent());
     }
 
     #[test]
@@ -2685,7 +1403,7 @@ mod tests {
             images.store.borrow_mut().finish(
                 &key,
                 request.attempt,
-                Ok(Some((image(1, 1), 40 * 1024 * 1024))),
+                Ok(Some(raster(pixel_buffer(1, 1), 40 * 1024 * 1024))),
             );
             images.store.borrow_mut().set_visible(&key, 0, false, visit);
             images.retain();
@@ -2737,20 +1455,20 @@ mod tests {
         };
         assert_ne!(retired_attempt, current_attempt);
 
-        let cached = Key::full("cached-post", "cached");
+        let cached = Key::new("cached-post", "cached", false);
         let cached_bytes = 40 * 1024 * 1024;
         {
             let remotes = owner.remotes.borrow();
             let images = &remotes.selected().unwrap().chat.images;
             let mut store = images.store.borrow_mut();
-            assert!(store.ensure_slot(&cached));
-            let slot = store.slots.get_mut(&cached).unwrap();
-            slot.state = State::Ready {
-                image: image(1, 1),
-                bytes: cached_bytes,
-            };
-            store.total_bytes = store.total_bytes.saturating_add(cached_bytes);
-            store.ready_count += 1;
+            let visit = store.visit();
+            let request = store.set_visible(&cached, 0, true, visit).remove(0);
+            store.finish(
+                &cached,
+                request.attempt,
+                Ok(Some(raster(pixel_buffer(1, 1), cached_bytes))),
+            );
+            store.set_visible(&cached, 0, false, visit);
         }
 
         let authority = LoadError {
@@ -2812,20 +1530,6 @@ mod tests {
     }
 
     #[test]
-    fn negative_and_empty_slots_are_bounded() {
-        let mut store = Store::default();
-        for index in 0..(MAX_CACHE_ENTRIES + 16) {
-            let key = Key::new("post", &format!("empty-{index}"), false);
-            let visit = store.visit;
-            let requests = store.set_visible(&key, 0, true, visit);
-            let request = requests.into_iter().next().unwrap();
-            store.finish(&key, request.attempt, Ok(None));
-            store.set_visible(&key, 0, false, visit);
-        }
-        assert!(store.slots.len() <= MAX_CACHE_ENTRIES);
-    }
-
-    #[test]
     fn model_updates_only_the_changed_resource_row() {
         let images = Images::default();
         let first = images.resolve("post", "one", true);
@@ -2852,7 +1556,11 @@ mod tests {
         let request = images
             .set_visible(key.clone(), 0, true, images.visit())
             .remove(0);
-        images.finish(&key, request.attempt, Ok(Some((image(2, 1), 8))));
+        images.finish(
+            &key,
+            request.attempt,
+            Ok(Some(raster(pixel_buffer(2, 1), 8))),
+        );
         images.retain_posts(&HashSet::from([key.post.clone()]));
         images.reset_projection();
 

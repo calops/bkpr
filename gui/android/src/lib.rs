@@ -1,21 +1,8 @@
 #![cfg(target_os = "android")]
 
 mod back;
-mod links;
-
-#[cfg(feature = "foreground")]
-mod clipboard;
-
-#[cfg(feature = "foreground")]
-mod attachments;
-#[cfg(feature = "foreground")]
-mod device_key;
-#[cfg(feature = "foreground")]
-mod downloads;
 #[cfg(feature = "foreground")]
 mod foreground;
-#[cfg(feature = "foreground")]
-mod push;
 
 #[cfg(not(feature = "foreground"))]
 fn offline(app: slint::android::AndroidApp) -> Result<(), String> {
@@ -36,12 +23,12 @@ fn offline(app: slint::android::AndroidApp) -> Result<(), String> {
     })
     .map_err(|error| error.to_string())?;
     let view = bkpr_mobile_preview::offline_preview().map_err(|error| error.to_string())?;
-    let link_app = app.clone();
+    let bridge = back::bridge(&app).map_err(|error| error.to_string())?;
     view.on_open_link(move |_, url| {
         let Some(url) = bkpr_mobile_preview::external_link_url(&url) else {
             return;
         };
-        if let Err(error) = links::open(&link_app, &url) {
+        if let Err(error) = bridge.open_link(&url) {
             eprintln!("Bkpr mobile preview: {error}");
         }
     });

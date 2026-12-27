@@ -1,6 +1,7 @@
-use crate::back::with_activity;
+use crate::{Bridge, reason::readable};
 use anyhow::{Context, Result, ensure};
-use bkpr_foreground_runtime::{ClipboardPlatform, ConsentAccess};
+use bkpr_foreground_transport::ConsentAccess;
+use bkpr_mobile_core::platform::ClipboardPlatform;
 use bkpr_protocol::{
     ClipboardContent, ClipboardLocation, ClipboardOperation, ClipboardRequest, ClipboardResponse,
     ClipboardResult, MAX_INPUT_BYTES,
@@ -9,19 +10,8 @@ use jni::{
     Env, JValue, jni_sig, jni_str,
     objects::{JByteArray, JObject, JObjectArray, JString},
 };
-use slint::android::AndroidApp;
 
 const MAX_FORMATS: usize = 16;
-
-/// Android standard-clipboard text and HTML; never coerces content-provider URIs.
-pub(super) struct SystemClipboard(AndroidApp);
-
-impl SystemClipboard {
-    /// Bind this activity's clipboard without performing OS clipboard I/O.
-    pub(super) fn new(app: &AndroidApp) -> Self {
-        Self(app.clone())
-    }
-}
 
 #[derive(Clone, Copy)]
 enum Representation {
@@ -54,7 +44,8 @@ fn outcome(result: ClipboardResult) -> ClipboardResponse {
     }
 }
 
-impl ClipboardPlatform for SystemClipboard {
+/// Android standard-clipboard text and HTML; never coerces content-provider URIs.
+impl ClipboardPlatform for Bridge {
     fn perform(
         &self,
         request: &ClipboardRequest,
@@ -92,7 +83,7 @@ impl ClipboardPlatform for SystemClipboard {
                 let Some(plain) = representations[0] else {
                     return Ok(outcome(ClipboardResult::Unsupported));
                 };
-                with_activity(&self.0, |env, activity| -> Result<_> {
+                self.try_with(|env, bridge| -> Result<_> {
                     let plain = env.new_string(plain)?;
                     let html = representations[1]
                         .map(|text| env.new_string(text))
@@ -112,7 +103,7 @@ impl ClipboardPlatform for SystemClipboard {
                     let no_html = JObject::null();
                     let html = html.as_ref().map(|html| html.as_ref()).unwrap_or(&no_html);
                     env.call_method(
-                        activity,
+                        bridge,
                         jni_str!("clipboardReplace"),
                         jni_sig!("(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V"),
                         &[
@@ -128,10 +119,11 @@ impl ClipboardPlatform for SystemClipboard {
                     );
                     Ok(outcome(ClipboardResult::Success))
                 })
+                .map_err(readable)
                 .context("Android clipboard write")
             }
-            ClipboardOperation::Read { mimes, list } => {
-                with_activity(&self.0, |env, activity| -> Result<_> {
+            ClipboardOperation::Read { mimes, list } => self
+                .try_with(|env, bridge| -> Result<_> {
                     if mimes.len() > MAX_FORMATS {
                         return Ok(outcome(ClipboardResult::Unsupported));
                     }
@@ -141,7 +133,7 @@ impl ClipboardPlatform for SystemClipboard {
                     );
                     let clip = env
                         .call_method(
-                            activity,
+                            bridge,
                             jni_str!("clipboardSnapshot"),
                             jni_sig!("()Landroid/content/ClipData;"),
                             &[],
@@ -155,7 +147,7 @@ impl ClipboardPlatform for SystemClipboard {
                     if *list {
                         let formats = env
                             .call_method(
-                                activity,
+                                bridge,
                                 jni_str!("clipboardFormats"),
                                 jni_sig!("(Landroid/content/ClipData;)[Ljava/lang/String;"),
                                 &[JValue::Object(&clip)],
@@ -191,7 +183,7 @@ impl ClipboardPlatform for SystemClipboard {
                             attempted[index] = true;
                             let encoded = env
                                 .call_method(
-                                    activity,
+                                    bridge,
                                     jni_str!("clipboardRepresentation"),
                                     jni_sig!("(Landroid/content/ClipData;ZI)[B"),
                                     &[
@@ -228,8 +220,8 @@ impl ClipboardPlatform for SystemClipboard {
                     }
                     Ok(response)
                 })
-                .context("Android clipboard read")
-            }
+                .map_err(readable)
+                .context("Android clipboard read"),
         }
     }
 }

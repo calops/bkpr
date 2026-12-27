@@ -75,8 +75,11 @@ def bundled_files(root, selected):
                 yield relative
 
 
-def collect_crates(reports, supplements, accepted):
-    """Merge reports into crate records and unique texts, failing on any missing text."""
+def collect_crates(reports, supplements, accepted, repositories=()):
+    """Merge reports into crate records and unique texts, failing on any missing text.
+
+    A crate taken from one of the Git repositories has its license in a component entry.
+    """
     crates, texts, missing = {}, {}, set()
 
     def add(text, crate, name):
@@ -111,7 +114,9 @@ def collect_crates(reports, supplements, accepted):
                             if name.startswith("crate:") else HERE / name)
                     add(read_text(path), crate, entry["id"])
                 # First-party and vendored crates have a component entry instead.
-                if record["source"] and not extra and (not found or TEMPLATE in entry["text"]):
+                listed = not record["source"] or any(
+                    record["source"].startswith(f"git+{repository}?") for repository in repositories)
+                if not listed and not extra and (not found or TEMPLATE in entry["text"]):
                     missing.add(f"{crate}: {entry['id']}")
     reviewed = {crate.rpartition("-")[0] for crate, entry in supplements.items()
                 if "headers" in entry}
@@ -133,6 +138,20 @@ def collect_crates(reports, supplements, accepted):
         sys.exit("Crates without a complete license text; add it to licenses/crates.toml:\n  "
                  + "\n  ".join(sorted(missing)))
     return crates, texts
+
+
+def credit_components(crates, roots, components):
+    """Credit the crates built from a component's `crates` directory to that component.
+
+    Cargo reports no source for a crate at a local path, such as a patched copy.
+    """
+    for component in components:
+        if "crates" not in component:
+            continue
+        home = roots[component["crates"]].resolve()
+        for record in crates.values():
+            if not record["source"] and record["root"].resolve().is_relative_to(home):
+                record["source"] = component["source"]
 
 
 def source_of(record):
@@ -210,8 +229,11 @@ def main():
     roots = {name: Path(path) for name, _, path in (root.partition("=") for root in args.root)}
     args.destination.mkdir(parents=True)
     reports = [scan(manifest, args.target, args.features) for manifest in args.manifest]
-    crates, texts = collect_crates(reports, supplements, accepted)
     components = collect_components(args.output_name, roots, args.destination)
+    repositories = [component["source"] for component in components]
+    crates, texts = collect_crates(reports, supplements, accepted, repositories)
+    credit_components(crates, roots, [component for component in table.load().values()
+                                      if args.output_name in component["outputs"]])
     notices = render(args.output_name, args.target, crates, components, texts)
     (args.destination / "THIRD-PARTY-NOTICES.txt").write_text(notices, encoding="utf-8")
 

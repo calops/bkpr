@@ -1,0 +1,2012 @@
+diff --git i/crates/rune-edit/src/composing_region.rs w/crates/rune-edit/src/composing_region.rs
+new file mode 100644
+index 000000000..96f887d90
+--- /dev/null
++++ w/crates/rune-edit/src/composing_region.rs
+@@ -0,0 +1,323 @@
++//! Committed text an input method marked to replace next (Android's `setComposingRegion`).
++//! The mark is apart from the selection: edits move it by the span they changed, never by
++//! comparing texts. Text meant for a mark that cannot be placed is refused, not typed at the
++//! caret. Nothing is tracked until the host asks with [`TextEdit::track_edits`].
++
++use std::collections::VecDeque;
++use std::ops::Range;
++
++use crate::display_map::TransformShift;
++use crate::history::EditKind;
++use crate::{EditOutcome, Ime, TextEdit};
++
++/// Edits kept to place a range read from an older revision. A mark from before them is refused.
++const JOURNAL_EDITS: usize = 64;
++
++/// The text an input method's offsets count in.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct SeenText {
++    /// The [`TextEdit::content_revision`] it was last told of, or `None` when that cannot be said.
++    pub revision: Option<u64>,
++    /// Its own edits since, as the replaced byte range and the new length, in order.
++    pub edits: Vec<(Range<usize>, usize)>,
++}
++
++/// What an input method asks of committed text it marked, apart from the selection.
++#[derive(Clone, Debug, PartialEq)]
++pub enum RegionEdit {
++    /// Marks a byte range to replace next, ending any earlier mark or composition. The selection
++    /// stays. An empty range only ends them.
++    Mark { range: Range<usize>, seen: SeenText },
++    /// The `Preedit` or `Commit` replaces the marked text; empty text deletes it. When the mark is
++    /// gone nothing changes, and further input method edits are refused until
++    /// [`TextEdit::track_edits`].
++    Replace(Box<Ime>),
++    /// Deletes the selection, or the composition and what it replaces.
++    DeleteSelection,
++}
++
++/// What the host tells its input method of a field's marked text.
++#[doc(hidden)]
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct RegionReport {
++    pub revision: u64,
++    pub range: Option<Range<usize>>,
++    /// Whether [`TextEdit::track_edits`] is in effect.
++    pub tracked: bool,
++    /// Marks and replacements refused so far; when it grows the input method must read again.
++    pub refused: u32,
++}
++
++#[derive(Clone, Copy)]
++struct Splice {
++    /// Revision the text reached with this edit. A multi-caret edit or undo makes several.
++    rev: u64,
++    shift: TransformShift,
++}
++
++#[derive(Clone, Default)]
++struct State {
++    range: Option<Range<usize>>,
++    journal: VecDeque<Splice>,
++    refused: u32,
++    /// Set by a refused replacement: what follows is based on text the field never took.
++    refusing: bool,
++}
++
++/// Compared and hashed without the journal, which is not shown.
++#[derive(Clone, Default)]
++pub(crate) struct ComposingRegion(Option<Box<State>>);
++
++impl ComposingRegion {
++    fn range(&self) -> Option<&Range<usize>> {
++        self.0.as_deref()?.range.as_ref()
++    }
++
++    fn shown(&self) -> (Option<&Range<usize>>, u32) {
++        self.0.as_deref().map_or((None, 0), |s| (s.range.as_ref(), s.refused))
++    }
++
++    pub(crate) fn is_tracked(&self) -> bool {
++        self.0.is_some()
++    }
++
++    /// Ends the mark and tracking.
++    pub(crate) fn clear(&mut self) {
++        self.0 = None;
++    }
++
++    /// Ends the mark and forgets the edits that led here, as replacing the document does.
++    pub(crate) fn forget(&mut self) {
++        if let Some(state) = self.0.as_deref_mut() {
++            state.range = None;
++            state.journal.clear();
++        }
++    }
++
++    /// The mark without its journal, for a detached snapshot.
++    pub(crate) fn view(&self) -> Self {
++        Self(self.0.as_deref().map(|s| {
++            let (range, refused, refusing) = (s.range.clone(), s.refused, s.refusing);
++            Box::new(State { range, journal: VecDeque::new(), refused, refusing })
++        }))
++    }
++
++    fn unmark(&mut self) -> Option<Range<usize>> {
++        self.0.as_deref_mut()?.range.take()
++    }
++
++    fn splice(&mut self, rev: u64, shift: TransformShift) {
++        let Some(state) = self.0.as_deref_mut() else { return };
++        if shift.del == 0 && shift.ins == 0 {
++            return;
++        }
++        let moved = |range| shift_range(range, shift.at, shift.del, shift.ins);
++        state.range = state.range.take().and_then(moved);
++        if state.journal.len() == JOURNAL_EDITS {
++            state.journal.pop_front();
++        }
++        state.journal.push_back(Splice { rev, shift });
++    }
++
++    /// `range` as `seen` had it, in the text at revision `now`. `None` when its text is gone, an
++    /// edit in between is unknown, or the edits `seen` counts are not exactly those in between.
++    fn place(&self, mut range: Range<usize>, seen: &SeenText, now: u64) -> Option<Range<usize>> {
++        let start = seen.revision?;
++        let mut at = start;
++        let mut own = seen.edits.iter();
++        for Splice { rev, shift } in self.0.iter().flat_map(|s| &s.journal).filter(|s| s.rev > start) {
++            if *rev > at + 1 {
++                return None;
++            }
++            at = *rev;
++            if seen.edits.is_empty() {
++                range = shift_range(range, shift.at, shift.del, shift.ins)?;
++            } else if own.next() != Some(&(shift.at..shift.at + shift.del, shift.ins)) {
++                return None;
++            }
++        }
++        (at == now && own.next().is_none()).then_some(range)
++    }
++}
++
++impl PartialEq for ComposingRegion {
++    fn eq(&self, other: &Self) -> bool {
++        self.shown() == other.shown()
++    }
++}
++
++impl std::hash::Hash for ComposingRegion {
++    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
++        self.shown().hash(h);
++    }
++}
++
++/// Moves `range` through one edit. Text typed at either end stays outside it, text typed inside
++/// joins it, a deletion takes what it covers, and replacing all of it ends it.
++#[doc(hidden)]
++pub fn shift_range(range: Range<usize>, at: usize, del: usize, ins: usize) -> Option<Range<usize>> {
++    let (cut, put) = (at + del, at + ins);
++    if range.end <= at {
++        return Some(range);
++    }
++    if at <= range.start && range.end <= cut {
++        return None;
++    }
++    let start = if range.start >= cut { range.start - del + ins } else if range.start <= at { range.start } else { put };
++    let end = if range.end >= cut { range.end - del + ins } else { at };
++    (start < end).then_some(start..end)
++}
++
++impl Ime {
++    /// The event itself, or the `Preedit` or `Commit` a [`RegionEdit::Replace`] carries.
++    #[doc(hidden)]
++    pub fn text_event(&self) -> &Self {
++        match self {
++            Self::Region(RegionEdit::Replace(ev)) => ev,
++            ev => ev,
++        }
++    }
++}
++
++impl TextEdit {
++    /// The committed bytes an input method marked to replace next, with no composition open.
++    pub fn composing_region(&self) -> Option<Range<usize>> {
++        self.region.range().cloned()
++    }
++
++    /// What the host needs to keep its input method in step with this field.
++    #[doc(hidden)]
++    pub fn region_report(&self) -> RegionReport {
++        RegionReport {
++            revision: self.content_revision(),
++            range: self.composing_region(),
++            tracked: self.region.is_tracked(),
++            refused: self.region.0.as_deref().map_or(0, |s| s.refused),
++        }
++    }
++
++    /// Follows this field's edits until it loses focus, so marks can be placed, and takes input
++    /// method edits again after a refusal. A host calls it once it has read the field's text.
++    #[doc(hidden)]
++    pub fn track_edits(&mut self) {
++        self.region.0.get_or_insert_default().refusing = false;
++    }
++
++    /// Moves the mark through an edit just made to `text`, in the order edits were made.
++    #[inline]
++    pub(crate) fn shift_composing_region(&mut self, at: usize, del: usize, ins: usize) {
++        if self.region.is_tracked() {
++            self.region.splice(self.content_revision(), TransformShift { at, del, ins });
++        }
++    }
++
++    /// Ends the mark and stops following edits, as a field losing focus does.
++    #[doc(hidden)]
++    pub fn clear_composing_region(&mut self) {
++        self.region.clear();
++    }
++
++    /// Ends the mark or composition as the input method itself does (Android's
++    /// `finishComposingText`): composed text stays, and so does the cursor inside it. True when
++    /// there was either.
++    #[doc(hidden)]
++    pub fn finish_composing_text(&mut self) -> bool {
++        let marked = self.region.unmark().is_some();
++        let Some((text, cursor)) = self.preedit().map(|(text, cursor)| (text.to_owned(), cursor)) else {
++            return marked;
++        };
++        let start = self.range().0;
++        self.finish_composition();
++        // A field that reshaped the text (a length limit, a substitution) keeps its own caret.
++        if let Some((a, b)) = cursor
++            && (a, b) != (text.len(), text.len())
++            && self.focus == start + text.len()
++            && self.text.get(start..self.focus) == Some(text.as_str())
++        {
++            self.set_selection(start + a, start + b);
++        }
++        let mut text = text;
++        crate::wipe(&mut text);
++        true
++    }
++
++    #[inline]
++    pub(crate) fn end_mark(&mut self) {
++        self.region.unmark();
++    }
++
++    /// Whether an input method event is based on a replacement this field refused.
++    pub(crate) fn refuses_ime(&self) -> bool {
++        self.region.0.as_deref().is_some_and(|s| s.refusing)
++    }
++
++    fn refuse(&mut self, refusing: bool) {
++        let state = self.region.0.get_or_insert_default();
++        state.refused = state.refused.wrapping_add(1);
++        state.refusing |= refusing;
++    }
++
++    pub(crate) fn edit_region(&mut self, edit: &RegionEdit) -> EditOutcome {
++        match edit {
++            RegionEdit::Mark { range, seen } => {
++                self.finish_composing_text();
++                if range.is_empty() {
++                    return EditOutcome::default();
++                }
++                let placed = self.region.place(range.clone(), seen, self.content_revision());
++                let valid = |r: &Range<usize>| self.text.get(r.clone()).is_some_and(|t| !t.is_empty());
++                match placed.filter(valid) {
++                    Some(range) => self.region.0.get_or_insert_default().range = Some(range),
++                    None => self.refuse(false),
++                }
++            }
++            RegionEdit::Replace(ev) => {
++                let Some(range) = self.region.unmark() else {
++                    self.refuse(true);
++                    return EditOutcome::default();
++                };
++                self.break_history_group();
++                self.set_selection(range.start, range.end);
++                match &**ev {
++                    Ime::Preedit(text, ..) | Ime::Commit(text) if text.is_empty() => self.delete_selection_for_ime(),
++                    ev @ (Ime::Preedit(..) | Ime::Commit(_)) => return self.ime(ev),
++                    _ => {}
++                }
++            }
++            RegionEdit::DeleteSelection => self.delete_selection_for_ime(),
++        }
++        EditOutcome::default()
++    }
++
++    fn delete_selection_for_ime(&mut self) {
++        self.cancel_composition();
++        let (a, b) = self.range();
++        if a < b {
++            self.replace((a, b), "", EditKind::Delete);
++        }
++    }
++
++    /// What to underline for the input method: byte ranges of the displayed text, each with
++    /// whether it is the clause being converted. Covers a composition's clauses or marked text.
++    pub fn composition_underlines(&self) -> Vec<(Range<usize>, bool)> {
++        if self.secure {
++            return Vec::new();
++        }
++        if self.is_composing() {
++            let start = self.display_preedit_start();
++            let shown = |c: crate::Clause| (start + c.range().start..start + c.range().end, c.is_target());
++            return self.preedit_clauses().into_iter().map(shown).collect();
++        }
++        let region = self.region.range().map(|r| self.display_index(r.start)..self.display_index(r.end));
++        region.filter(|r| !r.is_empty()).map(|r| (r, false)).into_iter().collect()
++    }
++
++    /// Whether [`Self::composition_underlines`] has anything to draw.
++    pub fn has_composition_underline(&self) -> bool {
++        !self.secure && (self.is_composing() || self.region.range().is_some())
++    }
++}
++
++#[cfg(test)]
++#[path = "composing_region_tests.rs"]
++mod tests;
+diff --git i/crates/rune-edit/src/composing_region_tests.rs w/crates/rune-edit/src/composing_region_tests.rs
+new file mode 100644
+index 000000000..4a5adcfdc
+--- /dev/null
++++ w/crates/rune-edit/src/composing_region_tests.rs
+@@ -0,0 +1,201 @@
++use crate::{Ime, Key, KeyEvent, RegionEdit, SeenText, TextEdit};
++
++fn field(text: &str, anchor: usize, focus: usize) -> TextEdit {
++    let mut e = TextEdit::new(text);
++    e.set_selection(anchor, focus);
++    e.track_edits();
++    e
++}
++
++/// Marks a range read at `seen`, or from the text as it is.
++fn mark(e: &mut TextEdit, start: usize, end: usize, seen: Option<u64>) {
++    let seen = SeenText { revision: seen.or(Some(e.content_revision())), edits: Vec::new() };
++    e.ime(&Ime::Region(RegionEdit::Mark { range: start..end, seen }));
++}
++
++fn keys(e: &mut TextEdit, text: &str) {
++    for c in text.chars() {
++        e.key(&KeyEvent::from(Key::Text(c.to_string().into())), None);
++    }
++}
++
++fn replace(e: &mut TextEdit, text: &str) {
++    e.ime(&Ime::Region(RegionEdit::Replace(Box::new(Ime::Commit(text.into())))));
++}
++
++#[test]
++fn mark_follows_its_own_word_when_the_same_word_is_typed_before_it() {
++    let mut e = field("foo foo", 0, 0);
++    mark(&mut e, 4, 7, None);
++    keys(&mut e, "foo ");
++    assert_eq!(e.composing_region(), Some(8..11));
++    replace(&mut e, "X");
++    assert_eq!(e.text, "foo foo X");
++}
++
++#[test]
++fn mark_read_before_queued_keys_lands_on_the_word_the_keyboard_saw() {
++    let mut e = field("foo foo", 0, 0);
++    let seen = e.content_revision();
++    keys(&mut e, "foo ");
++    mark(&mut e, 4, 7, Some(seen));
++    assert_eq!(e.composing_region(), Some(8..11));
++
++    // The word it saw was replaced, or more was typed than is remembered: no mark, no guess.
++    let mut e = field("foo foo", 4, 7);
++    let seen = e.content_revision();
++    keys(&mut e, "bar");
++    mark(&mut e, 4, 7, Some(seen));
++    assert_eq!(e.composing_region(), None);
++    let mut e = field("foo foo", 0, 0);
++    let seen = e.content_revision();
++    keys(&mut e, &"a".repeat(65));
++    mark(&mut e, 4, 7, Some(seen));
++    assert_eq!(e.composing_region(), None);
++}
++
++#[test]
++fn edits_at_the_ends_inside_and_across_the_mark() {
++    // (selection, typed or "" for Backspace, mark after)
++    for (a, b, typed, after) in [
++        (4, 4, "x", Some(5..8)),
++        (7, 7, "x", Some(4..7)),
++        (5, 5, "x", Some(4..8)),
++        (5, 6, "", Some(4..6)),
++        (2, 5, "xy", Some(4..6)),
++        (6, 8, "xy", Some(4..6)),
++        (4, 7, "bar", None),
++        (0, 9, "x", None),
++    ] {
++        let mut e = field("foo foo b", 0, 0);
++        mark(&mut e, 4, 7, None);
++        e.set_selection(a, b);
++        if typed.is_empty() {
++            e.key(&KeyEvent::from(Key::Backspace), None);
++        } else {
++            commit_key(&mut e, typed);
++        }
++        assert_eq!(e.composing_region(), after, "{a}..{b} {typed:?}");
++    }
++}
++
++/// One key press that enters several characters.
++fn commit_key(e: &mut TextEdit, text: &str) {
++    e.key(&KeyEvent::from(Key::Text(text.into())), None);
++}
++
++#[test]
++fn undo_redo_and_extra_carets_move_the_mark_by_their_own_edits() {
++    let mut e = field("foo foo", 0, 0);
++    keys(&mut e, "foo ");
++    mark(&mut e, 8, 11, None);
++    e.undo();
++    assert_eq!((e.text.as_str(), e.composing_region()), ("foo foo", Some(4..7)));
++    e.redo();
++    assert_eq!((e.text.as_str(), e.composing_region()), ("foo foo foo", Some(8..11)));
++
++    let mut e = field("a a a", 0, 0);
++    e.add_caret(2);
++    mark(&mut e, 4, 5, None);
++    keys(&mut e, "a");
++    assert_eq!((e.text.as_str(), e.composing_region()), ("aa aa a", Some(6..7)));
++
++    e.replace_text("a a a");
++    assert_eq!(e.composing_region(), None);
++}
++
++#[test]
++fn finishing_keeps_the_cursor_and_ends_the_mark() {
++    let mut e = field("a ", 2, 2);
++    e.ime(&Ime::Preedit("word".into(), Some((1, 3)), Vec::new()));
++    assert!(e.finish_composing_text());
++    assert_eq!((e.text.as_str(), e.anchor, e.focus), ("a word", 3, 5));
++
++    let mut e = field("plain cedar", 11, 6);
++    mark(&mut e, 0, 5, None);
++    assert!(e.finish_composing_text());
++    assert_eq!((e.composing_region(), e.anchor, e.focus), (None, 11, 6));
++    assert!(!e.finish_composing_text());
++}
++
++#[test]
++fn replacing_a_mark_that_is_gone_changes_nothing_until_tracking_resumes() {
++    let mut e = field("foo foo", 0, 0);
++    mark(&mut e, 4, 7, None);
++    replace(&mut e, "");
++    assert_eq!((e.text.as_str(), e.region_report().refused), ("foo ", 0));
++    replace(&mut e, "X");
++    // What follows builds on the replacement, so it is refused too. Keys are not.
++    for ev in [
++        Ime::Preedit("Xy".into(), None, Vec::new()),
++        Ime::Commit("Xy".into()),
++        Ime::Select(0..4),
++        Ime::Region(RegionEdit::DeleteSelection),
++    ] {
++        e.ime(&ev);
++    }
++    assert_eq!((e.text.as_str(), e.preedit(), e.region_report().refused), ("foo ", None, 1));
++    keys(&mut e, "k");
++    e.track_edits();
++    e.ime(&Ime::Commit("!".into()));
++    assert_eq!(e.text, "foo k!");
++}
++
++#[test]
++fn ranges_counting_the_keyboards_own_edits_need_exactly_those_edits() {
++    let marked = |edits: &[(std::ops::Range<usize>, usize)], act: fn(&mut TextEdit)| {
++        let mut e = field("foo bar", 0, 0);
++        let (revision, edits) = (Some(e.content_revision()), edits.to_vec());
++        act(&mut e);
++        e.ime(&Ime::Region(RegionEdit::Mark { range: 6..9, seen: SeenText { revision, edits } }));
++        e.composing_region()
++    };
++    let own = |e: &mut TextEdit| {
++        e.ime(&Ime::Commit("a ".into()));
++    };
++    let a = (0..0, 2);
++    assert_eq!(marked(std::slice::from_ref(&a), own), Some(6..9));
++    assert_eq!(marked(&[a.clone(), a.clone()], own), None);
++    assert_eq!(marked(&[(1..1, 2)], own), None);
++    let a = std::slice::from_ref(&a);
++    // The edit was refused, or a key came in between.
++    assert_eq!(marked(a, |_| {}), None);
++    assert_eq!(marked(a, |e| keys(e, "a")), None);
++    assert_eq!(marked(a, |e| { e.ime(&Ime::Commit("a ".into())); keys(e, "b"); }), None);
++}
++
++#[test]
++fn untracked_fields_keep_no_journal_and_compare_as_before() {
++    let mut e = TextEdit::new("foo foo");
++    let same = e.clone();
++    keys(&mut e, "x");
++    e.undo();
++    assert!(!e.region_report().tracked);
++    let mut tracked = same.clone();
++    tracked.track_edits();
++    assert!(tracked == same);
++    tracked.clear_composing_region();
++    assert!(!tracked.region_report().tracked);
++}
++
++#[test]
++fn marked_and_composed_text_are_underlined_alike() {
++    let mut e = field("foo bar", 0, 0);
++    assert!(e.composition_underlines().is_empty() && !e.has_composition_underline());
++    mark(&mut e, 4, 7, None);
++    assert_eq!(e.composition_underlines(), [(4..7, false)]);
++    assert!(e.has_composition_underline() && e.view_snapshot().has_composition_underline());
++    e.set_concealed([0..4]);
++    assert_eq!(e.composition_underlines(), [(0..3, false)]);
++    e.clear_concealed();
++    let baz = Ime::Preedit("baz".into(), Some((3, 3)), Vec::new());
++    e.ime(&Ime::Region(RegionEdit::Replace(Box::new(baz))));
++    assert_eq!(e.composition_underlines(), [(4..7, false)]);
++    e.ime(&Ime::Preedit("baz".into(), Some((0, 2)), Vec::new()));
++    assert_eq!(e.composition_underlines(), [(4..6, true), (6..7, false)]);
++
++    let mut e = field("secret", 0, 0);
++    mark(&mut e, 0, 6, None);
++    e.set_secure(true);
++    assert!(e.composing_region().is_none() && !e.has_composition_underline());
++}
+diff --git i/crates/rune-edit/src/display_map/edit/nav.rs w/crates/rune-edit/src/display_map/edit/nav.rs
+index 7b2be33d0..e3614d66a 100644
+--- i/crates/rune-edit/src/display_map/edit/nav.rs
++++ w/crates/rune-edit/src/display_map/edit/nav.rs
+@@ -198,6 +198,7 @@ impl TextEdit {
+         b: usize,
+         ins_len: usize,
+     ) {
++        self.shift_composing_region(a, b - a, ins_len);
+         self.forget_display_maps();
+         if self.concealed.is_empty() && self.replacements.is_empty() {
+             return;
+@@ -214,6 +215,15 @@ impl TextEdit {
+         ops: &[TransformShift],
+         reverse: bool,
+     ) {
++        if self.region.is_tracked() {
++            if ops.is_empty() {
++                self.shift_composing_region(at, del, ins);
++            } else if reverse {
++                ops.iter().rev().for_each(|op| self.shift_composing_region(op.at, op.ins, op.del));
++            } else {
++                ops.iter().for_each(|op| self.shift_composing_region(op.at, op.del, op.ins));
++            }
++        }
+         self.forget_display_maps();
+         if self.concealed.is_empty() && self.replacements.is_empty() {
+             return;
+diff --git i/crates/rune-edit/src/document.rs w/crates/rune-edit/src/document.rs
+index 7d9393ed6..45a7bf46d 100644
+--- i/crates/rune-edit/src/document.rs
++++ w/crates/rune-edit/src/document.rs
+@@ -23,6 +23,7 @@ impl TextEdit {
+             focus: n,
+             secondary: Vec::new(),
+             composition: ime::Composition::Idle,
++            region: Default::default(),
+             focused: false,
+             marks: SharedSlice::EMPTY,
+             blocks: BlockStore::default(),
+@@ -381,6 +382,7 @@ impl TextEdit {
+         self.soft_breaks.clear();
+         self.concealed.clear();
+         self.replacements.clear();
++        self.region.forget();
+         self.forget_display_maps();
+         self.typing = Typing::Inherited;
+         self.cancel_composition();
+diff --git i/crates/rune-edit/src/history/edit.rs w/crates/rune-edit/src/history/edit.rs
+index 0e8f64a35..06269cf89 100644
+--- i/crates/rune-edit/src/history/edit.rs
++++ w/crates/rune-edit/src/history/edit.rs
+@@ -87,7 +87,7 @@ impl TextEdit {
+             self.text = new_text;
+             self.content_rev.bump();
+             if change.shifts.is_empty()
+-                && (!self.concealed.is_empty() || !self.replacements.is_empty())
++                && (!self.concealed.is_empty() || !self.replacements.is_empty() || self.region.is_tracked())
+             {
+                 let shifts = change.hunk_shifts();
+                 self.shift_display_transforms_for_restore((0, 0, 0), &shifts, reverse);
+diff --git i/crates/rune-edit/src/ime.rs w/crates/rune-edit/src/ime.rs
+index c9914bf9c..aa3872d66 100644
+--- i/crates/rune-edit/src/ime.rs
++++ w/crates/rune-edit/src/ime.rs
+@@ -22,6 +22,9 @@ pub enum Ime {
+     /// (reconversion: Japanese 変換 on committed text, macOS ⌃⇧R): the field selects it, and
+     /// the composition that follows replaces it.
+     Select(Range<usize>),
++    /// The input method marks committed text and replaces it later (Android's
++    /// `setComposingRegion`). Unlike `Select`, marking leaves the selection where it is.
++    Region(crate::RegionEdit),
+     /// The window's input method turned on for the caret that takes text (a focused
+     /// `text_input` or an `El::ime_cursor` surface), or off again. Informational: Rune turns it
+     /// on and off.
+@@ -33,7 +36,7 @@ impl Drop for Ime {
+     fn drop(&mut self) {
+         match self {
+             Self::Preedit(text, ..) | Self::Commit(text) => crate::wipe(text),
+-            Self::Select(_) | Self::Enabled | Self::Disabled => {}
++            Self::Select(_) | Self::Region(_) | Self::Enabled | Self::Disabled => {}
+         }
+     }
+ }
+@@ -275,7 +278,7 @@ pub(super) fn step<'a>(composition: &mut Composition, event: Event<'a>) -> Effec
+             *composition = old;
+             Effects::none()
+         }
+-        (old, Event::Ime(Ime::Enabled | Ime::Disabled)) => {
++        (old, Event::Ime(Ime::Region(_) | Ime::Enabled | Ime::Disabled)) => {
+             *composition = old;
+             Effects::none()
+         }
+diff --git i/crates/rune-edit/src/input.rs w/crates/rune-edit/src/input.rs
+index c8b73161c..757cab223 100644
+--- i/crates/rune-edit/src/input.rs
++++ w/crates/rune-edit/src/input.rs
+@@ -502,6 +502,10 @@ impl TextEdit {
+     pub fn ime(&mut self, ev: &Ime) -> EditOutcome {
+         if self.secure { self.cancel_composition(); return EditOutcome::default(); }
+         self.sync_invariants();
++        if self.refuses_ime() { return EditOutcome::default(); }
++        if let Ime::Region(edit) = ev { return self.edit_region(edit); }
++        // Text for the caret ends a mark the input method no longer counts on.
++        if matches!(ev, Ime::Preedit(..) | Ime::Commit(_)) { self.end_mark(); }
+         for effect in ime::step(&mut self.composition, ime::Event::Ime(ev)) {
+             match effect {
+                 ime::Effect::Commit(s) => {
+diff --git i/crates/rune-edit/src/lib.rs w/crates/rune-edit/src/lib.rs
+index b2e578312..373f74d01 100644
+--- i/crates/rune-edit/src/lib.rs
++++ w/crates/rune-edit/src/lib.rs
+@@ -20,6 +20,7 @@ mod blocks;
+ mod budget;
+ mod caret_motion;
+ mod commands;
++mod composing_region;
+ mod direction_keys;
+ mod display;
+ mod drag;
+@@ -52,6 +53,9 @@ pub use caret_motion::{
+ };
+ #[doc(hidden)]
+ pub use commands::{EditCmd, KeyCommands};
++pub use composing_region::{RegionEdit, SeenText};
++#[doc(hidden)]
++pub use composing_region::{RegionReport, shift_range};
+ #[doc(hidden)]
+ pub use direction_keys::{DirChord, step_dir_chord};
+ #[doc(hidden)]
+@@ -103,6 +107,8 @@ pub struct TextEdit {
+     secondary: Vec<SecondaryCaret>,
+     /// The input method's composition (`TextEdit::preedit`).
+     composition: ime::Composition,
++    /// Committed text the input method marked to replace next (`TextEdit::composing_region`).
++    region: composing_region::ComposingRegion,
+     pub focused: bool,
+     marks: SharedSlice<MarkRange>,
+     blocks: BlockStore,
+@@ -220,6 +226,7 @@ impl std::hash::Hash for TextEdit {
+             }
+         }
+         self.composition.hash(h);
++        self.region.hash(h);
+         self.focused.hash(h);
+         self.marks.hash(h);
+         if !self.secure {
+@@ -431,6 +438,7 @@ impl TextEdit {
+             focus: self.focus,
+             secondary: self.secondary.clone(),
+             composition: self.composition.clone(),
++            region: self.region.view(),
+             focused: self.focused,
+             marks: self.marks.clone(),
+             blocks: self.blocks.clone(),
+@@ -496,6 +504,7 @@ impl TextEdit {
+             focus,
+             secondary,
+             composition,
++            region,
+             focused,
+             marks,
+             blocks,
+@@ -564,6 +573,7 @@ impl TextEdit {
+         dst.focus = *focus;
+         dst.secondary.clone_from(secondary);
+         dst.composition.clone_from(composition);
++        dst.region = region.view();
+         dst.focused = *focused;
+         dst.marks = marks.clone();
+         dst.blocks.clone_from(blocks);
+@@ -619,6 +629,7 @@ impl TextEdit {
+             focus,
+             secondary,
+             composition,
++            region,
+             focused,
+             marks,
+             blocks,
+@@ -655,6 +666,7 @@ impl TextEdit {
+         *focus = 0;
+         *secondary = Vec::new();
+         *composition = Default::default();
++        region.clear();
+         *focused = false;
+         marks.clear();
+         blocks.clear();
+diff --git i/crates/rune-edit/src/marks.rs w/crates/rune-edit/src/marks.rs
+index 5d11a9ade..f34cac6c5 100644
+--- i/crates/rune-edit/src/marks.rs
++++ w/crates/rune-edit/src/marks.rs
+@@ -53,6 +53,7 @@ impl TextEdit {
+             self.soft_breaks.clear();
+             self.concealed.clear();
+             self.replacements.clear();
++            self.region.clear();
+             self.forget_display_maps();
+             self.typing = Typing::Inherited;
+             return;
+diff --git i/crates/rune-edit/src/multi_caret/edit.rs w/crates/rune-edit/src/multi_caret/edit.rs
+index 5ca774028..3d25c8668 100644
+--- i/crates/rune-edit/src/multi_caret/edit.rs
++++ w/crates/rune-edit/src/multi_caret/edit.rs
+@@ -595,6 +595,7 @@ impl TextEdit {
+         for op in ops.iter() {
+             let shift = TransformShift { at: op.new_a, del: op.b - op.a, ins: op.s.len() };
+             self.record_group_shift(shift.at, shift.del, shift.ins);
++            self.shift_composing_region(shift.at, shift.del, shift.ins);
+             shifts.push(shift);
+         }
+         self.cancel_composition();
+diff --git i/crates/rune-edit/src/secure.rs w/crates/rune-edit/src/secure.rs
+index fbc583588..382b1bbc0 100644
+--- i/crates/rune-edit/src/secure.rs
++++ w/crates/rune-edit/src/secure.rs
+@@ -470,6 +470,7 @@ impl TextEdit {
+             self.soft_breaks.clear();
+             self.concealed.clear();
+             self.replacements.clear();
++            self.region.clear();
+             self.forget_display_maps();
+             self.typing = Typing::Inherited;
+             self.cancel_composition();
+diff --git i/crates/rune-el/src/edit_stub/mod.rs w/crates/rune-el/src/edit_stub/mod.rs
+index 7af6d1a3a..20e4d8c3f 100644
+--- i/crates/rune-el/src/edit_stub/mod.rs
++++ w/crates/rune-el/src/edit_stub/mod.rs
+@@ -31,7 +31,8 @@ pub use types::{
+     HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL, IME_WINDOW_BYTES, Ime, ImeText, InputBudget,
+     KeyCommands, Landing as CaretLanding, LastEdit, LengthUnit, MULTILINE_SECURE_MASK, Mark,
+     MarkRange, Masking, ParagraphInfo, PreeditDisplay, QuoteStyle, RichStyle, SavedCaret,
+-    TextReplacement, TextSubstitutions,
++    TextReplacement, TextSubstitutions, RegionEdit, RegionReport, SeenText,
++    shift_range,
+ };
+ 
+ fn is_ws_only(s: &str) -> bool {
+diff --git i/crates/rune-el/src/edit_stub/text_edit.rs w/crates/rune-el/src/edit_stub/text_edit.rs
+index 5b2f0f823..00bbd84cc 100644
+--- i/crates/rune-el/src/edit_stub/text_edit.rs
++++ w/crates/rune-el/src/edit_stub/text_edit.rs
+@@ -404,6 +404,13 @@ impl TextEdit {
+     pub fn ime_text(&self) -> Option<ImeText> { None }
+     pub fn cancel_composition(&mut self) {}
+     pub fn finish_composition(&mut self) -> bool { false }
++    pub fn composing_region(&self) -> Option<Range<usize>> { None }
++    pub fn clear_composing_region(&mut self) {}
++    pub fn track_edits(&mut self) {}
++    pub fn region_report(&self) -> super::RegionReport { super::RegionReport::default() }
++    pub fn finish_composing_text(&mut self) -> bool { false }
++    pub fn composition_underlines(&self) -> Vec<(Range<usize>, bool)> { Vec::new() }
++    pub fn has_composition_underline(&self) -> bool { false }
+     pub fn ime_text_window(&self, _prev_start: Option<usize>, _max_bytes: usize) -> Option<ImeText> { None }
+ 
+     pub fn return_inserts_newline(&self) -> bool { false }
+diff --git i/crates/rune-el/src/edit_stub/types.rs w/crates/rune-el/src/edit_stub/types.rs
+index 25c5a45b7..c32797e90 100644
+--- i/crates/rune-el/src/edit_stub/types.rs
++++ w/crates/rune-el/src/edit_stub/types.rs
+@@ -309,11 +309,29 @@ impl<I, E> HtmlOptions<I, E> {
+     }
+ }
+ 
++pub fn shift_range(_range: Range<usize>, _at: usize, _del: usize, _ins: usize) -> Option<Range<usize>> { None }
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum RegionEdit {
++    Mark { range: Range<usize>, seen: SeenText },
++    Replace(Box<Ime>),
++    DeleteSelection,
++}
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct SeenText { pub revision: Option<u64>, pub edits: Vec<(Range<usize>, usize)> }
++
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct RegionReport { pub revision: u64, pub range: Option<Range<usize>>, pub tracked: bool, pub refused: u32 }
++
++impl Ime { pub fn text_event(&self) -> &Self { self } }
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub enum Ime {
+     Preedit(String, Option<(usize, usize)>, Vec<Clause>),
+     Commit(String),
+     Select(Range<usize>),
++    Region(RegionEdit),
+     Enabled,
+     Disabled,
+ }
+@@ -322,7 +340,7 @@ impl Drop for Ime {
+     fn drop(&mut self) {
+         match self {
+             Self::Preedit(text, ..) | Self::Commit(text) => rune_core::wipe(text),
+-            Self::Select(_) | Self::Enabled | Self::Disabled => {}
++            Self::Select(_) | Self::Region(_) | Self::Enabled | Self::Disabled => {}
+         }
+     }
+ }
+diff --git i/crates/rune-el/src/memo/verify/diff/handlers.rs w/crates/rune-el/src/memo/verify/diff/handlers.rs
+index d9b5060ea..159fd8a21 100644
+--- i/crates/rune-el/src/memo/verify/diff/handlers.rs
++++ w/crates/rune-el/src/memo/verify/diff/handlers.rs
+@@ -145,6 +145,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
+     if ia.edit.is_secure() != ib.edit.is_secure()
+         || ia.edit.is_revealed() != ib.edit.is_revealed()
+         || ia.edit.preedit() != ib.edit.preedit()
++        || ia.edit.composing_region() != ib.edit.composing_region()
+     {
+         return Some(diff(path, "input state", None));
+     }
+diff --git i/crates/rune-host/src/input/host_events/ime.rs w/crates/rune-host/src/input/host_events/ime.rs
+index 4df111b89..529f85fc8 100644
+--- i/crates/rune-host/src/input/host_events/ime.rs
++++ w/crates/rune-host/src/input/host_events/ime.rs
+@@ -231,7 +231,7 @@ impl ImeSync {
+         match ime {
+             Ime::Preedit(s, ..) => self.set_composing(!s.is_empty()),
+             Ime::Commit(_) | Ime::Disabled => self.set_composing(false),
+-            Ime::Enabled | Ime::Select(_) => {}
++            Ime::Enabled | Ime::Select(_) | Ime::Region(_) => {}
+         }
+     }
+ 
+diff --git i/crates/rune-host/src/input/host_events/ime/events.rs w/crates/rune-host/src/input/host_events/ime/events.rs
+index cf91e16a0..b9cd9501b 100644
+--- i/crates/rune-host/src/input/host_events/ime/events.rs
++++ w/crates/rune-host/src/input/host_events/ime/events.rs
+@@ -138,7 +138,7 @@ fn is_x11_window(window: &Window) -> bool {
+                 sync_area: false,
+             }
+         }
+-        Ime::Preedit(..) | Ime::Commit(_) | Ime::Select(_) => {
++        Ime::Preedit(..) | Ime::Commit(_) | Ime::Select(_) | Ime::Region(_) => {
+             rt.edit.ime_empty_preedit = false;
+             ime_state.reset_dead_key();
+             ime_state.platform = PlatformIme::Enabled;
+diff --git i/crates/rune-runtime-a11y/src/runtime/web/runtime.rs w/crates/rune-runtime-a11y/src/runtime/web/runtime.rs
+index 338eac18d..782792c67 100644
+--- i/crates/rune-runtime-a11y/src/runtime/web/runtime.rs
++++ w/crates/rune-runtime-a11y/src/runtime/web/runtime.rs
+@@ -81,7 +81,7 @@ pub use self::mirror::*;
+             target == WebImeTarget::AppCursor || (text.is_empty() && app_composing)
+         }
+         crate::Ime::Commit(_) => target == WebImeTarget::AppCursor || app_composing,
+-        crate::Ime::Select(_) => false,
++        crate::Ime::Select(_) | crate::Ime::Region(_) => false,
+     }
+ }
+ 
+diff --git i/crates/rune-runtime-paint/src/runtime/paint/build/snapshot/text/field.rs w/crates/rune-runtime-paint/src/runtime/paint/build/snapshot/text/field.rs
+index 757efbae6..cdd072340 100644
+--- i/crates/rune-runtime-paint/src/runtime/paint/build/snapshot/text/field.rs
++++ w/crates/rune-runtime-paint/src/runtime/paint/build/snapshot/text/field.rs
+@@ -569,16 +569,14 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
+                     }
+                 }
+             }
+-            if e.focused && !is_secure && e.preedit().is_some()
++            if e.focused && !is_secure && e.has_composition_underline()
+                 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
+             {
+                 let comp_c = scale_color_alpha(color, o);
+-                let pa = e.display_preedit_start();
+                 let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
+-                for clause in e.preedit_clauses() {
+-                    let is_target = clause.is_target();
++                for (range, is_target) in e.composition_underlines() {
+                     let thick = if is_target { 2.0 } else { 1.0 };
+-                    let (ca, cb) = (pa + clause.range().start, pa + clause.range().end);
++                    let (ca, cb) = (range.start, range.end);
+                     let boxes = flow.range_boxes_with_lines(ca, cb, false);
+                     for (bi, &(bb, _, line_idx)) in boxes.iter().enumerate() {
+                         let (lx0, lx1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
+diff --git i/crates/rune-runtime-paint/src/runtime/paint/content/text/field.rs w/crates/rune-runtime-paint/src/runtime/paint/content/text/field.rs
+index 520ff9f89..b0b38e3b2 100644
+--- i/crates/rune-runtime-paint/src/runtime/paint/content/text/field.rs
++++ w/crates/rune-runtime-paint/src/runtime/paint/content/text/field.rs
+@@ -380,15 +380,14 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
+             ) {
+                 leaf.selected_ink = Some((da, db, premul(c, o, srgb)));
+             }
+-            // The composition's underline: thin under what's composed, thick under the
++            // The composition's underline: thin under what's composed or marked, thick under the
+             // clause being converted, each clause a point short at both ends so clauses
+             // read apart, as Chromium draws them (`CompositionMarkerPainter`).
+-            if focused && e.preedit().is_some() {
+-                let pa = e.display_preedit_start();
++            if focused && e.has_composition_underline() {
+                 let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
+-                for clause in e.preedit_clauses() {
+-                    let (a, b, thick) = (pa + clause.range().start, pa + clause.range().end, if clause.is_target() { 2.0 } else { 1.0 });
+-                    for (bb, _) in flow.range_boxes(a, b, false) {
++                for (range, is_target) in e.composition_underlines() {
++                    let thick = if is_target { 2.0 } else { 1.0 };
++                    for (bb, _) in flow.range_boxes(range.start, range.end, false) {
+                         let (x0, x1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
+                         let inset = if !is_custom && x1 - x0 > 4.0 * s { s } else { 0.0 };
+                         let h = thick * s;
+diff --git i/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/fresh_paint.rs w/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/fresh_paint.rs
+index 1cfbe3540..60b241fe6 100644
+--- i/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/fresh_paint.rs
++++ w/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/fresh_paint.rs
+@@ -93,7 +93,7 @@ impl PaintRetainedFallbackFreshPaintCoreExt for RuntimeCore {
+                     || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
+                     || c.input
+                         .as_deref()
+-                        .is_some_and(|inp| inp.edit.preedit().is_some())
++                        .is_some_and(|inp| inp.edit.has_composition_underline())
+                     || c.live.iter().any(|b| {
+                         matches!(
+                             b.property,
+diff --git i/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/traits.rs w/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/traits.rs
+index 4e19eb31c..54cfd9774 100644
+--- i/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/traits.rs
++++ w/crates/rune-runtime-paint/src/runtime/paint/retained/fallback/traits.rs
+@@ -505,7 +505,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
+                     }
+                 }
+                 if let Some(inp) = c.input.as_deref() {
+-                    if inp.edit.preedit().is_some() {
++                    if inp.edit.has_composition_underline() {
+                         traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
+                     }
+                     if inp.edit.focused {
+diff --git i/crates/rune-runtime/src/runtime/input/app_ime.rs w/crates/rune-runtime/src/runtime/input/app_ime.rs
+index 307617561..5cdc188ea 100644
+--- i/crates/rune-runtime/src/runtime/input/app_ime.rs
++++ w/crates/rune-runtime/src/runtime/input/app_ime.rs
+@@ -96,7 +96,7 @@ impl AppComposition {
+                 self.replace(AppComposition::Idle);
+                 if was { crate::machine::Effects::one(AppImeEffect::ClearPreedit) } else { crate::machine::Effects::none() }
+             }
+-            Ime::Select(_) | Ime::Enabled => crate::machine::Effects::none(),
++            Ime::Select(_) | Ime::Region(_) | Ime::Enabled => crate::machine::Effects::none(),
+         }
+     }
+ 
+@@ -365,7 +365,8 @@ impl RuntimeCore {
+         one: &mut Tx,
+     ) -> bool {
+         self.edit.pending_period_space = None;
+-        if !app_target && self.focused_input_read_only() {
++        // Marked text belongs to a field.
++        if (app_target && matches!(ev, Ime::Region(_))) || (!app_target && self.focused_input_read_only()) {
+             return false;
+         }
+         let composing = if app_target {
+@@ -387,7 +388,7 @@ impl RuntimeCore {
+             return false;
+         }
+         let active = !matches!(ev, Ime::Enabled | Ime::Disabled)
+-            && (composing || matches!(&ev, Ime::Preedit(s, ..) | Ime::Commit(s) if !s.is_empty()));
++            && (composing || matches!(ev.text_event(), Ime::Preedit(s, ..) | Ime::Commit(s) if !s.is_empty()));
+         if active { self.cancel_pending_keymap(); }
+         let ran = if app_target {
+             let r = self.app_ime_event(app, &ev, one);
+@@ -615,7 +616,7 @@ impl RuntimeCore {
+     fn queued_ime_composition_state(&self, mut visible: bool, mut empty_start: bool) -> (bool, bool) {
+         for action in self.frame.queue.iter() {
+             match action {
+-                Action::Ime(ev) | Action::KeyboardEdit { edit: KeyboardEdit::Ime(ev), .. } => match ev {
++                Action::Ime(ev) | Action::KeyboardEdit { edit: KeyboardEdit::Ime(ev), .. } => match ev.text_event() {
+                     Ime::Preedit(s, ..) => {
+                         visible = !s.is_empty();
+                         empty_start = false;
+@@ -624,7 +625,7 @@ impl RuntimeCore {
+                         visible = false;
+                         empty_start = false;
+                     }
+-                    Ime::Enabled | Ime::Select(_) => {}
++                    Ime::Enabled | Ime::Select(_) | Ime::Region(_) => {}
+                 },
+                 Action::FinishIme { .. }
+                 | Action::KeyboardEdit { edit: KeyboardEdit::FinishComposition, .. }
+@@ -690,7 +691,12 @@ impl RuntimeCore {
+             }
+             return self.app_ime_event(app, &Ime::Commit(text), one);
+         }
+-        if self.finish_field_composition_inner(app, one, reset_ime) {
++        let finished = if reset_ime {
++            self.finish_field_composition(app, one)
++        } else {
++            self.finish_field_composing_text(app, one)
++        };
++        if finished {
+             return true;
+         }
+         if had_empty {
+@@ -710,6 +716,19 @@ impl RuntimeCore {
+         self.finish_field_composition_inner(app, one, true)
+     }
+ 
++    /// The focused field ends its composition or marked region at the input method's own request
++    /// (Android's `finishComposingText`), keeping its cursor.
++    fn finish_field_composing_text(&mut self, app: &mut dyn AppDriver, one: &mut Tx) -> bool {
++        self.edit.pending_period_space = None;
++        let Some(access) = self.focused_input().and_then(|i| i.access.clone()) else { return false };
++        let open = access(app.states()).is_some_and(|e| e.is_composing() || e.composing_region().is_some());
++        if !open || self.focused_input_read_only() { return false; }
++        self.with_focused(app, crate::InputCause::ImeCommit, |e| { e.finish_composing_text(); EditOutcome::default() }, one);
++        self.edit.ime_empty_preedit = false;
++        self.kbd.clear_ime_key_up();
++        true
++    }
++
+     fn finish_field_composition_inner(&mut self, app: &mut dyn AppDriver, one: &mut Tx, reset_ime: bool) -> bool {
+         self.edit.pending_period_space = None;
+         if self.focused_input_read_only() || !self.focused_input().is_some_and(|i| i.access.is_some()) || !self.composing(app) { return false; }
+diff --git i/crates/rune-runtime/src/runtime/input/focus/mod.rs w/crates/rune-runtime/src/runtime/input/focus/mod.rs
+index fb2c82ddc..2802d8473 100644
+--- i/crates/rune-runtime/src/runtime/input/focus/mod.rs
++++ w/crates/rune-runtime/src/runtime/input/focus/mod.rs
+@@ -263,7 +263,10 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
+     }
+     if edit.focused != focused || (!focused && edit.is_composing()) {
+         edit.focused = focused;
+-        if !focused { edit.cancel_composition(); }
++        if !focused {
++            edit.cancel_composition();
++            edit.clear_composing_region();
++        }
+         edit.break_history_group();
+         changed = true;
+     }
+diff --git i/crates/rune-runtime/src/runtime/input/keys/focused.rs w/crates/rune-runtime/src/runtime/input/keys/focused.rs
+index 126dfc933..acb461ac5 100644
+--- i/crates/rune-runtime/src/runtime/input/keys/focused.rs
++++ w/crates/rune-runtime/src/runtime/input/keys/focused.rs
+@@ -521,6 +521,26 @@ impl RuntimeCore {
+             })
+     }
+ 
++    /// The focused field's revision and marked region, which [`Self::ime_text_window`]'s offsets
++    /// belong to.
++    #[cfg_attr(not(any(target_os = "android", any(test, feature = "test-helpers"))), allow(dead_code))]
++    #[doc(hidden)] pub fn focused_region_report(&self) -> crate::edit::RegionReport {
++        self.editable_focused_input()
++            .filter(|i| !self.focused_ime_is_secure() && !i.edit.is_secure())
++            .map(|i| i.edit.region_report())
++            .unwrap_or_default()
++    }
++
++    /// Has the focused field follow its edits for an input method (`TextEdit::track_edits`). Not
++    /// an input event: clicks, scrolling and change handlers are left alone.
++    #[cfg_attr(not(any(target_os = "android", any(test, feature = "test-helpers"))), allow(dead_code))]
++    #[doc(hidden)] pub fn track_focused_edits(&self, app: &mut dyn AppDriver) {
++        let Some(access) = self.editable_focused_input().and_then(|i| i.access.clone()) else { return };
++        if let Some(edit) = access(app.states()) {
++            edit.track_edits();
++        }
++    }
++
+     /// The focused field's open composition and its cursor range, for a script's tree.
+     #[doc(hidden)] pub fn focused_preedit(&self) -> Option<(&str, Option<(usize, usize)>)> {
+         if self.focused_ime_is_secure() {
+diff --git i/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt w/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt
+index 916e0b85c..7ec712f38 100644
+--- i/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt
++++ w/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt
+@@ -22,16 +22,19 @@ import android.view.inputmethod.SurroundingText
+  * overrides. Rune's Rust TextEdit remains the sole source of truth while text queries read from
+  * the focused paragraph window in UTF-16 offsets that never split a surrogate pair, and edits
+  * forward synchronously on the UI thread in event order.
++ *
++ * Once closed it answers and changes nothing, however late a keyboard's call arrives.
+  */
+ internal class RuneInputConnection(
+     private val view: RuneView,
+ ) : InputConnection {
+ 
+     private var batchDepth: Int = 0
++    private var open: Boolean = true
+ 
+     override fun beginBatchEdit(): Boolean {
+-        batchDepth += 1
+-        return true
++        if (open) batchDepth += 1
++        return open
+     }
+ 
+     override fun endBatchEdit(): Boolean {
+@@ -42,20 +45,21 @@ internal class RuneInputConnection(
+     }
+ 
+     override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence? {
+-        if (n < 0) return null
++        if (!open || n < 0) return null
+         return view.onImeGetTextBeforeCursor(n) ?: ""
+     }
+ 
+     override fun getTextAfterCursor(n: Int, flags: Int): CharSequence? {
+-        if (n < 0) return null
++        if (!open || n < 0) return null
+         return view.onImeGetTextAfterCursor(n) ?: ""
+     }
+ 
+     override fun getSelectedText(flags: Int): CharSequence? {
+-        return view.onImeGetSelectedText()
++        return if (open) view.onImeGetSelectedText() else null
+     }
+ 
+     override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText? {
++        if (!open) return null
+         val text = view.onImeGetWindowText() ?: return null
+         val sel = view.onImeGetSelection() ?: return null
+         if (sel.size < 2) return null
+@@ -75,7 +79,7 @@ internal class RuneInputConnection(
+         flags: Int,
+     ): SurroundingText? {
+         if (Build.VERSION.SDK_INT < 31) return null
+-        if (beforeLength < 0 || afterLength < 0) return null
++        if (!open || beforeLength < 0 || afterLength < 0) return null
+         val before = view.onImeGetTextBeforeCursor(beforeLength) ?: return null
+         val selected = view.onImeGetSelectedText() ?: ""
+         val after = view.onImeGetTextAfterCursor(afterLength) ?: return null
+@@ -94,7 +98,7 @@ internal class RuneInputConnection(
+     }
+ 
+     override fun getCursorCapsMode(reqModes: Int): Int {
+-        if (reqModes == 0) return 0
++        if (!open || reqModes == 0) return 0
+         val text = view.onImeGetWindowText() ?: return 0
+         val sel = view.onImeGetSelection() ?: return 0
+         if (sel.size < 2) return 0
+@@ -103,46 +107,53 @@ internal class RuneInputConnection(
+     }
+ 
+     override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
++        if (!open) return false
+         view.onImeCommitText(text?.toString() ?: "")
+         return true
+     }
+ 
+     override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
++        if (!open) return false
+         view.onImeSetComposingText(text?.toString() ?: "", newCursorPosition)
+         return true
+     }
+ 
+     override fun setComposingRegion(start: Int, end: Int): Boolean {
++        if (!open) return false
+         view.onImeSetComposingRegion(start, end)
+         return true
+     }
+ 
+     override fun finishComposingText(): Boolean {
++        if (!open) return false
+         view.onImeFinishComposingText()
+         return true
+     }
+ 
+     override fun setSelection(start: Int, end: Int): Boolean {
++        if (!open) return false
+         view.onImeSetSelection(start, end)
+         return true
+     }
+ 
+     override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
++        if (!open) return false
+         view.onImeDeleteSurroundingText(beforeLength, afterLength)
+         return true
+     }
+ 
+     override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
++        if (!open) return false
+         view.onImeDeleteSurroundingTextInCodePoints(beforeLength, afterLength)
+         return true
+     }
+ 
+     override fun sendKeyEvent(event: KeyEvent): Boolean {
+-        return view.onImeKeyEvent(event)
++        return open && view.onImeKeyEvent(event)
+     }
+ 
+     override fun performEditorAction(editorAction: Int): Boolean {
+-        return view.onImeEditorAction(editorAction)
++        return open && view.onImeEditorAction(editorAction)
+     }
+ 
+     /**
+@@ -150,15 +161,16 @@ internal class RuneInputConnection(
+      * [commitCorrection]; this callback only asks the editor to flash/highlight the change, so
+      * inserting text here would duplicate the committed word.
+      */
+-    override fun commitCorrection(correctionInfo: CorrectionInfo?): Boolean = true
++    override fun commitCorrection(correctionInfo: CorrectionInfo?): Boolean = open
+ 
+     override fun commitCompletion(text: CompletionInfo?): Boolean {
+         val label = text?.text?.toString() ?: return false
++        if (!open) return false
+         view.onImeCommitText(label)
+         return true
+     }
+ 
+-    override fun clearMetaKeyStates(states: Int): Boolean = true
++    override fun clearMetaKeyStates(states: Int): Boolean = open
+ 
+     override fun performContextMenuAction(id: Int): Boolean = false
+ 
+@@ -169,7 +181,7 @@ internal class RuneInputConnection(
+         flags: Int,
+         opts: Bundle?,
+     ): Boolean {
+-        return view.onImeCommitContent(inputContentInfo, flags)
++        return open && view.onImeCommitContent(inputContentInfo, flags)
+     }
+ 
+     /** Rune reports selection updates via `InputMethodManager.updateSelection`. */
+@@ -181,5 +193,25 @@ internal class RuneInputConnection(
+ 
+     override fun closeConnection() {
+         batchDepth = 0
++        open = false
++    }
++}
++
++/** Keeps one [RuneInputConnection] open for [view]. Its predecessors are closed. */
++internal class RuneInputConnectionOwner(private val view: RuneView) {
++    private var current: RuneInputConnection? = null
++
++    fun open(): RuneInputConnection {
++        close()
++        return RuneInputConnection(view).also { current = it }
++    }
++
++    /**
++     * Closes the connection from Rune's side. `InputMethodManager.restartInput` closes it too, but
++     * returns early when it is not serving [view].
++     */
++    fun close() {
++        current?.closeConnection()
++        current = null
+     }
+ }
+diff --git i/crates/rune/android/src/main/java/dev/rune/RuneView.kt w/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+index 0576aeef0..f651e0b67 100644
+--- i/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ w/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -105,6 +105,7 @@ open class RuneView @JvmOverloads constructor(
+     private var mousePrimaryPressed = false
+     private var votedRefreshHz: Float = 0f
+     private var imeEnabled = false
++    private val inputConnections = RuneInputConnectionOwner(this)
+     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+     private var imeAutofillHint: String? = null
+@@ -124,7 +125,7 @@ open class RuneView @JvmOverloads constructor(
+             if (!hasFocus()) {
+                 requestFocus()
+             }
+-            imm.restartInput(this)
++            restartIme(imm)
+             imm.showSoftInput(this, 0)
+             if (autofillVirtualId != 0 && imeAutofillHint != null && !imeAutofillOff) {
+                 autofillManager?.notifyViewEntered(
+@@ -650,7 +651,7 @@ open class RuneView @JvmOverloads constructor(
+                 outAttrs.setInitialSurroundingText(text)
+             }
+         }
+-        val connection = RuneInputConnection(this)
++        val connection = inputConnections.open()
+         outAttrs.initialCapsMode = connection.getCursorCapsMode(imeInputType)
+         return connection
+     }
+@@ -813,6 +814,7 @@ open class RuneView @JvmOverloads constructor(
+             imeAcceptsContent = acceptsContent && !isSensitiveInputType(inputType)
+             autofillFieldBounds.set(fieldLeft, fieldTop, fieldRight, fieldBottom)
+         } else {
++            inputConnections.close()
+             imeAutofillHint = null
+             imeAutofillOff = false
+             imeAcceptsContent = false
+@@ -827,7 +829,7 @@ open class RuneView @JvmOverloads constructor(
+                 requestFocus()
+             }
+             if (!wasEnabled || restart) {
+-                imm.restartInput(this)
++                restartIme(imm)
+             }
+             if (!imm.showSoftInput(this, 0)) {
+                 post(showSoftInputRunnable)
+@@ -837,11 +839,16 @@ open class RuneView @JvmOverloads constructor(
+                 imm.hideSoftInputFromWindow(token, 0)
+             }
+             if (restart) {
+-                imm.restartInput(this)
++                restartIme(imm)
+             }
+         }
+     }
+ 
++    private fun restartIme(imm: InputMethodManager) {
++        inputConnections.close()
++        imm.restartInput(this)
++    }
++
+     /**
+      * Called by Rust (UI thread) after frames when the active paragraph window's UTF-16 selection
+      * or composing span changes without requiring `restartInput`.
+@@ -2969,6 +2976,7 @@ open class RuneView @JvmOverloads constructor(
+ 
+     private fun teardownViewCallbacks() {
+         detached = true
++        inputConnections.close()
+         unregisterClockReceiver()
+         unregisterComponentCallbacks()
+         mousePrimaryPressed = false
+diff --git i/crates/rune/src/platform/android/ime_sync_tests.rs w/crates/rune/src/platform/android/ime_sync_tests.rs
+index ed937b7dc..20a8dafe5 100644
+--- i/crates/rune/src/platform/android/ime_sync_tests.rs
++++ w/crates/rune/src/platform/android/ime_sync_tests.rs
+@@ -82,9 +82,13 @@ impl SyncHost {
+         } else {
+             None
+         };
++        self.ime_window.note_field(core.focused_region_report());
+         let sync = self
+             .ime_window
+             .sync_after_frame(ime_allowed, ime_text, preedit, ed.reset);
++        if self.ime_window.take_track_request() {
++            self.rt.with_driver(&mut |core, app| core.track_focused_edits(app));
++        }
+         let effects = machine::step(
+             &mut self.machine,
+             Event::FrameDone {
+diff --git i/crates/rune/src/platform/android/ime_window.rs w/crates/rune/src/platform/android/ime_window.rs
+index 59f20388e..a9c00ff95 100644
+--- i/crates/rune/src/platform/android/ime_window.rs
++++ w/crates/rune/src/platform/android/ime_window.rs
+@@ -8,7 +8,7 @@
+ 
+ use std::ops::Range;
+ 
+-use crate::edit::{Ime, ImeText};
++use crate::edit::{Ime, ImeText, RegionEdit, RegionReport, SeenText, shift_range};
+ use crate::runtime::RuntimeCore;
+ use crate::{Key, KeyEvent};
+ 
+@@ -114,6 +114,13 @@ struct VisibleWindow {
+     composing: Option<Range<usize>>,
+ }
+ 
++/// An edit of the window's text as [`SeenText::edits`] counts it. The field makes none when the
++/// text stays the same.
++fn own_edit(base: &ImeText, range: Range<usize>, new: &str) -> Option<(Range<usize>, usize)> {
++    let at = base.start + range.start..base.start + range.end;
++    (base.text[range] != *new).then_some((at, new.len()))
++}
++
+ /// Host-side Android IME text-window state machine.
+ ///
+ /// Tracks the focused field's current bounded multi-line window (`ImeText`, up to 4 KiB around
+@@ -123,6 +130,22 @@ struct VisibleWindow {
+ #[derive(Clone, Debug, Default, PartialEq)]
+ pub(crate) struct ImeWindow {
+     phase: WindowPhase,
++    /// The field's marked region (`TextEdit::composing_region`) as a byte range of the
++    /// `Committed` window. A copy to answer queries from: the field's own mark decides what the
++    /// input method's next text replaces.
++    region: Option<Range<usize>>,
++    /// The field's revision this window's text was read at, and the edits made here since.
++    seen: SeenText,
++    /// A replacement of the marked region was sent since the last frame. The field may refuse it,
++    /// so what follows must not reach the field as plain key presses.
++    replacing: bool,
++    /// The field's `RegionReport::refused` as of the last frame.
++    refused: u32,
++    /// The field refused an edit or lost a mark it was never told of: the input method has to
++    /// read the field again.
++    reread: bool,
++    /// The host must have the field track its edits (`TextEdit::track_edits`).
++    track: bool,
+     last_reported: Option<SelectionState>,
+ }
+ 
+@@ -190,8 +213,22 @@ impl ImeWindow {
+ 
+     /// Clears all cached window and selection state (on blur, pause, or destroy).
+     pub(crate) fn clear(&mut self) {
+-        self.phase = WindowPhase::Inactive;
+-        self.last_reported = None;
++        *self = Self::default();
++    }
++
++    /// Takes in what the field says of the text the next [`Self::sync_after_frame`] delivers.
++    pub(crate) fn note_field(&mut self, field: RegionReport) {
++        let told = self.last_reported.is_some_and(|s| s.composing_start >= 0);
++        let lost = self.region.is_some() && field.range.is_none() && !told;
++        self.reread = lost || field.refused > self.refused;
++        self.track = self.reread || !field.tracked;
++        self.seen = SeenText { revision: Some(field.revision), edits: Vec::new() };
++        (self.region, self.replacing, self.refused) = (field.range, false, field.refused);
++    }
++
++    /// Whether the host must now call `track_edits` on the field, before any further edit.
++    pub(crate) fn take_track_request(&mut self) -> bool {
++        matches!(self.phase, WindowPhase::Committed(_)) && std::mem::take(&mut self.track)
+     }
+ 
+     #[cfg(test)]
+@@ -213,7 +250,7 @@ impl ImeWindow {
+                 Some(VisibleWindow {
+                     text: base.text.clone(),
+                     selection: a..b,
+-                    composing: None,
++                    composing: self.region.clone(),
+                 })
+             }
+             WindowPhase::Composing { base, comp } => {
+@@ -310,6 +347,7 @@ impl ImeWindow {
+     ///   `restart_input` if `next.start` shifted from the previous window's origin.
+     /// - When `ime_text` is `None` while `preedit` is `Some`, retains the pre-composition
+     ///   paragraph window and splices the active preedit over it.
++    /// - Signals `restart_input` when the field refused an edit made for text it no longer has.
+     /// - Emits `update_selection` whenever UTF-16 selection or composing offsets changed and no
+     ///   `restartInput` is already firing on the same frame.
+     pub(crate) fn sync_after_frame(
+@@ -324,6 +362,8 @@ impl ImeWindow {
+             return WindowSync::NONE;
+         }
+ 
++        self.track |= host_restarted;
++        let reread = std::mem::take(&mut self.reread);
+         let prev_start = match &self.phase {
+             WindowPhase::Inactive => None,
+             WindowPhase::Committed(base) | WindowPhase::Composing { base, .. } => Some(base.start),
+@@ -332,10 +372,17 @@ impl ImeWindow {
+         let origin_changed = match (ime_text, preedit) {
+             (Some(next), _) => {
+                 let changed = prev_start.is_some_and(|prev| prev != next.start);
++                let window = next.start..next.start + next.text.len();
++                self.region = self
++                    .region
++                    .take()
++                    .filter(|r| window.start <= r.start && r.end <= window.end)
++                    .map(|r| r.start - window.start..r.end - window.start);
+                 self.phase = WindowPhase::Committed(next);
+                 changed
+             }
+             (None, Some((text, cursor))) => {
++                self.region = None;
+                 let cur = match cursor {
+                     Some((a, b)) => {
+                         let a = clamp_char_boundary(text, a);
+@@ -370,10 +417,10 @@ impl ImeWindow {
+             return WindowSync::NONE;
+         };
+ 
+-        if host_restarted || origin_changed {
++        if host_restarted || origin_changed || reread {
+             self.last_reported = Some(sel);
+             return WindowSync {
+-                restart_input: origin_changed,
++                restart_input: origin_changed || reread,
+                 update_selection: None,
+             };
+         }
+@@ -389,33 +436,53 @@ impl ImeWindow {
+         }
+     }
+ 
+-    /// Folds an open composition into its pre-composition base window and returns whether a
+-    /// composition was closed, the visible selection range inside the folded text, and the byte
+-    /// offset where `FinishCompositionFromIme` places the caret.
+-    fn fold_composing_into_committed(&mut self) -> Option<(bool, Range<usize>, usize)> {
++    /// Folds an open composition into its pre-composition base window with the visible selection
++    /// kept, as `FinishCompositionFromIme` leaves the field. Returns whether one was open, or
++    /// `None` without a window.
++    fn fold_composing_into_committed(&mut self) -> Option<bool> {
+         match std::mem::take(&mut self.phase) {
+             WindowPhase::Inactive => None,
+             WindowPhase::Committed(base) => {
+-                let sel = base.selection.clone();
+-                let caret = sel.end;
+                 self.phase = WindowPhase::Committed(base);
+-                Some((false, sel, caret))
++                Some(false)
+             }
+             WindowPhase::Composing { mut base, comp } => {
+                 let a = clamp_char_boundary(&base.text, base.selection.start);
+                 let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
+                 let cur_a = clamp_char_boundary(&comp.text, comp.cursor.0);
+                 let cur_b = clamp_char_boundary(&comp.text, comp.cursor.1).max(cur_a);
++                self.seen.edits.extend(own_edit(&base, a..b, &comp.text));
+                 base.text.replace_range(a..b, &comp.text);
+-                let after_finish_caret = a + comp.text.len();
+-                let visible_sel = (a + cur_a)..(a + cur_b);
+-                base.selection = visible_sel.clone();
++                base.selection = (a + cur_a)..(a + cur_b);
+                 self.phase = WindowPhase::Committed(base);
+-                Some((true, visible_sel, after_finish_caret))
++                Some(true)
+             }
+         }
+     }
+ 
++    /// Sends text the input method means for the marked region, if there is one, as such: the
++    /// field replaces the region or refuses. The window's selection moves to it.
++    fn aim_at_region(&mut self) -> impl FnOnce(Ime) -> TextInputAction + use<> {
++        let mut marked = false;
++        if let (WindowPhase::Committed(base), Some(region)) = (&mut self.phase, self.region.take()) {
++            base.selection = region;
++            (marked, self.replacing) = (true, true);
++        }
++        move |ev| {
++            TextInputAction::Ime(if marked { Ime::Region(RegionEdit::Replace(Box::new(ev))) } else { ev })
++        }
++    }
++
++    /// Deletes the selection the previous action made. Not a key press while the field may be
++    /// refusing: it would delete at the caret.
++    fn delete_selection(&self) -> TextInputAction {
++        if self.replacing {
++            TextInputAction::Ime(Ime::Region(RegionEdit::DeleteSelection))
++        } else {
++            TextInputAction::key_down(KeyEvent::from(Key::Backspace), false)
++        }
++    }
++
+     /// Translates one Android `InputConnection` edit into ordered [`TextInputAction`]s while
+     /// keeping the optimistic paragraph shadow in sync for subsequent queries in the same batch.
+     pub(crate) fn apply_edit(&mut self, edit: ImeEdit) -> Vec<TextInputAction> {
+@@ -438,129 +505,76 @@ impl ImeWindow {
+         }
+     }
+ 
+-    /// Handles empty `commitText("")` or `setComposingText("", _)`: when a non-empty range is
+-    /// selected (e.g. from `setComposingRegion`), deletes it with one Backspace because
+-    /// `TextEdit::commit_composed` ignores empty strings; otherwise clears any open preedit.
+-    fn clear_or_delete_empty(&mut self, mut base: ImeText, a: usize, b: usize) -> Vec<TextInputAction> {
+-        if a < b {
+-            base.text.replace_range(a..b, "");
+-            base.selection = a..a;
+-            self.phase = WindowPhase::Committed(base);
+-            vec![TextInputAction::key_down(KeyEvent::from(Key::Backspace), false)]
+-        } else {
+-            base.selection = a..a;
+-            self.phase = WindowPhase::Committed(base);
+-            vec![TextInputAction::Ime(Ime::Preedit(String::new(), None, Vec::new()))]
+-        }
+-    }
+-
+     fn edit_commit_text(&mut self, text: String) -> Vec<TextInputAction> {
++        let marked = self.region.is_some();
++        let send = self.aim_at_region();
+         match std::mem::take(&mut self.phase) {
+-            WindowPhase::Inactive => vec![TextInputAction::Ime(commit_text_event(text))],
++            WindowPhase::Inactive => vec![send(commit_text_event(text))],
+             WindowPhase::Committed(mut base) | WindowPhase::Composing { mut base, .. } => {
+                 let a = clamp_char_boundary(&base.text, base.selection.start);
+                 let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
+-                if text.is_empty() {
+-                    return self.clear_or_delete_empty(base, a, b);
+-                }
++                self.seen.edits.extend(own_edit(&base, a..b, &text));
+                 base.text.replace_range(a..b, &text);
+                 let end = a + text.len();
+                 base.selection = end..end;
+                 self.phase = WindowPhase::Committed(base);
+-                vec![TextInputAction::Ime(commit_text_event(text))]
++                vec![if text.is_empty() && !marked { self.clear_empty(a, b) } else { send(commit_text_event(text)) }]
+             }
+         }
+     }
+ 
++    /// Handles empty `commitText("")` or `setComposingText("", _)` with no marked region: deletes
++    /// the selection `a..b` it replaces, because `TextEdit::commit_composed` ignores empty
++    /// strings, or clears any open preedit.
++    fn clear_empty(&self, a: usize, b: usize) -> TextInputAction {
++        if a < b {
++            self.delete_selection()
++        } else {
++            TextInputAction::Ime(Ime::Preedit(String::new(), None, Vec::new()))
++        }
++    }
++
+     fn edit_set_composing_text(
+         &mut self,
+         text: String,
+         new_cursor_position: i32,
+     ) -> Vec<TextInputAction> {
+-        match std::mem::take(&mut self.phase) {
+-            WindowPhase::Inactive => {
+-                vec![TextInputAction::Ime(composing_text_event(text, new_cursor_position))]
+-            }
++        if text.is_empty() {
++            return self.edit_commit_text(text);
++        }
++        let send = self.aim_at_region();
++        let pos = if new_cursor_position <= 0 { 0 } else { text.len() };
++        let comp = ActiveComposition { text: text.clone(), cursor: (pos, pos) };
++        self.phase = match std::mem::take(&mut self.phase) {
++            WindowPhase::Inactive => WindowPhase::Inactive,
+             WindowPhase::Committed(base) | WindowPhase::Composing { base, .. } => {
+-                let a = clamp_char_boundary(&base.text, base.selection.start);
+-                let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
+-                if text.is_empty() {
+-                    return self.clear_or_delete_empty(base, a, b);
+-                }
+-                let pos = if new_cursor_position <= 0 { 0 } else { text.len() };
+-                let comp = ActiveComposition { text: text.clone(), cursor: (pos, pos) };
+-                self.phase = WindowPhase::Composing { base, comp };
+-                vec![TextInputAction::Ime(composing_text_event(text, new_cursor_position))]
++                WindowPhase::Composing { base, comp }
+             }
+-        }
++        };
++        vec![send(composing_text_event(text, new_cursor_position))]
+     }
+ 
++    /// `finishComposingText`: ends the composition or marked region without moving the selection.
++    /// The committed window and its anchor stay, so same-batch edits that follow (such as
++    /// `replaceText`'s `finishComposingText -> setSelection -> commitText` sequence) still resolve
++    /// offsets against it.
+     fn edit_finish_composing_text(&mut self) -> Vec<TextInputAction> {
+-        match std::mem::take(&mut self.phase) {
+-            WindowPhase::Composing { mut base, comp } => {
+-                let a = clamp_char_boundary(&base.text, base.selection.start);
+-                let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
+-                base.text.replace_range(a..b, &comp.text);
+-                let end = a + comp.text.len();
+-                base.selection = end..end;
+-                self.phase = WindowPhase::Committed(base);
+-            }
+-            WindowPhase::Committed(base) => {
+-                // Keep the committed window and its paragraph anchor intact so same-batch edits
+-                // that follow (such as `replaceText`'s `finishComposingText -> setSelection ->
+-                // commitText` sequence) can still resolve offsets against it.
+-                self.phase = WindowPhase::Committed(base);
+-            }
+-            WindowPhase::Inactive => {}
+-        }
++        self.region = None;
++        self.fold_composing_into_committed();
+         vec![TextInputAction::FinishCompositionFromIme]
+     }
+ 
++    /// `setComposingRegion`: has the field mark committed text for the input method's next edit to
++    /// replace, without moving the selection. An empty range only ends the current composition.
+     fn edit_set_composing_region(&mut self, start_u16: i32, end_u16: i32) -> Vec<TextInputAction> {
+-        let Some((was_composing, visible_sel, _)) = self.fold_composing_into_committed() else {
+-            return Vec::new();
+-        };
+-        let mut actions = Vec::with_capacity(usize::from(was_composing) + 2);
+-        if was_composing {
+-            actions.push(TextInputAction::FinishCompositionFromIme);
+-        }
+-
+-        let WindowPhase::Committed(mut base) = std::mem::take(&mut self.phase) else {
+-            return actions;
+-        };
+-
++        self.fold_composing_into_committed();
++        let WindowPhase::Committed(base) = &self.phase else { return Vec::new() };
+         let (lo, hi) = normalize_utf16_bounds(&base.text, start_u16, end_u16);
+-        if lo == hi {
+-            self.phase = WindowPhase::Committed(base);
+-            return actions;
+-        }
+-        let b_start = utf16_to_byte_floor(&base.text, lo);
+-        let b_end = utf16_to_byte_ceil(&base.text, hi);
+-        if b_start >= b_end {
+-            self.phase = WindowPhase::Committed(base);
+-            return actions;
+-        }
+-
+-        let caret_in_region = visible_sel.end.clamp(b_start, b_end) - b_start;
+-        let region_text = base.text[b_start..b_end].to_owned();
+-        let field_range = (base.start + b_start)..(base.start + b_end);
+-
+-        actions.push(TextInputAction::Ime(Ime::Select(field_range)));
+-        actions.push(TextInputAction::Ime(Ime::Preedit(
+-            region_text.clone(),
+-            Some((caret_in_region, caret_in_region)),
+-            Vec::new(),
+-        )));
+-
+-        base.selection = b_start..b_end;
+-        self.phase = WindowPhase::Composing {
+-            base,
+-            comp: ActiveComposition {
+-                text: region_text,
+-                cursor: (caret_in_region, caret_in_region),
+-            },
+-        };
+-        actions
++        let start = utf16_to_byte_floor(&base.text, lo);
++        let end = if lo == hi { start } else { utf16_to_byte_ceil(&base.text, hi) };
++        self.region = Some(start..end).filter(|r| !r.is_empty());
++        let range = (base.start + start)..(base.start + end);
++        vec![TextInputAction::Ime(Ime::Region(RegionEdit::Mark { range, seen: self.seen.clone() }))]
+     }
+ 
+     fn edit_set_selection(&mut self, start_u16: i32, end_u16: i32) -> Vec<TextInputAction> {
+@@ -574,7 +588,7 @@ impl ImeWindow {
+                 return Vec::new();
+             }
+         }
+-        let Some((was_composing, _, _)) = self.fold_composing_into_committed() else {
++        let Some(was_composing) = self.fold_composing_into_committed() else {
+             return Vec::new();
+         };
+         let mut actions = Vec::with_capacity(usize::from(was_composing) + 1);
+@@ -609,25 +623,20 @@ impl ImeWindow {
+             return Vec::new();
+         }
+ 
+-        let Some((was_composing, visible_sel, after_finish_caret)) =
+-            self.fold_composing_into_committed()
+-        else {
++        let Some(was_composing) = self.fold_composing_into_committed() else {
+             return vec![TextInputAction::DeleteSurrounding { before, after }];
+         };
+ 
+-        let mut actions = Vec::with_capacity(usize::from(was_composing) * 2 + 1);
++        let mut actions = Vec::with_capacity(usize::from(was_composing) + 1);
+         let WindowPhase::Committed(mut base) = std::mem::take(&mut self.phase) else {
+             return vec![TextInputAction::DeleteSurrounding { before, after }];
+         };
+ 
+         if was_composing {
+             actions.push(TextInputAction::FinishCompositionFromIme);
+-            if visible_sel != (after_finish_caret..after_finish_caret) {
+-                actions.push(TextInputAction::Ime(Ime::Select(
+-                    (base.start + visible_sel.start)..(base.start + visible_sel.end),
+-                )));
+-            }
+         }
++        // Text beyond the window is only reached by keys, which a refusing field would misplace.
++        let beyond = usize::from(!self.replacing);
+ 
+         let sel_start = clamp_char_boundary(&base.text, base.selection.start);
+         let sel_end = clamp_char_boundary(&base.text, base.selection.end).max(sel_start);
+@@ -664,7 +673,11 @@ impl ImeWindow {
+             (ds, eb, de, ea)
+         };
+ 
+-        let backspace = || TextInputAction::key_down(KeyEvent::from(Key::Backspace), false);
++        let (excess_before, excess_after) = (excess_before * beyond, excess_after * beyond);
++        if excess_before + excess_after > 0 {
++            self.seen.revision = None;
++        }
++        let backspace = self.delete_selection();
+ 
+         if sel_start == sel_end {
+             // Collapsed caret: merge before+after inside the window into one single range delete.
+@@ -672,8 +685,10 @@ impl ImeWindow {
+                 actions.push(TextInputAction::Ime(Ime::Select(
+                     (base.start + del_start)..(base.start + del_end),
+                 )));
+-                actions.push(backspace());
++                actions.push(backspace.clone());
++                self.seen.edits.extend(own_edit(&base, del_start..del_end, ""));
+                 base.text.replace_range(del_start..del_end, "");
++                self.region = self.region.take().and_then(|r| shift_range(r, del_start, del_end - del_start, 0));
+                 base.selection = del_start..del_start;
+             }
+             if excess_before > 0 {
+@@ -696,8 +711,10 @@ impl ImeWindow {
+                 actions.push(TextInputAction::Ime(Ime::Select(
+                     (base.start + sel_end)..(base.start + del_end),
+                 )));
+-                actions.push(backspace());
++                actions.push(backspace.clone());
++                self.seen.edits.extend(own_edit(&base, sel_end..del_end, ""));
+                 base.text.replace_range(sel_end..del_end, "");
++                self.region = self.region.take().and_then(|r| shift_range(r, sel_end, del_end - sel_end, 0));
+             }
+             if excess_after > 0 {
+                 if sel_end == del_end {
+@@ -714,8 +731,10 @@ impl ImeWindow {
+                 actions.push(TextInputAction::Ime(Ime::Select(
+                     (base.start + del_start)..(base.start + sel_start),
+                 )));
+-                actions.push(backspace());
++                actions.push(backspace.clone());
++                self.seen.edits.extend(own_edit(&base, del_start..sel_start, ""));
+                 base.text.replace_range(del_start..sel_start, "");
++                self.region = self.region.take().and_then(|r| shift_range(r, del_start, sel_start - del_start, 0));
+             }
+             if excess_before > 0 {
+                 if del_start == sel_start {
+diff --git i/crates/rune/src/platform/android/ime_window_tests.rs w/crates/rune/src/platform/android/ime_window_tests.rs
+index e6fe364ad..d4754785e 100644
+--- i/crates/rune/src/platform/android/ime_window_tests.rs
++++ w/crates/rune/src/platform/android/ime_window_tests.rs
+@@ -233,9 +233,13 @@ impl TestHost {
+         let prev_start = if ed.reset { None } else { self.ime_window.origin() };
+         let ime_text = if ime_allowed { core.ime_text_window(prev_start) } else { None };
+         let preedit = if ime_allowed { core.focused_preedit() } else { None };
++        self.ime_window.note_field(core.focused_region_report());
+         let window_sync =
+             self.ime_window
+                 .sync_after_frame(ime_allowed, ime_text, preedit, ed.reset);
++        if self.ime_window.take_track_request() {
++            self.rt.with_driver(&mut |core, app| core.track_focused_edits(app));
++        }
+         let effects: Vec<_> = machine::step(
+             &mut self.machine,
+             Event::FrameDone {
+@@ -360,7 +364,7 @@ fn backspace_into_word_recompose_and_replace_keeps_caret_in_place() {
+     assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: 0, end: 5 }));
+     let (_, sync) = h.step_frame();
+     assert_eq!(h.rt.state.edit.text, "hello");
+-    assert_eq!(h.rt.state.edit.preedit(), Some(("hello", Some((5, 5)))));
++    assert_eq!(h.rt.state.edit.preedit(), None);
+     assert_eq!(
+         sync.update_selection,
+         Some(SelectionState {
+@@ -399,7 +403,7 @@ fn set_composing_region_mid_word_keeps_caret_and_empty_edit_deletes_region() {
+     // Mark "😀" (UTF-16 5..7) as composing region; caret stays at end of "😀".
+     assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: 5, end: 7 }));
+     let (_, sync) = h.step_frame();
+-    assert_eq!(h.rt.state.edit.preedit(), Some(("😀", Some((4, 4)))));
++    assert_eq!(h.rt.state.edit.preedit(), None);
+     assert_eq!(
+         sync.update_selection,
+         Some(SelectionState {
+@@ -424,7 +428,7 @@ fn set_composing_region_mid_word_keeps_caret_and_empty_edit_deletes_region() {
+     let _ = h.step_frame();
+     assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: 0, end: 4 }));
+     let (_, sync) = h.step_frame();
+-    assert_eq!(h.rt.state.edit.preedit(), Some(("café", Some((2, 2)))));
++    assert_eq!(h.rt.state.edit.range(), (2, 2));
+     assert_eq!(
+         sync.update_selection,
+         Some(SelectionState {
+@@ -435,10 +439,11 @@ fn set_composing_region_mid_word_keeps_caret_and_empty_edit_deletes_region() {
+         })
+     );
+ 
+-    // Back-to-back setComposingRegion(0, 2) finishes previous region first so Ime::Select runs cleanly.
++    // Back-to-back setComposingRegion(0, 2) replaces the previous region.
+     assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: 0, end: 2 }));
+-    let _ = h.step_frame();
+-    assert_eq!(h.rt.state.edit.preedit(), Some(("ca", Some((2, 2)))));
++    let (_, sync) = h.step_frame();
++    let reported = sync.update_selection.unwrap();
++    assert_eq!((reported.composing_start, reported.composing_end), (0, 2));
+ 
+     // Empty commitText deletes the recomposed region "ca".
+     assert!(h.ime_edit(ImeEdit::CommitText(String::new())));
+@@ -786,7 +791,7 @@ fn active_composition_near_and_across_newlines_stays_consistent() {
+     assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: 3, end: 8 }));
+     let (_, sync) = h.step_frame();
+     assert!(!sync.restart_input);
+-    assert_eq!(h.rt.state.edit.preedit(), Some(("kx\nhe", Some((3, 3)))));
++    assert_eq!(h.rt.state.edit.range(), (6, 6));
+     assert_eq!(
+         sync.update_selection,
+         Some(SelectionState { sel_start: 6, sel_end: 6, composing_start: 3, composing_end: 8 })
+@@ -813,3 +818,106 @@ fn huge_document_stays_bounded_and_oversized_selection_degrades_cleanly() {
+     assert_eq!(h.ime_window.window_text().as_deref(), Some("fresh"));
+ }
+ 
++
++fn press(h: &mut TestHost, text: &str) {
++    for c in text.chars() {
++        let event = KeyEvent::from(Key::Text(c.to_string().into()));
++        assert!(apply_text_input(h.rt.core_mut(), TextInputAction::key_down(event, false)));
++    }
++}
++
++#[test]
++fn physical_typing_survives_a_word_marked_and_finished_mid_burst() {
++    // Traced on Android 15's keyboard: "p" is marked with the caret at 7, one key arrives before
++    // finishComposingText and eight after it. The post read "edar postlain c".
++    let mut h = TestHost::new("plain c");
++    let _ = h.focus_at(20.0);
++    h.set_selection(7, 7);
++    assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: 0, end: 1 }));
++    press(&mut h, "e");
++    assert!(h.ime_edit(ImeEdit::FinishComposingText));
++    press(&mut h, "dar post");
++    let _ = h.step_frame();
++    assert_eq!(h.rt.state.edit.text, "plain cedar post");
++}
++
++#[test]
++fn marking_and_finishing_a_word_leave_the_selection_alone() {
++    for (anchor, focus) in [(7, 7), (0, 0), (6, 11), (11, 6), (2, 8), (8, 2)] {
++        let mut h = TestHost::new("plain cedar");
++        let _ = h.focus_at(20.0);
++        h.set_selection(anchor, focus);
++        for edit in [
++            ImeEdit::SetComposingRegion { start: 0, end: 5 },
++            ImeEdit::SetComposingRegion { start: 6, end: 11 },
++            ImeEdit::FinishComposingText,
++        ] {
++            assert!(h.ime_edit(edit));
++            let shown = h.ime_window.selection_state().unwrap();
++            let expected = (anchor.min(focus) as i32, anchor.max(focus) as i32);
++            assert_eq!((shown.sel_start, shown.sel_end), expected);
++            let _ = h.step_frame();
++            assert_eq!((h.rt.state.edit.anchor, h.rt.state.edit.focus), (anchor, focus));
++        }
++    }
++}
++
++#[test]
++fn marked_word_follows_typing_elsewhere_until_the_keyboard_replaces_it() {
++    // (text, caret, marked UTF-16 range, typed, text after typing, text after commitText("X"))
++    for (before, caret, start, end, typed, text, replaced) in [
++        ("foo foo", 0, 4, 7, "foo ", "foo foo foo", "foo foo X"),
++        ("plain cedar", 11, 0, 5, "s", "plain cedars", "X cedars"),
++        ("plain cedar", 0, 6, 11, "a ", "a plain cedar", "a plain X"),
++        ("plain cedar", 11, 6, 11, "s", "plain cedars", "plain Xs"),
++        ("plain cedar", 8, 6, 11, "e", "plain ceedar", "plain X"),
++    ] {
++        // The keyboard may mark the word before or after the keys arrive, and need not wait for a
++        // frame to replace it.
++        for (marked_first, framed) in [(true, true), (true, false), (false, true), (false, false)] {
++            let mut h = TestHost::new(before);
++            let _ = h.focus_at(20.0);
++            h.set_selection(caret, caret);
++            if marked_first {
++                assert!(h.ime_edit(ImeEdit::SetComposingRegion { start, end }));
++                press(&mut h, typed);
++            } else {
++                press(&mut h, typed);
++                assert!(h.ime_edit(ImeEdit::SetComposingRegion { start, end }));
++            }
++            if framed {
++                let _ = h.step_frame();
++                assert_eq!(h.rt.state.edit.text, text);
++            }
++            assert!(h.ime_edit(ImeEdit::CommitText("X".into())));
++            let _ = h.step_frame();
++            assert_eq!(h.rt.state.edit.text, replaced);
++        }
++    }
++}
++
++#[test]
++fn replacing_a_word_the_field_cannot_place_is_refused_and_restarts_the_keyboard() {
++    // (keyboard's own text first, keys it has not seen)
++    for (own, keys) in [("", "z".repeat(65)), ("a ", "b ".to_owned())] {
++        let mut h = TestHost::new("foo bar");
++        let _ = h.focus_at(20.0);
++        h.set_selection(0, 0);
++        if !own.is_empty() {
++            assert!(h.ime_edit(ImeEdit::CommitText(own.into())));
++        }
++        press(&mut h, &keys);
++        let at = own.len() as i32 + 4;
++        assert!(h.ime_edit(ImeEdit::SetComposingRegion { start: at, end: at + 3 }));
++        assert!(h.ime_edit(ImeEdit::CommitText("X".into())));
++        assert!(h.ime_edit(ImeEdit::CommitText("Y".into())));
++        let (_, sync) = h.step_frame();
++        assert_eq!(h.rt.state.edit.text, format!("{own}{keys}foo bar"));
++        assert!(sync.restart_input);
++
++        assert!(h.ime_edit(ImeEdit::CommitText("ok".into())));
++        let (_, sync) = h.step_frame();
++        assert_eq!(h.rt.state.edit.text, format!("{own}{keys}okfoo bar"));
++        assert!(!sync.restart_input);
++    }
++}
+diff --git i/crates/rune/src/platform/android/page.rs w/crates/rune/src/platform/android/page.rs
+index 4b8088ca6..17bcd4262 100644
+--- i/crates/rune/src/platform/android/page.rs
++++ w/crates/rune/src/platform/android/page.rs
+@@ -605,9 +605,13 @@ impl AndroidPage for TypedPage {
+         } else {
+             None
+         };
++        self.ime_window.note_field(core.focused_region_report());
+         let window_sync =
+             self.ime_window
+                 .sync_after_frame(ime_allowed, ime_text, preedit, editor.reset);
++        if self.ime_window.take_track_request() {
++            self.state.with_driver(&mut |core, app| core.track_focused_edits(app));
++        }
+         (editor, window_sync)
+     }
+ 

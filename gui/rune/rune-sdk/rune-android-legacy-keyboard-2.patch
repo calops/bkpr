@@ -1,0 +1,44 @@
+diff -ruN rune-v16/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt rune-v17/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt
+--- rune-v16/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt	2026-12-26 18:03:54.872006206 +0100
++++ rune-v17/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt	2026-12-26 18:03:54.873607382 +0100
+@@ -99,10 +99,13 @@
+ 
+     @Suppress("DEPRECATION")
+     private fun configureEdgeToEdge() {
+-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+         if (Build.VERSION.SDK_INT >= 30) {
++            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+             window.setDecorFitsSystemWindows(false)
+         } else {
++            // Only this mode reports the keyboard before API 30. The layout flags below keep the
++            // window full size, so it arrives in the insets instead of resizing the surface.
++            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+             window.decorView.systemUiVisibility = (
+                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                     or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+diff -ruN rune-v16/crates/rune/android/src/main/java/dev/rune/RuneView.kt rune-v17/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+--- rune-v16/crates/rune/android/src/main/java/dev/rune/RuneView.kt	2026-12-26 18:03:54.872425170 +0100
++++ rune-v17/crates/rune/android/src/main/java/dev/rune/RuneView.kt	2026-12-26 18:03:54.873648525 +0100
+@@ -1651,13 +1651,20 @@
+             nativeInsets(bars.top, bars.right, bars.bottom, bars.left, ime.bottom, scale)
+             return WindowInsets.CONSUMED
+         }
++        // The bottom inset holds the larger of the bars and the keyboard. The stable one never
++        // includes the keyboard, so a larger bottom inset is the keyboard's. The decor view
++        // consumes the stable insets on the way here, so only the root's have them.
++        @Suppress("DEPRECATION")
++        val bottom = insets.systemWindowInsetBottom
++        @Suppress("DEPRECATION")
++        val bar = minOf(bottom, rootWindowInsets?.stableInsetBottom ?: bottom)
+         @Suppress("DEPRECATION")
+         nativeInsets(
+             insets.systemWindowInsetTop,
+             insets.systemWindowInsetRight,
+-            insets.systemWindowInsetBottom,
++            bar,
+             insets.systemWindowInsetLeft,
+-            0,
++            if (bottom > bar) bottom else 0,
+             scale,
+         )
+         @Suppress("DEPRECATION")

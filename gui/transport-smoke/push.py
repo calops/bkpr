@@ -30,9 +30,11 @@ import tarfile
 import tempfile
 import time
 from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from run import SIZE, private_env, require, wait_for
-from android import ACTIVITY, AVD, PACKAGE, SERIAL, AndroidLab
+from android import ACTIVITY, AVD, PACKAGE, SERIAL, AndroidLab, fixture_scripts
+from android_checks import check_result, finish_checks
 from push_host import Host, PROMPT, SESSION, SSH_PORT, WORKSPACE, ssh_connections, ssh_listening
 from runtime import OwnedProcesses, digest, native, write_json
 from watch import label_control, label_matches
@@ -115,22 +117,22 @@ log-level: ERROR
     return {"version": "v2.38.3", "archive_sha256": digest(args.server), "https_health": health}
 
 
-def boot_device(args, root, owned, log):
+def boot_device(args, root, owned, log, *, api="35", hardware_keyboard=True, machine=None):
+    """Boot the owned emulator. `machine` is a new socket path on which to control its virtual hardware."""
     avd_root = root / "avd"
     avd = avd_root / f"{AVD}.avd"
     avd.mkdir(parents=True)
-    (avd_root / f"{AVD}.ini").write_text(f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-35\n")
+    (avd_root / f"{AVD}.ini").write_text(f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-{api}\n")
     (avd / "config.ini").write_text(f"""AvdId={AVD}
 abi.type=x86_64
 hw.cpu.arch=x86_64
-hw.device.name=pixel_6
 hw.gpu.enabled=yes
-hw.keyboard=yes
+hw.keyboard={"yes" if hardware_keyboard else "no"}
 hw.lcd.height=2160
 hw.lcd.width=1080
 hw.lcd.density=420
 hw.mainKeys=no
-image.sysdir.1=system-images/android-35/default/x86_64/
+image.sysdir.1=system-images/android-{api}/default/x86_64/
 PlayStore.enabled=false
 """)
     device_env = {**owned.env, "ANDROID_HOME": str(args.sdk), "ANDROID_SDK_ROOT": str(args.sdk),
@@ -147,12 +149,15 @@ PlayStore.enabled=false
         wait_for(ready, "owned loopback ADB readiness")
         emulator = owned.start("emulator", [args.sdk / "emulator/emulator", "-avd", AVD, "-port", "5556",
                                              "-accel", "on", "-gpu", "swiftshader", "-no-window", "-noaudio",
-                                             "-no-boot-anim", "-no-snapshot", "-cores", "2", "-memory", "2048"])
+                                             "-no-boot-anim", "-no-snapshot", "-cores", "2", "-memory", "2048",
+                                             *(["-qemu", "-qmp", f"unix:{machine},server,nowait"] if machine else [])])
     finally:
         owned.env = previous
     ocr = Path(shutil.which(args.ocr) or args.ocr).resolve(strict=True)
     lab = AndroidLab(adb, Path("/dev/null"), ocr, ADB_PORT, device_env, log, SIZE, {},
-                     serial=SERIAL, local=False, keyboard=None, terminal_only=True)
+                     serial=SERIAL, local=False,
+                     keyboard=None, terminal_only=True)
+    lab.machine = machine
     def device_ready():
         require(emulator.poll() is None, "Owned emulator exited before Android was ready")
         with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
@@ -161,7 +166,11 @@ PlayStore.enabled=false
         return False
     wait_for(device_ready, "boot of new owned emulator", 180)
     lab.verify_emulator()
-    require(lab.receipt["sdk"] == "35", "Expected disposable Android API 35")
+    require(lab.receipt["sdk"] == api, f"Expected disposable Android API {api}")
+    if not hardware_keyboard:
+        detach_keyboard(lab)
+    # First-boot broadcasts still change resource overlays, which recreates a running activity.
+    lab.shell("let first-boot broadcasts finish", "am", "wait-for-broadcast-idle", timeout=90)
     lab.shell("set portrait geometry", "wm", "size", "1080x2160")
     lab.shell("set portrait density", "wm", "density", "420")
     lab.shell("wake emulator", "input", "keyevent", "KEYCODE_WAKEUP")
@@ -205,10 +214,81 @@ def restart_adbd(lab, labs, verb, uid):
     require(lab.shell("verify private adbd uid", "id", "-u") == str(uid), f"Owned adbd did not reach UID {uid}")
 
 
+def detach_keyboard(lab):
+    """Leave the owned emulator with only its on-screen keyboard and an unprivileged adbd."""
+    def unprivileged():
+        uid = lab.shell("verify private adbd uid", "id", "-u")
+        require(uid == "2000", f"Owned adbd runs as UID {uid}")
+        lab.receipt["adbd_uid"] = uid
+
+    def detached():
+        lab.verify_emulator()
+        return "nokeys" in lab.receipt["android_configuration"].split("-")
+
+    unprivileged()
+    if not detached():
+        # hw.keyboard=no still leaves QEMU's PS/2 keyboard, which Android counts as a hardware one.
+        labs = (*lab.adb_server, "-s", lab.serial)
+        try:
+            restart_adbd(lab, labs, "root", 0)
+            lab.shell("detach the PS/2 keyboard", "sh", "-c", shlex.quote(
+                "set -e; cd /sys/bus/serio/drivers/atkbd; for port in serio*; do echo $port > unbind; done"))
+        finally:
+            restart_adbd(lab, labs, "unroot", 2000)
+    wait_for(detached, "Android still reports a hardware keyboard")
+    lab.expected_keyboard = "software"
+    unprivileged()
+
+
 def native_xml(lab):
     path = "/data/local/tmp/bkpr-push-window.xml"
+    # A failed dump reports success and leaves the previous file, which shows an earlier screen.
+    lab.shell("discard the previous UI hierarchy", "rm", "-f", path)
     lab.shell("inspect accessible native Android UI", "uiautomator", "dump", path, timeout=15)
     return ElementTree.fromstring(lab.shell("read UI hierarchy", "cat", path))
+
+
+def editor(lab, label):
+    """The named editor in the foreground app, or None while Android cannot describe it."""
+    if lab.focused_activity() != ACTIVITY:
+        return None
+    try:
+        nodes = native_xml(lab).iter("node")
+    except (RuntimeError, subprocess.TimeoutExpired, ElementTree.ParseError):
+        return None
+    node = next((node.attrib for node in nodes if node.get("package") == PACKAGE
+                 and node.get("class") == "android.widget.EditText" and node.get("content-desc") == label), None)
+    if node is None:
+        return None
+    left, top, right, bottom = map(int, re.findall(r"-?\d+", node["bounds"]))
+    require(right > left and bottom > top, f"{label} has empty bounds")
+    return {"text": node["text"], "focused": node["focused"] == "true", "bounds": (left, top, right, bottom)}
+
+
+def app_nodes(lab):
+    """What accessibility reports of the foreground app, or nothing while the screen is changing."""
+    if lab.focused_activity() != ACTIVITY:
+        return []
+    try:
+        return [node.attrib for node in native_xml(lab).iter("node") if node.get("package") == PACKAGE]
+    except (RuntimeError, subprocess.TimeoutExpired, ElementTree.ParseError):
+        return []
+
+
+def labelled(lab, label):
+    """The first node whose label is `label`, alone or followed by its details."""
+    return node_labelled(app_nodes(lab), label)
+
+
+def node_labelled(nodes, label):
+    names = lambda node: (node.get("content-desc", ""), node.get("text", ""))
+    return next((node for node in nodes
+                 if any(name == label or name.startswith(f"{label},") for name in names(node))), None)
+
+
+def middle(node):
+    left, top, right, bottom = map(int, re.findall(r"-?\d+", node["bounds"]))
+    return (left + right) // 2, (top + bottom) // 2
 
 
 def native_tap(lab, label, predicate, timeout=18):
@@ -231,10 +311,46 @@ def select_text(lab, label, *, resource=None, timeout=18):
 
 
 def install(lab, apk, package):
+    """Install on the pristine device and return the verified installed APK identity."""
     packages = lab.shell("check uninstalled package", "pm", "list", "packages", "-u", "--user", 0, package)
     require(f"package:{package}" not in packages.splitlines(), "Expected a pristine fixture package")
     status = lab.command(f"install {package}", *lab.adb, "install", apk, timeout=90)
     require(b"Success" in status.splitlines(), f"APK install did not confirm {package}")
+    state = installed(lab, package)
+    require(state["apk_sha256"] == digest(apk), f"Android runs another APK as {package}")
+    return state
+
+
+def installed(lab, package=PACKAGE):
+    """The one APK that Android runs as `package`, its version and when the package was first installed."""
+    path, = lab.shell("locate installed app", "pm", "path", "--user", 0, package).splitlines()
+    require(path.startswith("package:"), "Android did not report the installed APK")
+    state = lab.shell("read installed app state", "dumpsys", "package", package)
+    fields = {name: re.search(rf"(?m)^\s*{key}=(.*?)(?: minSdk=.*)?$", state)[1]
+              for name, key in (("version_code", "versionCode"), ("version_name", "versionName"),
+                                ("first_installed", "firstInstallTime"))}
+    apk = lab.shell("hash installed app", "sha256sum", path.removeprefix("package:"), timeout=30).split()[0]
+    return {"apk_sha256": apk, **fields}
+
+
+def replace(lab, old, new):
+    """Require a Slint to Rune update of the same installed package, not a reinstall or downgrade."""
+    slint, rune = ("lib/x86_64/libbkpr_mobile_android.so", "lib/x86_64/libbkpr_mobile_rune.so")
+    for apk, expected, unexpected in ((old, slint, rune), (new, rune, slint)):
+        with ZipFile(apk) as archive:
+            libraries = {entry.filename for entry in archive.infolist() if entry.filename.startswith("lib/x86_64/")}
+            require(expected in libraries and unexpected not in libraries,
+                    f"{apk} must contain {expected} and not {unexpected}")
+    before = installed(lab)
+    require(before["apk_sha256"] == digest(old), "The app to upgrade is not the installed one")
+    status = lab.command(f"upgrade {PACKAGE}", *lab.adb, "install", "-r", new, timeout=90)
+    require(b"Success" in status.splitlines(), "APK upgrade was not confirmed")
+    after = installed(lab)
+    # A side-by-side package would install as successfully and leave the old app running.
+    require(after["apk_sha256"] == digest(new), "Android still runs another APK after the upgrade")
+    require(after["first_installed"] == before["first_installed"], "The upgrade reinstalled the package")
+    require(int(after["version_code"]) > int(before["version_code"]), "The Rune version code did not increase")
+    return {"before": before | {"native_library": slint}, "after": after | {"native_library": rune}}
 
 
 def configure_ntfy(lab):
@@ -283,7 +399,15 @@ def foreground_control(lab, label, **kwargs):
     return screen_control(lab, label, activity=ACTIVITY, **kwargs)
 
 
-def background(lab):
+def close_keyboard(lab):
+    """Hide an open keyboard with Back, so that the next Back can leave the page."""
+    if lab.settled_keyboard():
+        lab.key("BACK")
+        wait_for(lambda: not lab.settled_keyboard(), "Back did not hide the keyboard")
+
+
+def leave_app(lab):
+    """Go Home and return what Android shows once Bkpr has neither the focus nor the resumed activity."""
     lab.key("HOME")
 
     def inactive():
@@ -292,7 +416,16 @@ def background(lab):
             return {"focused": current, "top_resumed": resumed}
         return None
 
-    state = wait_for(inactive, "Android Home did not background Bkpr")
+    try:
+        return wait_for(inactive, "Android Home did not background Bkpr")
+    except TimeoutError:
+        (lab.output / "activities.txt").write_text(
+            lab.shell("keep Android's activity report", "dumpsys", "activity", "activities"))
+        raise
+
+
+def background(lab):
+    state = leave_app(lab)
     wait_for(lambda: not ssh_connections(), "foreground SSH remained after backgrounding")
     return state
 
@@ -318,6 +451,28 @@ def open_settings(lab):
     lab.tap({"label": "Settings", "tap": (center, title["tap"][1])})
     foreground_control(lab, "Settings", edge="top")
     foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
+
+
+def native_step(lab, name, action):
+    """Run one step in an Android system screen, keeping what it looked like."""
+    lab.save(name, lab.screenshot()[0])
+    try:
+        action()
+    except TimeoutError:
+        (lab.output / f"{name}.xml").write_bytes(
+            b"\n".join(repr(node.attrib).encode() for node in native_xml(lab).iter("node")))
+        raise
+
+
+def choose_download_folder(lab, folder, *, save):
+    """Grant an existing folder through the OS picker and require the app to show its name."""
+    open_settings(lab)
+    tap_foreground(lab, "Choose folder", save=f"{save}-settings")
+    wait_for(lambda: lab.focused_activity() not in (None, ACTIVITY), "the folder picker did not open")
+    for step, label in (("folder", folder), ("folder-open", "Use this folder"), ("folder-grant", "Allow")):
+        native_step(lab, f"{save}-{step}", lambda: select_text(lab, label))
+    wait_for(lambda: lab.focused_activity() == ACTIVITY, "the folder picker did not return")
+    foreground_control(lab, folder, save=f"{save}-folder-chosen", text_only=True)
 
 
 def reveal_pairing(lab):
@@ -379,6 +534,39 @@ def connect_host(lab, host, receipt, *, enable_session=False, password=None):
     return sshd, ssh_bridge
 
 
+def sign_in_with_password(lab, password, *, install_key=False, save_prompt="bkpr-password-prompt"):
+    """Submit the visible SSH password form once, leaving key installation off unless requested."""
+    foreground_control(lab, "SSH password", save=save_prompt, text_only=True, timeout=60)
+    if install_key:
+        tap_foreground(lab, "public key for future", form=True)
+    field = wait_for(lambda: editor(lab, "Password"), "the SSH password field did not appear")
+    require(not field["text"], "The SSH password field was already filled in")
+    left, top, right, bottom = field["bounds"]
+    lab.tap({"label": "Password entry", "tap": ((left + right) // 2, (top + bottom) // 2)})
+    wait_for(lambda: (seen := editor(lab, "Password")) and seen["focused"], "the password field took no focus")
+    # Keep the password out of the command arguments that a timeout would report.
+    lab.shell("type the disposable fixture password", "sh", "-c",
+              shlex.quote('IFS= read -r secret && input text "$secret"'), data=f"{password}\n".encode())
+    submit_password(lab)
+
+
+def submit_password(lab):
+    """Submit the password typed in the focused SSH form."""
+    # Enter in the editor moves focus to Connect; it doesn't submit.
+    lab.key("ENTER")
+    previous = None
+
+    def settled():
+        # The form moves as the keyboard closes. OCR can miss a button inside its focus ring.
+        nonlocal previous
+        node = labelled(lab, "Connect")
+        seen = middle(node) if node and node["enabled"] == "true" else None
+        previous, equal = seen, seen is not None and seen == previous
+        return seen if equal else None
+
+    lab.tap({"label": "Connect", "tap": wait_for(settled, "the password form offers no Connect button", 35)})
+
+
 def verify_password_choices(lab, host, ssh_log, public, password, receipt):
     askpass = host.root / "fixture-askpass"
     askpass.write_text(f"#!{native('sh')}\nprintf '%s\\n' {shlex.quote(password)}\n")
@@ -393,32 +581,17 @@ def verify_password_choices(lab, host, ssh_log, public, password, receipt):
     askpass.unlink()
     initial_log = ssh_log.read_text()
 
-    def submit(*, install):
-        title = foreground_control(lab, "SSH password", save="bkpr-password-prompt")
-        if install:
-            tap_foreground(lab, "public key for future", form=True)
-        _, screen, _ = lab.screenshot()
-        words = lab.words(screen.crop((0, title["tap"][1] + 1, screen.width, screen.height)), form=True)
-        labels = label_matches(words, "Password")
-        require(labels, "Password label was not visible")
-        label = labels[-1][0]
-        y = title["tap"][1] + 1 + int(label["top"]) + round(28 * lab.display_scale())
-        lab.tap({"label": "Password entry", "tap": (screen.width // 2, y)})
-        lab.shell("type the disposable fixture password", "input", "text", password)
-        lab.save("bkpr-password-masked", lab.screenshot()[0])
-        lab.key("ENTER")
-        lab.key("ENTER")
-        foreground_control(lab, SESSION, save="bkpr-password-connected")
-
     keys = Path(host.owned.env["HOME"]) / ".ssh/authorized_keys"
-    submit(install=False)
+    sign_in_with_password(lab, password)
+    foreground_control(lab, SESSION, save="bkpr-password-connected")
     require(not keys.exists(), "Unchecked key installation wrote to authorized_keys")
     require("Accepted password" in ssh_log.read_text()[len(initial_log):]
             and "Accepted publickey" not in ssh_log.read_text()[len(initial_log):],
             "Password-only visit did not sign in with only the password")
     lab.restart()
     tap_foreground(lab, "Manage sessions", edge="bottom")
-    submit(install=True)
+    sign_in_with_password(lab, password, install_key=True)
+    foreground_control(lab, SESSION, save="bkpr-password-enrolled")
     require(keys.read_bytes().strip() == b" ".join(public.split()[:2]),
             "Enrollment did not install exactly the device public key")
     baseline = ssh_log.read_text()
@@ -541,9 +714,12 @@ def verify_markdown(lab, host, receipt):
 
     background(lab)
     # Only the UnifiedPush receiver may start the process that renders this alert.
-    lab.shell("end the cached Bkpr process", "am", "kill", PACKAGE)
-    wait_for(lambda: PACKAGE not in lab.shell("list Android processes", "ps", "-A", "-o", "NAME").split(),
-             "Android kept the cached Bkpr process")
+    def ended():
+        # Android ignores the request until the stopped activity's process is cached.
+        lab.shell("end the cached Bkpr process", "am", "kill", PACKAGE)
+        return PACKAGE not in lab.shell("list Android processes", "ps", "-A", "-o", "NAME").split()
+
+    wait_for(ended, "Android kept the cached Bkpr process")
     result["cold_receiver"] = True
     row = deliver(MARKDOWN, READABLE)
     for _ in range(2):
@@ -563,7 +739,7 @@ def verify_markdown(lab, host, receipt):
 
 def accept(args, lab, owned, root, ca, receipt):
     apk = root / "bkpr.apk"
-    shutil.copyfile(args.apk, apk)
+    shutil.copyfile(args.upgrade_from or args.apk, apk)
     apk.chmod(0o400)
     receipt["apk_sha256"] = digest(apk)
     install(lab, apk, PACKAGE)
@@ -577,6 +753,9 @@ def accept(args, lab, owned, root, ca, receipt):
     require(updated["generation"] > active["generation"], "Host filters did not change revision")
     receipt["filter_update"] = updated
     lab.shell("stop Bkpr to discard process-local push state", "am", "force-stop", PACKAGE)
+    if args.upgrade_from:
+        # Android itself drops the notifications of an app it replaces, so upgrade before the first.
+        receipt["upgrade"] = replace(lab, args.upgrade_from, args.apk)
     lab.launch()
     open_settings(lab)
     reveal_pairing(lab)
@@ -626,6 +805,9 @@ def accept(args, lab, owned, root, ca, receipt):
     receipt["visible_notification"] = {**lab.save("android-notification-shade", lab.screenshot()[0]),
                                        "title": heading, "text": text,
                                        "session": SESSION, "workspace": WORKSPACE}
+    if args.pairing_only:
+        host.stop()
+        return
     host.start_ssh("sshd-for-explicit-tap")
     lab.command("restore Android SSH route for explicit tap", *lab.adb, "reverse", ssh_bridge, ssh_bridge)
     tap_native_element(lab, shade, "tap actual Android notification")
@@ -675,20 +857,45 @@ def accept(args, lab, owned, root, ca, receipt):
     host.stop()
 
 
+def selection(args):
+    ssh, distributor, delivery, tap, revoke = (
+        "SSH onboarding", "configure private distributor", "pair and receive background notification",
+        "notification tap and Markdown", "revocation")
+    upgrade = "upgrade the paired Slint app to Rune"
+    if args.ssh_only:
+        return check_result(args, (ssh,), mode="ssh-only", skipped=(distributor, delivery, tap, revoke),
+                            not_applicable=(upgrade,))
+    if args.preflight:
+        return check_result(args, (distributor,), mode="preflight", skipped=(ssh, delivery, tap, revoke),
+                            not_applicable=(upgrade,))
+    if args.pairing_only:
+        return check_result(args, (ssh, distributor, delivery), mode="pairing-only", skipped=(tap, revoke),
+                            not_applicable=(upgrade,))
+    checks = (ssh, distributor, delivery, tap, revoke)
+    return (check_result(args, (*checks, upgrade)) if args.upgrade_from
+            else check_result(args, checks, not_applicable=(upgrade,)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("sdk", "pair", "apk", "out"):
         parser.add_argument(f"--{arg}", type=lambda path: Path(path).absolute(), required=True)
     for arg in ("distributor", "server"):
         parser.add_argument(f"--{arg}", type=lambda path: Path(path).absolute())
+    parser.add_argument("--upgrade-from", type=lambda path: Path(path).absolute(),
+                        help="Pair this APK first, then install --apk over it before the first notification")
     parser.add_argument("--ocr", default="tesseract")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--preflight", action="store_true", help="Configure the real private distributor only")
+    modes.add_argument("--pairing-only", action="store_true",
+                       help="Stop once the paired app received its first notification in the background")
     modes.add_argument("--ssh-only", action="store_true", help="Verify SSH onboarding without starting ntfy")
     parser.add_argument("--fixture-root", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not args.ssh_only and (args.distributor is None or args.server is None):
         parser.error("--distributor and --server are required unless --ssh-only is set")
+    if args.upgrade_from and (args.ssh_only or args.preflight or args.pairing_only):
+        parser.error("--upgrade-from requires the full push exercise")
     os.umask(0o077)
     if args.fixture_root is None:
         if not args.ssh_only:
@@ -698,15 +905,18 @@ def main():
         args.out.mkdir(mode=0o700, parents=True)
         with tempfile.TemporaryDirectory(prefix="bp-", dir="/tmp") as root:
             argv = [native("unshare"), "--map-current-user", "--keep-caps", "--mount", "--propagation", "private",
-                    "--net", "--pid", "--fork", "--kill-child", "--mount-proc", "--", sys.executable, __file__,
+                    "--net", "--pid", "--fork", "--kill-child=KILL", "--mount-proc", "--", sys.executable, __file__,
                     *sys.argv[1:], "--fixture-root", root]
-            subprocess.run(argv, timeout=900, check=True)
+            result = subprocess.run(argv, timeout=900)
         path = args.out / "acceptance.json"
-        receipt = json.loads(path.read_text())
-        receipt.update(passed=not args.preflight, private_root_removed=not Path(root).exists())
+        receipt = json.loads(path.read_text()) if path.is_file() else selection(args)
+        receipt["private_root_removed"] = not Path(root).exists()
         write_json(path, receipt)
+        result.check_returncode()
+        require(receipt["selected_passed"], "Android push fixture returned without completing its selected checks")
         return
-    receipt = {"passed": False, "preflight": args.preflight, "network": private_network()}
+    receipt = selection(args)
+    receipt.update(preflight=args.preflight, network=private_network(), scripts=fixture_scripts())
     root = args.fixture_root
     require(root.is_dir() and not any(root.iterdir()), "Expected empty owned fixture root")
     owned = OwnedProcesses(private_env(root / "e"), args.out)
@@ -724,19 +934,26 @@ def main():
             host = Host(args.pair, owned, root, ca, receipt)
             connect_host(lab, host, receipt, password="DisposableFixturePassword28")
             host.stop()
-            return
-        start_distributor_settings(lab, owned, ca, args.distributor)
-        receipt["private_configuration"] = configure_ntfy(lab)
-        if not args.preflight:
-            accept(args, lab, owned, root, ca, receipt)
-    except BaseException:
+        else:
+            start_distributor_settings(lab, owned, ca, args.distributor)
+            receipt["private_configuration"] = configure_ntfy(lab)
+            if not args.preflight:
+                accept(args, lab, owned, root, ca, receipt)
+    except BaseException as error:
+        receipt["failure"] = str(error)
         if lab is not None:
             with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
                 lab.save("last-android", lab.screenshot()[0])
         raise
     finally:
+        if lab is not None:
+            with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
+                (args.out / "android.log").write_bytes(lab.command(
+                    "collect owned Android diagnostics", *lab.adb, "logcat", "-d", "-v", "threadtime", timeout=20))
         try:
             receipt["cleanup"] = owned.close()
+            if "failure" not in receipt:
+                finish_checks(receipt)
         finally:
             write_json(args.out / "acceptance.json", receipt)
 

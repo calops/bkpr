@@ -5,11 +5,15 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import io
+import json
 from pathlib import Path
 import re
 import shlex
+import socket
 import struct
 import subprocess
+import sys
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -25,10 +29,55 @@ ACTIVITY = f"{PACKAGE}/{ACTIVITY_CLASS}"
 SERIAL = "emulator-5556"
 AVD = "bkpr-ci"
 DEVICE_KEY_TYPE = b"ecdsa-sha2-nistp256"
+# The emulator's keyboard hands the number of a QEMU key name to Android's kernel as if it were a Linux key code, so
+# these are the names numbered 45 (KEY_X) and 14 (KEY_BACKSPACE). The kernel's own record shows which key arrived.
+MACHINE_KEYS = {"KEY_X": "semicolon", "KEY_BACKSPACE": "6"}
 
 
 def normalized_text(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
+@contextmanager
+def machine_control(path: Path):
+    """A function that runs one QMP command on the owned emulator and returns its result."""
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(10)
+        connection.connect(str(path))
+        with connection.makefile("rw") as stream:
+            if "QMP" not in json.loads(stream.readline()):
+                raise RuntimeError("The emulator's machine socket gave no greeting")
+
+            def run(command, **arguments):
+                stream.write(json.dumps({"execute": command, "arguments": arguments}) + "\n")
+                stream.flush()
+                while True:
+                    answer = json.loads(stream.readline())
+                    if "error" in answer:
+                        raise RuntimeError(f"The emulator refused {command}: {answer['error']}")
+                    if "return" in answer:  # anything else is an event
+                        return answer["return"]
+
+            run("qmp_capabilities")
+            yield run
+
+
+def key_events(lines: list, key: str) -> list:
+    """When `getevent -lt` saw `key` go DOWN, REPEAT or UP, in seconds."""
+    found = (re.search(rf"\[\s*(\d+\.\d+)\].*\bEV_KEY\s+{key}\s+(DOWN|REPEAT|UP)\b", line) for line in lines)
+    return [(float(match[1]), match[2]) for match in found if match]
+
+
+def held_once(events: list, key: str, seconds: float) -> dict:
+    """Require one press of `key`, held about `seconds` until its one release."""
+    kinds = [kind for _, kind in events]
+    if (kinds[:1], kinds[-1:], kinds.count("DOWN"), kinds.count("UP")) != (["DOWN"], ["UP"], 1, 1):
+        raise RuntimeError(f"{key} was not one press and one release: {kinds}")
+    held = events[-1][0] - events[0][0]
+    if not seconds * 0.8 <= held <= seconds + 3:
+        raise RuntimeError(f"{key} was held for {held:.2f} s, not {seconds}")
+    return {"key": key, "presses": 1, "releases": 1, "held_s": round(held, 2), "kernel_repeats": kinds.count("REPEAT"),
+            "events": events}
 
 
 def select_emulator(command, server: tuple, serial: str, avd_name: str) -> tuple[tuple, dict]:
@@ -81,6 +130,13 @@ def read_device_public_key(shell) -> bytes | None:
     public = shell("verify no private file key and read exported device public key",
                    "run-as", PACKAGE, "sh", "-c", shlex.quote(script)).encode()
     return device_public_line(public) if public else None
+
+
+def fixture_scripts() -> dict:
+    """The digest of every script this run loaded from beside this one, so a receipt names the code behind it."""
+    here = Path(__file__).resolve().parent
+    files = {Path(module.__file__).resolve() for module in list(sys.modules.values()) if getattr(module, "__file__", None)}
+    return {path.name: digest(path) for path in sorted(files) if path.parent == here}
 
 
 class AndroidLab:
@@ -215,15 +271,27 @@ class AndroidLab:
 
     def top_resumed_activity(self) -> str | None:
         output = self.shell("read resumed activity", "dumpsys", "activity", "activities")
-        match = re.search(r"(?m)^\s*topResumedActivity=ActivityRecord\{\S+ u0 (\S+)", output)
-        return match[1] if match else None
+        # Android 10 names it only as `ResumedActivity:`, which later versions may print as well.
+        for name in ("topResumedActivity=", r"ResumedActivity:\s*"):
+            if match := re.search(rf"(?m)^\s*{name}ActivityRecord\{{\S+ u0 (\S+)", output):
+                return match[1]
+        return None
 
     def keyboard_visible(self) -> bool:
         output = self.shell("read keyboard visibility", "dumpsys", "input_method")
-        match = re.search(r"(?m)^\s*mInputShown=(true|false)$", output)
-        if match is None:
+        # Android 10 prints this last on a line of other fields, later versions on its own line.
+        shown = set(re.findall(r"(?m)(?:^|\s)mInputShown=(true|false)$", output))
+        if len(shown) != 1:
             raise RuntimeError("The Android input method did not report keyboard visibility")
-        return match[1] == "true"
+        return shown == {"true"}
+
+    def settled_keyboard(self) -> bool:
+        """Keyboard visibility once it held for a moment: an app may close it a few frames after a key."""
+        shown, since = self.keyboard_visible(), time.monotonic()
+        while time.monotonic() - since < 0.4:
+            if shown != (shown := self.keyboard_visible()):
+                since = time.monotonic()
+        return shown
 
     def process(self) -> int:
         pids = self.shell("read foreground app PID", "pidof", PACKAGE).split()
@@ -242,10 +310,58 @@ class AndroidLab:
             self.shell(f"tap {control['label']}", "input", "tap", x, y)
         return triggered
 
-    def key(self, name: str) -> None:
-        if self.focused_activity() != ACTIVITY:
+    def key(self, name: str, *, focus: str = ACTIVITY) -> None:
+        """Send one key while the window `focus` has the focus: Bkpr's, or one that the caller had Bkpr open."""
+        if self.focused_activity() != focus:
             raise RuntimeError(f"Refusing to send {name} outside the foreground fixture")
         self.shell(f"send {name}", "input", "keyevent", f"KEYCODE_{name}")
+
+    def hold_hardware(self, key: str, seconds: float, record: Path) -> dict:
+        """Press one key of the emulator's own keyboard, named as in `MACHINE_KEYS`, once, and release it `seconds` later.
+
+        Returns the guest kernel's record of that key, whose raw lines are kept in `record`. It must hold exactly one
+        press and one release that far apart, so every further character comes from Android repeating a held key.
+        """
+        if self.machine is None or not self.hardware_keyboard:
+            raise RuntimeError("Holding a key requires a hardware fixture and its machine socket")
+        if self.focused_activity() != ACTIVITY:
+            raise RuntimeError("Refusing to hold a physical key outside the foreground fixture")
+        # A terminal keeps getevent's lines from waiting in its buffer.
+        lines = []
+        with subprocess.Popen([*self.adb, "shell", "-tt", "getevent", "-lt"], env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, text=True, errors="replace") as recorder:
+            reader = threading.Thread(target=lambda: lines.extend(iter(recorder.stdout.readline, "")), daemon=True)
+            reader.start()
+
+            def until(ready, message):
+                deadline = time.monotonic() + 10
+                while not ready():
+                    if time.monotonic() > deadline or recorder.poll() is not None:
+                        raise RuntimeError(message)
+                    time.sleep(0.05)
+
+            try:
+                # It lists the devices it opened before it reports their events.
+                until(lambda: any("name:" in line for line in list(lines)), "The kernel's key events can't be recorded")
+                time.sleep(1)
+                with machine_control(self.machine) as control:
+                    def change(down):
+                        control("input-send-event", events=[
+                            {"type": "key", "data": {"down": down, "key": {"type": "qcode", "data": MACHINE_KEYS[key]}}}])
+
+                    try:
+                        change(True)
+                        time.sleep(seconds)
+                    finally:
+                        change(False)
+                until(lambda: any(kind == "UP" for _, kind in key_events(list(lines), key)),
+                      f"The guest kernel saw no release of {key}")
+                time.sleep(0.5)
+            finally:
+                recorder.kill()
+                reader.join(5)
+                record.write_text("".join(lines))
+        return held_once(key_events(lines, key), key, seconds)
 
     def type_hardware(self, text: str) -> None:
         if not self.hardware_keyboard or not re.fullmatch(r"[a-z \n]+", text):
@@ -493,7 +609,7 @@ class AndroidLab:
             # The pin field's Enter has focused the primary action.
             key("keyevent", "KEYCODE_ENTER")
         else:
-            if self.keyboard_visible():
+            if self.settled_keyboard():
                 self.key("BACK")
             self.tap(find("save", "Replace profile…" if replace else "Save profile"))
         if replace:

@@ -1,0 +1,419 @@
+//! Deterministic offline data for tests, named snapshot scenes and the offline demo.
+//!
+//! These values use the transport's own types, so every screen renders exactly the shapes the
+//! live transport produces. Nothing here is presented as live data: the views label the demo.
+
+use crate::hosts::HostEntry;
+use bkpr_foreground_transport::{
+    AttachmentId, ChannelEntry, ChannelId, HostProfile, MessageAttachment, MessageEntry,
+    MessagePresentation, PaneCatalog, PaneEntry, PaneRepository, PostIntent, SessionEntry,
+    SessionInfo, Size, WorkspaceEntry,
+};
+use bkpr_protocol::HarnessKind;
+use bkpr_protocol::channels::{ChannelAttachmentSpan, MessageId};
+use bkpr_protocol::usage::{
+    AccountUsage, UsageAccount, UsageDetail, UsageGroupKind, UsageObservation, UsageProvider,
+    UsageReport, UsageReportRef, UsageSource, UsageSummary, UsageUnit, UsageView, UsageWindow,
+    UsageWindowRef,
+};
+use bkpr_protocol::{Cell, ColorSource, Cursor, CursorShape, Frame, Row, Style};
+use std::sync::Arc;
+
+/// Default terminal foreground of the fixture frame.
+pub const FOREGROUND: [u8; 3] = [0xd8, 0xde, 0xe9];
+/// Default terminal background of the fixture frame.
+pub const BACKGROUND: [u8; 3] = [0x1b, 0x1f, 0x27];
+const GREEN: [u8; 3] = [0xa3, 0xbe, 0x8c];
+const BLUE: [u8; 3] = [0x81, 0xa1, 0xc1];
+const YELLOW: [u8; 3] = [0xeb, 0xcb, 0x8b];
+
+fn style(foreground: [u8; 3]) -> Style {
+    Style {
+        foreground,
+        background: BACKGROUND,
+        underline_color: foreground,
+        foreground_source: ColorSource::Default,
+        background_source: ColorSource::Default,
+        underline_source: ColorSource::Default,
+        bold: false,
+        italic: false,
+        faint: false,
+        blink: false,
+        inverse: false,
+        invisible: false,
+        strikethrough: false,
+        overline: false,
+        underline: 0,
+    }
+}
+
+/// One default-styled cell of the given display width.
+pub fn cell(text: &str, width: u8) -> Cell {
+    Cell {
+        text: text.into(),
+        width,
+        style: style(FOREGROUND),
+        hyperlink: None,
+    }
+}
+
+/// A default-styled row holding `text`, padded with blanks to `cols` columns.
+pub fn text_row(text: &str, cols: u16) -> Row {
+    let mut cells: Vec<Cell> = text.chars().map(|c| cell(&c.to_string(), 1)).collect();
+    cells.resize_with(usize::from(cols), || cell(" ", 1));
+    Row { cells }
+}
+
+fn recolor(row: &mut Row, range: std::ops::Range<usize>, apply: impl Fn(&mut Style)) {
+    for cell in &mut row.cells[range] {
+        apply(&mut cell.style);
+    }
+}
+
+/// A small shell session with colored output, an inverse status line and a visible cursor.
+pub fn terminal_frame() -> Frame {
+    const COLS: u16 = 48;
+    let lines = [
+        "$ cargo test -p bkpr-mobile-rune",
+        "   Compiling bkpr-mobile-rune v0.1.0",
+        " main  rune-mobile  3 panes  12:04 ",
+        "running 9 tests",
+        "test model::tests::open_pane ... ok",
+        "test terminal::tests::wide_cells ... ok",
+        "",
+        "test result: ok. 9 passed; 0 failed",
+        "$ ",
+    ];
+    let mut rows: Vec<Row> = lines.iter().map(|line| text_row(line, COLS)).collect();
+    recolor(&mut rows[0], 0..1, |style| style.foreground = GREEN);
+    recolor(&mut rows[1], 3..12, |style| {
+        style.foreground = GREEN;
+        style.bold = true;
+    });
+    recolor(&mut rows[2], 0..36, |style| style.inverse = true);
+    recolor(&mut rows[2], 0..6, |style| style.foreground = BLUE);
+    recolor(&mut rows[4], 32..34, |style| style.foreground = GREEN);
+    recolor(&mut rows[5], 38..40, |style| style.foreground = GREEN);
+    recolor(&mut rows[7], 13..15, |style| {
+        style.foreground = GREEN;
+        style.bold = true;
+    });
+    recolor(&mut rows[7], 17..25, |style| style.foreground = YELLOW);
+    rows[6].cells[0] = cell("界", 2);
+    rows[6].cells[1] = cell("", 0);
+    rows[6].cells[3] = cell("→", 1);
+    rows[6].cells[5] = cell("é", 1);
+    Frame {
+        size: Size {
+            cols: COLS,
+            rows: rows.len() as u16,
+            cell_width: 9,
+            cell_height: 18,
+        },
+        rows,
+        cursor: Cursor {
+            x: 2,
+            y: 8,
+            visible: true,
+            blinking: false,
+            shape: CursorShape::Block,
+            color: None,
+        },
+        foreground: FOREGROUND,
+        background: BACKGROUND,
+        palette: Vec::new(),
+        images: Vec::new(),
+        placements: Vec::new(),
+        alternate_screen: false,
+        mouse_reporting: false,
+        scrollback_total: 9,
+        scrollback_offset: 0,
+    }
+}
+
+/// Sessions as `list_existing_sessions` reports them.
+pub fn sessions() -> Vec<SessionEntry> {
+    vec![
+        SessionEntry {
+            name: "rune-mobile".into(),
+            session_id: "4f1c0f4e-8f7a-4a43-9d0e-6d3f1c2b9a10".into(),
+            running: true,
+            daemon_id: Some("daemon-1".into()),
+        },
+        SessionEntry {
+            name: "archive".into(),
+            session_id: "8a2b6c1d-0e9f-4b3a-8c7d-5e6f7a8b9c0d".into(),
+            running: false,
+            daemon_id: None,
+        },
+    ]
+}
+
+/// The catalog of the first fixture session.
+pub fn catalog() -> PaneCatalog {
+    let repository = |branch: &str| {
+        Some(PaneRepository {
+            common_dir: "/home/demo/src/bkpr/.git".into(),
+            name: "bkpr".into(),
+            branch: Some(branch.into()),
+        })
+    };
+    let pane = |id: &str, window: &str, title: &str| PaneEntry {
+        window_id: format!("window-{window}"),
+        window_name: window.into(),
+        pane_id: id.into(),
+        title: title.into(),
+        harness: None,
+        program_state: None,
+        repository: None,
+    };
+    PaneCatalog {
+        session: SessionInfo {
+            name: "rune-mobile".into(),
+            session_id: sessions()[0].session_id.clone(),
+            daemon_id: "daemon-1".into(),
+            session_instance_id: "instance-1".into(),
+        },
+        workspaces: vec![
+            WorkspaceEntry {
+                workspace_id: "workspace-rune".into(),
+                workspace_name: "rune".into(),
+                panes: vec![
+                    PaneEntry {
+                        repository: repository("rune-mobile"),
+                        ..pane("pane-shell", "shell", "cargo test")
+                    },
+                    PaneEntry {
+                        harness: Some(HarnessKind::Claude),
+                        program_state: Some("blocked".into()),
+                        repository: repository("rune-mobile"),
+                        ..pane("pane-agent", "agent", "Port the Slint mobile flow")
+                    },
+                ],
+            },
+            WorkspaceEntry {
+                workspace_id: "workspace-docs".into(),
+                workspace_name: "docs".into(),
+                panes: vec![pane("pane-docs", "editor", "nvim README.md")],
+            },
+        ],
+    }
+}
+
+/// Channels of the first fixture workspace.
+pub fn channels() -> Vec<ChannelEntry> {
+    vec![
+        ChannelEntry {
+            workspace_id: "workspace-rune".into(),
+            id: ChannelId("channel-team".into()),
+            name: "#team".into(),
+            direct: false,
+            can_post: true,
+        },
+        ChannelEntry {
+            workspace_id: "workspace-rune".into(),
+            id: ChannelId("channel-desk".into()),
+            name: "#desk".into(),
+            direct: false,
+            can_post: true,
+        },
+    ]
+}
+
+fn message(sequence: u64, author: &str, text: &str, intent: PostIntent) -> MessageEntry {
+    MessageEntry {
+        author: author.into(),
+        text: text.into(),
+        sequence,
+        presentation: MessagePresentation {
+            id: Some(MessageId(format!("message-{sequence}"))),
+            posted_at_ms: Some(1_766_160_000_000 + sequence * 95_000),
+            intent,
+            ..MessagePresentation::default()
+        },
+        attachments: Vec::new(),
+        attachment_spans: Vec::new(),
+    }
+}
+
+/// Fixture attachment ID of the inline screenshot.
+pub const SCREENSHOT: &str = "attachment-screenshot";
+
+/// A retained transcript in ascending sequence order, exercising every chat presentation:
+/// intents, reply/context/Coordinator tags, Markdown blocks, a table, an inline image and files.
+pub fn messages() -> Vec<MessageEntry> {
+    let mut report = message(
+        2,
+        "claude",
+        "## Parity pass\n\nThe pane grid renders **one shared row** per canonical row; unchanged rows keep their shaping.\n\n| Surface | Slint | Rune |\n| --- | :---: | ---: |\n| Glass pills | blur 8 | blur 8 |\n| Terminal | scenes | scenes |\n\n> Blur cost is measured in the report.\n\n```rust\nlet glass = BackdropBlur::new(8.0);\n```\n\nSee [the plan](https://example.org/plan) and the screenshot [Image 1]:\n\n![Home screen](attachment:attachment-screenshot)",
+        PostIntent::Report,
+    );
+    let marker = report.text.rfind("[Image 1]").expect("marker") as u32;
+    report.attachments = vec![
+        MessageAttachment {
+            id: AttachmentId(SCREENSHOT.into()),
+            name: "home.png".into(),
+            description: Some("Home screen in dark mode".into()),
+            mime_type: "image/png".into(),
+            byte_len: 182_344,
+            previewable: true,
+        },
+        MessageAttachment {
+            id: AttachmentId("attachment-log".into()),
+            name: "frame-times.csv".into(),
+            description: None,
+            mime_type: "text/csv".into(),
+            byte_len: 8_412,
+            previewable: false,
+        },
+    ];
+    report.attachment_spans = vec![ChannelAttachmentSpan {
+        start: marker,
+        end: marker + "[Image 1]".len() as u32,
+        attachment_id: AttachmentId(SCREENSHOT.into()),
+    }];
+    report.presentation.coordinator = true;
+    let mut question = message(
+        3,
+        "claude",
+        "Should input stay behind an explicit grant? ~~Typing~~ goes through `PaneInput`.",
+        PostIntent::Question,
+    );
+    question.presentation.reply_to = Some(MessageId("message-1".into()));
+    question.presentation.has_source = true;
+    vec![
+        message(
+            1,
+            "you",
+            "Can the Rune client match the Slint mobile design?",
+            PostIntent::Note,
+        ),
+        report,
+        question,
+    ]
+}
+
+/// A small gradient thumbnail of the fixture screenshot, as tightly packed RGBA.
+pub fn preview() -> (u32, u32, Vec<u8>) {
+    let (width, height) = (96_u32, 160_u32);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let band = y > 24 && y < 60 && x > 10 && x < 86;
+            let shade = if band { 0x40 } else { 0x18 };
+            rgba.extend_from_slice(&[shade, shade + (x / 3) as u8, 0x30 + (y / 4) as u8, 0xff]);
+        }
+    }
+    (width, height, rgba)
+}
+
+/// One provider usage observation: a five-hour window at 62% and a weekly one at 18%.
+pub fn usage(now_ms: u64) -> UsageView {
+    let reference = UsageReportRef(0, 0);
+    let window = |id: &str, label: &str, used: f64, hours: u64| UsageWindow {
+        id: id.into(),
+        label: label.into(),
+        unit: UsageUnit::Fraction {},
+        used: Some(used),
+        remaining: None,
+        limit: Some(1.0),
+        resets_at_ms: Some(now_ms + hours * 1_800_000),
+        duration_seconds: Some(hours * 3600),
+        notes: Vec::new(),
+        limited: Some(false),
+        next_expiry_at_ms: None,
+        observed_at_ms: Some(now_ms - 60_000),
+    };
+    UsageView {
+        instance_id: "demo-usage".into(),
+        revision: 1,
+        sources: [Arc::new(UsageSource {
+            launch_id: "demo-launch".into(),
+            pane_id: "pane-agent".into(),
+            harness: HarnessKind::Claude,
+            observed_at_ms: now_ms - 60_000,
+            live: true,
+            report: UsageReport {
+                sequence: 1,
+                active: Vec::new(),
+                version_requirement: None,
+                accounts: vec![AccountUsage {
+                    account: UsageAccount {
+                        provider_id: "anthropic".into(),
+                        provider_name: "Claude".into(),
+                        account_id: Some("demo-account".into()),
+                        account_label: Some("demo@example.org".into()),
+                        local_id: None,
+                    },
+                    observed_at_ms: now_ms - 60_000,
+                    observation: UsageObservation::Available {
+                        source_at_ms: Some(now_ms - 60_000),
+                        windows: vec![
+                            window("five_hour", "5-hour", 0.62, 5),
+                            window("weekly", "Weekly", 0.18, 168),
+                        ],
+                    },
+                }],
+            },
+        })]
+        .into(),
+        accounts: vec![reference],
+        focus: vec![vec![0]],
+        providers: vec![UsageProvider {
+            multiple_accounts: false,
+            summary: vec![UsageSummary {
+                kind: UsageGroupKind::Account,
+                accounts: vec![0],
+                reports: vec![reference],
+                selected: reference,
+                windows: vec![UsageWindowRef(reference, 0), UsageWindowRef(reference, 1)],
+                agents: 1,
+            }],
+            details: vec![UsageDetail {
+                accounts: vec![0],
+                reports: vec![reference],
+                agents: 1,
+                oldest_at_ms: now_ms - 60_000,
+            }],
+        }],
+    }
+}
+
+/// The offline demo's only host. Its pin is a fixture key that no server holds.
+pub fn host() -> HostEntry {
+    let profile = HostProfile::new(
+        "demo.invalid:2222",
+        "demo",
+        "",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP35c+SPQXKga360JbmcPLQ/6jHe1f/VQY8uLonOcxWz",
+    )
+    .expect("valid fixture host");
+    HostEntry {
+        id: "demo".into(),
+        profile,
+        saved: None,
+    }
+}
+
+/// What the daemon answers once it has stored `name` for the session `session_id`.
+#[cfg(test)]
+pub fn uploaded_file(
+    session_id: &str,
+    name: &str,
+) -> bkpr_foreground_transport::AttachmentDescriptor {
+    use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentFile, AttachmentMediaType};
+    AttachmentDescriptor {
+        id: AttachmentId(format!("attachment-{name}")),
+        media_type: AttachmentMediaType::File,
+        alt_text: None,
+        byte_len: 7,
+        file: Some(AttachmentFile {
+            session_id: session_id.into(),
+            host_path: "/tmp/file".into(),
+            display_name: name.into(),
+            mime_type: "application/octet-stream".into(),
+            sha256: "0".repeat(64),
+            download_only: false,
+        }),
+    }
+}

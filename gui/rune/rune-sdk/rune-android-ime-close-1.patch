@@ -1,0 +1,248 @@
+diff --git a/crates/rune/android/src/main/java/dev/rune/RuneView.kt b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+index 55da830b..108afd6c 100644
+--- a/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -839,6 +839,8 @@ open class RuneView @JvmOverloads constructor(
+     }
+ 
+     private fun restartIme(imm: InputMethodManager) {
++        // Android has a connection finish its word as it closes, which these no longer can.
++        if (!detached) nativeRestartIme()
+         inputConnections.close()
+         imm.restartInput(this)
+     }
+@@ -990,7 +992,9 @@ open class RuneView @JvmOverloads constructor(
+ 
+     internal fun isImeOpen(session: Long): Boolean = !detached && imeEnabled && nativeIsImeOpen(session)
+ 
++    /** Ends the word that the connection Android is closing left open, then the connection. */
+     internal fun closeImeConnection(session: Long) {
++        if (!detached) nativeLeaveIme(session)
+         inputConnections.close(session)
+     }
+ 
+@@ -3237,6 +3241,8 @@ open class RuneView @JvmOverloads constructor(
+     private external fun nativeAutofill(text: String)
+     private external fun nativeOpenIme(): Long
+     private external fun nativeIsImeOpen(session: Long): Boolean
++    private external fun nativeLeaveIme(session: Long)
++    private external fun nativeRestartIme()
+     private external fun nativeCloseIme(session: Long)
+     private external fun nativeEditorAction(actionCode: Int, session: Long): Boolean
+     private external fun nativeImeKey(
+diff --git a/crates/rune/src/platform/android/ime_session_tests.rs b/crates/rune/src/platform/android/ime_session_tests.rs
+index cadde098..dbd6ed4d 100644
+--- a/crates/rune/src/platform/android/ime_session_tests.rs
++++ b/crates/rune/src/platform/android/ime_session_tests.rs
+@@ -260,6 +260,108 @@ fn closing_one_connection_or_restarting_the_editor_retires_only_the_expected_con
+     assert!(page.rt.state.submitted.is_empty());
+ }
+ 
++/// Each way a keyboard can leave a word open: composed, or marked in text already there.
++fn open_word(page: &mut Page, session: i64, marked: bool) {
++    if marked {
++        assert!(page.ime(commit(session, "hello")));
++        page.frames(2);
++        assert!(page.ime(served(session, ImeEdit::SetComposingRegion { start: 0, end: 5 })));
++    } else {
++        assert!(page.ime(compose(session, "hello")));
++    }
++}
++
++#[test]
++fn a_word_left_open_stays_when_android_closes_its_connection() {
++    for marked in [false, true] {
++        for replaced_first in [false, true] {
++            for drawn in [false, true] {
++                let mut page = Page::new(Form::default());
++                page.focus("a");
++                let old = page.window.open();
++                open_word(&mut page, old, marked);
++                if drawn {
++                    page.frames(2);
++                }
++                let early = replaced_first.then(|| page.window.open());
++                assert!(page.ime(ImeEdit::Leave { session: old }));
++                page.window.close(old);
++                let new = early.unwrap_or_else(|| page.window.open());
++                assert!(page.ime(commit(new, "x")));
++                page.frames(3);
++                assert!(page.holds("a", "hellox"), "marked {marked}, {replaced_first}, drawn {drawn}");
++                assert_eq!(page.rereads, 0);
++            }
++        }
++    }
++}
++
++#[test]
++fn a_connection_that_ends_late_or_unused_leaves_the_word_of_another_open() {
++    for marked in [false, true] {
++        let mut page = Page::new(Form::default());
++        page.focus("a");
++        let (old, unused, live) = (page.window.open(), page.window.open(), page.window.open());
++        assert!(page.ime(compose(old, "hello")));
++        page.frames(2);
++        assert!(page.ime(commit(old, "")));
++        page.frames(2);
++        open_word(&mut page, live, marked);
++        page.frames(2);
++
++        page.window.close(unused);
++        assert!(!page.ime(ImeEdit::Leave { session: old }));
++        page.window.close(old);
++        assert!(page.ime(compose(live, "help")));
++        page.frames(2);
++        assert!(page.ime(commit(live, "helped")));
++        page.frames(3);
++        assert!(page.holds("a", "helped"), "marked {marked}");
++    }
++}
++
++#[test]
++fn a_word_left_open_stays_when_rune_restarts_input() {
++    for marked in [false, true] {
++        for drawn in [false, true] {
++            let mut page = Page::new(Form::default());
++            page.focus("a");
++            let old = page.window.open();
++            open_word(&mut page, old, marked);
++            if drawn {
++                page.frames(2);
++            }
++            assert!(page.ime(ImeEdit::Restart));
++            assert!(!page.ime(ImeEdit::Leave { session: old }) && !page.ime(commit(old, "stale")));
++            assert!(!page.ime(ImeEdit::Restart), "nothing is open");
++            let new = page.window.open();
++            assert!(page.ime(commit(new, "x")));
++            page.frames(3);
++            assert!(page.holds("a", "hellox"), "marked {marked}, drawn {drawn}");
++            assert_eq!(page.rereads, 0, "finishing asks for no other restart");
++        }
++    }
++}
++
++#[test]
++fn a_word_left_open_stays_when_a_frame_retired_its_connection_first() {
++    for marked in [false, true] {
++        let mut page = Page::new(Form::default());
++        page.focus("a");
++        let old = page.window.open();
++        open_word(&mut page, old, marked);
++        page.frames(2);
++        page.rt.core_mut().edit.ime_reset = true;
++        page.frame();
++        assert!(!page.window.is_open(old), "the frame retired it");
++        assert!(page.ime(ImeEdit::Restart));
++        let new = page.window.open();
++        assert!(page.ime(commit(new, "x")));
++        page.frames(3);
++        assert!(page.holds("a", "hellox"), "marked {marked}");
++    }
++}
++
+ #[test]
+ fn a_secure_field_keeps_its_connection_from_frame_to_frame() {
+     let mut page = Page::new(Form::default());
+diff --git a/crates/rune/src/platform/android/ime_window.rs b/crates/rune/src/platform/android/ime_window.rs
+index f90a3f37..e6ddb516 100644
+--- a/crates/rune/src/platform/android/ime_window.rs
++++ b/crates/rune/src/platform/android/ime_window.rs
+@@ -92,6 +92,11 @@ pub(crate) enum ImeEdit {
+     KeyDown { session: i64, key: MappedKey, repeat: bool },
+     /// The release of a [`Self::KeyDown`] of the same connection.
+     KeyUp { session: i64, key: MappedKey },
++    /// Android is closing the connection opened as `session`: ends the word it left open, unless
++    /// another connection has begun one since.
++    Leave { session: i64 },
++    /// Rune is about to restart input: ends any open word and every connection.
++    Restart,
+ }
+ 
+ /// Active preedit spliced over `base.selection` while `TextEdit::ime_text()` returns `None`.
+@@ -162,6 +167,8 @@ pub(crate) struct ImeWindow {
+     editor: Option<KeyboardTarget>,
+     /// Every live connection for `editor`, including predecessors Android can still use.
+     connections: Vec<i64>,
++    /// The connection that last asked to compose or mark this editor's text, even once retired.
++    composer: Option<i64>,
+     /// Keys down on the input method, with the connection that owns each release.
+     held: Vec<(i64, MappedKey)>,
+     /// Keys down on the hardware keyboard, whose releases are its own.
+@@ -245,6 +252,7 @@ impl ImeWindow {
+     pub(crate) fn clear(&mut self) {
+         self.clear_window();
+         self.close_all();
++        self.composer = None;
+         self.editor = None;
+         self.refused = 0;
+     }
+@@ -621,6 +629,9 @@ impl ImeWindow {
+                 let Some(target) = self.editor.as_ref().filter(|_| self.is_open(session)).cloned() else {
+                     return Vec::new();
+                 };
++                if matches!(*edit, ImeEdit::SetComposingText { .. } | ImeEdit::SetComposingRegion { .. }) {
++                    self.composer = Some(session);
++                }
+                 self.apply_edit(*edit).into_iter().map(|action| TextInputAction::Served {
+                     target: target.clone(), action: Box::new(action),
+                 }).collect()
+@@ -646,6 +657,19 @@ impl ImeWindow {
+                 self.held.swap_remove(at);
+                 vec![TextInputAction::ServedKeyUp { target, key }]
+             }
++            ImeEdit::Leave { session } => {
++                if self.composer != Some(session) {
++                    return Vec::new();
++                }
++                self.apply_edit(ImeEdit::Served { session, edit: Box::new(ImeEdit::FinishComposingText) })
++            }
++            ImeEdit::Restart => {
++                self.close_all();
++                if self.composer.take().is_none() {
++                    return Vec::new();
++                }
++                self.edit_finish_composing_text()
++            }
+         }
+     }
+ 
+diff --git a/crates/rune/src/platform/android/input.rs b/crates/rune/src/platform/android/input.rs
+index 2817544f..ac6f59d0 100644
+--- a/crates/rune/src/platform/android/input.rs
++++ b/crates/rune/src/platform/android/input.rs
+@@ -335,6 +335,16 @@ pub(super) mod jni {
+                 c"(J)Z",
+                 native_is_ime_open as *const () as *mut c_void,
+             ),
++            bridge::jni_method(
++                c"nativeLeaveIme",
++                c"(J)V",
++                native_leave_ime as *const () as *mut c_void,
++            ),
++            bridge::jni_method(
++                c"nativeRestartIme",
++                c"()V",
++                native_restart_ime as *const () as *mut c_void,
++            ),
+             bridge::jni_method(
+                 c"nativeCloseIme",
+                 c"(J)V",
+@@ -619,6 +629,18 @@ pub(super) mod jni {
+         })
+     }
+ 
++    unsafe extern "system" fn native_leave_ime(env: *mut JNIEnv, _this: jobject, session: jlong) {
++        bridge::jni_guard((), || {
++            let _ = host::deliver_ime_edit(env, ImeEdit::Leave { session });
++        });
++    }
++
++    unsafe extern "system" fn native_restart_ime(env: *mut JNIEnv, _this: jobject) {
++        bridge::jni_guard((), || {
++            let _ = host::deliver_ime_edit(env, ImeEdit::Restart);
++        });
++    }
++
+     unsafe extern "system" fn native_close_ime(_env: *mut JNIEnv, _this: jobject, session: jlong) {
+         bridge::jni_guard((), || host::close_ime(session));
+     }

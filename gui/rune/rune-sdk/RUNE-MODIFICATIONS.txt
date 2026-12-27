@@ -1,0 +1,59 @@
+Modified Rune
+
+This application contains a modified copy of Rune, which is MIT licensed.
+Its license and third-party notices are unchanged, in components/rune.
+
+Original source:   https://github.com/anomalyco/rune
+Original revision: 5de132dcdcbfde5220b676dc88312c1f6c92bc75
+Modified by:       Bkpr
+Patches, applied in this order:
+  rune-android-composing-region-v4.patch
+    SHA-256 652ff4a56af7515c5d987d8f2f334b5693efb89938c54cfd6f514585af547e18
+  rune-android-keyboard-v15.patch
+    SHA-256 65f8e89385776d138af7f047d4f844e0f0eec8c4a7a7669aa20f75492cc50d51
+  rune-exit-fill-1.patch
+    SHA-256 5512588c54f630cff5b7883e0ae330223b6d66c853985c3d70560900ac373931
+  rune-android-legacy-keyboard-2.patch
+    SHA-256 51e177b7fbc12d5fadfe8c4b4003bdaf5c3e41c46d25dc2cc1dc3830f09a6181
+  rune-android-ime-lifecycle-1.patch
+    SHA-256 49b190bc52e653b92ef31f78b3313fdfb53fc70a6a13c9d6a614923c354bd490
+  rune-consent-contact-time-1.patch
+    SHA-256 db27f6a8722c9a0d23b014cafe462501afcf906db877ad2826b4f8471f22b576
+  rune-android-ime-close-1.patch
+    SHA-256 59f38360f79c6441e2ded49f7776c5b2ca65a1e698c436555e3deeb4f8f29055
+  rune-contact-time-mouse-1.patch
+    SHA-256 90171d818b502b44ef9b72b62f379e7ac994252b199050f838bc7801fa448b0d
+  rune-android-pre-view-hook-1.patch
+    SHA-256 34c8a9cefdf3033e060bcc71225bf1dbf5c4bb72bde4aac233d42c5bf0767c05
+  rune-android-ime-action-1.patch
+    SHA-256 3806e3ba570f82e0f71e15f57c12707031873addfce8e79329ab174d6a4598da
+  rune-wrapping-line-1.patch
+    SHA-256 7a5d7cf7d5e9a98c7df7298e214b7640b5f1b86a3f9370e3d01d48584e8adeb3
+
+What changed, on Android:
+- Rune tracks marked text across edits and rejects replacements it can no longer place
+  safely.
+- Switching keyboards preserves connections to the current editor until Android closes
+  them or Rune restarts input or changes editors. Autofill targets the exact editor,
+  independently of the keyboard connection.
+- When Android closes a keyboard's connection, or Rune restarts input, a word left unfinished
+  stays in the text instead of being replaced by the next keyboard's.
+- The keyboard's action button first ends an unfinished word, so it acts on all the text shown.
+- Rune places surrounding-text deletions against the edit journal and restarts input
+  when it can no longer safely apply the keyboard's offsets.
+- Rune passes on valid Android event times for hardware keys, and stamps on-screen
+  keyboard input when it arrives, so the application can compare input with its own draw
+  history. Neither says when a frame appeared on the screen.
+- Rune stamps the start of a touch and of a mouse press with its Android event time.
+- Before Android 11, Rune also reports the on-screen keyboard's height to the application,
+  apart from the system bars.
+- The application can prepare itself, or end a duplicate activity, before Rune creates its
+  view.
+
+What changed, on every platform:
+- A press tells the application when the contact that made it began, if the host stamped
+  it, so the application can refuse one that began before its question was on the screen.
+- An element can name a fill that it takes when it starts to leave the screen, so a page
+  drawn without a background covers what is behind it while it leaves.
+- A field for one line of text can wrap that line and grow, breaking inside a long word,
+  instead of scrolling it sideways.

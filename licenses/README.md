@@ -14,8 +14,9 @@ Every distributed build carries the notices of the code, fonts, icons and data i
 | Nix package | `share/licenses/bkpr/third-party` | `native` |
 | Chat widget programs, in the Linux Nix package | `share/licenses/bkpr-widget-host/third-party` | `widgets` |
 | macOS installer | `/usr/local/share/licenses/bkpr/third-party`; OpenSSL's is in `share/licenses/openssl` | `native` |
-| Android preview APK | `assets/licenses` | `android` |
-| Android app APK, including releases | `assets/licenses` | `android-foreground` |
+| Android app APK, including releases | `assets/licenses` | `android-rune` |
+| Slint app APK, in releases up to v0.23.0 | `assets/licenses` | `android-foreground` |
+| Slint preview APK | `assets/licenses` | `android` |
 
 Not covered, because these outputs do not ship the code:
 
@@ -37,6 +38,10 @@ cargo-about substitutes a generic text when a crate ships none, which would lose
 source revision, and record its address in [`texts/SOURCES`](texts/SOURCES). An entry can also name a
 git source, for repositories that keep one license file for all their crates. It also copies the `NOTICE`,
 `COPYRIGHT` and vendored license files that cargo-about leaves out.
+
+A crate fetched from the Git repository named as a component's `source` takes its license text from that
+component. A crate built from a local copy, such as the modified Rune, is credited to a component only if
+that component's `crates` entry names the copy's `--root`. Every other local crate is Bkpr's.
 
 Some crates contain files under a separate grant to other authors, for example the BoringSSL code in
 `ring`. A `headers` entry in `crates.toml` names those files, and `collect.py` copies their copyright
@@ -63,10 +68,9 @@ its build, and run `check.py` on the result in CI.
 ## Slint badge
 
 Slint's royalty-free license requires its attribution badge on a public page that is easy to find. The
-[README](../README.md#install-and-start) shows it beside the Android download, and
-[`release-notes.mjs`](../.github/scripts/release-notes.mjs) adds it to each release while
-`gui/Cargo.lock` contains Slint. When the last distributed app stops using Slint, remove the README badge
-and that block, its test, and the `LicenseRef-Slint-Royalty-free-2.0` policy entry.
+Android releases up to v0.23.0 use Slint and stay available, so the README keeps the badge and their
+release notes keep theirs. New releases don't contain Slint, so `release-notes.mjs` no longer adds it.
+Remove the `LicenseRef-Slint-Royalty-free-2.0` policy entry together with the Slint sources.
 
 ## Tests
 

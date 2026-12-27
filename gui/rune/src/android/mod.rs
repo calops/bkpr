@@ -1,0 +1,245 @@
+//! Android entry point. `dev.bkpr.android.BkprActivity`, a subclass of Rune's Kotlin host, loads
+//! this library and attaches the shared Java services before Rune starts.
+//!
+//! Rune keeps its JavaVM private, so this module exports `JNI_OnLoad` itself: it keeps the VM
+//! for those services and then hands over to Rune's own loader exactly as `rune::android_main!`
+//! would.
+
+use crate::app;
+use crate::identity::{DeviceKey, Identities};
+use crate::model::{Event, UploadSource};
+use crate::worker::{Device, PushService, Services, Sink};
+use anyhow::{Context, Result};
+use bkpr_android_host::{Bridge, DeviceKeys, FileEvent, Files, Push};
+use bkpr_foreground_transport::UserIdentity;
+use jni::objects::{JClass, JObject};
+use jni::sys::jboolean;
+use jni::{EnvUnowned, errors::LogErrorAndDefault, vm::JavaVM};
+use std::path::PathBuf;
+use std::{
+    ffi::c_void,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+/// App-private file holding the saved hosts, shared with the Slint app it replaces.
+const HOSTS: &str = "host-profile.json";
+
+static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+/// The running Rune app, preserved across Activity reattachment but not app teardown.
+static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+/// The latest keyboard state, read once at start.
+static HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
+
+struct Active {
+    sink: Sink,
+    files: Option<Files>,
+}
+
+fn current_files() -> Option<Files> {
+    ACTIVE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|app| app.files.clone())
+}
+
+fn retire() {
+    let old = ACTIVE.lock().unwrap().take();
+    if let Some(files) = old.and_then(|app| app.files) {
+        files.close();
+    }
+}
+
+fn hardware_keyboard(present: bool) {
+    if HARDWARE_KEYBOARD.swap(present, Ordering::Relaxed) != present {
+        let sink = ACTIVE.lock().unwrap().as_ref().map(|app| app.sink.clone());
+        if let Some(sink) = sink {
+            sink(Event::HardwareKeyboard(present));
+        }
+    }
+}
+
+fn exported(key: &bkpr_android_host::DeviceKey) -> DeviceKey {
+    DeviceKey {
+        fingerprint: key.fingerprint().to_owned(),
+        public_line: Some(key.public_line().to_owned()),
+    }
+}
+
+impl Identities for DeviceKeys {
+    fn load(&self) -> Result<Option<DeviceKey>> {
+        Ok(self.load()?.as_ref().map(exported))
+    }
+
+    fn create(&self) -> Result<DeviceKey> {
+        self.generate().map(|key| exported(&key))
+    }
+
+    fn can_create(&self) -> bool {
+        true
+    }
+
+    fn identity(&self, fingerprint: &str) -> Result<UserIdentity> {
+        self.identity(fingerprint)
+    }
+
+    fn forget(&self) -> Result<()> {
+        self.forget()
+    }
+}
+
+struct Phone {
+    files: Files,
+    push: Option<Push>,
+}
+
+impl Device for Phone {
+    fn configure_downloads(&self, system: bool) {
+        self.files.configure_downloads(system);
+    }
+
+    fn pick_attachment(&self, request: i64) -> Result<()> {
+        self.files.pick(request)
+    }
+
+    fn cancel_attachment_pick(&self, request: i64) {
+        self.files.cancel_pick(request);
+    }
+
+    fn open_distributor_listing(&self) {
+        if let Some(push) = &self.push
+            && let Err(error) = push.open_distributor_listing()
+        {
+            eprintln!("bkpr-rune: {error:#}");
+        }
+    }
+}
+
+fn services(bridge: &Bridge, private: PathBuf, sink: Sink) -> Result<Services> {
+    let cache = rune::android::cache_dir()
+        .unwrap_or_else(|| private.clone())
+        .join("transfers");
+    // A failure here surfaces later as an honest staging or download error.
+    let _ = std::fs::create_dir_all(&cache);
+    let owner = Arc::downgrade(&sink);
+    *ACTIVE.lock().unwrap() = Some(Active { sink, files: None });
+    let dispatch = move |event| {
+        let sink = ACTIVE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|app| std::ptr::addr_eq(Arc::as_ptr(&app.sink), owner.as_ptr()))
+            .map(|app| app.sink.clone());
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    };
+    let file_event = dispatch.clone();
+    let files = Files::new(bridge, move |event| {
+        file_event(match event {
+            FileEvent::DownloadFolder(label) => Event::DownloadFolder(label),
+            FileEvent::Picked { request, file } => Event::AttachmentPicked {
+                request,
+                file: file.map(|file| file.map(UploadSource::Staged)),
+            },
+        });
+    })?;
+    ACTIVE.lock().unwrap().as_mut().unwrap().files = Some(files.clone());
+    let push = Push::new(bridge, move || dispatch(Event::PushChanged)).ok();
+    Ok(Services {
+        store: Some(private.join(HOSTS)),
+        appearance: Some(private.join(crate::appearance::FILE)),
+        exports: Some(Arc::new(files.clone())),
+        system_downloads: files.system_downloads(),
+        clipboard: Some(Arc::new(bridge.clone())),
+        hardware_keyboard: HARDWARE_KEYBOARD.load(Ordering::Relaxed),
+        push: match &push {
+            Some(push) => PushService::Ready(Arc::new(push.clone())),
+            None => PushService::Unavailable("Android UnifiedPush connector unavailable."),
+        },
+        device: Some(Arc::new(Phone { files, push })),
+        ..Services::new(
+            Arc::new(DeviceKeys::new(bridge.vm().clone(), private)),
+            cache,
+        )
+    })
+}
+
+fn run() -> Result<()> {
+    let bridge = BRIDGE.get().context("Android host unavailable")?;
+    let private = rune::android::files_dir().context("Android app files unavailable")?;
+    app::live_app(|sink| services(bridge, private, sink))?
+        // Rune retires the previous app before starting its replacement, but not on reattach.
+        .on_quit(|_, _| retire())
+        .try_run()
+        .map_err(anyhow::Error::msg)
+}
+
+fn start() {
+    retire();
+    if let Err(error) = run() {
+        retire();
+        // Without its services the app could only show invented data; ending is honest.
+        panic!("Bkpr could not start: {error:#}");
+    }
+}
+
+/// `BkprActivity.attach`: use the services of a new Activity.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_bkpr_android_BkprActivity_attach<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    services: JObject<'local>,
+    keyboard: jboolean,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        // `JNI_OnLoad` ran before any native method could be called.
+        let bridge = BRIDGE.get().unwrap();
+        let files = current_files();
+        if let Some(files) = &files {
+            files.detach_picker();
+        }
+        bridge.attach(env, &services)?;
+        hardware_keyboard(keyboard);
+        if let Some(files) = files {
+            files.resume()?;
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
+}
+
+/// `BkprActivity.hardwareKeyboardChanged`.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_bkpr_android_BkprActivity_hardwareKeyboardChanged<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    source: JObject<'local>,
+    present: jboolean,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if BRIDGE.get().unwrap().is_current(env, &source)? {
+            hardware_keyboard(present);
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
+}
+
+/// Library entry called by ART from `System.loadLibrary`.
+///
+/// # Safety
+///
+/// Only ART may call this, with the process-lifetime `JavaVM*` it supplies.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
+    if !vm.is_null() {
+        // SAFETY: ART passes the valid, process-lifetime `JavaVM*`; the wrapper does not own it.
+        let _ = BRIDGE.set(Bridge::new(unsafe { JavaVM::from_raw(vm.cast()) }));
+    }
+    // SAFETY: the same valid `JavaVM*`, forwarded as `rune::android_main!` does.
+    unsafe { rune::__android::jni_on_load(vm, start) }
+}

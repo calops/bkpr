@@ -91,6 +91,16 @@ pub use push::{
 };
 pub use usage::watch_usage;
 
+/// One explicit SSH endpoint, its account and trust material.
+pub struct Endpoint {
+    /// SSH address, account and absolute remote Bkpr executable.
+    pub config: Config,
+    /// Exact Ed25519 host key, verified before any user credential is used.
+    pub pin: HostPin,
+    /// SSH user identity, used only after host verification.
+    pub identity: UserIdentity,
+}
+
 const MAX_METADATA: usize = 8 * 1024 * 1024;
 const MAX_ACK: usize = 64 * 1024;
 const DEFAULT_SSH_PORT: u16 = 22;
