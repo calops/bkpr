@@ -2,18 +2,18 @@
 
 ### Features
 
-* **chat:** run sandboxed PsychoScript widgets in the Linux TUI ([#369](https://github.com/calops/bkpr/issues/369)) ([7839fe4](https://github.com/calops/bkpr/commit/7839fe4e9a82897b4d79c1f21052ffa3b4d909b9)), closes [#354](https://github.com/calops/bkpr/issues/354)
+* **chat:** run sandboxed PsychoScript widgets in the Linux TUI ([#369](https://github.com/calops/bkpr/issues/369)) ([7839fe4](https://github.com/calops/bkpr/commit/7839fe4e9a82897b4d79c1f21052ffa3b4d909b9)), see [#354](https://github.com/calops/bkpr/issues/354)
 * **mobile:** make Rune the official Android app ([#368](https://github.com/calops/bkpr/issues/368)) ([a675bc9](https://github.com/calops/bkpr/commit/a675bc9efe195f6e0ed6015e53596461a53f3fc0)), closes [#363](https://github.com/calops/bkpr/issues/363)
 
 ### Bug Fixes
 
-* **agents:** keep Bkpr instructions under Claude Code's startup limit ([#362](https://github.com/calops/bkpr/issues/362)) ([592752a](https://github.com/calops/bkpr/commit/592752ac59bb4099c4af9b83fd65feb4a310af87)), closes [#357](https://github.com/calops/bkpr/issues/357)
+* **agents:** keep Bkpr instructions under Claude Code's startup limit ([#362](https://github.com/calops/bkpr/issues/362)) ([592752a](https://github.com/calops/bkpr/commit/592752ac59bb4099c4af9b83fd65feb4a310af87)), see [#357](https://github.com/calops/bkpr/issues/357)
 * **install:** treat an empty JSON settings file as missing ([#358](https://github.com/calops/bkpr/issues/358)) ([85afc16](https://github.com/calops/bkpr/commit/85afc16d791ba269929ff84e59ff26d496c2b859))
 * **mobile:** stop terminal input after a refused key ([#376](https://github.com/calops/bkpr/issues/376)) ([67e564b](https://github.com/calops/bkpr/commit/67e564b34e8145a643df0088bacf87b9239cfe10)), closes [#374](https://github.com/calops/bkpr/issues/374)
 
 ### Performance Improvements
 
-* **agents:** split Bkpr's agent guides by topic ([#370](https://github.com/calops/bkpr/issues/370)) ([8eebc5b](https://github.com/calops/bkpr/commit/8eebc5b944d27d0b1a06fd879a51061dc3969bb1)), closes [#357](https://github.com/calops/bkpr/issues/357)
+* **agents:** split Bkpr's agent guides by topic ([#370](https://github.com/calops/bkpr/issues/370)) ([8eebc5b](https://github.com/calops/bkpr/commit/8eebc5b944d27d0b1a06fd879a51061dc3969bb1)), see [#357](https://github.com/calops/bkpr/issues/357)
 
 ## [0.23.0](https://github.com/calops/bkpr/compare/v0.22.0...v0.23.0) (2026-12-25)
 
