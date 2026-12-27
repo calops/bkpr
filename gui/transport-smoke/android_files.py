@@ -165,10 +165,6 @@ def exercise(args, root, owned, proof):
         lab.shell("index the fixture file", "content", "call", "--uri", "content://media", "--method", "scan_volume",
                   "--arg", "external_primary")
         onboard(lab, host)
-        if args.captions_only:
-            choose_download_folder(lab, FOLDER, save="files")
-            lab.shell("restart Bkpr with its saved folder", "am", "force-stop", PACKAGE)
-            lab.launch()
         tap_foreground(lab, SESSION)
         tap_foreground(lab, "Open chat")
 
@@ -204,25 +200,27 @@ def exercise(args, root, owned, proof):
         foreground_control(lab, "Attachments", save="files-posted", text_only=True)
         if args.jump_only or args.row_only:
             check_jump(lab, host, proof, row_only=args.row_only)
-        elif args.captions_only:
-            check_captions(lab, source, proof)
-        if SAVE not in proof["selected_checks"]:
             lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
             host.stop()
             return
 
         lab.shell("restart Bkpr at Home", "am", "force-stop", PACKAGE)
         lab.launch()
+        # Android's picker opens in the folder used last, so choosing this one earlier would hide the files to attach.
         choose_download_folder(lab, FOLDER, save="files")
 
         lab.shell("restart Bkpr with its saved folder", "am", "force-stop", PACKAGE)
         lab.launch()
         tap_foreground(lab, SESSION)
         tap_foreground(lab, "Open chat")
-        tap_foreground(lab, "Attachments")
-        tap_foreground(lab, "Save file", save="files-save")
-        require_saved(lab, source)
-        proof["saved_in_folder"] = FOLDER
+        if args.captions_only:
+            foreground_control(lab, "Attachments", text_only=True)
+            check_captions(lab, source, proof)
+        else:
+            tap_foreground(lab, "Attachments")
+            tap_foreground(lab, "Save file", save="files-save")
+            require_saved(lab, source)
+            proof["saved_in_folder"] = FOLDER
         lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
         host.stop()
     finally:
