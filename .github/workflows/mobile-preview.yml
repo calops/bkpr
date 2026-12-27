@@ -68,9 +68,9 @@ jobs:
       - name: Build offline and verify
         run: |
           options=("$ABI" "$PROFILE" official ci)
-          nix develop .#mobile-widget-host -c bash experiments/psychoscript-widget/android/build.sh "$ABI" "$PROFILE"
-          nix develop .#mobile-rune -c gui/rune/build-apk.sh "${options[@]}"
-          nix develop .#mobile-rune -c gui/rune/smoke/verify-apk.sh "$BUILT" "${options[@]}"
+          nix develop --offline .#mobile-widget-host -c bash experiments/psychoscript-widget/android/build.sh "$ABI" "$PROFILE"
+          nix develop --offline .#mobile-rune -c gui/rune/build-apk.sh "${options[@]}"
+          nix develop --offline .#mobile-rune -c gui/rune/smoke/verify-apk.sh "$BUILT" "${options[@]}"
       - name: Record the unsigned release
         if: inputs.unsigned-release
         run: |
