@@ -182,6 +182,21 @@ fn a_failed_encoder_ends_a_widget_at_rest_and_frees_its_place() {
 }
 
 #[test]
+fn a_client_without_a_descriptor_to_wait_for_is_called() {
+    for (host, drawn) in [(STILL, true), ("exit", false)] {
+        let (called, calls) = mpsc::channel();
+        let still = move |_: &CancellationToken| Ok(script(host, None));
+        let woken = move || called.send(()).unwrap();
+        let mut widget = Worker::start_waking(limits(), Whole::default(), still, woken).unwrap();
+        show(&widget, true);
+        calls.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Called only once there is something to take.
+        let ready = widget.take(|_| false).unwrap();
+        assert_eq!(ready.is_ok(), drawn, "{host}");
+    }
+}
+
+#[test]
 fn a_widget_dropped_at_rest_frees_its_place() {
     let limits = limits();
     let still = |_: &CancellationToken| Ok(script(STILL, None));

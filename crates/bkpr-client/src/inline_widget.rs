@@ -15,19 +15,18 @@ use bkpr_tui_framework::{
     pixel_view::{Fit, PixelUpdate, TileDamage, View},
     safe_text,
 };
+#[cfg(test)]
+use bkpr_widget_client::Programs;
 use bkpr_widget_client::{
-    Encoded, Encoder, Input, Limits, MAX_SOURCE_BYTES, OUTSIDE, PixelBudget, Presentation, Program,
-    SCALES, Script, Surface, Update, Worker, runnable, source, trusted,
+    Encoded, Encoder, Input, Limits, MAX_SOURCE_BYTES, OUTSIDE, PixelBudget, Presentation, SCALES,
+    Surface, Update, Worker, encode_colors, runnable, source,
 };
-use std::{
-    ffi::OsStr,
-    os::{fd::RawFd, unix::fs::DirBuilderExt},
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{os::fd::RawFd, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
-pub(super) use bkpr_widget_client::is_widget;
+pub(super) use bkpr_widget_client::{Support, is_widget};
 
 use super::{App, Background};
 use crate::{
@@ -60,11 +59,6 @@ const MAX_COLUMNS: u16 = 72;
 /// Updates with at least this many bytes of pixels wait until the terminal has processed
 /// the one before. Smaller ones don't, as a slow connection takes long to answer.
 const LARGE_UPDATE: usize = 1 << 20;
-/// The program that runs scripts, and the variable that names another one. It is installed
-/// next to `bkpr`. Without it, widgets can't run.
-const HOST: (&str, &str) = ("bkpr-widget-host", "BKPR_WIDGET_HOST");
-/// The same for the program that draws on the GPU. Without it, the CPU draws everything.
-const GPU: (&str, &str) = ("bkpr-widget-gpu", "BKPR_WIDGET_GPU");
 const PIXELS: PixelBudget = PixelBudget {
     cpu: 400 << 20,
     gpu: 1200 << 20,
@@ -185,112 +179,25 @@ pub(super) fn has_room(height: u16) -> bool {
     height > MIN_ROWS
 }
 
-/// Find a program next to this one, or where its variable says.
-fn program((name, variable): (&str, &str)) -> Option<PathBuf> {
-    let path = match std::env::var_os(variable) {
-        Some(path) => path.into(),
-        None => std::env::current_exe()
-            .ok()?
-            .canonicalize()
-            .ok()?
-            .with_file_name(name),
-    };
-    path.is_file().then_some(path)
-}
-
 /// The client's job that looks for the programs.
 pub(super) const PROBE: &str = "widgets:probe";
 /// A session's job that tells its daemon whether this client shows widgets.
 pub(super) const REPORT: &str = "widgets:report";
 
-/// The widget programs that can run on this computer. Each start checks them again.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Programs {
-    host: PathBuf,
-    /// Draws on the GPU, if one is set up.
-    gpu: Option<PathBuf>,
+/// Whether this client can show widgets now, which also takes a terminal with confirmed graphics.
+fn available(support: &Support, graphics: bool) -> bool {
+    graphics && matches!(support, Support::Ready(_))
 }
 
-/// What this client knows about its widget programs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum Support {
-    /// Nobody has looked yet.
-    #[default]
-    Unknown,
-    /// An explicit setting disabled widgets.
-    Off,
-    /// Something needed is missing.
-    Missing,
-    Ready(Arc<Programs>),
-}
-
-impl Support {
-    fn available(&self, graphics: bool) -> bool {
-        graphics && matches!(self, Self::Ready(_))
-    }
-}
-
-fn probe_support(
-    linux: bool,
-    value: Option<&OsStr>,
-    programs: impl FnOnce() -> Option<Programs>,
-) -> Support {
-    if !linux {
-        return Support::Missing;
-    }
-    if value.is_some_and(|value| value != "1") {
-        return Support::Off;
-    }
-    match programs() {
-        Some(programs) => Support::Ready(Arc::new(programs)),
-        None => Support::Missing,
-    }
-}
-
-/// Look for a host program that `trusted` accepts and a kernel with the filter it locks
-/// itself into. It opens files, so keep it off the interface's thread.
+/// Look for the widget programs. It opens files, so keep it off the interface's thread.
 pub(super) fn probe() -> Support {
-    probe_support(
-        cfg!(target_os = "linux"),
-        std::env::var_os("BKPR_WIDGETS").as_deref(),
-        || {
-            let find = |name| program(name).filter(|path| trusted(path).is_ok());
-            let host = find(HOST).filter(|_| kernel_filters())?;
-            Some(Programs {
-                host,
-                gpu: find(GPU),
-            })
-        },
-    )
+    bkpr_widget_client::probe(cache_root().map(|path| path.join("widget-gpu")))
 }
 
 /// As if `probe` had found only this host.
 #[cfg(test)]
 pub(super) fn ready(host: impl Into<PathBuf>) -> Support {
-    Support::Ready(Arc::new(Programs {
-        host: host.into(),
-        gpu: None,
-    }))
-}
-
-#[cfg(target_os = "linux")]
-fn kernel_filters() -> bool {
-    let kill = libc::SECCOMP_RET_KILL_PROCESS;
-    // SAFETY: the first call only reads `kill`, and the second closes an empty range.
-    unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            libc::SECCOMP_GET_ACTION_AVAIL,
-            0,
-            &raw const kill,
-        ) == 0
-            && libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0) == 0
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn kernel_filters() -> bool {
-    false
+    Support::Ready(Arc::new(Programs::new(host.into(), None, None)))
 }
 
 impl App {
@@ -301,7 +208,7 @@ impl App {
     /// don't hear of widgets, which still run.
     pub(super) fn offer_widgets(&mut self, graphics: bool, support: &Support) {
         self.chat.offer_widgets(support);
-        let widgets = support.available(graphics);
+        let widgets = available(support, graphics);
         if widgets == self.widgets_reported || self.jobs.is_full() || self.jobs.contains(REPORT) {
             return;
         }
@@ -318,22 +225,6 @@ impl App {
             self.widgets_reported = widgets;
         }
     }
-}
-
-/// The program that draws on the GPU, with a private directory for its driver's cache.
-fn gpu_program(path: &Path) -> Result<Program> {
-    let mut program = trusted(path)?;
-    if let Some(cache) = cache_root().map(|path| path.join("widget-gpu")) {
-        let made = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&cache);
-        // It only starts slower without one.
-        if made.is_ok() {
-            program.arg(cache);
-        }
-    }
-    Ok(program)
 }
 
 /// One reference to a widget: the post and the position among its image references.
@@ -404,14 +295,7 @@ pub(super) struct InlineWidgets {
 }
 
 fn encode_theme(theme: &Theme) -> Option<Arc<str>> {
-    use std::fmt::Write as _;
-
-    let colors = widget_colors(theme)?;
-    let mut encoded = String::with_capacity(colors.len() * 6);
-    for [r, g, b] in colors {
-        write!(encoded, "{r:02x}{g:02x}{b:02x}").expect("writing to a String");
-    }
-    Some(encoded.into())
+    widget_colors(theme).map(encode_colors)
 }
 
 impl InlineWidgets {
@@ -482,17 +366,7 @@ impl InlineWidgets {
         };
         let (channel, file) = (channel.clone(), file.clone());
         let prepare = move |cancel: &CancellationToken| {
-            // First, so nothing is downloaded for a host that can't run it.
-            let host = trusted(&programs.host)?;
-            Ok(Script {
-                source: fetch(TransferClient::User(&endpoint), &channel, &file, cancel)?,
-                host,
-                // Optional: without it, the CPU draws.
-                gpu: programs
-                    .gpu
-                    .as_deref()
-                    .and_then(|path| gpu_program(path).ok()),
-            })
+            programs.script(|| fetch(TransferClient::User(&endpoint), &channel, &file, cancel))
         };
         let (worker, failure) = match Worker::start(&LIMITS, Tiler::default(), prepare) {
             Ok(worker) => (Some(worker), None),
@@ -542,7 +416,7 @@ impl InlineWidgets {
         limit: u16,
     ) -> bool {
         self.running(key)
-            || self.support.available(graphics)
+            || available(&self.support, graphics)
                 && limit >= MIN_ROWS
                 && runnable(file)
                 && self.has_room()
@@ -1089,39 +963,6 @@ mod tests {
         os::unix::net::UnixStream,
         time::{Duration, Instant},
     };
-
-    #[test]
-    fn widget_defaults_and_overrides_respect_platform_and_support() {
-        use std::os::unix::ffi::OsStrExt;
-
-        for (value, enabled) in [
-            (None, true),
-            (Some(b"1".as_slice()), true),
-            (Some(b"0".as_slice()), false),
-            (Some(b"".as_slice()), false),
-            (Some(b"true".as_slice()), false),
-            (Some(b"01".as_slice()), false),
-            (Some(b"1 ".as_slice()), false),
-            (Some(b"1\xff".as_slice()), false),
-        ] {
-            let value = value.map(OsStr::from_bytes);
-            let skip = || panic!("disabled widgets shouldn't probe programs");
-            assert_eq!(probe_support(false, value, skip), Support::Missing);
-
-            if enabled {
-                let found = || {
-                    Some(Programs {
-                        host: "/widget-host".into(),
-                        gpu: None,
-                    })
-                };
-                assert!(probe_support(true, value, found).available(true));
-                assert_eq!(probe_support(true, value, || None), Support::Missing);
-            } else {
-                assert_eq!(probe_support(true, value, skip), Support::Off);
-            }
-        }
-    }
 
     #[test]
     fn widget_fetch_accepts_only_the_verified_posted_file() {

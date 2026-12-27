@@ -205,10 +205,34 @@ pub struct Presentation<'a> {
     pub visible: bool,
     /// Visible widgets, this one included, that share the pixel budget. Zero counts as one.
     pub sharing: u32,
-    /// Theme colors as the host reads them: six hexadecimal digits for each of `NAMES` in
-    /// `experiments/psychoscript-widget/src/wire.rs`, in that order and with nothing between
-    /// them. `None` keeps the ones it has.
+    /// Theme colors from `encode_colors`. `None` keeps the ones it has.
     pub colors: Option<&'a Arc<str>>,
+}
+
+/// Theme colors as the host reads them: background, card, text, secondary text, separator,
+/// hover, press, accent, success, warning, error, second accent and info.
+pub fn encode_colors(colors: [[u8; 3]; 13]) -> Arc<str> {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(colors.len() * 6);
+    for [r, g, b] in colors {
+        write!(encoded, "{r:02x}{g:02x}{b:02x}").expect("writing to a String");
+    }
+    encoded.into()
+}
+
+/// Tells the client that `take` may have something.
+struct Ready<'a> {
+    stream: &'a UnixStream,
+    woken: &'a (dyn Fn() + Sync),
+}
+
+impl Ready<'_> {
+    fn tell(&self) {
+        let mut stream = self.stream;
+        let _ = stream.write_all(&[1]);
+        (self.woken)();
+    }
 }
 
 struct Shared<T> {
@@ -325,6 +349,18 @@ impl<T: Send + 'static> Worker<T> {
         encoder: impl Encoder<Output = T>,
         prepare: impl FnOnce(&CancellationToken) -> Result<Script> + Send + 'static,
     ) -> Result<Self> {
+        Self::start_waking(limits, encoder, prepare, || {})
+    }
+
+    /// `start` for a client that can't wait for `wake_fd`: `woken` is also called each time
+    /// `take` may have something. It runs on the widget's threads, so it must not block. The
+    /// widget may be gone by the time the client acts on it.
+    pub fn start_waking(
+        limits: &'static Limits,
+        encoder: impl Encoder<Output = T>,
+        prepare: impl FnOnce(&CancellationToken) -> Result<Script> + Send + 'static,
+        woken: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self> {
         let (wake, notify) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
@@ -337,19 +373,16 @@ impl<T: Send + 'static> Worker<T> {
             .spawn(move || {
                 let place = futures::executor::block_on(admitted(&limits.running, &canceled));
                 let Some(permit) = place else { return };
+                let ready = Ready {
+                    stream: &notify,
+                    woken: &woken,
+                };
                 let result = prepare(&canceled).and_then(|script| {
-                    run(
-                        script,
-                        permit,
-                        encoder,
-                        (limits, &canceled),
-                        &state,
-                        &notify,
-                    )
+                    run(script, permit, encoder, (limits, &canceled), &state, &ready)
                 });
                 if let Err(error) = result {
                     state.0.lock().unwrap().ready = Some(Err(error));
-                    let _ = (&notify).write_all(&[1]);
+                    ready.tell();
                 }
             })?;
         Ok(Self {
@@ -444,7 +477,7 @@ fn encode<E: Encoder>(
     pictures: mpsc::Receiver<Picture>,
     emptied: mpsc::Sender<Picture>,
     (lock, changed): &(Mutex<Shared<E::Output>>, Condvar),
-    mut notify: &UnixStream,
+    ready: &Ready<'_>,
 ) -> Result<()> {
     let mut target: Option<(u32, Vec<u8>)> = None;
     let mut publish_at = Instant::now();
@@ -499,7 +532,7 @@ fn encode<E: Encoder>(
         publish_at = Instant::now() + share(bytes as u64, shared.sharing, budget);
         shared.ready = Some(Ok(Update { revision, output }));
         drop(shared);
-        let _ = notify.write_all(&[1]);
+        ready.tell();
     }
     Ok(())
 }
@@ -510,7 +543,7 @@ fn run<E: Encoder>(
     mut encoder: E,
     limits: (&Limits, &CancellationToken),
     state: &(Mutex<Shared<E::Output>>, Condvar),
-    notify: &UnixStream,
+    ready: &Ready<'_>,
 ) -> Result<()> {
     // When one thread ends, the other may be waiting for it, for a change or for its turn to
     // draw. This also runs during a panic, so it must not panic itself.
@@ -529,10 +562,10 @@ fn run<E: Encoder>(
             .name("inline-encoder".into())
             .spawn_scoped(scope, move || {
                 let _stop = OnDrop(stop);
-                encode(&mut encoder, budget, pictures, emptied, state, notify)
+                encode(&mut encoder, budget, pictures, emptied, state, ready)
             })?;
         // Ends the encoder by dropping its channel.
-        let result = produce(script, permit, limits, (send, reuse), state, notify);
+        let result = produce(script, permit, limits, (send, reuse), state, ready.stream);
         if result.is_err() {
             // A failed producer has no more deltas to preserve behind a terminal fence.
             stop();
