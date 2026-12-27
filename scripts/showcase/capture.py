@@ -183,6 +183,13 @@ def graphics_readiness(output: bytes, device_input: bytes) -> dict | None:
             "complete_synchronized_frame": True}
 
 
+def registry_entry(entries: list[dict], identifier: str) -> dict:
+    entry = next((entry for entry in entries if entry["id"] == identifier), None)
+    if entry is None:
+        raise RuntimeError(f"Native registry no longer contains {identifier}")
+    return entry
+
+
 def native_request(pair: Path, env: dict[str, str], endpoint: Path, family: int, op: str, **fields):
     result = subprocess.run([str(pair / "bkpr"), "request", "--socket", str(endpoint),
                              json.dumps({"version": family, "op": op, **fields})],
@@ -283,6 +290,19 @@ class Session:
 
     def registry(self):
         return self.request("inspect")["registry"]
+
+    def workspace(self, workspace_id: str) -> dict:
+        return registry_entry(self.registry()["workspaces"], workspace_id)
+
+    def create_workspace(self, name: str, initial: dict, window_name: str) -> tuple[str, str, str]:
+        created = self.request("workspace_create", name=name, initial=initial)
+        workspace_id, window_id, pane_id = (created[key] for key in ("workspace_id", "window_id", "pane_id"))
+        # The workspace can already contain an automatically provisioned Chat window.
+        workspace = registry_entry(created["registry"]["workspaces"], workspace_id)
+        window = registry_entry(workspace["windows"], window_id)
+        self.request("window_rename", workspace_id=workspace_id, window_id=window_id,
+                     expected_revision=window["revision"], name=window_name)
+        return workspace_id, window_id, pane_id
 
     def wait(self, predicate, label: str, timeout: float = 90):
         deadline = time.monotonic() + timeout
@@ -604,25 +624,15 @@ def capture_inside(args) -> None:
             session.start()
         shell = [tools["bash"], "--noprofile", "--norc", "-c",
                  "git --no-pager diff --color=always -- src/index.rs; printf '\\nUnicode fixture: tests/unicode.txt\\n'; cat tests/unicode.txt; exec bash --noprofile --norc -i"]
-        local.request("workspace_create", name="search-index", initial=spawn_spec(
-            shell, repo, env, "Repository · working tree"))
-        workspace = local.registry()["workspaces"][0]
-        window = workspace["windows"][0]
-        local.request("window_rename", workspace_id=workspace["id"], window_id=window["id"], expected_revision=window["revision"], name="Agents")
-        window = local.registry()["workspaces"][0]["windows"][0]
-        shell_pane = local.registry()["panes"][0]["id"]
-        workspace = local.registry()["workspaces"][0]
-        local.request("window_create", workspace_id=workspace["id"], expected_revision=workspace["revision"],
+        workspace_id, agents_window_id, shell_pane_id = local.create_workspace(
+            "search-index", spawn_spec(shell, repo, env, "Repository · working tree"), "Agents")
+        local.request("window_create", workspace_id=workspace_id, expected_revision=local.workspace(workspace_id)["revision"],
                       name="Repository", spec=spawn_spec(shell, repo, env, "Git · patch review"))
-        remote.request("workspace_create", name="build-tools", initial=spawn_spec(
+        remote.create_workspace("build-tools", spawn_spec(
             [tools["bash"], "--noprofile", "--norc", "-c", "uname -sr; git status --short; exec bash --noprofile --norc -i"],
-            remote_repo, remote_env, "SSH · build host"))
-        remote_workspace = remote.registry()["workspaces"][0]
-        remote_window = remote_workspace["windows"][0]
-        remote.request("window_rename", workspace_id=remote_workspace["id"], window_id=remote_window["id"], expected_revision=remote_window["revision"], name="Build host")
+            remote_repo, remote_env, "SSH · build host"), "Build host")
         ssh_config, remote_bin, ssh_facts = start_ssh(owned, tools, root, remote_env, pair)
-        workspace = local.registry()["workspaces"][0]
-        local.request("window_create", workspace_id=workspace["id"], expected_revision=workspace["revision"],
+        local.request("window_create", workspace_id=workspace_id, expected_revision=local.workspace(workspace_id)["revision"],
                       name="Codex", spec=spawn_spec(
                           [pair / "bkpr", "run", "codex", *launch_arguments("codex")], repo, env, "Codex · patch review"))
         inspect_remote = owned.command([pair / "bkpr", "remote", "inspect", "--remote", "forgebox", "--session", REMOTE_SESSION,
@@ -717,9 +727,10 @@ The Unicode review handoff is assigned to Claude and Pi.""")
         manifest["codex_ready_surface"] = retain_surface("native-codex-ready", codex_content)
         select_pane("Repository · working tree", lambda text: "Unicode fixture: tests/unicode.txt" in text)
 
-        workspace = local.registry()["workspaces"][0]
-        window = next(item for item in workspace["windows"] if item["name"] == "Agents")
-        local.request("pane_spawn", workspace_id=workspace["id"], window_id=window["id"], expected_revision=window["revision"],
+        window = registry_entry(local.workspace(workspace_id)["windows"], agents_window_id)
+        if window["layout"] != {"kind": "leaf", "pane_id": shell_pane_id}:
+            raise RuntimeError("The Agents window does not contain the fixture repository shell")
+        local.request("pane_spawn", workspace_id=workspace_id, window_id=agents_window_id, expected_revision=window["revision"],
                       panes=[{"reference": "claude", "spec": spawn_spec(
                                   [tools["env"], f"HTTPS_PROXY={preflight.url}", "NO_PROXY=127.0.0.1,localhost",
                                    f"NODE_EXTRA_CA_CERTS={ca}", pair / "bkpr", "run", "claude", *launch_arguments("claude")],
@@ -730,7 +741,7 @@ The Unicode review handoff is assigned to Claude and Pi.""")
                               "first": {"kind": "split", "axis": "horizontal", "ratio": 500,
                                         "first": {"kind": "new", "reference": "claude"},
                                         "second": {"kind": "new", "reference": "pi"}},
-                              "second": {"kind": "existing", "pane_id": shell_pane}})
+                              "second": {"kind": "existing", "pane_id": shell_pane_id}})
 
         visual_phrases = ("Choose the text style", "Choose the theme")
         consent_phrases = ("Do you want to use this API key", "Is this a project you created",
@@ -875,7 +886,7 @@ The Unicode review handoff is assigned to Claude and Pi.""")
                     if (harness.get("kind") != "claude" or managed.get("error")
                             or managed.get("launch_id") != expected_claude["launch_id"]
                             or managed.get("conversation") != expected_claude["conversation"]
-                            or pane.get("workspace_id") != workspace["id"] or pane.get("window_id") != window["id"]
+                            or pane.get("workspace_id") != workspace_id or pane.get("window_id") != agents_window_id
                             or Path(harness["cwd"]).resolve() != repo.resolve()
                             or any(verified["process"][key] != initial["process"][key] for key in ("pid", "birth"))):
                         raise RuntimeError("Native MCP approval identity or fixture conversation changed")

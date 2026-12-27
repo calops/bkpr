@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from capture import FIXTURE_BROKER_TOOLS, broker_conversation, client_command, field, ensure_success, graphics_readiness, is_fixture_broker_dialog, is_fixture_key_prompt, is_fixture_project_prompt, is_security_notice, managed_bindings, Host, Session
 from capture import has_launch_card
@@ -49,6 +50,39 @@ class BrokerScenario:
 
 
 class CaptureTests(unittest.TestCase):
+    def test_workspace_renames_the_spawned_terminal_window_not_the_first_window(self):
+        chat = {"id": "chat-window", "name": "Chat", "revision": 1,
+                "layout": {"kind": "chat", "pane_id": "chat"}}
+        shell = {"id": "terminal-window", "name": "Shell", "revision": 2,
+                 "layout": {"kind": "leaf", "pane_id": "repository-shell"}}
+        created = {"workspace_id": "showcase", "window_id": shell["id"], "pane_id": "repository-shell",
+                   "registry": {"workspaces": [
+                       {"id": "other", "windows": [{"id": "other-window"}]},
+                       {"id": "showcase", "windows": [chat, shell]},
+                   ], "panes": [{"id": "other-pane"}, {"id": "repository-shell"}]}}
+
+        def request(op, **fields):
+            if op == "workspace_create":
+                return created
+            self.assertEqual(op, "window_rename")
+            workspace = next(entry for entry in created["registry"]["workspaces"]
+                             if entry["id"] == fields["workspace_id"])
+            window = next(entry for entry in workspace["windows"] if entry["id"] == fields["window_id"])
+            self.assertEqual(fields["expected_revision"], window["revision"])
+            window["name"] = fields["name"]
+            return {"registry": created["registry"]}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = private_environment(root, {"PATH": "/bin"})
+            session = Session("workbench", Host("local", env, root / "pair", None, root), root)
+            with patch.object(session, "request", side_effect=request):
+                _, window_id, pane_id = session.create_workspace("search-index", {"argv": ["bash"]}, "Agents")
+
+        self.assertEqual(chat["name"], "Chat")
+        self.assertEqual(shell["name"], "Agents")
+        self.assertEqual((window_id, pane_id), (shell["id"], shell["layout"]["pane_id"]))
+
     def test_hover_card_must_identify_the_requested_launch(self):
         screen = "Claude and Codex\nLaunch ID: claude-id   Copy\nWorktree changes"
         self.assertFalse(has_launch_card(screen, "codex-id"))
