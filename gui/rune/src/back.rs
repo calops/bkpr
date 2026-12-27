@@ -313,7 +313,7 @@ impl AppState {
         started.is_some_and(|at| self.shown_since().is_some_and(|since| at > since))
     }
 
-    /// `rt` has just handed a frame to the screen.
+    /// Note what the frame `rt` just handed to the screen shows for the first time.
     pub(crate) fn drew(&self, rt: &Runtime<Self>) {
         if self.model.foreground
             && self.asks()

@@ -316,8 +316,9 @@ fn decision_key(surface: &str) -> String {
     format!("{surface}-decision")
 }
 
-/// Top and bottom of the window's part where `e` can be read. The paper over the system bars covers
-/// only what scrolls beside it: bars of an underlying or leaving page say nothing about `e`.
+/// Top and bottom of the window's part where `e` can be read. Dialogs lie
+/// further from the system bars than their paper reaches, so it covers only what scrolls beside it
+/// in [`crate::ui::under_bars`]: bars of an underlying or leaving page say nothing about `e`.
 pub(crate) fn clear_of_bars(elements: &[ElementInfo], e: &ElementInfo) -> [f32; 2] {
     let [mut top, mut bottom] = [f32::MIN, f32::MAX];
     for fade in elements {

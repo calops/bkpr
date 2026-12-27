@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Window;
 import android.widget.Toast;
 
@@ -22,6 +24,8 @@ final class ActivityBridge {
     private final java.util.List<Runnable> notificationPermissionCallbacks = new java.util.ArrayList<>();
     private final AttachmentDownloads downloads;
     private final AttachmentPicker attachments;
+    /** Over the status bar and the navigation bar, once the app has a page to match. */
+    private BarPaper[] bars;
 
     ActivityBridge(Activity activity) {
         this.activity = activity;
@@ -35,6 +39,22 @@ final class ActivityBridge {
             window.setStatusBarContrastEnforced(false);
             window.setNavigationBarContrastEnforced(false);
         }
+    }
+
+    /** Paper over the status bar and the navigation bar, each as {@link BarPaper#show} takes it. */
+    private void paperBars(int status, int statusHeight, int statusColor,
+            int navigation, int navigationHeight, int navigationColor) {
+        // Posted, as the app also calls this before the Activity has its content.
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (activity.isDestroyed()) {
+                return;
+            }
+            if (bars == null) {
+                bars = new BarPaper[] {BarPaper.over(activity, false), BarPaper.over(activity, true)};
+            }
+            bars[0].show(status, statusHeight, statusColor);
+            bars[1].show(navigation, navigationHeight, navigationColor);
+        });
     }
 
     void setResumed(boolean value) {

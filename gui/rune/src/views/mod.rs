@@ -136,7 +136,7 @@ pub(crate) fn scene(
             s.scrolled(place, key, at, tx);
         })
     };
-    page_scroll(key, COLUMN, column, insets.bars, p.backdrop, p, follow)
+    page_scroll(key, COLUMN, column, insets.bars, p, follow)
 }
 
 /// The page's back button, drawn over its content at the start of a centred column at most

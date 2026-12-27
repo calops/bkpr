@@ -1,6 +1,7 @@
 use jni::{
-    Env,
+    Env, JValue,
     errors::{Error, Result},
+    jni_sig, jni_str,
     objects::JObject,
     refs::Global,
     vm::JavaVM,
@@ -64,6 +65,22 @@ impl Bridge {
     /// The process's Java VM.
     pub fn vm(&self) -> &JavaVM {
         &self.0.vm
+    }
+
+    /// Lay paper over the status bar and the navigation bar, each a bar's height in pixels, or 0
+    /// for none, the paper's own height and an ARGB colour. This only posts to the main thread, so
+    /// the UI thread may call it too.
+    pub fn paper_bars(&self, papers: [[i32; 3]; 2]) -> Result<()> {
+        self.with(|env, bridge| {
+            let papers: Vec<_> = papers.into_iter().flatten().map(JValue::Int).collect();
+            env.call_method(
+                bridge,
+                jni_str!("paperBars"),
+                jni_sig!("(IIIIII)V"),
+                &papers,
+            )?
+            .v()
+        })
     }
 
     pub(crate) fn with<T>(

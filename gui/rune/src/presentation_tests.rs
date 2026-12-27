@@ -15,6 +15,7 @@ use crate::ui::BAR_FADES;
 use crate::views::chat::jump_offer;
 use crate::views::modals;
 use crate::views::scenes::SCENES;
+use crate::worker::{BarPaper, Device};
 use crate::{motion, theme};
 use bkpr_foreground_transport::{
     ChannelUpdate, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
@@ -38,7 +39,7 @@ use rune_core::input_scope::time as input_time;
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[path = "chat_page_tests.rs"]
@@ -68,7 +69,7 @@ impl Stepper {
         self.drew.set(false);
         let stepped = step(&mut self.app)?;
         if self.drew.get() {
-            self.app.state().drew(self.app.runtime());
+            self.app.state().frame_drawn(self.app.runtime());
         }
         Ok(stepped)
     }
@@ -490,11 +491,18 @@ fn glass_tunables_reach_every_glass_surface() {
         .collect();
     assert!(blurred.len() >= 4, "chat glass surfaces: {}", blurred.len());
     let tinted = 0.68 * 0.6;
+    let wash = theme::Palette::new(true).pill_tint.a;
     for element in blurred {
         assert_eq!(element.backdrop_blur, 14.5, "{}", element.path);
-        let face = tint_of(&elements, face_of(&elements, element));
+        let surface = face_of(&elements, element);
+        let face = tint_of(&elements, surface);
+        // The channel bar has a wash in its face too.
+        let expected = match surface.key.as_deref() {
+            Some("channel-rail") => 1.0 - (1.0 - tinted) * (1.0 - wash),
+            _ => tinted,
+        };
         assert!(
-            (face.fill.a - tinted).abs() < 0.01,
+            (face.fill.a - expected).abs() < 0.01,
             "{} tint {}",
             face.path,
             face.fill.a
@@ -3064,7 +3072,8 @@ fn a_question_under_a_system_bar_is_not_shown() {
     assert!(shown > 0 && covered > 0, "{shown} shown, {covered} covered");
 }
 
-/// A dialog lies over the system bars of the page below it and of one that is leaving.
+/// A dialog keeps clear of the system bars, whatever scrolls under them on the page below it or on
+/// one that is leaving.
 #[test]
 fn the_bars_of_other_pages_hide_no_question() {
     let mut stepper = framed_scene("home", true);
@@ -4297,6 +4306,173 @@ fn pages_scroll_under_the_system_bars() {
     }
 }
 
+/// The red, green and blue of a colour for the device.
+fn levels(color: u32) -> [u8; 3] {
+    let [_, r, g, b] = color.to_be_bytes();
+    [r, g, b]
+}
+
+/// The device's paper lies over exactly the bars that a page scrolls under, in the page's colour,
+/// and goes with the keyboard.
+#[test]
+fn the_device_papers_the_bars_a_page_scrolls_under() {
+    for (name, dark) in [
+        ("home", false),
+        ("manage", false),
+        ("settings", true),
+        ("workspaces", false),
+        ("new-workspace", true),
+        ("profile", false),
+        ("chat", false),
+        ("chat", true),
+        ("pane", false),
+    ] {
+        let mut stepper = scene(name, PHONE, dark, glass(true));
+        (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+        for keyboard in [0.0, 300.0] {
+            stepper.runtime_mut().set_keyboard_inset(keyboard);
+            stepper.step_frames(60).expect("keyboard");
+            let elements = elements(&stepper);
+            let page = keyed(&elements, "root").fill.premul_srgb(1.0);
+            let page = [0, 1, 2].map(|part| (page[part] * 255.0).round() as u8);
+            let papers = stepper.state().bar_papers.get();
+            for (edge, bar) in [STATUS_BAR, NAVIGATION_BAR].into_iter().enumerate() {
+                let under = (elements.iter())
+                    .any(|e| e.key.as_deref() == Some(BAR_FADES[edge]) && !e.exiting);
+                let (bar, page) = if under {
+                    (bar as u32, page)
+                } else {
+                    (0, [0; 3])
+                };
+                let paper = papers[edge];
+                assert_eq!(
+                    (paper.bar, levels(paper.color)),
+                    (bar, page),
+                    "{name}: {}",
+                    BAR_FADES[edge]
+                );
+            }
+        }
+    }
+}
+
+/// Over a dimmed page the device's paper looks like that page, and over the image viewer there is
+/// none.
+#[test]
+fn the_device_papers_the_bars_as_a_dialog_dims_them() {
+    for (name, on) in [("verify", true), ("verify", false), ("consent", true)] {
+        let mut stepper = scene(name, PHONE, false, glass(on));
+        (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+        stepper.step_frames(60).expect("shown");
+        let frame = stepper.read_rgba_buffer().expect("frame");
+        // Beside the page and above the dialog, where shadows hardly reach.
+        let at = 4 * (PHONE.0 as usize * 150 + 2);
+        for paper in stepper.state().bar_papers.get() {
+            for (paper, page) in levels(paper.color).into_iter().zip(&frame.bytes[at..]) {
+                assert!(
+                    paper.abs_diff(*page) <= 2,
+                    "{name}, glass {on}: {paper}, not {page}"
+                );
+            }
+        }
+    }
+    let mut stepper = zoomed_picture();
+    (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+    stepper.step_frames(2).expect("bars");
+    let papers = stepper.state().bar_papers.get();
+    assert_eq!(papers, [BarPaper::default(); 2], "over the image");
+}
+
+/// A device that notes the paper it is given.
+#[derive(Default)]
+struct Papered(Mutex<Vec<[BarPaper; 2]>>);
+
+impl Device for Papered {
+    fn configure_downloads(&self, _: bool) {}
+    fn open_distributor_listing(&self) {}
+    fn pick_attachment(&self, _: i64) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn cancel_attachment_pick(&self, _: i64) {}
+    fn paper_bars(&self, papers: [BarPaper; 2]) {
+        self.0.lock().unwrap().push(papers);
+    }
+}
+
+/// The device hears of the first paper, even if there is none to lay, and then of changes only.
+#[test]
+fn the_device_gets_paper_only_when_it_changes() {
+    let mut stepper = framed_scene("workspaces", true);
+    let device = Arc::new(Papered::default());
+    let given = device.clone();
+    stepper.update(move |s: &mut AppState, _: &mut Tx| {
+        s.device = Some(given);
+        s.act(|model| model.open_pane("pane-shell"));
+    });
+    stepper.step_frames(60).expect("pane");
+    assert_eq!(*device.0.lock().unwrap(), [[BarPaper::default(); 2]]);
+    stepper.update(|s: &mut AppState, _: &mut Tx| setup("chat")(s));
+    stepper.step_frames(60).expect("chat");
+    let given = device.0.lock().unwrap().clone();
+    assert_eq!(given.len(), 2, "{given:?}");
+    assert_eq!(given[1], stepper.state().bar_papers.get());
+    assert!(given[1].iter().all(|paper| paper.bar > 0));
+    let end = offset(&stepper, "transcript");
+    press_key(&mut stepper, rune::Key::Up);
+    stepper.step_frames(60).expect("scrolled");
+    assert!(offset(&stepper, "transcript") < end);
+    assert_eq!(device.0.lock().unwrap().len(), 2, "scrolling changed it");
+    // A page step is as long as what shows between the bars.
+    let step = stepper.state().chat_viewport;
+    assert!(
+        (step - (PHONE.1 - STATUS_BAR - NAVIGATION_BAR)).abs() < 0.01,
+        "{step}"
+    );
+}
+
+/// Beside a navigation bar at the side, a page keeps to the rest of the window.
+#[test]
+fn a_page_keeps_beside_a_navigation_bar_at_the_side() {
+    for (left, right) in [(0.0, 48.0), (48.0, 0.0)] {
+        let mut stepper = scene("home", PHONE, false, glass(true));
+        (stepper.runtime_mut()).set_safe_area([STATUS_BAR, right, 0.0, left]);
+        stepper.step_frames(30).expect("bars");
+        let [x, _, width, _] = keyed(&elements(&stepper), "home").rect;
+        assert!((x - left).abs() < 0.01 && (x + width - (PHONE.0 - right)).abs() < 0.01);
+    }
+}
+
+/// On a page without a form too, Tab brings each control clear of both bars and their paper.
+#[test]
+fn focus_rests_between_the_system_bars() {
+    const HALF_LINE: f32 = 8.0;
+    let window = (PHONE.0, STATUS_BAR + 300.0 + NAVIGATION_BAR);
+    let mut stepper = scene("settings", window, true, glass(true));
+    (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+    stepper.step_frames(30).expect("bars");
+    let mut inside = 0;
+    for _ in 0..12 {
+        press_key(&mut stepper, rune::Key::Tab);
+        stepper.step_frames(60).expect("focus");
+        let elements = elements(&stepper);
+        let Some(at) = (elements.iter()).find(|e| e.focused && e.path.contains("/settings/"))
+        else {
+            continue;
+        };
+        let [_, y, _, height] = at.rect;
+        let middle = y + height / 2.0;
+        assert!(
+            middle - HALF_LINE >= STATUS_BAR + REACH
+                && middle + HALF_LINE <= window.1 - NAVIGATION_BAR - REACH,
+            "{:?} at {:?}",
+            at.key,
+            at.rect
+        );
+        inside += 1;
+    }
+    assert!(inside > 2, "only {inside} controls");
+}
+
 /// The bars and the keyboard take their room once, and a visit keeps its place through both.
 #[test]
 fn system_bars_and_keyboard_keep_where_a_visit_is_scrolled() {
@@ -4345,7 +4521,8 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
         ("new-workspace", "new-workspace-form"),
         ("profile", "profile"),
     ] {
-        for room in [70.0, 80.0, 110.0, 159.0, 160.0, 200.0] {
+        // The page passes under the bars from 160 points.
+        for (room, reach) in [(70.0, 0.0), (159.0, 0.0), (160.0, REACH)] {
             let window = (PHONE.0, STATUS_BAR + room + KEYBOARD);
             let mut stepper = scene(name, window, true, glass(true));
             let runtime = stepper.runtime_mut();
@@ -4365,7 +4542,7 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
                 // Profile's fixed heading can leave its form less room than a field needs. Then a
                 // line of it shows, or as much as there is room for.
                 let [start, end] = span(&stepper, scroller);
-                let (start, end) = (start.max(STATUS_BAR), end.min(STATUS_BAR + room));
+                let (start, end) = (start.max(STATUS_BAR + reach), end.min(STATUS_BAR + room));
                 let [_, y, _, height] = at.rect;
                 let middle = y + height / 2.0;
                 let clear = if end - start >= height {

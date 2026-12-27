@@ -14,7 +14,7 @@ repo_dir=$(cd -- "$android_dir/../.." && pwd -P)
 # Verified third-party inputs.
 android_cache="$repo_dir/target/gui-android"
 # Host classes; the caller adds its BkprActivity.
-java_sources=("$android_dir"/java/dev/bkpr/android/{ActivityBridge,AttachmentDownloads,AttachmentPicker,AttachmentOpenActivity,ClipboardBridge}.java)
+java_sources=("$android_dir"/java/dev/bkpr/android/{ActivityBridge,AttachmentDownloads,AttachmentPicker,AttachmentOpenActivity,BarPaper,ClipboardBridge}.java)
 java_deps=()
 extra_link=()
 # A stylesheet that recolors the launcher icon: one rule whose selector is a [fill="…"] that

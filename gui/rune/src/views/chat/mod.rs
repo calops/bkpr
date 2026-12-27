@@ -7,7 +7,7 @@ pub mod viewer;
 
 use super::pane::breadcrumb;
 use super::{Bars, Insets};
-use crate::app::AppState;
+use crate::app::{AppState, page_paper};
 use crate::back::BackLayer;
 use crate::chat::{Chat, Scroll, Status};
 use crate::icons;
@@ -19,8 +19,8 @@ use crate::theme::{self, Palette};
 use crate::ui::{
     Blur, CHIPS_GAP, COMPOSER_RADIUS, COMPOSER_RIM, ComposerText, GlassLayer, action_surface,
     announced, back_button, body, caps, composer_action, composer_chips, composer_editor,
-    composer_face, draft_chip, glass, glass_control, glass_tinted, in_view, sans, spinner,
-    under_bars,
+    composer_face, draft_chip, glass, glass_control, glass_tinted, glass_washed, in_view, sans,
+    spinner, under_bars,
 };
 use bkpr_foreground_transport::ChannelEntry;
 use bkpr_mobile_core::chat_images::{Cancellation, Key as ImageKey};
@@ -154,7 +154,7 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets) -> El {
         .child(under_bars(
             transcript(s, chat, p, insets),
             insets.bars,
-            p.card_face,
+            page_paper(Page::Chat, p),
         ))
         .children(plates)
         .children(faces.next());
@@ -536,17 +536,10 @@ fn rail(chat: &Chat, width: f32, p: &Palette) -> El {
     let menu = choices.len() > TABS || page_action(chat).is_some();
     let slots = slots(width - 2.0 * RAIL_PADDING, tabs, menu);
     let height = theme::BACK_SIZE - 2.0 * RAIL_PADDING;
-    let mut rail = glass_tinted(theme::BACK_SIZE, p.card_face, p, Blur::Plate)
+    let mut rail = glass_washed(theme::BACK_SIZE, p.card_face, p.pill_tint, p, Blur::Plate)
         .role("tablist")
         .label("Channels")
-        .padding(RAIL_PADDING)
-        .child(
-            rune::el()
-                .key("rail-tint")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(theme::BACK_SIZE / 2.0)
-                .fill(p.pill_tint),
-        );
+        .padding(RAIL_PADDING);
     if let Some(&(x, width)) = selected.and_then(|index| slots.get(index.min(TABS))) {
         // The final slot doubles as the selected indicator for overflow channels.
         rail = rail.child(

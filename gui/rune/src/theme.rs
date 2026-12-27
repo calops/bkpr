@@ -284,7 +284,8 @@ pub const CURVE: Easing = Easing::cubic(
 pub const CURVE_POINTS: [[f32; 2]; 2] = [[0.22, 0.80], [0.18, 1.0]];
 /// 240 ms: controls, presence and reveals inside a page.
 pub const FEEDBACK: Curve = Curve::tween(0.24, CURVE);
-/// 300 ms: pages, dialogs, menus and card reveals.
+/// 300 ms: pages, dialogs, menus and card reveals. `BarPaper.java` changes with them, so keep its
+/// duration and curve the same.
 pub const NAVIGATION: Curve = Curve::tween(NAVIGATION_SECONDS, CURVE);
 /// Length of [`NAVIGATION`].
 pub const NAVIGATION_SECONDS: f32 = 0.30;

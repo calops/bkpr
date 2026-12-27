@@ -13,15 +13,18 @@ use crate::model::{
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
-use crate::ui::COMPOSER_HEIGHT;
+use crate::ui::{COMPOSER_HEIGHT, bar_paper, washed};
 use crate::views::chat::JumpHold;
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::pane::PaneLines;
 use crate::views::usage::UsageCard;
-use crate::worker::{PushService, Services, Sink, Worker, endpoint};
+use crate::worker::{BarPaper, Device, PushService, Services, Sink, Worker, endpoint};
 use crate::{demo, fonts, motion, views};
-use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollPos, ScrollSource, TextEdit, Tx, col};
+use rune::{
+    App, AppSpec, Cx, El, Key, KeyEvent, Runtime, ScrollPos, ScrollSource, TextEdit, Tx, col,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -108,6 +111,11 @@ pub struct AppState {
     toast_since: Option<(Occurrence, f64)>,
     /// The terminal already took focus for the hardware keyboard.
     pane_keys: bool,
+    /// The paper the latest view wants over the system bars, and what the device last got.
+    pub(crate) bar_papers: Cell<[BarPaper; 2]>,
+    papered: Cell<Option<[BarPaper; 2]>>,
+    /// The device that lays it, or `None` where the pages draw it themselves.
+    pub(crate) device: Option<Arc<dyn Device>>,
     /// The command executor.
     pub backend: Backend,
 }
@@ -149,6 +157,9 @@ impl AppState {
             usage_deadline: None,
             toast_since: None,
             pane_keys: false,
+            bar_papers: Cell::default(),
+            papered: Cell::default(),
+            device: None,
             backend,
         }
     }
@@ -408,6 +419,18 @@ impl AppState {
         self.act(|model| model.with_connected_chat(intent));
     }
 
+    /// `rt` has just handed a frame to the screen.
+    pub(crate) fn frame_drawn(&self, rt: &Runtime<Self>) {
+        self.drew(rt);
+        // The paper over the system bars goes with the frame it was made for.
+        let papers = self.bar_papers.get();
+        if let Some(device) = &self.device
+            && self.papered.replace(Some(papers)) != Some(papers)
+        {
+            device.paper_bars(papers);
+        }
+    }
+
     fn presence(&self) -> Presence {
         Presence {
             page: self.model.page,
@@ -491,7 +514,7 @@ fn hooked() -> App<AppState> {
         .on_visibility(visibility)
         .on_focus(focus)
         .on_key_capture(on_key_capture)
-        .on_frame_drawn(|rt| rt.state.drew(rt))
+        .on_frame_drawn(|rt| rt.state.frame_drawn(rt))
 }
 
 /// Expire toasts, move the chat transcript and refresh usage clocks.
@@ -614,8 +637,12 @@ pub fn live_app(
             );
         }
     }
+    let device = services.device.clone();
     let worker = Worker::spawn(services, sink)?;
-    Ok(app.init(move || AppState::started(model, Backend::Live(worker))))
+    Ok(app.init(move || AppState {
+        device,
+        ..AppState::started(model, Backend::Live(worker))
+    }))
 }
 
 /// What a page's scroll position belongs to.
@@ -646,11 +673,22 @@ fn view_page(s: &AppState, page: Page, p: &Palette, insets: views::Insets, scale
 }
 
 /// The colour a page lies on.
-fn page_paper(page: Page, p: &Palette) -> rune::Color {
+pub(crate) fn page_paper(page: Page, p: &Palette) -> rune::Color {
     if page == Page::Chat {
         p.card_face
     } else {
         p.backdrop
+    }
+}
+
+/// The paper a settled `page` needs over the status bar and the navigation bar: its own colour
+/// where it scrolls under them, and none over what it fixes there.
+fn bar_papers(page: Page, p: &Palette) -> [Option<rune::Color>; 2] {
+    let paper = Some(page_paper(page, p));
+    match page {
+        Page::Pane => [None, None],
+        Page::Profile => [None, paper],
+        _ => [paper, paper],
     }
 }
 
@@ -660,13 +698,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let p = Palette::with(cx.system_dark(), s.model.appearance);
     s.gesture.present(cx.is_reduced_motion());
     s.jump_hold.present();
+    let scale = cx.env().scale;
     let insets = views::Insets::new(cx.safe_area(), cx.keyboard_inset(), cx.window_size());
     // Each page is a card over the one it came from: a deeper page grows in
     // over its parent, and Back recedes it to reveal the parent underneath. Deeper pages paint
     // above shallower ones, including while one of them is leaving.
     let back = s.navigated_back;
     let paper = page_paper(s.model.page, &p);
-    let scale = cx.env().scale;
     let page = |page: Page| {
         view_page(s, page, &p, insets, scale)
             .key(format!("page-{page:?}"))
@@ -730,6 +768,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .h_full()
         .fill(paper)
         .child(routes);
+    let mut papers = bar_papers(s.model.page, &p);
+    // The device lays the paper over a dialog's scrim, so it takes the scrim's shade itself.
+    let dim = |papers: [Option<rune::Color>; 2]| {
+        papers.map(|paper| paper.map(|paper| washed(paper, p.scrim())))
+    };
     if let Some(page) = views::modals::new_workspace(s, &p, insets) {
         if let Some(held) = s.travel(BackLayer::NewWorkspace).held() {
             root = root.child(motion::shade(held));
@@ -742,14 +785,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(s.takes_back(details));
     }
     if let Some(modal) = views::modals::modal_view(s, &p, insets) {
+        papers = dim(papers);
         root = root
             .children(modal.scrim)
             .child(s.takes_back(modal.surface));
     }
     if let Some(viewer) = views::chat::viewer::view(s, &p, insets) {
+        papers = [None, None];
         root = root.child(s.takes_back(viewer));
     }
     if let Some(consent) = views::modals::consent(s, &p, insets) {
+        papers = dim(papers);
         root = root
             .children(consent.scrim)
             .child(s.takes_back(consent.surface));
@@ -757,5 +803,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(toast) = views::toast(s, &p, insets) {
         root = root.child(toast);
     }
+    let [status, navigation] = papers;
+    s.bar_papers.set([
+        bar_paper(insets.bars.top, status, scale),
+        bar_paper(insets.bars.bottom, navigation, scale),
+    ]);
     s.takes_back(root)
 }

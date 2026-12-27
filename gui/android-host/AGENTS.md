@@ -8,6 +8,6 @@ JNI side of the Android services in `gui/android/java`, for the Rune app. Everyt
 - `Push` implements `bkpr_mobile_core::push::PushPlatform`. Its `changed` callback runs on an arbitrary thread.
 - `ClipboardPlatform for Bridge` performs one approved request and checks its access again on the UI thread.
 
-Every call can block on JNI or the UI thread, so call from a worker, never while holding a lock the UI thread needs. Class and method names here must match the Java sources; nothing checks them before run time, so a change needs a real emulator run.
+Every call can block on JNI or the UI thread, so call from a worker, never while holding a lock the UI thread needs. `Bridge::paper_bars` only posts, so the UI thread may call it. Class and method names here must match the Java sources; nothing checks them before run time, so a change needs a real emulator run.
 
 An error the user can see goes through `reason`, as `jni` puts the Java stack trace in its message.
