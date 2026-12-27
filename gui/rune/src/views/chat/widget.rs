@@ -146,10 +146,11 @@ pub fn inline(
             let size = fitted(size, room);
             Some((live(s, run, label, size), size))
         }
-        _ => (s.widgets.last(&key)).map(|(pixels, size)| {
+        _ => (s.widgets.last(&key)).map(|(run, pixels, size)| {
             let picture = rune::el().pixels_fit(pixels, SurfaceFit::Fit);
             let size = fitted(size, room);
-            let last = col().key("last").a11y_hidden();
+            // Under another key, the running one would fade out beside it at its whole height.
+            let last = col().key(content_key(run)).a11y_hidden();
             (last.child(sized(picture, size)), size)
         }),
     };
@@ -209,7 +210,9 @@ fn opening(content: Option<(El, [f32; 2])>, open: bool, room: f32, p: &Palette) 
         .shrink_by(0.0)
         .animated_height(height, theme::NAVIGATION)
         .opacity(if open { 1.0 } else { 0.0 })
-        .opacity_motion(theme::NAVIGATION);
+        .opacity_motion(theme::NAVIGATION)
+        // What another run replaces fades out at the size it had.
+        .clip_y();
     if let Some((content, [width, height])) = content {
         let left = CARD_PADDING + (room - width) / 2.0;
         part = part.child(
@@ -224,6 +227,10 @@ fn opening(content: Option<(El, [f32; 2])>, open: bool, room: f32, p: &Palette) 
     (part, height)
 }
 
+fn content_key(run: u64) -> String {
+    format!("content-{run}")
+}
+
 /// What shows of the running widget `run`, whose picture has this `size`. It takes the input, as
 /// only its own corners are the ones on screen while a card opens.
 fn live(s: &AppState, run: u64, label: &str, size: [f32; 2]) -> El {
@@ -231,7 +238,7 @@ fn live(s: &AppState, run: u64, label: &str, size: [f32; 2]) -> El {
     let filling = chat
         .and_then(|chat| chat.widgets.maximized())
         .is_some_and(|(own, _)| own == run);
-    let content = col().key(format!("content-{run}"));
+    let content = col().key(content_key(run));
     match s.widgets.picture(run) {
         Some((pixels, _)) if !filling => hovers(content, run, CORNERS, Some(size))
             .role("img")

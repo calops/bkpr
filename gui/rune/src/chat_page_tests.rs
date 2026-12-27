@@ -1531,6 +1531,133 @@ fn reduced_motion_opens_a_card_at_once_in_the_same_place() {
     assert!((first - open.0).abs() < 1.0 && (last - open.1).abs() < 1.0);
 }
 
+/// The box around the red picture of the widget in the next frame, and the card it belongs to.
+fn painted(stepper: &mut Stepper) -> (Option<[f32; 4]>, [f32; 4]) {
+    let (frame, _) = stepper.step_and_read_rgba().expect("frame");
+    let width = frame.width as usize;
+    let mut found: Option<[f32; 4]> = None;
+    for (y, row) in frame.bytes.chunks_exact(width * 4).enumerate() {
+        let red = |pixel: &[u8]| pixel[0] > pixel[1].max(pixel[2]).saturating_add(12);
+        let mut end = 0;
+        // Some words and the edges of letters are red too, but never this wide.
+        for part in row.as_chunks::<4>().0.chunk_by(|a, b| red(a) == red(b)) {
+            let start = end;
+            end += part.len();
+            if part.len() >= 100 && red(&part[0]) {
+                let (x, y, last) = (start as f32, y as f32, (end - 1) as f32);
+                let [left, top, right, bottom] = found.unwrap_or([x, y, last, y]);
+                found = Some([left.min(x), top.min(y), right.max(last), bottom.max(y)]);
+            }
+        }
+    }
+    let [x, y, w, h] = keyed(&elements(stepper), WIDGET).rect;
+    (found, [x, y, x + w, y + h])
+}
+
+/// How tall the picture shows in each of the next `count` frames, always at least `margin` above
+/// the end of its card.
+fn shows_inside(stepper: &mut Stepper, count: usize, margin: f32, what: &str) -> Vec<f32> {
+    let next = |frame| {
+        let (picture, card) = painted(stepper);
+        let Some(shown) = picture else {
+            return 0.0;
+        };
+        let inside = shown[0] >= card[0]
+            && shown[1] >= card[1]
+            && shown[2] <= card[2]
+            && shown[3] <= card[3] - margin;
+        assert!(inside, "{what}, frame {frame}: {shown:?} leaves {card:?}");
+        shown[3] - shown[1] + 1.0
+    };
+    (0..count).map(next).collect()
+}
+
+/// Click at `at` without stepping, so the frames right after it are checked too.
+fn click(stepper: &mut Stepper, at: (f32, f32)) {
+    let _input = input_time::scope(Some(Instant::now()));
+    let runtime = stepper.runtime_mut();
+    runtime.pointer_down(at.0, at.1);
+    runtime.pointer_up(at.0, at.1);
+}
+
+#[test]
+fn a_picture_shows_only_inside_its_card_however_it_opens_and_closes() {
+    for reduced in [false, true] {
+        let mut stepper = post("nothing");
+        stepper.runtime_mut().set_system_reduced_motion(reduced);
+        show_widget(&mut stepper, ready(), "Pick a plan", 12);
+        run_widget(&mut stepper, widget_key());
+        stepper.step_frames(60).expect("started");
+        assert_eq!(painted(&mut stepper).0, None);
+
+        draws(&mut stepper, widget_key(), (354, 300));
+        let opening = shows_inside(&mut stepper, 60, 10.0, &format!("opening, {reduced}"));
+        let whole = part(&stepper, "picture").rect[3];
+        assert!(
+            whole > 250.0 && (opening[59] - whole).abs() < 2.0,
+            "{reduced}: {opening:?}"
+        );
+        let partly = |all: &[f32]| all.iter().any(|now| *now > 5.0 && *now < whole - 10.0);
+        assert!(reduced || partly(&opening), "{opening:?}");
+
+        let stop = center(card_of(&stepper, "stop").1);
+        click(&mut stepper, stop);
+        let closing = shows_inside(&mut stepper, 60, 10.0, &format!("closing, {reduced}"));
+        assert_eq!(closing[59], 0.0, "{reduced}: {closing:?}");
+        assert_eq!(partly(&closing), !reduced, "{closing:?}");
+        assert!((height(&stepper) - idle_height()).abs() < 1.0);
+
+        // Failing closes it too.
+        run_widget(&mut stepper, widget_key());
+        stepper.step_frames(60).expect("started");
+        draws(&mut stepper, widget_key(), (354, 300));
+        stepper.step_frames(60).expect("open");
+        fails(&mut stepper);
+        let failing = shows_inside(&mut stepper, 60, 10.0, &format!("failing, {reduced}"));
+        assert_eq!(failing[59], 0.0, "{reduced}: {failing:?}");
+    }
+}
+
+#[test]
+fn a_run_that_draws_while_the_last_one_closes_stays_inside_the_card() {
+    for reduced in [false, true] {
+        for frames in [1, 3, 8] {
+            let mut stepper = about_to_open();
+            stepper.runtime_mut().set_system_reduced_motion(reduced);
+            stepper.step_frames(60).expect("open");
+            let stop = center(card_of(&stepper, "stop").1);
+            click(&mut stepper, stop);
+            let what = format!("{frames}, {reduced}");
+            shows_inside(&mut stepper, frames, 10.0, &what);
+            let run = target(&mut stepper, Some(&format!("run-{WIDGET}")));
+            click(&mut stepper, run);
+            shows_inside(&mut stepper, 1, 10.0, &what);
+            loaded(&mut stepper, widget_key());
+            // Less than what still shows of the last one.
+            draws(&mut stepper, widget_key(), (354, 20));
+            let all = shows_inside(&mut stepper, 60, 0.0, &what);
+            let whole = part(&stepper, "picture").rect[3];
+            assert!((all[59] - whole).abs() < 2.0, "{what}: {all:?}");
+        }
+    }
+}
+
+#[test]
+fn nothing_below_an_opening_card_belongs_to_its_widget() {
+    for (reduced, frames) in [(false, 2), (false, 6), (false, 12), (true, 1)] {
+        let mut stepper = about_to_open();
+        stepper.runtime_mut().set_system_reduced_motion(reduced);
+        stepper.step_frames(frames).expect("opening");
+        presses(&stepper);
+        let [x, y, w, h] = keyed(&elements(&stepper), WIDGET).rect;
+        for below in [2.0, 30.0] {
+            click(&mut stepper, (x + w / 2.0, y + h + below));
+            stepper.step_frames(1).expect("clicked");
+        }
+        assert_eq!(presses(&stepper), [], "{reduced}, {frames}");
+    }
+}
+
 #[test]
 fn scrolling_while_a_card_opens_ends_its_scroll() {
     let mut stepper = about_to_open();

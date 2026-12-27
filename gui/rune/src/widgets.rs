@@ -83,6 +83,7 @@ struct Shown {
 /// The last picture of a widget that ended, while its card closes over it.
 struct Last {
     key: Key,
+    run: u64,
     pixels: Pixels,
     size: [f32; 2],
 }
@@ -124,6 +125,7 @@ impl Runner {
     fn last(&self) -> Option<Last> {
         Some(Last {
             key: self.key.clone(),
+            run: self.id,
             pixels: self.shown.as_ref()?.canvas.pixels.clone(),
             size: self.inline?,
         })
@@ -310,11 +312,11 @@ impl Widgets {
         self.last.clear();
     }
 
-    /// The last picture of the widget that ended at `key`, and its size in points, until
+    /// The run that ended at `key`, its last picture and the size of that in points, until
     /// [`Self::closed`].
-    pub(crate) fn last(&self, key: &Key) -> Option<(&Pixels, [f32; 2])> {
+    pub(crate) fn last(&self, key: &Key) -> Option<(u64, &Pixels, [f32; 2])> {
         let last = self.last.iter().find(|last| last.key == *key)?;
-        Some((&last.pixels, last.size))
+        Some((last.run, &last.pixels, last.size))
     }
 
     /// The card at `key` closed: forget its picture. Returns whether there was one.
@@ -515,7 +517,11 @@ impl Widgets {
         };
         let output = Canvas {
             surface,
-            pixels: Pixels::new(),
+            pixels: Pixels::from_rgba(
+                pixels.0,
+                pixels.1,
+                [255, 0, 0, 255].repeat((pixels.0 * pixels.1) as usize),
+            ),
         };
         runner.worker.answer(Ok(Update { revision, output }));
     }
@@ -1020,7 +1026,7 @@ module.exports = { render() { return ui.col({ w: "full", h: 432, fill: ui.hex("#
 
         // Their pictures stay until their cards closed, or their posts are gone.
         for post in ["a", "b"] {
-            let (_, size) = widgets.last(&key(post)).expect("a picture");
+            let (_, _, size) = widgets.last(&key(post)).expect("a picture");
             assert_eq!(size, [354.0, 150.0], "{post}");
         }
         assert!(widgets.closed(&key("a")) && !widgets.closed(&key("a")));
