@@ -1,7 +1,9 @@
 # PsychoScript chat widgets
 
-Start the viewing client with `BKPR_WIDGETS=1` to offer **Run** on supported Linux
-terminals. `bkpr-widget-host` is required. `bkpr-widget-gpu` is optional and handles
+The viewing TUI offers **Run** by default on Linux when the terminal, kernel and
+`bkpr-widget-host` support it. Set `BKPR_WIDGETS=0` to turn it off or `BKPR_WIDGETS=1`
+to enable it explicitly. Other values turn it off, and no setting enables Run on
+macOS or other unsupported platforms. `bkpr-widget-gpu` is optional and handles
 effects the CPU painter can't draw.
 
 ## Format
@@ -86,8 +88,8 @@ has to read, about 1,000 tokens, and only when it writes a widget: Bkpr serves i
 words. That pointer and the guide itself appear only when the daemon knows of an attached
 client that can run widgets (`widgets` in `whoami`).
 
-Each terminal client reports that about itself, once its terminal has confirmed Kitty
-graphics, its kernel has the sandbox and it finds a `bkpr-widget-host` next to `bkpr` that
+Each terminal client reports that about itself when widgets are enabled, its terminal has
+confirmed Kitty graphics, its kernel supports the sandbox and it finds a `bkpr-widget-host`
 it can run and trusts. Run appears under the same conditions. A client that shows several
 sessions tells each of them, also those in the background. The daemon forgets it when that
 client leaves. A client over SSH reports it the same
@@ -210,7 +212,7 @@ Remaining risks:
 
 ```sh
 nix develop -c just build          # also builds the widget programs
-BKPR_WIDGETS=1 BKPR_SANDBOX_PRIVATE=1 nix develop -c just sandbox widget
+BKPR_SANDBOX_PRIVATE=1 nix develop -c just sandbox widget
 experiments/psychoscript-widget/cargo.sh test
 experiments/psychoscript-widget/cargo.sh test --test sandbox -- --ignored   # needs a GPU
 # The same against an installed package: BKPR_WIDGET_BIN=/path/to/bin
