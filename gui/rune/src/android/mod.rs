@@ -149,6 +149,8 @@ fn services(bridge: &Bridge, private: PathBuf, sink: Sink) -> Result<Services> {
     })?;
     ACTIVE.lock().unwrap().as_mut().unwrap().files = Some(files.clone());
     let push = Push::new(bridge, move || dispatch(Event::PushChanged)).ok();
+    let widgets = bkpr_android_host::Widgets::new(bridge)
+        .inspect_err(|error| eprintln!("Android: widgets can't run: {error:#}"));
     Ok(Services {
         store: Some(private.join(HOSTS)),
         appearance: Some(private.join(crate::appearance::FILE)),
@@ -161,6 +163,7 @@ fn services(bridge: &Bridge, private: PathBuf, sink: Sink) -> Result<Services> {
             None => PushService::Unavailable("Android UnifiedPush connector unavailable."),
         },
         device: Some(Arc::new(Phone { files, push })),
+        widgets: widgets.ok().map(|widgets| Arc::new(widgets) as _),
         ..Services::new(
             Arc::new(DeviceKeys::new(bridge.vm().clone(), private)),
             cache,

@@ -4,7 +4,7 @@ The Android side of the official app, `dev.bkpr`: its Java and resources, APK pa
 
 ## Build
 
-Follow [Running it](../rune/README.md#running-it) to enter `.#mobile-rune` and fetch the pinned inputs, then:
+Follow [Running it](../rune/README.md#running-it) to enter `.#mobile-rune`, fetch the pinned inputs and build the widget library, then:
 
 ```sh
 gui/rune/build-apk.sh arm64-v8a debug official   # x86_64 for an emulator

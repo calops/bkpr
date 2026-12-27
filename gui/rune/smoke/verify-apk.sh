@@ -21,6 +21,8 @@ esac
 case "$profile" in debug) debuggable=true ;; release) debuggable=false ;; *) printf 'Unknown profile: %s\n' "$profile" >&2; exit 2 ;; esac
 apk=$(realpath -e -- "$1")
 library=lib/$abi/libbkpr_mobile_rune.so
+host_library=lib/$abi/libbkpr_widget_host.so
+libraries=("$library" "$host_library")
 ndk_bin=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -80,6 +82,24 @@ awk '/ E: /{inside = / E: provider /} inside' "$work/manifest" > "$work/provider
 expect 'one provider, by grant only' \
     "$(printf '%s\n' authorities="$package.rune.clipboard" exported=false grantUriPermissions=true name=dev.rune.RuneClipboardProvider)" \
     "$(sed -nE 's/^ *A: .*:([A-Za-z]+)\(0x[0-9a-f]+\)="?([^" ]*).*/\1=\2/p' "$work/provider" | LC_ALL=C sort)"
+# Widget scripts run only in isolated processes, and nothing outside can reach those.
+awk '/ E: /{inside = / E: service /; if (inside) print "service"} inside' "$work/manifest" > "$work/services"
+expect 'services' "$(
+    # The push connector's own, which a distributor binds to.
+    echo 'exported=true name=org.unifiedpush.android.connector.internal.RaiseToForegroundService'
+    echo 'exported=false name=dev.bkpr.android.BkprPushService'
+    for slot in {0..7}; do
+        printf 'exported=false isolatedProcess=true name=dev.bkpr.android.WidgetService$Slot%s process=:widget%s\n' "$slot" "$slot"
+    done
+)" "$(python3 - "$work/services" <<'PY'
+import re
+import sys
+
+for service in open(sys.argv[1], encoding="utf-8").read().split("service\n")[1:]:
+    found = re.findall(r'^ *A: .*:([A-Za-z]+)\(0x[0-9a-f]+\)="?([^"\s]*)', service, re.M)
+    print(*sorted(f"{name}={value}" for name, value in found))
+PY
+)"
 "$build_tools/aapt2" dump permissions "$apk" > "$work/permissions"
 expect 'permissions' \
     "$(printf "uses-permission: name='android.permission.%s'\n" INTERNET POST_NOTIFICATIONS WAKE_LOCK)" \
@@ -105,35 +125,48 @@ bee_id=$(capture '^ *resource (0x[0-9a-f]+) drawable\/launcher_bee$' "$work/reso
 expect 'launcher layers' "@0x0106000b @$bee_id" \
     "$(capture '.*:drawable\(0x[0-9a-f]+\)=(@0x[0-9a-f]+).*' "$work/launcher" | xargs)"
 
-python3 - "$apk" "$library" "$work/library.so" "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$repo_dir" <<'PY'
+python3 - "$apk" "${libraries[*]}" "$work" "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$repo_dir" <<'PY'
+import os
 import sys
 import zipfile
 
-path, library, output, *private = sys.argv[1:]
+path, expected, output, *private = sys.argv[1:]
+expected = expected.split()
 with zipfile.ZipFile(path) as apk:
     names = apk.namelist()
     if (broken := apk.testzip()) or len(names) != len(set(names)):
         sys.exit(f"FAIL damaged or repeated entry: {broken or 'repeated'}")
     libraries = [name for name in names if name.startswith("lib/") or name.endswith(".so")]
-    if libraries != [library] or apk.getinfo(library).compress_type != zipfile.ZIP_STORED:
-        sys.exit(f"FAIL expected only {library}, stored uncompressed; found {libraries}")
+    if libraries != expected or any(
+            apk.getinfo(name).compress_type != zipfile.ZIP_STORED for name in expected):
+        sys.exit(f"FAIL expected only {expected}, stored uncompressed; found {libraries}")
     for name in names:
         data = apk.read(name)
-        if name == library:
-            with open(output, "wb") as file:
+        if name in expected:
+            with open(os.path.join(output, os.path.basename(name)), "wb") as file:
                 file.write(data)
         for directory in private:
             if directory.encode() + b"/" in data:
                 sys.exit(f"FAIL {name} contains a path of the machine that built it: {directory}")
 PY
-echo 'ok   entries, one stored library, no build machine paths'
-"$ndk_bin/llvm-readelf" -h "$work/library.so" > "$work/header"
-expect 'library machine' "$machine" "$(capture '^ *Machine: +(.*)$' "$work/header")"
-"$ndk_bin/llvm-readelf" -lW "$work/library.so" > "$work/segments"
-expect 'library segments, 16 KiB' 0x4000 "$(awk '$1 == "LOAD" { print $NF }' "$work/segments" | sort -u)"
-"$ndk_bin/llvm-nm" -D --defined-only "$work/library.so" > "$work/symbols"
+printf 'ok   entries, %s stored, no build machine paths\n' "${libraries[*]##*/}"
+for file in "${libraries[@]##*/}"; do
+    "$ndk_bin/llvm-readelf" -h "$work/$file" > "$work/header"
+    expect "$file machine" "$machine" "$(capture '^ *Machine: +(.*)$' "$work/header")"
+    "$ndk_bin/llvm-readelf" -lW "$work/$file" > "$work/segments"
+    expect "$file segments, 16 KiB" 0x4000 "$(awk '$1 == "LOAD" { print $NF }' "$work/segments" | sort -u)"
+done
+"$ndk_bin/llvm-nm" -D --defined-only "$work/${library##*/}" > "$work/symbols"
 expect 'JNI_OnLoad exported' 1 "$(grep -c ' T JNI_OnLoad$' "$work/symbols")"
+"$ndk_bin/llvm-nm" -D --defined-only "$work/${host_library##*/}" > "$work/symbols"
+expect 'widget host exports' 'Java_dev_bkpr_android_WidgetNative_leave Java_dev_bkpr_android_WidgetNative_serve' \
+    "$(awk '{ print $NF }' "$work/symbols" | LC_ALL=C sort | xargs)"
+"$ndk_bin/llvm-readelf" -dW "$work/${host_library##*/}" > "$work/needed"
+expect 'widget host needs only system libraries' '' \
+    "$(capture '.*\(NEEDED\).*\[(.*)\]$' "$work/needed" | grep -vxE 'lib(c|m|dl|log|android)\.so' || true)"
 
 python3 "$repo_dir/licenses/check.py" --output-name android-rune --target "$triple" \
     --notices assets/licenses --binary "$library" "$apk"
+python3 "$repo_dir/licenses/check.py" --output-name widgets-android --target "$triple" \
+    --notices assets/licenses-widgets --binary "$host_library" "$apk"
 echo 'ok   license notices'

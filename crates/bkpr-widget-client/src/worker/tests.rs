@@ -1,9 +1,11 @@
 use super::*;
-use crate::{host_wire, process::*};
+use crate::{Programs, host_wire, process::*};
 use anyhow::bail;
 use std::{
+    os::fd::OwnedFd,
     path::Path,
-    process::Command,
+    process::{Child, Command},
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context as TaskContext, Poll, Waker},
 };
 
@@ -462,7 +464,10 @@ fn a_host_that_ignores_its_input_ends_at_the_deadline_or_when_dropped() {
             let mut stalled = host("kill -STOP $$", &cancel);
             let write = stalled.write(&bytes, far).unwrap_err();
             let read = stalled.read(&mut [0], far).unwrap_err();
-            let id = stalled.child.id();
+            let Process::Child(child) = &stalled.process else {
+                unreachable!()
+            };
+            let id = child.id();
             drop(stalled);
             (write.to_string(), read.to_string(), id)
         });
@@ -631,6 +636,62 @@ fn a_widget_hidden_while_others_draw_waits_until_it_is_back() {
     assert!(micros(paused, "p ") >= away.as_micros(), "{paused}");
     micros(since, "t ");
     assert_eq!(input, "m 1 1");
+}
+
+/// Starts a shell as an Android service would start: with the pipe ends it is given.
+struct Service {
+    script: &'static str,
+    ended: Arc<AtomicUsize>,
+}
+
+struct Served(Child, Arc<AtomicUsize>);
+
+impl Launcher for Service {
+    fn launch(&self, input: OwnedFd, output: OwnedFd) -> Result<Box<dyn Launched>> {
+        let child = Command::new("/bin/sh")
+            .args(["-c", self.script])
+            .stdin(input)
+            .stdout(output)
+            .spawn()?;
+        Ok(Box::new(Served(child, self.ended.clone())))
+    }
+}
+
+impl Launched for Served {
+    fn end(&mut self) {
+        self.0.kill().unwrap();
+        self.0.wait().unwrap();
+        self.1.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_launched_process_draws_and_is_ended_once_however_it_stops() {
+    for (script, outcome) in [
+        (STILL, None),
+        ("kill -STOP $$", Some("it took too long to draw")),
+        ("exit 0", Some("its process ended early")),
+    ] {
+        let ended = Arc::new(AtomicUsize::new(0));
+        let service = Service {
+            script,
+            ended: ended.clone(),
+        };
+        let programs = Programs::launched(Arc::new(service));
+        let limits = limits();
+        let prepare = move |_: &CancellationToken| programs.script(|| Ok("x\n".into()));
+        let mut widget = Worker::start(limits, Whole::default(), prepare).unwrap();
+        show(&widget, true);
+        let drawn = first_picture(&mut widget);
+        assert_eq!(
+            drawn.err().map(|error| error.to_string()).as_deref(),
+            outcome
+        );
+        drop(widget);
+        // The place is free again only once the process has been ended.
+        drop(futures::executor::block_on(limits.running.acquire()).unwrap());
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]

@@ -1076,8 +1076,9 @@ graphics, a trusted widget host and kernel sandbox support on the viewing machin
 even when the session is remote. Start the client with `BKPR_WIDGETS=0 bkpr` to
 turn widgets off or `BKPR_WIDGETS=1 bkpr` to enable them explicitly. Other values
 (including an empty value) disable widgets. The Rune app's Linux development build
-follows the same rules. Android, macOS and other unsupported platforms
-keep the file and description without **Run**, even with `BKPR_WIDGETS=1`.
+follows the same rules. The Android app runs each widget in an isolated process of its
+own, without a setting. macOS and other unsupported platforms keep the file and
+description without **Run**, even with `BKPR_WIDGETS=1`.
 Opening Chat doesn't fetch or run the script.
 
 To share a widget, attach a UTF-8 `.psychoscript` file (1 byte through 64 KiB)

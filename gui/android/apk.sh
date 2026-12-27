@@ -17,6 +17,8 @@ android_cache="$repo_dir/target/gui-android"
 java_sources=("$android_dir"/java/dev/bkpr/android/{ActivityBridge,AttachmentDownloads,AttachmentPicker,AttachmentOpenActivity,ClipboardBridge}.java)
 java_deps=()
 extra_link=()
+# Prebuilt native libraries that go beside the app's own.
+extra_libraries=()
 # A stylesheet that recolors the launcher icon: one rule whose selector is a [fill="…"] that
 # the artwork uses exactly once.
 launcher_style=
@@ -133,6 +135,37 @@ PY
         --output="$stage/res/drawable-nodpi/notification_bee.png" "$repo_dir/crates/bkpr-client/assets/bee.svg"
 }
 
+# Let the app run chat widgets: add the isolated services, their Java side, and the host library
+# with its notices, which experiments/psychoscript-widget/android/build.sh made before.
+add_widgets() {
+    # Check the copy that is packaged, as another build may replace the original meanwhile. Links are
+    # copied as links, which the check refuses.
+    cp -RPT -- "$repo_dir/target/widget-host-android/$abi-$profile" "$stage/widgets"
+    bash "$repo_dir/experiments/psychoscript-widget/android/check.sh" "$abi" "$profile" "$stage/widgets"
+    mkdir -p "$stage/assets"
+    mv -T -- "$stage/widgets/licenses" "$stage/assets/licenses-widgets"
+    extra_libraries+=("$stage/widgets/libbkpr_widget_host.so")
+    java_sources+=("$android_dir"/java/dev/bkpr/android/{WidgetNative,WidgetProcess,WidgetService}.java)
+    python3 - "$manifest" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+ns = "http://schemas.android.com/apk/res/android"
+ET.register_namespace("android", ns)
+android = "{" + ns + "}"
+tree = ET.parse(sys.argv[1])
+app = tree.getroot().find("application")
+# WidgetProcess.SLOTS lists the same ones.
+for slot in range(8):
+    ET.SubElement(app, "service", {
+        android + "name": f"dev.bkpr.android.WidgetService$Slot{slot}",
+        android + "exported": "false", android + "isolatedProcess": "true",
+        android + "process": f":widget{slot}",
+    })
+tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
+PY
+}
+
 # Collect the notices NAME of the crate in the current directory; extra arguments go to collect.py.
 collect_notices() {
     local name=$1 triple=$2
@@ -188,20 +221,22 @@ compile_java() {
 
 # Add the code and native library SO, align, sign debug builds, and publish as OUTPUT-<profile>.apk.
 package_apk() {
-    local so=$1 output=$2 library apk keystore added
+    local so=$1 output=$2 file libraries=() apk keystore added
     : "${entry_time:?Set entry_time before packaging}"
-    library="lib/$abi/$(basename "$so")"
-    mkdir -p "$stage/$(dirname "$library")"
-    ln -s "$so" "$stage/$library"
+    mkdir -p "$stage/lib/$abi"
+    for file in "$so" "${extra_libraries[@]}"; do
+        libraries+=("lib/$abi/$(basename "$file")")
+        ln -s "$file" "$stage/${libraries[-1]}"
+    done
     (
         cd "$stage"
         # ZIP stores local time; -X leaves out the access times and owner.
         export TZ=UTC
-        added=(classes*.dex "$library")
+        added=(classes*.dex "${libraries[@]}")
         if [[ -d java-resources ]]; then added+=(java-resources); fi
         find -L "${added[@]}" -exec touch -d "$entry_time" {} +
         zip -qX unaligned.apk classes*.dex
-        zip -qX -0 unaligned.apk "$library"
+        zip -qX -0 unaligned.apk "${libraries[@]}"
         if [[ -d java-resources ]]; then (cd java-resources && zip -qX -r ../unaligned.apk .); fi
     )
     "$build_tools/zipalign" -P 16 -f 4 "$stage/unaligned.apk" "$stage/aligned.apk"

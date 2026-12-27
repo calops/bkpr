@@ -1,7 +1,7 @@
 //! Whether widgets can run on this computer, and with which programs.
 
 use crate::{
-    process::{Program, trusted},
+    process::{Launcher, Program, trusted},
     worker::Script,
 };
 use anyhow::Result;
@@ -18,10 +18,39 @@ const HOST: (&str, &str) = ("bkpr-widget-host", "BKPR_WIDGET_HOST");
 /// The same for the program that draws on the GPU. Without it, the CPU draws everything.
 const GPU: (&str, &str) = ("bkpr-widget-gpu", "BKPR_WIDGET_GPU");
 
+/// Where scripts run.
+enum Host {
+    /// In this program.
+    File(PathBuf),
+    /// Wherever this puts them.
+    Launcher(Arc<dyn Launcher>),
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(path) => path.fmt(f),
+            Self::Launcher(_) => f.write_str("Launcher"),
+        }
+    }
+}
+
+impl PartialEq for Host {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(own), Self::File(other)) => own == other,
+            (Self::Launcher(own), Self::Launcher(other)) => Arc::ptr_eq(own, other),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Host {}
+
 /// The widget programs that can run on this computer. Each start checks them again.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Programs {
-    host: PathBuf,
+    host: Host,
     /// Draws on the GPU, if one is set up.
     gpu: Option<PathBuf>,
     /// Private directory for the cache of the GPU's driver.
@@ -32,9 +61,25 @@ impl Programs {
     /// Use these programs. Nothing is checked before `script`.
     pub fn new(host: PathBuf, gpu: Option<PathBuf>, gpu_cache: Option<PathBuf>) -> Self {
         Self {
-            host,
+            host: Host::File(host),
             gpu,
             gpu_cache,
+        }
+    }
+
+    /// Run scripts through `launcher`, drawn on the CPU only.
+    pub fn launched(launcher: Arc<dyn Launcher>) -> Self {
+        Self {
+            host: Host::Launcher(launcher),
+            gpu: None,
+            gpu_cache: None,
+        }
+    }
+
+    fn host(&self) -> Result<Program> {
+        match &self.host {
+            Host::File(path) => trusted(path),
+            Host::Launcher(launcher) => Ok(Program::launched(launcher.clone())),
         }
     }
 
@@ -45,7 +90,7 @@ impl Programs {
     ///
     /// When `trusted` refuses the host.
     pub fn check(&self) -> Result<()> {
-        trusted(&self.host).map(drop)
+        self.host().map(drop)
     }
 
     /// The script that `source` reads, and the checked programs for it. `source` isn't called
@@ -55,7 +100,7 @@ impl Programs {
     ///
     /// When `trusted` refuses the host, or `source` fails.
     pub fn script(&self, source: impl FnOnce() -> Result<String>) -> Result<Script> {
-        let host = trusted(&self.host)?;
+        let host = self.host()?;
         Ok(Script {
             source: source()?,
             host,

@@ -10,10 +10,12 @@ mod device_key;
 mod files;
 mod push;
 mod reason;
+mod widgets;
 
 pub use {
     bridge::Bridge,
     device_key::{DeviceKey, DeviceKeys, UnconfirmedKeyAbsence},
     files::{FileEvent, Files, PickedFile},
     push::Push,
+    widgets::Widgets,
 };

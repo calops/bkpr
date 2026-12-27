@@ -15,7 +15,7 @@ mod worker;
 
 pub use area::{Area, MAX_SIDE, SCALES, Surface};
 pub use posted::{MAX_SOURCE_BYTES, WIDGET_MIME, is_widget, runnable, source};
-pub use process::{Program, trusted};
+pub use process::{Launched, Launcher, Program, trusted};
 pub use programs::{Programs, Support, probe};
 #[cfg(feature = "testing")]
 pub use worker::testing::State;
