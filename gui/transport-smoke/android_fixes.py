@@ -27,7 +27,8 @@ from android_checks import check_result, run
 from android_keyboard import center, created, field, keyboard_top, rotate
 from android_prompts import onboard
 from push import (app_nodes, boot_device, close_keyboard, editor, foreground_control, install, labelled, leave_app, middle,
-                  native_xml, node_labelled, open_settings, restart_adbd, tap_foreground, tap_native_element)
+                  native_xml, node_labelled, open_settings, restart_adbd, tap_foreground, tap_native_element,
+                  tap_shown)
 from push_host import Host, SESSION
 from runtime import digest, native
 
@@ -73,11 +74,6 @@ def stale_export(lab):
     """Leave an export without a key, as an interrupted deletion would."""
     app_shell(lab, "store a stale export", f"umask 077; mkdir -p files && printf %s {shlex.quote(STALE)} > {EXPORT}")
     require(export(lab) == STALE, "The stale export was not stored")
-
-
-def tap_shown(lab, label, timeout=40):
-    """Tap the control `label` where it already is."""
-    lab.tap({"label": label, "tap": middle(wait_for(lambda: labelled(lab, label), f"{label} is not shown", timeout))})
 
 
 def tap_row(lab, label, moves, timeout=90):

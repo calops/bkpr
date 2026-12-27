@@ -289,6 +289,15 @@ def middle(node):
     return (left + right) // 2, (top + bottom) // 2
 
 
+def tap_shown(lab, label, timeout=40):
+    """Tap the control `label` where it is, once it takes taps."""
+    def ready():
+        node = labelled(lab, label)
+        return node if node and node["enabled"] == "true" else None
+
+    lab.tap({"label": label, "tap": middle(wait_for(ready, f"{label} is not shown or stays disabled", timeout))})
+
+
 def native_tap(lab, label, predicate, timeout=18):
     def node():
         tree = native_xml(lab)
