@@ -1,9 +1,12 @@
 ## [0.24.0](https://github.com/calops/bkpr/compare/v0.23.0...v0.24.0) (2026-12-27)
 
+**Before upgrading on Android:** Install the new APK over the existing app to keep your saved hosts and SSH key. Android won’t install 0.23.0 over 0.24.0. Uninstalling to go back deletes both.
+
 ### Features
 
 * **chat:** run sandboxed PsychoScript widgets in the Linux TUI ([#369](https://github.com/calops/bkpr/issues/369)) ([7839fe4](https://github.com/calops/bkpr/commit/7839fe4e9a82897b4d79c1f21052ffa3b4d909b9)), see [#354](https://github.com/calops/bkpr/issues/354)
 * **mobile:** make Rune the official Android app ([#368](https://github.com/calops/bkpr/issues/368)) ([a675bc9](https://github.com/calops/bkpr/commit/a675bc9efe195f6e0ed6015e53596461a53f3fc0)), closes [#363](https://github.com/calops/bkpr/issues/363)
+  The Slint browser preview and offline developer APK have been retired ([#373](https://github.com/calops/bkpr/pull/373)).
 
 ### Bug Fixes
 
