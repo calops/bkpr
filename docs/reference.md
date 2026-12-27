@@ -2942,8 +2942,8 @@ node --test .github/scripts/*.test.cjs .github/scripts/*.test.mjs
 ```
 
 `npm --prefix .github run release -- --dry-run` previews the version on `main` without tagging.
-The release PR contains the changelog, Cargo workspace version and both Cargo
-lockfiles. Enable **Allow GitHub Actions to create and approve pull requests**
+The release PR contains the changelog, Cargo workspace version and all three
+Cargo lockfiles. Enable **Allow GitHub Actions to create and approve pull requests**
 under repository **Settings → Actions → General → Workflow permissions**; the
 workflow creates the PR but never approves or merges it. If other changes land
 while reviewing, dispatch preparation again to refresh the PR before merging.
@@ -2961,7 +2961,7 @@ Ordinary PRs and pushes to `main` run Linux builds and Android preview checks.
 GitHub marks the macOS build and installer check as skipped outside release tags.
 Superseded builds for the same PR or branch are cancelled. The generated release
 PR and its merge skip the duplicate package jobs; preparation validates the
-version and both lockfiles before opening or updating the PR.
+version and all three lockfiles before opening or updating the PR.
 Historical versions remain in [CHANGELOG.md](../CHANGELOG.md).
 
 ## Workspace channel API

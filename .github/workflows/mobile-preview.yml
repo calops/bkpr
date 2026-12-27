@@ -74,7 +74,7 @@ jobs:
           bytes=$(stat -c %s "$BUILT")
           digest=$(sha256sum < "$BUILT")
           printf 'Unsigned release APK of %s, verified and not kept: %s bytes, SHA-256 %s\n' \
-            "$GITHUB_SHA" "$bytes" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
+            "$GITHUB_SHA" "$bytes" "${digest%% *}" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Sign the tagged APK for phone testing
         if: inputs.phone-test
         env:
