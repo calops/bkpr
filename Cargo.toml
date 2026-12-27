@@ -9,6 +9,7 @@ members = [
     "crates/bkpr-protocol",
     "crates/bkpr-terminal-engine",
     "crates/bkpr-rfb",
+    "crates/bkpr-widget-client",
 ]
 default-members = ["crates/bkpr", "crates/bkpr-server"]
 exclude = ["vendor/libghostty-rs", "vendor/vnc-rs", "target/rune-sdk"]
