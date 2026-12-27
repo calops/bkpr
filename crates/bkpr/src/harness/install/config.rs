@@ -16,9 +16,9 @@ pub(super) enum Document {
     Toml(Box<toml_edit::DocumentMut>),
 }
 impl Document {
-    /// Parse existing native settings or initialize a missing document.
+    /// Parse existing native settings or initialize a missing or empty document.
     pub fn parse(format: Format, bytes: Option<&[u8]>, path: &Path) -> Result<Self> {
-        let text = match bytes {
+        let text = match bytes.filter(|bytes| !bytes.is_empty()) {
             Some(value) => {
                 std::str::from_utf8(value).context("native configuration is not UTF-8")?
             }
