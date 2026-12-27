@@ -66,6 +66,10 @@ struct Args {
         default_value = "Posted by the Rune experiment"
     )]
     post: String,
+    /// With --drive: follow the session through a restart, a stop and a changed SSH host key
+    /// instead. Asks for each in a line on stdout and awaits "done" on stdin.
+    #[arg(long, requires = "drive")]
+    lifecycle: bool,
     /// Glass appearance preference file (created on first change); not stored without it.
     #[arg(long)]
     appearance: Option<PathBuf>,
@@ -142,6 +146,7 @@ fn main() -> Result<()> {
         input_line: args.input_line,
         expect_echo: args.expect_echo,
         post: args.post,
+        lifecycle: args.lifecycle,
     };
     let receipt = drive::drive(app, script)?;
     std::fs::write(

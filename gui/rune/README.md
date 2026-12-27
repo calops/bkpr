@@ -78,7 +78,7 @@ python3 -I gui/rune/smoke/live.py --pair target/debug \
   --client target/gui-rune/debug/bkpr-rune --sshd "$(command -v sshd)" --out target/smoke/rune/live
 ```
 
-It reuses `gui/transport-smoke`'s fixture (private bkprd/HOME/XDG, real OpenSSH in a user namespace with a forced-command allowlist, owned-process cleanup) and runs the client headlessly with `--drive`, tapping the same controls a user would: Manage sessions, connect the remote, attach the session, back to Home, open the session card, expand the workspace, open the pane until its marker appears, submit a line until the PTY echoes it, back, Open chat, post. `--setup-flow` first adds the remote through the profile form and the Verify dialog. Captures, the client receipt and `acceptance.json` land in `--out`.
+It reuses `gui/transport-smoke`'s fixture (private bkprd/HOME/XDG, real OpenSSH in a user namespace with a forced-command allowlist, owned-process cleanup) and runs the client headlessly with `--drive`, tapping the same controls a user would: Manage sessions, connect the remote, attach the session, back to Home, open the session card, expand the workspace, open the pane until its marker appears, submit a line until the PTY echoes it, back, Open chat, post. `--setup-flow` first adds the remote through the profile form and the Verify dialog. `--lifecycle` instead checks what the app does when the attached session restarts (usage follows the new runtime), when it is stopped (its card says why) and when the server's host key changes (the remote is retired and stays disconnected). Captures, the client receipt and `acceptance.json` land in `--out`.
 
 Android:
 

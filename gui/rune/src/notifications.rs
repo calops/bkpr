@@ -361,7 +361,7 @@ impl Model {
             .take_visit(&host, &session.session_id)
             .unwrap_or_else(|| Visit::new(&host, session.clone()));
         entry.session = session;
-        entry.catalog = Some(panes);
+        entry.show_catalog(panes);
         entry.status = (!exists).then(|| TAP_WORKSPACE_UNAVAILABLE.to_owned());
         entry.expanded.extend(workspace.filter(|_| exists));
         self.show_visit(entry);
@@ -416,6 +416,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Event, Fault, FaultKind};
     use crate::{demo, fixtures};
     use bkpr_foreground_transport::{ChannelId, Endpoint, UserIdentity};
     use bkpr_protocol::channels::MessageId;
@@ -487,6 +488,39 @@ mod tests {
             model.visit().and_then(|visit| visit.status.as_deref()),
             Some(TAP_WORKSPACE_UNAVAILABLE)
         );
+    }
+
+    #[test]
+    fn a_refusal_after_an_alert_shows_on_home_and_leaves_no_connection() {
+        let (mut model, visit) = alert("gone");
+        model.open_alert(visit);
+        // Coming back to the app reads the session again.
+        model.set_foreground(false);
+        model.set_foreground(true);
+        for event in model.take_commands().into_iter().flat_map(demo::answer) {
+            model.apply(event);
+        }
+        let read = (model.take_commands().into_iter()).find_map(|command| match command {
+            Command::OpenSession { generation, .. } => Some(generation),
+            _ => None,
+        });
+        let generation = read.expect("read");
+        model.apply(Event::Catalog {
+            generation,
+            result: Err(Fault {
+                message: "Session refused".into(),
+                kind: FaultKind::Refused,
+            }),
+        });
+        assert_eq!(model.page, Page::Home);
+        assert_eq!(model.push.notice, "Session refused");
+        let remote = model.remote(demo::HOST).expect("remote");
+        assert!(!remote.connected() && remote.summaries.is_empty());
+        let commands = model.take_commands();
+        let ends =
+            |command: &Command| matches!(command, Command::Disconnect(id) if id == demo::HOST);
+        assert!(commands.iter().any(ends));
+        assert!(!(commands.iter()).any(|command| matches!(command, Command::Connect { .. })));
     }
 
     #[test]

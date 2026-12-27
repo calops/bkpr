@@ -1008,6 +1008,23 @@ impl Visit {
         }
     }
 
+    /// Show `catalog`, without the usage of another session runtime. Returns whether usage has to
+    /// be watched anew: a watch opens its session by name, so a renamed one needs that too.
+    pub(crate) fn show_catalog(&mut self, catalog: PaneCatalog) -> bool {
+        let session = &catalog.session;
+        let same_runtime = self.info().is_some_and(|shown| {
+            shown.session_id == session.session_id
+                && shown.daemon_id == session.daemon_id
+                && shown.session_instance_id == session.session_instance_id
+        });
+        let watch = self.info() != Some(session);
+        if !same_runtime {
+            self.usage = Usage::default();
+        }
+        self.catalog = Some(catalog);
+        watch
+    }
+
     /// Ignore the catalog read in flight, which may predate the latest creation.
     fn supersede_read(&mut self) {
         self.generation = 0;
@@ -1368,7 +1385,7 @@ pub struct Model {
     /// Ends the connection of each remote, with any credential typed for it.
     connections: BTreeMap<String, Cancellation>,
     submit_receipts: Vec<(Occurrence, SubmitFate)>,
-    refreshing: BTreeSet<String>,
+    refreshing: BTreeMap<String, u64>,
     summary_in_flight: Option<(String, String, u64)>,
     generation: u64,
     out: Vec<Command>,
@@ -1419,7 +1436,7 @@ impl Model {
             approval_watches: BTreeSet::new(),
             connections: BTreeMap::new(),
             submit_receipts: Vec::new(),
-            refreshing: BTreeSet::new(),
+            refreshing: BTreeMap::new(),
             summary_in_flight: None,
             generation: 0,
             out: Vec::new(),
@@ -1543,7 +1560,7 @@ impl Model {
             if let Some(entry) = self.remote_mut(&remote) {
                 entry.generation = generation;
             }
-            self.refreshing.insert(remote.clone());
+            self.refreshing.insert(remote.clone(), generation);
             self.send(Command::ListSessions { remote, generation });
         }
         let mut waiting = self.remotes.iter().filter(|remote| remote.wants_password());
@@ -2870,22 +2887,28 @@ impl Model {
                 generation,
                 result,
             } => {
+                let awaited = self.refreshing.get(&remote) == Some(&generation);
+                if awaited {
+                    self.refreshing.remove(&remote);
+                }
+                let mut failed = None;
                 if let Some(entry) = self
                     .remote_mut(&remote)
                     .filter(|entry| entry.generation == generation)
                 {
                     match result {
                         Ok(sessions) => entry.sessions = Some(sessions),
-                        Err(fault) => {
-                            self.message = Some((
-                                format!("Could not refresh sessions: {}", fault.message),
-                                true,
-                            ))
-                        }
+                        Err(fault) if awaited => failed = Some(fault),
+                        Err(_) => {}
                     }
                 }
+                if let Some(fault) = failed {
+                    let message = format!("Could not refresh sessions: {}", fault.message);
+                    let terminal = fault.kind == FaultKind::Authority;
+                    self.host_failed(&remote, message.clone(), terminal);
+                    self.message = Some((message, true));
+                }
                 self.reconcile_chat_sessions(&remote);
-                self.refreshing.remove(&remote);
                 if self.refreshing.is_empty()
                     && self.manage_status.as_deref() == Some("Refreshing sessions…")
                 {
@@ -2944,7 +2967,6 @@ impl Model {
                 visit.refreshing = false;
                 match result {
                     Ok(catalog) => {
-                        let fresh = visit.catalog.is_none();
                         let missing: Vec<String> = visit
                             .expanded
                             .iter()
@@ -2961,10 +2983,10 @@ impl Model {
                         if let Creation::Unknown(_) = visit.creation {
                             visit.creation = Creation::Idle;
                         }
-                        visit.catalog = Some(catalog);
+                        let watch = visit.show_catalog(catalog);
                         let remote = visit.remote.clone();
                         self.reconcile_chat_workspaces(&remote);
-                        if fresh && self.page == Page::Workspaces {
+                        if watch && self.page == Page::Workspaces {
                             self.start_usage();
                         }
                     }
@@ -3271,17 +3293,23 @@ impl Model {
         self.reconcile();
     }
 
-    /// A session refused to open: forget its visit and show why on its Home card.
+    /// A session refused to open: forget its visit and show why on its Home card, or above the
+    /// cards if it has none, as after an alert of a remote that is switched off.
     fn session_refused(&mut self, id: &str, session: &str, message: String) {
         self.visits
             .retain(|visit| visit.remote != id || visit.session.session_id != session);
         self.go_home();
-        if let Some(entry) = self.remote_mut(id) {
-            entry.stale.remove(session);
-            entry
-                .summaries
-                .insert(session.to_owned(), Summary::Unavailable(message));
-        }
+        let Some(entry) = self
+            .remote_mut(id)
+            .filter(|entry| (entry.shown().iter()).any(|attached| attached.session_id == session))
+        else {
+            self.push.notice = message;
+            return;
+        };
+        entry.stale.remove(session);
+        entry
+            .summaries
+            .insert(session.to_owned(), Summary::Unavailable(message));
     }
 
     fn input_outcome(&mut self, generation: u64, outcome: PaneInputOutcome, submitted: bool) {
@@ -3512,6 +3540,109 @@ mod tests {
                 |command| matches!(command, Command::Connect { host, .. } if host.id == remote),
             );
             assert_eq!(connects, reconnects);
+        }
+    }
+
+    #[test]
+    fn a_failed_session_refresh_retires_only_its_own_remote() {
+        let failed = |generation, kind: &FaultKind| Event::Sessions {
+            remote: "cli".into(),
+            generation,
+            result: Err(Fault {
+                message: "early eof".into(),
+                kind: kind.clone(),
+            }),
+        };
+        for (kind, reconnects) in [(FaultKind::Other, true), (FaultKind::Authority, false)] {
+            let mut model = ready();
+            let mut other = fixed();
+            other.id = "other".into();
+            model.apply(Event::Hosts {
+                hosts: Ok(vec![fixed(), other]),
+                writable: false,
+            });
+            for id in ["cli", "other"] {
+                model.toggle_connection(id, true);
+                let (generation, _) = connecting(&mut model);
+                model.apply(Event::Discovery {
+                    remote: id.into(),
+                    generation,
+                    status: Discovery::Connected(vec![session("s1")]),
+                });
+            }
+            model.open_manage();
+            let left = model.remote("cli").unwrap().generation;
+            model.go_home();
+            model.apply(failed(left, &kind));
+            assert!(model.remote("cli").unwrap().connected());
+            model.open_manage();
+            model.apply(failed(left, &kind));
+            assert!(model.remote("cli").unwrap().connected());
+
+            model.take_commands();
+            let generation = model.remote("cli").unwrap().generation;
+            model.apply(failed(generation, &kind));
+            assert!(!model.remote("cli").unwrap().connected());
+            assert!(model.remote("other").unwrap().connected());
+            assert_eq!(model.page, Page::Manage);
+            assert_eq!(
+                model.message.as_ref().unwrap().0,
+                "Could not refresh sessions: early eof"
+            );
+            let commands = model.take_commands();
+            let disconnected: Vec<_> = (commands.iter())
+                .filter_map(|command| match command {
+                    Command::Disconnect(id) => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(disconnected, ["cli"]);
+            assert_eq!(
+                commands.iter().any(
+                    |command| matches!(command, Command::Connect { host, .. } if host.id == "cli")
+                ),
+                reconnects
+            );
+        }
+    }
+
+    #[test]
+    fn usage_follows_the_session_runtime_and_its_name() {
+        let usage = || crate::fixtures::usage(crate::chat::now_ms());
+        let mut model = workspaces();
+        model.receive_usage(usage());
+        model.go_home();
+        for (name, instance, watches, keeps) in [
+            ("rune-mobile", "instance-1", false, true),
+            ("renamed", "instance-1", true, true),
+            ("renamed", "instance-2", true, false),
+        ] {
+            model.open_session("cli", "s1", None);
+            model.take_commands();
+            let visit = model.visit().unwrap();
+            let (generation, previous) = (visit.generation, visit.usage.generation);
+            let mut catalog = crate::fixtures::catalog();
+            catalog.session.name = name.into();
+            catalog.session.session_instance_id = instance.into();
+            let session = catalog.session.clone();
+            model.apply(Event::Catalog {
+                generation,
+                result: Ok(catalog),
+            });
+            let watched = (model.take_commands().into_iter()).find_map(|command| match command {
+                Command::WatchUsage { session, .. } => Some(session),
+                _ => None,
+            });
+            assert_eq!(watched, watches.then_some(session));
+            // A replaced watch may still deliver what it had read.
+            model.apply(Event::Usage {
+                generation: previous,
+                result: Ok(usage()),
+            });
+            let shown = &model.visit().unwrap().usage;
+            assert_eq!(shown.current, !watches);
+            assert_eq!(shown.projection.is_some(), keeps);
+            model.go_home();
         }
     }
 

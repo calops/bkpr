@@ -6,8 +6,9 @@
 //! endpoint exactly as it does when windowed: this module only replaces the finger and display.
 
 use crate::app::{AppState, PHONE};
-use crate::model::{Conn, InputState, Load, Modal, Page, Summary};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::model::{Conn, FaultKind, InputState, Load, Modal, Page, Summary, Visit};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use bkpr_foreground_transport::SessionEntry;
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
 use rune::{App, TextEdit};
 use serde_json::{Value, json};
@@ -43,10 +44,16 @@ pub struct Script {
     pub expect_echo: String,
     /// Body to post in the first postable channel.
     pub post: String,
+    /// Follow the attached session through a restart, a stop and a changed SSH host key instead of
+    /// using its pane and chat. Each change is asked for in a line on standard output and awaited
+    /// as a line on standard input.
+    pub lifecycle: bool,
 }
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(40);
 const SETTLE_FRAMES: usize = 60;
+/// How long something that should not happen, or need not, is given to happen.
+const QUIET: Duration = Duration::from_secs(3);
 
 struct Driver {
     stepper: HeadlessStepper<AppState>,
@@ -111,6 +118,29 @@ impl Driver {
         self.step()
     }
 
+    /// Keep the app running for `time`, or until `done` holds. Returns whether it did.
+    fn run_for(&mut self, time: Duration, done: impl Fn(&AppState) -> bool) -> Result<bool> {
+        let start = Instant::now();
+        while start.elapsed() < time {
+            self.step()?;
+            if done(self.state()) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(false)
+    }
+
+    /// Leave the foreground as Android does when the app is closed: every watch detaches.
+    /// The worker owns no completion signal for detach, so give it a bounded grace period
+    /// before the process exits and drops its sockets.
+    fn leave(&mut self) -> Result<()> {
+        self.stepper
+            .update(|state, _| state.act(|model| model.set_foreground(false)));
+        self.run_for(Duration::from_secs(2), |_| false)?;
+        Ok(())
+    }
+
     /// Capture the screen after its navigation transition has settled (one virtual second).
     fn snap(&mut self, name: &str) -> Result<()> {
         self.stepper
@@ -165,6 +195,117 @@ fn remote_failure(state: &AppState, id: &str) -> Option<String> {
         None => Some(format!("remote {id} is not listed")),
         _ => None,
     }
+}
+
+/// Have the supervisor of this run perform `step`.
+fn ask(step: &str) -> Result<()> {
+    println!("{step}");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    ensure!(answer == "done\n", "the supervisor did not perform {step}");
+    Ok(())
+}
+
+/// Close the notice that the stopped session can no longer ask for approvals, if one comes.
+fn close_notice(driver: &mut Driver, capture: &str) -> Result<Option<String>> {
+    if !driver.run_for(QUIET, |s| s.model.prompt().is_some())? {
+        return Ok(None);
+    }
+    driver.snap(capture)?;
+    let notice = driver.state().model.prompt().context("notice closed")?;
+    ensure!(notice.notice, "the app asks for a decision");
+    let message = notice.message;
+    driver.tap("consent-affirm")?;
+    driver.wait("close_notice_ms", |s| s.model.prompt().is_none(), |_| None)?;
+    driver.snap("closed-notice")?;
+    Ok(Some(message))
+}
+
+/// The runtime of the open session, once its usage is current.
+fn watched_runtime(state: &AppState) -> Option<&str> {
+    let visit = state.model.visit()?;
+    (visit.usage.current && visit.usage.error.is_none())
+        .then(|| visit.info().map(|info| info.session_instance_id.as_str()))?
+}
+
+/// Follow `session`, which is attached and shown on Home, through its restart, its stop and a
+/// changed host key.
+fn lifecycle(driver: &mut Driver, host: &str, session: &SessionEntry) -> Result<Value> {
+    let open = format!("open-session-{}", session.session_id);
+    let retired = |s: &AppState| {
+        (s.model.page == Page::Manage).then(|| format!("retired: {:?}", s.model.message))
+    };
+    let home = |driver: &mut Driver| {
+        driver.tap("back")?;
+        driver.wait("back_home_ms", |s| s.model.page == Page::Home, |_| None)?;
+        driver.snap("home")
+    };
+
+    driver.tap(&open)?;
+    driver.wait("usage_ms", |s| watched_runtime(s).is_some(), retired)?;
+    let first = watched_runtime(driver.state()).map(str::to_owned);
+    driver.snap("04-usage")?;
+    home(driver)?;
+    ask("reopen-session")?;
+    let notice = close_notice(driver, "05-notice")?;
+    driver.tap(&open)?;
+    let ended = first.clone();
+    driver.wait(
+        "reopened_usage_ms",
+        move |s| watched_runtime(s).is_some_and(|now| Some(now) != ended.as_deref()),
+        retired,
+    )?;
+    let second = watched_runtime(driver.state()).map(str::to_owned);
+    let same_session = (driver.state().model.visit())
+        .and_then(Visit::info)
+        .is_some_and(|info| info.session_id == session.session_id);
+    driver.snap("06-reopened")?;
+
+    home(driver)?;
+    ask("stop-session")?;
+    close_notice(driver, "07-notice")?;
+    driver.tap(&open)?;
+    ensure!(
+        driver.state().model.page == Page::Workspaces,
+        "the stopped session was not opened"
+    );
+    driver.wait("refusal_ms", |s| s.model.page == Page::Home, retired)?;
+    let refusal = match (driver.state().model.remote(host))
+        .and_then(|remote| remote.summaries.get(&session.session_id))
+    {
+        Some(Summary::Unavailable(message)) if !message.is_empty() => message.clone(),
+        _ => bail!("the refusal is not on the session's card"),
+    };
+    let still_connected =
+        (driver.state().model.remote(host)).is_some_and(|remote| remote.connected());
+    driver.snap("08-refused")?;
+
+    ask("replace-host-key")?;
+    driver.tap("manage-sessions")?;
+    let refused_key = |s: &AppState| {
+        s.model.remote(host).is_some_and(|remote| {
+            matches!(&remote.conn, Conn::Failed(fault) if fault.kind == FaultKind::Authority)
+        })
+    };
+    driver.wait("retirement_ms", refused_key, |_| None)?;
+    driver.snap("09-retired")?;
+    let retirement = match (driver.state().model.remote(host)).map(|remote| &remote.conn) {
+        Some(Conn::Failed(fault)) => fault.message.clone(),
+        _ => bail!("the remote connected again"),
+    };
+    ask("retired")?;
+    let reconnected = driver.run_for(QUIET, |s| !refused_key(s))?;
+    ask("settled")?;
+    Ok(json!({
+        "session": session,
+        "runtimes": [first, second],
+        "same_session": same_session,
+        "notice": notice,
+        "refusal": refusal,
+        "connected_after_refusal": still_connected,
+        "retirement": retirement,
+        "reconnected": reconnected,
+    }))
 }
 
 /// Run the script against a live app and return the receipt.
@@ -334,6 +475,12 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
         |s| remote_failure(s, &host),
     )?;
     driver.snap("03-home")?;
+    if script.lifecycle {
+        let mut receipt = lifecycle(&mut driver, &host, &session)?;
+        driver.leave()?;
+        receipt["timings_ms"] = Value::Object(driver.timings);
+        return Ok(receipt);
+    }
 
     driver.tap(&format!("open-session-{}", session.session_id))?;
     driver.wait(
@@ -477,17 +624,7 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
 
     driver.tap("back")?;
     driver.step()?;
-    // Leave the foreground as Android does when the app is closed: every watch detaches.
-    // The worker owns no completion signal for detach, so give it a bounded grace period
-    // before the process exits and drops its sockets.
-    driver
-        .stepper
-        .update(|state, _| state.act(|model| model.set_foreground(false)));
-    let grace = Instant::now();
-    while grace.elapsed() < Duration::from_secs(2) {
-        driver.step()?;
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    driver.leave()?;
     let total = driver.started.elapsed().as_millis() as u64;
     Ok(json!({
         "setup": setup_receipt,

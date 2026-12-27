@@ -170,7 +170,62 @@ def select_readable(sock, timeout):
     return select.select([sock], [], [], timeout)[0]
 
 
-def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False):
+class Lifecycle:
+    """Restart and stop the fixture session and change the SSH host key when the client asks to."""
+
+    def __init__(self, admission, ssh_root, receipt, stop, reopen):
+        self.admission, self.ssh_root, self.receipt = admission, ssh_root, receipt
+        self.stop, self.reopen = stop, reopen
+        self.connections = {}
+        self.steps = {"reopen-session": self.reopen_session, "stop-session": stop,
+                      "replace-host-key": self.replace_host_key, "retired": lambda: None, "settled": lambda: None}
+
+    def reopen_session(self):
+        self.stop()
+        self.receipt["reopened"] = self.reopen()
+
+    def replace_host_key(self):
+        config = self.ssh_root / "sshd_config"
+        changed = self.ssh_root / "changed_sshd_config"
+        line = f"HostKey {self.ssh_root / 'host'}\n"
+        body = config.read_text()
+        require(body.count(line) == 1, "unexpected fixture host key")
+        changed.write_text(body.replace(line, f"HostKey {self.ssh_root / 'wrong-host'}\n"))
+        server = [str(changed) if part == str(config) else part for part in self.admission.sshd]
+        require(server != self.admission.sshd, "unexpected fixture sshd command")
+        self.admission.sshd = server
+
+    def supervise(self, process, log):
+        """Perform the steps the client asks for until it exits."""
+        for line in process.stdout:
+            log.write(line)
+            step = line.decode().strip()
+            if step in self.steps:
+                self.steps[step]()
+                self.connections[step] = len(self.admission.connections)
+                process.stdin.write(b"done\n")
+                process.stdin.flush()
+
+    def verify(self, client, session, logs):
+        reopened, seen = self.receipt["reopened"], self.connections
+        self.receipt["connections_at"] = seen
+        require(all(reopened[key] == session[key] for key in ("session_id", "daemon_id", "name"))
+                and reopened["session_instance_id"] != session["session_instance_id"],
+                "the fixture did not reopen the same session as a new runtime")
+        require(client["same_session"] and client["runtimes"] == [
+            session["session_instance_id"], reopened["session_instance_id"]],
+                "the client did not follow the session to its new runtime")
+        require(client["refusal"] and client["connected_after_refusal"],
+                "the client did not keep the remote of the refused session")
+        require("pin mismatch" in client["retirement"], "the changed host key was not reported")
+        require(not client["reconnected"] and seen["retired"] == seen["settled"] == len(logs),
+                "the client connected again after the host key changed")
+        after = logs[seen["replace-host-key"]:]
+        require(after and not any("Accepted publickey" in log for log in after),
+                "the client authenticated to a server with another host key")
+
+
+def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False, lifecycle=False):
     cwd = Path(owned.env["HOME"])
     receipt["versions"] = pair_versions(owned, bkpr, bkprd, cwd)
     receipt["binaries"] = {exe.name: {"sha256": digest(exe)} for exe in (bkpr, bkprd, client)}
@@ -219,12 +274,29 @@ def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False)
         stop = threading.Event()
         admission = Admission(owned, listener, bridge, sshd, bkpr, stop)
         admission.start()
+        changes = None
+        if lifecycle:
+            argv.append("--lifecycle")
+            changes = Lifecycle(
+                admission, ssh_root, receipt,
+                lambda: owned.command([bkpr, "--session", SESSION, "stop"], timeout=COMMAND_TIMEOUT,
+                                      cwd=cwd, stdin=subprocess.DEVNULL),
+                lambda: request(owned, bkpr, family, host, "session_open", name=SESSION,
+                                defaults=defaults, initial=None)["session"])
+        pipe = subprocess.PIPE if changes else None
         started = time.monotonic()
         with (out / "client.out").open("wb") as stdout, (out / "client.err").open("wb") as stderr:
             process = subprocess.Popen(list(map(str, argv)), cwd=client_env["HOME"], env=client_env,
-                                       start_new_session=True, stdout=stdout, stderr=stderr)
+                                       start_new_session=True, stdin=pipe, stdout=pipe or stdout, stderr=stderr)
             owned.children.append(("rune-client", process))
             try:
+                if changes:
+                    deadline = threading.Timer(CLIENT_TIMEOUT, process.kill)
+                    deadline.start()
+                    try:
+                        changes.supervise(process, stdout)
+                    finally:
+                        deadline.cancel()
                 code = process.wait(timeout=CLIENT_TIMEOUT)
             except subprocess.TimeoutExpired:
                 process.kill()
@@ -261,10 +333,14 @@ def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False)
         if setup_flow:
             require(authenticated <= len(admission.connections) - 1,
                     "the host key probe authenticated")
-        require(all(h.get("status") == 0 for h in admission.helpers),
-                f"a fixed helper failed: {admission.helpers}")
         client_receipt = json.loads((drive / "receipt.json").read_text())
         receipt["client"] = client_receipt
+        if changes:
+            require(not any("error" in h for h in admission.helpers), f"a fixed helper failed: {admission.helpers}")
+            changes.verify(client_receipt, session, logs)
+            return
+        require(all(h.get("status") == 0 for h in admission.helpers),
+                f"a fixed helper failed: {admission.helpers}")
 
     if setup_flow:
         pin = " ".join((ssh_root / "host.pub").read_text().split()[:2])
@@ -287,8 +363,11 @@ def main() -> None:
     parser.add_argument("--client", type=Path, required=True, help="built bkpr-rune executable")
     parser.add_argument("--sshd", default="sshd", help="native OpenSSH server executable")
     parser.add_argument("--out", type=Path, required=True, help="new evidence directory")
-    parser.add_argument("--setup-flow", action="store_true",
-                        help="add the host through the app's Add host form instead of --config/--pin")
+    flows = parser.add_mutually_exclusive_group()
+    flows.add_argument("--setup-flow", action="store_true",
+                       help="add the host through the app's Add host form instead of --config/--pin")
+    flows.add_argument("--lifecycle", action="store_true",
+                       help="follow the session through a restart, a stop and a changed SSH host key instead")
     args = parser.parse_args()
     if sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid():
         parser.error("requires the current unprivileged Linux user")
@@ -309,7 +388,7 @@ def main() -> None:
             client = freeze(args.client, bin_dir / "bkpr-rune")
             owned = OwnedProcesses(private_env(root / "s"), root)
             try:
-                run(owned, tools, bkpr, bkprd, client, root, out, receipt, args.setup_flow)
+                run(owned, tools, bkpr, bkprd, client, root, out, receipt, args.setup_flow, args.lifecycle)
             finally:
                 previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
                 try:
