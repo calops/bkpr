@@ -1,3 +1,10 @@
+## [0.24.1](https://github.com/calops/bkpr/compare/v0.24.0...v0.24.1) (2026-12-27)
+
+### Bug Fixes
+
+* **showcase:** keep the split in the spawned terminal window ([#384](https://github.com/calops/bkpr/issues/384)) ([a6d0b5f](https://github.com/calops/bkpr/commit/a6d0b5f793c661ad6f2013a6aed71e78c62a453c))
+* **tui:** enable chat widgets by default on Linux ([#380](https://github.com/calops/bkpr/issues/380)) ([e9c07c2](https://github.com/calops/bkpr/commit/e9c07c24f89f9b374679b7ac934407353bba07a6))
+
 ## [0.24.0](https://github.com/calops/bkpr/compare/v0.23.0...v0.24.0) (2026-12-27)
 
 **Before upgrading on Android:** Install the new APK over the existing app to keep your saved hosts and SSH key. Android won’t install 0.23.0 over 0.24.0. Uninstalling to go back deletes both.
