@@ -6,6 +6,7 @@ Run it like android_prompts.py, inside the same private namespace wrapper.
 
 import argparse
 import contextlib
+import re
 import sqlite3
 import subprocess
 import sys
@@ -21,8 +22,8 @@ from android_checks import check_result, run
 from android_images import picture_box
 from android_prompts import onboard
 from download import make_png
-from push import (ACTIVITY, app_nodes, boot_device, choose_download_folder, foreground_control, install, middle,
-                  native_step, node_labelled, select_text, tap_foreground, tap_shown)
+from push import (ACTIVITY, app_nodes, boot_device, choose_download_folder, foreground_control, install, labelled,
+                  middle, native_step, node_labelled, select_text, tap_foreground, tap_shown)
 from push_host import Host, SESSION
 from runtime import digest, native
 
@@ -101,7 +102,7 @@ def check_jump(lab, host, proof, *, row_only=False):
 
 
 def check_captions(lab, source, proof):
-    """Tap each caption in the post body: the picture shows in its closed card, and the other file is saved."""
+    """Tap each caption in the post body: it opens the picture's card and preview, and saves the other file."""
     require(picture_box(lab.screenshot()[1]) is None, "The picture showed before its caption was tapped")
 
     def tap_link(name):
@@ -116,9 +117,14 @@ def check_captions(lab, source, proof):
     tap_link("Image 2")
 
     def shown():
+        # The card also has a thumbnail, beside its buttons. The preview is below them.
+        node = labelled(lab, "Hide preview")
+        if not node:
+            return None
         png, screen, _ = lab.screenshot()
-        box = picture_box(screen)
-        return box and (box, png)
+        top = int(re.findall(r"-?\d+", node["bounds"])[3])
+        box = picture_box(screen.crop((0, top, screen.width, screen.height)))
+        return box and ((box[0], box[1] + top, box[2], box[3] + top), png)
 
     box, png = wait_for(shown, "tapping the picture's caption did not show it", 40)
     lab.save("caption-picture", png)

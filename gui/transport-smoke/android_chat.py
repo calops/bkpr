@@ -361,13 +361,13 @@ def check_history(lab, host, proof):
     proof["history"] = {"oldest_before": oldest, "top_before": second[oldest], "top_after": after[oldest]}
 
 
-def bench_shell(host):
-    """Start a shell in a workspace of its own through the daemon, as making one in the app is checked elsewhere."""
+def bench_shell(host, name=BENCH):
+    """Start a shell in a workspace `name` of its own through the daemon. Making one in the app is checked elsewhere."""
     spec = {"argv": [str(native("bash")), "--noprofile", "--norc"], "cwd": str(host.root), "title": "bash",
             "home": str(host.root / "bench-home"), "isolated_environment": True,
             "size": {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}}
     known = {pane["id"] for pane in panes(host)}
-    host.request(host.session_endpoint, "workspace_create", name=BENCH, initial=spec)
+    host.request(host.session_endpoint, "workspace_create", name=name, initial=spec)
     pane, = {pane["id"] for pane in panes(host)} - known
     return pane
 
