@@ -23,6 +23,9 @@ struct Credentials<Grant = CaptureGrant, DataPath = PathBuf> {
     grant: Grant,
     program: DataPath,
     socket: DataPath,
+    /// Whether Pi's launcher told its agent about widgets. Presentation only, never authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    widgets: Option<bool>,
 }
 
 /// Create an owner-only temporary directory for launch-local assets.
@@ -48,15 +51,25 @@ pub(super) fn write_private(path: &Path, contents: &[u8]) -> Result<()> {
 
 /// Store the launch grant and callback paths in a private credential file.
 pub(super) fn write_credentials(capture: &Capture, path: &Path) -> Result<()> {
+    write_launch(capture, None, path)
+}
+
+/// Store credentials with the widget answer of Pi's launcher, so this launch's MCP repeats it.
+pub(super) fn write_launch(capture: &Capture, widgets: Option<bool>, path: &Path) -> Result<()> {
     let credentials = Credentials {
         grant: &capture.grant,
         program: capture.program.as_path(),
         socket: capture.socket.as_path(),
+        widgets,
     };
     write_private(path, &serde_json::to_vec(&credentials)?)
 }
 
 pub(super) fn read_credentials(path: &Path, kind: HarnessKind) -> Result<Capture> {
+    Ok(read_launch(path, kind)?.0)
+}
+
+fn read_launch(path: &Path, kind: HarnessKind) -> Result<(Capture, Option<bool>)> {
     ensure!(
         path.is_absolute(),
         "capture credential path must be absolute"
@@ -105,18 +118,23 @@ pub(super) fn read_credentials(path: &Path, kind: HarnessKind) -> Result<Capture
         credentials.program.is_absolute() && credentials.socket.is_absolute(),
         "capture paths must be absolute"
     );
-    Ok(Capture {
+    ensure!(
+        credentials.widgets.is_none() || kind == HarnessKind::Pi,
+        "only a Pi launch stores a widget answer"
+    );
+    let capture = Capture {
         grant: credentials.grant,
         program: credentials.program,
         socket: credentials.socket,
         revoke_on_drop: false,
         ended: AtomicBool::new(false),
-    })
+    };
+    Ok((capture, credentials.widgets))
 }
 
 /// Replace this process with the shared MCP using private launch credentials.
 pub(super) fn exec_mcp(path: &Path, kind: HarnessKind) -> Result<i32> {
-    let capture = read_credentials(path, kind)?;
+    let (capture, widgets) = read_launch(path, kind)?;
     let mut command =
         Command::new(std::env::current_exe().context("locate shared MCP executable")?);
     capture.apply(&mut command);
@@ -132,6 +150,10 @@ pub(super) fn exec_mcp(path: &Path, kind: HarnessKind) -> Result<i32> {
         }
     }
     command.args(["capture", "mcp", "--harness", kind.as_str()]);
+    // An argument, unlike an environment variable, isn't passed on to other launches.
+    if let Some(widgets) = widgets {
+        command.args(["--widgets", if widgets { "true" } else { "false" }]);
+    }
     Err(command.exec()).context("execute launch-authenticated shared MCP")
 }
 
@@ -159,7 +181,23 @@ mod tests {
             "socket": "/fixture/socket"
         });
         write_private(&path, &serde_json::to_vec(&contents).unwrap()).unwrap();
-        assert!(read_credentials(&path, HarnessKind::Opencode).is_ok());
+        let (capture, widgets) = read_launch(&path, HarnessKind::Opencode).unwrap();
+        assert_eq!(widgets, None);
+        // Nothing answers on that socket, so this launch mustn't claim widgets.
+        assert!(!super::super::agent::widgets_offered(&capture));
+        let foreign = directory.path().join("foreign");
+        write_launch(&capture, Some(true), &foreign).unwrap();
+        assert!(read_launch(&foreign, HarnessKind::Opencode).is_err());
+        let mut pi = contents.clone();
+        pi["grant"]["kind"] = "pi".into();
+        let source = directory.path().join("pi");
+        write_private(&source, &serde_json::to_vec(&pi).unwrap()).unwrap();
+        let (capture, _) = read_launch(&source, HarnessKind::Pi).unwrap();
+        for told in [None, Some(false), Some(true)] {
+            let launch = directory.path().join(format!("launch-{told:?}"));
+            write_launch(&capture, told, &launch).unwrap();
+            assert_eq!(read_launch(&launch, HarnessKind::Pi).unwrap().1, told);
+        }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_credentials(&path, HarnessKind::Opencode).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

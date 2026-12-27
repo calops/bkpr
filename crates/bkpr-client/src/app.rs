@@ -23,7 +23,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd, AsRawFd, RawFd},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -6915,7 +6915,11 @@ impl App {
             }
             return Ok(());
         }
-        let scene_target = hits.hit_test(mouse.x, mouse.y);
+        let scene_target = if wheel {
+            hits.hit_test_through_blocked(mouse.x, mouse.y, &inline_widget::SURFACES)
+        } else {
+            hits.hit_test(mouse.x, mouse.y)
+        };
         let picker_target = scene_target == Some("ui:chat-picker");
         let chat_target = self.chat.visible()
             && match scene_target {
@@ -7620,8 +7624,7 @@ impl App {
             return Ok(());
         }
         if origin.is_none()
-            && hits
-                .hit_test(mouse.x, mouse.y)
+            && scene_target
                 .is_none_or(|id| matches!(id, "ui:modal" | "ui:search" | "ui:guide" | "ui:window"))
         {
             return Ok(());
@@ -8354,7 +8357,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
     );
     crate::download_paths::initialize();
     let mut composer_drop = composer_drop::ComposerDrop::default();
-    let terminal = TerminalGuard::enter()?;
+    let mut terminal = TerminalGuard::enter()?;
     let initial_size = dimensions()?;
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -8394,16 +8397,16 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         body: Rect,
         frame: bkpr_protocol::Frame,
     }
+    let stdin = std::io::stdin();
+    let mut demux = ReplyDemux::default();
+    let mut incoming = VecDeque::new();
     let result = (|| -> Result<()> {
-        let mut terminal = terminal;
         let mut renderer = Renderer::default();
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::with_capacity(256 * 1024, stdout.lock());
         out.write_all(&sessions.app_mut().colors.graphics.begin())?;
         out.flush()?;
         let mut parser = InputParser::new();
-        let mut demux = ReplyDemux::default();
-        let mut incoming = VecDeque::new();
         let mut input_buffer = [0; INPUT_CHUNK_BYTES];
         let mut scoped_panes = Vec::<String>::new();
         let mut resource_namespace = None;
@@ -10808,6 +10811,9 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         }
         Ok(())
     })();
+    // The only way out of the loop, after an error too.
+    terminal.finish_fence(stdin.as_fd(), &mut demux, incoming);
+    drop(terminal);
     result.and(sessions.finish())
 }
 
@@ -10851,6 +10857,7 @@ fn unresolved_chat_send(chat: &chat::Chat) -> Result<()> {
 }
 
 fn finish_app(mut app: App, client: &mut sessions::Attachment) -> Result<()> {
+    app.chat.widgets().retire_all();
     app.cancel_path_completion();
     app.chat.cancel_file_action();
     app.cancel_recovery();

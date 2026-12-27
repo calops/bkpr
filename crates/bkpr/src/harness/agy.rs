@@ -334,7 +334,7 @@ fn respond_to_tool(
 fn call_tool(
     capture: &Capture,
     pages: &agent::output::Pages,
-    instructions: &str,
+    (instructions, widgets): (&str, bool),
     mut message: Value,
     cancel: &CancellationToken,
 ) -> agent::ToolResult {
@@ -391,6 +391,7 @@ fn call_tool(
             // receipt after FIN. A late cancellation does not overwrite its outcome.
             agent::call(capture, name, arguments, guard, cancel)?
         };
+        value = agent::explain_widgets(name, widgets, value);
         if !ready && let agent::ToolOutput::Json(value) = &mut value {
             if let Some(object) = value.as_object_mut() {
                 object.insert("receiver_instructions".into(), json!(instructions));
@@ -608,7 +609,7 @@ pub(super) fn mcp() -> Result<i32> {
         &mut io::stdout().lock(),
         (&instructions, widgets),
         || live_context(&capture).map(|_| ()),
-        |message, cancel| call_tool(&capture, &pages, &instructions, message, cancel),
+        |message, cancel| call_tool(&capture, &pages, (&instructions, widgets), message, cancel),
     )?;
     Ok(0)
 }

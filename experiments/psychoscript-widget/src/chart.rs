@@ -247,8 +247,8 @@ fn pie(
 }
 
 /// `ui.chart({ type, labels, series: [{ name, values, color }], h, prefix, suffix })`.
-/// `type` is `"line"` (the default), `"area"`, `"bar"` or `"pie"`. Bars and pies use the
-/// first series, and a pie also takes `colors`. A script with several charts gives each a
+/// `type` is `"line"` (the default), `"area"`, `"bar"` or `"pie"`. Bars and pies take
+/// exactly one series, and a pie also takes `colors`. A script with several charts gives each a
 /// `key`.
 pub fn chart() -> HostNode {
     HostNode::new("chart", |args| {

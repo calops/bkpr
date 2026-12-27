@@ -63,6 +63,8 @@
           ./vendor/libghostty-rs
           ./vendor/vnc-rs
           ./integration
+          # The client's tests check its limits and colors against the widget host's.
+          ./experiments/psychoscript-widget/src/wire.rs
         ];
       };
     in
@@ -91,6 +93,10 @@
                 ./experiments/psychoscript-widget/Cargo.lock
                 ./experiments/psychoscript-widget/build.rs
                 ./experiments/psychoscript-widget/src
+                ./experiments/psychoscript-widget/fixture/ci-card.psychoscript
+                ./experiments/psychoscript-widget/tests
+                # Its tests run the guide's example.
+                ./integration/widgets/guide.md
                 ./LICENSE
                 ./licenses
               ];

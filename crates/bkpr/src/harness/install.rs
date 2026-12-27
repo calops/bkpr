@@ -1383,7 +1383,7 @@ pub(super) fn bridge(arguments: Vec<OsString>, hook: bool) -> Result<i32> {
             kind == HarnessKind::Codex && !hook,
             "unexpected relay context for installed integration"
         );
-        return super::agent::mcp(kind);
+        return super::agent::mcp(kind, None);
     }
     if capture_context {
         let capture = super::Capture::from_environment()?;
@@ -1404,7 +1404,7 @@ pub(super) fn bridge(arguments: Vec<OsString>, hook: bool) -> Result<i32> {
         return if kind == HarnessKind::Agy {
             super::agy::mcp()
         } else {
-            super::agent::mcp(kind)
+            super::agent::mcp(kind, None)
         };
     }
     super::agent::inactive_mcp(kind)

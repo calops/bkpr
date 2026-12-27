@@ -17,14 +17,11 @@
 //! each rectangle (4 x u32) followed by its RGBA pixels. A scene has the same two numbers,
 //! a u32 length and its bytes, a failure a u32 length and UTF-8 text. Integers are
 //! little-endian.
-use bkpr_widget_host::{MAX_SOURCE, Painted, Widget, sandbox, theme::Theme};
+use bkpr_widget_host::{MAX_SOURCE, Painted, Widget, sandbox, theme::Theme, wire::MAX_ERROR};
 use std::{
     io::{BufRead, Read, Write},
     time::Duration,
 };
-
-/// Longest failure text sent, in bytes.
-const MAX_ERROR: usize = 1024;
 
 fn head(status: u8, painted: &Painted, reply: &mut Vec<u8>) {
     let next = painted.next.map_or(u32::MAX, |next| {

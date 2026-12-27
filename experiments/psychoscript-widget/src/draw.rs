@@ -8,7 +8,10 @@ use rune::{
     col, shape::SvgPathSink,
 };
 use rune_psychoscript::{Data, HostNode, NodeArgs};
-use std::{cell::RefCell, collections::BTreeMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+};
 
 /// Most paths in one drawing.
 const MAX_ITEMS: usize = 256;
@@ -35,6 +38,8 @@ const MAX_MERMAID_ITEMS: usize = 150;
 pub(crate) type Object = BTreeMap<String, Data>;
 
 thread_local! {
+    /// The width the widget is laid out for, in points.
+    pub(crate) static WIDTH: Cell<f32> = const { Cell::new(0.0) };
     /// What was wrong with a drawing once its size was known, too late to tell the script.
     pub(crate) static PROBLEM: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -107,7 +112,7 @@ impl Budget {
     fn split(&mut self, lines: &[[[f32; 2]; 2]]) -> Result<(), String> {
         if lines.len() > MAX_SPLIT_POINTS {
             return Err(format!(
-                "a filled, dashed or translucent path has at most {MAX_SPLIT_POINTS} points"
+                "a path that is filled, dashed, translucent or not round at caps and joins has at most {MAX_SPLIT_POINTS} points"
             ));
         }
         let side = |[a, b]: [[f32; 2]; 2], p: [f32; 2]| {
@@ -380,7 +385,11 @@ pub fn draw() -> HostNode {
     })
 }
 
-/// `ui.mermaid({ text, maxW })`: a Mermaid diagram, shrunk to `maxW` points if it is wider.
+/// Left for padding around a diagram without `maxW`, in points.
+const MERMAID_MARGIN: f32 = 24.0;
+
+/// `ui.mermaid({ text, maxW })`: a Mermaid diagram, shrunk to `maxW` points if it is wider. By
+/// default, that is the widget's width less [`MERMAID_MARGIN`].
 pub fn mermaid() -> HostNode {
     HostNode::new("mermaid", |args| {
         let text = args
@@ -394,7 +403,8 @@ pub fn mermaid() -> HostNode {
             .max_items(MAX_MERMAID_ITEMS);
         style.max_width = args
             .number("maxW")
-            .map_or(544.0, |width| (width as f32).clamp(50.0, 2000.0));
+            .map_or(WIDTH.get() - MERMAID_MARGIN, |width| width as f32)
+            .clamp(50.0, 2000.0);
         let diagram = rune_mermaid::try_render(text, &style);
         let diagram = diagram.map_err(|error| format!("mermaid: {error}"))?;
         events(args, diagram).map_err(|error| format!("mermaid: {error}"))

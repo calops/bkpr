@@ -107,8 +107,7 @@ fn ambient_apis_are_absent() {
     }
 }
 
-/// Work the script budgets might miss. The regular expression outlives its budget, so
-/// only killing the process stops it: that is why the client enforces a reply deadline.
+/// Work the script budgets might miss. Runaway regexes are tested in a killable subprocess.
 #[test]
 fn work_outside_plain_script_loops() {
     let probe = |source: &'static str| {
@@ -142,12 +141,6 @@ fn work_outside_plain_script_loops() {
         eprintln!("{name}: {result:?}");
         assert!(result.is_some(), "{name}");
     }
-    let regex = probe("module.exports={render(){/^(a+)+$/.test('a'.repeat(40)+'b');return null}}");
-    eprintln!("regex backtracking: {regex:?}");
-    assert!(
-        regex.is_none(),
-        "upstream now bounds regular expressions; update the docs"
-    );
 }
 
 #[test]
@@ -268,14 +261,11 @@ fn a_timer_set_after_a_pause_and_a_slow_one_are_on_time() {
     }
     let off = (waited + left).abs_diff(Duration::from_millis(400));
     assert!(off < Duration::from_millis(60), "{off:?} off");
-    // One wait reaches the next tick, and a long time out of sight runs no more than it.
+    // One wait reaches the next tick.
     let before = widget.bgra.clone();
     let left = next(&mut widget, left + Duration::from_millis(1));
     assert!(widget.bgra != before, "no tick");
     assert!(left > Duration::from_millis(300), "{left:?}");
-    let start = Instant::now();
-    next(&mut widget, Duration::from_secs(1800));
-    assert!(start.elapsed() < Duration::from_millis(200));
 }
 
 /// A widget whose content is `node` above a box as tall as `n` counts, in points.
@@ -517,20 +507,37 @@ fn one_very_late_frame_in_sight_keeps_the_clock_right() {
 
 #[test]
 fn a_script_slower_than_its_timer_skips_ticks_but_not_time() {
-    // Each render takes longer than the timer waits.
-    let slow = "ui.box({h:(()=>{const end=Date.now()+20;while(Date.now()<end){}return 0})()})";
+    // Each render takes longer than the timer waits, and than a frame spends on late timers.
+    let slow = "ui.box({h:(()=>{const end=Date.now()+20;while(Date.now()<end){}return s*100})()})";
     let setup = "let s=0;setInterval(()=>{s++},16);setInterval(()=>{n++},1000)";
     let mut widget = counting(setup, slow);
     settle(&mut widget, 2);
-    let (before, clock) = (height(&mut widget), CLOCK.get());
+    // Ticks of the fast timer and of the one that counts seconds.
+    let counts = |widget: &mut Widget| {
+        let height = height(widget);
+        ((height / 100.0).floor(), height % 100.0)
+    };
+    // Returns the seconds counted so far.
+    let late = |widget: &mut Widget, dt| {
+        let before = counts(widget);
+        widget.frame(dt).unwrap();
+        let after = counts(widget);
+        // One tick when it was due, and one for all that were late, instead of 25 or more.
+        assert!(
+            (1.0..=3.0).contains(&(after.0 - before.0)),
+            "{before:?} {after:?}"
+        );
+        after.1
+    };
+    let (start, clock) = (counts(&mut widget).1, CLOCK.get());
+    let mut seconds = 0.0;
     for _ in 0..15 {
-        let start = Instant::now();
-        widget.frame(Duration::from_millis(400)).unwrap();
-        assert!(start.elapsed() < Duration::from_millis(200));
+        seconds = late(&mut widget, Duration::from_millis(400)) - start;
     }
     assert!((CLOCK.get() - clock - 6.0).abs() < 0.001);
-    let seconds = height(&mut widget) - before;
     assert!((5.0..=6.0).contains(&seconds), "{seconds}");
+    late(&mut widget, Duration::from_secs(1800));
+    assert!((CLOCK.get() - clock - 1806.0).abs() < 0.001);
 }
 
 #[test]
@@ -682,6 +689,74 @@ fn the_guide_example_runs_and_reacts() {
     for name in theme::NAMES {
         assert!(guide.contains(&format!("`{name}`")), "{name}");
     }
+}
+
+#[test]
+fn every_text_prop_in_the_guide_changes_the_text() {
+    let guide = include_str!("../../../integration/widgets/guide.md");
+    let props = guide.split("`ui.text(words, { ").nth(1).unwrap();
+    let props = props.split(" }").next().unwrap();
+    let draw = |props: &str| {
+        let source = format!(
+            "const ui=require('@rune/ui');module.exports={{render(){{return ui.col({{w:'full'}},[ui.text('Text 1111',{{{props}}})])}}}}"
+        );
+        let mut widget = Widget::new(&source);
+        widget.resize((360, 240), 1.0, 360.0);
+        settle(&mut widget, 3);
+        assert_eq!(widget.error(), None, "{props}");
+        let mut pixels = Vec::new();
+        widget.copy_rgba([0, 0, 360, 240], &mut pixels);
+        pixels
+    };
+    let plain = draw("");
+    for prop in props.split(", ") {
+        let value = match prop {
+            "size" => "20",
+            "weight" => "'semibold'",
+            "color" => "'accent'",
+            "tabular" => "true",
+            "textAlign" => "'end'",
+            other => panic!("no example for `{other}`"),
+        };
+        assert!(draw(&format!("{prop}:{value}")) != plain, "{prop}");
+    }
+}
+
+#[test]
+fn a_diagram_fits_the_chat_it_is_in_unless_told_otherwise() {
+    let widget = |width: &str| {
+        let source = format!(
+            "const ui=require('@rune/ui');module.exports={{render(){{return ui.col({{w:'full',pad:12}},[ui.mermaid({{text:'sequenceDiagram\\n Alice->>Bob: hello there\\n Bob->>Carol: a long message goes here\\n Carol->>Dave: another long message\\n Dave->>Eve: ok'{width}}})])}}}}"
+        );
+        Widget::new(&source)
+    };
+    let height = |widget: &mut Widget, chat: u32| {
+        widget.resize((chat, 400), 1.0, chat as f32);
+        settle(widget, 3).pop().unwrap().height
+    };
+    let mut automatic = widget("");
+    let narrow = height(&mut automatic, 400);
+    assert_eq!(narrow, height(&mut widget(",maxW:376"), 400));
+    // The same widget follows its chat.
+    let wide = height(&mut automatic, 650);
+    assert_eq!(wide, height(&mut widget(",maxW:626"), 650));
+    assert!(narrow < wide);
+}
+
+#[test]
+fn a_script_may_log_an_error_it_handled() {
+    let guide = include_str!("../../../integration/widgets/guide.md");
+    assert!(guide.contains("`console.debug`, `log`, `info`, `warn` and `error` do nothing"));
+    let mut widget = ready(
+        "module.exports={render(){for(const name of ['debug','log','info','warn','error'])console[name](new Error('x'));return null}}",
+    );
+    settle(&mut widget, 3);
+    assert_eq!(widget.error(), None);
+    assert!(
+        ready("module.exports={render(){throw new Error('x')}}")
+            .frame(STEP)
+            .is_err()
+    );
 }
 
 #[test]

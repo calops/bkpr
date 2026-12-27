@@ -101,18 +101,42 @@ const CLAUDE_INSTRUCTIONS: &str = concat!(
     "bkpr run HARNESS. control:{operation,arguments,scope?,reply?}. Ask for schemas. terminal_input needs explicit user authority; no peer delivery or implicit Enter. Never replay uncertain mutations/input. Exact IDs and cursors."
 );
 
-/// Shared preamble followed by the detailed Bkpr tool instructions.
-pub(super) fn managed_instructions() -> String {
-    format!("{CONTEXT_PREAMBLE}\n\n{INSTRUCTIONS}")
+/// Shared preamble, detailed Bkpr tool instructions and, for a capable viewer, the widget hint.
+pub(super) fn managed_instructions(widgets: bool) -> String {
+    let hint = if widgets { WIDGET_POINTER } else { "" };
+    format!("{CONTEXT_PREAMBLE}\n\n{INSTRUCTIONS}{hint}")
 }
 
 const WIDGET_URI: &str = "bkpr://widgets/guide";
 const WIDGET_GUIDE: &str = include_str!("../../../../integration/widgets/guide.md");
-const WIDGET_POINTER: &str =
-    "\n\nTo show something interactive in chat, attach a widget (bkpr://widgets/guide).";
+macro_rules! widget_cue {
+    () => {
+        "If adjusting or exploring data helps in Chat, add a widget (bkpr://widgets/guide) + text summary."
+    };
+}
+const WIDGET_POINTER: &str = concat!("\n\n", widget_cue!());
+/// Until it looks up a tool, Codex shows only the first line, up to 250 characters. This has the
+/// context preamble's rules in fewer words, so that the cue fits too.
+const CODEX_WIDGET_PREAMBLE: &str = concat!(
+    "You're in Bkpr. Pane/window/sidebar/workspace/peer requests mean Bkpr unless stated. Use Bkpr tools, not tmux/Zellij or shell searches for bkpr. ",
+    widget_cue!()
+);
 
 fn offers_widgets(identity: &Value) -> bool {
     identity["widgets"] == true
+}
+
+/// `whoami` reports viewers live, but guidance is fixed at launch. Say so when they differ.
+pub(super) fn explain_widgets(tool: &str, guided: bool, mut output: ToolOutput) -> ToolOutput {
+    if let ToolOutput::Json(identity) = &mut output
+        && tool == "whoami"
+        && !guided
+        && offers_widgets(identity)
+    {
+        identity["widgets_note"] =
+            json!("Widgets are available now. This launch lacks the guide; relaunch to get it.");
+    }
+    output
 }
 
 /// Check the authenticated viewer capability, treating unavailable identity as unsupported.
@@ -134,7 +158,10 @@ pub(super) fn mcp_instructions(kind: HarnessKind, authorized: bool, widgets: boo
         // Pi delivers the preamble through its launch-local system-prompt
         // guide, so repeating it in MCP instructions would duplicate it.
         HarnessKind::Pi => INSTRUCTIONS.into(),
-        _ => managed_instructions(),
+        HarnessKind::Codex if widgets => {
+            return format!("{CODEX_WIDGET_PREAMBLE}\n\n{INSTRUCTIONS}");
+        }
+        _ => managed_instructions(false),
     };
     if widgets {
         instructions.push_str(WIDGET_POINTER);
@@ -1256,8 +1283,14 @@ fn mcp_request(
     }
 }
 
+/// Whether to present widgets: the launcher's own answer, if it gave one, else this identity's.
+fn presents_widgets(launched: Option<bool>, identity: &Value) -> bool {
+    launched.unwrap_or_else(|| offers_widgets(identity))
+}
+
 /// Serve shared MCP tools after reauthenticating this harness's retained launch authority.
-pub(super) fn mcp(kind: HarnessKind) -> Result<i32> {
+/// `widgets` is what the launcher already told the agent; it only selects guidance.
+pub(super) fn mcp(kind: HarnessKind, widgets: Option<bool>) -> Result<i32> {
     if std::env::var_os("BKPR_AGENT_RELAY_SOCKET").is_none() {
         let capture = Capture::from_environment()?;
         if capture.grant.kind != kind {
@@ -1268,7 +1301,7 @@ pub(super) fn mcp(kind: HarnessKind) -> Result<i32> {
     if identity["harness"] != kind.as_str() {
         bail!("authenticated MCP identity does not match requested harness");
     }
-    serve_mcp(kind, true, offers_widgets(&identity))
+    serve_mcp(kind, true, presents_widgets(widgets, &identity))
 }
 
 /// Serve the common MCP without tools or daemon access outside a managed launch.
@@ -1401,7 +1434,7 @@ fn serve_mcp_io<W: Write + Send + 'static>(
                             true,
                         ));
                     }
-                    result
+                    result.map(|output| explain_widgets(name, widgets, output))
                 })();
                 let result = if dispatched {
                     result
@@ -1682,7 +1715,24 @@ mod tests {
         ] {
             assert!(!offers_widgets(&identity));
         }
-        assert!(offers_widgets(&json!({"widgets":true})));
+        let capable = json!({"widgets":true});
+        assert!(offers_widgets(&capable));
+        // A viewer that comes or goes after launch doesn't change what this launch was told.
+        assert!(presents_widgets(Some(true), &json!({})));
+        assert!(!presents_widgets(Some(false), &capable));
+        assert!(presents_widgets(None, &capable));
+        assert!(!presents_widgets(None, &json!({})));
+        let explained = |tool, guided, identity: &Value| {
+            explain_widgets(tool, guided, ToolOutput::Json(identity.clone()))
+                .into_json()
+                .unwrap()
+        };
+        let unguided = explained("whoami", false, &capable);
+        assert_eq!(unguided["widgets"], true);
+        assert!(unguided["widgets_note"].is_string());
+        assert_eq!(explained("whoami", true, &capable), capable);
+        assert_eq!(explained("whoami", false, &json!({})), json!({}));
+        assert_eq!(explained("control", false, &capable), capable);
         for kind in [
             HarnessKind::Claude,
             HarnessKind::Codex,
@@ -1698,11 +1748,20 @@ mod tests {
             if kind == HarnessKind::Claude {
                 assert!(text.encode_utf16().count() <= 4096);
             }
+            assert_eq!(text.matches(WIDGET_URI).count(), 1);
             let off = mcp_initialize(kind, true);
-            assert_eq!(
-                text.strip_suffix(WIDGET_POINTER),
-                off["instructions"].as_str()
-            );
+            let off = off["instructions"].as_str().unwrap();
+            assert!(!off.contains(WIDGET_URI));
+            if kind == HarnessKind::Codex {
+                assert!(!CODEX_WIDGET_PREAMBLE.contains('\n'));
+                assert!(CODEX_WIDGET_PREAMBLE.chars().count() <= 250);
+                assert_eq!(
+                    text.strip_prefix(CODEX_WIDGET_PREAMBLE),
+                    off.strip_prefix(CONTEXT_PREAMBLE)
+                );
+            } else {
+                assert_eq!(text.strip_suffix(WIDGET_POINTER), Some(off));
+            }
             assert_eq!(
                 mcp_initialize_with(kind, false, true),
                 mcp_initialize(kind, false)
@@ -1739,7 +1798,7 @@ mod tests {
 
     #[test]
     fn managed_harnesses_receive_one_context_preamble_and_unmanaged_mcp_is_inert() {
-        let managed = managed_instructions();
+        let managed = managed_instructions(false);
         assert_eq!(managed.matches(CONTEXT_PREAMBLE).count(), 1);
         assert!(managed.starts_with(CONTEXT_PREAMBLE));
         assert!(managed.contains(INSTRUCTIONS));

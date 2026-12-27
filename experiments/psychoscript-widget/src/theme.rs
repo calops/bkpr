@@ -7,22 +7,7 @@ use rune_kit_core::{Kit, PaletteSeed};
 use rune_psychoscript::{NodeArgs, Palette};
 use std::rc::Rc;
 
-/// What the client sends, in this order.
-pub const NAMES: [&str; 13] = [
-    "bg",
-    "card",
-    "text",
-    "text-secondary",
-    "separator",
-    "hover",
-    "press",
-    "accent",
-    "success",
-    "warning",
-    "error",
-    "accent-2",
-    "info",
-];
+pub use crate::wire::NAMES;
 /// For a client that doesn't know its colors.
 const DARK: &str = "18181b1f1f23fafafaa1a1aa3f3f4627272a3f3f4660a5fa34d399fbbf24f87171a78bfa22d3ee";
 const SERIES: [&str; 6] = ["accent", "success", "warning", "error", "accent-2", "info"];
@@ -51,12 +36,9 @@ impl Default for Theme {
 impl Theme {
     /// Read `RRGGBB` for each of [`NAMES`], without anything in between.
     pub fn parse(text: &str) -> Option<Self> {
-        if text.len() != NAMES.len() * 6 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
         let mut colors = [Color::TRANSPARENT; NAMES.len()];
-        for (index, color) in colors.iter_mut().enumerate() {
-            *color = rune::hex(&format!("#{}", &text[index * 6..][..6]))?;
+        for (color, (_, rgb)) in colors.iter_mut().zip(crate::wire::palette(text)?) {
+            *color = rune::hex(&format!("#{rgb}"))?;
         }
         Some(Self(colors))
     }

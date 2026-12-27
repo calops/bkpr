@@ -201,8 +201,11 @@ pub fn keep_gpu_files(cache: Option<&std::path::Path>, fill: bool) -> std::io::R
 /// [`keep_gpu_files`] and before reading any untrusted input.
 ///
 /// This is weaker than [`enter`]: the GPU's device files stay usable, so a driver bug
-/// stays reachable. Sockets, new processes, and signals to, limits on or access to the
-/// memory of other processes kill it. It may still signal itself, which aborting needs.
+/// stays reachable. Sockets, new processes, and signals to, limits on or direct access to the
+/// memory of other processes kill it. Shared memory, queues and semaphores that other
+/// processes can open by number or name fail, as do changes to a file's mode, owner, times or
+/// extended attributes. It may still signal itself, which aborting needs. This is a list of
+/// what is forbidden, so calls that it doesn't name stay possible.
 #[cfg(target_os = "linux")]
 pub fn enter_with_gpu() -> std::io::Result<()> {
     let core = libc::rlimit {
@@ -262,6 +265,52 @@ fn gpu_filters(own: u32) -> std::io::Result<Vec<seccompiler::BpfProgram>> {
         #[cfg(target_arch = "x86_64")]
         libc::SYS_vfork,
     ];
+    // Landlock covers none of these. They fail instead of killing, so that a driver can go on.
+    let refused = [
+        libc::SYS_shmget,
+        libc::SYS_shmat,
+        libc::SYS_shmdt,
+        libc::SYS_shmctl,
+        libc::SYS_msgget,
+        libc::SYS_msgsnd,
+        libc::SYS_msgrcv,
+        libc::SYS_msgctl,
+        libc::SYS_semget,
+        libc::SYS_semop,
+        libc::SYS_semtimedop,
+        libc::SYS_semctl,
+        libc::SYS_mq_open,
+        libc::SYS_mq_unlink,
+        libc::SYS_process_madvise,
+        libc::SYS_process_mrelease,
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        SYS_FCHMODAT2,
+        libc::SYS_fchown,
+        libc::SYS_fchownat,
+        libc::SYS_utimensat,
+        libc::SYS_setxattr,
+        libc::SYS_lsetxattr,
+        libc::SYS_fsetxattr,
+        SYS_SETXATTRAT,
+        libc::SYS_removexattr,
+        libc::SYS_lremovexattr,
+        libc::SYS_fremovexattr,
+        SYS_REMOVEXATTRAT,
+        SYS_FILE_SETATTR,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chmod,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_lchown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utime,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utimes,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_futimesat,
+    ];
     let only_if = |conditions: &[(u8, SeccompCmpOp, u64)]| {
         let conditions = conditions.iter().map(|(argument, is, value)| {
             SeccompCondition::new(*argument, Dword, is.clone(), *value)
@@ -295,6 +344,10 @@ fn gpu_filters(own: u32) -> std::io::Result<Vec<seccompiler::BpfProgram>> {
             [(libc::SYS_clone3, Vec::new())].into(),
             SeccompAction::Errno(libc::ENOSYS as u32),
         )?,
+        filter(
+            refused.map(|call| (call, Vec::new())).into_iter().collect(),
+            SeccompAction::Errno(libc::EPERM as u32),
+        )?,
         #[cfg(target_arch = "x86_64")]
         no_x32(),
         filter(rules, SeccompAction::KillProcess)?,
@@ -304,6 +357,16 @@ fn gpu_filters(own: u32) -> std::io::Result<Vec<seccompiler::BpfProgram>> {
 /// An `fcntl` command that libc has no name for.
 #[cfg(target_os = "linux")]
 const F_SETOWN_EX: u64 = 15;
+
+/// Newer calls that libc doesn't name everywhere. Their numbers are the same on x86-64 and ARM64.
+#[cfg(target_os = "linux")]
+const SYS_FCHMODAT2: i64 = 452;
+#[cfg(target_os = "linux")]
+const SYS_SETXATTRAT: i64 = 463;
+#[cfg(target_os = "linux")]
+const SYS_REMOVEXATTRAT: i64 = 466;
+#[cfg(target_os = "linux")]
+const SYS_FILE_SETATTR: i64 = 469;
 
 /// Kills for any call by its x32 number. Some x86-64 kernels take those too, and rules for
 /// the usual numbers don't match them.
@@ -431,5 +494,25 @@ mod tests {
         }
         let missing = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
         assert_eq!(verdict(libc::SYS_clone3, [0; 6]), missing);
+        let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        for (name, call) in [
+            ("shared memory", libc::SYS_shmget),
+            ("attach by number", libc::SYS_shmat),
+            ("message queue", libc::SYS_msgget),
+            ("send by number", libc::SYS_msgsnd),
+            ("semaphore", libc::SYS_semget),
+            ("semaphore by number", libc::SYS_semop),
+            ("named queue", libc::SYS_mq_open),
+            ("advice on another's memory", libc::SYS_process_madvise),
+            ("mode", libc::SYS_fchmodat),
+            ("mode with flags", SYS_FCHMODAT2),
+            ("owner", libc::SYS_fchownat),
+            ("times", libc::SYS_utimensat),
+            ("extended attribute", libc::SYS_setxattr),
+            ("extended attribute at", SYS_SETXATTRAT),
+            ("file flags", SYS_FILE_SETATTR),
+        ] {
+            assert_eq!(verdict(call, [0; 6]), refused, "{name}");
+        }
     }
 }

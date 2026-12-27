@@ -94,11 +94,14 @@ client leaves. A client over SSH reports it the same
 way, because widgets run where the client is, not where the agent is. Anything else counts
 as no: macOS, an older client or daemon, or no client attached.
 
-Pi's model isn't told up front. It finds the guide in the resource list and in the
-instructions of the `bkpr` MCP server, which Pi shows on request.
+Pi leaves MCP instructions out of its prompt, so its launcher adds the same line there. Codex
+0.179 shows its current models only the first line, up to 250 characters, until they look
+up a Bkpr tool. So there the hint is in that line, after a shorter preamble.
 
 Bkpr asks once, when the agent starts. An agent started before the first such client
 attached isn't told later, and one that was told keeps the guide after the client leaves.
+`whoami` is live instead. When it reports such a client but the agent has no guide, it adds
+`widgets_note`, which says to relaunch the agent.
 It says that somebody could run a widget, not that every reader can, and it permits nothing:
 only a press of Run starts a script.
 
@@ -127,10 +130,11 @@ light themes have an accent below 3:1 contrast.
 
 The script's time limit doesn't cover this drawing, so it has limits of its own. A drawing
 has at most 256 items, 4096 path commands, 8192 points once curves are lines, and
-coordinates up to 8192. A path that is filled, dashed or translucent has at most 2048
-points, counting the edges that close it, and 1000 dashes at the size it is drawn. One
-drawing has at most 2000 dashes, and its outlines cross at most 2000 times: beyond that,
-splitting them into triangles took seconds and ran out of memory. Charts take 8
+coordinates up to 8192. A path that is filled, dashed, translucent or drawn with other
+than round caps and joins has at most 2048 points, counting the edges that close it, and
+1000 dashes at the size it is drawn. One drawing has at most 2000 dashes, and its
+outlines cross at most 2000 times: beyond that, splitting them into triangles took
+seconds and ran out of memory. Charts take 8
 series of 366 values, pies 24 slices, and diagrams 8 KiB of text with 150 parts. Going
 over one stops the widget with a message that names it.
 
@@ -156,7 +160,7 @@ The script is untrusted. Enforced, with tests in `src/tests.rs`, `src/sandbox.rs
 | A frame carries at most one surface of pixels in 64 rectangles; error text is bounded and cleaned | TUI |
 | No GPU access for the script; its kernel limits are the same with or without a GPU | Host |
 | The GPU process reads shapes only: no script, shader, picture or path. Counts, layers, blur and total area are bounded and checked before drawing | GPU process |
-| The GPU process can read only system libraries, `/sys` and a few `/proc` files, and use GPU devices: no home folder or Bkpr files except its own cache, read-only (Landlock). Seccomp kills it for sockets, new processes, or reaching other processes with signals, limits or memory access | GPU process |
+| The GPU process can read only system libraries, `/sys` and a few `/proc` files, and use GPU devices: no home folder or Bkpr files except its own cache, read-only (Landlock). Seccomp kills it for sockets, new processes, or reaching other processes with signals, limits or direct memory access. It refuses System V and named POSIX queues, System V shared memory and semaphores, and changes to a file's mode, owner, times or extended attributes | GPU process |
 | 10 s to load the driver, before the process gets any data from the widget, then 3 s for the first frame of a new GPU process and 500 ms for each later one | TUI |
 | 50 ms of script per entry, 16 MiB script heap, no `process`, `fetch` or similar | Rune |
 
@@ -179,8 +183,8 @@ Remaining risks:
   script that found a flaw in the drawing code could reach it. It can't send its own
   shaders or commands. Without `bkpr-widget-gpu` this path doesn't exist.
 - The GPU process has a list of forbidden system calls, not of allowed ones like the host,
-  as drivers need many. Among what stays possible is changing the priority or CPU choice
-  of your other processes.
+  as drivers need many. A call that isn't on it stays possible, such as changing the
+  priority, CPU choice or memory placement of your other processes.
 - Its call limits start when the driver is loaded and has drawn an empty picture. File
   limits start before. No widget data arrives until both apply.
 - A widget can draw anything inside its slot, including a fake prompt. It can't read what

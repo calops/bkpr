@@ -432,10 +432,20 @@ impl HitMap {
 
     /// Return the topmost captured interactive cell surface at the point.
     pub fn hit_test(&self, x: u16, y: u16) -> Option<&str> {
+        self.hit_test_through_blocked(x, y, &[])
+    }
+
+    /// Hit test while letting the caller's named, unsubmitted pixel surfaces pass through.
+    /// Admitted pixel surfaces and other blockers still stop the search.
+    pub fn hit_test_through_blocked(&self, x: u16, y: u16, pass: &[&str]) -> Option<&str> {
         self.regions
             .iter()
             .rev()
-            .find(|region| (region.interactive || region.blocked) && region.rect.contains(x, y))
+            .find(|region| {
+                (region.interactive || region.blocked)
+                    && region.rect.contains(x, y)
+                    && !(region.blocked && pass.contains(&region.id.as_str()))
+            })
             .filter(|region| !region.blocked)
             .map(|region| region.id.as_str())
     }

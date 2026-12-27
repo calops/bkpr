@@ -133,6 +133,33 @@ fn a_wait_of_an_hour_ends_on_time() {
     assert_eq!(frame("f 0\n"), (u32::MAX, 70_000));
 }
 
+/// The old surface goes before the new one is made, or the largest would nearly fill the limit.
+#[test]
+fn resizing_the_largest_surface_keeps_only_one() {
+    let source = "module.exports={render(){return null}}";
+    let mut host = Host::spawn(&host_program());
+    write!(host.1, "w {}\n{source}", source.len()).unwrap();
+    for height in [4096, 4095] {
+        write!(host.1, "s 4096 {height} 1000000 4096000000\nf 0\n").unwrap();
+        assert_eq!(host.status(), Some(0));
+        host.bytes(8);
+        for _ in 0..host.number() {
+            let [x0, y0, x1, y1] = [(); 4].map(|()| host.number());
+            host.bytes(((x1 - x0) * (y1 - y0) * 4) as usize);
+        }
+    }
+    let status = std::fs::read_to_string(format!("/proc/{}/status", host.0.id())).unwrap();
+    let peak = status.lines().find_map(|line| line.strip_prefix("VmPeak:"));
+    let peak: u64 = peak
+        .unwrap()
+        .trim()
+        .trim_end_matches(" kB")
+        .parse()
+        .unwrap();
+    eprintln!("peak address space {peak} kB");
+    assert!(peak * 1024 < sandbox::ADDRESS_SPACE - (32 << 20));
+}
+
 /// Runs one attempt in its own copy of this test program, because success is death.
 fn run(name: &str) -> std::process::ExitStatus {
     Command::new(std::env::current_exe().unwrap())
@@ -166,7 +193,7 @@ fn system_access_kills_the_process() {
 /// The process that uses the GPU keeps more, but no way to files, others or the network.
 #[test]
 fn the_gpu_process_keeps_only_its_driver() {
-    for name in ["gpu nothing", "gpu files"] {
+    for name in ["gpu nothing", "gpu files", "gpu refused"] {
         assert!(run(name).success(), "{name}");
     }
     for name in ["gpu socket", "gpu fork", "gpu exec", "gpu kill"] {
@@ -323,6 +350,26 @@ fn attempt() {
             "lookups" => {
                 assert!(std::fs::metadata("/etc").is_err());
                 assert!(std::fs::read_link("/proc/self/exe").is_err());
+            }
+            "refused" => {
+                // Nothing here creates or changes anything, even without the filter: then the
+                // missing object or file would be the error.
+                const KEY: libc::key_t = 0x626b_7072;
+                let missing = c"/proc/self/bkpr-missing".as_ptr();
+                let calls: [&dyn Fn() -> i32; 7] = [
+                    &|| libc::shmget(KEY, 0, 0),
+                    &|| libc::msgget(KEY, 0),
+                    &|| libc::semget(KEY, 0, 0),
+                    &|| libc::chmod(missing, 0o600),
+                    &|| libc::chown(missing, u32::MAX, u32::MAX),
+                    &|| libc::utimensat(libc::AT_FDCWD, missing, std::ptr::null(), 0),
+                    &|| libc::removexattr(missing, c"user.bkpr".as_ptr()),
+                ];
+                for (index, call) in calls.iter().enumerate() {
+                    assert_eq!(call(), -1, "{index}");
+                    let error = std::io::Error::last_os_error().raw_os_error();
+                    assert_eq!(error, Some(libc::EPERM), "{index}");
+                }
             }
             "nothing" => std::thread::spawn(|| ()).join().unwrap(),
             "socket" => drop(std::net::TcpStream::connect("127.0.0.1:9")),

@@ -13,17 +13,14 @@ mod draw;
 pub mod sandbox;
 pub mod scene;
 pub mod theme;
+pub mod wire;
+
+pub use wire::{MAX_RECTS, MAX_SIDE, MAX_SOURCE};
 
 /// Per-entry script time budget.
 pub const SCRIPT_TIME: Duration = Duration::from_millis(50);
 /// Reachable script heap budget.
 pub const SCRIPT_HEAP: usize = 16 << 20;
-/// Largest accepted surface side, in pixels.
-pub const MAX_SIDE: u32 = 4096;
-/// Most changed rectangles in one frame. Together they cover at most one surface.
-pub const MAX_RECTS: usize = 64;
-/// Largest accepted script, in bytes.
-pub const MAX_SOURCE: usize = 64 << 10;
 
 /// What changed since the previous frame.
 pub struct Painted {
@@ -38,6 +35,7 @@ pub struct Painted {
 /// One script, its retained layout and its pixels.
 pub struct Widget {
     rt: Runtime<Script>,
+    theme: theme::Theme,
     painter: CpuPainter,
     bgra: Vec<u8>,
     scenes: scene::Writer,
@@ -106,9 +104,19 @@ impl Widget {
                 let performance = ctx.new_object(1);
                 ctx.obj_set_str(performance, "now", now);
                 host.global("performance", performance);
+                // A failed render is only logged, so an error line has to mean a failure.
+                // What the script logs itself isn't one, and nothing shows it.
+                let ctx = host.ctx();
+                let console = ctx.new_object(5);
+                for name in ["debug", "log", "info", "warn", "error"] {
+                    let ignore = ctx.new_local_fn(name, |_, _| Ok(Val::UNDEFINED));
+                    ctx.obj_set_str(console, name, ignore);
+                }
+                host.global("console", console);
                 Ok(())
             });
         draw::PROBLEM.set(None);
+        draw::WIDTH.set(0.0);
         chart::HOVERED.take();
         CLOCK.set(0.0);
         QUIET_UNTIL.set(0.0);
@@ -122,6 +130,7 @@ impl Widget {
             .set_support(OutlineSupport::MasksOnly);
         Self {
             rt,
+            theme,
             painter: CpuPainter::new(1),
             bgra: Vec::new(),
             scenes: scene::Writer::default(),
@@ -134,18 +143,31 @@ impl Widget {
     /// out for in points.
     pub fn resize(&mut self, (width, height): (u32, u32), scale: f32, layout: f32) {
         assert!((1..=MAX_SIDE).contains(&width) && (1..=MAX_SIDE).contains(&height));
-        assert!((0.019..=8.01).contains(&scale) && layout > 0.0);
+        assert!(wire::SCALES.contains(&scale) && layout > 0.0);
         self.size = (width, height);
         self.scale = scale;
+        // Free the old surface first: the process can't hold two of the largest.
+        self.bgra = Vec::new();
         self.bgra = vec![0; width as usize * height as usize * 4];
         self.painter.forget();
+        if draw::WIDTH.replace(layout) != layout {
+            // Diagrams without a width of their own follow it.
+            self.restyle();
+        }
         self.rt.set_viewport((layout, height as f32 / scale), scale);
     }
 
     /// Use other theme colors from the next frame on. The script keeps its state.
     pub fn set_theme(&mut self, theme: theme::Theme) {
+        self.theme = theme;
         self.rt.set_system_dark(theme.env().system_dark);
-        self.rt.state.set_palette(theme.palette());
+        self.restyle();
+    }
+
+    /// Render the script again on the next frame. Rune keeps what it returned until the script
+    /// or its palette changes, so set the palette even if it is the same.
+    fn restyle(&mut self) {
+        self.rt.state.set_palette(self.theme.palette());
         RESTYLED.set(true);
     }
 

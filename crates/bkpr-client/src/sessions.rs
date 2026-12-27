@@ -945,6 +945,9 @@ impl Coordinator {
             self.channel_activation = None;
         }
         let session = &mut self.sessions[index];
+        if let Some(app) = &mut session.app {
+            app.chat.widgets().retire_all();
+        }
         let mut owner = session.owner.take();
         let retirement_token = if graceful && owner.is_some() {
             if let Some(owner) = &mut owner {
@@ -2644,6 +2647,7 @@ impl Coordinator {
             .iter_mut()
             .filter_map(|session| session.app.as_mut())
         {
+            app.chat.widgets().retire_all();
             app.chat.cancel_file_action();
         }
         let replacement = self.jobs.scope()?;
@@ -3063,6 +3067,71 @@ mod tests {
         assert!(coordinator.app_mut().colors.graphics.expire(late));
         assert_eq!(told(&mut coordinator, &listeners[0]), Some(false));
         assert_eq!(told(&mut coordinator, &listeners[1]), Some(false));
+    }
+
+    /// Other cleanup can take long, and a widget must not go on drawing or running its
+    /// script meanwhile. Here it never ends before the widget does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_widget_ends_before_the_rest_of_its_session_or_client() {
+        use crate::app::inline_widget::REPORT;
+        use std::{io::Read, sync::mpsc};
+        // Work that waits for the widget to end, and says whether it did.
+        let slow = |peer: std::os::unix::net::UnixStream| {
+            let (tell, told) = mpsc::channel();
+            let wait = move || {
+                let _ = tell.send(matches!((&peer).read(&mut [0]), Ok(0)));
+            };
+            (wait, told)
+        };
+
+        // Its connection fails while both workers still retire earlier ones.
+        let (mut coordinator, _input) = coordinator_fixture();
+        let peer = coordinator.app_mut().chat.run_unanswered_widget();
+        let (client, _, backend, _lifetime) = super::super::tests::remote_test_client();
+        drop(backend);
+        coordinator.sessions[0].owner = Some(Attachment::Local(client));
+        let mut busy = Vec::new();
+        for index in 0..2 {
+            let (release, held) = mpsc::channel::<()>();
+            let retirements = coordinator.retirement_jobs.as_mut().unwrap();
+            retirements
+                .submit(format!("busy:{index}"), move || {
+                    let _ = held.recv();
+                    Ok(Retirement { error: None })
+                })
+                .unwrap();
+            busy.push(release);
+        }
+        coordinator.retire_current(0, false).unwrap();
+        let (wait, told) = slow(peer);
+        wait();
+        assert!(told.recv().unwrap(), "a failed connection");
+        drop(busy);
+
+        // The client ends while a job of its own still runs.
+        let (mut coordinator, _input) = coordinator_fixture();
+        let (wait, told) = slow(coordinator.app_mut().chat.run_unanswered_widget());
+        let job = move || {
+            wait();
+            Ok(Background::WidgetPrograms(Support::Missing))
+        };
+        coordinator.jobs.submit(PROBE.into(), job).unwrap();
+        let _ = coordinator.finish();
+        assert!(told.recv().unwrap(), "the end of the client");
+
+        // The same for a job of the session.
+        let (mut app, _input) = fixture();
+        let (wait, told) = slow(app.chat.run_unanswered_widget());
+        let job = move || {
+            wait();
+            Ok(Background::WidgetReport)
+        };
+        app.jobs.submit(REPORT.into(), job).unwrap();
+        let (client, _, backend, _lifetime) = super::super::tests::remote_test_client();
+        drop(backend);
+        let _ = finish_app(app, &mut Attachment::Local(client));
+        assert!(told.recv().unwrap(), "the end of a session");
     }
 
     #[test]

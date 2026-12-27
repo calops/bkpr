@@ -294,6 +294,18 @@ impl Endpoint {
         Self::admin(socket)
     }
 
+    #[cfg(test)]
+    pub(crate) fn registered_fixture(socket: &Path, session: &str) -> Self {
+        Self::from_connector(
+            Arc::new(LocalConnector(socket.to_owned())),
+            Some(ClientAuthority {
+                client_id: "fixture-client".into(),
+                token: "fixture-token".into(),
+            }),
+            Some(session.into()),
+        )
+    }
+
     /// Local authoritative lifecycle state, shared by every endpoint clone.
     /// This does not turn an earlier unrelated request failure into cancellation.
     pub fn is_revoked(&self) -> bool {

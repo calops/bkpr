@@ -17,7 +17,7 @@ use bkpr_tui_framework::{
 };
 use std::{
     collections::VecDeque,
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::File,
     io::{BufReader, ErrorKind, Read, Write},
     os::{
@@ -378,17 +378,27 @@ impl Drop for Worker {
 
 /// Read one posted script with current channel access, checking it is the posted file.
 fn fetch(
-    endpoint: &Endpoint,
+    transfer: TransferClient<'_>,
     channel: &ChannelId,
     posted: &AttachmentDescriptor,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let (found, bytes) = TransferClient::User(endpoint)
+    let (found, bytes) = transfer
         .read_file_bytes(channel, &posted.id, MAX_SOURCE_BYTES as usize, cancel)?
         .context("the script is too large")?;
-    let digest = |file: &AttachmentDescriptor| file.file.as_ref().map(|file| file.sha256.clone());
     ensure!(
-        found.id == posted.id && runnable(&found) && digest(&found) == digest(posted),
+        found.id == posted.id
+            && found.byte_len == posted.byte_len
+            && runnable(posted)
+            && runnable(&found)
+            && posted
+                .file
+                .as_ref()
+                .zip(found.file.as_ref())
+                .is_some_and(|(posted, found)| {
+                    posted.session_id == found.session_id
+                        && posted.sha256.eq_ignore_ascii_case(&found.sha256)
+                }),
         "the script isn't the posted file"
     );
     String::from_utf8(bytes).context("the script isn't UTF-8 text")
@@ -493,6 +503,10 @@ pub(super) enum Support {
     Ready(Arc<Programs>),
 }
 
+fn opted_in(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
 /// Look for a host program that `trusted` accepts and a kernel with the filter it locks
 /// itself into. It opens files, so keep it off the interface's thread.
 pub(super) fn probe() -> Support {
@@ -500,7 +514,7 @@ pub(super) fn probe() -> Support {
     if !cfg!(target_os = "linux") {
         return Support::Missing;
     }
-    if std::env::var_os("BKPR_WIDGETS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+    if !opted_in(std::env::var_os("BKPR_WIDGETS").as_deref()) {
         return Support::Off;
     }
     let find = |name| program(name).filter(|path| trusted(path).is_ok());
@@ -1400,6 +1414,17 @@ pub(super) struct InlineWidgets {
     theme: (u64, Option<Arc<str>>),
 }
 
+fn encode_theme(theme: &Theme) -> Option<Arc<str>> {
+    use std::fmt::Write as _;
+
+    let colors = widget_colors(theme)?;
+    let mut encoded = String::with_capacity(colors.len() * 6);
+    for [r, g, b] in colors {
+        write!(encoded, "{r:02x}{g:02x}{b:02x}").expect("writing to a String");
+    }
+    Some(encoded.into())
+}
+
 impl InlineWidgets {
     /// Fetch scripts through this attachment. Nothing is offered before `set_support`.
     pub(super) fn new(endpoint: &Endpoint) -> Self {
@@ -1435,11 +1460,7 @@ impl InlineWidgets {
     /// Use the theme the chat is painted with, from the next `commit` on.
     pub(super) fn set_theme(&mut self, theme: &Theme) {
         if self.theme.0 != theme.revision() {
-            let hex = |colors: [[u8; 3]; 13]| {
-                let hex = |[r, g, b]: [u8; 3]| format!("{r:02x}{g:02x}{b:02x}");
-                colors.map(hex).concat().into()
-            };
-            self.theme = (theme.revision(), widget_colors(theme).map(hex));
+            self.theme = (theme.revision(), encode_theme(theme));
         }
     }
 
@@ -1475,7 +1496,7 @@ impl InlineWidgets {
             // First, so nothing is downloaded for a host that can't run it.
             let host = trusted(&programs.host)?;
             Ok(Script {
-                source: fetch(&endpoint, &channel, &file, cancel)?,
+                source: fetch(TransferClient::User(&endpoint), &channel, &file, cancel)?,
                 host,
                 // Optional: without it, the CPU draws.
                 gpu: programs
@@ -1723,6 +1744,8 @@ impl InlineWidgets {
 
     /// End every widget.
     pub(super) fn retire_all(&mut self) {
+        self.large = false;
+        self.channel = None;
         if !self.items.is_empty() {
             self.items.clear();
             self.maximized = None;
@@ -2096,8 +2119,195 @@ fn visible(origin: (i32, i32), (columns, rows): (u16, u16), history: Rect) -> Op
 }
 
 #[cfg(test)]
+#[path = "../../../experiments/psychoscript-widget/src/wire.rs"]
+mod host_wire;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_opt_in_enables_widgets() {
+        use std::os::unix::ffi::OsStrExt;
+
+        for (value, enabled) in [
+            (None, false),
+            (Some(b"".as_slice()), false),
+            (Some(b"0".as_slice()), false),
+            (Some(b"true".as_slice()), false),
+            (Some(b"01".as_slice()), false),
+            (Some(b"1 ".as_slice()), false),
+            (Some(b"1\xff".as_slice()), false),
+            (Some(b"1".as_slice()), true),
+        ] {
+            assert_eq!(opted_in(value.map(OsStr::from_bytes)), enabled, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn widget_fetch_accepts_only_the_verified_posted_file() {
+        use bkpr_protocol::{
+            Payload,
+            channels::{AttachmentFile, AttachmentId, ChannelRequest, ChannelResponse},
+        };
+        use sha2::{Digest, Sha256};
+
+        let directory = tempfile::tempdir().unwrap();
+        let host_path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("card.psychoscript");
+        let source = b"ui.text('hello')";
+        std::fs::write(&host_path, source).unwrap();
+        let original = AttachmentDescriptor {
+            id: AttachmentId("posted-card".into()),
+            media_type: AttachmentMediaType::File,
+            alt_text: None,
+            byte_len: source.len() as u32,
+            file: Some(AttachmentFile {
+                session_id: "session".into(),
+                host_path,
+                display_name: "card.psychoscript".into(),
+                mime_type: WIDGET_MIME.into(),
+                sha256: format!("{:x}", Sha256::digest(source)),
+                download_only: false,
+            }),
+        };
+        let channel = ChannelId("thread".into());
+        let fetch_resolved = |posted: &AttachmentDescriptor, resolved: &AttachmentDescriptor| {
+            let connect = |request| {
+                let ChannelRequest::ResolveAttachment {
+                    channel_id,
+                    attachment_id,
+                } = request
+                else {
+                    panic!("expected an authorized attachment resolution");
+                };
+                assert_eq!(channel_id, channel);
+                assert_eq!(attachment_id, original.id);
+                let (stream, _peer) = UnixStream::pair()?;
+                Ok((
+                    stream,
+                    Payload::Channels(ChannelResponse::AttachmentResolved {
+                        attachment: resolved.clone(),
+                    }),
+                ))
+            };
+            fetch(
+                TransferClient::Relay { connect: &connect },
+                &channel,
+                posted,
+                &CancellationToken::new(),
+            )
+        };
+
+        assert_eq!(
+            fetch_resolved(&original, &original).unwrap().as_bytes(),
+            source
+        );
+
+        // A valid replacement resolves under the same ID and is internally
+        // consistent. Its verified bytes still do not belong to this post.
+        let mut replacement = original.clone();
+        let found = replacement.file.as_mut().unwrap();
+        let substituted = b"ui.text('other')";
+        assert_eq!(substituted.len(), source.len());
+        std::fs::write(&found.host_path, substituted).unwrap();
+        found.sha256 = format!("{:x}", Sha256::digest(substituted));
+        assert_eq!(
+            fetch_resolved(&original, &replacement)
+                .unwrap_err()
+                .to_string(),
+            "the script isn't the posted file"
+        );
+        assert_eq!(
+            fetch_resolved(&original, &original)
+                .unwrap_err()
+                .to_string(),
+            "attachment digest mismatch"
+        );
+
+        let mut wrong_size = replacement.clone();
+        wrong_size.byte_len -= 1;
+        assert_eq!(
+            fetch_resolved(&wrong_size, &replacement)
+                .unwrap_err()
+                .to_string(),
+            "the script isn't the posted file"
+        );
+
+        let mut disabled = replacement.clone();
+        disabled.file.as_mut().unwrap().download_only = true;
+        assert_eq!(
+            fetch_resolved(&replacement, &disabled)
+                .unwrap_err()
+                .to_string(),
+            "the script isn't the posted file"
+        );
+    }
+
+    #[test]
+    fn the_host_can_decode_each_client_palette_role_and_admit_its_limits() {
+        use bkpr_protocol::ColorSource::Rgb;
+        use bkpr_tui_framework::{ColorProbe, Role, ThemeStyles, default_style};
+
+        let mut theme = Theme::default();
+        theme.update(&ColorProbe::default(), 0, |_| {
+            let base = std::array::from_fn(|index| {
+                let n = index as u8;
+                let mut style = default_style();
+                style.foreground_source = Rgb([n, 0x4a, 0xfe]);
+                style.background_source = Rgb([n, 0xbc, 0x21]);
+                style
+            });
+            let selected = base.clone();
+            let mut panel = base.clone();
+            panel[Role::Base as usize].background_source = Rgb([0x12, 0x34, 0x56]);
+            ThemeStyles {
+                base,
+                selected,
+                panel,
+            }
+        });
+        let packet = encode_theme(&theme).unwrap();
+        let received: std::collections::BTreeMap<_, _> =
+            host_wire::palette(&packet).unwrap().collect();
+        let style_rgb = |role: Role, ink| {
+            if ink {
+                format!("{:02x}4afe", role as u8)
+            } else {
+                format!("{:02x}bc21", role as u8)
+            }
+        };
+        assert_eq!(received.len(), 13);
+        assert_eq!(received["card"], "123456");
+        for (name, role, ink) in [
+            ("bg", Role::Base, false),
+            ("text", Role::Base, true),
+            ("text-secondary", Role::Muted, true),
+            ("separator", Role::Border, true),
+            ("hover", Role::Hover, false),
+            ("press", Role::Selected, false),
+            ("accent", Role::Accent, true),
+            ("success", Role::Success, true),
+            ("warning", Role::Warning, true),
+            ("error", Role::Error, true),
+            ("accent-2", Role::Secondary, true),
+            ("info", Role::Info, true),
+        ] {
+            assert_eq!(received[name], style_rgb(role, ink), "{name}");
+        }
+
+        assert_eq!(MAX_SIDE, host_wire::MAX_SIDE);
+        assert_eq!(MAX_SOURCE_BYTES as usize, host_wire::MAX_SOURCE);
+        assert_eq!(MAX_RECTS as usize, host_wire::MAX_RECTS);
+        assert_eq!(MAX_SCENE, host_wire::MAX_SCENE);
+        const { assert!(MAX_ERROR_BYTES >= host_wire::MAX_ERROR) };
+        for scale in [SCALES.0, SCALES.1] {
+            assert!(host_wire::SCALES.contains(&(scale as f32)));
+        }
+    }
 
     const HISTORY: Size = Size {
         cols: 80,

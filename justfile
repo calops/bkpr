@@ -184,7 +184,7 @@ sandbox-verify name dir:
 test-sandbox-paths:
     bash scripts/test-sandbox-paths.sh
 
-# Prepare the same pinned engine and run the native workspace tests.
+# Prepare the pinned engine and run the native tests, plus widget tests on Linux.
 test:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -196,6 +196,9 @@ test:
     export BKPR_GHOSTTY_VT_DIR="$(bash scripts/prepare-ghostty-vt.sh --print-prefix)"
     export GHOSTTY_INSTALL_DIR="$BKPR_GHOSTTY_VT_DIR"
     cargo test --locked --workspace
+    if [[ "$(uname -s)" == Linux ]]; then
+        experiments/psychoscript-widget/cargo.sh test --locked
+    fi
 
 # Capture the isolated README demo using an existing matching native pair.
 screenshot bkpr_bin="target/debug/bkpr" bkprd_bin="target/debug/bkprd" output="target/showcase/site/showcase.png" frontend_bin="":

@@ -92,7 +92,7 @@ impl Probe {
     }
 }
 
-fn parse_private_position(params: &[u8]) -> Option<(u16, u16)> {
+pub(super) fn parse_private_position(params: &[u8]) -> Option<(u16, u16)> {
     let mut fields = std::str::from_utf8(params).ok()?.split(';');
     let row: u16 = fields.next()?.parse().ok()?;
     let col: u16 = fields.next()?.parse().ok()?;

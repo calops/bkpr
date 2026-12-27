@@ -13,6 +13,10 @@ rustPlatform.buildRustPackage {
   pname = "bkpr-widget-host";
   version = "0-unstable";
   inherit src;
+  outputs = [
+    "out"
+    "testPrograms"
+  ];
   sourceRoot = "${src.name}/experiments/psychoscript-widget";
   cargoLock = {
     lockFile = "${src}/experiments/psychoscript-widget/Cargo.lock";
@@ -33,8 +37,28 @@ rustPlatform.buildRustPackage {
     fi
     export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
   '';
-  # The sandbox tests need a real kernel interface and a GPU.
-  doCheck = false;
+  # Compile against the same vendored dependencies and release artifacts. Run
+  # the harness as the CI runner user, outside the Nix build sandbox.
+  doCheck = true;
+  cargoCheckType = "release";
+  cargoTestFlags = [
+    "--locked"
+    "--no-run"
+    "--lib"
+    "--test"
+    "sandbox"
+  ];
+  postCheck = ''
+    for name in bkpr_widget_host sandbox; do
+      for file in target/${stdenv.hostPlatform.rust.rustcTarget}/release/deps/"$name"-*; do
+        # The host itself has the same name. Only a test program reads this variable.
+        if [ -x "$file" ] && grep -qF RUST_TEST_THREADS "$file"; then
+          install -Dm755 "$file" "$testPrograms/bin/$name"
+        fi
+      done
+      test -x "$testPrograms/bin/$name"
+    done
+  '';
   postInstall = ''
     (
       cd ../..

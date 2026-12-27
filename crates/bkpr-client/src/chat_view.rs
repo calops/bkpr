@@ -4457,6 +4457,32 @@ impl Chat {
         tests::open_widget_post(self);
     }
 
+    /// Open a channel with one posted widget and run it. Returns the daemon's end of its
+    /// request for the script. It is never answered, so it closes when the widget ends.
+    #[cfg(target_os = "linux")]
+    pub(in crate::app) fn run_unanswered_widget(&mut self) -> std::os::unix::net::UnixStream {
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("channels.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let host = directory.path().join("host");
+        std::fs::write(&host, b"").unwrap();
+        std::fs::set_permissions(&host, PermissionsExt::from_mode(0o500)).unwrap();
+        self.open_widget_post();
+        self.paint.widget = inline_widget::InlineWidgets::with_host(
+            host,
+            crate::transport::Endpoint::registered_fixture(&socket, "fixture-session"),
+        );
+        let (sequence, image) = (1, 0);
+        self.toggle_widget(inline_widget::Key { sequence, image }, false);
+        assert_eq!(self.paint.widget.running_count(), 1);
+        let (mut peer, _) = listener.accept().unwrap();
+        let limit = Some(std::time::Duration::from_secs(5));
+        peer.set_read_timeout(limit).unwrap();
+        crate::transport::test_wire::read_request(&mut peer).unwrap();
+        peer
+    }
+
     /// Whether the last paint offers Run.
     pub(in crate::app) fn offers_run(&self) -> bool {
         let run = |hit| matches!(hit, Hit::WidgetControl { running: false, .. });
@@ -7334,6 +7360,225 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_stop_and_teardown_use_the_exact_painted_widget_and_channel() {
+        use std::{
+            io::Read,
+            os::{
+                fd::AsRawFd,
+                unix::{fs::PermissionsExt, net::UnixListener},
+            },
+            time::Duration,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("channels.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let host = directory.path().join("host");
+        // A trusted executable for admission. No fetch reply is ever sent,
+        // so the worker must cancel before it can attempt to execute it.
+        std::fs::write(&host, b"").unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let endpoint = crate::transport::Endpoint::registered_fixture(&socket, "fixture-session");
+        let mut chat = Chat::new(&endpoint);
+        open_channel(&mut chat, 1);
+        let here = chat.active.as_ref().unwrap().id.clone();
+        let there = ChannelId("other-channel".into());
+        let mut other = chat.summary().unwrap().clone();
+        other.id = there.clone();
+        other.name = "#other".into();
+        chat.catalog.insert(there.clone(), other);
+        let mut post = attachment_post(1, &["first.psychoscript", "second.psychoscript"]).message;
+        post.text = "![first](attachment:file-1-0)\n\n![second](attachment:file-1-1)".into();
+        for descriptor in &mut post.attachments {
+            descriptor.file.as_mut().unwrap().mime_type = crate::channel_files::WIDGET_MIME.into();
+        }
+        let history = &mut chat.active.as_mut().unwrap().history;
+        history.entries = VecDeque::from([Entry::new(CopyAction::Save, post)]);
+        history.loaded = true;
+        chat.offer_widgets(&inline_widget::ready(host));
+
+        let key = |image| inline_widget::Key { sequence: 1, image };
+        let draw = |chat: &mut Chat| {
+            let theme = Theme::default();
+            let screen = Size {
+                cols: 84,
+                rows: 44,
+                ..size()
+            };
+            let outer = Rect {
+                width: screen.cols,
+                height: screen.rows,
+                ..Rect::default()
+            };
+            chat.paint(outer, screen, &theme, false, true, true, BACKGROUNDS);
+            paint_plain_buttons(chat, &theme);
+        };
+        let button = |chat: &Chat, image, running| {
+            chat.paint
+                .hits
+                .iter()
+                .find_map(|&(rect, hit)| match hit {
+                    Hit::WidgetControl {
+                        key: target,
+                        running: own,
+                        ..
+                    } if target == key(image) && own == running => Some((rect.x, rect.y)),
+                    _ => None,
+                })
+                .expect("visible Run or Stop button")
+        };
+        let click = |chat: &mut Chat, from, to| {
+            chat.update_button_pointer(Some(from));
+            assert!(chat.press_button());
+            chat.update_button_pointer(Some(to));
+            assert!(matches!(chat.release_button(false), Effect::None));
+        };
+        let accept = |image| {
+            let mut fd = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd is an open listener and the pointer is valid for one pollfd.
+            assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let operation = crate::transport::test_wire::read_request(&mut peer)
+                .unwrap()
+                .operation;
+            let bkpr_protocol::Operation::Client { request, .. } = operation else {
+                panic!("expected a registered file request");
+            };
+            assert!(matches!(
+                *request,
+                bkpr_protocol::Operation::Channels {
+                    request: ChannelRequest::ResolveAttachment { channel_id, attachment_id }
+                } if channel_id == here && attachment_id.0 == format!("file-1-{image}")
+            ));
+            peer
+        };
+        let canceled = |mut peer: std::os::unix::net::UnixStream| {
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "old fetch is still open");
+        };
+
+        draw(&mut chat);
+        let first = button(&chat, 0, false);
+        let second = button(&chat, 1, false);
+        click(&mut chat, first, second);
+        assert_eq!(
+            chat.widgets().running_count(),
+            0,
+            "release on another card starts nothing"
+        );
+
+        click(&mut chat, second, second);
+        let fetch = accept(1);
+        assert!(chat.widgets().running(key(1)));
+        assert!(!chat.widgets().running(key(0)));
+        draw(&mut chat);
+        let stop = button(&chat, 1, true);
+        click(&mut chat, stop, stop);
+        canceled(fetch);
+        assert_eq!(chat.widgets().running_count(), 0);
+
+        draw(&mut chat);
+        let second = button(&chat, 1, false);
+        click(&mut chat, second, second);
+        let fetch = accept(1);
+        chat.select(there);
+        canceled(fetch);
+        assert_eq!(chat.widgets().running_count(), 0);
+
+        chat.select(here.clone());
+        draw(&mut chat);
+        let first = button(&chat, 0, false);
+        click(&mut chat, first, first);
+        let fetch = accept(0);
+        chat.close();
+        canceled(fetch);
+        assert_eq!(chat.widgets().running_count(), 0);
+    }
+
+    #[test]
+    fn wheel_over_an_unsubmitted_widget_scrolls_chat_not_hidden_panes() {
+        use bkpr_tui_framework::pixel_view::{Fit, TileDamage, View};
+
+        let (mut app, input) = fixture();
+        attach_fixture(&mut app);
+        crate::app::tests::show_chat(&mut app, "workspace");
+        open_channel(&mut app.chat, 1);
+        let mut post = attachment_post(1, &[]).message;
+        post.text = "Previous paragraph\n\n".repeat(40);
+        let history = &mut app.chat.active.as_mut().unwrap().history;
+        history.loaded = true;
+        history.entries = VecDeque::from([Entry::new(CopyAction::Save, post)]);
+
+        let size = size();
+        let theme = Theme::default();
+        let outer = app.chat_rect(size).unwrap();
+        app.chat
+            .paint(outer, size, &theme, false, false, true, BACKGROUNDS);
+        let (x, y) = app
+            .chat
+            .paint
+            .hits
+            .iter()
+            .find_map(|&(rect, hit)| {
+                matches!(hit, Hit::History(_)).then_some((outer.x + rect.x, outer.y + rect.y))
+            })
+            .expect("visible history row");
+        let body = Rect {
+            x,
+            y,
+            width: 1,
+            height: 1,
+        };
+        let fit = Fit::new((size.cell_width, size.cell_height), body.size(size)).unwrap();
+        let mut view = View::new(fit);
+        let mut damage = TileDamage::new(fit);
+        damage.set_fixed(true);
+        damage.damage(0..size.cell_width, 0..size.cell_height);
+        let pixels = vec![255; (size.cell_width * size.cell_height * 4) as usize];
+        let update = damage
+            .rasterize(&pixels, bkpr_protocol::PixelFormat::Rgba, 1)
+            .unwrap()
+            .unwrap();
+        view.apply(update, &mut Vec::new());
+        let host = bkpr_tui_framework::ColorProbe::default();
+        let tail = app.chat.paint.start;
+        assert!(tail >= 3);
+        for (id, offset) in [("other:live", 0), (inline_widget::SURFACES[0], 3)] {
+            let hits = Scene {
+                size,
+                surfaces: vec![
+                    Surface {
+                        id: "ui:chat",
+                        rect: outer,
+                        frame: &app.chat.surface().frame,
+                        content: SurfaceContent::Cells,
+                        palette: None,
+                        selection: &[],
+                        search: &[],
+                        focused: true,
+                        faint: false,
+                    },
+                    view.surface(id, body, size, &host).unwrap(),
+                ],
+            }
+            .hit_map();
+            assert_eq!(
+                hits.hit_test(x, y),
+                None,
+                "unsubmitted pixels cannot take a click"
+            );
+            pointer(&mut app, size, &hits, (x, y), 64, 'M');
+            assert_eq!(app.chat.paint.start, tail - offset);
+        }
+        assert!(input.try_recv().is_err());
     }
 
     #[test]

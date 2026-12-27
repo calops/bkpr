@@ -28,6 +28,7 @@ pub const MAX_BYTES: usize = 16
     + MAX_RECORDS * size_of::<Instance>()
     + MAX_SPATIAL_NODES * size_of::<SpatialNode>()
     + MAX_PAGES * (8 + (ATLAS_SIZE * ATLAS_SIZE) as usize);
+const _: () = assert!(MAX_BYTES <= crate::wire::MAX_SCENE);
 
 /// Alpha masks of glyphs, `ATLAS_SIZE` wide.
 #[derive(Default, Clone, PartialEq, Debug)]

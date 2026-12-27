@@ -1,9 +1,9 @@
 # Chat widgets
 
-A widget is a small interactive program inside a chat post. Use one when the user gains from pressing, hovering, adjusting or watching: a calculator, a formula with sliders, an explorable chart or diagram, a step-by-step guide. If a sentence, table or PNG says it as well, use that.
+A widget is a small interactive program inside a chat post. Add one without waiting to be asked when the user gains from pressing, hovering, adjusting or watching: a calculator, a formula with sliders, an explorable chart or diagram, a step-by-step guide. If a sentence, table or PNG says it as well, use that.
 
 1. Write one PsychoScript file, `NAME.psychoscript`, up to 64 KiB.
-2. `channel_upload` it, then `channel_post` with `![what it shows](attachment:ID)` in the text and the same ID in `attachments`.
+2. `channel_upload` it, then `channel_post` with `![what it shows](attachment:ID)` in the text and the same ID in `attachments`. The usual authorization rules for uploads still apply.
 
 On supported clients, the user presses **Run**. Others show only the description and a file, so put the takeaway in the post. You won't see what the user does in it.
 
@@ -27,7 +27,7 @@ module.exports = { render() {
 } };
 ```
 
-`render()` runs again after each event or timer; keep state in variables. All of modern JavaScript works except `#private` members, `Intl` and thousands separators from `toLocaleString`. There are no files, network, `document`, pictures, keyboard input or external packages. An error stops the widget and shows its message.
+`render()` runs again after each event or timer; keep state in variables. Most modern JavaScript works. These stop the widget: `#private` members, static blocks, `new` on plain functions (use `class`), `Symbol()`, `Proxy`, `Reflect`, `Intl`, `globalThis`, `queueMicrotask` and `requestAnimationFrame` (use `setInterval`). `toLocaleString` and `toLocaleDateString` ignore their options, so format numbers and dates yourself. `console.debug`, `log`, `info`, `warn` and `error` do nothing, and `console` has no other methods. There are no files, network, `document`, pictures, keyboard input or external packages. An error stops the widget and shows its message.
 
 **Size:** the chat's width, about 400 to 650 points, so use `w: "full"`; wider content is cut off. Content sets the height. Past 430 points the whole widget shrinks.
 
@@ -36,9 +36,9 @@ module.exports = { render() {
 **Nodes** (going over a limit stops the widget):
 
 - `ui.row`, `ui.col`, `ui.box(props, children)`, `ui.spacer()`. Props: `key`, `w`, `h`, `minW`…`maxH`, `grow`, `cols` (grid), `pad`, `px`, `py`, `gap`, `align`, `justify`, `center`, `wrap`, `fill`, `hover`, `border`, `borderWidth`, `radius`, `clip`, `opacity`, `scale`, `cursor`, `role`, `label`. Give repeated or changing children a `key`; `false` and `null` are skipped.
-- `ui.text(words, { size, weight, color, mono, tabular, align })`
+- `ui.text(words, { size, weight, color, tabular, textAlign })`: `textAlign` is `start`, `center` or `end`. `tabular` lines up digits; there is no monospace font.
 - `ui.chart({ type, labels, series: [{ name, values, color }], h, prefix, suffix })`: `line`, `area`, `bar` or `pie`, with axes, legend and hover values. Up to 8 series of 366 values; `bar` and `pie` take one. A pie has up to 24 values, none negative, and takes `colors`. Several charts each need a `key`.
-- `ui.mermaid({ text, maxW })`: up to 8 KiB and 150 nodes and lines.
+- `ui.mermaid({ text, maxW })`: up to 8 KiB and 150 nodes and lines. A wider diagram shrinks to `maxW` points, by default the chat's width less 24.
 - `ui.draw({ w, h, view: [width, height], items: [{ d, fill, stroke, width, dash }], progress })`: SVG path data in points, or in `view` units. `fill` also takes `{ from, to, angle }`; `progress` 0 to 1 draws the lines on. Up to 256 items, 4096 path commands and 8192 points in all; 2048 points in a path that is filled, dashed or translucent.
 - `ui.tilt({ x, y, distance }, children)` turns children in perspective, up to 80 degrees. This and the prop `rotate` need a GPU and stop the widget without one.
 
