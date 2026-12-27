@@ -2,7 +2,7 @@
 //! channel rail over the transcript, and the footer with the draft.
 
 pub mod post;
-pub mod table;
+pub(crate) mod table;
 pub mod viewer;
 
 use super::Insets;
@@ -17,14 +17,14 @@ use crate::model::{Occurrence, Page};
 use crate::motion::{self, Travel};
 use crate::theme::{self, Palette};
 use crate::ui::{
-    Blur, COMPOSER_RADIUS, ComposerText, GlassLayer, action_surface, announced, back_button, body,
-    caps, composer_action, composer_chips, composer_editor, composer_face, draft_chip, glass,
-    glass_tinted, sans, spinner,
+    Blur, CHIPS_GAP, COMPOSER_RADIUS, COMPOSER_RIM, ComposerText, GlassLayer, action_surface,
+    announced, back_button, body, caps, composer_action, composer_chips, composer_editor,
+    composer_face, draft_chip, glass, glass_control, glass_tinted, in_view, sans, spinner,
 };
 use bkpr_foreground_transport::ChannelEntry;
 use bkpr_mobile_core::chat_images::{Cancellation, Key as ImageKey};
 use rune::{
-    Color, El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, ScrollPos,
+    Color, El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, Runtime, ScrollPos,
     ScrollSource, ScrollSpec, Transition, Tx, col, icon, row, text,
 };
 use std::cell::Cell;
@@ -50,6 +50,8 @@ const TABS: usize = 3;
 const RAIL_PADDING: f32 = 3.0;
 /// Key of the transcript's scroll viewport.
 const TRANSCRIPT: &str = "transcript";
+const DRAFT: &str = "draft";
+const POST_NOTE: &str = "post-note";
 
 /// Bottom of the channel rail below the safe area.
 const HEADER: f32 = theme::BACK_INSET + 2.0 * theme::BACK_SIZE + RAIL_GAP;
@@ -79,12 +81,28 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets) -> El {
     };
     // The floating header's surfaces sit a few points apart, so they blur as one layer.
     let mut header = GlassLayer::new(p);
+    // In a short window the footer reaches the header, whose covered surfaces make way for it.
+    let limit = insets.height - footer_top(s, insets);
+    let above_footer = |surface: El, bottom: f32| {
+        let covered = !s.channels_open && limit < bottom;
+        let surface = surface
+            .opacity(if covered { 0.0 } else { 1.0 })
+            .opacity_motion(theme::FEEDBACK);
+        if covered {
+            surface.inert().a11y_hidden()
+        } else {
+            surface
+        }
+    };
+    let first_row = inset + theme::BACK_SIZE;
     header.surface(
         "channel-rail",
         theme::BACK_SIZE / 2.0,
         |e| {
-            e.h(theme::BACK_SIZE)
-                .pin(Some(inset), Some(rail_top), Some(inset), None)
+            let e = e
+                .h(theme::BACK_SIZE)
+                .pin(Some(inset), Some(rail_top), Some(inset), None);
+            above_footer(e, HEADER)
         },
         rail(chat, insets.width - 2.0 * inset, p),
     );
@@ -92,11 +110,13 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets) -> El {
         "back",
         theme::BACK_SIZE / 2.0,
         |e| {
-            e.size(theme::BACK_SIZE, theme::BACK_SIZE)
+            let e = e
+                .size(theme::BACK_SIZE, theme::BACK_SIZE)
                 .pin(Some(inset), Some(inset), None, None)
                 // It moves between the page and the open menu, and nothing of it may fade on the way.
                 .transition(Transition::none())
-                .mount_whole()
+                .mount_whole();
+            above_footer(e, first_row)
         },
         back_button(back_label, p, Blur::Plate, s.closes(back_layer)),
     );
@@ -104,12 +124,13 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets) -> El {
         "breadcrumb",
         theme::BACK_SIZE / 2.0,
         |e| {
-            e.h(theme::BACK_SIZE).pin(
+            let e = e.h(theme::BACK_SIZE).pin(
                 Some(inset + theme::BACK_SIZE + 8.0),
                 Some(inset),
                 Some(inset),
                 None,
-            )
+            );
+            above_footer(e, first_row)
         },
         glass(theme::BACK_SIZE, p, Blur::Plate)
             .pl(13.0)
@@ -428,7 +449,7 @@ pub fn scroll_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn choose(s: &mut AppState, id: String) {
     s.show_channels(false);
-    s.chat(|chat, generation| chat.choose(generation, &id));
+    s.connected_chat(|chat, generation| chat.choose(generation, &id));
 }
 
 /// A text button without a face of its own (Slint `ChannelTab`), `width` wide with
@@ -631,7 +652,9 @@ fn menu(chat: &Chat, width: f32, height: f32, travel: Travel, p: &Palette) -> El
                 false,
                 !chat.reader.catalog_lookup.pending(),
                 p,
-                |s: &mut AppState| s.chat(|chat, generation| chat.page_channels(generation)),
+                |s: &mut AppState| {
+                    s.connected_chat(|chat, generation| chat.page_channels(generation))
+                },
             )
             .h(ITEM),
         );
@@ -688,7 +711,7 @@ fn status_pill(status: Status, p: &Palette) -> El {
                 false,
                 true,
                 p,
-                |s: &mut AppState| s.chat(|chat, generation| chat.retry(generation)),
+                |s: &mut AppState| s.connected_chat(|chat, generation| chat.retry(generation)),
             )
             .h(32.0),
         );
@@ -773,15 +796,15 @@ fn footer(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
             )
         });
         let mut gap = 5.0;
-        if let Some(chips) = composer_chips(chips.collect()) {
+        if let Some((chips, height)) = composer_chips(chips.collect(), room) {
             let at = grid.next(5.0);
             layer.plain(chips.key("draft-chips").grid_place(0, 1, at, 1));
-            gap = 6.0;
-            room -= 34.0;
+            gap = CHIPS_GAP;
+            room -= height + gap;
         }
         let at = grid.next(gap);
-        // Keyed so a status line inserted above it never remounts the editor and drops its focus
-        // (and the soft keyboard) mid-conversation.
+        // Keyed so a status line inserted above it never remounts the editor, which would drop
+        // its focus and the soft keyboard.
         layer.surface(
             "composer",
             COMPOSER_RADIUS,
@@ -808,7 +831,7 @@ fn footer(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
 /// The circle of `offer`. A press acts only while exactly that is still offered, and one that no
 /// longer is only paints.
 fn jump(offer: JumpOffer, p: &Palette) -> El {
-    let circle = glass(44.0, p, Blur::Plate)
+    let circle = glass_control(44.0, p, Blur::Plate)
         .role("button")
         .label("Jump to latest message")
         .focusable(true)
@@ -844,6 +867,7 @@ fn post_note(note: String, discard: bool, height: f32, p: &Palette) -> El {
         .center_y()
         .child(announced(
             body(note, 13.0, p.secondary)
+                .key(POST_NOTE)
                 .role("status")
                 .max_lines(if height > 48.0 { 4 } else { 2 })
                 .grow(1.0)
@@ -881,7 +905,7 @@ fn composer(s: &AppState, chat: &Chat, room: f32, p: &Palette) -> El {
     };
     let editor = composer_editor(
         &s.composer,
-        "draft",
+        DRAFT,
         &label,
         ComposerText::Message,
         chat.editable(),
@@ -891,7 +915,7 @@ fn composer(s: &AppState, chat: &Chat, room: f32, p: &Palette) -> El {
     .placeholder(placeholder, p.muted)
     .on_input_change(|s: &mut AppState, _: &mut Tx| s.draft_edited())
     .on_input_selection(|s: &mut AppState, _: &mut Tx| s.draft_selected())
-    .on_submit(|s: &mut AppState, _: &mut Tx| send(s));
+    .on_submit(send);
     let attach = composer_action(
         "attach",
         &icons::PAPERCLIP,
@@ -901,20 +925,57 @@ fn composer(s: &AppState, chat: &Chat, room: f32, p: &Palette) -> El {
         p,
         attach,
     );
+    let has_text = !s.composer.text.is_empty() || s.composer.is_composing();
     let send = composer_action(
         "post",
         &icons::SEND,
         "Send message",
         true,
-        enabled && chat.can_send() && !s.composer.text.is_empty(),
+        enabled && chat.can_send() && has_text,
         p,
-        |s: &mut AppState| send(s),
+        send,
     );
-    composer_face(editor, room - 12.0, vec![attach, send], p, Blur::Plate)
+    composer_face(
+        editor,
+        room - COMPOSER_RIM,
+        vec![attach, send],
+        p,
+        Blur::Plate,
+    )
 }
 
-fn send(s: &mut AppState) {
-    s.chat(|chat, _| chat.send());
+fn send(s: &mut AppState, tx: &mut Tx) {
+    let press = tx.press_point();
+    let began = press.map_or_else(|| tx.input_time(), |press| press.started_at());
+    if (s.model.chat.as_ref()).is_some_and(|chat| chat.precedes_refusal(began)) {
+        return;
+    }
+    let mut sent = false;
+    s.chat(|chat, _| {
+        let commands = chat.send();
+        sent = !commands.is_empty();
+        commands
+    });
+    // The composer is disabled until the post is answered. Rune would hand its focus to the
+    // nearest control left, which is Back.
+    if sent && s.model.chat.as_ref().is_some_and(|chat| !chat.editable()) {
+        tx.focus(TRANSCRIPT, false);
+    }
+}
+
+/// Whether the last frame of `rt` had the draft as it is now in view, with `note` above it.
+pub(crate) fn draft_shown(s: &AppState, rt: &Runtime<AppState>, note: &str) -> bool {
+    if s.model.page != Page::Chat || s.back_layer() != Some(BackLayer::Page) {
+        return false;
+    }
+    let elements = rt.elements();
+    let shown = |key: &str, text: &str| {
+        rt.core().find_shown(key).is_ok()
+            && elements.iter().any(|e| {
+                e.key.as_deref() == Some(key) && e.text.as_deref() == Some(text) && in_view(e)
+            })
+    };
+    shown(DRAFT, &s.composer.display().0) && shown(POST_NOTE, note)
 }
 
 fn attach(s: &mut AppState, tx: &mut Tx) {

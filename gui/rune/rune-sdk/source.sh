@@ -5,9 +5,12 @@ rune_repository=https://github.com/anomalyco/rune
 rune_revision=5de132dcdcbfde5220b676dc88312c1f6c92bc75
 # In the order they apply.
 rune_patches=(rune-android-composing-region-v4.patch rune-android-keyboard-v15.patch rune-exit-fill-1.patch
-    rune-android-legacy-keyboard-2.patch)
+    rune-android-legacy-keyboard-2.patch rune-android-ime-lifecycle-1.patch
+    rune-consent-contact-time-1.patch rune-android-ime-close-1.patch rune-contact-time-mouse-1.patch
+    rune-android-pre-view-hook-1.patch rune-android-ime-action-1.patch
+    rune-wrapping-line-1.patch)
 # Git tree of the modified source. `rune_tree DIRECTORY` prints it for a new set of patches.
-rune_expected_tree=fa8b6134314532dc15e34e822cafa40c3136d315
+rune_expected_tree=d1f862ba128c15cfbe899a065cb4e41088679439
 # gui/rune/Cargo.toml patches Rune to this directory, whatever CARGO_TARGET_DIR says.
 rune_cache=$(cd -- "$rune_host/../.." && pwd -P)/target/rune-sdk
 rune_source=$rune_cache/source

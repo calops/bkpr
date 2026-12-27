@@ -17,10 +17,12 @@
         <uses-library
             android:name="androidx.window.extensions"
             android:required="false" />
+        <!-- An explicit open followed by a launcher open must not attach two Rune views. -->
         <activity
             android:name="dev.bkpr.android.BkprActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustNothing">
             <meta-data
                 android:name="dev.rune.lib_name"

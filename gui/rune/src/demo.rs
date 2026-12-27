@@ -7,7 +7,7 @@
 
 use crate::chat::now_ms;
 use crate::fixtures;
-use crate::identity::DeviceKey;
+use crate::identity::{DeviceKey, KeyError};
 use crate::model::{Command, Discovery, Event, Fault, Model};
 use bkpr_foreground_transport::{
     ChannelPage, ChannelUpdate, CreationOutcome, HistoryPage, PaneInputSubmitError, PaneScene,
@@ -38,7 +38,7 @@ pub fn answer(command: Command) -> Vec<Event> {
                 writable: false,
             },
         ],
-        Command::CreateKey => vec![Event::Key(Err(OFFLINE.into()))],
+        Command::CreateKey => vec![Event::Key(Err(KeyError::Unavailable(OFFLINE.into())))],
         Command::ForgetKey => vec![Event::KeyForgotten(Err(OFFLINE.into()))],
         Command::Store { generation, .. } => vec![Event::Stored {
             generation,
@@ -139,13 +139,14 @@ pub fn answer(command: Command) -> Vec<Event> {
             request,
             file: Err(OFFLINE.into()),
         }],
-        Command::Upload { at, id, .. } => vec![Event::Uploaded {
+        Command::Upload { at, request, .. } => vec![Event::Uploaded {
             at,
-            id,
+            request,
             result: Err(Fault::other(OFFLINE)),
         }],
-        Command::Post { at, .. } => vec![Event::Posted {
+        Command::Post { at, request, .. } => vec![Event::Posted {
             remote: at.remote,
+            request,
             outcome: PostOutcome::Rejected("the offline demo does not post".into()),
         }],
         Command::Image { key, attempt, .. } => {
@@ -158,9 +159,14 @@ pub fn answer(command: Command) -> Vec<Event> {
             vec![Event::Image(key, attempt, result)]
         }
         Command::Save { request, .. } => vec![Event::Saved(request, Err(Fault::other(OFFLINE)))],
-        Command::WatchApprovals { remote, session } => vec![Event::Approvals {
+        Command::WatchApprovals {
+            remote,
+            generation,
+            session,
+        } => vec![Event::Approvals {
             remote,
             session_id: session.session_id,
+            generation,
             approvals: Vec::new(),
         }],
         Command::Decide { .. } => vec![Event::Decided(Err(OFFLINE.into()))],

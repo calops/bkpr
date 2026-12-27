@@ -15,7 +15,7 @@ use crate::motion::Travel;
 use crate::theme::{self, Palette};
 use crate::ui::COMPOSER_HEIGHT;
 use crate::views::chat::JumpHold;
-use crate::views::chat::table::TableScroll;
+use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::pane::PaneLines;
 use crate::views::usage::UsageCard;
@@ -77,8 +77,8 @@ pub struct AppState {
     pub chat_overflows: bool,
     /// The jump circle as painted until the posts that change it are in place.
     pub jump_hold: JumpHold,
-    /// Horizontal scroll state of the wide tables on screen, by element key.
-    pub tables: HashMap<String, TableScroll>,
+    /// Horizontal scroll state of the tables in the active transcript.
+    pub(crate) tables: Tables,
     /// Zoom and pan of the chat image viewer.
     pub viewer: ViewerPose,
     /// How far the pages without a visit are scrolled, in points.
@@ -105,7 +105,7 @@ pub struct AppState {
     usage_shown: Option<UsageRef>,
     /// Next usage-clock deadline already shown, so an unchanged poll does not rebuild.
     usage_deadline: Option<u64>,
-    toast_since: Option<f64>,
+    toast_since: Option<(Occurrence, f64)>,
     /// The terminal already took focus for the hardware keyboard.
     pane_keys: bool,
     /// The command executor.
@@ -134,7 +134,7 @@ impl AppState {
             chat_viewport: 0.0,
             chat_overflows: false,
             jump_hold: JumpHold::default(),
-            tables: HashMap::new(),
+            tables: Tables::default(),
             viewer: ViewerPose::default(),
             page_scroll: HashMap::new(),
             shown_page: Page::Home,
@@ -208,21 +208,31 @@ impl AppState {
                     if let Some(line) = line {
                         self.lines.settle(line, SubmitFate::NotSent);
                     }
-                    self.model.toast = Some("The transport stopped. Restart the app.".into());
+                    self.model
+                        .show_toast("The transport stopped. Restart the app.");
                 }
             }
             Backend::Demo => {
                 for event in demo::answer(command) {
-                    self.change(|model| model.apply(event));
+                    self.apply(event);
                 }
             }
             Backend::Recorded(log) => log.push(command.summary()),
         }
     }
 
+    fn apply(&mut self, event: Event) {
+        // Only these change which posts are retained.
+        let history = matches!(event, Event::Channel(..) | Event::History(..));
+        self.change(|model| model.apply(event));
+        if history && let Some(chat) = &self.model.chat {
+            self.tables.prune(chat);
+        }
+    }
+
     /// Apply a backend result and send any follow-up it requires.
     pub fn handle(&mut self, event: Event) {
-        self.change(|model| model.apply(event));
+        self.apply(event);
         self.flush();
     }
 
@@ -294,12 +304,19 @@ impl AppState {
         if !self.model.foreground {
             self.viewer.retire_touch();
         }
+        self.tables.follow(
+            self.model
+                .chat
+                .as_ref()
+                .filter(|_| self.model.page == Page::Chat),
+        );
         let Some(chat) = &mut self.model.chat else {
             self.viewer.show(None);
             return;
         };
         if let Some((text, selection)) = chat.restore.take() {
             if self.composer.text != text {
+                self.composer.clear_composing_region();
                 self.composer.text = text;
             }
             let byte = |offset: i32| usize::try_from(offset).unwrap_or(0);
@@ -373,11 +390,16 @@ impl AppState {
         self.act(|model| model.with_chat(intent));
     }
 
+    /// Run a chat intent that starts reading from the remote ([`Model::with_connected_chat`]).
+    pub fn connected_chat(&mut self, intent: impl FnOnce(&mut Chat, u64) -> Vec<Command>) {
+        self.act(|model| model.with_connected_chat(intent));
+    }
+
     fn presence(&self) -> Presence {
         Presence {
             page: self.model.page,
             modal: self.model.modal.as_ref().map(std::mem::discriminant),
-            toast: self.model.toast.is_some(),
+            toast: self.model.toast().map(|(occurrence, _)| occurrence),
             prompt: self.model.prompt_id(),
             viewer: (self.model.chat.as_ref()).is_some_and(|chat| chat.viewer.is_some()),
             closing_usage: self.usage_card.closing_tile(),
@@ -391,7 +413,7 @@ impl AppState {
 struct Presence {
     page: Page,
     modal: Option<std::mem::Discriminant<Modal>>,
-    toast: bool,
+    toast: Option<Occurrence>,
     prompt: Option<PromptId>,
     viewer: bool,
     closing_usage: Option<usize>,
@@ -428,7 +450,7 @@ pub fn spec() -> AppSpec<AppState> {
         on_key: Some(on_key),
         poll: Some(poll),
         ..AppSpec::new(
-            "Bkpr (Rune experiment)",
+            "Bkpr",
             PHONE,
             || AppState::new(demo::model(), Backend::Demo),
             view,
@@ -478,18 +500,25 @@ fn poll(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
         tx.focus_when_shown(views::pane::WELL, false);
     }
     state.pane_keys = pane_keys;
-    match (&state.model.toast, state.toast_since) {
-        (Some(_), None) => {
-            state.toast_since = Some(clock);
-            tx.wake_after(Duration::from_secs_f64(TOAST_SECONDS));
-        }
-        (Some(_), Some(since)) if clock - since >= TOAST_SECONDS => {
-            state.model.toast = None;
+    if let Some((occurrence, _)) = state.model.toast() {
+        let since = match state.toast_since {
+            Some((shown, since)) if shown == occurrence => since,
+            _ => {
+                state.toast_since = Some((occurrence, clock));
+                clock
+            }
+        };
+        let left = TOAST_SECONDS - (clock - since);
+        if left <= 0.0 {
+            state.model.dismiss_toast(occurrence);
             state.toast_since = None;
+            tx.animated();
             changed = true;
+        } else {
+            tx.wake_after(Duration::from_secs_f64(left));
         }
-        (None, Some(_)) => state.toast_since = None,
-        _ => {}
+    } else {
+        state.toast_since = None;
     }
     if state.route_moving {
         let since = *state.route_since.get_or_insert(clock);
@@ -597,7 +626,7 @@ fn view_page(s: &AppState, page: Page, p: &Palette, insets: views::Insets, scale
         Page::Profile => views::catalog::profile(s, p),
         Page::Settings => views::settings::settings(s, p, insets),
         Page::Workspaces => views::workspaces::workspaces(s, p, insets),
-        Page::Pane => views::pane::pane(s, p, CellMetrics::new(scale)),
+        Page::Pane => views::pane::pane(s, p, insets, CellMetrics::new(scale)),
         Page::Chat => views::chat::page(s, p, insets),
     };
     views::framed(content, insets)

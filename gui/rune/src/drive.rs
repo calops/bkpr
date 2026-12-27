@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use bkpr_foreground_transport::SessionEntry;
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
 use rune::{App, TextEdit};
+use rune_core::input_scope::time as input_time;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -65,6 +66,8 @@ struct Driver {
 impl Driver {
     fn step(&mut self) -> Result<()> {
         self.stepper.step_frame().map_err(|error| anyhow!(error))?;
+        // A headless app never hears `on_frame_drawn`.
+        self.state().drew(self.stepper.runtime());
         Ok(())
     }
 
@@ -95,7 +98,7 @@ impl Driver {
                 bail!(
                     "{label}: timed out on page {:?} (toast {:?}, post {:?}, composer {:?})",
                     state.model.page,
-                    state.model.toast,
+                    state.model.toast().map(|(_, message)| message),
                     state
                         .model
                         .chat
@@ -113,7 +116,10 @@ impl Driver {
         let (x, y) = runtime
             .find(key)
             .with_context(|| format!("{key} is not presented"))?;
-        runtime.pointer_down(x, y);
+        {
+            let _input = input_time::scope(Some(Instant::now()));
+            runtime.pointer_down(x, y);
+        }
         runtime.pointer_up(x, y);
         self.step()
     }
@@ -143,9 +149,9 @@ impl Driver {
 
     /// Capture the screen after its navigation transition has settled (one virtual second).
     fn snap(&mut self, name: &str) -> Result<()> {
-        self.stepper
-            .step_frames(SETTLE_FRAMES)
-            .map_err(|error| anyhow!(error))?;
+        for _ in 0..SETTLE_FRAMES {
+            self.step()?;
+        }
         let (frame, _) = self
             .stepper
             .step_and_read_rgba()
@@ -181,9 +187,8 @@ fn pane_failure(state: &AppState) -> Option<String> {
         return Some(
             state
                 .model
-                .toast
-                .clone()
-                .unwrap_or_else(|| "pane closed".into()),
+                .toast()
+                .map_or_else(|| "pane closed".into(), |(_, message)| message.to_owned()),
         );
     }
     None

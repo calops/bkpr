@@ -1,0 +1,198 @@
+diff --git i/crates/rune-el/src/el/handlers/pointer.rs w/crates/rune-el/src/el/handlers/pointer.rs
+index 195e02d46ca94bbe6153e9dee956c75c7a87703a..7f9fd34d4f779224ef0e0c63f136b3cbb6ae1f1f 100644
+--- i/crates/rune-el/src/el/handlers/pointer.rs
++++ w/crates/rune-el/src/el/handlers/pointer.rs
+@@ -306,9 +306,19 @@ pub struct PointerEvent {
+     pub pressing: bool,
+     /// Pointer device class, identifier, and optional W3C Pointer Events Level 3 telemetry.
+     #[doc(hidden)] pub telemetry: PointerTelemetry,
++    pub(crate) started_at: Option<crate::time::Instant>,
+ }
+ 
+ impl PointerEvent {
++    /// When the primary contact that activated this control began, if the host stamped its down
++    /// event. Unlike `Tx::input_time`, this doesn't report when the contact ended.
++    pub fn started_at(&self) -> Option<crate::time::Instant> { self.started_at }
++
++    #[doc(hidden)] pub fn with_started_at(mut self, started_at: Option<crate::time::Instant>) -> Self {
++        self.started_at = started_at;
++        self
++    }
++
+     /// The point in window points, as `on_pointer_move` and `on_secondary_press` give it: a
+     /// popup or context menu's anchor.
+     pub fn window(&self) -> PointerPress {
+@@ -386,6 +396,6 @@ impl super::Drag {
+ impl PointerEvent {
+     #[doc(hidden)]
+     pub const fn from_parts(x: f32, y: f32, w: f32, h: f32, window_x: f32, window_y: f32, pressing: bool, telemetry: PointerTelemetry) -> Self {
+-        Self { x, y, w, h, window_x, window_y, pressing, telemetry }
++        Self { x, y, w, h, window_x, window_y, pressing, telemetry, started_at: None }
+     }
+ }
+diff --git i/crates/rune-runtime/src/runtime/input/capture/press.rs w/crates/rune-runtime/src/runtime/input/capture/press.rs
+index 33a08e585b145b5af5c8a5341953fdb05cc04fd2..6fde3ba3e91b8bad7bead8a5b72a51383ee6ea2a 100644
+--- i/crates/rune-runtime/src/runtime/input/capture/press.rs
++++ w/crates/rune-runtime/src/runtime/input/capture/press.rs
+@@ -65,6 +65,8 @@ impl Hit {
+     /// Where (window points) and when (`now_clock`) it went down.
+     #[doc(hidden)] pub at: (f32, f32),
+     #[doc(hidden)] pub down_at: f64,
++    /// Host timestamp of the input that began a primary press.
++    #[doc(hidden)] pub started_at: Option<crate::time::Instant>,
+     #[doc(hidden)] pub hit: Hit,
+     /// It travelled past its click slop: it isn't a click of a double press, nor a press on an element that drags.
+     #[doc(hidden)] pub moved: bool,
+@@ -125,7 +127,7 @@ impl std::fmt::Debug for Held {
+ impl Held {
+     /// A press that just went down at `at`, inside its element and still.
+     #[doc(hidden)] pub fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
+-        Self { path, drag, button, at, down_at, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None }
++        Self { path, drag, button, at, down_at, started_at: None, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None }
+     }
+     #[doc(hidden)] pub fn inside(&self) -> bool { self.hit.inside() && !self.left }
+     /// Held inside its element and ready to show visual pressed feedback (not waiting out a
+diff --git i/crates/rune-runtime/src/runtime/input/pointer/press.rs w/crates/rune-runtime/src/runtime/input/pointer/press.rs
+index 6e2dca7429529f5a680bb7346d101aaac849ff05..577d9765fa4e7ee27da552c1e345957f589cb602 100644
+--- i/crates/rune-runtime/src/runtime/input/pointer/press.rs
++++ w/crates/rune-runtime/src/runtime/input/pointer/press.rs
+@@ -382,8 +382,10 @@ impl RuntimeCore {
+         let has_drag = drag_handler.is_some();
+         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
+         let click_slop = n.handlers.click_slop.filter(|_| !touch);
+-        let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false));
++        let started_at = crate::input::time::current();
++        let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false).with_started_at(started_at));
+         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
++        held.started_at = started_at;
+         held.click_slop = click_slop;
+         held.touch = touch;
+         self.pointer.hold_press(held);
+@@ -698,7 +700,8 @@ impl RuntimeCore {
+         let double_press = has_double && inside && click && !text_drag_was_active && button == crate::PointerButton::Primary && double;
+         let point = (press || middle || double_press).then(|| self.pointer_event(i, x, y).with_touch(held.touch));
+         if press {
+-            self.frame.queue.push_press(Action::Press(path.clone(), button, held.touch, point, press_clicks), activation);
++            let press_point = point.map(|point| point.with_started_at(held.started_at));
++            self.frame.queue.push_press(Action::Press(path.clone(), button, held.touch, press_point, press_clicks), activation);
+         }
+         if middle {
+             self.frame.queue.push_press(Action::MiddlePress(path.clone(), point, press_clicks), activation);
+diff --git i/crates/rune/src/input/time_tests.rs w/crates/rune/src/input/time_tests.rs
+index bc1592501b2421eaa8f595ce59bb4a46d5fb55ed..2c4ef619aaba20d6667188d51e69acb461d51551 100644
+--- i/crates/rune/src/input/time_tests.rs
++++ w/crates/rune/src/input/time_tests.rs
+@@ -154,7 +154,7 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
+ 
+     #[derive(Default)]
+     struct State {
+-        press_times: Vec<Option<Instant>>,
++        press_times: Vec<(Option<Instant>, Option<Instant>)>,
+         drop_times: Vec<Option<Instant>>,
+         polls_waiting: Vec<bool>,
+     }
+@@ -166,7 +166,9 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
+             .child(
+                 el().key("btn")
+                     .size(40.0, 40.0)
+-                    .on_press(|s: &mut State, tx: &mut Tx| s.press_times.push(tx.input_time())),
++                    .on_press(|s: &mut State, tx: &mut Tx| {
++                        s.press_times.push((tx.press_point().and_then(|point| point.started_at()), tx.input_time()));
++                    }),
+             )
+     }
+ 
+@@ -178,7 +180,7 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
+     rt.frame(0.0);
+     rt.state.polls_waiting.clear();
+ 
+-    // Live touch event dispatched through arrived(&WindowEvent::Touch).
++    // Stamp down and up separately, as the live host does, then deliver both in one frame.
+     let start_ev = WindowEvent::Touch(Touch {
+         device_id: DeviceId::dummy(),
+         phase: WinitTouchPhase::Started,
+@@ -186,24 +188,18 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
+         force: None,
+         id: 1,
+     });
+-    let end_ev = WindowEvent::Touch(Touch {
+-        device_id: DeviceId::dummy(),
+-        phase: WinitTouchPhase::Ended,
+-        location: PhysicalPosition::new(20.0, 20.0),
+-        force: None,
+-        id: 1,
+-    });
+-    {
++    let down_at = {
+         let _input = arrived(&start_ev);
+         rt.touch(1, crate::TouchPhase::Started, 20.0, 20.0, 0.0);
+-    }
++        current().expect("down stamp")
++    };
++    let up_at = down_at + Duration::from_millis(50);
+     {
+-        let _input = arrived(&end_ev);
++        let _input = scope(Some(up_at));
+         rt.touch(1, crate::TouchPhase::Ended, 20.0, 20.0, 0.05);
+     }
+     rt.frame(1.0 / 60.0);
+-    assert_eq!(rt.state.press_times.len(), 1);
+-    assert!(rt.state.press_times[0].is_some(), "live touch tap must see Some(input_time)");
++    assert_eq!(rt.state.press_times, vec![(Some(down_at), Some(up_at))]);
+     assert_eq!(rt.state.polls_waiting.last(), Some(&true));
+ 
+     // Direct headless touch and file drop stay None for input_time while still setting input_waiting.
+@@ -211,7 +207,7 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
+     rt.touch(2, crate::TouchPhase::Ended, 20.0, 20.0, 1.05);
+     rt.frame(1.0 / 60.0);
+     assert_eq!(rt.state.press_times.len(), 2);
+-    assert_eq!(rt.state.press_times[1], None, "headless touch keeps input_time None");
++    assert_eq!(rt.state.press_times[1], (None, None), "unstamped touch has unknown times");
+     assert_eq!(rt.state.polls_waiting.last(), Some(&true));
+ 
+     rt.drop_files(vec![PathBuf::from("a.txt")], Some((20.0, 20.0)));
+diff --git i/crates/rune/src/platform/android/input.rs w/crates/rune/src/platform/android/input.rs
+index 516638b3550fe3de25f37ba34af75f4f085e1ffc..0a4650bab719d196762d6301a57ec436d5d264da 100644
+--- i/crates/rune/src/platform/android/input.rs
++++ w/crates/rune/src/platform/android/input.rs
+@@ -209,11 +209,18 @@ pub(crate) fn apply_key_up(rt: &mut RuntimeCore, app: &mut dyn AppDriver, mapped
+ }
+ 
+ /// When the key of a `KeyEvent.getEventTime()` arrived, at the earliest: the start of its
+-/// millisecond. Both that clock and `Instant` are `CLOCK_MONOTONIC`; `now` must be read before
+-/// `now_ns`. `None` for a time no key can have: none at all, or one later than `now_ns`.
++/// millisecond. `None` for a time no key can have: none at all, or one later than `now_ns`.
+ #[cfg(any(target_os = "android", test))]
+ pub(crate) fn key_arrival(now: crate::time::Instant, now_ns: u64, event_time_ms: i64) -> Option<crate::time::Instant> {
+-    let event_ns = u64::try_from(event_time_ms).ok().filter(|ms| *ms > 0)?.checked_mul(1_000_000)?;
++    let event_ns = event_time_ms.checked_mul(1_000_000)?;
++    monotonic_arrival(now, now_ns, event_ns)
++}
++
++/// Translate an Android input timestamp to `Instant`. Both use `CLOCK_MONOTONIC`; `now` must
++/// be read before `now_ns` so the result is never later than the input.
++#[cfg(any(target_os = "android", test))]
++pub(super) fn monotonic_arrival(now: crate::time::Instant, now_ns: u64, event_ns: i64) -> Option<crate::time::Instant> {
++    let event_ns = u64::try_from(event_ns).ok().filter(|ns| *ns > 0)?;
+     now.checked_sub(std::time::Duration::from_nanos(now_ns.checked_sub(event_ns)?))
+ }
+ 
+diff --git i/crates/rune/src/platform/android/page.rs w/crates/rune/src/platform/android/page.rs
+index dd9949c8eb6e8b8104560223c6fb2501a43cc24e..2de8eba8ee86e8fdd4a474f64e28e5bb22729808 100644
+--- i/crates/rune/src/platform/android/page.rs
++++ w/crates/rune/src/platform/android/page.rs
+@@ -397,6 +397,14 @@ impl AndroidPage for TypedPage {
+     fn touch(&mut self, touch: super::touch::DecodedAndroidTouch, env: StackEnv, wake: &Waker) {
+         self.note_touch_dispatch(touch.time_ns);
+         self.ensure_runtime(env, wake);
++        #[cfg(target_os = "android")]
++        let _down = (touch.phase == crate::TouchPhase::Started).then(|| {
++            crate::input::time::scope(input::monotonic_arrival(
++                crate::time::now(),
++                crate::frame::host_clock::now_ns(),
++                touch.time_ns,
++            ))
++        });
+         self.state.with_driver(&mut |core, app| {
+             let _ = core.dispatch_window_platform_pointer(
+                 app, touch.id, touch.phase, touch.x, touch.y, touch.time_secs, touch.telemetry,

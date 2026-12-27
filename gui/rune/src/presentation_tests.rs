@@ -17,9 +17,10 @@ use crate::views::scenes::SCENES;
 use crate::{motion, theme};
 use bkpr_foreground_transport::{
     ChannelUpdate, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
-    HistoryPage, HostProfile, RoleApproval, RoleRequestId, SavedProfile,
+    HistoryPage, HostProfile, MessageEntry, RoleApproval, RoleRequestId, SavedProfile,
 };
 use bkpr_mobile_core::chat_images::{Cancellation, Key};
+use bkpr_mobile_core::chat_markdown::ChatBlockKind;
 use bkpr_mobile_core::chat_reader::{ChatTarget, WatchState};
 use bkpr_protocol::channels::{
     ChannelCursor, ChannelId, ChannelMentionBinding, MessageId, Participant, ParticipantId,
@@ -41,6 +42,8 @@ use std::time::Instant;
 
 #[path = "composer_tests.rs"]
 mod composer_tests;
+#[path = "long_word_tests.rs"]
+mod long_word_tests;
 #[path = "pane_line_tests.rs"]
 mod pane_line_tests;
 
@@ -155,6 +158,22 @@ fn offset(stepper: &Stepper, key: &str) -> f64 {
         .map_or(0.0, |(_, y)| y)
 }
 
+/// The top and height of the composer's field, which has the caret of its `editor` in view.
+fn field_around_caret(stepper: &Stepper, editor: &str) -> [f32; 2] {
+    let shown = elements(stepper);
+    let [left, top, width, height] = keyed(&shown, "composer-text").rect;
+    let [x, y, _, line] = keyed(&shown, editor).caret.expect("caret");
+    assert!(
+        y >= top - 0.5 && y + line <= top + height + 0.5,
+        "caret at {y} outside {top} + {height}"
+    );
+    assert!(
+        x >= left - 0.5 && x <= left + width + 0.5,
+        "caret at {x} outside {left} + {width}"
+    );
+    [top, height]
+}
+
 /// Vertical scroll extent of the scroller `key`.
 fn scroll_max(stepper: &Stepper, key: &str) -> f64 {
     stepper
@@ -197,7 +216,7 @@ fn face_of<'a>(elements: &'a [ElementInfo], blurred: &'a ElementInfo) -> &'a Ele
 
 /// Open the toast and the image viewer on top of `name`, so their surfaces are audited too.
 fn with_overlays(stepper: &mut Stepper) {
-    stepper.update(|s: &mut AppState, _: &mut Tx| s.model.toast = Some("Message sent".into()));
+    stepper.update(|s: &mut AppState, _: &mut Tx| s.model.show_toast("Message sent"));
     stepper.step_frames(30).expect("settle");
 }
 
@@ -328,7 +347,7 @@ fn solid_surfaces_keep_the_shadow_of_the_default_glass() {
         let [x, y, width, height] = keyed(&elements(&toast), "toast-capsule").rect;
         let below = (x + width / 2.0, y + height + 2.0);
         let shaded = grey(&mut toast, below.0, below.1);
-        toast.update(|s: &mut AppState, _: &mut Tx| s.model.toast = None);
+        tap(&mut toast, "dismiss-toast");
         toast.step_frames(30).expect("dismissed");
         let page = grey(&mut toast, below.0, below.1);
         assert!(shaded < page, "toast, dark {dark}: {shaded} on {page}");
@@ -431,8 +450,26 @@ fn profile_form_opens_with_its_first_field_focused() {
     stepper.update(|s: &mut AppState, _: &mut Tx| s.model.can_save = true);
     stepper.step_frames(2).expect("saving");
     tap(&mut stepper, "add-remote");
-    stepper.step_frames(60).expect("open");
+    stepper.step_by(0.06).expect("opening");
+    assert_eq!(
+        keyed(&elements(&stepper), "page-Profile").fill.a,
+        1.0,
+        "Manage must not show through the moving profile"
+    );
+    stepper.step_by(1.0).expect("open");
     assert!(keyed(&elements(&stepper), "address").focused);
+    stepper.update(|s: &mut AppState, tx: &mut Tx| {
+        assert!(s.back());
+        tx.animated();
+    });
+    stepper.step_by(0.1).expect("closing");
+    let mid = elements(&stepper);
+    let leaving = mid
+        .iter()
+        .find(|element| element.key.as_deref() == Some("page-Profile"))
+        .expect("profile recedes");
+    assert!(leaving.exiting && leaving.opacity < 1.0);
+    assert_eq!(keyed(&mid, "page-Manage").scale, 1.0);
 }
 
 #[test]
@@ -519,9 +556,18 @@ fn stored_appearance_changes_queue_one_save() {
 }
 
 fn tap(stepper: &mut Stepper, key: &str) {
+    click_from(stepper, key, Some(Instant::now()));
+}
+
+/// Click `key` with a button that went down at `pressed`; `None` as from a host that does not say.
+fn click_from(stepper: &mut Stepper, key: &str, pressed: Option<Instant>) {
     let runtime = stepper.runtime_mut();
     let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("no {key}"));
-    runtime.pointer_down(x, y);
+    {
+        let _input = input_time::scope(pressed);
+        runtime.pointer_down(x, y);
+    }
+    let _input = input_time::scope(Some(Instant::now()));
     runtime.pointer_up(x, y);
 }
 
@@ -586,12 +632,50 @@ fn navigation_grows_a_page_in_and_recedes_it_on_back() {
 }
 
 #[test]
+fn repeating_a_toast_renews_its_time_and_expiry_fades_it() {
+    let mut stepper = scene("home", PHONE, false, glass(false));
+    for _ in 0..2 {
+        stepper.update(|s: &mut AppState, tx: &mut Tx| {
+            s.model.show_toast("Copied");
+            tx.animated();
+        });
+        stepper.step_by(0.03).expect("present toast");
+        stepper.step_by(1.9).expect("toast still up");
+        assert_eq!(
+            stepper.state().model.toast().map(|(_, text)| text),
+            Some("Copied")
+        );
+        keyed(&elements(&stepper), "toast-capsule");
+    }
+    let (occurrence, _) = stepper.state().model.toast().expect("replacement");
+    let toast = format!("toast-{occurrence}");
+    stepper.step_by(0.45).expect("about to expire");
+    assert!(stepper.state().model.toast().is_some());
+    // The step in which it expires also advances its exit, so a coarse one would skip the fade.
+    for _ in 0..6 {
+        stepper.step_frames(1).expect("expire replacement");
+    }
+    assert!(stepper.state().model.toast().is_none());
+    let exiting = elements(&stepper)
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(toast.as_str()))
+        .expect("expired toast still fading");
+    assert!(exiting.exiting && exiting.opacity > 0.0 && exiting.opacity < 1.0);
+    stepper.step_by(0.5).expect("exit complete");
+    assert!(
+        !elements(&stepper)
+            .iter()
+            .any(|element| element.key.as_deref() == Some(toast.as_str()))
+    );
+}
+
+#[test]
 fn dialogs_toasts_and_reveals_animate_to_rest() {
     let mut stepper = scene("manage", PHONE, true, glass(true));
     let verify = setup("verify");
     stepper.update(move |s: &mut AppState, tx: &mut Tx| {
         verify(s);
-        s.model.toast = Some("Copied".into());
+        s.model.show_toast("Copied");
         tx.animated();
     });
     stepper.step_by(0.08).expect("mid");
@@ -604,7 +688,9 @@ fn dialogs_toasts_and_reveals_animate_to_rest() {
         scrim.opacity
     );
     let panel_mid = keyed(&mid, "remote-modal-scroll").rect[1];
-    let toast_mid = keyed(&mid, "toast").rect[1];
+    let (occurrence, _) = stepper.state().model.toast().expect("toast");
+    let toast = format!("toast-{occurrence}");
+    let toast_mid = keyed(&mid, &toast).rect[1];
     stepper.step_by(0.6).expect("settled");
     let settled = elements(&stepper);
     assert_eq!(keyed(&settled, &key).opacity, 1.0);
@@ -613,9 +699,9 @@ fn dialogs_toasts_and_reveals_animate_to_rest() {
         panel_mid > panel_rest + 1.0,
         "panel rises {panel_mid} → {panel_rest}"
     );
-    assert!(keyed(&mid, "toast").opacity < 1.0);
+    assert!(keyed(&mid, &toast).opacity < 1.0);
     assert!(
-        toast_mid > keyed(&settled, "toast").rect[1] + 0.5,
+        toast_mid > keyed(&settled, &toast).rect[1] + 0.5,
         "toast rises"
     );
 
@@ -843,7 +929,129 @@ fn chat_transcript_and_dialogs_scroll() {
 }
 
 #[test]
-fn posting_keeps_the_composer_focused() {
+fn table_scroll_belongs_to_the_active_channel_and_retained_post() {
+    let mut stepper = scene("chat", PHONE, true, glass(false));
+    // Show exactly `messages`, even where the channel retains newer posts.
+    let snapshot = |s: &mut AppState, messages: Vec<MessageEntry>| {
+        let shown = messages.len();
+        let chat = s.model.chat.as_mut().expect("chat");
+        chat.reader.history = Default::default();
+        let watch = chat.watching();
+        let cursor = ChannelCursor {
+            channel_id: chat.reader.selected.as_ref().expect("channel").id.clone(),
+            sequence: messages.last().map_or(0, |message| message.sequence),
+        };
+        s.handle(Event::Channel(
+            watch,
+            ChannelUpdate::Snapshot(HistoryPage {
+                messages,
+                next_before: None,
+                next_after: None,
+                cursor,
+            }),
+        ));
+        let chat = s.model.chat.as_ref().expect("chat");
+        assert_eq!(chat.rows().count(), shown, "snapshot not shown");
+    };
+    let wide_post = move |s: &mut AppState| {
+        let mut post = crate::fixtures::messages().remove(0);
+        post.text = "| Source | Destination | Deployment | Verification | Revision | Outcome |\n\
+                     | --- | --- | --- | --- | --- | --- |\n\
+                     | east-staging | west-production | release-2026 | all-checks-passed | \
+                     feature-scroll | successful |"
+            .into();
+        snapshot(s, vec![post]);
+    };
+    let viewport = |stepper: &Stepper| {
+        elements(stepper)
+            .into_iter()
+            .filter(|element| !element.exiting)
+            .filter_map(|element| element.key)
+            .find(|key| key.starts_with("table-viewport-"))
+            .expect("table viewport")
+    };
+    let scroll_right = |stepper: &mut Stepper| {
+        let key = viewport(stepper);
+        let (max, _) = stepper.runtime().scroll_max_f64(&key).expect("extent");
+        assert!(max > 10.0, "table should extend past its viewport");
+        stepper.update(move |_, tx| tx.scroll_to_instant(key, max as f32, 0.0));
+        stepper.step_frames(10).expect("horizontal scroll");
+        let (x, _) = stepper
+            .runtime()
+            .scroll_offset_f64(&viewport(stepper))
+            .expect("position");
+        assert!(x > 10.0, "table should scroll");
+    };
+
+    stepper.update(move |s, _| {
+        s.backend = Backend::Recorded(Vec::new());
+        s.chat(|chat, generation| chat.choose(generation, "channel-team"));
+        wide_post(s);
+    });
+    stepper.step_frames(30).expect("team table");
+    scroll_right(&mut stepper);
+
+    stepper.update(|s, _| s.chat(|chat, generation| chat.resume(generation)));
+    stepper.step_frames(10).expect("watch restarted");
+    let (x, _) = stepper
+        .runtime()
+        .scroll_offset_f64(&viewport(&stepper))
+        .expect("position of the table in the same channel");
+    assert!(x > 10.0, "a new watch reset scroll in the same channel");
+
+    stepper.update(move |s, _| {
+        s.chat(|chat, generation| chat.choose(generation, "channel-desk"));
+        // The second channel reports the same message sequence and table block index.
+        wide_post(s);
+    });
+    stepper.step_frames(30).expect("desk table");
+    let (x, _) = stepper
+        .runtime()
+        .scroll_offset_f64(&viewport(&stepper))
+        .expect("position of the table in the other channel");
+    assert!(
+        x.abs() < 0.5,
+        "inherited the first table's scroll offset: {x}"
+    );
+    scroll_right(&mut stepper);
+
+    let state = stepper.state();
+    let post = state
+        .model
+        .chat
+        .as_ref()
+        .expect("chat")
+        .rows()
+        .next()
+        .expect("post")
+        .clone();
+    let index = post
+        .body
+        .iter()
+        .position(|block| block.kind == ChatBlockKind::Table)
+        .expect("table");
+    assert!(state.tables.geometry(&post, index).is_some());
+
+    stepper.update(move |s, _| snapshot(s, Vec::new()));
+    stepper.step_frames(30).expect("post left the window");
+    assert!(
+        stepper.state().tables.geometry(&post, index).is_none(),
+        "the retired post still has a scroll indicator measurement"
+    );
+    stepper.update(move |s, _| wide_post(s));
+    stepper.step_frames(30).expect("post loaded again");
+    let (x, _) = stepper
+        .runtime()
+        .scroll_offset_f64(&viewport(&stepper))
+        .expect("position of the reloaded table");
+    assert!(
+        x.abs() < 0.5,
+        "reloaded table scrolled to an old offset: {x}"
+    );
+}
+
+#[test]
+fn a_status_line_does_not_remount_the_composer() {
     let mut stepper = scene("chat", PHONE, true, glass(true));
     tap(&mut stepper, "draft");
     stepper.update(|s: &mut AppState, _: &mut Tx| s.type_draft("hello"));
@@ -863,7 +1071,7 @@ fn posting_keeps_the_composer_focused() {
     // would have dropped it to the page's first control.
     assert!(
         matches!(focused.as_slice(), [key] if key == "draft" || key == "post"),
-        "the post status line remounted the composer: focus {focused:?}"
+        "the status line of a refused post remounted the composer: focus {focused:?}"
     );
 }
 
@@ -2088,6 +2296,20 @@ fn target(stepper: &mut Stepper, key: Option<&str>) -> (f32, f32) {
     })
 }
 
+/// Deliver a contact sample with the host's monotonic input timestamp, independently of when
+/// Rune handles its frame or of the clock its gesture recognizer advances on.
+fn touch_at(
+    stepper: &mut Stepper,
+    id: u64,
+    phase: TouchPhase,
+    (x, y): (f32, f32),
+    time: f64,
+    arrived: Option<Instant>,
+) {
+    let _input = input_time::scope(arrived);
+    stepper.runtime_mut().touch(id, phase, x, y, time);
+}
+
 /// Everything a press could close, answer or leave.
 fn presented(s: &AppState) -> (Page, Option<PromptId>, Option<Modal>, bool) {
     let viewing = (s.model.chat.as_ref()).is_some_and(|chat| chat.viewer.is_some());
@@ -2336,7 +2558,7 @@ fn a_press_acts_only_on_exactly_what_it_was_made_on() {
                 record(&mut stepper);
                 stepper.update(|s: &mut AppState, _: &mut Tx| open(s));
                 stepper.step_frames(60).expect("open");
-                let (x, y) = target(&mut stepper, *control);
+                let point = target(&mut stepper, *control);
                 let mut expected = None;
                 let mut arrive = |stepper: &mut Stepper| {
                     stepper.update(|s: &mut AppState, _: &mut Tx| {
@@ -2345,9 +2567,14 @@ fn a_press_acts_only_on_exactly_what_it_was_made_on() {
                         expected = Some((presented(s), s.password.text.clone()));
                     });
                 };
-                stepper
-                    .runtime_mut()
-                    .touch(1, TouchPhase::Started, x, y, 1.0);
+                touch_at(
+                    &mut stepper,
+                    1,
+                    TouchPhase::Started,
+                    point,
+                    1.0,
+                    Some(Instant::now()),
+                );
                 stepper.step_frames(2).expect("down");
                 if change != Change::AfterUp {
                     arrive(&mut stepper);
@@ -2355,9 +2582,14 @@ fn a_press_acts_only_on_exactly_what_it_was_made_on() {
                 if change == Change::BeforeUpAndDrawn {
                     stepper.step_frames(2).expect("drawn");
                 }
-                stepper
-                    .runtime_mut()
-                    .touch(1, TouchPhase::Ended, x, y, 1.05);
+                touch_at(
+                    &mut stepper,
+                    1,
+                    TouchPhase::Ended,
+                    point,
+                    1.05,
+                    Some(Instant::now()),
+                );
                 if change == Change::AfterUp {
                     arrive(&mut stepper);
                 }
@@ -2446,6 +2678,7 @@ fn a_fresh_press_sends_exactly_its_own_answer() {
             Some(&[
                 "stop notification job",
                 "disconnect demo",
+                "stop approvals of SESSION",
                 "store replace remote SAVED with new.example.org:2222",
             ]),
         ),
@@ -2468,17 +2701,24 @@ fn a_fresh_press_sends_exactly_its_own_answer() {
         ),
     ];
     let saved = saved_profile();
-    let presses = cases.iter().map(|case| (case, false));
-    // The answers also take a focused Return.
+    let session = crate::fixtures::sessions()[0].session_id.clone();
+    enum Input {
+        Click,
+        Key,
+        Touch,
+    }
+    let presses = cases.iter().map(|case| (case, Input::Click));
     let answers = ["consent-affirm", "consent-deny", "trust", "cancel-trust"];
-    let keys = (cases.iter()).filter(|case| answers.contains(&case.2));
-    for ((name, open, control, commands), by_key) in presses.chain(keys.map(|case| (case, true))) {
+    let answers = cases.iter().filter(|case| answers.contains(&case.2));
+    let inputs = presses.chain(answers.flat_map(|case| [(case, Input::Key), (case, Input::Touch)]));
+    for ((name, open, control, commands), input) in inputs {
         let mut stepper = scene(name, PHONE, true, glass(true));
         record(&mut stepper);
         stepper.update(|s: &mut AppState, _: &mut Tx| {
             let host = &mut s.model.remote_mut(demo::HOST).expect("host").host;
             host.saved = Some(saved.clone());
         });
+        let before = Instant::now();
         // What it replaces must not hold back the control drawn for the new one.
         for _ in 0..2 {
             stepper.update(|s: &mut AppState, _: &mut Tx| open(s));
@@ -2490,23 +2730,72 @@ fn a_fresh_press_sends_exactly_its_own_answer() {
             Some(Modal::Verify { key, .. }) => key.pin_line.clone(),
             _ => String::new(),
         };
-        if by_key {
-            for _ in 0..12 {
-                if focused(&stepper).as_deref() == Some(*control) {
-                    break;
+        let approves = *control == "trust"
+            || (*control == "consent-affirm"
+                && stepper.state().model.prompt().is_some_and(|p| !p.notice));
+        let unanswered = |stepper: &Stepper| {
+            assert_eq!(presented(stepper.state()), shown, "{name}, {control}");
+            assert!(recorded(stepper).is_empty(), "{name}, {control}");
+        };
+        match input {
+            Input::Click if approves => {
+                for pressed in [Some(before), None] {
+                    click_from(&mut stepper, control, pressed);
+                    stepper.step_frames(2).expect("click");
+                    unanswered(&stepper);
                 }
-                press_key(&mut stepper, rune::Key::Tab);
+                tap(&mut stepper, control);
             }
-            assert_eq!(focused(&stepper).as_deref(), Some(*control), "{name}");
-            press_key(&mut stepper, rune::Key::Enter);
-        } else {
-            tap(&mut stepper, control);
+            Input::Click => click_from(&mut stepper, control, Some(before)),
+            Input::Key => {
+                for _ in 0..12 {
+                    if focused(&stepper).as_deref() == Some(*control) {
+                        break;
+                    }
+                    press_key(&mut stepper, rune::Key::Tab);
+                }
+                assert_eq!(focused(&stepper).as_deref(), Some(*control), "{name}");
+                press_key(&mut stepper, rune::Key::Enter);
+            }
+            Input::Touch => {
+                let touch = |stepper: &mut Stepper, id: u64, arrived| {
+                    let point = target(stepper, Some(control));
+                    let time = id as f64;
+                    touch_at(stepper, id, TouchPhase::Started, point, time, arrived);
+                    touch_at(
+                        stepper,
+                        id,
+                        TouchPhase::Ended,
+                        point,
+                        time + 0.05,
+                        Some(Instant::now()),
+                    );
+                    stepper.step_frames(2).expect("touch");
+                };
+                if approves {
+                    // Android may dispatch an earlier down only once the decision is showing.
+                    // An up after presentation cannot authorize that contact.
+                    for (id, arrived) in [(1, Some(before)), (2, None)] {
+                        touch(&mut stepper, id, arrived);
+                        unanswered(&stepper);
+                    }
+                    touch(&mut stepper, 3, Some(Instant::now()));
+                } else {
+                    // Deny, Cancel and notice dismissal can act on an early tap.
+                    touch(&mut stepper, 1, Some(before));
+                }
+            }
         }
         stepper.step_frames(60).expect("settled");
         if let Some(commands) = commands {
             let commands: Vec<String> = commands
                 .iter()
-                .map(|command| command.replace("SAVED", saved.id()).replace("PIN", &pin))
+                .map(|command| {
+                    command
+                        .replace("SAVED", saved.id())
+                        .replace("SESSION", &session)
+                        .replace("PIN", &pin)
+                })
                 .collect();
             assert_eq!(recorded(&stepper), commands, "{name}, {control}");
         }

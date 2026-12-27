@@ -1,12 +1,12 @@
 //! Headless frame-cost measurement of the glass material.
 //!
 //! Renders the demo scenes on the GPU at phone size and 3× scale with the production glass
-//! (backdrop blur, tint and drop shadow) at its default and lightest blur, and with opaque faces (which keep the shadow),
-//! while scrolling the content under the floating glass every frame so the blur's backdrop always
-//! changes. Reports cold first-frame time and steady-state CPU and GPU frame times per
-//! configuration.
+//! (backdrop blur, tint and drop shadow) at its default and lightest blur, and with opaque faces
+//! (which keep the shadow), while scrolling content under the floating glass every frame.
+//! Reports cold first-frame time and steady-state CPU and GPU frame times per configuration.
 
 use crate::app::{AppState, PHONE, demo_app};
+use crate::appearance::RANGES;
 use anyhow::{Result, anyhow};
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
 use serde_json::{Value, json};
@@ -43,8 +43,8 @@ fn summary(mut values: Vec<f64>) -> Value {
     })
 }
 
-/// Glass configurations measured: the default 8-point blur, the lightest 1-point blur and solid.
-const BLURS: &[Option<f32>] = &[Some(8.0), Some(1.0), None];
+/// Glass configurations measured: default blur, minimum blur and solid.
+const BLURS: &[Option<f32>] = &[Some(RANGES.blur.default), Some(RANGES.blur.minimum), None];
 
 fn case(scene: &str, scroller: &str, blur: Option<f32>) -> Result<Value> {
     let cold = Instant::now();

@@ -8,7 +8,7 @@ use jni::{
     vm::JavaVM,
 };
 use std::{
-    fs,
+    fmt, fs,
     io::ErrorKind,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -21,6 +21,20 @@ const PROVIDER: &str = "AndroidKeyStore";
 // The Android host is single-process. Serialize the alias check and generation, and
 // prevent Forget/recreate from racing a signature for the old public key.
 static ALIAS_OPERATION: Mutex<()> = Mutex::new(());
+
+/// Android could not distinguish an absent key from a failed lookup; its public export remains.
+#[derive(Debug)]
+pub struct UnconfirmedKeyAbsence;
+
+impl fmt::Display for UnconfirmedKeyAbsence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "Android Keystore could not confirm the device key is absent; the public export was preserved",
+        )
+    }
+}
+
+impl std::error::Error for UnconfirmedKeyAbsence {}
 
 /// The app-local SSH identity. Run keystore operations on a worker.
 #[derive(Clone)]
@@ -58,13 +72,14 @@ impl DeviceKeys {
     }
 
     /// Read and export the existing identity, or remove a stale export once absence is confirmed.
+    /// Returns [`UnconfirmedKeyAbsence`] on legacy devices if the key might still exist.
     pub fn load(&self) -> Result<Option<DeviceKey>> {
         self.with_store("Load Android device key", |env, store, alias| {
             if let Some(spki) = read_public_key(env, store, alias)? {
                 return self.export(self.device_key(spki)?).map(Some);
             }
             // Before Keystore2, getKey can return null on service failure as well as absence.
-            // Don't destroy an existing export or offer reenrollment on that ambiguous result.
+            // Keep the export until the user explicitly confirms deletion of the identity.
             let sdk = env
                 .get_static_field(
                     jni_str!("android/os/Build$VERSION"),
@@ -74,15 +89,13 @@ impl DeviceKeys {
                 .i()?;
             if sdk >= 31 {
                 self.remove_export()?;
-            } else {
-                ensure!(
-                    !self
-                        .files
-                        .join(EXPORT)
-                        .try_exists()
-                        .context("Could not check the device public key export")?,
-                    "Android Keystore could not confirm the device key is absent; the public export was preserved"
-                );
+            } else if self
+                .files
+                .join(EXPORT)
+                .try_exists()
+                .context("Could not check the device public key export")?
+            {
+                return Err(UnconfirmedKeyAbsence.into());
             }
             Ok(None)
         })

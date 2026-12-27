@@ -21,6 +21,7 @@ The wasm preview builds the crate without features, so the default modules must 
 - A tapped alert is only navigated to after its host, session and destination were verified over SSH.
 - `ExportTransfer` reports its end unless the platform took the file over with `hand_off`.
 - `terminal_images::Textures::validate` runs before a scene is applied, so a refused scene leaves the shown one intact.
+- `Store::finish` only bounds its own store. Rune keeps the stores of several chats, so it calls `chat_images::make_room` over all of them first; Slint applies the same rule in its own `ensure_image_room`.
 - Drafts are never resubmitted after an uncertain delivery.
 
 ## Checks

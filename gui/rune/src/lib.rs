@@ -1,4 +1,4 @@
-//! Experimental Rune presentation of the Bkpr mobile client.
+//! The Bkpr mobile client, drawn with Rune.
 //!
 //! The crate keeps Bkpr's backend, transport and authority contracts: all remote work goes
 //! through `bkpr-foreground-transport`, and terminal content is projected from the canonical

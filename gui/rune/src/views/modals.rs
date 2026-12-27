@@ -12,7 +12,7 @@ use crate::motion;
 use crate::theme::{self, Palette};
 use crate::ui::{
     Dialog, DialogLook, DialogPlace, actions, announced, body, checkbox, form_field, form_heading,
-    modal, mono, panel, pill, sans, scroll_view, section_title, spinner,
+    in_view, modal, mono, panel, pill, sans, scroll_view, section_title, spinner,
 };
 use rune::{El, Runtime, col, row, text};
 
@@ -72,7 +72,9 @@ pub fn modal_view(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
                         true,
                         s.model.credential().is_some() && !s.model.editor.saving,
                         p,
-                        on(|s| s.act(|model| model.resolve_verification(true))),
+                        s.on_approval(BackLayer::Modal, |s| {
+                            s.act(|model| model.resolve_verification(true));
+                        }),
                     ),
                 ]))
         }
@@ -322,7 +324,6 @@ fn decision_key(surface: &str) -> String {
 pub(crate) fn decision_shown(s: &AppState, rt: &Runtime<AppState>) -> bool {
     /// Fades end at 1, but for rounding.
     const OPAQUE: f32 = 0.999;
-    const LINE: f32 = 13.0;
     let surface = match (s.back_layer(), &s.model.modal) {
         (Some(BackLayer::Consent), _) => s.model.prompt_id().map(|id| consent_key(&id)),
         (Some(BackLayer::Modal | BackLayer::NewWorkspace), Some(modal)) => Some(form_key(modal)),
@@ -335,54 +336,48 @@ pub(crate) fn decision_shown(s: &AppState, rt: &Runtime<AppState>) -> bool {
     let opaque = (rt.presented(&decision)).is_some_and(|(_, opacity)| opacity >= OPAQUE);
     opaque
         && rt.core().find_shown(&decision).is_ok()
-        && rt.elements().iter().any(|e| {
-            let ([_, _, _, height], [_, _, wide, tall]) = (e.rect, e.visible);
-            e.key.as_ref() == Some(&decision)
-                && !(e.exiting || e.moving || e.scrolling)
-                && wide > 0.0
-                && tall > 0.0
-                && tall >= height.min(LINE)
-        })
+        && (rt.elements().iter()).any(|e| e.key.as_ref() == Some(&decision) && in_view(e))
 }
 
 /// The consent dialog (Slint `ConsentDialog`) of the request that needs the user next.
 pub fn consent(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
     let prompt = s.model.prompt()?;
-    let answer = |approve| {
-        s.on_layer(BackLayer::Consent, move |s: &mut AppState| {
-            s.act(|model| model.answer_prompt(approve));
-        })
-    };
     let mut buttons = Vec::new();
     if prompt.busy {
         buttons.push(spinner(20.0, p));
     }
-    if !prompt.notice {
-        let glyph = Some(&icons::CANCEL);
+    if prompt.notice {
+        buttons.push(pill(
+            "consent-affirm",
+            Some(&icons::CANCEL),
+            &prompt.affirm,
+            true,
+            !prompt.busy,
+            p,
+            s.closes(BackLayer::Consent),
+        ));
+    } else {
         buttons.push(pill(
             "consent-deny",
-            glyph,
+            Some(&icons::CANCEL),
             "Deny",
             false,
             !prompt.busy,
             p,
-            answer(false),
+            s.closes(BackLayer::Consent),
+        ));
+        buttons.push(pill(
+            "consent-affirm",
+            Some(&icons::LOCK),
+            &prompt.affirm,
+            true,
+            !prompt.busy,
+            p,
+            s.on_approval(BackLayer::Consent, |s| {
+                s.act(|model| model.answer_prompt(true));
+            }),
         ));
     }
-    let glyph = Some(if prompt.notice {
-        &icons::CANCEL
-    } else {
-        &icons::LOCK
-    });
-    buttons.push(pill(
-        "consent-affirm",
-        glyph,
-        &prompt.affirm,
-        true,
-        !prompt.busy,
-        p,
-        answer(true),
-    ));
     let line =
         |label: &str, size, color| (!label.is_empty()).then(|| body(label.to_owned(), size, color));
     let surface = consent_key(&prompt.id);

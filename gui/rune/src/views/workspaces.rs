@@ -81,7 +81,7 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
         Creation::Failed(error) => Some(error.as_str()),
         // The New workspace page shows the cause too.
         Creation::Unknown(error) => error.lines().next(),
-        Creation::Idle => visit.status.as_deref(),
+        Creation::Idle => s.model.overview_status(visit),
     };
     page = page.child(floating(
         create,

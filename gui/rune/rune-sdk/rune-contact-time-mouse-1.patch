@@ -1,0 +1,390 @@
+diff --git a/crates/rune-runtime/src/runtime/input/capture/press.rs b/crates/rune-runtime/src/runtime/input/capture/press.rs
+index 6fde3ba3..15a5c738 100644
+--- a/crates/rune-runtime/src/runtime/input/capture/press.rs
++++ b/crates/rune-runtime/src/runtime/input/capture/press.rs
+@@ -127,7 +127,7 @@ impl std::fmt::Debug for Held {
+ impl Held {
+     /// A press that just went down at `at`, inside its element and still.
+     #[doc(hidden)] pub fn new(path: String, drag: Drag, button: PointerButton, at: (f32, f32), down_at: f64, second: bool, drag_out: Option<f32>) -> Self {
+-        Self { path, drag, button, at, down_at, started_at: None, hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None }
++        Self { path, drag, button, at, down_at, started_at: crate::input::time::current(), hit: Hit::down(second), moved: false, click_slop: None, drag_out, left: false, link: None, pressed_on_down: false, touch: false, drag_handler: None, modified_press: None, claim: Default::default(), activation: None, vel: super::super::pointer::velocity::DragVelocity::new(down_at, down_at, false), press_visual_due: None }
+     }
+     #[doc(hidden)] pub fn inside(&self) -> bool { self.hit.inside() && !self.left }
+     /// Held inside its element and ready to show visual pressed feedback (not waiting out a
+diff --git a/crates/rune-runtime/src/runtime/input/pointer/claim.rs b/crates/rune-runtime/src/runtime/input/pointer/claim.rs
+index c6e171a3..01a565ac 100644
+--- a/crates/rune-runtime/src/runtime/input/pointer/claim.rs
++++ b/crates/rune-runtime/src/runtime/input/pointer/claim.rs
+@@ -377,6 +377,7 @@ impl RuntimeCore {
+             .drag_handler(Some(handler))
+             .velocity(self.start_drag_velocity(true));
+         held.touch = true;
++        held.started_at = None;
+         held.moved = true;
+         held.claim = DragClaim::Settled;
+         self.pointer.hold_press(held);
+diff --git a/crates/rune-runtime/src/runtime/input/pointer/drag.rs b/crates/rune-runtime/src/runtime/input/pointer/drag.rs
+index e2a5016d..66472a62 100644
+--- a/crates/rune-runtime/src/runtime/input/pointer/drag.rs
++++ b/crates/rune-runtime/src/runtime/input/pointer/drag.rs
+@@ -350,7 +350,8 @@ impl RuntimeCore {
+         let d = self.down_drag(ti, x, y, clicks, touch);
+         let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
+         let click_slop = n.handlers.click_slop.filter(|_| !touch);
+-        let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false));
++        let started_at = crate::input::time::current();
++        let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false).with_started_at(started_at));
+         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, false, None)
+             .pressed_on_down(on_down)
+             .activation(activation)
+diff --git a/crates/rune-runtime/src/runtime/input/pointer/press.rs b/crates/rune-runtime/src/runtime/input/pointer/press.rs
+index 577d9765..58ddcae5 100644
+--- a/crates/rune-runtime/src/runtime/input/pointer/press.rs
++++ b/crates/rune-runtime/src/runtime/input/pointer/press.rs
+@@ -385,7 +385,6 @@ impl RuntimeCore {
+         let started_at = crate::input::time::current();
+         let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false).with_started_at(started_at));
+         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, second, drag_out).on_link(link).pressed_on_down(on_down).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(touch));
+-        held.started_at = started_at;
+         held.click_slop = click_slop;
+         held.touch = touch;
+         self.pointer.hold_press(held);
+@@ -667,7 +666,7 @@ impl RuntimeCore {
+         };
+         if let Some(mods) = modified_press {
+             if inside && self.allowed(i) && !self.node_disabled(i) {
+-                let point = Some(self.pointer_event(i, x, y).with_touch(held.touch));
++                let point = Some(self.pointer_event(i, x, y).with_touch(held.touch).with_started_at(held.started_at));
+                 self.frame.queue.push_press(Action::ModifiedPress(path, mods, held.touch, point, press_clicks), activation);
+             }
+             if sync_hover && !left { self.refresh_hover(x, y); }
+@@ -698,10 +697,9 @@ impl RuntimeCore {
+         let middle = middle_press && inside;
+         let click = !moved && now - down_at <= interval;
+         let double_press = has_double && inside && click && !text_drag_was_active && button == crate::PointerButton::Primary && double;
+-        let point = (press || middle || double_press).then(|| self.pointer_event(i, x, y).with_touch(held.touch));
++        let point = (press || middle || double_press).then(|| self.pointer_event(i, x, y).with_touch(held.touch).with_started_at(held.started_at));
+         if press {
+-            let press_point = point.map(|point| point.with_started_at(held.started_at));
+-            self.frame.queue.push_press(Action::Press(path.clone(), button, held.touch, press_point, press_clicks), activation);
++            self.frame.queue.push_press(Action::Press(path.clone(), button, held.touch, point, press_clicks), activation);
+         }
+         if middle {
+             self.frame.queue.push_press(Action::MiddlePress(path.clone(), point, press_clicks), activation);
+diff --git a/crates/rune/android/src/main/java/dev/rune/RuneView.kt b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+index 108afd6c..d167983a 100644
+--- a/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -1726,13 +1726,6 @@ open class RuneView @JvmOverloads constructor(
+         } else {
+             event.getTouchMinor(pointerIndex)
+         }
+-        val timeNs = if (Build.VERSION.SDK_INT >= 34) {
+-            Api34MotionEvent.eventTimeNanos(event, historyIndex)
+-        } else if (timeMs in 1L..(Long.MAX_VALUE / 1_000_000L)) {
+-            timeMs * 1_000_000L
+-        } else {
+-            -1L
+-        }
+         nativeTouch(
+             action,
+             flags,
+@@ -1747,10 +1740,20 @@ open class RuneView @JvmOverloads constructor(
+             major,
+             minor,
+             timeMs,
+-            timeNs,
++            eventTimeNanos(event, timeMs, historyIndex),
+         )
+     }
+ 
++    /** The time of `event`, or of its sample at `historyIndex`, in nanoseconds; -1 if unknown. */
++    private fun eventTimeNanos(event: MotionEvent, timeMs: Long, historyIndex: Int = -1): Long =
++        if (Build.VERSION.SDK_INT >= 34) {
++            Api34MotionEvent.eventTimeNanos(event, historyIndex)
++        } else if (timeMs in 1L..(Long.MAX_VALUE / 1_000_000L)) {
++            timeMs * 1_000_000L
++        } else {
++            -1L
++        }
++
+     override fun onTouchEvent(event: MotionEvent): Boolean {
+         if (detached) return super.onTouchEvent(event)
+         val action = event.actionMasked
+@@ -1895,6 +1898,7 @@ open class RuneView @JvmOverloads constructor(
+                     button,
+                     event.getX(0),
+                     event.getY(0),
++                    eventTimeNanos(event, event.eventTime),
+                 )
+                 true
+             }
+@@ -3174,6 +3178,7 @@ open class RuneView @JvmOverloads constructor(
+         buttonBit: Int,
+         xPx: Float,
+         yPx: Float,
++        timeNs: Long,
+     )
+     private external fun nativeTouchControls(touch: Boolean)
+     private external fun nativeLongPressTimeout(timeoutMs: Int)
+diff --git a/crates/rune/src/input/time_tests.rs b/crates/rune/src/input/time_tests.rs
+index 2c4ef619..02c7d118 100644
+--- a/crates/rune/src/input/time_tests.rs
++++ b/crates/rune/src/input/time_tests.rs
+@@ -216,6 +216,43 @@ fn touch_tap_via_arrived_stamps_input_time_while_headless_stays_none() {
+     assert_eq!(rt.state.polls_waiting.last(), Some(&true));
+ }
+ 
++#[test]
++fn a_mouse_press_tells_when_its_button_went_down() {
++    type Starts = Vec<Option<Option<Instant>>>;
++    fn view(_: &Starts, _: &mut Cx<Starts>) -> El {
++        let button = |key: &'static str| {
++            el().key(key).size(40.0, 40.0).on_press(|s: &mut Starts, tx: &mut Tx| {
++                s.push(tx.press_point().map(|point| point.started_at()));
++            })
++        };
++        el().size(200.0, 100.0).children([
++            button("release"),
++            button("down").press_on_down(),
++            button("unavailable").aria_disabled(true).aria_disabled_pressable(true),
++            button("unavailable-down").press_on_down().aria_disabled(true).aria_disabled_pressable(true),
++        ])
++    }
++
++    let mut rt = Runtime::new(Starts::new(), view, (200.0, 100.0), Env::new(true, 1.0));
++    rt.frame(0.0);
++    let start = crate::time::now();
++    for key in ["release", "down", "unavailable", "unavailable-down"] {
++        for down_at in [Some(start), None] {
++            let (x, y) = rt.find(key).unwrap();
++            {
++                let _input = scope(down_at);
++                rt.pointer_down(x, y);
++            }
++            {
++                let _input = scope(Some(start + Duration::from_millis(50)));
++                rt.pointer_up(x, y);
++            }
++            rt.frame(1.0 / 60.0);
++            assert_eq!(std::mem::take(&mut rt.state), [Some(down_at)], "{key}");
++        }
++    }
++}
++
+ #[test]
+ fn only_input_a_person_gave_counts_as_the_first_input() {
+     use std::path::PathBuf;
+diff --git a/crates/rune/src/platform/android/host/emit.rs b/crates/rune/src/platform/android/host/emit.rs
+index 7af7bd3f..1adb54c8 100644
+--- a/crates/rune/src/platform/android/host/emit.rs
++++ b/crates/rune/src/platform/android/host/emit.rs
+@@ -14,6 +14,7 @@ use crate::platform::android::bridge::{
+ };
+ use crate::platform::android::document;
+ use crate::platform::android::haptics;
++use crate::platform::android::input::contact_scope;
+ use crate::platform::android::machine::{self, Effect, Event, Surface};
+ use crate::platform::android::picker::{PickAnswer, PickRequest, PickStep};
+ use crate::platform::android::presence::{PresenceRequest, PresenceStep};
+@@ -341,10 +342,11 @@ pub(super) fn dispatch_with_target(
+                 Effect::PointerMove { x, y, telemetry } => {
+                     host.stack.pointer_move(x, y, telemetry);
+                 }
+-                Effect::PointerButton { x, y, button, pressed, telemetry } => {
++                Effect::PointerButton { x, y, button, pressed, telemetry, time_ns } => {
+                     if pressed {
+                         host.perf_hint.on_gesture_wake(crate::time::now(), host.present_worker_tid());
+                     }
++                    let _down = pressed.then(|| contact_scope(time_ns));
+                     host.stack.mouse_button(x, y, button, pressed, telemetry);
+                 }
+                 Effect::PointerCancel => {
+diff --git a/crates/rune/src/platform/android/host/touch.rs b/crates/rune/src/platform/android/host/touch.rs
+index 10208c95..7ac28bac 100644
+--- a/crates/rune/src/platform/android/host/touch.rs
++++ b/crates/rune/src/platform/android/host/touch.rs
+@@ -33,7 +33,7 @@ pub(super) fn native_methods() -> [JNINativeMethod; 5] {
+         ),
+         jni_method(
+             c"nativeMouseButton",
+-            c"(ZIIFF)V",
++            c"(ZIIFFJ)V",
+             native_mouse_button as *const () as *mut c_void,
+         ),
+         jni_method(
+@@ -126,6 +126,7 @@ unsafe extern "system" fn native_mouse_button(
+     button_bit: jint,
+     x_px: jfloat,
+     y_px: jfloat,
++    time_ns: jlong,
+ ) {
+     jni_guard((), || {
+         let raw = RawAndroidMouseButton {
+@@ -134,6 +135,7 @@ unsafe extern "system" fn native_mouse_button(
+             button_bit,
+             x_px,
+             y_px,
++            time_ns,
+         };
+         dispatch(env, this, Event::MouseButton(raw), ptr::null_mut());
+     })
+diff --git a/crates/rune/src/platform/android/input.rs b/crates/rune/src/platform/android/input.rs
+index ac6f59d0..50960a77 100644
+--- a/crates/rune/src/platform/android/input.rs
++++ b/crates/rune/src/platform/android/input.rs
+@@ -224,6 +224,13 @@ pub(super) fn monotonic_arrival(now: crate::time::Instant, now_ns: u64, event_ns
+     now.checked_sub(std::time::Duration::from_nanos(now_ns.checked_sub(event_ns)?))
+ }
+ 
++/// Dispatches a contact going down with its Android event time, or with no known time.
++#[cfg(target_os = "android")]
++pub(super) fn contact_scope(event_ns: i64) -> crate::input::time::Scope {
++    let now = crate::time::now();
++    crate::input::time::scope(monotonic_arrival(now, crate::frame::host_clock::now_ns(), event_ns))
++}
++
+ #[cfg(target_os = "android")]
+ #[allow(unsafe_code)]
+ pub(super) mod jni {
+diff --git a/crates/rune/src/platform/android/input_tests.rs b/crates/rune/src/platform/android/input_tests.rs
+index 767f09a7..05f440d2 100644
+--- a/crates/rune/src/platform/android/input_tests.rs
++++ b/crates/rune/src/platform/android/input_tests.rs
+@@ -665,3 +665,25 @@ fn ctrl_shift_punctuation_through_driver_does_not_match_unshifted_bindings() {
+         vec![(Key::Command('<'), Some(PhysicalKeyCode::Comma), Some(','))],
+     );
+ }
++
++#[test]
++fn a_mouse_button_keeps_the_time_android_gave_its_motion_event() {
++    use super::touch::{ACTION_DOWN, ACTION_UP, BUTTON_PRIMARY, RawAndroidTouch, RawAndroidTouchTelemetry, TOOL_TYPE_MOUSE};
++
++    let mut state = State::default();
++    let _ = machine::step(&mut state, Event::Resumed);
++    let _ = machine::step(&mut state, Event::SurfaceCreated { width_px: 720, height_px: 1280, scale: 2.0, dark: true });
++    for (action, button_state, time_ns) in [(ACTION_DOWN, BUTTON_PRIMARY, 7), (ACTION_UP, 0, -1)] {
++        let telemetry = RawAndroidTouchTelemetry { tool_type: TOOL_TYPE_MOUSE, button_state, ..Default::default() };
++        let buttons: Vec<_> = machine::step(&mut state, Event::Touch(RawAndroidTouch {
++            action, flags: 0, pointer_id: 0, x_px: 100.0, y_px: 100.0, time_ms: 1, time_ns, telemetry,
++        }))
++        .into_iter()
++        .filter_map(|effect| match effect {
++            Effect::PointerButton { pressed, time_ns, .. } => Some((pressed, time_ns)),
++            _ => None,
++        })
++        .collect();
++        assert_eq!(buttons, [(action == ACTION_DOWN, time_ns)]);
++    }
++}
+diff --git a/crates/rune/src/platform/android/machine.rs b/crates/rune/src/platform/android/machine.rs
+index 3112cbdd..083ee0bf 100644
+--- a/crates/rune/src/platform/android/machine.rs
++++ b/crates/rune/src/platform/android/machine.rs
+@@ -298,6 +298,8 @@ pub(crate) enum Effect {
+         button: crate::PointerButton,
+         pressed: bool,
+         telemetry: crate::el::PointerTelemetry,
++        /// Event time in `CLOCK_MONOTONIC` nanoseconds, or `-1` when unknown.
++        time_ns: i64,
+     },
+     /// Cancel an active mouse pointer capture (`ACTION_CANCEL` or `FLAG_CANCELED`).
+     PointerCancel,
+diff --git a/crates/rune/src/platform/android/page.rs b/crates/rune/src/platform/android/page.rs
+index c7f31b27..be7b3495 100644
+--- a/crates/rune/src/platform/android/page.rs
++++ b/crates/rune/src/platform/android/page.rs
+@@ -400,13 +400,7 @@ impl AndroidPage for TypedPage {
+         self.note_touch_dispatch(touch.time_ns);
+         self.ensure_runtime(env, wake);
+         #[cfg(target_os = "android")]
+-        let _down = (touch.phase == crate::TouchPhase::Started).then(|| {
+-            crate::input::time::scope(input::monotonic_arrival(
+-                crate::time::now(),
+-                crate::frame::host_clock::now_ns(),
+-                touch.time_ns,
+-            ))
+-        });
++        let _down = (touch.phase == crate::TouchPhase::Started).then(|| input::contact_scope(touch.time_ns));
+         self.state.with_driver(&mut |core, app| {
+             let _ = core.dispatch_window_platform_pointer(
+                 app, touch.id, touch.phase, touch.x, touch.y, touch.time_secs, touch.telemetry,
+diff --git a/crates/rune/src/platform/android/touch.rs b/crates/rune/src/platform/android/touch.rs
+index 5a5ce69d..c679bf46 100644
+--- a/crates/rune/src/platform/android/touch.rs
++++ b/crates/rune/src/platform/android/touch.rs
+@@ -339,6 +339,8 @@ pub(crate) struct RawAndroidMouseButton {
+     pub button_bit: i32,
+     pub x_px: f32,
+     pub y_px: f32,
++    /// Event time in `CLOCK_MONOTONIC` nanoseconds, or `-1` when unknown.
++    pub time_ns: i64,
+ }
+ 
+ #[inline]
+@@ -611,7 +613,7 @@ pub(crate) fn step_touch(
+                 for (bit, button) in MOUSE_BUTTONS {
+                     if (pressed_bits & bit) != 0 && (*mouse_buttons & bit) == 0 {
+                         *mouse_buttons |= bit;
+-                        effects.push(Effect::PointerButton { x, y, button, pressed: true, telemetry });
++                        effects.push(Effect::PointerButton { x, y, button, pressed: true, telemetry, time_ns });
+                         changed = true;
+                     }
+                 }
+@@ -626,7 +628,7 @@ pub(crate) fn step_touch(
+                 for (bit, button) in MOUSE_BUTTONS {
+                     if (*mouse_buttons & bit) != 0 && (still_held & bit) == 0 {
+                         *mouse_buttons &= !bit;
+-                        effects.push(Effect::PointerButton { x, y, button, pressed: false, telemetry });
++                        effects.push(Effect::PointerButton { x, y, button, pressed: false, telemetry, time_ns });
+                         changed = true;
+                     }
+                 }
+@@ -693,6 +695,7 @@ pub(crate) fn step_mouse_button(
+         button,
+         pressed: raw.pressed,
+         telemetry,
++        time_ns: raw.time_ns,
+     });
+     true
+ }
+diff --git a/crates/rune/src/platform/android/touch_tests.rs b/crates/rune/src/platform/android/touch_tests.rs
+index 7e9a393f..74a3e3b5 100644
+--- a/crates/rune/src/platform/android/touch_tests.rs
++++ b/crates/rune/src/platform/android/touch_tests.rs
+@@ -434,7 +434,7 @@ fn drive_android_stack(
+             Effect::Touch(touch) => st.touch_decoded(*touch),
+             Effect::PointerHover { x, y, telemetry } => st.pointer_hover(*x, *y, *telemetry),
+             Effect::PointerMove { x, y, telemetry } => st.pointer_move(*x, *y, *telemetry),
+-            Effect::PointerButton { x, y, button, pressed, telemetry } => {
++            Effect::PointerButton { x, y, button, pressed, telemetry, .. } => {
+                 st.mouse_button(*x, *y, *button, *pressed, *telemetry);
+             }
+             Effect::PointerCancel => st.cancel_pointer(),
+@@ -519,7 +519,7 @@ fn android_mouse_buttons_dedup_right_click_middle_click_drag_and_hover_cursor()
+     let scale = 2.0f32;
+     let mouse_ev = |action, btn, x, y, t| mouse_touch_ev(scale, action, btn, x, y, t);
+     let btn_ev = |pressed: bool, bit: i32, x: f32, y: f32| Event::MouseButton(RawAndroidMouseButton {
+-        pressed, pointer_id: 0, button_bit: bit, x_px: x * scale, y_px: y * scale,
++        pressed, pointer_id: 0, button_bit: bit, x_px: x * scale, y_px: y * scale, time_ns: -1,
+     });
+ 
+     drive(&mut machine, &mut stack, Event::Started);
+@@ -584,7 +584,7 @@ fn android_scroll_mouse_button_and_hover_reject_detached_destroyed_and_unattache
+         h_factor_px: 64.0, v_factor_px: 64.0, meta_state: 0,
+     });
+     let btn_down = Event::MouseButton(RawAndroidMouseButton {
+-        pressed: true, pointer_id: 0, button_bit: BUTTON_SECONDARY, x_px: 100.0, y_px: 100.0,
++        pressed: true, pointer_id: 0, button_bit: BUTTON_SECONDARY, x_px: 100.0, y_px: 100.0, time_ns: 7,
+     });
+     let hover = Event::Touch(super::touch::RawAndroidTouch {
+         action: ACTION_HOVER_MOVE, flags: 0, pointer_id: 0, x_px: 100.0, y_px: 100.0, time_ms: 1, time_ns: -1,
+@@ -602,7 +602,7 @@ fn android_scroll_mouse_button_and_hover_reject_detached_destroyed_and_unattache
+     let attached = step(&mut s, Event::SurfaceCreated { width_px: 400, height_px: 600, scale: 2.0, dark: false });
+     assert!(!attached.is_empty());
+     let down_fx: Vec<_> = step(&mut s, btn_down.clone()).into_iter().collect();
+-    assert!(down_fx.iter().any(|e| matches!(e, Effect::PointerButton { pressed: true, .. })));
++    assert!(down_fx.iter().any(|e| matches!(e, Effect::PointerButton { pressed: true, time_ns: 7, .. })));
+     assert_eq!(s.mouse_buttons, BUTTON_SECONDARY);
+ 
+     let detach_fx: Vec<_> = step(&mut s, Event::DetachForConfigChange).into_iter().collect();

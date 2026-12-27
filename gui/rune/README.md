@@ -17,7 +17,7 @@ The app follows the Slint mobile client (`gui/ui/mobile.slint` and its component
 | Workspaces (`WorkspacesPage`) | Usage card (`WatchUsage`), workspace cards with project tint, status, harness icons, expandable pane rows, **Open chat**, **New shell**; floating **New workspace** page. |
 | Pane (`PanePage`) | Breadcrumb, live terminal well (canonical scene projected to a Rune grid; viewport reported from layout), hardware keys mapped like `terminal-keys.slint`, line composer, explicit input state. |
 | Chat (`ChatPage`) | Channel rail, markdown (headings, emphasis, strike, code, quotes, rules, lists, tables, links, inline images), intents/tags, reply sources, attachments with thumbnails, preview viewer and save, upload with draft chips, older-history paging, jump to latest, post receipts. |
-| Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius, tint opacity and backdrop saturation, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination text and notifications status as in Slint; workspace Coordinator consent dialog. |
+| Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination text and notifications status as in Slint; workspace Coordinator consent dialog. |
 
 The transport (`bkpr-foreground-transport`) and `bkpr-protocol` are used unchanged. There is no new protocol, service or authority path.
 
@@ -64,9 +64,9 @@ cargo run -j8 --bin bkpr-rune -- --snap ../../target/smoke/rune/scenes/chat.png 
 #   scenes (`--list-scenes`): home manage profile settings verify password workspaces
 #   new-workspace pane chat chat-attachments chat-channels settings-solid chat-solid; add `--theme light`
 cargo run -j8 --release --bin bkpr-rune -- --perf ../../target/smoke/rune/perf.json
-#   headless GPU frame times at 8- and 1-point blur and solid while content scrolls under the glass
-BLUR=8 cargo test -j8 --lib blur_diagnostics -- --ignored --nocapture
-#   Rune's blur batch plan per scene and pyramid passes encoded while scrolling and typing
+#   headless GPU frame times at default (4 pt) and minimum (1 pt) blur and with glass off
+cargo test -j8 --lib blur_diagnostics -- --ignored --nocapture
+#   Rune's blur batch plan and pyramid passes while scrolling and typing; set BLUR to override
 cargo run -j8 --bin bkpr-rune -- --config endpoint.json --pin host.pub --identity id_ed25519
 cargo run -j8 --bin bkpr-rune -- --hosts hosts.json --identity id_ed25519   # add hosts in the app
 ```
@@ -113,39 +113,57 @@ To change the modifications, edit the patches, update `rune-sdk/RUNE-MODIFICATIO
 
 ### Updating the Slint app
 
-Android accepts the official app over an installed Slint app only if both are signed with the same key. Debug builds of one checkout are. The upgrade scripts check which APK Android runs before and after. They read private files with `run-as`, so they need debug builds and say nothing about the release signature.
+Android accepts the official app over an installed Slint app only if both are signed with the same key. For `--upgrade-from`, use a debuggable x86_64 Slint APK (for example one built from v0.23.0 in a separate checkout) signed with the same throwaway key as the Rune APK. The smoke checks both APKs' native libraries, the APK hash Android runs before and after, and that the version code increases without reinstalling. The debug upgrade does not verify the release signature.
 
-These drive either app's APK through the same steps in a private emulator, inside `nix develop --impure .#mobile-android-lab`. They need a Slint APK signed with the same throwaway key for `--upgrade-from`:
+These drive the official app on a private emulator inside `nix develop --impure .#mobile-android-lab` (requires `/dev/kvm`):
 
 | Script (`gui/transport-smoke/`) | Covers |
 | --- | --- |
-| `android_chat.py [--shells-only\|--held-keys-only]` | Posts, a lost receipt (one dispatch, no replay), background and resume, New shell, New workspace, held hardware keys, terminal echo before and after a cut connection |
-| `android_files.py` | Sentence capitals from the on-screen keyboard, the attachment picker, choosing a download folder and saving into it |
-| `android_fixes.py [--api 29] [--documents APK] [--only STAGE]` | Attachments across a replaced activity, terminal lines kept after a lost receipt or a pause, the list's place, and the exported device key when its key is absent or can't be read. From API 31 it needs the document provider that `documents/build.sh OUT.apk` builds in `.#mobile-rune`; on API 29 only the export is checked. |
+| `android_chat.py [--shells-only\|--held-keys-only]` | Posts, a lost receipt (one dispatch, no replay), an exact unsent draft after Home and resume, New shell, New workspace, held hardware keys, terminal echo before and after a cut connection |
+| `android_files.py [--jump-only\|--row-only]` | Sentence capitals from the on-screen keyboard and the attachment picker. With no flags, it chooses a download folder and saves into it (`save-only`); the other modes check chat attachment rows and the jump control instead of saving. |
+| `android_fixes.py [--api 29] [--documents APK] [--only STAGE]` | Launcher re-entry and Back, recovery of the device key's public export, attachments across a replaced activity, a refused edit and attached files in a short landscape window, terminal lines kept after a lost receipt or a pause, and the list's place. The two attachment stages need the document provider that `gui/transport-smoke/documents/build.sh OUT.apk` builds in `.#mobile-rune`. API 35 also opens Bkpr from its icon, because Android 13 and later only keep an activity after Back when the home screen started it. API 29 has its own two stages: the launcher, also with a folder picker left open, and key recovery that asks first. |
+| `android_motion.py [--night]` | With Android's animations on: a Back gesture held, cancelled and committed over the workspaces and the chat, and the jump circle, each ending on exactly the picture it should. The same with them off, where pages must not move. |
 | `android_images.py` | A posted PNG drawn inside its message, opened full screen and back; an outside address is never fetched. `--pair` also needs the `channel_file_fixture` example. |
-| `android_keyboard.py [--api 29]` | Chat and pane drafts directly above the on-screen keyboard: open, type, hide, rotate. Run it on API 35 and [on API 29](#testing-an-older-android); no older image is tested. |
+| `android_keyboard.py [--api 29]` | Chat and pane drafts directly above the on-screen keyboard: open, type, hide, rotate, and a long pane command that wraps. Run it on API 35 and [on API 29](#testing-an-older-android); no older image is tested. With `--switch-keyboards DIR` on both, it also switches between two keyboard apps, directly and from Android's picker, in the chat, a pane line and an SSH password. In the first two it leaves an unfinished word open as it switches. Read `discarded_connection` in the receipt's `keyboard_switch`: `not reached` means that Android never made the extra input connection that it discards, so the run does not show that typing survives that. `keyboards/build.sh DIR` builds them in `.#mobile-rune`. |
+| `android_resume.py` | Coming back to the app: an open workspace list that catches up, a pane tapped before its remote is back, a workspace read that fails after the chat was opened, and a visit password asked for again |
 | `push.py --ssh-only` | Host verification, password sign-in and optional key installation |
-| `android_prompts.py [--upgrade-from APK]` | Role and clipboard consent; with an upgrade, that the key, hosts and glass preference survive |
+| `android_prompts.py [--api 29] [--upgrade-from APK] [--background-only\|--role-only] [--small-screen]` | Role and clipboard consent, then automatic pane resume with a fresh watch and one typed echo; with an upgrade, that the device key, pinned hosts, glass preference and selected download folder survive. `--role-only` checks that a finger tap approves a Coordinator: run it on API 29 as well as 35, whose event times differ. `--small-screen` keeps the layout but draws 720 x 1440 pixels at 280 dpi, for an emulator without a GPU that takes too long to draw a clipboard dialog at 1080 x 2160. Such a run is never a full one: it does not show that a dialog can be answered within its five seconds at the usual size or on a phone. With `--upgrade-from`, the Slint app keeps the usual screen and Rune starts on the small one. `display` in the receipt has the measured size, density and animation speed, and `display_before_upgrade` has those of the Slint part. |
 | `push.py [--upgrade-from APK]` | Pairing, background delivery, tap routing and revocation; with an upgrade, on a pairing made by the older app |
 | `download.py --permission allow\|deny [--mime TYPE]` | Saving, completion notifications and opening the file |
 
-`android_prompts.py`, `android_chat.py`, `android_files.py`, `android_fixes.py` and `android_keyboard.py` need the namespace wrapper shown in `gui/android/README.md`; `push.py` makes its own. Injected text must come in short bursts: the shared transport refuses more than 16 queued pane inputs.
+Run `android_prompts.py`, `android_chat.py`, `android_files.py`, `android_fixes.py`, `android_images.py`, `android_keyboard.py`, `android_motion.py` and `android_resume.py` under the namespace wrapper below (`--kill-child=KILL` also stops PID 1 on forced teardown). Use their respective flags alongside `--sdk`, `--pair`, `--apk` and a new `--out`. `push.py` and `download.py` create their own namespaces. Injected terminal keys must come in short bursts: the shared transport refuses more than 16 queued pane inputs.
+
+The chat, files, fixes, keyboard, prompts, push and resume receipts record `mode`, `arguments`, `selected_checks`, `skipped_checks` and `not_applicable_checks`. For a successful focused run, require exit code zero, the requested `mode` and `selected_checks`, and `selected_passed: true`; `passed` is deliberately false. A full run additionally requires `mode: "full"`, no `skipped_checks` and `passed: true`. With `--small-screen`, a prompts run has the mode `small-screen`. Without `--switch-keyboards`, a keyboard run has the mode `system-keyboard`. The image, motion and download receipts have only `passed`. Optional upgrade checks are not applicable if `--upgrade-from` is absent, so upgrade acceptance must also require that argument and the `upgrade` evidence. Treat a missing receipt, a nonzero exit, or `selected_passed: false` as failure.
+
+`download.py` boots its own emulator using the lab SDK; do not start an AVD or provide a separate build-tools SDK. Build the fixture seeder alongside the native pair (`cargo build -j8 -p bkpr-client --example channel_file_fixture` in the native dev shell). Then in the Android lab shell:
+
+```sh
+python3 -I -B gui/transport-smoke/download.py \
+  --sdk "$BKPR_ANDROID_EMULATOR_SDK" --pair target/debug \
+  --seeder target/debug/examples/channel_file_fixture \
+  --apk target/gui-rune/android/bkpr-mobile-local-x86_64-debug.apk \
+  --permission allow --out target/smoke/android-download-allow
+```
+
+Repeat with `--permission deny` and a new output directory; for the no-handler tap path use `--permission allow --mime application/x-bkpr-unhandled`.
 
 #### Testing an older Android
 
 `.#mobile-android-lab-legacy` is the same lab with an API 29 (Android 10) x86_64 image, for the keyboard code that Rune uses before API 30. `flake.lock` fixes the nixpkgs revision, whose Android index holds the image's revision, Google URL and checksum, so nothing is installed by hand. The first run downloads 690 MB and needs several GB of disk; the emulator is the one from the usual lab.
 
-The image is only part of the shell once you accept the [Android SDK License Agreement](https://developer.android.com/studio/terms) with the variable below. With an x86_64 debug APK and the native pair from `just build`:
+The image is only part of the shell once you accept the [Android SDK License Agreement](https://developer.android.com/studio/terms). With an x86_64 debug APK and the native pair from `just build`, build the two fixture keyboards before running the full API 29 check:
 
 ```sh
-NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1 \
-  nix develop --impure .#mobile-android-lab-legacy -c bash -eu -c '
-    unshare --map-current-user --keep-caps --mount --propagation private \
-      --net --pid --fork --kill-child=TERM --mount-proc -- \
-      python3 gui/transport-smoke/android_keyboard.py --api 29 --sdk "$BKPR_ANDROID_EMULATOR_SDK" \
-        --pair "$PWD/target/debug" --apk "$PWD/target/gui-rune/android/bkpr-mobile-local-x86_64-debug.apk" \
-        --out "$PWD/target/smoke/keyboard-29-$(date +%s%N)"
-  '
+export NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1 NIXPKGS_ALLOW_UNFREE=1
+nix develop --impure .#mobile-rune -c bash gui/transport-smoke/keyboards/build.sh "$PWD/target/smoke/keyboard-apks"
+nix develop --impure .#mobile-android-lab-legacy -c bash -eu -c '
+  unshare --map-current-user --keep-caps --mount --propagation private \
+    --net --pid --fork --kill-child=KILL --mount-proc -- \
+    python3 gui/transport-smoke/android_keyboard.py --api 29 --sdk "$BKPR_ANDROID_EMULATOR_SDK" \
+      --pair "$PWD/target/debug" --apk "$PWD/target/gui-rune/android/bkpr-mobile-local-x86_64-debug.apk" \
+      --switch-keyboards "$PWD/target/smoke/keyboard-apks" \
+      --out "$PWD/target/smoke/keyboard-29-$(date +%s%N)"
+'
 ```
 
 Debug APKs are signed with this checkout's throwaway key (`target/gui-android/debug.keystore`), shared with the Slint app, so rebuilt APKs install over older ones and keep the device key and saved hosts. Debug APKs are debuggable (the smoke reads `files/device.pub` with `run-as`); release APKs are not.
@@ -155,13 +173,13 @@ Debug APKs are signed with this checkout's throwaway key (`target/gui-android/de
 - **Source:** `https://github.com/anomalyco/rune`, branch `dev`, pinned to `5de132dcdcbfde5220b676dc88312c1f6c92bc75` (2026-12-19). No releases or crates.io packages exist; the README recommends pinned git revisions. The project does not accept outside pull requests, so upstreaming gaps means filing issues. Bkpr builds a modified copy: `rune-sdk/RUNE-MODIFICATIONS.txt` lists the patches and what they change.
 - **License:** MIT (Copyright (c) 2026 Anomaly). Its `THIRD_PARTY_NOTICES.md` and `LICENSE`, and our modification notice, are copied into the APK under `assets/licenses/`, beside the notices `gui/android/apk.sh` collects for every other component.
 - **Capability fit:** GPU-rendered retained UI with its own text stack, a monospace `grid` element with per-cell spans/fills/caret (suits terminal projection without a second emulator), Android host (Kotlin `RuneActivity`, JNI entry via `android_main!`), safe-area/keyboard insets, and a deterministic headless stepper with pointer injection and PNG capture.
-- **Build impact:** 304 locked packages (separate `Cargo.lock`); Rust 1.99 toolchain; Android build is Gradle-free (cargo + aapt2 + kotlinc + d8 + zipalign + apksigner). Measured: arm64 release `.so` 58.5 MB, release APK 57 MB (libraries stored uncompressed for 16 KiB alignment); debug APKs 164–168 MB. Clean arm64 release library build: 112 s with 8 jobs on this host.
+- **Build impact:** separate `Cargo.lock` and a Rust 1.99 toolchain; Android build is Gradle-free (cargo + aapt2 + kotlinc + d8 + zipalign + apksigner). Measured: arm64 release `.so` 58.5 MB, release APK 57 MB (libraries stored uncompressed for 16 KiB alignment); debug APKs 164–168 MB. Clean arm64 release library build: 112 s with 8 jobs on this host.
 - **Risks:** fast-moving `dev` branch with no stability promise; open Android issues on cold start, memory and APK size; Kotlin host compiled from Rune's source (d8 warns about Kotlin 2.4 metadata). The emulator run used SwiftShader; no physical-device GPU evidence yet.
 
 ## Layout
 
 - `src/model.rs` — framework-neutral navigation and remote state: pages, remotes, visits, catalogs, panes, usage, approvals; intents produce `Command`s, transport results arrive as `Event`s.
-- `src/chat.rs`, `src/markdown.rs`, `src/links.rs` — workspace chat state, the markdown subset Slint renders, link classification.
+- `src/chat.rs`, `src/markdown.rs` — workspace chat state and Markdown presentation, using the shared Markdown and link handling in `bkpr-mobile-core`.
 - `src/terminal.rs` — canonical `Frame` → Rune grid projection with row reuse.
 - `src/worker.rs` — transport thread (current-thread Tokio + `LocalSet`), one task per command; uploads and downloads staged in the private cache directory.
 - `src/app.rs`, `src/views/` — Rune views per Slint page (`catalog`, `workspaces`, `pane`, `chat`, `modals`) and the named `--scene` fixtures (`scenes.rs`).

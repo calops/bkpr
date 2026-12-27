@@ -7,7 +7,7 @@ use crate::app::AppState;
 use crate::chat::{Card, CardContent, Chat, Row, card_key, post_key};
 use crate::fonts::block_line;
 use crate::icons;
-use crate::markdown::{ChatBlock, Rich};
+use crate::markdown::{ChatBlock, Inline, Rich};
 use crate::theme::{self, Palette};
 use crate::ui::{
     BLOCK_ROUNDING, action_surface, announced, body, card_reveal, mono, pill, sans, spinner,
@@ -22,6 +22,7 @@ use rune::{
     icon, memo, rich, row, text,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 
 /// Side margin of the transcript's text.
 pub const GUTTER: f32 = 18.0;
@@ -68,17 +69,14 @@ impl Context<'_> {
             self.chat.live(),
             self.chat.may_transfer(),
             self.chat.expanded.contains(&self.row.sequence),
+            self.s.tables.epoch(),
             &self.row.id,
             self.row.body.len(),
         )
             .hash(&mut hash);
         for (index, block) in self.row.body.iter().enumerate() {
             if block.kind == ChatBlockKind::Table {
-                self.s
-                    .tables
-                    .get(&self.table_key(index))
-                    .map(|scroll| scroll.overflow.to_bits())
-                    .hash(&mut hash);
+                self.s.tables.geometry(self.row, index).hash(&mut hash);
             }
         }
         if !self.row.attachments.is_empty() {
@@ -107,10 +105,6 @@ impl Context<'_> {
             }
         }
         hash.finish()
-    }
-
-    fn table_key(&self, index: usize) -> String {
-        format!("table-{}-{index}", self.row.sequence)
     }
 
     fn card(&self, attachment: &PostAttachment) -> Option<&Card> {
@@ -204,7 +198,7 @@ impl Context<'_> {
         let prose = |size, color| rich_text(&block.text, size, false, color, p);
         let element = match block.kind {
             ChatBlockKind::Rule => rune::el().w_full().h(1.0).fill(p.rule),
-            ChatBlockKind::Table => table(self.s, self.table_key(index), block, self.width, p),
+            ChatBlockKind::Table => table(self.s, self.row, index, self.width, p),
             ChatBlockKind::Image => self.image(block),
             ChatBlockKind::Code => col()
                 .w_full()
@@ -554,6 +548,31 @@ fn attachments_toggle(sequence: u64, count: usize, open: bool, width: f32, p: &P
     .expanded(open)
 }
 
+/// The look of one styled range in text of `size` and `color`. A link keeps its own colour and
+/// underline whatever the author asked for, so none is invisible.
+fn text_span(range: &Range<usize>, inline: &Inline, size: f32, color: Color, p: &Palette) -> Span {
+    let mut span = Span::new(range.start, range.end);
+    if inline.bold {
+        span = span.weight(700.0);
+    }
+    if inline.italic {
+        span = span.italic();
+    }
+    if inline.code {
+        span = span.mono().size(size * 0.85).bg(p.code_chip().0, 0.0);
+    }
+    if let Some([r, g, b, a]) = inline.color {
+        span = span.color(Color::srgba_u8(r, g, b, a));
+    }
+    if inline.underline {
+        span = span.underline(color);
+    }
+    if inline.link.is_some() {
+        span = span.color(p.accent).underline(p.accent);
+    }
+    span
+}
+
 /// Selectable Rune rich text for a projected Markdown run list.
 pub fn rich_text(value: &Rich, size: f32, mono_face: bool, color: Color, p: &Palette) -> El {
     let mut spans = Vec::new();
@@ -561,32 +580,16 @@ pub fn rich_text(value: &Rich, size: f32, mono_face: bool, color: Color, p: &Pal
     let mut rings = Vec::new();
     let mut links = Vec::new();
     for (range, inline) in &value.runs {
-        let mut span = Span::new(range.start, range.end);
-        if inline.bold {
-            span = span.weight(700.0);
-        }
-        if inline.italic {
-            span = span.italic();
-        }
         if inline.code {
-            let (face, ring) = p.code_chip();
-            span = span.mono().size(size * 0.85).bg(face, 0.0);
-            rings.push((range.start, range.end, ring));
-        }
-        if let Some(rgb) = inline.color {
-            span = span.color(Color::srgb(rgb));
-        }
-        if inline.underline {
-            span = span.underline(color);
+            rings.push((range.start, range.end, p.code_chip().1));
         }
         if let Some(link) = &inline.link {
-            span = span.color(p.accent).underline(p.accent);
             links.push(Link::new(range.clone(), link.clone()));
         }
         if inline.strike {
             strikes.push((range.start, range.end, None));
         }
-        spans.push(span);
+        spans.push(text_span(range, inline, size, color, p));
     }
     let font = if mono_face {
         mono(size, 400.0)
@@ -598,7 +601,7 @@ pub fn rich_text(value: &Rich, size: f32, mono_face: bool, color: Color, p: &Pal
         .pb(BLOCK_ROUNDING)
         .font(font)
         .color(color)
-        .wrap()
+        .wrap_anywhere()
         .selectable(true)
         .strikes(strikes)
         .span_radius(4.0);
@@ -619,10 +622,12 @@ fn follow_link(s: &mut AppState, link: &str, tx: &mut Tx) {
     match external_link_url(link) {
         Some(url) => {
             if tx.open_url(&url).is_err() {
-                s.model.toast = Some("Could not open link".into());
+                s.model.show_toast("Could not open link");
             }
         }
-        None => s.model.toast = Some("Only http and https links open from chat.".into()),
+        None => s
+            .model
+            .show_toast("Only http and https links open from chat."),
     }
 }
 
@@ -639,5 +644,33 @@ fn follow_caption(s: &mut AppState, action: &str, tx: &mut Tx) {
         s.chat(|chat, _| chat.reveal_preview(&key.post, &key.attachment));
     } else {
         save(s, &key, tx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bkpr_mobile_core::chat_markdown::InlineText;
+
+    #[test]
+    fn authored_colors_keep_their_alpha_but_never_hide_a_link() {
+        let p = Palette::with(true, crate::appearance::defaults());
+        let source = concat!(
+            r##"<font color="#ff000080">half</font>"##,
+            r##"<font color="transparent">[site](https://example.test)</font>"##,
+        );
+        let value = Rich::from_markdown(source).expect("supported");
+        let looks = value.runs.iter().map(|(range, inline)| {
+            let span = text_span(range, inline, 15.0, p.ink, &p);
+            (&value.text[range.clone()], span.color, span.underline)
+        });
+        let half = Color::srgba_u8(255, 0, 0, 128);
+        assert_eq!(
+            looks.collect::<Vec<_>>(),
+            [
+                ("half", Some(half), None),
+                ("site", Some(p.accent), Some(p.accent)),
+            ]
+        );
     }
 }

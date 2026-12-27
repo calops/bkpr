@@ -176,6 +176,7 @@ impl ViewerPose {
             (_, Gesture::Pinch) => {}
             (Phase::Down, _) => {
                 self.interrupted = None;
+                self.pan = self.clamped(self.pan, frame);
                 self.gesture = Gesture::Touch {
                     pan: self.pan,
                     moved: false,
@@ -440,6 +441,27 @@ mod tests {
 
     fn finger(pose: &mut ViewerPose, phase: Phase, cancelled: bool, now: Instant) {
         pose.finger(phase, [4.0, 400.0], [60.0, 400.0], cancelled, FRAME, now);
+    }
+
+    #[test]
+    fn dragging_after_rotation_starts_at_the_visible_edge() {
+        let now = Instant::now();
+        let portrait = Frame::new([400.0, 800.0], 1.0);
+        let landscape = Frame::new([800.0, 400.0], 1.0);
+        let mut pose = ViewerPose::default();
+        pose.pinch(3.0, [200.0, 400.0], portrait);
+        pose.gesture = Gesture::None;
+        let start = [20.0, 200.0];
+        let across = [720.0, 200.0];
+        for phase in [Phase::Down, Phase::Move, Phase::Up] {
+            pose.finger(phase, start, across, false, portrait, now);
+        }
+        let edge = pose.rect(landscape);
+        assert_eq!(edge[0], 0.0);
+
+        pose.finger(Phase::Down, across, across, false, landscape, now);
+        pose.finger(Phase::Move, across, [700.0, 200.0], false, landscape, now);
+        assert_eq!(pose.rect(landscape)[0], edge[0] - 20.0);
     }
 
     #[test]

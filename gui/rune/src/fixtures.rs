@@ -394,3 +394,26 @@ pub fn host() -> HostEntry {
         saved: None,
     }
 }
+
+/// What the daemon answers once it has stored `name` for the session `session_id`.
+#[cfg(test)]
+pub fn uploaded_file(
+    session_id: &str,
+    name: &str,
+) -> bkpr_foreground_transport::AttachmentDescriptor {
+    use bkpr_protocol::channels::{AttachmentDescriptor, AttachmentFile, AttachmentMediaType};
+    AttachmentDescriptor {
+        id: AttachmentId(format!("attachment-{name}")),
+        media_type: AttachmentMediaType::File,
+        alt_text: None,
+        byte_len: 7,
+        file: Some(AttachmentFile {
+            session_id: session_id.into(),
+            host_path: "/tmp/file".into(),
+            display_name: name.into(),
+            mime_type: "application/octet-stream".into(),
+            sha256: "0".repeat(64),
+            download_only: false,
+        }),
+    }
+}

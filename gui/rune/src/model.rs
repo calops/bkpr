@@ -10,7 +10,7 @@ use crate::appearance::{self, GlassPreference, RANGES};
 use crate::chat::{Chat, Place};
 use crate::consent::{Clipboard, ClipboardAnswer, Notice};
 use crate::hosts::{Change, HostEntry};
-use crate::identity::DeviceKey;
+use crate::identity::{DeviceKey, KeyError};
 use crate::notifications::Push;
 use crate::terminal::TerminalScreen;
 use bkpr_foreground_transport::{
@@ -19,8 +19,8 @@ use bkpr_foreground_transport::{
     PaneInput, PaneInputOutcome, PaneInputSubmitError, PaneScene, PostOutcome, RoleApproval,
     SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds, UsageView,
 };
-use bkpr_mobile_core::chat_draft::{Composer, PostRequest};
-use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster};
+use bkpr_mobile_core::chat_draft::{Composer, POST_UNKNOWN, PostRequest};
+use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster, make_room};
 use bkpr_mobile_core::chat_reader::ChatTarget;
 use bkpr_mobile_core::push::{Completion, Job};
 use bkpr_mobile_core::usage::{UsageProjection, usage_projection};
@@ -83,6 +83,8 @@ pub enum FaultKind {
     Authority,
     /// The server offers SSH password authentication for this account.
     Password,
+    /// Nothing was sent, because the remote is not connected. Says nothing about a connection.
+    Offline,
 }
 
 /// A failure with its kind.
@@ -100,6 +102,14 @@ impl Fault {
         Self {
             message: message.into(),
             kind: FaultKind::Other,
+        }
+    }
+
+    /// A command that needed a connected remote.
+    pub fn offline() -> Self {
+        Self {
+            message: "Remote is not connected".into(),
+            kind: FaultKind::Offline,
         }
     }
 }
@@ -337,8 +347,8 @@ pub enum Command {
     Upload {
         /// The draft's channel.
         at: ChannelRef,
-        /// Upload identity in the draft.
-        id: u64,
+        /// This upload attempt, echoed with its result.
+        request: Occurrence,
         /// The picked file.
         file: UploadSource,
         /// Display name.
@@ -359,6 +369,8 @@ pub enum Command {
     Post {
         /// The channel.
         at: ChannelRef,
+        /// This post attempt, echoed with its outcome.
+        request: Occurrence,
         /// Exact body and uploaded files.
         post: PostRequest,
         /// Set when the chat is left; delivery after dispatch is then unknown.
@@ -431,6 +443,8 @@ pub enum Command {
     WatchApprovals {
         /// Remote ID.
         remote: String,
+        /// Echoed in the watch's events.
+        generation: u64,
         /// The session.
         session: SessionEntry,
     },
@@ -549,7 +563,7 @@ fn change_summary(change: &Change) -> String {
 /// Results reported by the host back to the model.
 pub enum Event {
     /// The device identity was read or created.
-    Key(Result<Option<DeviceKey>, String>),
+    Key(Result<Option<DeviceKey>, KeyError>),
     /// Whether this platform can create a device identity.
     KeyCreatable(bool),
     /// Deleting the device identity finished.
@@ -653,8 +667,8 @@ pub enum Event {
     Uploaded {
         /// The draft's channel.
         at: ChannelRef,
-        /// Upload identity in the draft.
-        id: u64,
+        /// The upload attempt that reserved this attachment.
+        request: Occurrence,
         /// The stored attachment.
         result: Result<AttachmentDescriptor, Fault>,
     },
@@ -662,6 +676,8 @@ pub enum Event {
     Posted {
         /// Remote ID.
         remote: String,
+        /// The post attempt that submitted the draft.
+        request: Occurrence,
         /// Delivery outcome.
         outcome: PostOutcome,
     },
@@ -682,6 +698,8 @@ pub enum Event {
         remote: String,
         /// Session ID.
         session_id: String,
+        /// The watch that reported them.
+        generation: u64,
         /// Every pending approval.
         approvals: Vec<RoleApproval>,
     },
@@ -691,6 +709,8 @@ pub enum Event {
         remote: String,
         /// Session ID.
         session_id: String,
+        /// The watch that ended.
+        generation: u64,
         /// Why it ended, unless it ended normally.
         error: Option<String>,
     },
@@ -834,6 +854,21 @@ impl Remote {
             .collect()
     }
 }
+
+/// The latest approval watch of one session.
+struct ApprovalWatch {
+    generation: u64,
+    /// The daemon it watches; it cannot outlive that one.
+    daemon_id: Option<String>,
+    /// It ended by itself. The next session list starts another.
+    ended: bool,
+    /// The error already reported for this session and daemon, until a snapshot succeeds.
+    reported_error: Option<String>,
+}
+
+const SESSION_GONE: &str = "This session is no longer running.";
+
+const SHOWING_CACHED: &str = "Showing cached workspaces";
 
 const CREATION_UNKNOWN: &str =
     "Creation unconfirmed. Reopen this session to check before trying again.";
@@ -1025,12 +1060,19 @@ impl Visit {
         watch
     }
 
-    /// Ignore the catalog read in flight, which may predate the latest creation.
-    fn supersede_read(&mut self) {
+    /// Ignore the catalog read in flight, whatever comes of it, and show `status` instead of its
+    /// progress.
+    fn supersede_read(&mut self, status: Option<&str>) {
         self.generation = 0;
         if std::mem::take(&mut self.refreshing) {
-            self.status = None;
+            self.status = status.map(str::to_owned);
         }
+    }
+
+    /// Keep the usage shown, as an older observation.
+    fn retire_usage(&mut self) {
+        self.usage.generation = 0;
+        self.usage.current = false;
     }
 
     /// Which quota details are open.
@@ -1080,6 +1122,7 @@ pub enum InputState {
     Blocked,
 }
 
+const QUEUED_INPUT_UNKNOWN: &str = "Some queued input was not confirmed. Nothing was retried.";
 const INPUT_UNKNOWN: &str = "Input delivery is unknown. Nothing was retried.";
 const ENTER_UNKNOWN: &str = "Text was queued, but Enter delivery is unknown. Nothing was retried.";
 const SUBMIT_PENDING: &str = "A terminal submission is still pending.";
@@ -1159,7 +1202,7 @@ impl PaneView {
     /// What the user must know about its input when the attachment ends.
     fn retirement_notice(&self) -> Option<&'static str> {
         if self.pending > 0 && !self.delivery_unknown() {
-            return Some("Some queued input was not confirmed. Nothing was retried.");
+            return Some(QUEUED_INPUT_UNKNOWN);
         }
         self.notice
     }
@@ -1173,13 +1216,22 @@ impl PaneView {
         }
     }
 
-    /// The line to show about this pane: what became of its input, else its progress.
+    /// The line to show about this pane: what became of its input, else its progress. A paused
+    /// pane's status has both.
     pub fn message(&self) -> Option<&str> {
-        self.notice.or(self.status.as_deref())
+        let status = self.status.as_deref();
+        if self.paused {
+            status
+        } else {
+            self.notice.or(status)
+        }
     }
 
     fn delivery_unknown(&self) -> bool {
-        matches!(self.notice, Some(INPUT_UNKNOWN | ENTER_UNKNOWN))
+        matches!(
+            self.notice,
+            Some(QUEUED_INPUT_UNKNOWN | INPUT_UNKNOWN | ENTER_UNKNOWN)
+        )
     }
 
     /// Replace the input notice, unless it already reports an unknown delivery.
@@ -1314,11 +1366,15 @@ const RETAINED_VISITS: usize = 4;
 
 /// What the user does first without a device key.
 const KEY_NEEDED: &str = "Create a device key, then authorize its public key on your SSH host.";
+const ONE_HOST_KEY: &str = "Finish checking the other remote’s host key first";
+const HOST_KEY_UNSEEN: &str =
+    "The host key wasn’t shown because another question was open. Retry to check it.";
 
 /// All presentation-independent state of the client.
 pub struct Model {
     /// The device SSH identity.
     pub key: Load<Option<DeviceKey>>,
+    key_absence_unconfirmed: bool,
     /// Whether the device identity can be created here.
     pub can_create_key: bool,
     /// A key operation is in flight.
@@ -1333,7 +1389,7 @@ pub struct Model {
     pub can_save: bool,
     /// The remote whose delete confirmation is open.
     pub confirm_delete: Option<String>,
-    /// Manage page receipt or error.
+    /// Manage page receipt or error. Why a remote is not connected is on its card instead.
     pub message: Option<(String, bool)>,
     /// Manage refresh status.
     pub manage_status: Option<String>,
@@ -1365,8 +1421,8 @@ pub struct Model {
     pub push: Push,
     /// Where downloads go, when the platform saves them itself.
     pub downloads: Option<Downloads>,
-    /// Transient notice, such as "Message sent".
-    pub toast: Option<String>,
+    /// Transient notice and its identity, such as "Message sent".
+    toast: Option<(Occurrence, String)>,
     /// Whether the app is in the foreground.
     pub foreground: bool,
     /// The app came back; the presented page continues once its remote is connected again.
@@ -1381,7 +1437,7 @@ pub struct Model {
     pub hardware_keyboard: bool,
     /// Why the last appearance write failed, or empty.
     pub appearance_status: String,
-    approval_watches: BTreeSet<(String, String)>,
+    approval_watches: BTreeMap<(String, String), ApprovalWatch>,
     /// Ends the connection of each remote, with any credential typed for it.
     connections: BTreeMap<String, Cancellation>,
     submit_receipts: Vec<(Occurrence, SubmitFate)>,
@@ -1402,6 +1458,7 @@ impl Model {
     pub fn new() -> Self {
         Self {
             key: Load::Idle,
+            key_absence_unconfirmed: false,
             can_create_key: false,
             key_busy: false,
             confirm_forget: false,
@@ -1433,7 +1490,7 @@ impl Model {
             appearance_stored: false,
             hardware_keyboard: false,
             appearance_status: String::new(),
-            approval_watches: BTreeSet::new(),
+            approval_watches: BTreeMap::new(),
             connections: BTreeMap::new(),
             submit_receipts: Vec::new(),
             refreshing: BTreeMap::new(),
@@ -1504,6 +1561,7 @@ impl Model {
     /// Read the device identity and saved remotes, for example at startup.
     pub fn load_setup(&mut self) {
         self.key = Load::Loading;
+        self.confirm_forget = false;
         self.send(Command::LoadSetup);
     }
 
@@ -1513,6 +1571,7 @@ impl Model {
             return;
         }
         if matches!(self.key, Load::Failed(_)) {
+            self.confirm_forget = false;
             self.key_busy = true;
             self.send(Command::LoadSetup);
         } else if self.can_create_key && matches!(self.key, Load::Ready(None)) {
@@ -1521,14 +1580,25 @@ impl Model {
         }
     }
 
-    /// Open or close the key deletion confirmation.
+    /// Whether the latest lookup could not confirm absence and preserved the public export.
+    pub fn key_absence_unconfirmed(&self) -> bool {
+        matches!(self.key, Load::Failed(_)) && self.key_absence_unconfirmed
+    }
+
+    /// Whether the device key or its preserved export can be offered for deletion.
+    pub fn can_forget_key(&self) -> bool {
+        !self.key_busy
+            && (matches!(self.key, Load::Ready(Some(_))) || self.key_absence_unconfirmed())
+    }
+
+    /// Open or close the key deletion confirmation, if deletion can be offered.
     pub fn toggle_forget(&mut self, open: bool) {
-        self.confirm_forget = open;
+        self.confirm_forget = open && self.can_forget_key();
     }
 
     /// Delete the device key after confirmation; refused while a remote is active.
     pub fn forget_key(&mut self) {
-        if self.active() || self.key_busy {
+        if !self.confirm_forget || !self.can_forget_key() || self.active() {
             return;
         }
         self.confirm_forget = false;
@@ -1594,13 +1664,20 @@ impl Model {
         self.leave_page();
         match self.page {
             Page::Profile => self.page = Page::Manage,
-            Page::Pane | Page::Chat => {
-                self.page = Page::Workspaces;
-                self.start_usage();
-            }
+            Page::Pane | Page::Chat => self.show_overview(),
             _ => self.arrive_home(),
         }
         true
+    }
+
+    /// Show the current visit's workspaces again, or once its remote is back.
+    fn show_overview(&mut self) {
+        self.page = Page::Workspaces;
+        if (self.visit()).is_some_and(|visit| self.reaches(&visit.remote)) {
+            self.start_usage();
+        } else {
+            self.returning = true;
+        }
     }
 
     /// Leave whatever is open for Home.
@@ -1636,9 +1713,8 @@ impl Model {
             Page::Profile => self.editor = Editor::default(),
             Page::Workspaces => {
                 if let Some(visit) = self.visit_mut() {
-                    visit.refreshing = false;
-                    visit.usage.generation = 0;
-                    visit.generation = 0;
+                    visit.supersede_read(None);
+                    visit.retire_usage();
                 }
                 self.send(Command::StopUsage);
             }
@@ -1658,7 +1734,7 @@ impl Model {
             return;
         };
         if let Some(notice) = pane.retirement_notice() {
-            self.toast = Some(notice.into());
+            self.show_toast(notice);
         }
         if pane.input == InputState::Enabled {
             self.send(Command::PaneInput {
@@ -1723,11 +1799,6 @@ impl Model {
             if start {
                 self.connect(&id, credential.clone(), None, false);
             } else if stop {
-                let remote = self.remote_mut(&id).expect("listed remote");
-                remote.conn = Conn::Off;
-                remote.sessions = None;
-                remote.summaries.clear();
-                remote.generation = 0;
                 self.disconnect(&id);
             }
         }
@@ -1735,14 +1806,24 @@ impl Model {
         self.pump();
     }
 
-    /// Close a remote's connection and forget its chat and drafts.
+    /// Close a remote's connection and forget its lists, chat and drafts.
     pub(crate) fn disconnect(&mut self, id: &str) {
+        self.parked.remove(id);
+        self.chat.take_if(|chat| chat.place.remote == id);
+        self.close_connection(id);
+    }
+
+    fn close_connection(&mut self, id: &str) {
         self.end_connection(id);
+        if let Some(remote) = self.remote_mut(id) {
+            remote.conn = Conn::Off;
+            remote.sessions = None;
+            remote.summaries.clear();
+            remote.generation = 0;
+        }
         if (self.deciding.as_ref()).is_some_and(|deciding| deciding.remote == id) {
             self.revoke_decision();
         }
-        self.parked.remove(id);
-        self.chat.take_if(|chat| chat.place.remote == id);
         self.send(Command::Disconnect(id.to_owned()));
     }
 
@@ -1781,7 +1862,17 @@ impl Model {
         });
     }
 
-    /// Flip a remote's connection switch. An unpinned remote first shows its fingerprint.
+    /// A host key is being read or waits for an answer.
+    fn verifying(&self) -> bool {
+        matches!(self.modal, Some(Modal::Verify { .. }))
+            || self
+                .remotes
+                .iter()
+                .any(|remote| matches!(remote.conn, Conn::Probing))
+    }
+
+    /// Flip a remote's connection switch. An unpinned remote first shows its fingerprint, one
+    /// remote at a time.
     pub fn toggle_connection(&mut self, id: &str, enabled: bool) {
         let Some(credential) = self.credential() else {
             self.message = Some((KEY_NEEDED.into(), true));
@@ -1791,6 +1882,13 @@ impl Model {
             return;
         };
         if enabled && !remote.host.verified() {
+            if matches!(remote.conn, Conn::Probing) {
+                return;
+            }
+            if self.verifying() {
+                self.message = Some((ONE_HOST_KEY.into(), true));
+                return;
+            }
             let generation = self.next();
             let remote = self.remote_mut(id).expect("remote");
             remote.generation = generation;
@@ -1958,6 +2056,7 @@ impl Model {
         };
         self.push_host_invalid(id);
         self.disconnect(id);
+        self.reconcile_approvals();
         let generation = self.next();
         self.send(Command::Store {
             generation,
@@ -2029,6 +2128,7 @@ impl Model {
                 }
                 self.push_host_invalid(&id);
                 self.disconnect(&id);
+                self.reconcile_approvals();
                 Change::Replace(saved, profile)
             }
         };
@@ -2080,6 +2180,15 @@ impl Model {
     }
 
     pub(crate) fn reconcile_approvals(&mut self) {
+        self.update_approvals(None);
+    }
+
+    /// Reconcile against a fresh session list, restarting any ended watches it still contains.
+    pub(crate) fn refresh_approvals(&mut self, remote: &str) {
+        self.update_approvals(Some(remote));
+    }
+
+    fn update_approvals(&mut self, listed: Option<&str>) {
         let wanted: BTreeMap<(String, String), SessionEntry> = if self.foreground {
             self.remotes
                 .iter()
@@ -2103,29 +2212,76 @@ impl Model {
         let stale: Vec<(String, String)> = self
             .approval_watches
             .iter()
-            .filter(|key| !wanted.contains_key(*key))
-            .cloned()
+            .filter(|(key, watch)| {
+                (wanted.get(*key)).is_none_or(|session| session.daemon_id != watch.daemon_id)
+            })
+            .map(|(key, _)| key.clone())
             .collect();
-        for (remote, session_id) in stale {
-            self.approval_watches
-                .remove(&(remote.clone(), session_id.clone()));
-            self.approvals
-                .retain(|approval| approval.remote != remote || approval.session_id != session_id);
-            self.send(Command::StopApprovals { remote, session_id });
+        for key in stale {
+            self.stop_approvals(key);
         }
         for (key, session) in wanted {
-            if self.approval_watches.insert(key.clone()) {
-                self.send(Command::WatchApprovals {
-                    remote: key.0,
-                    session,
-                });
+            if self
+                .approval_watches
+                .get(&key)
+                .is_some_and(|watch| !watch.ended || listed != Some(key.0.as_str()))
+            {
+                continue;
             }
+            let generation = self.next();
+            if let Some(watch) = self.approval_watches.get_mut(&key) {
+                watch.generation = generation;
+                watch.ended = false;
+                self.send(Command::StopApprovals {
+                    remote: key.0.clone(),
+                    session_id: key.1.clone(),
+                });
+            } else {
+                let watch = ApprovalWatch {
+                    generation,
+                    daemon_id: session.daemon_id.clone(),
+                    ended: false,
+                    reported_error: None,
+                };
+                self.approval_watches.insert(key.clone(), watch);
+            }
+            self.send(Command::WatchApprovals {
+                remote: key.0,
+                generation,
+                session,
+            });
         }
+    }
+
+    fn stop_approvals(&mut self, key: (String, String)) {
+        self.approval_watches.remove(&key);
+        let (remote, session_id) = key;
+        self.approvals
+            .retain(|approval| approval.remote != remote || approval.session_id != session_id);
+        self.send(Command::StopApprovals { remote, session_id });
+    }
+
+    /// The approval watch an event of `generation` belongs to, unless it was replaced.
+    fn approval_watch(
+        &mut self,
+        remote: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> Option<&mut ApprovalWatch> {
+        self.approval_watches
+            .get_mut(&(remote.to_owned(), session_id.to_owned()))
+            .filter(|watch| watch.generation == generation)
     }
 
     // ---- workspaces -----------------------------------------------------------------------
 
-    /// Open one attached session, optionally with one workspace expanded.
+    /// Whether commands reach `remote`.
+    fn reaches(&self, remote: &str) -> bool {
+        self.remote(remote).is_some_and(Remote::connected)
+    }
+
+    /// Open one attached session, optionally with one workspace expanded. While its remote
+    /// connects, what was read before is shown, and read again once it is back.
     pub fn open_session(&mut self, remote: &str, session_id: &str, workspace: Option<&str>) {
         let Some(session) = self.remote(remote).and_then(|entry| {
             entry
@@ -2141,6 +2297,14 @@ impl Model {
             return;
         }
         self.cancel_tap();
+        if matches!(
+            self.remote(remote).map(|entry| &entry.conn),
+            Some(Conn::Failed(_))
+        ) {
+            self.show_failure(remote);
+            self.prompt_password(remote);
+            return;
+        }
         let mut visit = match self.take_visit(remote, session_id) {
             Some(visit) => Visit {
                 session: session.clone(),
@@ -2151,6 +2315,13 @@ impl Model {
         };
         if let Some(workspace) = workspace {
             visit.expanded.insert(workspace.to_owned());
+        }
+        if !self.reaches(remote) {
+            visit.status = None;
+            visit.retire_usage();
+            self.show_visit(visit);
+            self.returning = true;
+            return;
         }
         let generation = self.next();
         visit.generation = generation;
@@ -2273,10 +2444,12 @@ impl Model {
     }
 
     fn creation_allowed(&self) -> bool {
-        self.visit().is_some_and(|visit| {
-            visit.info().is_some()
-                && !matches!(visit.creation, Creation::Creating | Creation::Unknown(_))
-        })
+        self.page == Page::Workspaces
+            && self.visit().is_some_and(|visit| {
+                self.reaches(&visit.remote)
+                    && visit.info().is_some()
+                    && !matches!(visit.creation, Creation::Creating | Creation::Unknown(_))
+            })
     }
 
     /// Create a shell in one workspace.
@@ -2299,9 +2472,14 @@ impl Model {
         });
     }
 
-    /// Open the new-workspace page.
+    /// Open the new-workspace page for the connected session.
     pub fn open_new_workspace(&mut self) {
-        if !self.creating() {
+        if self.page == Page::Workspaces
+            && !self.creating()
+            && self
+                .visit()
+                .is_some_and(|visit| self.reaches(&visit.remote))
+        {
             self.modal = Some(Modal::NewWorkspace {
                 error: None,
                 form: Occurrence::fresh(),
@@ -2341,9 +2519,9 @@ impl Model {
 
     // ---- pane -----------------------------------------------------------------------------
 
-    /// Open one pane of the current visit.
+    /// Open one pane of the current visit. Does nothing until its remote is connected.
     pub fn open_pane(&mut self, pane_id: &str) {
-        let Some(visit) = self.visit() else {
+        let Some(visit) = self.visit().filter(|visit| self.reaches(&visit.remote)) else {
             return;
         };
         let Some(catalog) = &visit.catalog else {
@@ -2364,6 +2542,9 @@ impl Model {
         let workspace_name = workspace.workspace_name.clone();
         let title = entry.title.clone();
         let generation = self.next();
+        if let Some(visit) = self.visit_mut() {
+            visit.supersede_read(Some(SHOWING_CACHED));
+        }
         self.send(Command::StopUsage);
         self.pane = Some(PaneView {
             remote: remote.clone(),
@@ -2394,13 +2575,17 @@ impl Model {
         });
     }
 
-    /// Re-attach a pane paused by backgrounding.
+    /// Re-attach a pane paused by backgrounding, once its remote is connected.
     pub fn resume_pane(&mut self) {
+        let connected = (self.pane.as_ref()).is_some_and(|pane| self.reaches(&pane.remote));
         let generation = self.next();
-        let Some(pane) = &mut self.pane else {
+        let Some(pane) = self.pane.as_mut().filter(|pane| pane.paused) else {
             return;
         };
-        if !pane.paused {
+        if !connected {
+            pane.resumes = true;
+            pane.status = Some(pane.explain("Reconnecting…"));
+            self.returning = true;
             return;
         }
         pane.paused = false;
@@ -2551,14 +2736,14 @@ impl Model {
         self.send(Command::ConfigureDownloads { system });
     }
 
-    /// Open a workspace's chat.
+    /// Open a workspace's chat once its remote is connected.
     pub fn open_chat(&mut self, workspace: &str) {
         self.open_chat_at(workspace, None);
     }
 
-    /// Open a workspace's chat, on the message a notification points at if there is one.
+    /// Open a workspace's chat once connected, on the message a notification points at if any.
     pub(crate) fn open_chat_at(&mut self, workspace: &str, target: Option<ChatTarget>) {
-        let Some(visit) = self.visit() else {
+        let Some(visit) = self.visit().filter(|visit| self.reaches(&visit.remote)) else {
             return;
         };
         let Some(catalog) = &visit.catalog else {
@@ -2579,6 +2764,9 @@ impl Model {
             workspace_name: entry.workspace_name.clone(),
         };
         let remote = place.remote.clone();
+        if let Some(visit) = self.visit_mut() {
+            visit.supersede_read(Some(SHOWING_CACHED));
+        }
         debug_assert!(
             (self.chat.as_ref()).is_none_or(|chat| chat.editor.is_none()),
             "chats open from Home and Workspaces, and the composer is lent only on Chat"
@@ -2588,14 +2776,20 @@ impl Model {
         }
         let retained = self.chat.take().or_else(|| self.parked.remove(&remote));
         let mut chat = match retained {
-            Some(chat)
+            Some(mut chat)
                 if chat.place.workspace_id == workspace
+                    && chat.place.session.session_id == place.session.session_id
+                    && chat.place.session.daemon_id == place.session.daemon_id
                     && chat.place.session.session_instance_id
                         == place.session.session_instance_id =>
             {
+                chat.place = place;
                 chat
             }
-            Some(chat) => Chat::new(place, chat.composer),
+            Some(mut chat) => {
+                chat.reset(place);
+                chat
+            }
             None => Chat::new(place, Composer::default()),
         };
         chat.password_visit = self
@@ -2664,6 +2858,14 @@ impl Model {
         }
     }
 
+    /// Run a chat intent that starts reading from the chat's remote. Does nothing until that is
+    /// connected.
+    pub fn with_connected_chat(&mut self, intent: impl FnOnce(&mut Chat, u64) -> Vec<Command>) {
+        if (self.chat.as_ref()).is_some_and(|chat| self.reaches(&chat.place.remote)) {
+            self.with_chat(intent);
+        }
+    }
+
     // ---- lifecycle ------------------------------------------------------------------------
 
     /// The app went to the background or came back.
@@ -2693,9 +2895,10 @@ impl Model {
             if let Some(pane) = &mut self.pane
                 && !pane.paused
             {
+                pane.notice = pane.retirement_notice();
                 pane.status = Some(pane.explain("Pane watching paused."));
                 // Nothing unconfirmed is ever followed by silent new input.
-                pane.resumes = pane.retirement_notice().is_none()
+                pane.resumes = pane.notice.is_none()
                     && self
                         .remotes
                         .iter()
@@ -2706,13 +2909,13 @@ impl Model {
                 pane.pending = 0;
                 pane.submitting = None;
                 pane.generation = 0;
-                pane.notice = None;
             }
             if let Some(chat) = &mut self.chat {
                 chat.pause();
             }
             if let Some(visit) = self.visits.front_mut() {
-                visit.usage.generation = 0;
+                visit.supersede_read(None);
+                visit.retire_usage();
             }
             for remote in &mut self.remotes {
                 if remote.conn != Conn::Off {
@@ -2746,7 +2949,15 @@ impl Model {
         match self.page {
             Page::Workspaces => {
                 let session = visit.session.session_id.clone();
-                self.open_session(remote, &session, None);
+                let runs = self.remote(remote).is_some_and(|entry| {
+                    (entry.sessions.iter().flatten())
+                        .any(|listed| listed.session_id == session && listed.running)
+                });
+                if runs {
+                    self.open_session(remote, &session, None);
+                } else {
+                    self.session_refused(remote, &session, SESSION_GONE.into());
+                }
             }
             Page::Chat => self.with_chat(|chat, generation| chat.resume(generation)),
             Page::Pane => self.resume_pane(),
@@ -2761,13 +2972,18 @@ impl Model {
         match event {
             Event::Key(result) => {
                 self.key_busy = false;
+                self.confirm_forget = false;
+                self.key_absence_unconfirmed =
+                    matches!(&result, Err(KeyError::UnconfirmedAbsence(_)));
                 let (previous, paired) = (self.credential(), self.push_targets());
                 self.key = match result {
                     Ok(key) => {
                         self.message = key.is_none().then(|| (KEY_NEEDED.into(), false));
                         Load::Ready(key)
                     }
-                    Err(error) => Load::Failed(format!("Device key unavailable: {error}")),
+                    Err(KeyError::UnconfirmedAbsence(error) | KeyError::Unavailable(error)) => {
+                        Load::Failed(format!("Device key unavailable: {error}"))
+                    }
                 };
                 if previous != self.credential() {
                     self.push_identity_changed(paired.unwrap_or_default());
@@ -2789,7 +3005,6 @@ impl Model {
                     .unwrap_or_default();
             }
             Event::KeyForgotten(result) => {
-                self.key_busy = false;
                 match result {
                     Ok(()) => {
                         let paired = self.push_targets();
@@ -2832,6 +3047,7 @@ impl Model {
                 generation,
                 result,
             } => {
+                let occupied = self.modal.is_some();
                 let Some(entry) = self
                     .remote_mut(&remote)
                     .filter(|entry| entry.generation == generation)
@@ -2839,6 +3055,10 @@ impl Model {
                     return;
                 };
                 match result {
+                    // Another question, such as a password being typed, keeps the screen.
+                    Ok(_) if occupied => {
+                        entry.conn = Conn::Failed(Fault::other(HOST_KEY_UNSEEN));
+                    }
                     Ok(key) => {
                         entry.conn = Conn::Off;
                         if self.page == Page::Manage {
@@ -2875,8 +3095,12 @@ impl Model {
                         self.pump();
                     }
                     Discovery::Failed(fault) => {
+                        let asks = !entry.password_attempt;
                         entry.conn = Conn::Failed(fault);
-                        if !entry.password_attempt {
+                        if self.presents(&remote) {
+                            self.show_failure(&remote);
+                        }
+                        if asks {
                             self.prompt_password(&remote);
                         }
                     }
@@ -2891,22 +3115,25 @@ impl Model {
                 if awaited {
                     self.refreshing.remove(&remote);
                 }
-                let mut failed = None;
+                let (mut failed, mut listed) = (None, false);
                 if let Some(entry) = self
                     .remote_mut(&remote)
                     .filter(|entry| entry.generation == generation)
                 {
                     match result {
-                        Ok(sessions) => entry.sessions = Some(sessions),
-                        Err(fault) if awaited => failed = Some(fault),
+                        Ok(sessions) => {
+                            entry.sessions = Some(sessions);
+                            listed = true;
+                        }
+                        Err(fault) if awaited && fault.kind != FaultKind::Offline => {
+                            failed = Some(fault);
+                        }
                         Err(_) => {}
                     }
                 }
                 if let Some(fault) = failed {
                     let message = format!("Could not refresh sessions: {}", fault.message);
-                    let terminal = fault.kind == FaultKind::Authority;
-                    self.host_failed(&remote, message.clone(), terminal);
-                    self.message = Some((message, true));
+                    self.host_failed(&remote, message, fault.kind == FaultKind::Authority);
                 }
                 self.reconcile_chat_sessions(&remote);
                 if self.refreshing.is_empty()
@@ -2914,7 +3141,7 @@ impl Model {
                 {
                     self.manage_status = None;
                 }
-                self.reconcile_approvals();
+                self.update_approvals(listed.then_some(remote.as_str()));
             }
             Event::Summary {
                 remote,
@@ -2990,6 +3217,9 @@ impl Model {
                             self.start_usage();
                         }
                     }
+                    Err(fault) if fault.kind == FaultKind::Offline => {
+                        visit.status = Some(fault.message);
+                    }
                     Err(fault) => {
                         let remote = visit.remote.clone();
                         if fault.kind == FaultKind::Refused {
@@ -3020,7 +3250,7 @@ impl Model {
                         if visit.info().is_some_and(|session| {
                             session.session_instance_id == catalog.session.session_instance_id
                         }) {
-                            visit.supersede_read();
+                            visit.supersede_read(None);
                             visit.catalog = Some(catalog);
                         }
                         if presented && matches!(self.modal, Some(Modal::NewWorkspace { .. })) {
@@ -3030,7 +3260,7 @@ impl Model {
                     }
                     CreationOutcome::Rejected(message) => Creation::Failed(message),
                     CreationOutcome::Unknown(error) => {
-                        visit.supersede_read();
+                        visit.supersede_read(None);
                         Creation::Unknown(format!("{CREATION_UNKNOWN}\n{error}"))
                     }
                 };
@@ -3094,9 +3324,11 @@ impl Model {
                 let remote = pane.remote.clone();
                 let message = match result {
                     Ok(()) => pane.explain("Pane closed."),
-                    Err(fault) if fault.kind == FaultKind::Refused => pane.explain(fault.message),
+                    Err(fault) if matches!(fault.kind, FaultKind::Refused | FaultKind::Offline) => {
+                        pane.explain(fault.message)
+                    }
                     Err(fault) => {
-                        let message = pane.explain(format!("Pane watch ended: {}", fault.message));
+                        let message = format!("Pane watch ended: {}", fault.message);
                         self.host_failed(&remote, message, fault.kind == FaultKind::Authority);
                         return;
                     }
@@ -3104,8 +3336,7 @@ impl Model {
                 self.pane = None;
                 self.clipboard.interrupt();
                 if self.page == Page::Pane {
-                    self.page = Page::Workspaces;
-                    self.start_usage();
+                    self.show_overview();
                 }
                 if let Some(visit) = self.visits.front_mut() {
                     visit.status = Some(message);
@@ -3141,14 +3372,13 @@ impl Model {
             Event::Approvals {
                 remote,
                 session_id,
+                generation,
                 approvals,
             } => {
-                if !self
-                    .approval_watches
-                    .contains(&(remote.clone(), session_id.clone()))
-                {
+                let Some(watch) = self.approval_watch(&remote, &session_id, generation) else {
                     return;
-                }
+                };
+                watch.reported_error = None;
                 let context = self.remote(&remote).map_or_else(String::new, |entry| {
                     format!(
                         "{} › {}",
@@ -3170,14 +3400,14 @@ impl Model {
             Event::ApprovalsEnded {
                 remote,
                 session_id,
+                generation,
                 error,
             } => {
-                if !self
-                    .approval_watches
-                    .contains(&(remote.clone(), session_id.clone()))
-                {
+                let Some(watch) = self.approval_watch(&remote, &session_id, generation) else {
                     return;
-                }
+                };
+                watch.ended = true;
+                let error = error.filter(|error| watch.reported_error.as_ref() != Some(error));
                 self.approvals.retain(|approval| {
                     approval.remote != remote || approval.session_id != session_id
                 });
@@ -3189,6 +3419,9 @@ impl Model {
                         entry.host.address(),
                         entry.session_name(&session_id),
                     );
+                    self.approval_watch(&remote, &session_id, generation)
+                        .expect("current watch")
+                        .reported_error = Some(error);
                     self.decision_notice = Some(notice.into());
                 }
             }
@@ -3215,19 +3448,28 @@ impl Model {
             Event::PushChanged => self.push_changed(),
             Event::HardwareKeyboard(present) => self.hardware_keyboard = present,
             Event::PairingDue { host, generation } => self.pairing_due(&host, generation),
-            Event::Uploaded { at, id, result } => {
+            Event::Uploaded {
+                at,
+                request,
+                result,
+            } => {
                 if let Some(chat) = self.chat_of(&at.remote) {
-                    chat.uploaded(&at, id, result);
+                    chat.uploaded(&at, request, result);
                 }
                 self.settle_chat(&at.remote);
             }
-            Event::Posted { remote, outcome } => {
+            Event::Posted {
+                remote,
+                request,
+                outcome,
+            } => {
                 if let Some(chat) = self.chat_of(&remote) {
-                    chat.posted(outcome);
+                    chat.posted(request, outcome);
                 }
                 self.settle_chat(&remote);
             }
-            event => {
+            mut event => {
+                self.admit_image(&mut event);
                 let generation = self.next();
                 let Some(chat) = &mut self.chat else {
                     return;
@@ -3240,6 +3482,55 @@ impl Model {
         }
     }
 
+    /// Fit a loaded image into the memory that the chats of every remote share, or turn it into
+    /// the failure the reader sees.
+    fn admit_image(&mut self, event: &mut Event) {
+        let Event::Image(key, attempt, result) = event else {
+            return;
+        };
+        let Ok(Some(raster)) = result else {
+            return;
+        };
+        let Some(chat) = &mut self.chat else {
+            return;
+        };
+        if !chat.reader.images.is_live_attempt(key, *attempt) {
+            return;
+        }
+        let parked = &mut self.parked;
+        let room = make_room(
+            |visit| {
+                visit(&mut chat.reader.images);
+                for chat in parked.values_mut() {
+                    visit(&mut chat.reader.images);
+                }
+            },
+            raster.bytes,
+        );
+        if !room {
+            *result = Err(LoadError::memory_full());
+        }
+    }
+
+    /// Present a fresh transient notice, even if its words repeat the last one.
+    pub(crate) fn show_toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((Occurrence::fresh(), message.into()));
+    }
+
+    /// The current notice and its exact presentation identity.
+    pub(crate) fn toast(&self) -> Option<(Occurrence, &str)> {
+        self.toast
+            .as_ref()
+            .map(|(occurrence, message)| (*occurrence, message.as_str()))
+    }
+
+    /// Dismiss only the notice identified by `occurrence`.
+    pub(crate) fn dismiss_toast(&mut self, occurrence: Occurrence) {
+        if self.toast().is_some_and(|(shown, _)| shown == occurrence) {
+            self.toast = None;
+        }
+    }
+
     /// Show a chat's notice and retire its remote when the chat found its authority changed.
     fn settle_chat(&mut self, remote: &str) {
         let Some(chat) = self.chat_of(remote) else {
@@ -3247,8 +3538,8 @@ impl Model {
         };
         let toast = chat.toast.take();
         let lost = std::mem::take(&mut chat.authority_lost);
-        if toast.is_some() {
-            self.toast = toast;
+        if let Some(toast) = toast {
+            self.show_toast(toast);
         }
         if lost {
             let message = "Authority changed; review this remote before reconnecting";
@@ -3256,39 +3547,95 @@ impl Model {
         }
     }
 
-    /// Drop everything a remote was showing after its connection failed, and explain on Manage if
-    /// it was on screen. It connects again with backoff unless its authority changed.
-    fn host_failed(&mut self, id: &str, message: String, terminal: bool) {
-        let shown = match self.page {
+    /// Whether the page on screen shows something of `remote`.
+    fn presents(&self, remote: &str) -> bool {
+        match self.page {
             Page::Workspaces => self.visit().map(|visit| &visit.remote),
             Page::Pane => self.pane.as_ref().map(|pane| &pane.remote),
             Page::Chat => self.chat.as_ref().map(|chat| &chat.place.remote),
             _ => None,
         }
-        .is_some_and(|remote| remote == id);
-        self.disconnect(id);
+        .is_some_and(|shown| shown == remote)
+    }
+
+    /// Leave the page on screen for Manage, where the remote's card says why it did not connect
+    /// and offers to retry. Its visits, chat and drafts stay.
+    fn show_failure(&mut self, remote: &str) {
+        let (input, post) = self.unconfirmed(remote);
+        self.leave_page();
+        self.modal = None;
+        self.returning = false;
+        self.page = Page::Manage;
+        self.message = None;
+        self.report_failure(String::new(), input, post);
+    }
+
+    /// What was sent through `remote` without an answer, which connecting again does not settle:
+    /// its pane's input notice, and whether a post is unconfirmed.
+    fn unconfirmed(&mut self, remote: &str) -> (Option<&'static str>, bool) {
+        let input = (self.pane.as_ref())
+            .filter(|pane| pane.remote == remote)
+            .and_then(PaneView::retirement_notice);
+        let post = (self.chat_of(remote)).is_some_and(|chat| chat.composer.delivery_uncertain());
+        (input, post)
+    }
+
+    /// Show `message` and what is unconfirmed on Manage, or keep its message if there is neither.
+    fn report_failure(&mut self, mut message: String, input: Option<&str>, post: bool) {
+        for warning in input.into_iter().chain(post.then_some(POST_UNKNOWN)) {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+            message.push_str(warning);
+        }
+        if !message.is_empty() {
+            self.message = Some((message, true));
+        }
+    }
+
+    /// What the overview says about `visit`: how its remote connects, until that is done.
+    pub fn overview_status<'a>(&'a self, visit: &'a Visit) -> Option<&'a str> {
+        match self.remote(&visit.remote).map(|remote| &remote.conn) {
+            Some(Conn::Connecting(status) | Conn::Retrying(status)) => Some(status),
+            _ => visit.status.as_deref(),
+        }
+    }
+
+    /// Retire the dead connection and its visits. Keep drafts and their receipts for reconnect
+    /// unless authority changed. Explain it on Manage or warn about an off-screen post.
+    fn host_failed(&mut self, id: &str, mut message: String, terminal: bool) {
+        let shown = self.presents(id);
+        let (input, post) = self.unconfirmed(id);
+        if post && !shown {
+            self.show_toast("Post unconfirmed. Check history.");
+        }
+        if terminal {
+            self.disconnect(id);
+        } else {
+            if let Some(chat) = self.chat_of(id) {
+                chat.leave();
+            }
+            self.close_connection(id);
+        }
         self.visits.retain(|visit| visit.remote != id);
         if self.pane.take_if(|pane| pane.remote == id).is_some() {
             self.clipboard.interrupt();
         }
-        if let Some(entry) = self.remote_mut(id) {
-            entry.sessions = None;
-            entry.summaries.clear();
-            entry.generation = 0;
-            entry.conn = if terminal {
-                Conn::Failed(Fault {
-                    message: message.clone(),
-                    kind: FaultKind::Authority,
-                })
-            } else {
-                Conn::Off
-            };
+        if terminal && let Some(entry) = self.remote_mut(id) {
+            entry.conn = Conn::Failed(Fault {
+                message: std::mem::take(&mut message),
+                kind: FaultKind::Authority,
+            });
         }
         if shown {
             self.send(Command::StopUsage);
             self.modal = None;
+            self.returning = false;
             self.page = Page::Manage;
-            self.message = Some((message, true));
+            self.message = None;
+        }
+        if self.page == Page::Manage {
+            self.report_failure(message, input, post);
         }
         self.reconcile();
     }
@@ -3374,12 +3721,61 @@ impl Model {
 mod tests {
     use super::*;
     use bkpr_foreground_transport::HostProfile;
+    use bkpr_mobile_core::chat_draft::Selection;
 
     fn key() -> DeviceKey {
         DeviceKey {
             fingerprint: "SHA256:JjpNvkFIj7hyFLADIznbufDI2hTBbfzxMIS/PCVS7KU".into(),
             public_line: None,
         }
+    }
+
+    #[test]
+    fn ambiguous_key_lookup_requires_current_delete_confirmation() {
+        let mut model = Model::new();
+        model.apply(Event::KeyCreatable(true));
+        model.apply(Event::Key(Err(KeyError::UnconfirmedAbsence(
+            "preserved".into(),
+        ))));
+        assert!(model.can_forget_key());
+        model.forget_key();
+        assert!(model.take_commands().is_empty());
+
+        model.toggle_forget(true);
+        model.toggle_forget(false);
+        model.forget_key();
+        assert!(model.take_commands().is_empty());
+
+        model.toggle_forget(true);
+        model.manage_key();
+        assert!(matches!(
+            model.take_commands().as_slice(),
+            [Command::LoadSetup]
+        ));
+        model.apply(Event::Key(Err(KeyError::UnconfirmedAbsence(
+            "preserved".into(),
+        ))));
+        model.forget_key();
+        assert!(model.take_commands().is_empty());
+
+        model.toggle_forget(true);
+        model.forget_key();
+        assert!(matches!(
+            model.take_commands().as_slice(),
+            [Command::ForgetKey]
+        ));
+
+        model.apply(Event::KeyForgotten(Err("deletion failed".into())));
+        assert!(matches!(
+            model.take_commands().as_slice(),
+            [Command::LoadSetup]
+        ));
+        model.apply(Event::Key(Err(KeyError::Unavailable(
+            "service failed".into(),
+        ))));
+        model.toggle_forget(true);
+        model.forget_key();
+        assert!(model.take_commands().is_empty());
     }
 
     fn fixed() -> HostEntry {
@@ -3427,6 +3823,14 @@ mod tests {
         discovered(model);
     }
 
+    /// Why `remote` is not connected, as its card on Manage says it.
+    fn failure<'a>(model: &'a Model, remote: &str) -> &'a str {
+        match &model.remote(remote).unwrap().conn {
+            Conn::Failed(fault) => &fault.message,
+            other => panic!("expected a failed connection, got {other:?}"),
+        }
+    }
+
     /// Finish the queued connection attempt.
     fn discovered(model: &mut Model) {
         let (generation, _) = connecting(model);
@@ -3455,27 +3859,106 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_lost_approval_watch_is_reported_once_it_can_no_longer_ask() {
-        let ended = |session: &str, error: Option<&str>| Event::ApprovalsEnded {
+    /// The queued approval watch, which follows the end of the one it replaces.
+    fn watched_approvals(model: &mut Model) -> Option<u64> {
+        let commands = model.take_commands();
+        let position = |wanted: fn(&Command) -> bool| commands.iter().position(wanted);
+        let stopped = position(|command| matches!(command, Command::StopApprovals { .. }));
+        let watched = position(|command| matches!(command, Command::WatchApprovals { .. }));
+        assert!(watched.is_none() || stopped < watched);
+        commands.iter().find_map(|command| match command {
+            Command::WatchApprovals { generation, .. } => Some(*generation),
+            _ => None,
+        })
+    }
+
+    fn list_for_approvals(model: &mut Model, session_id: &str, daemon: &str) -> Option<u64> {
+        model.go_home();
+        model.open_manage();
+        let generation = model.remote("cli").unwrap().generation;
+        model.apply(Event::Sessions {
             remote: "cli".into(),
-            session_id: session.into(),
-            error: error.map(str::to_owned),
+            generation,
+            result: Ok(vec![SessionEntry {
+                daemon_id: Some(daemon.into()),
+                ..session(session_id)
+            }]),
+        });
+        watched_approvals(model)
+    }
+
+    #[test]
+    fn a_session_list_restarts_only_approval_watches_that_ended() {
+        let mut model = ready();
+        connected(&mut model);
+        model.toggle_session("cli", "s1", true);
+        let mut watch = watched_approvals(&mut model).expect("watch");
+        let ended = |generation| Event::ApprovalsEnded {
+            remote: "cli".into(),
+            session_id: "s1".into(),
+            generation,
+            error: None,
         };
+        assert_eq!(list_for_approvals(&mut model, "s1", "daemon"), None);
+        // The daemon restarted, whether or not the watch already noticed.
+        for (daemon, noticed) in [("daemon", true), ("second", false), ("third", true)] {
+            if noticed {
+                model.apply(ended(watch));
+            }
+            let next = list_for_approvals(&mut model, "s1", daemon).expect("another watch");
+            model.apply(ended(watch));
+            assert_eq!(
+                list_for_approvals(&mut model, "s1", daemon),
+                None,
+                "a late end of the old one"
+            );
+            watch = next;
+        }
+    }
+
+    #[test]
+    fn approval_errors_do_not_repeat_on_refresh_unless_something_changed() {
         let mut model = ready();
         connected(&mut model);
         model.toggle_session("cli", "s2", true);
-        for ignored in [ended("s2", None), ended("s1", Some("late"))] {
-            model.apply(ignored);
+        let first = watched_approvals(&mut model).expect("watch");
+        let ended = |generation, session: &str, error: Option<&str>| Event::ApprovalsEnded {
+            remote: "cli".into(),
+            session_id: session.into(),
+            generation,
+            error: error.map(str::to_owned),
+        };
+        model.apply(ended(first, "s1", Some("late")));
+        assert!(model.prompt().is_none());
+        model.apply(ended(first, "s2", None));
+        assert!(model.prompt().is_none());
+
+        for (daemon, recovered, error, shown) in [
+            ("daemon", false, "early eof", true),
+            ("daemon", false, "early eof", false),
+            ("daemon", false, "permission denied", true),
+            ("daemon", true, "permission denied", true),
+            ("new-daemon", false, "permission denied", true),
+        ] {
+            let generation = list_for_approvals(&mut model, "s2", daemon).expect("watch restarted");
+            if recovered {
+                model.apply(Event::Approvals {
+                    remote: "cli".into(),
+                    session_id: "s2".into(),
+                    generation,
+                    approvals: Vec::new(),
+                });
+            }
+            model.apply(ended(generation, "s2", Some(error)));
+            if shown {
+                assert_eq!(
+                    model.prompt().expect("notice").message,
+                    format!("tower.example.org · s2: backend confirmations unavailable: {error}")
+                );
+                model.answer_prompt(true);
+            }
             assert!(model.prompt().is_none());
         }
-        model.apply(ended("s2", Some("early eof")));
-        assert_eq!(
-            model.prompt().expect("notice").message,
-            "tower.example.org · s2: backend confirmations unavailable: early eof"
-        );
-        model.answer_prompt(true);
-        assert!(model.prompt().is_none());
     }
 
     #[test]
@@ -3515,6 +3998,406 @@ mod tests {
             model.visit().unwrap().creation,
             Creation::Unknown(_)
         ));
+        model.go_home();
+        model.open_session("cli", "s1", None);
+        let generation = model.visit().unwrap().generation;
+        model.apply(Event::Catalog {
+            generation,
+            result: Ok(crate::fixtures::catalog()),
+        });
+        model.take_commands();
+        model.new_shell("workspace-docs");
+        let commands = model.take_commands();
+        assert!(matches!(commands[..], [Command::Create { .. }]));
+    }
+
+    #[test]
+    fn a_refused_session_says_why_on_its_card() {
+        let mut model = workspaces();
+        model.open_session("cli", "s1", None);
+        let generation = model.visit().unwrap().generation;
+        model.apply(Event::Catalog {
+            generation,
+            result: Err(Fault {
+                message: "Session is stopping".into(),
+                kind: FaultKind::Refused,
+            }),
+        });
+        assert_eq!(model.page, Page::Home);
+        assert!(model.visit().is_none());
+        let remote = model.remote("cli").unwrap();
+        assert!(remote.connected());
+        let reason = Summary::Unavailable("Session is stopping".into());
+        assert_eq!(remote.summaries.get("s1"), Some(&reason));
+    }
+
+    #[test]
+    fn a_catalog_read_that_was_left_changes_nothing() {
+        type Leave = fn(&mut Model);
+        let leave: [(Page, Leave); 3] = [
+            (Page::Pane, |model| model.open_pane("pane-shell")),
+            (Page::Chat, |model| model.open_chat("workspace-rune")),
+            (Page::Workspaces, |model| {
+                model.set_foreground(false);
+                model.take_commands();
+                model.set_foreground(true);
+            }),
+        ];
+        for kind in [FaultKind::Other, FaultKind::Authority, FaultKind::Refused] {
+            for (page, leave) in leave {
+                let mut model = workspaces();
+                model.open_session("cli", "s1", None);
+                let generation = model.visit().unwrap().generation;
+                model.take_commands();
+                leave(&mut model);
+                let conn = model.remote("cli").unwrap().conn.clone();
+                let cancel = model.connections.get("cli").cloned().expect("connection");
+                model.take_commands();
+                model.apply(Event::Catalog {
+                    generation,
+                    result: Err(Fault {
+                        message: "timed out".into(),
+                        kind: kind.clone(),
+                    }),
+                });
+                assert_eq!(model.page, page);
+                assert_eq!(model.chat.is_some(), page == Page::Chat);
+                assert_eq!(model.remote("cli").unwrap().conn, conn);
+                assert!(!cancel.is_cancelled() && model.take_commands().is_empty());
+                assert!(!model.visit().unwrap().refreshing);
+            }
+        }
+    }
+
+    #[test]
+    fn taps_while_a_remote_reconnects_wait_for_it() {
+        let mut model = workspaces();
+        model.set_foreground(false);
+        model.take_commands();
+        model.set_foreground(true);
+        let (generation, cancel) = connecting(&mut model);
+        model.open_pane("pane-shell");
+        model.open_chat("workspace-rune");
+        model.new_shell("workspace-rune");
+        model.open_new_workspace();
+        assert!(model.page == Page::Workspaces && model.pane.is_none() && model.chat.is_none());
+        assert!(model.modal.is_none());
+        assert!(model.take_commands().is_empty());
+        let visit = model.visit().unwrap();
+        assert_eq!(model.overview_status(visit), Some("Reading sessions…"));
+        // From Home too, the overview shows what was read and reads it again later.
+        model.go_home();
+        model.open_session("cli", "s1", None);
+        assert!(model.visit().unwrap().catalog.is_some());
+        assert!(!cancel.is_cancelled());
+        let sends = |model: &mut Model| {
+            (model.take_commands().iter()).any(|command| {
+                matches!(
+                    command,
+                    Command::OpenSession { .. } | Command::WatchUsage { .. }
+                )
+            })
+        };
+        assert!(!sends(&mut model));
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Connected(vec![session("s1")]),
+        });
+        assert!(sends(&mut model));
+        model.open_pane("pane-shell");
+        assert!(watches_pane(&mut model));
+    }
+
+    /// Leave the app and return; its remote is still connecting.
+    fn come_back(model: &mut Model) -> u64 {
+        model.set_foreground(false);
+        model.take_commands();
+        model.set_foreground(true);
+        connecting(model).0
+    }
+
+    #[test]
+    fn a_file_can_be_removed_from_a_draft_while_its_remote_reconnects() {
+        let mut model = chatting();
+        let (at, request, _) = start_upload(&mut model, "file.txt");
+        let file = uploaded_file(&at, "file.txt");
+        model.apply(Event::Uploaded {
+            at,
+            request,
+            result: Ok(file),
+        });
+        come_back(&mut model);
+        model.with_chat(|chat, _| {
+            let key = chat.draft().unwrap().files().next().unwrap().key.clone();
+            chat.remove_file(&key);
+            Vec::new()
+        });
+        let draft = model.chat.as_ref().unwrap().draft();
+        assert!(draft.is_none_or(|draft| draft.files().len() == 0));
+        assert!(model.take_commands().is_empty());
+    }
+
+    #[test]
+    fn a_reconnecting_chat_closes_its_image_and_discards_its_draft_but_sends_nothing() {
+        let mut model = chatting();
+        model.chat.as_mut().unwrap().viewer = Some(crate::chat::Viewer {
+            key: Key::full("message-2", crate::fixtures::SCREENSHOT),
+            title: "screenshot".into(),
+            fallback: "screenshot".into(),
+        });
+        let (request, _) = start_post(&mut model, "possibly sent");
+        posted(
+            &mut model,
+            request,
+            PostOutcome::Unknown("receipt lost".into()),
+        );
+        let generation = come_back(&mut model);
+
+        assert!(model.chat.as_ref().unwrap().viewer.is_some());
+        model.with_chat(|chat, _| chat.close_image());
+        model.with_chat(|chat, _| {
+            chat.discard();
+            Vec::new()
+        });
+        let hide = Key::new("message-2", crate::fixtures::SCREENSHOT, false);
+        model.with_chat(|chat, _| {
+            let visit = chat.reader.images.visit();
+            chat.image_seen(&hide, 0, false, visit)
+        });
+        model.with_chat(|chat, _| {
+            chat.toggle_attachments(2);
+            chat.toggle_attachments(2)
+        });
+        let chat = model.chat.as_ref().unwrap();
+        assert!(chat.viewer.is_none() && !chat.can_discard());
+
+        let selected = chat.channel_name().to_owned();
+        type Read = fn(&mut Chat, u64) -> Vec<Command>;
+        let reads: [Read; 3] = [
+            |chat, generation| chat.choose(generation, "channel-team"),
+            Chat::page_channels,
+            Chat::retry,
+        ];
+        for read in reads {
+            model.with_connected_chat(read);
+        }
+        let refused: [Read; 5] = [
+            |chat, _| chat.send(),
+            |chat, _| chat.load_older(),
+            |chat, _| chat.load_latest(),
+            |chat, _| chat.open_image("message-2", crate::fixtures::SCREENSHOT),
+            |chat, _| chat.toggle_preview("message-2", crate::fixtures::SCREENSHOT),
+        ];
+        for refused in refused {
+            model.with_chat(refused);
+        }
+        let chat = model.chat.as_mut().unwrap();
+        assert!(chat.viewer.is_none() && chat.begin_pick().is_none());
+        assert_eq!(chat.channel_name(), selected);
+        assert!(model.take_commands().is_empty());
+
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Connected(vec![session("s1")]),
+        });
+        assert!(
+            (model.take_commands().iter())
+                .any(|command| matches!(command, Command::WatchChannel { .. }))
+        );
+    }
+
+    #[test]
+    fn a_workspace_form_needs_a_fresh_submit_after_reconnect() {
+        let mut model = workspaces();
+        model.open_new_workspace();
+        model.set_foreground(false);
+        model.take_commands();
+        model.set_foreground(true);
+        let (generation, _) = connecting(&mut model);
+        model.create_workspace("notes");
+        assert!(model.take_commands().is_empty());
+
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Connected(vec![session("s1")]),
+        });
+        assert!(matches!(
+            model.modal,
+            Some(Modal::NewWorkspace { error: None, .. })
+        ));
+        let commands = model.take_commands();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, Command::OpenSession { .. }))
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, Command::Create { .. }))
+        );
+        model.create_workspace("notes");
+        assert!(matches!(
+            model.take_commands().as_slice(),
+            [Command::Create { workspace: None, name: Some(name), .. }] if name == "notes"
+        ));
+    }
+
+    #[test]
+    fn a_pane_resumed_early_attaches_once_its_remote_is_back() {
+        let (mut model, _) = typing();
+        assert!(model.pane_input(PaneInput::Text("a".into())));
+        model.set_foreground(false);
+        model.take_commands();
+        model.set_foreground(true);
+        let (generation, cancel) = connecting(&mut model);
+        model.resume_pane();
+        assert!(!watches_pane(&mut model) && !cancel.is_cancelled());
+        assert!(model.page == Page::Pane && model.pane.as_ref().unwrap().paused);
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Connected(vec![session("s1")]),
+        });
+        assert!(watches_pane(&mut model));
+    }
+
+    #[test]
+    fn a_session_that_stopped_meanwhile_is_explained_on_home() {
+        let mut model = workspaces();
+        model.set_foreground(false);
+        model.take_commands();
+        model.set_foreground(true);
+        let (generation, _) = connecting(&mut model);
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Connected(vec![session("s2")]),
+        });
+        assert_eq!(model.page, Page::Home);
+        assert!(model.visit().is_none());
+        assert_eq!(model.push.notice, SESSION_GONE);
+    }
+
+    #[test]
+    fn a_failed_reconnect_is_explained_on_manage_and_keeps_the_chat() {
+        type Open = fn(&mut Model);
+        let pages: [Open; 3] = [
+            |_| {},
+            |model| model.open_pane("pane-shell"),
+            |model| model.open_chat("workspace-rune"),
+        ];
+        for open in pages {
+            let mut model = workspaces();
+            model.receive_usage(crate::fixtures::usage(crate::chat::now_ms()));
+            open(&mut model);
+            let chat = model.chat.is_some();
+            model.set_foreground(false);
+            let usage = &model.visit().unwrap().usage;
+            assert!(usage.projection.is_some() && !usage.current);
+            model.take_commands();
+            model.set_foreground(true);
+            let (generation, _) = connecting(&mut model);
+            model.apply(Event::Discovery {
+                remote: "cli".into(),
+                generation,
+                status: Discovery::Failed(Fault {
+                    message: "SSH public-key authentication rejected".into(),
+                    kind: FaultKind::Password,
+                }),
+            });
+            assert_eq!(model.page, Page::Manage);
+            assert_eq!(
+                failure(&model, "cli"),
+                "SSH public-key authentication rejected"
+            );
+            assert_eq!(model.message, None);
+            assert!(matches!(model.modal, Some(Modal::Password { .. })));
+            assert!(model.visit().is_some() && model.chat.is_some() == chat);
+            // Its cached card leads to the same explanation instead of a dead page.
+            model.modal = None;
+            model.go_home();
+            model.open_session("cli", "s1", None);
+            assert_eq!(model.page, Page::Manage);
+            assert_eq!(model.message, None);
+            assert!(matches!(model.modal, Some(Modal::Password { .. })));
+        }
+    }
+
+    #[test]
+    fn a_failed_reconnect_keeps_the_paused_panes_unconfirmed_input_warning() {
+        let (mut model, _) = typing();
+        assert!(model.pane_input(PaneInput::Text("one key".into())));
+        model.set_foreground(false);
+        model.take_commands();
+        model.set_foreground(true);
+        let (generation, _) = connecting(&mut model);
+        let pane = model.pane.as_ref().expect("paused pane");
+        assert_eq!(
+            pane.message(),
+            Some(format!("Pane watching paused.\n{QUEUED_INPUT_UNKNOWN}").as_str())
+        );
+        model.resume_pane();
+        let pane = model.pane.as_ref().expect("paused pane");
+        assert_eq!(
+            pane.message(),
+            Some(format!("Reconnecting…\n{QUEUED_INPUT_UNKNOWN}").as_str())
+        );
+
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Failed(Fault::other("connection refused")),
+        });
+        assert_eq!(model.page, Page::Manage);
+        let warning = Some((QUEUED_INPUT_UNKNOWN.to_owned(), true));
+        assert_eq!(failure(&model, "cli"), "connection refused");
+        assert_eq!(model.message, warning);
+        assert!(!watches_pane(&mut model));
+
+        model.retry("cli");
+        discovered(&mut model);
+        assert_eq!(model.message, warning);
+    }
+
+    #[test]
+    fn connecting_again_drops_only_its_own_refusal_and_no_unconfirmed_post() {
+        let mut model = chatting();
+        start_post(&mut model, "possibly sent");
+        let mut other = fixed();
+        other.id = "other".into();
+        model.apply(Event::Hosts {
+            hosts: Ok(vec![fixed(), other]),
+            writable: false,
+        });
+        model.set_foreground(false);
+        model.take_commands();
+        model.set_foreground(true);
+        let (stale, _) = connecting(&mut model);
+        let refused = |remote: &str, generation| Event::Discovery {
+            remote: remote.into(),
+            generation,
+            status: Discovery::Failed(Fault::other("connection refused")),
+        };
+        model.apply(refused("cli", stale));
+        let warning = Some((POST_UNKNOWN.to_owned(), true));
+        assert_eq!(model.page, Page::Manage);
+        assert_eq!(model.message, warning);
+
+        model.toggle_connection("other", true);
+        let (generation, _) = connecting(&mut model);
+        model.apply(refused("other", generation));
+        assert_eq!(model.message, warning);
+
+        model.retry("cli");
+        discovered(&mut model);
+        model.apply(refused("cli", stale));
+        assert!(model.remote("cli").unwrap().connected());
+        assert_eq!(failure(&model, "other"), "connection refused");
+        assert_eq!(model.message, warning);
     }
 
     #[test]
@@ -3532,10 +4415,14 @@ mod tests {
             ));
             assert_eq!(model.page, Page::Manage);
             assert!(model.visits.is_empty() && model.pane.is_none());
-            assert_eq!(
-                model.message.as_ref().unwrap().0,
-                "Pane watch ended: early eof"
-            );
+            // The card keeps the reason unless its remote reconnects by itself.
+            let reason = "Pane watch ended: early eof";
+            if reconnects {
+                assert_eq!(model.message, Some((reason.into(), true)));
+            } else {
+                assert_eq!(failure(&model, "cli"), reason);
+                assert_eq!(model.message, None);
+            }
             let connects = model.take_commands().iter().any(
                 |command| matches!(command, Command::Connect { host, .. } if host.id == remote),
             );
@@ -3580,15 +4467,20 @@ mod tests {
             assert!(model.remote("cli").unwrap().connected());
 
             model.take_commands();
+            let earlier = Some(("about another remote".to_owned(), true));
+            model.message = earlier.clone();
             let generation = model.remote("cli").unwrap().generation;
             model.apply(failed(generation, &kind));
             assert!(!model.remote("cli").unwrap().connected());
             assert!(model.remote("other").unwrap().connected());
             assert_eq!(model.page, Page::Manage);
-            assert_eq!(
-                model.message.as_ref().unwrap().0,
-                "Could not refresh sessions: early eof"
-            );
+            let reason = "Could not refresh sessions: early eof";
+            if reconnects {
+                assert_eq!(model.message, Some((reason.into(), true)));
+            } else {
+                assert_eq!(failure(&model, "cli"), reason);
+                assert_eq!(model.message, earlier);
+            }
             let commands = model.take_commands();
             let disconnected: Vec<_> = (commands.iter())
                 .filter_map(|command| match command {
@@ -3714,7 +4606,7 @@ mod tests {
 
     #[test]
     fn workspace_names_are_validated() {
-        let mut model = ready();
+        let mut model = workspaces();
         model.open_new_workspace();
         let opened = model.modal.clone().expect("form");
         model.create_workspace("  ");
@@ -3731,18 +4623,86 @@ mod tests {
         assert!(!model.modal.as_ref().expect("form").same_form(&opened));
     }
 
+    /// The saved remotes of a store holding only `profile`.
+    fn stored(name: &str, profile: HostProfile, enabled: bool) -> Vec<HostEntry> {
+        let dir = format!("bkpr-rune-model-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts.json");
+        crate::hosts::apply(&path, Change::Add(profile)).unwrap();
+        let load = || crate::hosts::load(Some(&path), &[]).unwrap();
+        if enabled {
+            let change = Change::Enable {
+                saved: load()[0].saved.clone().unwrap(),
+                credential: key().fingerprint,
+                enabled,
+            };
+            crate::hosts::apply(&path, change).unwrap();
+        }
+        let hosts = load();
+        std::fs::remove_dir_all(&dir).unwrap();
+        hosts
+    }
+
+    #[test]
+    fn a_failed_save_or_delete_connects_the_remote_again() {
+        type Intent = fn(&mut Model, &str);
+        let intents: [Intent; 2] = [
+            |model, id| {
+                model.open_manage();
+                model.edit_remote(Some(id));
+                let fields = ProfileFields {
+                    address: "new.example.org",
+                    username: "me",
+                    binary: "",
+                    pin: "",
+                };
+                model.save_profile(&fields, true);
+            },
+            |model, id| model.delete_remote(id),
+        ];
+        let hosts = stored("retired", fixed().profile, true);
+        let id = hosts[0].id.as_str();
+        for intent in intents {
+            let mut model = ready();
+            let listed = || Event::Hosts {
+                hosts: Ok(hosts.clone()),
+                writable: true,
+            };
+            model.apply(listed());
+            let (generation, _) = connecting(&mut model);
+            model.apply(Event::Discovery {
+                remote: id.into(),
+                generation,
+                status: Discovery::Connected(vec![session("s1")]),
+            });
+            assert!(model.remote(id).unwrap().connected());
+            intent(&mut model, id);
+            let remote = model.remote(id).unwrap();
+            assert!(remote.conn == Conn::Off && remote.sessions.is_none());
+            let stored = (model.take_commands().into_iter()).find_map(|command| match command {
+                Command::Store { generation, .. } => Some(generation),
+                _ => None,
+            });
+            model.apply(Event::Stored {
+                generation: stored.expect("store"),
+                result: Err("disk full".into()),
+            });
+            model.apply(listed());
+            connecting(&mut model);
+            assert!(matches!(
+                model.remote(id).unwrap().conn,
+                Conn::Connecting(_)
+            ));
+        }
+    }
+
     #[test]
     fn unpinned_remote_shows_its_fingerprint_before_any_trust() {
         let mut model = ready();
-        let dir = std::env::temp_dir().join(format!("bkpr-rune-model-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("hosts.json");
         let profile = HostProfile::new("tower.example.org", "me", "", "").unwrap();
-        let id = crate::hosts::apply(&path, Change::Add(profile))
-            .unwrap()
-            .unwrap();
-        let hosts = crate::hosts::load(Some(&path), &[]).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+        let hosts = stored("unpinned", profile, false);
+        let id = hosts[0].id.clone();
         model.apply(Event::Hosts {
             hosts: Ok(hosts),
             writable: true,
@@ -3764,6 +4724,71 @@ mod tests {
         assert!(matches!(model.modal, Some(Modal::Verify { .. })));
         model.resolve_verification(false);
         assert!(model.take_commands().is_empty());
+    }
+
+    #[test]
+    fn a_host_key_never_replaces_another_question() {
+        let mut model = ready();
+        let mut hosts = Vec::new();
+        for name in ["one", "two"] {
+            let profile = HostProfile::new(&format!("{name}.example.org"), "me", "", "").unwrap();
+            hosts.extend(stored(name, profile, false));
+        }
+        let ids = [hosts[0].id.clone(), hosts[1].id.clone()];
+        model.apply(Event::Hosts {
+            hosts: Ok(hosts),
+            writable: true,
+        });
+        model.page = Page::Manage;
+        let probe = |model: &mut Model, id: &str| {
+            model.toggle_connection(id, true);
+            match model.take_commands().as_slice() {
+                [Command::Probe { generation, .. }] => Some(*generation),
+                [] => None,
+                _ => panic!("expected at most a probe"),
+            }
+        };
+        let read = |model: &mut Model, id: &str, generation| {
+            model.apply(Event::Probed {
+                remote: id.to_owned(),
+                generation,
+                result: Ok(HostKey {
+                    pin_line: "ssh-ed25519 AAAA".into(),
+                    fingerprint: "SHA256:host".into(),
+                }),
+            });
+        };
+
+        // The first is still being read, then waits for its answer.
+        let first = probe(&mut model, &ids[0]).expect("the first is read");
+        assert_eq!(probe(&mut model, &ids[1]), None);
+        assert_eq!(model.message, Some((ONE_HOST_KEY.into(), true)));
+        read(&mut model, &ids[0], first);
+        assert_eq!(probe(&mut model, &ids[1]), None);
+        assert!(matches!(&model.modal, Some(Modal::Verify { remote, .. }) if *remote == ids[0]));
+
+        // Once answered, the second can be read. A password form opened meanwhile stays.
+        model.resolve_verification(false);
+        let second = probe(&mut model, &ids[1]).expect("the second is read");
+        let form = Modal::Password {
+            remote: ids[0].clone(),
+            install: false,
+            form: Occurrence::fresh(),
+        };
+        model.modal = Some(form.clone());
+        read(&mut model, &ids[1], second);
+        assert_eq!(model.modal, Some(form));
+        assert!(matches!(
+            &model.remote(&ids[1]).unwrap().conn,
+            Conn::Failed(fault) if fault.message == HOST_KEY_UNSEEN
+        ));
+
+        model.modal = None;
+        model.retry(&ids[1]);
+        assert!(matches!(
+            model.take_commands().as_slice(),
+            [Command::Probe { .. }]
+        ));
     }
 
     /// A model typing into a running pane, with the generation of that watch.
@@ -3834,11 +4859,14 @@ mod tests {
         assert_eq!(pane.message(), Some("Unsent input was discarded."));
     }
 
+    fn watches_pane(model: &mut Model) -> bool {
+        (model.take_commands().iter()).any(|command| matches!(command, Command::WatchPane { .. }))
+    }
+
     #[test]
     fn a_backgrounded_pane_re_attaches_only_without_unconfirmed_input() {
         for unconfirmed in [false, true] {
             let (mut model, _) = typing();
-            let remote = model.pane.as_ref().expect("pane").remote.clone();
             if unconfirmed {
                 assert!(model.pane_input(PaneInput::Text("a".into())));
             }
@@ -3846,12 +4874,8 @@ mod tests {
             assert!(model.pane.as_ref().expect("pane").paused);
             model.take_commands();
             model.set_foreground(true);
-            model.return_to_page(&remote);
-            let watched = model
-                .take_commands()
-                .iter()
-                .any(|command| matches!(command, Command::WatchPane { .. }));
-            assert_eq!(watched, !unconfirmed);
+            discovered(&mut model);
+            assert_eq!(watches_pane(&mut model), !unconfirmed);
         }
     }
 
@@ -3897,6 +4921,356 @@ mod tests {
         });
         model.take_commands();
         model
+    }
+
+    fn chatting() -> Model {
+        let mut model = workspaces();
+        model.open_chat("workspace-rune");
+        make_chat_live(&mut model);
+        model
+    }
+
+    fn make_chat_live(model: &mut Model) {
+        let list = model
+            .take_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::ListChannels { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .expect("read channels");
+        model.apply(Event::Channels(
+            list,
+            Ok(ChannelPage {
+                channels: crate::fixtures::channels(),
+                next_after: None,
+            }),
+        ));
+        let watch = model
+            .take_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::WatchChannel { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .expect("watch channel");
+        model.apply(Event::Channel(watch, ChannelUpdate::Current));
+    }
+
+    fn start_post(model: &mut Model, text: &str) -> (Occurrence, Cancellation) {
+        model.with_chat(|chat, _| {
+            chat.edit(text.into(), Selection::default());
+            chat.send()
+        });
+        let commands = model.take_commands();
+        let [
+            Command::Post {
+                request, cancel, ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected one post");
+        };
+        (*request, cancel.clone())
+    }
+
+    fn posted(model: &mut Model, request: Occurrence, outcome: PostOutcome) {
+        model.apply(Event::Posted {
+            remote: "cli".into(),
+            request,
+            outcome,
+        });
+    }
+
+    fn accepted_post() -> PostOutcome {
+        PostOutcome::Accepted(crate::fixtures::messages().remove(0))
+    }
+
+    fn lose_chat_authority(model: &mut Model) {
+        let watch = model.chat.as_ref().unwrap().watching();
+        model.apply(Event::ChannelEnded(
+            watch,
+            Err(Fault {
+                message: "remote changed".into(),
+                kind: FaultKind::Authority,
+            }),
+        ));
+    }
+
+    fn reopen_chat(model: &mut Model) {
+        model.retry("cli");
+        discovered(model);
+        model.open_session("cli", "s1", None);
+        let generation = model.visit().unwrap().generation;
+        model.apply(Event::Catalog {
+            generation,
+            result: Ok(crate::fixtures::catalog()),
+        });
+        model.open_chat("workspace-rune");
+        make_chat_live(model);
+    }
+
+    #[test]
+    fn an_unknown_post_stays_locked_after_cancelling_and_reopening_its_chat() {
+        let mut model = chatting();
+        let (request, cancel) = start_post(&mut model, "possibly sent");
+        let target = ChatTarget {
+            channel_id: model
+                .chat
+                .as_ref()
+                .unwrap()
+                .reader
+                .selected
+                .as_ref()
+                .unwrap()
+                .id
+                .0
+                .clone(),
+            message_id: "message-1".into(),
+            sequence: 1,
+        };
+        model.back();
+        assert!(cancel.is_cancelled());
+        model.open_chat_at("workspace-rune", Some(target));
+        make_chat_live(&mut model);
+        posted(
+            &mut model,
+            request,
+            PostOutcome::Unknown("receipt lost".into()),
+        );
+
+        let chat = model.chat.as_ref().unwrap();
+        assert_eq!(chat.draft().unwrap().text, "possibly sent");
+        assert_eq!(chat.post_status().as_deref(), Some(POST_UNKNOWN));
+        assert!(chat.can_discard());
+        model.with_chat(|chat, _| chat.send());
+        assert!(model.take_commands().is_empty());
+        assert!(model.toast().is_none());
+
+        model.with_chat(|chat, _| {
+            chat.discard();
+            Vec::new()
+        });
+        assert!(model.chat.as_ref().unwrap().draft().is_none());
+        let (current, _) = start_post(&mut model, "a different message");
+        posted(&mut model, current, accepted_post());
+        let chat = model.chat.as_ref().unwrap();
+        assert_eq!(chat.draft().unwrap().text, "");
+        assert_eq!(model.toast().map(|(_, text)| text), Some("Message sent"));
+        assert_eq!(chat.rows().count(), 0, "only the watch appends posts");
+    }
+
+    #[test]
+    fn confirmed_post_refusals_do_not_look_like_ambiguous_delivery() {
+        let mut model = chatting();
+        let (request, _) = start_post(&mut model, "retryable");
+        posted(
+            &mut model,
+            request,
+            PostOutcome::Rejected("rejected".into()),
+        );
+        let chat = model.chat.as_ref().unwrap();
+        assert_eq!(chat.draft().unwrap().text, "retryable");
+        assert_eq!(chat.post_status().as_deref(), Some("Not sent: rejected"));
+        assert!(chat.can_send() && !chat.can_discard());
+
+        let (request, _) = start_post(&mut model, "same channel");
+        posted(
+            &mut model,
+            request,
+            PostOutcome::CannotPost("read-only".into()),
+        );
+        let chat = model.chat.as_ref().unwrap();
+        assert!(!chat.writable());
+        assert_eq!(chat.post_status().as_deref(), Some("Not sent: read-only"));
+        assert!(model.remote("cli").unwrap().connected());
+
+        let mut model = chatting();
+        let (request, _) = start_post(&mut model, "lost authority");
+        posted(
+            &mut model,
+            request,
+            PostOutcome::AuthorityChanged("remote changed".into()),
+        );
+        assert_eq!(model.page, Page::Manage);
+        assert!(model.chat.is_none());
+        assert_eq!(
+            failure(&model, "cli"),
+            "Authority changed; review this remote before reconnecting"
+        );
+        assert_eq!(model.message, None);
+    }
+
+    #[test]
+    fn losing_a_remote_warns_about_the_post_and_its_late_receipt_cannot_clear_a_new_draft() {
+        let mut model = chatting();
+        let (earlier, cancel) = start_post(&mut model, "first");
+        lose_chat_authority(&mut model);
+        assert!(cancel.is_cancelled());
+        assert_eq!(model.page, Page::Manage);
+        assert!(model.chat.is_none());
+        assert!(model.message.as_ref().unwrap().0.ends_with(POST_UNKNOWN));
+
+        reopen_chat(&mut model);
+        let (current, _) = start_post(&mut model, "second");
+        posted(&mut model, earlier, accepted_post());
+        posted(
+            &mut model,
+            earlier,
+            PostOutcome::AuthorityChanged("retired authority".into()),
+        );
+        let chat = model.chat.as_ref().unwrap();
+        assert_eq!(chat.draft().unwrap().text, "second");
+        assert_eq!(chat.post_status().as_deref(), Some("Sending…"));
+        assert!(model.toast().is_none());
+        assert!(model.remote("cli").unwrap().connected());
+
+        posted(&mut model, current, accepted_post());
+        assert_eq!(model.chat.as_ref().unwrap().draft().unwrap().text, "");
+        assert_eq!(model.toast().map(|(_, text)| text), Some("Message sent"));
+    }
+
+    #[test]
+    fn a_failed_manage_refresh_warns_about_an_offscreen_post_and_keeps_its_draft() {
+        let mut model = ready();
+        model.toggle_connection("cli", true);
+        let sessions = crate::fixtures::sessions();
+        let session_id = sessions[0].session_id.clone();
+        let (generation, _) = connecting(&mut model);
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Connected(sessions.clone()),
+        });
+        model.open_session("cli", &session_id, None);
+        let catalog = crate::fixtures::catalog();
+        model.apply(Event::Catalog {
+            generation: model.visit().unwrap().generation,
+            result: Ok(catalog.clone()),
+        });
+        model.open_chat("workspace-rune");
+        make_chat_live(&mut model);
+        let (request, cancel) = start_post(&mut model, "possibly sent");
+        model.go_home();
+        model.open_manage();
+        model.apply(Event::Sessions {
+            remote: "cli".into(),
+            generation: model.remote("cli").unwrap().generation,
+            result: Err(Fault::other("early eof")),
+        });
+        assert!(cancel.is_cancelled());
+        let warning = &model.message.as_ref().expect("refresh failure").0;
+        assert!(warning.contains("early eof") && warning.contains(POST_UNKNOWN));
+        assert_eq!(
+            model.toast().map(|(_, text)| text),
+            Some("Post unconfirmed. Check history.")
+        );
+
+        let (generation, _) = connecting(&mut model);
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Connected(sessions),
+        });
+        model.go_home();
+        model.open_session("cli", &session_id, None);
+        model.apply(Event::Catalog {
+            generation: model.visit().unwrap().generation,
+            result: Ok(catalog),
+        });
+        model.open_chat("workspace-rune");
+        let commands = model.take_commands();
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, Command::Post { .. }))
+        );
+        let generation = (commands.into_iter())
+            .find_map(|command| match command {
+                Command::WatchChannel { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .expect("watch resumed");
+        model.apply(Event::Channel(generation, ChannelUpdate::Current));
+        posted(
+            &mut model,
+            request,
+            PostOutcome::Unknown("receipt lost".into()),
+        );
+        let chat = model.chat.as_ref().expect("reopened chat");
+        assert_eq!(chat.draft().unwrap().text, "possibly sent");
+        assert_eq!(chat.post_status().as_deref(), Some(POST_UNKNOWN));
+        model.with_chat(|chat, _| chat.send());
+        assert!(model.take_commands().is_empty());
+    }
+
+    fn start_upload(model: &mut Model, name: &str) -> (ChannelRef, Occurrence, Cancellation) {
+        let (pick, _) = model.chat.as_mut().unwrap().begin_pick().expect("pick");
+        model.apply(Event::AttachmentPicked {
+            request: pick,
+            file: Ok(Some(UploadSource::File(FileHandle::from_bytes(
+                name.to_owned(),
+                *b"content",
+            )))),
+        });
+        let commands = model.take_commands();
+        let [
+            Command::Upload {
+                at,
+                request,
+                cancel,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected one upload");
+        };
+        (at.clone(), *request, cancel.clone())
+    }
+
+    fn uploaded_file(at: &ChannelRef, name: &str) -> AttachmentDescriptor {
+        crate::fixtures::uploaded_file(&at.session.session_id, name)
+    }
+
+    #[test]
+    fn a_late_upload_cannot_fill_the_replacement_composers_marker() {
+        let mut model = chatting();
+        let (at, earlier, cancel) = start_upload(&mut model, "first.txt");
+        lose_chat_authority(&mut model);
+        assert!(cancel.is_cancelled());
+        assert_eq!(model.message, None);
+
+        reopen_chat(&mut model);
+        let (current_at, current, _) = start_upload(&mut model, "second.txt");
+        let old_file = uploaded_file(&at, "first.txt");
+        model.apply(Event::Uploaded {
+            at: at.clone(),
+            request: earlier,
+            result: Ok(old_file),
+        });
+        model.apply(Event::Uploaded {
+            at,
+            request: earlier,
+            result: Err(Fault {
+                message: "retired authority".into(),
+                kind: FaultKind::Authority,
+            }),
+        });
+        let chat = model.chat.as_ref().unwrap();
+        assert!(chat.draft().unwrap().is_uploading());
+        assert!(!chat.can_send());
+
+        let file = uploaded_file(&current_at, "second.txt");
+        let expected = file.id.clone();
+        model.apply(Event::Uploaded {
+            at: current_at,
+            request: current,
+            result: Ok(file),
+        });
+        model.with_chat(|chat, _| chat.send());
+        let commands = model.take_commands();
+        assert!(matches!(commands.as_slice(), [Command::Post { post, .. }]
+                if matches!(post.attachments.as_slice(), [file] if file.id == expected)));
     }
 
     #[test]
@@ -4046,7 +5420,9 @@ mod tests {
             let (mut model, retired) = typing();
             let line = model.submit_line("ls".into());
             model.set_foreground(false);
+            model.take_commands();
             model.set_foreground(true);
+            discovered(&mut model);
             model.resume_pane();
             let generation = model.pane.as_ref().unwrap().generation;
             model.apply(Event::Running(generation, true));
@@ -4067,5 +5443,103 @@ mod tests {
         while model.pane_input(PaneInput::Text("a".into())) {}
         assert_eq!(model.submit_line("ls".into()), None);
         assert_eq!(model.pane.as_ref().unwrap().submitting, None);
+    }
+
+    /// Open the fixture chat of a connected remote.
+    fn open_fixture_chat(model: &mut Model, remote: &str) {
+        let session = crate::fixtures::sessions()[0].session_id.clone();
+        model.open_session(remote, &session, None);
+        crate::demo::settle(model);
+        model.open_chat("workspace-rune");
+        crate::demo::settle(model);
+        let chat = model.chat.as_ref().expect("chat");
+        assert_eq!(chat.place.remote, remote);
+        assert!(chat.live());
+    }
+
+    /// Bring an image of the open chat on screen, and return the attempt that loads it.
+    fn show_image(model: &mut Model, key: &Key) -> u64 {
+        let chat = model.chat.as_mut().expect("chat");
+        let visit = chat.reader.images.visit();
+        let commands = chat.image_seen(key, 0, true, visit);
+        let [Command::Image { attempt, .. }] = commands.as_slice() else {
+            panic!("expected one image load");
+        };
+        *attempt
+    }
+
+    fn hide_image(model: &mut Model, key: &Key) {
+        let chat = model.chat.as_mut().expect("chat");
+        let visit = chat.reader.images.visit();
+        assert!(chat.image_seen(key, 0, false, visit).is_empty());
+    }
+
+    /// Finish a load with one pixel that declares `eighths` of the image budget.
+    fn image_loaded(model: &mut Model, key: &Key, attempt: u64, eighths: usize) {
+        let image = Raster {
+            bytes: eighths * bkpr_mobile_core::chat_images::MAX_CACHE_BYTES / 8,
+            ..crate::worker::raster(1, 1, vec![0; 4])
+        };
+        model.apply(Event::Image(key.clone(), attempt, Ok(Some(image))));
+    }
+
+    #[test]
+    fn chats_of_all_remotes_share_one_image_budget() {
+        let mut model = ready();
+        model.apply(Event::Hosts {
+            hosts: Ok(vec![fixed(), crate::fixtures::host()]),
+            writable: false,
+        });
+        for remote in ["cli", "demo"] {
+            model.toggle_connection(remote, true);
+        }
+        crate::demo::settle(&mut model);
+        let original = Key::full("message-2", crate::fixtures::SCREENSHOT);
+        let thumbnail = Key::new("message-2", crate::fixtures::SCREENSHOT, false);
+
+        open_fixture_chat(&mut model, "cli");
+        for (key, size) in [(&original, 4), (&thumbnail, 1)] {
+            let attempt = show_image(&mut model, key);
+            image_loaded(&mut model, key, attempt, size);
+        }
+        model.back();
+        open_fixture_chat(&mut model, "demo");
+        let kept = |model: &Model, key: &Key| model.parked["cli"].image(key).available();
+        let shown = |model: &Model, key: &Key| model.chat.as_ref().unwrap().image(key);
+        assert!(kept(&model, &original) && kept(&model, &thumbnail));
+
+        // The oldest image makes room; the other remote keeps what still fits.
+        let attempt = show_image(&mut model, &original);
+        image_loaded(&mut model, &original, attempt, 5);
+        assert!(shown(&model, &original).available());
+        assert!(!kept(&model, &original));
+        assert!(kept(&model, &thumbnail));
+
+        // Images on screen in any chat count: this one would fit in the open chat alone.
+        let pin = |model: &mut Model, visible: bool| {
+            let images = &mut model.parked.get_mut("cli").unwrap().reader.images;
+            let visit = images.visit();
+            assert!(images.set_visible(&thumbnail, 0, visible, visit).is_empty());
+        };
+        pin(&mut model, true);
+        let attempt = show_image(&mut model, &thumbnail);
+        image_loaded(&mut model, &thumbnail, attempt, 3);
+        assert!(shown(&model, &thumbnail).failed);
+        assert!(shown(&model, &original).available());
+        pin(&mut model, false);
+
+        // The late result of a load that is no longer wanted evicts nothing.
+        hide_image(&mut model, &thumbnail);
+        let obsolete = show_image(&mut model, &thumbnail);
+        hide_image(&mut model, &thumbnail);
+        let attempt = show_image(&mut model, &thumbnail);
+        image_loaded(&mut model, &thumbnail, obsolete, 3);
+        assert!(shown(&model, &thumbnail).busy);
+        assert!(kept(&model, &thumbnail));
+
+        image_loaded(&mut model, &thumbnail, attempt, 3);
+        assert!(shown(&model, &thumbnail).available());
+        assert!(shown(&model, &original).available());
+        assert!(!kept(&model, &thumbnail));
     }
 }

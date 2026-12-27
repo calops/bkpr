@@ -362,7 +362,7 @@ impl Default for Images {
     fn default() -> Self {
         Self {
             id: NEXT_IMAGES.fetch_add(1, Ordering::Relaxed),
-            store: RefCell::new(Store::default()),
+            store: RefCell::new(Store::reporting()),
             model: Rc::new(VecModel::from(Vec::new())),
             rows: RefCell::new(HashMap::new()),
             thumb: RefCell::new(None),

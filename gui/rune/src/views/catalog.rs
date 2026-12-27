@@ -313,6 +313,7 @@ fn open_profile(s: &mut AppState, tx: &mut rune::Tx, entry: Option<&crate::hosts
     s.username = rune::TextEdit::new(user);
     s.binary = rune::TextEdit::new(binary);
     s.pin = rune::TextEdit::new(pin);
+    s.flush();
     focus_next("address")(s, tx);
 }
 
@@ -567,7 +568,8 @@ fn key_panel(s: &AppState, p: &Palette) -> El {
     };
     let error = matches!(model.key, Load::Failed(_));
     let busy = model.key_busy || matches!(model.key, Load::Loading | Load::Idle);
-    let ready = key.is_some() && !busy && !error;
+    let ready = key.is_some() && !busy;
+    let can_forget = model.can_forget_key();
     let mut card = panel(p)
         .key("device-key")
         .padding(10.0)
@@ -612,7 +614,7 @@ fn key_panel(s: &AppState, p: &Palette) -> El {
             p,
             move |s: &mut AppState, tx: &mut rune::Tx| {
                 tx.copy(public.clone());
-                s.model.toast = Some("Public key copied".into());
+                s.model.show_toast("Public key copied");
             },
         ));
     }
@@ -634,14 +636,14 @@ fn key_panel(s: &AppState, p: &Palette) -> El {
             |s: &mut AppState| s.act(|model| model.manage_key()),
         ));
     }
-    if ready {
+    if can_forget {
         buttons.push(
             pill(
                 "delete-key",
                 Some(&icons::TRASH),
                 "Delete key",
                 false,
-                !busy,
+                true,
                 p,
                 |s: &mut AppState| s.act(|model| model.toggle_forget(true)),
             )
@@ -659,7 +661,7 @@ fn key_panel(s: &AppState, p: &Palette) -> El {
                 .children(buttons),
         );
     }
-    let confirming = model.confirm_forget && ready;
+    let confirming = model.confirm_forget && can_forget;
     let active = model.active();
     let mut confirm = row().w_full().gap(6.0).justify_center().child(pill(
         "cancel-forget",
@@ -676,7 +678,7 @@ fn key_panel(s: &AppState, p: &Palette) -> El {
             Some(&icons::TRASH),
             "Confirm deletion",
             false,
-            confirming && !model.key_busy,
+            confirming,
             p,
             |s: &mut AppState| s.act(|model| model.forget_key()),
         ));
@@ -687,6 +689,8 @@ fn key_panel(s: &AppState, p: &Palette) -> El {
         .child(announced(body(
             if active {
                 "Disconnect your remotes before deleting this device’s SSH key."
+            } else if model.key_absence_unconfirmed() {
+                "Try Reload key first. Deleting removes the public export and permanently deletes the device key if it still exists. It also clears remote and session switches. Saved hosts stay. You’ll need to authorize a new key to reconnect."
             } else {
                 "Permanently delete this device’s SSH key and clear its remote and session switches? Saved hosts stay. You’ll need to authorize a new key to reconnect."
             },

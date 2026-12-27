@@ -135,7 +135,7 @@ pub const SCENES: &[(&str, Setup)] = &[
         s.model.appearance.glass = false;
         chat(s);
         s.channels_open = true;
-        s.model.toast = Some("Message sent".into());
+        s.model.show_toast("Message sent");
     }),
 ];
 

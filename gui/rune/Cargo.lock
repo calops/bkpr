@@ -242,11 +242,13 @@ dependencies = [
  "bkpr-mobile-core",
  "bkpr-protocol",
  "clap",
+ "htmlparser",
  "jni",
  "pulldown-cmark",
  "rune",
  "rune-core",
  "rune-render-fx",
+ "rune-svg",
  "russh",
  "serde",
  "serde_json",
@@ -1054,6 +1056,12 @@ checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
 ]
+
+[[package]]
+name = "htmlparser"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48ce8546b993eaf241d69ded33b1be6d205dd9857ec879d9d18bd05d3676e144"
 
 [[package]]
 name = "hybrid-array"

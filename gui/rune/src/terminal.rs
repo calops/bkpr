@@ -132,8 +132,8 @@ impl Defaults {
 }
 
 impl TerminalScreen {
-    /// A screen showing an already complete frame, for fixtures and headless renders.
-    pub fn from_frame(revision: u64, frame: Frame) -> Self {
+    #[cfg(test)]
+    fn from_frame(revision: u64, frame: Frame) -> Self {
         let mut screen = Self {
             revision,
             frame: Some(frame),

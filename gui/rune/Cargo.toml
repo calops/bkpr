@@ -28,13 +28,15 @@ russh = { version = "=0.65.4", default-features = false, features = ["ring"] }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 # Pinned dev revision: Rune publishes no releases or crates.io packages (see README.md).
 rune = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+# Same pin as `rune`, which already builds it: CSS colors of `<font>` in chat.
+rune-svg = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
+# The tokenizer Slint reads the HTML of styled text with, so chat takes the same tags.
+htmlparser = "0.2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-# Same pin as `rune`: stamps synthetic keys with an arrival time, as a window does.
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
 # Same pin as `rune`: its test hooks expose the backdrop-blur batch plan to the headless checks.
 rune-render-fx = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75", features = ["test-hooks"] }
 
@@ -45,12 +47,15 @@ jni = { version = "=0.22.4", default-features = false }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 clap = { version = "4", features = ["derive"] }
+# Same pin as `rune`: stamps synthetic input with an arrival time, as a window does.
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75" }
 
 # Bkpr's modified copy of that revision. prepare.sh writes it from rune-sdk/ (see README.md).
 [patch."https://github.com/anomalyco/rune"]
 rune = { path = "../../target/rune-sdk/source/crates/rune" }
 rune-core = { path = "../../target/rune-sdk/source/crates/rune-core" }
 rune-render-fx = { path = "../../target/rune-sdk/source/crates/rune-render-fx" }
+rune-svg = { path = "../../target/rune-sdk/source/crates/rune-svg" }
 
 [profile.dev]
 # Rune's own guidance: full debuginfo makes Android .so files exceed 800 MiB.

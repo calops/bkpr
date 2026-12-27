@@ -3,13 +3,14 @@
 //! The worker owns one endpoint per connected remote and every watch. Only discovery retries
 //! (1/2/4/8/16 s backoff, as production's reconnect loop); mutations, posts and input are never
 //! retried or replayed, and ambiguity is reported as such. Blocking work (keystore, host store,
-//! file copies) runs on Tokio's blocking pool. The model revokes approvals and cancels connections
-//! itself, so losing the foreground doesn't wait for that work. Dropping the [`Worker`] closes its
+//! file copies) runs on Tokio's blocking pool, and the first two one after another, without
+//! holding up other commands. The model revokes approvals and cancels connections itself, so
+//! losing the foreground doesn't wait for a queued command. Dropping the [`Worker`] closes its
 //! queue; the thread then stops every watch and exits without the UI thread joining it.
 
 use crate::consent::ClipboardAnswer;
 use crate::hosts::{self, Change, HostEntry};
-use crate::identity::Identities;
+use crate::identity::{Identities, KeyError};
 use crate::model::{
     ChannelRef, Command, Discovery, Event, Fault, FaultKind, HostKey, UploadSource,
 };
@@ -41,6 +42,7 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -351,40 +353,84 @@ impl State {
     }
 }
 
+/// Work on the device key or the saved remotes.
+type SetupWork = Pin<Box<dyn Future<Output = ()>>>;
+
+/// Does [`SetupWork`] one piece at a time, in the order it was asked for, while other commands
+/// go on.
+struct Setup {
+    work: mpsc::UnboundedSender<SetupWork>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Setup {
+    fn start() -> Self {
+        let (work, mut queued) = mpsc::unbounded_channel::<SetupWork>();
+        let task = tokio::task::spawn_local(async move {
+            while let Some(work) = queued.recv().await {
+                work.await;
+            }
+        });
+        Self { work, task }
+    }
+
+    fn queue(&self, work: impl Future<Output = ()> + 'static) {
+        // The receiver only goes with the thread.
+        let _ = self.work.send(Box::pin(work));
+    }
+
+    /// Finish everything queued, such as a save.
+    async fn finish(self) {
+        drop(self.work);
+        let _ = self.task.await;
+    }
+}
+
 async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedReceiver<Command>) {
     let mut state = State::default();
+    let setup = Setup::start();
     let appearance_saves = Arc::new(AtomicU64::new(0));
     let appearance_lock = Arc::new(Mutex::new(()));
     while let Some(command) = queue.recv().await {
         let sink = sink.clone();
         match command {
             Command::LoadSetup => {
-                let identities = services.identities.clone();
-                sink(Event::KeyCreatable(identities.can_create()));
-                let key = blocking(move || identities.load()).await;
-                sink(Event::Key(key.map_err(|error| describe(&error))));
-                report_hosts(&services, &sink).await;
+                let services = services.clone();
+                setup.queue(async move {
+                    let identities = services.identities.clone();
+                    sink(Event::KeyCreatable(identities.can_create()));
+                    let key = blocking(move || identities.load()).await;
+                    sink(Event::Key(key.map_err(|error| KeyError::from_load(&error))));
+                    report_hosts(&services, &sink).await;
+                });
             }
             Command::CreateKey => {
                 let identities = services.identities.clone();
-                let key = blocking(move || identities.create().map(Some)).await;
-                sink(Event::Key(key.map_err(|error| describe(&error))));
+                setup.queue(async move {
+                    let key = blocking(move || identities.create().map(Some)).await;
+                    sink(Event::Key(
+                        key.map_err(|error| KeyError::Unavailable(describe(&error))),
+                    ));
+                });
             }
             Command::ForgetKey => {
-                let store = services.store.clone();
-                let identities = services.identities.clone();
-                let result = blocking(move || {
-                    if let Some(store) = store {
-                        hosts::apply(&store, Change::ClearPreferences)
-                            .context("Could not clear saved preferences")?;
-                    }
-                    identities.forget()
-                })
-                .await;
-                sink(Event::KeyForgotten(
-                    result.map_err(|error| describe(&error)),
-                ));
-                report_hosts(&services, &sink).await;
+                let services = services.clone();
+                setup.queue(async move {
+                    let store = services.store.clone();
+                    let identities = services.identities.clone();
+                    let result = blocking(move || {
+                        if let Some(store) = store {
+                            hosts::apply(&store, Change::ClearPreferences)
+                                .context("Could not clear saved preferences")?;
+                        }
+                        identities.forget()
+                    })
+                    .await;
+                    sink(Event::KeyForgotten(
+                        result.map_err(|error| describe(&error)),
+                    ));
+                    report_hosts(&services, &sink).await;
+                });
             }
             Command::SaveAppearance(appearance) => {
                 let Some(path) = services.appearance.clone() else {
@@ -415,17 +461,20 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                 });
             }
             Command::Store { generation, change } => {
-                let store = services.store.clone();
-                let result = blocking(move || match store {
-                    Some(store) => hosts::apply(&store, change),
-                    None => hosts::unavailable(),
-                })
-                .await;
-                sink(Event::Stored {
-                    generation,
-                    result: result.map_err(|error| describe(&error)),
+                let services = services.clone();
+                setup.queue(async move {
+                    let store = services.store.clone();
+                    let result = blocking(move || match store {
+                        Some(store) => hosts::apply(&store, change),
+                        None => hosts::unavailable(),
+                    })
+                    .await;
+                    sink(Event::Stored {
+                        generation,
+                        result: result.map_err(|error| describe(&error)),
+                    });
+                    report_hosts(&services, &sink).await;
                 });
-                report_hosts(&services, &sink).await;
             }
             Command::Probe {
                 remote,
@@ -466,31 +515,17 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                 );
                 let identities = services.identities.clone();
                 let remote = host.id.clone();
-                let built =
-                    blocking(move || endpoint(identities.as_ref(), host.profile, &fingerprint))
-                        .await;
-                let endpoint = match built {
-                    Ok(built) => built,
-                    Err(error) => {
-                        let kind = if error.chain().any(|cause| cause.is::<AuthorityChanged>()) {
-                            FaultKind::Authority
-                        } else {
-                            FaultKind::Other
-                        };
-                        sink(Event::Discovery {
-                            remote,
-                            generation,
-                            status: Discovery::Failed(Fault {
-                                message: format!(
-                                    "Saved SSH endpoint or credential unavailable: {}",
-                                    describe(&error)
-                                ),
-                                kind,
-                            }),
-                        });
-                        continue;
+                let (built, endpoint) = oneshot::channel();
+                let wanted = cancel.clone();
+                // In turn, so that it never uses a key that is being deleted.
+                setup.queue(async move {
+                    if wanted.is_cancelled() {
+                        return;
                     }
-                };
+                    let build =
+                        move || self::endpoint(identities.as_ref(), host.profile, &fingerprint);
+                    let _ = built.send(blocking(build).await);
+                });
                 // The endpoint is published once discovery succeeds; commands for this remote
                 // only arrive after the model saw that success.
                 tokio::task::spawn_local(connect(
@@ -572,12 +607,14 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
         }
     }
     state.stop_all();
+    setup.finish().await;
 }
 
 struct Connection {
     remote: String,
     generation: u64,
-    endpoint: Endpoint,
+    /// The endpoint under the device key, once read.
+    endpoint: oneshot::Receiver<Result<Endpoint>>,
     password: Option<String>,
     install: bool,
     cancel: Cancellation,
@@ -605,12 +642,7 @@ async fn establish(connection: Connection, sink: Sink) {
     let Connection {
         remote,
         generation,
-        endpoint:
-            Endpoint {
-                config,
-                pin,
-                identity: key,
-            },
+        endpoint,
         password,
         install,
         cancel,
@@ -623,6 +655,31 @@ async fn establish(connection: Connection, sink: Sink) {
                 generation,
                 status,
             });
+        }
+    };
+    let Ok(built) = endpoint.await else {
+        return;
+    };
+    let Endpoint {
+        config,
+        pin,
+        identity: key,
+    } = match built {
+        Ok(built) => built,
+        Err(error) => {
+            let kind = if error.chain().any(|cause| cause.is::<AuthorityChanged>()) {
+                FaultKind::Authority
+            } else {
+                FaultKind::Other
+            };
+            report(Discovery::Failed(Fault {
+                message: format!(
+                    "Saved SSH endpoint or credential unavailable: {}",
+                    describe(&error)
+                ),
+                kind,
+            }));
+            return;
         }
     };
     let mut visit = false;
@@ -1253,7 +1310,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
         }
         Command::Upload {
             at,
-            id,
+            request,
             file,
             name,
             mime,
@@ -1268,14 +1325,24 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 }
                 .await
                 .map_err(|error| fault(&error));
-                sink(Event::Uploaded { at, id, result });
+                sink(Event::Uploaded {
+                    at,
+                    request,
+                    result,
+                });
             });
         }
-        Command::Post { at, post, cancel } => {
+        Command::Post {
+            at,
+            request,
+            post,
+            cancel,
+        } => {
             tokio::task::spawn_local(async move {
                 let outcome = publish(&endpoint, &at, post, &cancel).await;
                 sink(Event::Posted {
                     remote: at.remote,
+                    request,
                     outcome,
                 });
             });
@@ -1324,7 +1391,11 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 sink(Event::Saved(request, result));
             });
         }
-        Command::WatchApprovals { remote, session } => {
+        Command::WatchApprovals {
+            remote,
+            generation,
+            session,
+        } => {
             let key = (remote.clone(), session.session_id.clone());
             if state.approvals.contains_key(&key) {
                 return;
@@ -1358,6 +1429,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                         sink(Event::Approvals {
                             remote: remote.clone(),
                             session_id: session_id.clone(),
+                            generation,
                             approvals,
                         });
                     }
@@ -1367,6 +1439,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     sink(Event::ApprovalsEnded {
                         remote,
                         session_id,
+                        generation,
                         error: ended.err().map(|error| format!("{error:#}")),
                     });
                 }
@@ -1727,12 +1800,12 @@ fn hand_over(
 
 /// Report a command that needs a connected remote that is not connected.
 fn not_connected(command: Command, sink: &Sink) {
-    const NONE: &str = "Remote is not connected";
+    let fault = Fault::offline();
     match command {
         Command::ListSessions { remote, generation } => sink(Event::Sessions {
             remote,
             generation,
-            result: Err(Fault::other(NONE)),
+            result: Err(fault),
         }),
         Command::Summary {
             remote,
@@ -1742,49 +1815,46 @@ fn not_connected(command: Command, sink: &Sink) {
             remote,
             generation,
             session_id: session.session_id,
-            result: Err(Fault::other(NONE)),
+            result: Err(fault),
         }),
         Command::OpenSession { generation, .. } => sink(Event::Catalog {
             generation,
-            result: Err(Fault::other(NONE)),
+            result: Err(fault),
         }),
         Command::Create { generation, .. } => sink(Event::Created {
             generation,
-            outcome: CreationOutcome::Rejected(NONE.into()),
+            outcome: CreationOutcome::Rejected(fault.message),
         }),
         Command::WatchUsage { generation, .. } => sink(Event::Usage {
             generation,
-            result: Err(NONE.into()),
+            result: Err(fault.message),
         }),
-        Command::WatchPane { generation, .. } => {
-            sink(Event::PaneEnded(generation, Err(Fault::other(NONE))))
-        }
-        Command::ListChannels { generation, .. } => {
-            sink(Event::Channels(generation, Err(Fault::other(NONE))))
-        }
+        Command::WatchPane { generation, .. } => sink(Event::PaneEnded(generation, Err(fault))),
+        Command::ListChannels { generation, .. } => sink(Event::Channels(generation, Err(fault))),
         Command::FindChannel { generation, .. } => {
-            sink(Event::ChannelFound(generation, Err(Fault::other(NONE))))
+            sink(Event::ChannelFound(generation, Err(fault)))
         }
         Command::WatchChannel { generation, .. } => {
-            sink(Event::ChannelEnded(generation, Err(Fault::other(NONE))))
+            sink(Event::ChannelEnded(generation, Err(fault)))
         }
-        Command::History { generation, .. } => {
-            sink(Event::History(generation, Err(Fault::other(NONE))))
-        }
-        Command::Upload { at, id, .. } => sink(Event::Uploaded {
+        Command::History { generation, .. } => sink(Event::History(generation, Err(fault))),
+        Command::Upload { at, request, .. } => sink(Event::Uploaded {
             at,
-            id,
-            result: Err(Fault::other(NONE)),
+            request,
+            result: Err(fault),
         }),
-        Command::Post { at, .. } => sink(Event::Posted {
+        Command::Post { at, request, .. } => sink(Event::Posted {
             remote: at.remote,
-            outcome: PostOutcome::Rejected(NONE.into()),
+            request,
+            outcome: PostOutcome::Rejected(fault.message),
         }),
-        Command::Image { key, attempt, .. } => {
-            sink(Event::Image(key, attempt, Err(LoadError::transient(NONE))))
-        }
-        Command::Save { request, .. } => sink(Event::Saved(request, Err(Fault::other(NONE)))),
-        Command::Decide { .. } => sink(Event::Decided(Err(NONE.into()))),
+        Command::Image { key, attempt, .. } => sink(Event::Image(
+            key,
+            attempt,
+            Err(LoadError::transient(fault.message)),
+        )),
+        Command::Save { request, .. } => sink(Event::Saved(request, Err(fault))),
+        Command::Decide { .. } => sink(Event::Decided(Err(fault.message))),
         _ => {}
     }
 }
@@ -1839,14 +1909,17 @@ mod tests {
             count.fetch_add(1, Ordering::SeqCst);
         });
         let (cancel, discovered) = (Cancellation::new(), Discovered::default());
+        let (built, endpoint) = oneshot::channel();
+        let key = UserIdentity::ed25519_file_pinned("/nonexistent".into(), String::new());
+        let _ = built.send(Ok(Endpoint {
+            config,
+            pin,
+            identity: key,
+        }));
         let connection = Connection {
             remote: "remote".into(),
             generation: 1,
-            endpoint: Endpoint {
-                config,
-                pin,
-                identity: UserIdentity::ed25519_file_pinned("/nonexistent".into(), String::new()),
-            },
+            endpoint,
             password: Some("fixture".into()),
             install: false,
             cancel: cancel.clone(),
@@ -1868,6 +1941,86 @@ mod tests {
             assert_eq!(reports.load(Ordering::SeqCst), before);
         });
         assert!(discovered.borrow().is_none());
+    }
+
+    /// A device whose key can only be read once told to.
+    struct SlowKey(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl Identities for SlowKey {
+        fn load(&self) -> Result<Option<crate::identity::DeviceKey>> {
+            Ok(None)
+        }
+        fn create(&self) -> Result<crate::identity::DeviceKey> {
+            anyhow::bail!("no key")
+        }
+        fn can_create(&self) -> bool {
+            false
+        }
+        fn identity(&self, _: &str) -> Result<UserIdentity> {
+            let _ = self.0.lock().unwrap().recv();
+            anyhow::bail!("no key")
+        }
+        fn forget(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_slow_key_read_delays_only_setup_work_and_loses_none() {
+        let (answer, waiting) = std::sync::mpsc::channel();
+        let services = Services::new(Arc::new(SlowKey(Mutex::new(waiting))), PathBuf::new());
+        let (events, mut received) = mpsc::unbounded_channel();
+        let sink: Sink = Arc::new(move |event| {
+            let _ = events.send(match event {
+                Event::InputRefused(7, ..) => "input",
+                Event::Discovery { .. } => "discovery",
+                Event::Stored { .. } => "stored",
+                Event::Hosts { .. } => "hosts",
+                _ => "other",
+            });
+        });
+        let pin =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP35c+SPQXKga360JbmcPLQ/6jHe1f/VQY8uLonOcxWz";
+        let profile = HostProfile::new("tower.example.org", "me", "", pin).unwrap();
+        let (commands, queue) = mpsc::unbounded_channel();
+        for command in [
+            Command::Connect {
+                generation: 1,
+                host: Box::new(hosts::HostEntry::fixed(profile.clone())),
+                fingerprint: String::new(),
+                password: None,
+                install: false,
+                cancel: Cancellation::new(),
+            },
+            Command::Store {
+                generation: 2,
+                change: Change::Add(profile),
+            },
+            Command::PaneInput {
+                generation: 7,
+                input: bkpr_foreground_transport::PaneInput::Disable,
+                submit: None,
+            },
+        ] {
+            assert!(commands.send(command).is_ok());
+        }
+        let mut seen = block_on(async {
+            let worker = tokio::task::spawn_local(run(Arc::new(services), sink, queue));
+            let first = tokio::time::timeout(Duration::from_secs(10), received.recv()).await;
+            assert_eq!(first.expect("the key read blocks input"), Some("input"));
+            assert!(received.try_recv().is_err());
+            // Leaving the app still finishes the save.
+            drop(commands);
+            answer.send(()).unwrap();
+            worker.await.unwrap();
+            let mut seen = Vec::new();
+            while let Ok(event) = received.try_recv() {
+                seen.push(event);
+            }
+            seen
+        });
+        seen.retain(|event| *event != "discovery");
+        assert_eq!(seen, ["stored", "hosts"]);
     }
 
     #[test]

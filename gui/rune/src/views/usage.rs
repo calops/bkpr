@@ -348,12 +348,8 @@ fn requirement(index: usize, row_: &UsageRequirementRow, cached: bool, p: &Palet
                     13.0,
                     if quiet { p.muted } else { p.ink },
                 ))
-                .child(source_line(&row_.source, 11.0, p)),
+                .child(fine_print(&row_.source, 11.0, p.muted)),
         )
-}
-
-fn source_line(source: &str, size: f32, p: &Palette) -> El {
-    fine_print(source, size, p.muted).wrap_anywhere()
 }
 
 /// Body copy of mostly one line. The quotas stack many such blocks, where the mean rounding of
@@ -365,7 +361,7 @@ fn fine_print(label: &str, size: f32, color: Color) -> El {
         .font(font)
         .color(color)
         .pb(rounding)
-        .wrap()
+        .wrap_anywhere()
 }
 
 /// The open tile's quota names, amounts and deadlines, grown from the tile over a frosted page
@@ -408,7 +404,7 @@ pub fn details(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
             ),
     );
     if !usage.sources {
-        content = content.child(source_line(&account.source, 12.0, p));
+        content = content.child(fine_print(&account.source, 12.0, p.muted));
     }
     let width = (insets.width - 2.0 * theme::DIALOG_MARGIN).clamp(0.0, 380.0);
     // The card's padding and the rows' own inset, which keeps them clear of the scroll thumb.
@@ -536,7 +532,7 @@ fn account_detail(
             titles =
                 titles.child(body(account.account.clone(), 14.0, p.ink).font(sans(14.0, 600.0)));
         }
-        block = block.child(titles.child(source_line(&account.source, 12.0, p)));
+        block = block.child(titles.child(fine_print(&account.source, 12.0, p.muted)));
     }
     block
         .child(fine_print(&account.status, 12.0, p.secondary))

@@ -7,14 +7,31 @@ import dev.rune.RuneActivity;
 
 /** Rune owns the view, input and Back; the shared bridge serves the app's Android features. */
 public final class BkprActivity extends RuneActivity {
-    private final ActivityBridge bridge = new ActivityBridge(this);
+    private ActivityBridge bridge;
 
     @Override protected void onCreate(Bundle state) {
-        // The app starts with its view, so the services it uses must be attached before.
+        super.onCreate(state);
+        if (bridge != null) {
+            ActivityBridge.clearSystemBarScrims(getWindow());
+        }
+    }
+
+    /** Attach shared services before Rune initializes, unless this is a duplicate launcher entry. */
+    @Override protected boolean prepareRuneView(Bundle state) {
+        // An installer-opened task can have a different base intent. With a picker on top,
+        // singleTop cannot reuse its root. Finish only the added launcher entry, not the picker.
+        Intent launch = getIntent();
+        int launcherFlags = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED;
+        if (state == null && getLastNonConfigurationInstance() == null && !isTaskRoot()
+                && Intent.ACTION_MAIN.equals(launch.getAction())
+                && launch.hasCategory(Intent.CATEGORY_LAUNCHER)
+                && (launch.getFlags() & (launcherFlags | Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)) == launcherFlags) {
+            return false;
+        }
+        bridge = new ActivityBridge(this);
         System.loadLibrary(nativeLibraryName());
         attach(bridge, hasHardwareKeyboard(getResources().getConfiguration()));
-        super.onCreate(state);
-        ActivityBridge.clearSystemBarScrims(getWindow());
+        return true;
     }
 
     /** Hand this Activity's services to the app, including one that outlived its last Activity. */
@@ -29,31 +46,41 @@ public final class BkprActivity extends RuneActivity {
 
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        hardwareKeyboardChanged(bridge, hasHardwareKeyboard(configuration));
+        if (bridge != null) {
+            hardwareKeyboardChanged(bridge, hasHardwareKeyboard(configuration));
+        }
     }
 
     @Override protected void onResume() {
         super.onResume();
-        bridge.setResumed(true);
+        if (bridge != null) {
+            bridge.setResumed(true);
+        }
     }
 
     @Override protected void onPause() {
-        bridge.setResumed(false);
+        if (bridge != null) {
+            bridge.setResumed(false);
+        }
         super.onPause();
     }
 
     @Override protected void onDestroy() {
-        bridge.close();
+        if (bridge != null) {
+            bridge.close();
+        }
         super.onDestroy();
     }
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        bridge.onRequestPermissionsResult(code);
+        if (bridge != null) {
+            bridge.onRequestPermissionsResult(code);
+        }
     }
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
-        if (!bridge.onActivityResult(request, result, data)) {
+        if (bridge == null || !bridge.onActivityResult(request, result, data)) {
             super.onActivityResult(request, result, data);
         }
     }

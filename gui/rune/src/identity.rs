@@ -18,6 +18,25 @@ pub struct DeviceKey {
     pub public_line: Option<String>,
 }
 
+/// A failure reading or creating the device's SSH identity.
+pub enum KeyError {
+    /// Android preserved an export because it could not confirm whether the identity exists.
+    UnconfirmedAbsence(String),
+    /// Another failure that can be retried without deleting the identity.
+    Unavailable(String),
+}
+
+impl KeyError {
+    pub(crate) fn from_load(error: &anyhow::Error) -> Self {
+        let message = format!("{error:#}");
+        #[cfg(target_os = "android")]
+        if error.is::<bkpr_android_host::UnconfirmedKeyAbsence>() {
+            return Self::UnconfirmedAbsence(message);
+        }
+        Self::Unavailable(message)
+    }
+}
+
 /// A source of the device's SSH user identity.
 pub trait Identities: Send + Sync {
     /// Read the existing identity without creating or changing it.
@@ -88,11 +107,4 @@ impl Identities for NoIdentity {
     fn forget(&self) -> Result<()> {
         bail!("no SSH identity is configured")
     }
-}
-
-/// OpenSSH SHA-256 fingerprint of a public key line, for display.
-pub fn fingerprint_of(line: &str) -> Option<String> {
-    russh::keys::PublicKey::from_openssh(line)
-        .ok()
-        .map(|key| key.fingerprint(HashAlg::Sha256).to_string())
 }

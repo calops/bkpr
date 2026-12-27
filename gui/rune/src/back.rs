@@ -7,7 +7,7 @@ use crate::app::AppState;
 use crate::consent::PromptId;
 use crate::model::{Modal, Occurrence, Page, UsageRef};
 use crate::motion::Travel;
-use crate::views::modals;
+use crate::views::{chat, modals};
 use bkpr_mobile_core::chat_images::Key;
 use rune::{BackGestureEvent, El, Key as KeyCode, KeyEvent, Runtime, Tx};
 use std::cell::{Cell, RefCell};
@@ -266,6 +266,27 @@ impl AppState {
         }
     }
 
+    /// An affirmative answer for exactly this request. Any press of a pointer must start after a
+    /// frame showed the decision. Key capture already fences keys. Accessibility can read the
+    /// dialog without scrolling it, so its actions do not need the decision text in the viewport.
+    pub(crate) fn on_approval<F>(
+        &self,
+        layer: BackLayer,
+        act: F,
+    ) -> impl Fn(&mut Self, &mut Tx) + Clone + 'static + use<F>
+    where
+        F: Fn(&mut Self) + Clone + 'static,
+    {
+        let act = self.on_layer(layer, act);
+        move |s, tx| {
+            let point = tx.press_point();
+            let contact = tx.touch_tap() || point.is_some();
+            if !contact || s.after_decision(point.and_then(|point| point.started_at())) {
+                act(s);
+            }
+        }
+    }
+
     /// Closes `layer` as Back does, for a control on it.
     pub(crate) fn closes(&self, layer: BackLayer) -> impl Fn(&mut Self) + Clone + 'static + use<> {
         self.on_layer(layer, |s| {
@@ -288,6 +309,10 @@ impl AppState {
         Some(*since)
     }
 
+    fn after_decision(&self, started: Option<Instant>) -> bool {
+        started.is_some_and(|at| self.shown_since().is_some_and(|since| at > since))
+    }
+
     /// `rt` has just handed a frame to the screen.
     pub(crate) fn drew(&self, rt: &Runtime<Self>) {
         if self.model.foreground
@@ -297,6 +322,13 @@ impl AppState {
         {
             let top = self.back_target().map(|top| (top, Instant::now()));
             self.shown.0.replace(top);
+        }
+        if self.model.foreground
+            && let Some(chat) = &self.model.chat
+            && let Some(message) = chat.unseen_refusal()
+            && chat::draft_shown(self, rt, message)
+        {
+            chat.showed_refusal();
         }
     }
 
@@ -322,9 +354,7 @@ impl AppState {
             KeyCode::Text(text) => text == " " && !typing,
             _ => false,
         };
-        presses
-            && self.asks()
-            && arrived.is_none_or(|at| self.shown_since().is_none_or(|since| at <= since))
+        presses && self.asks() && !self.after_decision(arrived)
     }
 
     /// Let go of what the gesture holds once it is no longer exactly what Back would close.

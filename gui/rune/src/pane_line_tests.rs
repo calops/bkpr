@@ -1,7 +1,7 @@
 //! The line typed for a terminal pane: whose it is, and what becomes of it once submitted.
 
 use super::*;
-use crate::model::InputState;
+use crate::model::{Conn, InputState};
 use crate::views::pane::HELD_PANES;
 use bkpr_foreground_transport::{PaneInput, PaneInputOutcome, PaneInputSubmitError};
 
@@ -92,8 +92,9 @@ fn kept(stepper: &Stepper) -> Option<String> {
     };
     let (line, discard) = (shown("restore-line")?, shown("discard-line")?);
     let ([x, _, width, _], [next, _, last, _]) = (line.rect, discard.rect);
+    let (page, _) = stepper.runtime().viewport();
     assert!(
-        x >= 0.0 && width > 40.0 && x + width <= next && next + last <= PHONE.0,
+        x >= 0.0 && width > 40.0 && x + width <= next && next + last <= page,
         "{:?}, {:?}",
         line.rect,
         discard.rect
@@ -130,6 +131,8 @@ fn a_line_outlives_its_attachment_but_not_its_session_runtime() {
         s.act(|model| model.set_foreground(false));
         s.act(|model| {
             model.set_foreground(true);
+            let remote = model.pane.as_ref().expect("pane").remote.clone();
+            model.remote_mut(&remote).expect("remote").conn = Conn::Connected;
             model.resume_pane();
         });
         grant(s);
@@ -442,4 +445,163 @@ fn a_held_return_submits_once() {
         stepper.step_frames(2).expect("held");
     }
     assert_eq!(submits(&stepper), 1);
+}
+
+/// The columns and rows the terminal has room for.
+fn cells(stepper: &Stepper) -> (u16, u16) {
+    let pane = stepper.state().model.pane.as_ref().expect("pane");
+    let size = pane.viewport.expect("a terminal size");
+    (size.cols, size.rows)
+}
+
+/// As in Slint: the whole line stays in view and the terminal gives it the room meanwhile.
+#[test]
+fn a_long_line_wraps_and_gives_its_rows_back_once_sent() {
+    let words = "one two three four five six seven eight nine ten eleven twelve ".repeat(4);
+    for long in [words.trim_end().to_owned(), "x".repeat(220)] {
+        let mut stepper = pane();
+        let before = cells(&stepper);
+        tap(&mut stepper, "line");
+        settle(&mut stepper);
+        press_key(&mut stepper, rune::Key::Text("ls".into()));
+        settle(&mut stepper);
+        assert_eq!(cells(&stepper), before, "a short line takes no more room");
+        press_key(&mut stepper, rune::Key::Text(long.clone()));
+        settle(&mut stepper);
+        assert_eq!(typed(stepper.state()), format!("ls{long}"));
+        let (columns, rows) = cells(&stepper);
+        assert_eq!(columns, before.0);
+        assert!(rows + 3 <= before.1, "{} rows became {rows}", before.1);
+        let shown = elements(&stepper);
+        let (line, view) = (keyed(&shown, "line"), keyed(&shown, "composer-text"));
+        assert!(line.rect[2] <= view.rect[2] + 0.5, "wider than its field");
+        assert!(line.rect[3] <= view.rect[3] + 0.5, "a row is out of view");
+
+        press_key(&mut stepper, rune::Key::Enter);
+        settle(&mut stepper);
+        assert_eq!(submits(&stepper), 1);
+        assert_eq!(typed(stepper.state()), "");
+        assert_eq!(cells(&stepper), before);
+    }
+}
+
+/// A phone on its side leaves little above its keyboard, and what is typed there can be run.
+#[test]
+fn a_long_line_stays_above_the_keyboard_in_a_short_window() {
+    const SIDEWAYS: (f32, f32) = (844.0, 390.0);
+    let long = "x".repeat(1200);
+    for (room, keeps) in [(160.0, false), (250.0, true)] {
+        let mut stepper = scene("pane", SIDEWAYS, true, glass(true));
+        record(&mut stepper);
+        stepper.update(|s: &mut AppState, _: &mut Tx| visit(s, SHELL));
+        settle(&mut stepper);
+        if keeps {
+            let (watch, id) = submit(&mut stepper, "make");
+            stepper.update(move |s: &mut AppState, _: &mut Tx| {
+                s.type_line("ls");
+                let outcome = PaneInputOutcome::TextOnly { grant_lost: false };
+                s.handle(Event::Input(watch, outcome, Some(id)));
+            });
+            settle(&mut stepper);
+            assert!(kept(&stepper).is_some());
+        }
+        tap(&mut stepper, "line");
+        press_key(&mut stepper, rune::Key::Text(long.clone()));
+        settle(&mut stepper);
+        for inset in [SIDEWAYS.1 - room, 0.0, SIDEWAYS.1 - room] {
+            stepper.runtime_mut().set_keyboard_inset(inset);
+            settle(&mut stepper);
+            let [top, height] = field_around_caret(&stepper, "line");
+            let line = crate::fonts::sans_line(15.0);
+            assert!(height >= 2.0 * line, "{room}: a field of {height}");
+            let shown = elements(&stepper);
+            let [_, enter, _, tall] = keyed(&shown, "send-line").visible;
+            assert!(tall >= 43.5, "{room}: Enter is cut to {tall}");
+            let end = SIDEWAYS.1 - inset + 0.5;
+            assert!(top + height <= end, "{room}: field to {}", top + height);
+            assert!(enter + tall <= end, "{room}: Enter to {}", enter + tall);
+        }
+        let submitted = submits(&stepper);
+        assert!(typed(stepper.state()).ends_with(&long));
+        if !keeps {
+            tap(&mut stepper, "send-line");
+            settle(&mut stepper);
+            assert_eq!(submits(&stepper), submitted + 1);
+            assert_eq!(typed(stepper.state()), "");
+        }
+    }
+}
+
+#[test]
+fn a_line_too_long_for_its_field_scrolls_to_its_caret() {
+    let mut stepper = pane();
+    tap(&mut stepper, "line");
+    press_key(&mut stepper, rune::Key::Text("x".repeat(1200)));
+    settle(&mut stepper);
+    let caret_in_view = |stepper: &Stepper| {
+        let [_, height] = field_around_caret(stepper, "line");
+        assert_eq!(height, 156.0, "the tallest editor");
+    };
+    caret_in_view(&stepper);
+    let end = offset(&stepper, "composer-text");
+    assert!(end > 100.0, "scrolled by {end}");
+    for _ in 0..40 {
+        press_key(&mut stepper, rune::Key::Up);
+    }
+    settle(&mut stepper);
+    caret_in_view(&stepper);
+    let top = offset(&stepper, "composer-text");
+    assert!(
+        top < f64::from(crate::fonts::sans_line(15.0)),
+        "scrolled by {top}"
+    );
+}
+
+/// A line break would run what precedes it.
+#[test]
+fn a_line_never_holds_a_break() {
+    let mut stepper = pane();
+    tap(&mut stepper, "line");
+    settle(&mut stepper);
+    press_key(&mut stepper, rune::Key::Text("abcd".into()));
+    for _ in 0..2 {
+        press_key(&mut stepper, rune::Key::Left);
+    }
+    stepper.runtime_mut().paste("x\r\ny");
+    stepper.step_frames(2).expect("pasted");
+    press_key(&mut stepper, rune::Key::Text("Z".into()));
+    assert_eq!(typed(stepper.state()), "abxyZcd");
+    assert_eq!(submits(&stepper), 0);
+
+    let shifted = rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods {
+            shift: true,
+            ..Default::default()
+        },
+    };
+    {
+        let _input = input_time::scope(Some(Instant::now()));
+        stepper.runtime_mut().key(shifted);
+    }
+    stepper.step_frames(2).expect("sent");
+    assert_eq!(submits(&stepper), 1);
+    assert_eq!(typed(stepper.state()), "");
+}
+
+/// The end of a warning says that nothing was sent again.
+#[test]
+fn a_warning_about_input_shows_over_two_lines() {
+    let mut stepper = scene("pane", PHONE, true, glass(true));
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        let watch = watch(s);
+        s.handle(Event::Input(watch, PaneInputOutcome::EnterUnknown, None));
+    });
+    settle(&mut stepper);
+    let shown = elements(&stepper);
+    let (row, status) = (keyed(&shown, "input-status"), keyed(&shown, "pane-status"));
+    let line = crate::fonts::sans_line(13.0);
+    assert!(status.rect[2] <= PHONE.0 - 24.0, "{:?}", status.rect);
+    assert!(status.rect[3] > 1.9 * line, "one line: {:?}", status.rect);
+    assert!(status.rect[3] <= row.rect[3], "taller than its row");
 }

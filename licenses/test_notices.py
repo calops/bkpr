@@ -5,7 +5,10 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -96,6 +99,34 @@ class Collect(unittest.TestCase):
             self.collect(report, {"demo-1.0.0": {"headers": ["c.rs"]}})
         with self.assertRaisesRegex(SystemExit, "another version"):
             self.collect(report, {"demo-0.9.0": {"headers": ["a.rs"]}})
+
+    def test_rune_notices_credit_the_source_pin(self):
+        revision = subprocess.check_output(
+            ["bash", "--noprofile", "--norc", "-eu", "-c", r"""
+rune_host=gui/rune
+source "$rune_host/rune-sdk/source.sh"
+printf '%s\n' "$rune_revision"
+"""],
+            cwd=table.HERE.parent, env={"PATH": os.environ["PATH"]}, text=True,
+        ).strip()
+
+        output = "android-rune"
+        roots = {}
+        # The dependency trees need not be prepared to check Bkpr's own shipped notices.
+        for _, origins in table.expected(table.load(), output).values():
+            for root, relative in origins.values():
+                if root:
+                    roots[root] = self.root / root
+                    path = roots[root] / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("external dependency notice\n", encoding="utf-8")
+        destination = self.root / "notices"
+        components = collect.collect_components(output, roots, destination)
+        rune = next(component for component in components if component["id"] == "rune")
+        self.assertEqual(rune["version"], revision, "Rune inventory credits the wrong revision")
+        notice = (destination / "components/rune/RUNE-MODIFICATIONS.txt").read_text(encoding="utf-8")
+        credited = re.findall(r"^Original revision:[ \t]*(\S+)[ \t]*$", notice, re.MULTILINE)
+        self.assertEqual(credited, [revision], "Rune modifications notice credits the wrong revision")
 
 
 class Check(unittest.TestCase):

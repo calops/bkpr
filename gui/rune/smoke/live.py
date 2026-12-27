@@ -18,13 +18,14 @@ views; captures and the client's receipt land in --out with acceptance.json.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -92,12 +93,43 @@ class Admission:
         self.connections: list[subprocess.Popen] = []
         self.helpers: list[dict] = []
         self.errors: list[str] = []
-        self.threads = [threading.Thread(target=self.accept_ssh, daemon=True),
-                        threading.Thread(target=self.accept_helpers, daemon=True)]
+        self.threads = [threading.Thread(target=self.admit, args=(accept,), name=accept.__name__, daemon=True)
+                        for accept in (self.accept_ssh, self.accept_helpers)]
 
-    def start(self):
+    @contextmanager
+    def running(self):
+        """Admit until the block ends, then stop both threads before their sockets close.
+
+        Admission errors fail the block, or become a note on the failure it already has.
+        """
+        try:
+            for thread in self.threads:
+                thread.start()
+            yield
+        except BaseException as failure:
+            if errors := self.join():
+                failure.add_note(f"admission errors: {errors}")
+            raise
+        if errors := self.join():
+            raise RuntimeError(f"admission errors: {errors}")
+
+    def admit(self, accept):
+        try:
+            accept()
+        except Exception as error:  # noqa: BLE001 - recorded and failed by the run
+            self.errors.append(f"{accept.__name__}: {type(error).__name__}: {error}")
+
+    def join(self):
+        """Stop and join the threads that started, within one time limit, and return every admission error."""
+        self.stop.set()
+        deadline = time.monotonic() + COMMAND_TIMEOUT
         for thread in self.threads:
-            thread.start()
+            if thread.ident is None:
+                continue
+            thread.join(max(0, deadline - time.monotonic()))
+            if thread.is_alive():
+                self.errors.append(f"{thread.name} did not stop")
+        return list(self.errors)
 
     def accept_ssh(self):
         while not self.stop.is_set():
@@ -106,10 +138,6 @@ class Admission:
             except BlockingIOError:
                 time.sleep(0.01)
                 continue
-            except OSError:
-                if self.stop.is_set():
-                    return
-                raise
             with conn:
                 if peer[0] != "127.0.0.1":
                     self.errors.append("SSH peer outside loopback")
@@ -273,44 +301,42 @@ def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False,
                 "--input-line", INPUT, "--expect-echo", ECHO, "--post", POST]
         stop = threading.Event()
         admission = Admission(owned, listener, bridge, sshd, bkpr, stop)
-        admission.start()
-        changes = None
-        if lifecycle:
-            argv.append("--lifecycle")
-            changes = Lifecycle(
-                admission, ssh_root, receipt,
-                lambda: owned.command([bkpr, "--session", SESSION, "stop"], timeout=COMMAND_TIMEOUT,
-                                      cwd=cwd, stdin=subprocess.DEVNULL),
-                lambda: request(owned, bkpr, family, host, "session_open", name=SESSION,
-                                defaults=defaults, initial=None)["session"])
-        pipe = subprocess.PIPE if changes else None
-        started = time.monotonic()
-        with (out / "client.out").open("wb") as stdout, (out / "client.err").open("wb") as stderr:
-            process = subprocess.Popen(list(map(str, argv)), cwd=client_env["HOME"], env=client_env,
-                                       start_new_session=True, stdin=pipe, stdout=pipe or stdout, stderr=stderr)
-            owned.children.append(("rune-client", process))
-            try:
-                if changes:
-                    deadline = threading.Timer(CLIENT_TIMEOUT, process.kill)
-                    deadline.start()
-                    try:
-                        changes.supervise(process, stdout)
-                    finally:
-                        deadline.cancel()
-                code = process.wait(timeout=CLIENT_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                raise RuntimeError(f"Rune client timed out: {read_tail(out / 'client.err')}")
-        receipt["client_seconds"] = round(time.monotonic() - started, 3)
-        # Let detaching helpers and their sshd processes finish before checking them.
-        deadline = time.monotonic() + COMMAND_TIMEOUT
-        while time.monotonic() < deadline and (
-                any(server.poll() is None for server in admission.connections)
-                or any("status" not in h and "error" not in h for h in admission.helpers)):
-            time.sleep(0.05)
-        stop.set()
-        require(code == 0, f"Rune client failed ({code}): {read_tail(out / 'client.err')}")
-        require(not admission.errors, f"admission errors: {admission.errors}")
+        with admission.running():
+            changes = None
+            if lifecycle:
+                argv.append("--lifecycle")
+                changes = Lifecycle(
+                    admission, ssh_root, receipt,
+                    lambda: owned.command([bkpr, "--session", SESSION, "stop"], timeout=COMMAND_TIMEOUT,
+                                          cwd=cwd, stdin=subprocess.DEVNULL),
+                    lambda: request(owned, bkpr, family, host, "session_open", name=SESSION,
+                                    defaults=defaults, initial=None)["session"])
+            pipe = subprocess.PIPE if changes else None
+            started = time.monotonic()
+            with (out / "client.out").open("wb") as stdout, (out / "client.err").open("wb") as stderr:
+                process = subprocess.Popen(list(map(str, argv)), cwd=client_env["HOME"], env=client_env,
+                                           start_new_session=True, stdin=pipe, stdout=pipe or stdout, stderr=stderr)
+                owned.children.append(("rune-client", process))
+                try:
+                    if changes:
+                        deadline = threading.Timer(CLIENT_TIMEOUT, process.kill)
+                        deadline.start()
+                        try:
+                            changes.supervise(process, stdout)
+                        finally:
+                            deadline.cancel()
+                    code = process.wait(timeout=CLIENT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise RuntimeError(f"Rune client timed out: {read_tail(out / 'client.err')}")
+            receipt["client_seconds"] = round(time.monotonic() - started, 3)
+            # Let detaching helpers and their sshd processes finish before checking them.
+            deadline = time.monotonic() + COMMAND_TIMEOUT
+            while time.monotonic() < deadline and (
+                    any(server.poll() is None for server in admission.connections)
+                    or any("status" not in h and "error" not in h for h in admission.helpers)):
+                time.sleep(0.05)
+            require(code == 0, f"Rune client failed ({code}): {read_tail(out / 'client.err')}")
         receipt["ssh_connections"] = len(admission.connections)
         receipt["sshd_exit"] = [server.poll() for server in admission.connections]
         receipt["helpers"] = admission.helpers
@@ -349,8 +375,22 @@ def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False,
     require(client_receipt["session"]["session_id"] == session["session_id"],
             "client opened a different session")
     require(any(MARKER in row for row in client_receipt["pane_rows"]), "pane marker missing")
-    require(any(ECHO in row for row in client_receipt["pane_rows"]), "pane did not echo the submitted line")
-    require(any(m["text"] == POST for m in client_receipt["messages"]), "post receipt missing")
+    echoes = sum(row.count(ECHO) for row in client_receipt["pane_rows"])
+    posts = sum(message["text"] == POST for message in client_receipt["messages"])
+    require(echoes == 1, f"Expected exactly one terminal echo, got {echoes}")
+    require(posts == 1, f"Expected exactly one rendered post, got {posts}")
+    # The client can finish its tour before a duplicate appears on its screen.
+    pane = request(owned, bkpr, family, endpoint, "pane", pane_id=created["pane_id"], request={"op": "inspect"})
+    rows = ("".join(cell["text"] or " " for cell in row["cells"]).strip() for row in pane["frame"]["rows"])
+    backend_echoes = sum(row.count(ECHO) for row in rows)
+    store, = (Path(owned.env["XDG_STATE_HOME"]) / "bkpr").rglob("channels.sqlite3")
+    with closing(sqlite3.connect(f"{store.as_uri()}?mode=ro", uri=True, timeout=5)) as connection:
+        durable_posts = connection.execute(
+            "SELECT count(*) FROM posts WHERE CAST(body AS TEXT)=?", (POST,)
+        ).fetchone()[0]
+    receipt["delivery_counts"] = {"visible_echoes": echoes, "visible_posts": posts,
+                                  "backend_echoes": backend_echoes, "durable_posts": durable_posts}
+    require(backend_echoes == 1 and durable_posts == 1, f"Duplicate or missing delivery: {receipt['delivery_counts']}")
     after = request(owned, bkpr, family, endpoint, "inspect")
     receipt["session_still_open"] = any(
         w["id"] == created["workspace_id"] for w in after["registry"]["workspaces"])
@@ -399,8 +439,8 @@ def main() -> None:
                     signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         receipt["accepted"] = True
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        receipt["error"] = str(error)
-        raise SystemExit(f"Rune live smoke failed: {error}") from error
+        receipt["error"] = "\n".join([str(error), *getattr(error, "__notes__", ())])
+        raise SystemExit(f"Rune live smoke failed: {receipt['error']}") from error
     finally:
         write_json(out / "acceptance.json", receipt)
     print(out / "acceptance.json")

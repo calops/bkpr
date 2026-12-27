@@ -1,0 +1,91 @@
+--- a/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt
+@@ -116,8 +116,18 @@
+         window.navigationBarColor = Color.TRANSPARENT
+     }
+ 
++    /**
++     * Runs after Android creates the activity but before Rune stages state or creates its view.
++     * Return false to finish this activity without starting or reattaching a Rune host.
++     */
++    protected open fun prepareRuneView(savedInstanceState: Bundle?): Boolean = true
++
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
++        if (!prepareRuneView(savedInstanceState)) {
++            finish()
++            return
++        }
+         requestWindowFeature(Window.FEATURE_NO_TITLE)
+         configureEdgeToEdge()
+         lastDark = isDark(resources.configuration)
+@@ -253,25 +263,31 @@
+ 
+     override fun onStart() {
+         super.onStart()
++        if (!::runeView.isInitialized) return
+         displayFeatures.start()
+         runeView.onStart()
+     }
+ 
+     override fun onResume() {
+         super.onResume()
++        if (!::runeView.isInitialized) return
+         lastLocaleTags = localeTags(resources.configuration)
+         runeView.onResume()
+     }
+ 
+     override fun onPause() {
+-        userPresence.onPause()
+-        runeView.onPause()
++        if (::runeView.isInitialized) {
++            userPresence.onPause()
++            runeView.onPause()
++        }
+         super.onPause()
+     }
+ 
+     override fun onStop() {
+-        runeView.onStop()
+-        displayFeatures.stop()
++        if (::runeView.isInitialized) {
++            runeView.onStop()
++            displayFeatures.stop()
++        }
+         super.onStop()
+     }
+ 
+@@ -310,6 +326,7 @@
+ 
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
++        if (!::runeView.isInitialized) return
+         setIntent(intent)
+         dispatchViewIntent(intent)
+         dispatchShareIntent(intent)
+@@ -365,6 +382,7 @@
+ 
+     override fun onConfigurationChanged(newConfig: Configuration) {
+         super.onConfigurationChanged(newConfig)
++        if (!::runeView.isInitialized) return
+         val dark = isDark(newConfig)
+         if (dark != lastDark) {
+             lastDark = dark
+@@ -416,7 +434,7 @@
+     @Suppress("DEPRECATION")
+     @Deprecated("Deprecated in Android 11; used to keep dev.rune free of AndroidX dependencies.")
+     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+-        if (userPresence.onActivityResult(requestCode, resultCode)) {
++        if (::userPresence.isInitialized && userPresence.onActivityResult(requestCode, resultCode)) {
+             return
+         }
+         if (requestCode == REQUEST_CODE_DOCUMENT_PICK) {
+@@ -499,7 +517,7 @@
+     @Suppress("DEPRECATION")
+     @Deprecated("Deprecated in Android 13; kept for API < 33 fallback.")
+     override fun onBackPressed() {
+-        if (!runeView.handleBack()) {
++        if (::runeView.isInitialized && !runeView.handleBack()) {
+             onUnhandledBack()
+         }
+     }

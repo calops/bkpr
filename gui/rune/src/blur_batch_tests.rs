@@ -6,6 +6,7 @@
 //! encoded while content scrolls under the glass or the composer is typed into.
 
 use crate::app::{self, AppState};
+use crate::appearance::RANGES;
 use crate::views::scenes::SCENES;
 use rune::Tx;
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
@@ -32,12 +33,12 @@ fn offer_jump(s: &mut AppState) {
     }
 }
 
-/// The blur radius under test, from `BLUR` (default 8 points).
+/// The blur radius under test, from `BLUR` or the application's default.
 fn blur() -> f32 {
     std::env::var("BLUR")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(8.0)
+        .unwrap_or(RANGES.blur.default)
 }
 
 /// A phone-sized stepper at 3× settled on scene `name`, then on `variant`.

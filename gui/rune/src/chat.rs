@@ -19,8 +19,10 @@ use bkpr_mobile_core::chat_reader::{
     self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, WatchState,
 };
 use rune::{FileHandle, Pixels, TextEdit};
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Instant;
 
 /// One projected post.
 pub type Row = Post<Rich>;
@@ -122,8 +124,14 @@ struct Pick {
 }
 
 struct Upload {
-    id: u64,
-    cancel: Cancellation,
+    request: Occurrence,
+    marker: u64,
+    cancel: CancelOnDrop,
+}
+
+struct PostAttempt {
+    request: Occurrence,
+    cancel: CancelOnDrop,
 }
 
 /// Cancels work when what waits for it goes, whichever way that happens.
@@ -164,6 +172,15 @@ pub struct Place {
     pub workspace_name: String,
 }
 
+/// An edit that a draft refused. What was sent for before a frame showed what it left was meant for
+/// other text.
+struct Refusal {
+    /// Why, until something else takes its place after it was shown.
+    message: Option<String>,
+    /// When a frame first showed the message with the draft.
+    shown: Cell<Option<Instant>>,
+}
+
 /// One workspace's chat, with the drafts of every channel of its remote.
 pub struct Chat {
     /// Its workspace.
@@ -198,11 +215,13 @@ pub struct Chat {
     /// Authority changed; the model retires the remote.
     pub authority_lost: bool,
     notice: Option<String>,
+    /// The last edit the open draft refused.
+    refusal: Option<Refusal>,
     pick: Option<Pick>,
     upload: Option<Upload>,
     /// An upload staged while disconnected, for when the channel is live again.
     waiting: Option<Command>,
-    post: Option<Cancellation>,
+    post: Option<PostAttempt>,
     download: Option<Download>,
     /// Bound and last shown post of the history read in flight, `history_request`.
     reading: Option<(HistoryBound, u64)>,
@@ -233,6 +252,7 @@ impl Chat {
             editor: None,
             authority_lost: false,
             notice: None,
+            refusal: None,
             pick: None,
             upload: None,
             waiting: None,
@@ -313,7 +333,8 @@ impl Chat {
     /// The line above the composer.
     pub fn post_status(&self) -> Option<String> {
         const PASSWORD: &str = "File attachments require a saved SSH key.";
-        if let Some(notice) = &self.notice {
+        let refusal = (self.refusal.as_ref()).and_then(|refusal| refusal.message.as_ref());
+        if let Some(notice) = refusal.or(self.notice.as_ref()) {
             return Some(notice.clone());
         }
         let status = self.draft().map(Draft::status).unwrap_or_default();
@@ -408,13 +429,22 @@ impl Chat {
         self.list(generation, CatalogLookup::Initial)
     }
 
-    /// Show the message a notification points at.
-    pub fn enter_at(&mut self, generation: u64, target: ChatTarget) -> Vec<Command> {
+    /// Replace the reader, preserving the remote's drafts and their exact pending post receipt.
+    pub(crate) fn reset(&mut self, place: Place) {
+        self.cancel_post();
+        self.composer.cancel_uploading(None, false);
         let composer = std::mem::take(&mut self.composer);
+        let post = self.post.take();
         *self = Self {
             password_visit: self.password_visit,
-            ..Self::new(self.place.clone(), composer)
+            post,
+            ..Self::new(place, composer)
         };
+    }
+
+    /// Show the message a notification points at.
+    pub fn enter_at(&mut self, generation: u64, target: ChatTarget) -> Vec<Command> {
+        self.reset(self.place.clone());
         self.reader.target = Some(target);
         self.enter(generation)
     }
@@ -429,6 +459,7 @@ impl Chat {
         self.reader.images.retain();
         self.viewer = None;
         self.expanded.clear();
+        self.end_refusal_message();
         self.notice = None;
         if self.reader.channels.is_some() {
             self.reader.retain();
@@ -441,7 +472,7 @@ impl Chat {
     pub fn pause(&mut self) {
         self.cancel_post();
         if let Some(upload) = &self.upload {
-            upload.cancel.cancel();
+            upload.cancel.0.cancel();
         }
         self.stop_reading();
         self.reader.images.pause_loading();
@@ -560,6 +591,7 @@ impl Chat {
     fn open(&mut self, generation: u64, id: &str) -> Vec<Command> {
         if self.switches_to(id) {
             self.finish_word();
+            self.refusal = None;
         }
         let Some(restored) = self.reader.open(id, self.position) else {
             return self.advance_target();
@@ -569,7 +601,7 @@ impl Chat {
         self.stop_reading();
         self.viewer = None;
         self.expanded.clear();
-        self.notice = None;
+        self.dismiss();
         self.reader.images.clear();
         self.position = restored.unwrap_or_default();
         self.scroll = Some(self.saved_scroll());
@@ -591,13 +623,20 @@ impl Chat {
         self.watch_generation
     }
 
-    /// The history read in flight, or zero while there is none. Every read has its own.
-    pub fn history_reading(&self) -> u64 {
+    /// The history read in flight, or zero while there is none.
+    #[cfg(test)]
+    pub(crate) fn history_reading(&self) -> u64 {
         if self.reading.is_some() {
             self.history_request
         } else {
             0
         }
+    }
+
+    /// The post whose receipt is awaited.
+    #[cfg(test)]
+    pub(crate) fn posting(&self) -> Option<Occurrence> {
+        self.post.as_ref().map(|post| post.request)
     }
 
     /// Repeat what failed first: the watch, then history, then the catalog.
@@ -725,42 +764,51 @@ impl Chat {
     }
 
     /// Save an unfinished word in the draft it was typed into, and end what the input method had
-    /// marked there. Call it while that draft is still selected and holds its uploads.
-    fn finish_word(&mut self) {
+    /// marked there. Call it while that draft is still selected and holds its uploads. Returns
+    /// whether the draft has all that was written.
+    fn finish_word(&mut self) -> bool {
         let Some(editor) = &mut self.editor else {
-            return;
+            return true;
         };
         let finished = editor.finish_composition();
         editor.clear_composing_region();
         if finished {
             let (text, selection) = (editor.text.clone(), editor_selection(editor));
-            self.edit(text, selection);
+            return self.edit(text, selection);
         }
+        true
     }
 
-    /// Take the editor's text after it changed, leaving the selection at `after`.
-    pub fn edit(&mut self, text: String, after: Selection) {
+    /// Take the editor's text after it changed, leaving the selection at `after`. Returns whether
+    /// the draft accepted it.
+    pub fn edit(&mut self, text: String, after: Selection) -> bool {
         let before = std::mem::replace(&mut self.selection, after);
         let Some(target) = writable_target(&self.place.session, self.reader.selected.as_ref())
         else {
             self.restore_text(Some(before));
-            return;
+            return false;
         };
         let edited = self.composer.edit_at(target, text.clone(), before, after);
         let kept = self.composer.text(target).unwrap_or_default() == text;
         match edited {
             Ok(removed) => {
-                self.notice = None;
+                self.dismiss();
                 if !kept {
                     self.restore_text(Some(before));
                 }
                 if let Some(id) = removed {
                     self.cancel_upload(id);
                 }
+                true
             }
-            Err(notice) => {
-                self.notice = Some(notice);
+            Err(message) => {
+                self.notice = None;
+                self.refusal = Some(Refusal {
+                    message: Some(message),
+                    shown: Cell::default(),
+                });
                 self.restore_text(Some(before));
+                false
             }
         }
     }
@@ -774,7 +822,7 @@ impl Chat {
         };
         self.composer.request_removal(target, key);
         if let Some((cancel, _)) = self.composer.apply_removals(target, &mut selection) {
-            self.notice = None;
+            self.dismiss();
             self.restore_text(Some(selection));
             if let Some(id) = cancel {
                 self.cancel_upload(id);
@@ -786,13 +834,17 @@ impl Chat {
     pub fn discard(&mut self) {
         if let Some(target) = writable_target(&self.place.session, self.reader.selected.as_ref()) {
             self.composer.discard_unknown(target);
+            self.refusal = None;
             self.restore_text(None);
         }
     }
 
-    /// Send the draft once.
+    /// Send the draft once, with the word still unfinished in its editor.
     pub fn send(&mut self) -> Vec<Command> {
         if !self.can_send() {
+            return Vec::new();
+        }
+        if !self.finish_word() {
             return Vec::new();
         }
         let Some(at) = self.channel_ref() else {
@@ -801,25 +853,60 @@ impl Chat {
         let Some(post) = self.composer.begin(Target::new(&at.session, &at.channel)) else {
             return Vec::new();
         };
-        self.notice = None;
+        self.refusal = None;
+        self.dismiss();
+        let request = Occurrence::fresh();
         let cancel = Cancellation::new();
-        self.post = Some(cancel.clone());
-        vec![Command::Post { at, post, cancel }]
+        self.post = Some(PostAttempt {
+            request,
+            cancel: CancelOnDrop(cancel.clone()),
+        });
+        vec![Command::Post {
+            at,
+            request,
+            post,
+            cancel,
+        }]
     }
 
-    fn cancel_post(&mut self) {
-        if let Some(cancel) = self.post.take() {
-            cancel.cancel();
+    /// Whether a send asked for by input that `began` then was meant for text the draft refused.
+    /// Input of no known time is only held until the text it left is on the screen.
+    pub(crate) fn precedes_refusal(&self, began: Option<Instant>) -> bool {
+        self.refusal.as_ref().is_some_and(|refusal| {
+            (refusal.shown.get()).is_none_or(|shown| began.is_some_and(|began| began <= shown))
+        })
+    }
+
+    /// Why the draft refused its last edit, while no frame has shown that with what the edit left.
+    pub(crate) fn unseen_refusal(&self) -> Option<&str> {
+        (self.refusal.as_ref())
+            .filter(|refusal| refusal.shown.get().is_none())
+            .and_then(|refusal| refusal.message.as_deref())
+    }
+
+    /// A frame has just shown the refusal and what the edit left.
+    pub(crate) fn showed_refusal(&self) {
+        if let Some(refusal) = &self.refusal {
+            refusal.shown.set(Some(Instant::now()));
         }
     }
 
-    /// Take the outcome of the post in flight.
-    pub fn posted(&mut self, outcome: PostOutcome) {
+    fn cancel_post(&self) {
+        // Only the transport knows if cancellation happened before or after dispatch.
+        if let Some(post) = &self.post {
+            post.cancel.0.cancel();
+        }
+    }
+
+    /// Settle the draft only with the receipt of its own submission.
+    pub fn posted(&mut self, request: Occurrence, outcome: PostOutcome) {
+        if self.post.take_if(|post| post.request == request).is_none() {
+            return;
+        }
         let Some(sent) = self.composer.sending() else {
             return;
         };
         let selected = self.target() == Some(sent.target());
-        self.post = None;
         let phase = match outcome {
             // The live watch alone adds new posts to the timeline.
             PostOutcome::Accepted(_) => Phase::Accepted,
@@ -837,7 +924,7 @@ impl Chat {
         let accepted = matches!(phase, Phase::Accepted);
         self.composer.finish(phase);
         if selected && accepted {
-            self.notice = None;
+            self.dismiss();
             self.restore_text(None);
             self.toast = Some("Message sent".into());
         }
@@ -863,7 +950,8 @@ impl Chat {
         }
         if selected {
             self.restore_text(None);
-            self.notice = Some(format!("Not sent: {error}"));
+            self.refusal = None;
+            self.notify(format!("Not sent: {error}"));
         }
     }
 
@@ -909,13 +997,12 @@ impl Chat {
             Ok(Some(file)) => file,
             Ok(None) => return Vec::new(),
             Err(error) => {
-                self.notice = Some(format!("Attachment picker failed: {error}"));
+                self.notify(format!("Attachment picker failed: {error}"));
                 return Vec::new();
             }
         };
         if self.composer.draft_revision() != pick.revision {
-            self.notice =
-                Some("Draft changed while choosing the attachment; choose it again.".into());
+            self.notify("Draft changed while choosing the attachment; choose it again.");
             return Vec::new();
         }
         let name = match file.name() {
@@ -928,20 +1015,22 @@ impl Chat {
             .composer
             .begin_upload(target, name.clone(), pick.caret, &mime)
         {
-            Ok((id, caret)) => {
+            Ok((marker, caret)) => {
+                let request = Occurrence::fresh();
                 let cancel = Cancellation::new();
                 self.upload = Some(Upload {
-                    id,
-                    cancel: cancel.clone(),
+                    request,
+                    marker,
+                    cancel: CancelOnDrop(cancel.clone()),
                 });
-                self.notice = None;
+                self.dismiss();
                 self.restore_text(Some(Selection {
                     anchor: caret,
                     caret,
                 }));
                 self.waiting = Some(Command::Upload {
                     at,
-                    id,
+                    request,
                     file,
                     name,
                     mime,
@@ -950,7 +1039,7 @@ impl Chat {
                 self.start_waiting()
             }
             Err(error) => {
-                self.notice = Some(error);
+                self.notify(error);
                 Vec::new()
             }
         }
@@ -965,22 +1054,24 @@ impl Chat {
         }
     }
 
-    /// Take the outcome of an upload into the draft of `at`.
+    /// Apply an upload receipt only to the marker reserved by that request.
     pub fn uploaded(
         &mut self,
         at: &ChannelRef,
-        id: u64,
+        request: Occurrence,
         result: Result<AttachmentDescriptor, Fault>,
     ) {
-        if self.upload.as_ref().is_some_and(|upload| upload.id == id) {
-            self.upload = None;
-        }
+        let Some(upload) = self.upload.take_if(|upload| upload.request == request) else {
+            return;
+        };
         let failure = result.as_ref().err().cloned();
         let target = Target::new(&at.session, &at.channel);
         let selected = self.target() == Some(target);
-        let completion =
-            self.composer
-                .finish_upload(target, id, result.map_err(|fault| fault.message));
+        let completion = self.composer.finish_upload(
+            target,
+            upload.marker,
+            result.map_err(|fault| fault.message),
+        );
         if matches!(completion, UploadCompletion::Stale) {
             return;
         }
@@ -993,23 +1084,24 @@ impl Chat {
             if fault.kind == FaultKind::Authority {
                 self.authority_lost = true;
             } else if selected {
-                self.notice = Some(format!("Attachment upload failed: {}", fault.message));
+                self.notify(format!("Attachment upload failed: {}", fault.message));
             }
         }
     }
 
-    fn cancel_upload(&mut self, id: u64) {
-        if let Some(upload) = self.upload.take_if(|upload| upload.id == id) {
-            upload.cancel.cancel();
+    fn cancel_upload(&mut self, marker: u64) {
+        if self
+            .upload
+            .take_if(|upload| upload.marker == marker)
+            .is_some()
+        {
             self.waiting = None;
         }
     }
 
     fn cancel_uploads(&mut self) {
         self.waiting = None;
-        if let Some(upload) = self.upload.take() {
-            upload.cancel.cancel();
-        }
+        self.upload = None;
         let selected = writable_target(&self.place.session, self.reader.selected.as_ref());
         if self.composer.cancel_uploading(selected, false).is_some() {
             self.restore_text(None);
@@ -1281,9 +1373,25 @@ impl Chat {
         lost
     }
 
-    /// Show a failure that belongs to no draft or read.
+    /// Show a failure above the composer, after a refusal no frame has shown yet.
     pub fn notify(&mut self, notice: impl Into<String>) {
+        self.end_refusal_message();
         self.notice = Some(notice.into());
+    }
+
+    /// Take away the message above the composer. A refusal stays until a frame has shown it, and
+    /// what came meanwhile follows it.
+    fn dismiss(&mut self) {
+        if !self.end_refusal_message() {
+            self.notice = None;
+        }
+    }
+
+    /// Stop showing the refusal if a frame has shown it. Returns whether that ended its message.
+    fn end_refusal_message(&mut self) -> bool {
+        (self.refusal.as_mut())
+            .filter(|refusal| refusal.shown.get().is_some())
+            .is_some_and(|refusal| refusal.message.take().is_some())
     }
 
     /// Apply a worker result; `generation` names the reads it starts.
@@ -1430,14 +1538,15 @@ impl Chat {
             retire_editor(editor);
         }
         if self.composer.close(&self.place.session, &closed) {
-            self.cancel_post();
+            self.post = None;
         }
+        self.refusal = None;
         self.pick = None;
         self.reading = None;
         self.close_card();
         self.viewer = None;
         self.expanded.clear();
-        self.notice = None;
+        self.dismiss();
         self.reader.images.clear();
         self.restore_text(None);
     }

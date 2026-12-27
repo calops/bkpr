@@ -1,4 +1,4 @@
-//! Desktop host for the Rune experiment: the offline demo, or one explicit live endpoint.
+//! Desktop host for the Bkpr mobile client: the offline demo or a live connection.
 //!
 //! Rune's own flags (`--snap`, `--scene`, `--size`, ...) are handled by Rune; the remaining
 //! arguments are parsed here.
@@ -13,7 +13,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::{path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
-#[command(about = "Bkpr mobile client, Rune presentation experiment")]
+#[command(about = "Bkpr mobile client")]
 struct Args {
     /// JSON with address (DNS name or IP, optional port), username, and optional remote_bkpr_bin.
     /// Listed as a fixed, unsaved host.
@@ -63,7 +63,7 @@ struct Args {
     #[arg(
         long,
         requires = "drive",
-        default_value = "Posted by the Rune experiment"
+        default_value = "Posted by the Bkpr mobile client"
     )]
     post: String,
     /// With --drive: follow the session through a restart, a stop and a changed SSH host key

@@ -93,6 +93,11 @@ impl LoadError {
         }
     }
 
+    /// No room beside the images on screen or open.
+    pub fn memory_full() -> Self {
+        Self::transient("Image memory is full; close another image and try again.")
+    }
+
     /// Classify a transport failure.
     pub fn from_transport(context: &str, error: anyhow::Error) -> Self {
         if error.is::<bkpr_foreground_transport::AuthorityChanged>() {
@@ -312,7 +317,8 @@ pub struct Store<I> {
     total_bytes: usize,
     ready_count: usize,
     visit: i32,
-    dirty: Vec<Key>,
+    /// Images changed since the last [`Store::take_updates`], for a front end that asked for them.
+    updates: Option<Vec<Key>>,
     in_flight: [Option<InFlight>; 2],
     paused: bool,
 }
@@ -328,7 +334,7 @@ impl<I> Default for Store<I> {
             total_bytes: 0,
             ready_count: 0,
             visit: 0,
-            dirty: Vec::new(),
+            updates: None,
             in_flight: [None, None],
             paused: false,
         }
@@ -346,6 +352,14 @@ impl<I> Drop for Store<I> {
 }
 
 impl<I: Clone> Store<I> {
+    /// A store that records changed images until [`Store::take_updates`] takes them. The front
+    /// end must take them regularly; one that reads [`Store::state`] uses the default store.
+    pub fn reporting() -> Self {
+        let mut store = Self::default();
+        store.updates = Some(Vec::new());
+        store
+    }
+
     /// What to show for an image.
     pub fn state(&self, key: &Key) -> ImageState<I> {
         let mut shown = ImageState {
@@ -419,15 +433,20 @@ impl<I: Clone> Store<I> {
     }
 
     fn mark(&mut self, key: &Key) {
-        if !self.dirty.iter().any(|dirty| dirty == key) {
-            self.dirty.push(key.clone());
+        if let Some(updates) = &mut self.updates
+            && !updates.contains(key)
+        {
+            updates.push(key.clone());
         }
     }
 
-    /// Images whose state changed since the last call.
+    /// Images whose state changed since the last call; none unless the store is
+    /// [reporting](Self::reporting).
     pub fn take_updates(&mut self) -> Vec<(Key, ImageState<I>)> {
-        std::mem::take(&mut self.dirty)
+        let updates = self.updates.as_mut().map(std::mem::take);
+        updates
             .into_iter()
+            .flatten()
             .map(|key| {
                 let state = self.state(&key);
                 (key, state)
@@ -555,14 +574,6 @@ impl<I: Clone> Store<I> {
         }
     }
 
-    fn evict_ready(&mut self, keep: &Key) {
-        while self.total_bytes > MAX_CACHE_BYTES || self.ready_count > MAX_CACHE_ENTRIES {
-            if !self.evict_slot(keep, 1) {
-                break;
-            }
-        }
-    }
-
     /// Bytes and number of loaded images that may be evicted.
     pub fn unpinned_ready_totals(&self) -> (usize, usize) {
         let mut bytes = 0usize;
@@ -598,12 +609,12 @@ impl<I: Clone> Store<I> {
         victim
     }
 
-    /// Last use of the image evicted next, comparable between stores.
+    /// When the image evicted next was loaded, comparable between stores.
     pub fn oldest_unpinned_ready_tick(&self) -> Option<u64> {
         self.oldest_unpinned_ready_victim().map(|(tick, _)| tick)
     }
 
-    /// Evict the least recently used image off screen. Returns whether there was one.
+    /// Evict the image off screen that was loaded longest ago. Returns whether there was one.
     pub fn evict_oldest_unpinned_ready(&mut self) -> bool {
         let Some((_, key)) = self.oldest_unpinned_ready_victim() else {
             return false;
@@ -935,7 +946,9 @@ impl<I: Clone> Store<I> {
         self.total_bytes = 0;
         self.ready_count = 0;
         self.in_flight = [None, None];
-        self.dirty.clear();
+        if let Some(updates) = &mut self.updates {
+            updates.clear();
+        }
         self.visit = self.visit.wrapping_add(1);
         changed
     }
@@ -1007,38 +1020,27 @@ impl<I: Clone> Store<I> {
         if !matches {
             return (false, Vec::new());
         }
+        let outcome = match outcome {
+            Ok(Some(raster)) if !make_room(|visit| visit(self), raster.bytes) => {
+                Err(LoadError::memory_full())
+            }
+            outcome => outcome,
+        };
         match outcome {
             Ok(Some(Raster {
                 image,
                 bytes,
                 aspect,
             })) => {
-                let (unpinned_bytes, unpinned_entries) = self.unpinned_ready_totals();
-                let pinned_bytes = self.total_bytes.saturating_sub(unpinned_bytes);
-                let pinned_entries = self.ready_count.saturating_sub(unpinned_entries);
-                let fits = pinned_bytes.saturating_add(bytes) <= MAX_CACHE_BYTES
-                    && pinned_entries.saturating_add(1) <= MAX_CACHE_ENTRIES;
+                if aspect > 0.0 {
+                    self.aspects.insert(key.clone(), aspect);
+                }
+                self.total_bytes = self.total_bytes.saturating_add(bytes);
+                self.ready_count += 1;
                 let tick = self.next_tick();
-                if !fits {
-                    if let Some(slot) = self.slots.get_mut(key) {
-                        slot.last_used = tick;
-                        slot.state = State::Failed {
-                            status: "Image memory is full; close another image and try again."
-                                .into(),
-                            permanent: false,
-                        };
-                    }
-                } else {
-                    if aspect > 0.0 {
-                        self.aspects.insert(key.clone(), aspect);
-                    }
-                    self.total_bytes = self.total_bytes.saturating_add(bytes);
-                    self.ready_count += 1;
-                    if let Some(slot) = self.slots.get_mut(key) {
-                        slot.last_used = tick;
-                        slot.state = State::Ready { image, bytes };
-                    }
-                    self.evict_ready(key);
+                if let Some(slot) = self.slots.get_mut(key) {
+                    slot.last_used = tick;
+                    slot.state = State::Ready { image, bytes };
                 }
                 self.mark(key);
             }
@@ -1066,6 +1068,67 @@ impl<I: Clone> Store<I> {
         self.enforce_slot_bound(key);
         (true, self.pump())
     }
+}
+
+/// Bytes and number of images that `totals` counts in all stores.
+fn combined<I>(
+    each_store: &mut impl FnMut(&mut dyn FnMut(&mut Store<I>)),
+    totals: fn(&Store<I>) -> (usize, usize),
+) -> (usize, usize) {
+    let mut sum = (0usize, 0usize);
+    each_store(&mut |store| {
+        let (bytes, count) = totals(store);
+        sum = (sum.0.saturating_add(bytes), sum.1.saturating_add(count));
+    });
+    sum
+}
+
+/// Make room for an image of `incoming` bytes within the budget every chat visit shares.
+///
+/// `each_store` calls its argument on every store the front end keeps, the one about to take the
+/// image included. Evicts the images off screen that were loaded longest ago, whichever store
+/// holds them.
+///
+/// Returns false, evicting nothing, when the image does not fit beside those on screen or open:
+/// finish its load with [`LoadError::memory_full`]. Check [`Store::is_live_attempt`] first, so an
+/// obsolete load evicts nothing.
+pub fn make_room<I: Clone>(
+    mut each_store: impl FnMut(&mut dyn FnMut(&mut Store<I>)),
+    incoming: usize,
+) -> bool {
+    let fits = |(bytes, count): (usize, usize)| {
+        bytes.saturating_add(incoming) <= MAX_CACHE_BYTES && count < MAX_CACHE_ENTRIES
+    };
+    let all = combined(&mut each_store, Store::totals);
+    if fits(all) {
+        return true;
+    }
+    let unpinned = combined(&mut each_store, Store::unpinned_ready_totals);
+    if !fits((
+        all.0.saturating_sub(unpinned.0),
+        all.1.saturating_sub(unpinned.1),
+    )) {
+        return false;
+    }
+    while !fits(combined(&mut each_store, Store::totals)) {
+        // Ticks are unique across stores, so the oldest one names a single image.
+        let mut oldest: Option<u64> = None;
+        each_store(&mut |store| {
+            oldest = oldest
+                .into_iter()
+                .chain(store.oldest_unpinned_ready_tick())
+                .min();
+        });
+        if oldest.is_none() {
+            return false;
+        }
+        each_store(&mut |store| {
+            if store.oldest_unpinned_ready_tick() == oldest {
+                store.evict_oldest_unpinned_ready();
+            }
+        });
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1467,5 +1530,125 @@ mod tests {
             store.set_visible(&key, 0, false, visit);
         }
         assert!(store.slots.len() <= MAX_CACHE_ENTRIES);
+    }
+
+    /// Load an image as a visit shows it, within the budget it shares with `parked`.
+    fn show(active: &mut Store<()>, parked: &mut [Store<()>], id: &str, bytes: usize) -> Key {
+        let key = Key::full(id, "image");
+        let request = active.set_visible(&key, 0, true, active.visit).remove(0);
+        let room = make_room(
+            |visit| {
+                parked.iter_mut().for_each(&mut *visit);
+                visit(active);
+            },
+            bytes,
+        );
+        let outcome = if room {
+            Ok(Some(raster(1, 1, bytes)))
+        } else {
+            Err(LoadError::memory_full())
+        };
+        active.finish(&key, request.attempt, outcome);
+        key
+    }
+
+    #[test]
+    fn visits_share_one_byte_budget_and_evict_the_oldest_image_off_screen() {
+        const UNIT: usize = MAX_CACHE_BYTES / 8;
+        // The oldest image is in the second store, the next one in the first.
+        let mut parked = [Store::default(), Store::default()];
+        let second = show(&mut parked[1], &mut [], "second", UNIT);
+        let first = show(&mut parked[0], &mut [], "first", 2 * UNIT);
+        let last = show(&mut parked[1], &mut [], "last", UNIT);
+        for store in &mut parked {
+            store.retain();
+        }
+
+        let mut active = Store::default();
+        let shown = show(&mut active, &mut parked, "shown", 5 * UNIT);
+        assert!(!parked[1].state(&second).available());
+        assert!(parked[0].state(&first).available());
+        assert!(parked[1].state(&last).available());
+
+        // The next oldest image makes room, in the other store.
+        let added = show(&mut active, &mut parked, "added", 2 * UNIT);
+        assert!(!parked[0].state(&first).available());
+        assert!(parked[1].state(&last).available());
+        assert!(active.state(&shown).available());
+
+        // An image that cannot fit beside the shown ones is refused, and costs no other visit.
+        let refused = show(&mut active, &mut parked, "refused", 2 * UNIT);
+        assert!(active.state(&refused).failed);
+        assert!(parked[1].state(&last).available());
+        assert!(active.state(&shown).available());
+        assert!(active.state(&added).available());
+    }
+
+    #[test]
+    fn an_image_open_in_another_visit_counts_against_the_shared_budget() {
+        const UNIT: usize = MAX_CACHE_BYTES / 8;
+        let mut others = [Store::default()];
+        let hidden = show(&mut others[0], &mut [], "hidden", UNIT);
+        let visit = others[0].visit;
+        others[0].set_visible(&hidden, 0, false, visit);
+        let open = show(&mut others[0], &mut [], "open", 5 * UNIT);
+
+        // It would fit in its own store, and still nothing is evicted for it.
+        let mut active = Store::default();
+        let refused = show(&mut active, &mut others, "refused", 4 * UNIT);
+        let state = active.state(&refused);
+        assert!(state.failed && !state.available());
+        assert!(others[0].state(&open).available());
+        assert!(others[0].state(&hidden).available());
+    }
+
+    #[test]
+    fn visits_share_one_image_count() {
+        let mut parked = [Store::default()];
+        let kept: Vec<Key> = (0..MAX_CACHE_ENTRIES)
+            .map(|index| show(&mut parked[0], &mut [], &index.to_string(), 4))
+            .collect();
+        parked[0].retain();
+
+        let mut active = Store::default();
+        let shown = show(&mut active, &mut parked, "shown", 4);
+        assert!(active.state(&shown).available());
+        assert!(!parked[0].state(&kept[0]).available());
+        assert!(parked[0].state(&kept[1]).available());
+        assert_eq!(parked[0].totals().1 + active.totals().1, MAX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn a_store_without_a_consumer_records_no_updates_however_many_images_pass() {
+        let mut store = Store::default();
+        for index in 0..4 * MAX_CACHE_ENTRIES {
+            let post = index.to_string();
+            show(&mut store, &mut [], &post, 4);
+            store.retain_posts(&HashSet::from([post]));
+        }
+        assert!(store.take_updates().is_empty());
+        assert!(store.slots.len() <= MAX_CACHE_ENTRIES);
+        assert!(store.aspects.len() <= MAX_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn a_reporting_store_hands_over_each_change_once() {
+        let mut other = [Store::reporting()];
+        let evicted = show(&mut other[0], &mut [], "evicted", MAX_CACHE_BYTES);
+        let updates = other[0].take_updates();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].0 == evicted && updates[0].1.available());
+        assert!(other[0].take_updates().is_empty());
+        other[0].retain();
+
+        // Making room for another store's image reports what it cost this one.
+        show(&mut Store::default(), &mut other, "shown", 4);
+        let updates = other[0].take_updates();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].0 == evicted && !updates[0].1.available());
+
+        other[0].clear();
+        let again = show(&mut other[0], &mut [], "again", 4);
+        assert!(other[0].take_updates().iter().any(|(key, _)| *key == again));
     }
 }

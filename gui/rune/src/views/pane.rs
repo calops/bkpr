@@ -9,11 +9,24 @@ use crate::model::{InputState, Occurrence, PaneView, SubmitFate};
 use crate::terminal::Theme;
 use crate::theme::{self, Palette, ansi16};
 use crate::ui::{
-    BLOCK_ROUNDING, Blur, ComposerText, back_button, composer_action, composer_bubble,
-    composer_editor, mono, pill, sans,
+    BLOCK_ROUNDING, Blur, COMPOSER_RIM, ComposerText, PILL_HEIGHT, back_button, body,
+    composer_action, composer_bubble, composer_editor, mono, pill, sans,
 };
+use crate::views::Insets;
 use bkpr_foreground_transport::{PaneInput, Size};
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row, text};
+
+/// Height of the page's header.
+const HEADER: f32 = 60.0;
+/// Distances from the well to the header and to what is below it.
+const WELL_MARGINS: (f32, f32) = (3.0, 7.0);
+/// The hairline under the terminal, which stays when there is no room for a row of it.
+const WELL_EDGE: f32 = 1.0;
+/// Height of a warning about input.
+const INPUT_STATUS: f32 = 40.0;
+/// Padding around the composer, and its distance from a kept line.
+const COMPOSER_PADDING: f32 = 12.0;
+const KEPT_GAP: f32 = 6.0;
 
 /// Rim and padding between the well's edge and the terminal grid.
 const WELL_PADDING: f32 = 5.0;
@@ -457,7 +470,7 @@ fn paper(content: El, cell: CellMetrics, p: &Palette) -> El {
 }
 
 /// The terminal page.
-pub fn pane(s: &AppState, p: &Palette, cell: CellMetrics) -> El {
+pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El {
     let Some(pane) = &s.model.pane else {
         return col();
     };
@@ -469,7 +482,7 @@ pub fn pane(s: &AppState, p: &Palette, cell: CellMetrics) -> El {
     let header = row()
         .key("terminal-header")
         .w_full()
-        .h(60.0)
+        .h(HEADER)
         .px(theme::BACK_INSET)
         .pt(8.0)
         .gap(8.0)
@@ -499,7 +512,7 @@ pub fn pane(s: &AppState, p: &Palette, cell: CellMetrics) -> El {
                     .key("pane-message")
                     .font(sans(15.0, 400.0))
                     .color(p.ink)
-                    .wrap()
+                    .wrap_anywhere()
                     .align(rune::Align::Center),
             );
             if pane.paused {
@@ -526,10 +539,10 @@ pub fn pane(s: &AppState, p: &Palette, cell: CellMetrics) -> El {
         .grow(1.0)
         .min_h(0.0)
         .mx(6.0)
-        .mt(3.0)
-        .mb(7.0)
+        .mt(WELL_MARGINS.0)
+        .mb(WELL_MARGINS.1)
         // The edge shows as a hairline under the paper.
-        .pb(1.0)
+        .pb(WELL_EDGE)
         .radius(theme::CARD_RADIUS)
         .fill(p.ink.alpha(if p.dark { 0.13 } else { 0.30 }))
         // Painted after the composer below it (they never overlap), so nothing drawn between
@@ -547,24 +560,26 @@ pub fn pane(s: &AppState, p: &Palette, cell: CellMetrics) -> El {
         })
         .child(paper(well_content, cell, p));
     let mut page = col().w_full().h_full().child(header).child(well);
+    // What is left for the composer once the terminal has given up its rows.
+    let mut room = insets.height - HEADER - WELL_MARGINS.0 - WELL_EDGE - WELL_MARGINS.1;
     if let Some(notice) = pane.message()
         && presented
     {
+        room -= INPUT_STATUS;
         page = page.child(
             row()
                 .key("input-status")
                 .paint_order(1)
                 .w_full()
-                .h(40.0)
+                .h(INPUT_STATUS)
                 .px(12.0)
                 .center_y()
                 .child(
-                    text(notice.to_owned())
+                    body(notice, 13.0, p.secondary)
                         .key("pane-status")
                         .role("status")
-                        .font(sans(13.0, 400.0))
-                        .color(p.secondary)
-                        .truncate()
+                        .max_lines(2)
+                        .grow(1.0)
                         .min_w(0.0),
                 ),
         );
@@ -648,16 +663,20 @@ pub fn pane(s: &AppState, p: &Palette, cell: CellMetrics) -> El {
                     ),
             )
         });
+        room -= 2.0 * COMPOSER_PADDING + COMPOSER_RIM;
+        if kept.is_some() {
+            room -= PILL_HEIGHT + KEPT_GAP;
+        }
         page = page.child(
             // Keyed by the line, so no focus or input method of one pane reaches another's.
             col()
                 .key(format!("composer-{id}"))
                 .w_full()
-                .padding(12.0)
-                .gap(6.0)
+                .padding(COMPOSER_PADDING)
+                .gap(KEPT_GAP)
                 .items_end()
                 .children(kept)
-                .child(composer_bubble(editor, vec![send], Vec::new(), p)),
+                .child(composer_bubble(editor, room, vec![send], Vec::new(), p)),
         );
     }
     page

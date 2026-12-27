@@ -4,7 +4,7 @@
 //! hosts and foreground state, sends their jobs to the backend and turns a verified alert into
 //! a session visit.
 
-use crate::model::{Command, Conn, Model, Page, Visit};
+use crate::model::{Command, Model, Page, Visit};
 use bkpr_foreground_transport::NotificationDestination;
 use bkpr_mobile_core::chat_reader::ChatTarget;
 use bkpr_mobile_core::push::{
@@ -348,7 +348,7 @@ impl Model {
                 endpoint,
             });
         }
-        self.reconcile_approvals();
+        self.refresh_approvals(&host);
         self.push.notice.clear();
         let workspace = destination.workspace_id().map(str::to_owned);
         let exists = workspace.as_ref().is_none_or(|id| {
@@ -397,8 +397,6 @@ impl Model {
                 if !std::mem::take(&mut remote.visiting) || remote.enabled {
                     return None;
                 }
-                remote.conn = Conn::Off;
-                remote.sessions = None;
                 Some(remote.id().to_owned())
             })
             .collect();
@@ -416,7 +414,7 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Event, Fault, FaultKind};
+    use crate::model::{Conn, Event, Fault, FaultKind};
     use crate::{demo, fixtures};
     use bkpr_foreground_transport::{ChannelId, Endpoint, UserIdentity};
     use bkpr_protocol::channels::MessageId;
@@ -488,6 +486,31 @@ mod tests {
             model.visit().and_then(|visit| visit.status.as_deref()),
             Some(TAP_WORKSPACE_UNAVAILABLE)
         );
+    }
+
+    #[test]
+    fn an_alert_watches_the_usage_of_the_runtime_it_verified() {
+        for (instance, kept) in [("instance-1", true), ("instance-2", false)] {
+            let (mut model, mut visit) = alert("workspace-rune");
+            visit.destination = NotificationDestination::Workspace { workspace_id: None };
+            let mut shown = Visit::new(demo::HOST, visit.sessions[0].clone());
+            shown.show_catalog(fixtures::catalog());
+            model.show_visit(shown);
+            model.start_usage();
+            model.receive_usage(fixtures::usage(crate::chat::now_ms()));
+            model.go_home();
+            model.take_commands();
+            visit.panes.session.session_instance_id = instance.into();
+            let verified = visit.panes.session.clone();
+            model.open_alert(visit);
+            let watched = (model.take_commands().into_iter()).find_map(|command| match command {
+                Command::WatchUsage { session, .. } => Some(session),
+                _ => None,
+            });
+            assert_eq!(watched, Some(verified));
+            let usage = &model.visit().expect("visit").usage;
+            assert_eq!(usage.projection.is_some(), kept);
+        }
     }
 
     #[test]

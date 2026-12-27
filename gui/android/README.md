@@ -278,7 +278,7 @@ After building the native pair and Linux foreground client, the private real-SSH
 ```sh
 nix develop .#mobile -c bash -eu -c '
   unshare --map-current-user --keep-caps --mount --propagation private \
-    --net --pid --fork --kill-child=TERM --mount-proc -- \
+    --net --pid --fork --kill-child=KILL --mount-proc -- \
     python3 -I -B gui/transport-smoke/prompts.py \
       --pair "$PWD/target/debug" \
       --client "$PWD/gui/target/debug/bkpr-foreground-pane" \

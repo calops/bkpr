@@ -4,14 +4,16 @@
 //! interaction feedback, so screens compose the same glass surfaces, pills and cards the Slint
 //! app uses. Accessibility keys and labels stay stable for the smoke drivers.
 
+use crate::app::AppState;
 use crate::fonts::block_line;
 use crate::icons;
 use crate::motion;
 use crate::theme::{self, Palette};
 use crate::views::Insets;
 use rune::{
-    Autocapitalize, Color, Cycle, El, Icon, IntoPressHandler, Live, LiveRegion, Pixels, ScrollPos,
-    ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, col, icon, row, text, text_input,
+    Autocapitalize, Color, Cycle, El, ElementInfo, Icon, IntoPressHandler, Live, LiveRegion,
+    Pixels, ScrollPos, ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, col, icon, row,
+    text, text_input,
 };
 
 pub use crate::fonts::{mono, sans};
@@ -39,14 +41,15 @@ pub fn section_title(label: impl Into<String>, p: &Palette) -> El {
 /// Mean room, in points, that Slint's rounding of a text block up to whole points leaves below it.
 pub const BLOCK_ROUNDING: f32 = 0.5;
 
-/// Wrapping body copy in `color`. The number of lines is not known before layout, so the block
-/// takes the mean rounding: within half a point of Slint's, without drifting down a page.
+/// Wrapping body copy in `color`, breaking a word longer than its line. The number of lines is not
+/// known before layout, so the block takes the mean rounding: within half a point of Slint's,
+/// without drifting down a page.
 pub fn body(label: impl Into<String>, size: f32, color: Color) -> El {
     text(label.into())
         .font(sans(size, 400.0))
         .color(color)
         .pb(BLOCK_ROUNDING)
-        .wrap()
+        .wrap_anywhere()
 }
 
 /// Where a glass surface's backdrop blur comes from.
@@ -66,20 +69,49 @@ pub fn glass(height: f32, p: &Palette, blur: Blur) -> El {
 
 /// [`glass`] tinted with `tint` instead of the canvas (Slint `GlassSurface.tint`).
 pub fn glass_tinted(height: f32, tint: Color, p: &Palette, blur: Blur) -> El {
-    material(row().h(height), height / 2.0, tint, p, blur)
+    material(row().h(height), height / 2.0, tint, p, blur, Taps::Stop)
+}
+
+/// [`glass`] for a surface that is itself a control. The caller gives it the press handler, which
+/// takes every tap on it.
+pub fn glass_control(height: f32, p: &Palette, blur: Blur) -> El {
+    material(
+        row().h(height),
+        height / 2.0,
+        p.canvas,
+        p,
+        blur,
+        Taps::Control,
+    )
 }
 
 /// A glass surface as tall as its content (Slint `GlassSurface` around text).
 pub fn glass_capsule(p: &Palette) -> El {
-    material(row(), theme::CAPSULE_RADIUS, p.canvas, p, Blur::Own)
+    material(
+        row(),
+        theme::CAPSULE_RADIUS,
+        p.canvas,
+        p,
+        Blur::Own,
+        Taps::Stop,
+    )
+}
+
+/// What a tap on the bare face of a glass surface does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taps {
+    /// Nothing, and what the surface covers never gets it (Slint `GlassSurface.tap-barrier`).
+    Stop,
+    /// It presses the surface, which is a control.
+    Control,
 }
 
 /// The glass material on `element`, rounded to `radius`: a backdrop blur (its own, or a plate's)
 /// under a drop shadow, then a face with a translucent `tint` and a hairline rim. When the user
 /// turned glass off, the face is opaque and keeps its shadow, with no blur pass. Every glass
 /// surface goes through here so the preference reaches all of them. Content goes in as further
-/// children, over the face.
-fn material(element: El, radius: f32, tint: Color, p: &Palette, blur: Blur) -> El {
+/// children, over the face, and gets its own taps whatever `taps` says.
+fn material(element: El, radius: f32, tint: Color, p: &Palette, blur: Blur, taps: Taps) -> El {
     let mut element = element.radius(radius);
     if let (Blur::Own, Some(backdrop)) = (blur, p.backdrop()) {
         element = element.backdrop_blur(backdrop);
@@ -92,7 +124,15 @@ fn material(element: El, radius: f32, tint: Color, p: &Palette, blur: Blur) -> E
             .a11y_hidden()
     };
     // On an unfilled box of its own the shadow also shades the inside, over the blur.
-    let shadow = cover("glass-shadow").box_shadow(p.glass_shadow());
+    let mut shadow = cover("glass-shadow").box_shadow(p.glass_shadow());
+    if taps == Taps::Stop {
+        // On a child hidden from accessibility, so no screen reader finds a button there. A drag
+        // still scrolls what is behind, and a field keeps the focus and its keyboard.
+        shadow = shadow
+            .on_background_press(|_: &mut AppState| {})
+            .preserve_focus_on_press(true)
+            .wheel_passes_below();
+    }
     element.child(shadow).child(
         cover("glass-face")
             .fill(p.glass_face(tint))
@@ -209,7 +249,7 @@ pub fn glass_button<M>(
     p: &Palette,
     action: impl IntoPressHandler<M>,
 ) -> El {
-    let mut button = glass(theme::GLASS_HEIGHT, p, Blur::Own)
+    let mut button = glass_control(theme::GLASS_HEIGHT, p, Blur::Own)
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
@@ -237,7 +277,7 @@ pub fn back_button<M>(
     blur: Blur,
     action: impl IntoPressHandler<M>,
 ) -> El {
-    let button = glass(theme::BACK_SIZE, p, blur)
+    let button = glass_control(theme::BACK_SIZE, p, blur)
         .key("back")
         .role("button")
         .label(label.to_owned())
@@ -308,7 +348,11 @@ fn pill_with<M>(
                 .truncate(),
         );
     action_surface(
-        row().h(44.0).radius(22.0).center_y().child(face),
+        row()
+            .h(PILL_HEIGHT)
+            .radius(PILL_HEIGHT / 2.0)
+            .center_y()
+            .child(face),
         key,
         caption,
         enabled,
@@ -316,6 +360,9 @@ fn pill_with<M>(
         action,
     )
 }
+
+/// Height of a [`pill`]'s target.
+pub const PILL_HEIGHT: f32 = 44.0;
 
 /// An icon-only pill (Slint `PillButton` without a caption): a 28-point disc in a 36-point target.
 pub fn icon_pill<M>(
@@ -930,6 +977,13 @@ pub fn modal<S: 'static>(
     }
 }
 
+/// Whether a drawn element is at rest with about a line's height of it in view.
+pub(crate) fn in_view(e: &ElementInfo) -> bool {
+    const LINE: f32 = 13.0;
+    let ([_, _, _, height], [_, _, wide, tall]) = (e.rect, e.visible);
+    !(e.exiting || e.moving || e.scrolling) && wide > 0.0 && tall > 0.0 && tall >= height.min(LINE)
+}
+
 /// Status text assistive technology announces when it changes.
 pub fn announced(element: El) -> El {
     element.live_region(LiveRegion::Polite)
@@ -998,34 +1052,31 @@ pub fn composer_action<M>(
 }
 
 /// The glass composer bubble (Slint `Composer`): optional draft chips above, then the editor
-/// with its trailing actions on one blurred surface.
-pub fn composer_bubble(editor: El, actions: Vec<El>, chips: Vec<El>, p: &Palette) -> El {
+/// with its trailing actions on one blurred surface. `room` is the height left for the editor.
+pub fn composer_bubble(editor: El, room: f32, actions: Vec<El>, chips: Vec<El>, p: &Palette) -> El {
     // Keyed so a status line inserted above it never remounts the editor and drops its focus
     // (and the soft keyboard) mid-conversation.
     col()
         .key("composer")
         .w_full()
-        .gap(6.0)
-        .children(composer_chips(chips))
-        .child(composer_face(
-            editor,
-            COMPOSER_TEXT_MAX,
-            actions,
-            p,
-            Blur::Own,
-        ))
+        .gap(CHIPS_GAP)
+        .children(composer_chips(chips, f32::INFINITY).map(|(chips, _)| chips))
+        .child(composer_face(editor, room, actions, p, Blur::Own))
 }
 
-/// The composer's draft chips, right-aligned in one column that scrolls past three, or nothing
-/// without chips.
-pub fn composer_chips(chips: Vec<El>) -> Option<El> {
+/// The composer's draft chips and their height, right-aligned in one column, or nothing without
+/// chips. It scrolls past three rows, or past the fewer that leave a composer in `room` points.
+pub fn composer_chips(chips: Vec<El>, room: f32) -> Option<(El, f32)> {
     const STRIDE: f32 = CHIP_HEIGHT + 2.0;
     (!chips.is_empty()).then(|| {
-        col()
+        let most = chips.len().min(3) as f32;
+        let rows = ((room - COMPOSER_HEIGHT - CHIPS_GAP) / STRIDE).floor();
+        let height = rows.clamp(1.0, most) * STRIDE;
+        let chips = col()
             .role("region")
             .label("Draft attachments")
             .w_full()
-            .max_h(3.0 * STRIDE)
+            .max_h(height)
             .scroll(ScrollSpec::default())
             .child(
                 col()
@@ -1034,14 +1085,19 @@ pub fn composer_chips(chips: Vec<El>) -> Option<El> {
                     .gap(STRIDE - CHIP_HEIGHT)
                     .items_end()
                     .children(chips),
-            )
+            );
+        (chips, height)
     })
 }
 
 /// Height of a draft chip.
 const CHIP_HEIGHT: f32 = 26.0;
+/// Distance from the draft chips to the composer.
+pub const CHIPS_GAP: f32 = 6.0;
 /// Height of a composer holding one line.
 pub const COMPOSER_HEIGHT: f32 = 56.0;
+/// What a composer adds to the height of its editor.
+pub const COMPOSER_RIM: f32 = COMPOSER_HEIGHT - COMPOSER_ACTION;
 
 /// Height of a composer action, and of its editor holding one line.
 const COMPOSER_ACTION: f32 = 44.0;
@@ -1060,11 +1116,12 @@ pub fn composer_face(editor: El, room: f32, actions: Vec<El>, p: &Palette, blur:
         p.canvas,
         p,
         blur,
+        Taps::Stop,
     )
     .focus_within_ring(1.0, 0.0, p.glass_focus_rim(0.65))
     .pl(20.0)
     .pr(6.0)
-    .py(6.0)
+    .py(COMPOSER_RIM / 2.0)
     .gap(4.0)
     .items_end()
     .child(composer_text(editor, room, p).grow(1.0).min_w(0.0))
@@ -1076,7 +1133,7 @@ pub fn composer_face(editor: El, room: f32, actions: Vec<El>, p: &Palette, blur:
 pub enum ComposerText {
     /// Prose, with the keyboard's capitalization and corrections, over several lines.
     Message,
-    /// One literal line for a terminal.
+    /// One literal line for a terminal, wrapped over several rows and never holding a break.
     Literal,
 }
 
@@ -1103,10 +1160,15 @@ pub fn composer_editor<S: 'static>(
         .on_edit(lens);
     match kind {
         ComposerText::Message => editor
+            .wrap_anywhere()
             .autocapitalize(Autocapitalize::Sentences)
             .autocorrect(true),
         ComposerText::Literal => editor
             .single_line()
+            // A single line shrinks to its viewport, which then has nothing to scroll.
+            .shrink_by(0.0)
+            .wrap()
+            .wrap_anywhere()
             .autocapitalize(Autocapitalize::None)
             .autocorrect(false),
     }
@@ -1205,4 +1267,24 @@ pub fn draft_chip<M>(
         .child(cross),
         motion::rise(6.0),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As in Slint: one row at least, and never more than leave room for a one-line composer.
+    #[test]
+    fn draft_chips_take_only_the_rows_there_is_room_for() {
+        let height = |files: usize, room: f32| {
+            let chips = (0..files).map(|_| row()).collect();
+            composer_chips(chips, room).map(|(_, height)| height)
+        };
+        assert_eq!(height(0, 500.0), None);
+        assert_eq!(height(1, 500.0), Some(28.0));
+        assert_eq!(height(7, 500.0), Some(84.0));
+        assert_eq!(height(7, 56.0 + 6.0 + 56.0), Some(56.0));
+        assert_eq!(height(7, 100.0), Some(28.0));
+        assert_eq!(height(7, 0.0), Some(28.0));
+    }
 }

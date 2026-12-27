@@ -19,7 +19,7 @@ mod push;
 mod reason;
 #[cfg(feature = "foreground")]
 pub use {
-    device_key::{DeviceKey, DeviceKeys},
+    device_key::{DeviceKey, DeviceKeys, UnconfirmedKeyAbsence},
     files::{FileEvent, Files, PickedFile},
     push::Push,
 };

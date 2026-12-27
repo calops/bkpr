@@ -161,7 +161,7 @@ pub fn catalog_status(message: impl Into<String>, p: &Palette) -> El {
                     .color(p.ink)
                     .grow(1.0)
                     .min_w(0.0)
-                    .wrap(),
+                    .wrap_anywhere(),
             ),
     )
 }
@@ -169,7 +169,7 @@ pub fn catalog_status(message: impl Into<String>, p: &Palette) -> El {
 /// The production chat toast: an ink capsule with a dismiss cross, above the bottom inset. It
 /// rises 8 points and fades in, and leaves the same way (Slint `toast-progress`).
 pub fn toast(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
-    let message = s.model.toast.as_ref()?;
+    let (occurrence, message) = s.model.toast()?;
     let bottom = insets.bottom
         + if s.model.page == crate::model::Page::Chat {
             96.0
@@ -179,7 +179,7 @@ pub fn toast(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
     let capsule = row()
         .key("toast-capsule")
         .role("status")
-        .label(message.clone())
+        .label(message)
         .w_full()
         .max_w(280.0)
         .h(40.0)
@@ -194,7 +194,7 @@ pub fn toast(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
         .pr(8.0)
         .center_y()
         .child(
-            text(message.clone())
+            text(message)
                 .font(sans(13.0, 600.0))
                 .color(p.canvas)
                 .truncate()
@@ -211,7 +211,7 @@ pub fn toast(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
                 .size(32.0, 32.0)
                 .radius(16.0)
                 .center()
-                .on_press(|s: &mut AppState| s.model.toast = None)
+                .on_press(move |s: &mut AppState| s.model.dismiss_toast(occurrence))
                 .child(
                     text("×")
                         .font(sans(18.0, 400.0))
@@ -220,7 +220,7 @@ pub fn toast(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
         );
     Some(motion::feedback(
         row()
-            .key("toast")
+            .key(format!("toast-{occurrence}"))
             .pin(Some(12.0), None, Some(12.0), Some(bottom))
             .justify_center()
             .child(capsule),
