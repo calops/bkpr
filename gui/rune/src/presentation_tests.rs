@@ -4362,12 +4362,20 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
                 else {
                     continue;
                 };
-                let middle = at.rect[1] + at.rect[3] / 2.0;
+                // Profile's fixed heading can leave its form less room than a field needs.
+                let [start, end] = span(&stepper, scroller);
+                let (start, end) = (start.max(STATUS_BAR), end.min(STATUS_BAR + room));
+                let [_, y, _, height] = at.rect;
+                let middle = y + height / 2.0;
+                let clear = if end - start >= height {
+                    middle - HALF_LINE >= start && middle + HALF_LINE <= end
+                } else {
+                    y < end && y + height > start
+                };
                 assert!(
-                    middle - HALF_LINE >= STATUS_BAR && middle + HALF_LINE <= STATUS_BAR + room,
-                    "{name}, {room} points: {:?} at {:?}",
-                    at.key,
-                    at.rect
+                    clear,
+                    "{name}, {room} points: {:?} at {:?}, not in {start} to {end}",
+                    at.key, at.rect
                 );
                 inside += 1;
             }
@@ -4391,7 +4399,7 @@ fn scroller_page(name: &str) -> &'static str {
 }
 
 #[test]
-fn system_bars_leave_controls_and_resting_content_in_place() {
+fn system_bars_leave_fixed_controls_in_place() {
     // As far from the bars as from the window's edges without them.
     let controls = [
         ("home", "manage-sessions", false),
@@ -4413,6 +4421,43 @@ fn system_bars_leave_controls_and_resting_content_in_place() {
             (after - before - moved).abs() < 0.51,
             "{name}: {key} from {before} to {after}"
         );
+    }
+}
+
+/// At either end of its travel, a page's first and last text are whole and clear of the bars.
+#[test]
+fn the_first_and_last_rows_rest_clear_of_the_system_bars() {
+    for (name, scroller, _) in PAGE_SCROLLS {
+        let mut stepper = framed_scene(name, true);
+        let part = format!("/{scroller}/");
+        let end = scroll_max(&stepper, scroller) as f32;
+        for (last, y) in [(false, 0.0), (true, end)] {
+            stepper.update(move |_: &mut AppState, tx: &mut Tx| {
+                tx.scroll_to_instant(scroller, 0.0, y);
+            });
+            stepper.step_frames(30).expect("scrolled");
+            let elements = elements(&stepper);
+            let rows = (elements.iter())
+                .filter(|e| !e.exiting && e.path.contains(&part) && e.rect[3] > 0.0)
+                .filter(|e| e.text.as_ref().is_some_and(|text| !text.trim().is_empty()));
+            let bottom = |e: &&ElementInfo| e.rect[1] + e.rect[3];
+            let row = if last {
+                rows.max_by(|a, b| bottom(a).total_cmp(&bottom(b)))
+            } else {
+                rows.min_by(|a, b| a.rect[1].total_cmp(&b.rect[1]))
+            };
+            let row = row.unwrap_or_else(|| panic!("{name}: no text"));
+            let there = format!("{name}, last {last}: {:?} at {:?}", row.text, row.rect);
+            assert!(
+                (row.visible[3] - row.rect[3]).abs() < 0.51,
+                "{there}: cut off"
+            );
+            assert!(row.rect[1] >= STATUS_BAR, "{there}: under the status bar");
+            assert!(
+                bottom(&row) <= PHONE.1 - NAVIGATION_BAR,
+                "{there}: under navigation"
+            );
+        }
     }
 }
 

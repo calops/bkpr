@@ -27,7 +27,10 @@ Notifications, clipboard consent and downloads use the shared Android host code 
 
 Deliberate:
 
-- What a page scrolls passes under the status and navigation bars and fades into the page's colour there. Slint cuts it off at the bars. Buttons, the composer and content scrolled to either end stay clear of them.
+- What a page scrolls passes under the status bar and a navigation bar at the bottom, and fades into the page's colour there. Slint cuts it off at the bars. Buttons, the composer and content scrolled to either end stay clear of them.
+  - Beside a navigation bar on the left or right, as in landscape with three buttons, the page keeps to the room next to it.
+  - The remote profile's heading stays below the status bar, and its form scrolls under the heading's edge instead.
+  - With less than 160 points between the bars, or above the keyboard, the page ends at the bars, so that the focused field is never under one.
 - The device key wraps, and text uses real monospace and italic faces.
 - The chat and pane headers show the session name before the workspace.
 - Status pills wrap instead of running off the screen.
