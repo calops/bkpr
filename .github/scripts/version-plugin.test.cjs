@@ -5,10 +5,13 @@ const { join } = require('node:path');
 const test = require('node:test');
 const { prepare, validate } = require('./version-plugin.cjs');
 
+const guiLock = (protocol, icons = protocol) =>
+  `[[package]]\nname = "bkpr-file-icons"\nversion = "${icons}"\n\n[[package]]\nname = "bkpr-protocol"\nversion = "${protocol}"\n`;
+
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'bkpr-version-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const packages = ['bkpr', 'bkpr-server', 'bkpr-protocol'];
+  const packages = ['bkpr', 'bkpr-server', 'bkpr-protocol', 'bkpr-file-icons'];
   const manifest = `[workspace]\nmembers = [${packages.map(name => `"crates/${name}"`).join(', ')}]\n\n[workspace.package]\nversion = "0.4.2"\n`;
   writeFileSync(join(cwd, 'Cargo.toml'), manifest);
   for (const name of packages) {
@@ -17,8 +20,10 @@ function fixture(t) {
   }
   const lock = [...packages, 'unrelated'].map(name => `[[package]]\nname = "${name}"\nversion = "0.4.2"\n`).join('\n');
   writeFileSync(join(cwd, 'Cargo.lock'), lock);
-  mkdirSync(join(cwd, 'gui'));
-  writeFileSync(join(cwd, 'gui/Cargo.lock'), '[[package]]\nname = "bkpr-protocol"\nversion = "0.4.2"\n');
+  mkdirSync(join(cwd, 'gui/rune'), { recursive: true });
+  for (const file of ['gui/Cargo.lock', 'gui/rune/Cargo.lock']) {
+    writeFileSync(join(cwd, file), guiLock('0.4.2'));
+  }
   return { cwd, manifest, lock };
 }
 
@@ -32,11 +37,17 @@ test('native workspace and daemon versions advance without changing dependencies
     assert.match(readFileSync(join(cwd, 'crates', name, 'Cargo.toml'), 'utf8'), /version\.workspace = true/);
   }
   assert.ok(lock.includes('name = "unrelated"\nversion = "0.4.2"'));
-  const gui = join(cwd, 'gui/Cargo.lock');
-  assert.match(readFileSync(gui, 'utf8'), /name = "bkpr-protocol"\nversion = "0\.5\.0"/);
-  validate(cwd, '0.5.0');
-  writeFileSync(gui, '[[package]]\nname = "bkpr-protocol"\nversion = "0.4.2"\n');
-  assert.throws(() => validate(cwd, '0.5.0'), /gui\/Cargo\.lock/);
+  for (const file of ['gui/Cargo.lock', 'gui/rune/Cargo.lock']) {
+    const path = join(cwd, file);
+    const updated = readFileSync(path, 'utf8');
+    assert.equal(updated, guiLock('0.5.0'));
+    validate(cwd, '0.5.0');
+    for (const stale of [guiLock('0.4.2', '0.5.0'), guiLock('0.5.0', '0.4.2')]) {
+      writeFileSync(path, stale);
+      assert.throws(() => validate(cwd, '0.5.0'), error => error.message.startsWith(`${file}: `));
+    }
+    writeFileSync(path, updated);
+  }
 });
 
 test('missing workspace lock entry fails before either version file changes', t => {

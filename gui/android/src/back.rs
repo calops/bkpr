@@ -1,3 +1,4 @@
+use bkpr_android_host::Bridge;
 #[cfg(not(feature = "foreground"))]
 use bkpr_mobile_preview::AppWindow as View;
 #[cfg(feature = "foreground")]
@@ -163,7 +164,15 @@ fn update_route(update: impl FnOnce(&mut Route)) {
     });
 }
 
-pub(super) fn with_activity<T, E: From<jni::errors::Error>>(
+/// The shared Android services of the exact Activity this app instance belongs to.
+pub(super) fn bridge(app: &AndroidApp) -> jni::errors::Result<Bridge> {
+    // SAFETY: AndroidApp supplies the live, process-owned VM.
+    let bridge = Bridge::new(unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) });
+    with_activity(app, |env, activity| bridge.attach_activity(env, activity))?;
+    Ok(bridge)
+}
+
+fn with_activity<T, E: From<jni::errors::Error>>(
     app: &AndroidApp,
     call: impl for<'local, 'object> FnOnce(&mut Env<'local>, &JObject<'object>) -> Result<T, E>,
 ) -> Result<T, E> {

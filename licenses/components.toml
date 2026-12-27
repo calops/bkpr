@@ -1,31 +1,34 @@
 # Redistributed code, data and artwork that Cargo cannot see, by shipped output.
-# native: the Nix package and the macOS installer. android: both Android flavors.
-# android-foreground: only the connected app.
+# native: the Nix package and the macOS installer. android-rune: the Android app.
+# android: both Slint flavors. android-foreground: only the connected Slint app.
 #
 # Files are relative to the repository root, or to a directory the build passes as
 # --root NAME=DIRECTORY when written NAME:PATH. A pinned dependency's notice must come
 # from that exact version; licenses/texts/SOURCES records where each copy was taken.
+#
+# crates: the --root directory whose crates belong to this component, for a dependency built from
+# a local copy. collect.py credits them to its source.
 #
 # symbols: names check.py looks for in the binaries. A binary that contains one fails the
 # check unless the component is in its notices.
 
 [bkpr]
 name = "Bkpr"
-outputs = ["native", "android", "android-foreground"]
+outputs = ["native", "android", "android-foreground", "android-rune"]
 license = "MIT"
 source = "https://github.com/calops/bkpr"
 files = ["LICENSE"]
 
 [rust-std]
 name = "Rust standard library"
-outputs = ["native", "android", "android-foreground"]
+outputs = ["native", "android", "android-foreground", "android-rune"]
 license = "MIT OR Apache-2.0, with the exceptions listed in its notice"
 source = "https://github.com/rust-lang/rust"
 files = ["rust:COPYRIGHT-library.html"]
 
 [material-design-icons]
 name = "Material Design Icons"
-outputs = ["native", "android", "android-foreground"]
+outputs = ["native", "android", "android-foreground", "android-rune"]
 license = "Apache-2.0"
 source = "https://github.com/Templarian/MaterialDesign"
 files = [
@@ -112,7 +115,7 @@ files = []
 [android-llvm]
 name = "Android NDK LLVM runtimes (libc++, libc++abi, libunwind, compiler-rt)"
 version = "r30"
-outputs = ["android", "android-foreground"]
+outputs = ["android", "android-foreground", "android-rune"]
 license = "Apache-2.0 WITH LLVM-exception, with the exceptions listed in its notice"
 source = "https://developer.android.com/ndk"
 files = ["ndk:toolchains/llvm/prebuilt/linux-x86_64/NOTICE"]
@@ -120,7 +123,7 @@ files = ["ndk:toolchains/llvm/prebuilt/linux-x86_64/NOTICE"]
 [android-sysroot]
 name = "Android NDK startup objects and headers"
 version = "r30"
-outputs = ["android", "android-foreground"]
+outputs = ["android", "android-foreground", "android-rune"]
 license = "Apache-2.0 and BSD, as listed in its notice"
 source = "https://developer.android.com/ndk"
 files = ["ndk:toolchains/llvm/prebuilt/linux-x86_64/sysroot/NOTICE"]
@@ -234,7 +237,7 @@ files = ["licenses/texts/skia-zlib-chromium-NOTICES", "licenses/texts/skia-chrom
 [dejavu-sans-mono]
 name = "DejaVu Sans Mono"
 version = "2.37"
-outputs = ["android", "android-foreground"]
+outputs = ["android", "android-foreground", "android-rune"]
 license = "Bitstream Vera and Arev"
 source = "https://dejavu-fonts.github.io"
 files = ["licenses/texts/dejavu-LICENSE"]
@@ -242,7 +245,7 @@ files = ["licenses/texts/dejavu-LICENSE"]
 [jetbrains-mono-nerd-font]
 name = "JetBrainsMono Nerd Font"
 version = "3.5.0"
-outputs = ["android", "android-foreground"]
+outputs = ["android", "android-foreground", "android-rune"]
 license = "OFL-1.1; bundled icon sets as listed in its notice"
 source = "https://github.com/ryanoasis/nerd-fonts"
 files = ["gui/preview/JetBrainsMono-NerdFont-NOTICE", "gui/preview/JetBrainsMono-NerdFont-OFL.txt"]
@@ -250,7 +253,7 @@ files = ["gui/preview/JetBrainsMono-NerdFont-NOTICE", "gui/preview/JetBrainsMono
 [codicons]
 name = "Visual Studio Code Codicons, Copyright (c) Microsoft Corporation"
 version = "cb0b06467280994329327722bc71dcd5ffda27e5"
-outputs = ["android", "android-foreground"]
+outputs = ["android", "android-foreground", "android-rune"]
 license = "CC-BY-4.0"
 source = "https://github.com/microsoft/vscode-codicons"
 statement = "Bkpr recolors the icons to match its theme."
@@ -259,23 +262,35 @@ files = ["licenses/texts/codicons-LICENSE"]
 [opencode-logo]
 name = "OpenCode logo, a trademark of Anomaly"
 version = "2c1ecf7ecb26da7f02de8993a211f57bd636bb97"
-outputs = ["android", "android-foreground"]
+outputs = ["android", "android-foreground", "android-rune"]
 license = "MIT"
 source = "https://github.com/anomalyco/opencode"
 files = ["licenses/texts/opencode-LICENSE"]
+
+# Rune (Android app)
+
+[rune]
+name = "Rune, with its bundled fonts and vendored code"
+version = "5de132dcdcbfde5220b676dc88312c1f6c92bc75"
+outputs = ["android-rune"]
+license = "MIT, with bundled fonts and code as listed in its notices"
+source = "https://github.com/anomalyco/rune"
+statement = "Bkpr ships a modified copy; RUNE-MODIFICATIONS.txt lists the changes."
+crates = "rune"
+files = ["rune:LICENSE", "rune:THIRD_PARTY_NOTICES.md", "gui/rune/rune-sdk/RUNE-MODIFICATIONS.txt"]
 
 # Android Java code
 
 [r8]
 name = "D8 and R8 support code added to classes.dex"
-outputs = ["android", "android-foreground"]
+outputs = ["android", "android-foreground", "android-rune"]
 license = "BSD-3-Clause, with the exceptions listed in its notice"
 source = "https://r8.googlesource.com/r8"
 files = ["d8:LICENSE"]
 
 [unifiedpush]
 name = "UnifiedPush connector and its Java dependencies"
-outputs = ["android-foreground"]
+outputs = ["android-foreground", "android-rune"]
 license = "Apache-2.0, BSD-3-Clause and BSD-2-Clause, as listed in its notice"
 source = "https://codeberg.org/UnifiedPush/android-connector"
 files = [

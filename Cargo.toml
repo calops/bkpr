@@ -11,7 +11,7 @@ members = [
     "crates/bkpr-rfb",
 ]
 default-members = ["crates/bkpr", "crates/bkpr-server"]
-exclude = ["vendor/libghostty-rs", "vendor/vnc-rs"]
+exclude = ["vendor/libghostty-rs", "vendor/vnc-rs", "target/rune-sdk"]
 resolver = "2"
 
 [workspace.package]

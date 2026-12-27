@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Rune host of the connected client. gui/android/apk.sh adds the shared push and attachment components. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.bkpr"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application
+        android:allowBackup="false"
+        android:debuggable="true"
+        android:enableOnBackInvokedCallback="true"
+        android:extractNativeLibs="false"
+        android:hasCode="true"
+        android:icon="@mipmap/launcher"
+        android:label="bkpr"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <uses-library
+            android:name="androidx.window.extensions"
+            android:required="false" />
+        <activity
+            android:name="dev.bkpr.android.BkprActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection"
+            android:exported="true"
+            android:windowSoftInputMode="adjustNothing">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="bkpr_mobile_rune" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider
+            android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="${applicationId}.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

@@ -176,6 +176,18 @@ fn show_error(view: &ForegroundPane, error: anyhow::Error) {
 }
 
 impl SavedHost {
+    /// A binding whose changes go nowhere.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self(Rc::new(Binding {
+            path: Path::new("unused").into(),
+            jobs: mpsc::channel(1).0,
+            pending: RefCell::new(VecDeque::new()),
+            invalidate: Box::new(|_| {}),
+            changed: Box::new(|_| {}),
+        }))
+    }
+
     /// Bind one window to a file in a caller-owned private directory. Confirmed edits
     /// revoke the exact remote before publication. `on_changed` receives the initial
     /// load and subsequent snapshots on the event thread, before operation receipts.

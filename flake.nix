@@ -197,37 +197,11 @@
             inherit pkgs;
             toolchain = toolchainFor pkgs;
           };
-          mobile-android-emulator =
-            let
-              accepted =
-                (pkgs.config.android_sdk.accept_license or false)
-                || builtins.getEnv "NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE" == "1";
-              runtime = pkgs.androidenv.composeAndroidPackages {
-                emulatorVersion = "37.1.11";
-                platformToolsVersion = "37.0.1";
-                platformVersions = [ "35" ];
-                systemImageTypes = [ "default" ];
-                abiVersions = [ "x86_64" ];
-                includeSystemImages = true;
-              };
-              # The composed androidsdk always pulls in Java-based command-line tools.
-              sdk = pkgs.runCommand "bkpr-android-emulator-sdk" { } ''
-                mkdir -p "$out"
-                for component in emulator system-images; do
-                  ln -s "${runtime.emulator}/libexec/android-sdk/$component" "$out/$component"
-                done
-                ln -s "${runtime.platform-tools}/libexec/android-sdk/platform-tools" "$out/platform-tools"
-              '';
-            in
-            pkgs.mkShellNoCC (
-              {
-                name = "bkpr-mobile-android-emulator";
-              }
-              // pkgs.lib.optionalAttrs accepted {
-                packages = [ runtime.platform-tools pkgs.iproute2 ];
-                BKPR_ANDROID_EMULATOR_SDK = "${sdk}";
-              }
-            );
+          mobile-rune = import ./nix/mobile-rune.nix { inherit pkgs; };
+          mobile-android-emulator = import ./nix/mobile-android-emulator.nix {
+            inherit pkgs;
+            api = "35";
+          };
           mobile-android-stream =
             let
               emulator = self.devShells.${system}.mobile-android-emulator;
@@ -287,6 +261,19 @@
               }
               // pkgs.lib.optionalAttrs (stream ? BKPR_ANDROID_EMULATOR_SDK) {
                 inherit (stream) BKPR_ANDROID_EMULATOR_SDK;
+              }
+            );
+          # The same lab on the last Android that doesn't report the keyboard's height as its own inset.
+          mobile-android-lab-legacy =
+            let
+              legacy = import ./nix/mobile-android-emulator.nix {
+                inherit pkgs;
+                api = "29";
+              };
+            in
+            self.devShells.${system}.mobile-android-lab.overrideAttrs (
+              pkgs.lib.optionalAttrs (legacy ? BKPR_ANDROID_EMULATOR_SDK) {
+                inherit (legacy) BKPR_ANDROID_EMULATOR_SDK;
               }
             );
         }

@@ -1,0 +1,567 @@
+//! Backend requests that need the user's explicit consent: workspace Coordinator approvals and a
+//! terminal application's access to the system clipboard. One dialog presents them in turn.
+
+use crate::model::{Approval, Command, Model, Occurrence, Page};
+use bkpr_foreground_transport::{ClipboardPending, ConsentAccess};
+use bkpr_mobile_core::platform::{
+    CLIPBOARD_BUSY, CLIPBOARD_INTERRUPTED, CLIPBOARD_NOTICE, clipboard_prompt,
+};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Access for one approved request, until it is revoked.
+fn access() -> ConsentAccess {
+    ConsentAccess::new(Arc::new(AtomicBool::new(true)))
+}
+
+/// What the consent dialog shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    /// Which dialog this is; another request is another dialog.
+    pub id: PromptId,
+    /// Title.
+    pub heading: String,
+    /// Where the request comes from, or empty.
+    pub context: String,
+    /// What is asked, or what happened.
+    pub message: String,
+    /// Label of the approving action.
+    pub affirm: String,
+    /// The dialog only reports something; it has a single closing action.
+    pub notice: bool,
+    /// An answer is in flight.
+    pub busy: bool,
+    /// Why the last answer was not accepted, or empty.
+    pub error: String,
+}
+
+/// A message to close. The same words said twice are two notices.
+#[derive(Clone, Debug)]
+pub struct Notice {
+    message: String,
+    occurrence: Occurrence,
+}
+
+impl From<String> for Notice {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            occurrence: Occurrence::fresh(),
+        }
+    }
+}
+
+impl From<&str> for Notice {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+/// Exactly which dialog [`Model::prompt`] shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PromptId {
+    /// A notice.
+    Notice(Occurrence),
+    /// A clipboard request of one pane watch.
+    Clipboard {
+        /// Watch generation.
+        generation: u64,
+        /// Request ID.
+        request: String,
+    },
+    /// One prompt for a role.
+    Role {
+        /// Remote ID.
+        remote: String,
+        /// Session ID.
+        session: String,
+        /// Role request ID.
+        request: String,
+        /// Generation of the decision.
+        generation: u64,
+    },
+}
+
+/// How an answered clipboard request ended.
+pub enum ClipboardAnswer {
+    /// It is over, with something to tell the user unless it simply worked.
+    Finished(Option<String>),
+    /// The system still serves an earlier request; this one can be answered again.
+    Busy,
+}
+
+/// Clipboard requests of the watched pane. Only one is answered at a time, and only once.
+#[derive(Default)]
+pub struct Clipboard {
+    generation: u64,
+    pending: Option<Arc<ClipboardPending>>,
+    inflight: Option<Arc<ClipboardPending>>,
+    /// Lets the answer in flight reach the system clipboard and the pane.
+    access: Option<ConsentAccess>,
+    answered: Option<String>,
+    notice: Option<Notice>,
+    error: &'static str,
+}
+
+impl Clipboard {
+    /// Serve the pane watch `generation`, forgetting everything about another one.
+    pub(crate) fn open(&mut self, generation: u64) {
+        self.revoke();
+        *self = Self {
+            generation,
+            ..Self::default()
+        };
+    }
+
+    fn revoke(&mut self) {
+        if let Some(access) = self.access.take() {
+            access.revoke();
+        }
+    }
+
+    /// The pane watch ended or lost the foreground. An unanswered request is withdrawn.
+    pub(crate) fn interrupt(&mut self) {
+        self.revoke();
+        let interrupted = self.inflight.is_some();
+        self.generation = 0;
+        self.pending = None;
+        self.inflight = None;
+        if interrupted {
+            self.notice = Some(CLIPBOARD_INTERRUPTED.into());
+        }
+    }
+
+    pub(crate) fn requested(&mut self, generation: u64, pending: Option<Arc<ClipboardPending>>) {
+        if generation == self.generation {
+            self.error = "";
+            self.pending = pending;
+        }
+    }
+
+    pub(crate) fn finished(&mut self, generation: u64, answer: ClipboardAnswer) {
+        if generation != self.generation || self.inflight.take().is_none() {
+            return;
+        }
+        self.access = None;
+        match answer {
+            ClipboardAnswer::Finished(notice) => self.notice = notice.map(Notice::from),
+            ClipboardAnswer::Busy => {
+                self.answered = None;
+                self.error = CLIPBOARD_BUSY;
+            }
+        }
+    }
+
+    fn unanswered(&self) -> Option<&Arc<ClipboardPending>> {
+        self.pending
+            .as_ref()
+            .filter(|pending| self.answered.as_ref() != Some(&pending.request_id))
+    }
+}
+
+/// What an answer to the shown dialog applies to.
+enum Subject<'a> {
+    DecisionNotice(&'a Notice),
+    ClipboardNotice(&'a Notice),
+    Clipboard(&'a Arc<ClipboardPending>),
+    Role(&'a Approval),
+}
+
+impl Model {
+    /// Keep a decision that was not sent yet from being sent.
+    pub(crate) fn revoke_decision(&mut self) {
+        if let Some(access) = self.decision.take() {
+            access.revoke();
+        }
+    }
+
+    fn subject(&self) -> Option<Subject<'_>> {
+        if !self.foreground {
+            return None;
+        }
+        if let Some(notice) = &self.decision_notice {
+            return Some(Subject::DecisionNotice(notice));
+        }
+        if self.deciding.is_none() {
+            if let Some(notice) = &self.clipboard.notice {
+                return Some(Subject::ClipboardNotice(notice));
+            }
+            if self.page == Page::Pane
+                && let Some(pending) = self
+                    .clipboard
+                    .inflight
+                    .as_ref()
+                    .or_else(|| self.clipboard.unanswered())
+            {
+                return Some(Subject::Clipboard(pending));
+            }
+        }
+        self.deciding
+            .as_ref()
+            .or_else(|| self.approvals.first())
+            .map(Subject::Role)
+    }
+
+    fn answering(&self, subject: &Subject<'_>) -> bool {
+        match subject {
+            Subject::DecisionNotice(_) | Subject::ClipboardNotice(_) => false,
+            Subject::Clipboard(_) => self.clipboard.inflight.is_some(),
+            Subject::Role(_) => self.deciding.is_some(),
+        }
+    }
+
+    /// Whether the shown dialog's answer is in flight.
+    pub fn answering_prompt(&self) -> bool {
+        self.subject()
+            .is_some_and(|subject| self.answering(&subject))
+    }
+
+    /// Whether [`Self::prompt`] shows exactly the dialog `id`.
+    pub fn shows_prompt(&self, id: &PromptId) -> bool {
+        match (self.subject(), id) {
+            (
+                Some(Subject::DecisionNotice(notice) | Subject::ClipboardNotice(notice)),
+                PromptId::Notice(occurrence),
+            ) => notice.occurrence == *occurrence,
+            (
+                Some(Subject::Clipboard(pending)),
+                PromptId::Clipboard {
+                    generation,
+                    request,
+                },
+            ) => self.clipboard.generation == *generation && pending.request_id == *request,
+            (
+                Some(Subject::Role(shown)),
+                PromptId::Role {
+                    remote,
+                    session,
+                    request,
+                    generation,
+                },
+            ) => {
+                shown.remote == *remote
+                    && shown.session_id == *session
+                    && shown.approval.id.0 == *request
+                    && shown.approval.decision_generation == *generation
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a dialog needs the user.
+    pub fn prompting(&self) -> bool {
+        self.subject().is_some()
+    }
+
+    /// Which dialog [`Self::prompt`] shows.
+    pub fn prompt_id(&self) -> Option<PromptId> {
+        Some(match self.subject()? {
+            Subject::DecisionNotice(notice) | Subject::ClipboardNotice(notice) => {
+                PromptId::Notice(notice.occurrence)
+            }
+            Subject::Clipboard(pending) => PromptId::Clipboard {
+                generation: self.clipboard.generation,
+                request: pending.request_id.clone(),
+            },
+            Subject::Role(shown) => PromptId::Role {
+                remote: shown.remote.clone(),
+                session: shown.session_id.clone(),
+                request: shown.approval.id.0.clone(),
+                generation: shown.approval.decision_generation,
+            },
+        })
+    }
+
+    /// The dialog to show, if anything needs the user.
+    pub fn prompt(&self) -> Option<Prompt> {
+        let id = self.prompt_id()?;
+        let notice = |heading: &str, notice: &Notice| Prompt {
+            id: id.clone(),
+            heading: heading.into(),
+            context: String::new(),
+            message: notice.message.clone(),
+            affirm: "Close".into(),
+            notice: true,
+            busy: false,
+            error: String::new(),
+        };
+        let subject = self.subject()?;
+        let busy = self.answering(&subject);
+        Some(match subject {
+            Subject::DecisionNotice(message) => notice("Backend confirmation", message),
+            Subject::ClipboardNotice(message) => notice(CLIPBOARD_NOTICE, message),
+            Subject::Clipboard(pending) => {
+                let prompt = clipboard_prompt(&pending.request.operation);
+                Prompt {
+                    id,
+                    heading: prompt.heading.into(),
+                    context: self.pane_context(),
+                    message: prompt.message.into(),
+                    affirm: prompt.affirm.into(),
+                    notice: false,
+                    busy,
+                    error: self.clipboard.error.into(),
+                }
+            }
+            Subject::Role(Approval {
+                context, approval, ..
+            }) => {
+                let replacement = approval
+                    .prior_holder
+                    .as_ref()
+                    .map(|holder| format!(" This replaces {}.", holder.display_name))
+                    .unwrap_or_default();
+                Prompt {
+                    id,
+                    heading: "Assign workspace Coordinator?".into(),
+                    context: context.clone(),
+                    message: format!(
+                        "{} requests permission to coordinate this workspace on your behalf. This does not grant additional access or bypass approvals.{replacement}",
+                        approval.participant.display_name
+                    ),
+                    affirm: "Assign Coordinator".into(),
+                    notice: false,
+                    busy,
+                    error: String::new(),
+                }
+            }
+        })
+    }
+
+    /// Answer the dialog [`Self::prompt`] shows now. Does nothing while it is busy. A control
+    /// drawn for one dialog must check that it still shows (`AppState::on_layer`).
+    pub fn answer_prompt(&mut self, approve: bool) {
+        match self.subject() {
+            Some(Subject::DecisionNotice(_)) => self.decision_notice = None,
+            Some(Subject::ClipboardNotice(_)) => self.clipboard.notice = None,
+            Some(Subject::Clipboard(pending)) if self.clipboard.inflight.is_none() => {
+                let pending = pending.clone();
+                self.clipboard.answered = Some(pending.request_id.clone());
+                self.clipboard.inflight = Some(pending.clone());
+                self.clipboard.error = "";
+                let generation = self.clipboard.generation;
+                let access = access();
+                self.clipboard.access = Some(access.clone());
+                self.send(Command::Clipboard {
+                    generation,
+                    pending,
+                    approve,
+                    access,
+                });
+            }
+            Some(Subject::Role(_)) if self.deciding.is_none() => {
+                let shown = self.approvals.remove(0);
+                self.deciding = Some(shown.clone());
+                let access = access();
+                self.decision = Some(access.clone());
+                self.send(Command::Decide {
+                    remote: shown.remote,
+                    session_id: shown.session_id,
+                    approval: Box::new(shown.approval),
+                    approve,
+                    access,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// `user@address › session › workspace › pane` of the presented pane.
+    fn pane_context(&self) -> String {
+        let Some(pane) = &self.pane else {
+            return String::new();
+        };
+        let host = self
+            .remote(&pane.remote)
+            .map(|remote| remote.host.label())
+            .unwrap_or_default();
+        [&host, &pane.session_name, &pane.workspace_name, &pane.title]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" › ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo;
+    use crate::model::Event;
+    use bkpr_foreground_transport::{ClipboardLocation, ClipboardOperation, ClipboardRequest};
+
+    fn read(id: &str) -> Option<Arc<ClipboardPending>> {
+        Some(Arc::new(ClipboardPending {
+            request_id: id.into(),
+            view_id: "view".into(),
+            request: ClipboardRequest {
+                operation: ClipboardOperation::Read {
+                    mimes: vec!["text/plain".into()],
+                    list: false,
+                },
+                location: ClipboardLocation::Standard,
+                name: String::new(),
+                granted: false,
+                can_remember: false,
+                paste_offer_id: None,
+            },
+        }))
+    }
+
+    /// A model watching a pane, with the generation of that watch.
+    fn watching() -> (Model, u64) {
+        let mut model = demo::model();
+        for step in 0..3 {
+            match step {
+                0 => {}
+                1 => {
+                    let session = crate::fixtures::sessions()[0].session_id.clone();
+                    model.open_session(demo::HOST, &session, None);
+                }
+                _ => model.open_pane("pane-shell"),
+            }
+            loop {
+                let commands = model.take_commands();
+                if commands.is_empty() {
+                    break;
+                }
+                for event in commands.into_iter().flat_map(demo::answer) {
+                    model.apply(event);
+                }
+            }
+        }
+        let generation = model.pane.as_ref().map_or(0, |pane| pane.generation);
+        assert_ne!(generation, 0);
+        (model, generation)
+    }
+
+    #[test]
+    fn a_clipboard_request_is_answered_exactly_once() {
+        let (mut model, generation) = watching();
+        model.apply(Event::ClipboardRequested(generation, read("one")));
+        assert!(!model.prompt().expect("prompt").busy);
+        model.answer_prompt(true);
+        model.answer_prompt(true);
+        model.answer_prompt(false);
+        let answers: Vec<_> = model
+            .take_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::Clipboard {
+                    pending, approve, ..
+                } => Some((pending.request_id.clone(), approve)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [("one".to_owned(), true)]);
+        assert!(model.prompt().expect("prompt").busy);
+        // The backend withdraws the answered request before or after the receipt arrives.
+        model.apply(Event::ClipboardAnswered(
+            generation,
+            ClipboardAnswer::Finished(None),
+        ));
+        assert_eq!(model.prompt(), None);
+    }
+
+    #[test]
+    fn a_request_of_another_pane_is_never_shown() {
+        let (mut model, generation) = watching();
+        model.apply(Event::ClipboardRequested(generation + 1, read("late")));
+        assert_eq!(model.prompt(), None);
+        model.apply(Event::ClipboardRequested(generation, read("one")));
+        model.back();
+        assert_eq!(model.prompt(), None);
+        model.apply(Event::ClipboardRequested(generation, read("two")));
+        assert_eq!(model.prompt(), None);
+    }
+
+    #[test]
+    fn leaving_during_an_answer_reports_the_unknown_outcome() {
+        let (mut model, generation) = watching();
+        model.apply(Event::ClipboardRequested(generation, read("one")));
+        model.answer_prompt(true);
+        model.back();
+        let notice = model.prompt().expect("notice");
+        assert!(notice.notice);
+        assert_eq!(notice.message, CLIPBOARD_INTERRUPTED);
+        model.answer_prompt(true);
+        assert_eq!(model.prompt(), None);
+    }
+
+    #[test]
+    fn a_busy_clipboard_lets_the_same_request_be_answered_again() {
+        let (mut model, generation) = watching();
+        model.apply(Event::ClipboardRequested(generation, read("one")));
+        model.answer_prompt(true);
+        model.apply(Event::ClipboardAnswered(generation, ClipboardAnswer::Busy));
+        let prompt = model.prompt().expect("prompt");
+        assert!(!prompt.busy);
+        assert_eq!(prompt.error, CLIPBOARD_BUSY);
+    }
+
+    /// Access of the only answer queued.
+    fn queued_access(model: &mut Model) -> ConsentAccess {
+        model
+            .take_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::Clipboard { access, .. } | Command::Decide { access, .. } => Some(access),
+                _ => None,
+            })
+            .expect("answer")
+    }
+
+    #[test]
+    fn losing_the_pane_or_the_foreground_revokes_a_queued_clipboard_answer() {
+        type Leave = fn(&mut Model);
+        let leave: [Leave; 2] = [
+            |model| model.set_foreground(false),
+            |model| {
+                model.back();
+            },
+        ];
+        for leave in leave {
+            let (mut model, generation) = watching();
+            model.apply(Event::ClipboardRequested(generation, read("one")));
+            model.answer_prompt(true);
+            let access = queued_access(&mut model);
+            assert!(access.is_current());
+            leave(&mut model);
+            assert!(!access.is_current());
+        }
+    }
+
+    #[test]
+    fn losing_the_remote_or_the_foreground_revokes_a_queued_decision() {
+        type Leave = fn(&mut Model);
+        let leave: [Leave; 2] = [
+            |model| model.set_foreground(false),
+            |model| model.disconnect(demo::HOST),
+        ];
+        for leave in leave {
+            let mut model = demo::model();
+            model.approvals.push(Approval {
+                remote: demo::HOST.into(),
+                session_id: crate::fixtures::sessions()[0].session_id.clone(),
+                context: String::new(),
+                approval: serde_json::from_value(serde_json::json!({
+                    "id": "request", "decision_generation": 1,
+                    "workspace_id": "workspace", "workspace_name": "Workspace",
+                    "role": "coordinator",
+                    "requester": {
+                        "participant_id": "agent", "launch_id": "launch", "binding_generation": 1
+                    },
+                    "participant": {"id": "agent", "kind": "agent", "display_name": "Requester"},
+                    "prior_holder": null, "expires_at_ms": 2
+                }))
+                .expect("approval"),
+            });
+            model.answer_prompt(true);
+            let access = queued_access(&mut model);
+            assert!(access.is_current());
+            leave(&mut model);
+            assert!(!access.is_current());
+        }
+    }
+}

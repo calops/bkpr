@@ -1,0 +1,868 @@
+//! Sessions home, Manage sessions, the SSH host profile editor and Settings
+//! (`foreground-catalog.slint`, `session-card.slint`, `host-card.slint`, `host-profile.slint`,
+//! `settings.slint`).
+
+use super::{Insets, catalog_status, floating, pinned_back, scene};
+use crate::app::{AppState, ScrollPlace};
+use crate::back::BackLayer;
+use crate::icons;
+use crate::model::{Conn, Load, Page, ProfileFields, Remote, Summary};
+use crate::theme::{self, Palette};
+use crate::ui::{
+    action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
+    form_field, form_heading, glass_button, host_label, mono, page_header, panel, pill, sans,
+    scroll_view, section_title, spinner, switch, toggle,
+};
+use bkpr_foreground_transport::SessionEntry;
+use rune::{El, col, row, text};
+
+/// The Slint `remote-notice`: what the connected remotes are doing, one line per remote.
+fn connection_notice(s: &AppState) -> Vec<String> {
+    s.model
+        .remotes
+        .iter()
+        .filter(|remote| remote.enabled)
+        .filter_map(|remote| {
+            let label = remote.host.label();
+            match &remote.conn {
+                Conn::Probing => Some(format!("{label}: Reading SSH host fingerprint…")),
+                Conn::Connecting(status) | Conn::Retrying(status) => {
+                    Some(format!("{label}: {status}"))
+                }
+                Conn::Failed(fault) => Some(format!("{label}: {}", fault.message)),
+                Conn::Off | Conn::Connected => None,
+            }
+        })
+        .collect()
+}
+
+/// Sessions home.
+pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
+    let mut children = vec![
+        row()
+            .w_full()
+            .center_y()
+            .child(page_header("Sessions", false, None, p).grow(1.0).min_w(0.0))
+            .child(glass_button(
+                "settings",
+                &icons::SETTINGS,
+                None,
+                "Settings",
+                p,
+                |s: &mut AppState| s.act(|model| model.open_settings()),
+            )),
+    ];
+    if !s.model.hosts_loaded {
+        children.push(catalog_status("Opening saved remotes…", p).key("loading"));
+    }
+    let notices = connection_notice(s).join("\n");
+    if !notices.is_empty() {
+        children.push(catalog_status(notices.clone(), p).max_w_full().w_full());
+    }
+    if !s.model.push.notice.is_empty() {
+        children.insert(
+            1,
+            catalog_status(s.model.push.notice.clone(), p)
+                .key("notification-notice")
+                .max_w_full()
+                .w_full(),
+        );
+    }
+    let mut shown = 0;
+    for remote in s.model.remotes.iter().filter(|remote| remote.connected()) {
+        for session in remote.shown() {
+            shown += 1;
+            children.push(session_card(remote, session, p));
+        }
+    }
+    if shown == 0 && notices.is_empty() && s.model.hosts_loaded {
+        children.push(
+            body(
+                "No attached sessions. Open Manage sessions to choose one.",
+                15.0,
+                p.secondary,
+            )
+            .key("empty"),
+        );
+    }
+    col()
+        .w_full()
+        .h_full()
+        .child(scene(
+            "home",
+            ScrollPlace::Page(Page::Home),
+            insets,
+            false,
+            true,
+            children,
+            p,
+        ))
+        .child(floating(
+            Some(glass_button(
+                "manage-sessions",
+                &icons::SERVER,
+                Some("Manage sessions"),
+                "Manage sessions",
+                p,
+                |s: &mut AppState| s.act(|model| model.open_manage()),
+            )),
+            None,
+            insets,
+        ))
+}
+
+fn session_card(remote: &Remote, session: &SessionEntry, p: &Palette) -> El {
+    let summary = remote.summaries.get(&session.session_id);
+    let (status, notice) = match summary {
+        None => ("Loading workspaces…", None),
+        Some(Summary::Unavailable(notice)) if notice.is_empty() => ("Workspaces unavailable", None),
+        Some(Summary::Unavailable(notice)) => ("Session refused", Some(notice.clone())),
+        Some(Summary::Ready(workspaces)) if workspaces.is_empty() => ("No workspaces", None),
+        Some(Summary::Ready(_)) => ("Running", None),
+    };
+    let host = format!(
+        "{}@{}",
+        remote.host.profile.username(),
+        remote.host.address()
+    );
+    let (remote_id, session_id) = (remote.id().to_owned(), session.session_id.clone());
+    let open = {
+        let (remote_id, session_id) = (remote_id.clone(), session_id.clone());
+        move |s: &mut AppState| s.act(|model| model.open_session(&remote_id, &session_id, None))
+    };
+    let mut card = panel(p)
+        .key(format!("session-{}", session.session_id))
+        .padding(3.0)
+        .gap(2.0)
+        .child(action_surface(
+            row()
+                .w_full()
+                .h(78.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .radius(theme::CARD_RADIUS - 3.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(host_label(host.clone(), p))
+                        .child(
+                            text(session.name.clone())
+                                .font(mono(20.0, 750.0))
+                                .color(p.ink)
+                                .truncate(),
+                        )
+                        .child(caps(status, p).font(mono(11.0, 700.0))),
+                )
+                .child(
+                    text("›")
+                        .font(sans(24.0, 400.0))
+                        .color(p.muted)
+                        .a11y_hidden(),
+                ),
+            &format!("open-session-{}", session.session_id),
+            &format!(
+                "Open session {}, {host}, {status}{}",
+                session.name,
+                notice
+                    .as_ref()
+                    .map(|notice| format!(", {notice}"))
+                    .unwrap_or_default()
+            ),
+            true,
+            p,
+            open,
+        ));
+    if let Some(notice) = notice {
+        card = card.child(body(notice, 12.0, p.error).key("notice").px(12.0).pb(8.0));
+    }
+    if let Some(Summary::Ready(workspaces)) = summary
+        && !workspaces.is_empty()
+    {
+        card = card.child(divider(p).key("divider"));
+        for (workspace_id, name, count) in workspaces {
+            let (remote_id, session_id) = (remote_id.clone(), session_id.clone());
+            let id = workspace_id.clone();
+            let panes = if *count == 1 {
+                "1 running pane".to_owned()
+            } else {
+                format!("{count} running panes")
+            };
+            card = card.child(action_surface(
+                col()
+                    .w_full()
+                    .h(49.0)
+                    .px(12.0)
+                    .gap(2.0)
+                    .justify_center()
+                    .radius(theme::TILE_RADIUS)
+                    .child(caption_line(
+                        text(name.clone()).font(mono(13.0, 700.0)).color(p.ink),
+                        19.0,
+                    ))
+                    .child(caption_line(
+                        text(panes.clone()).font(sans(12.0, 400.0)).color(p.muted),
+                        17.0,
+                    )),
+                &format!("open-workspace-{workspace_id}"),
+                &format!(
+                    "Open workspace {name} in {} on {host}, {panes}",
+                    session.name
+                ),
+                true,
+                p,
+                move |s: &mut AppState| {
+                    s.act(|model| model.open_session(&remote_id, &session_id, Some(&id)))
+                },
+            ));
+        }
+    }
+    card
+}
+
+/// One elided line of a list row, centred in `height`.
+fn caption_line(label: El, height: f32) -> El {
+    row()
+        .w_full()
+        .h(height)
+        .center_y()
+        .child(label.truncate().min_w(0.0))
+}
+
+/// Manage sessions.
+pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
+    let model = &s.model;
+    let mut children = vec![
+        page_header("Manage sessions", true, None, p),
+        body(
+            "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running.",
+            14.0,
+            p.secondary,
+        ),
+    ];
+    if model.hosts_loaded && model.remotes.is_empty() {
+        children.push(
+            body(
+                "No saved remotes. Add a remote to get started.",
+                14.0,
+                p.muted,
+            )
+            .key("no-remotes"),
+        );
+    }
+    for remote in &model.remotes {
+        children.push(host_card(s, remote, p));
+    }
+    if let Some((message, _)) = &model.message {
+        children.push(body(message.clone(), 14.0, p.secondary).key("manage-message"));
+    }
+    children.push(key_panel(s, p));
+    let mut page = col()
+        .w_full()
+        .h_full()
+        .child(scene(
+            "manage",
+            ScrollPlace::Page(Page::Manage),
+            insets,
+            true,
+            true,
+            children,
+            p,
+        ))
+        .child(pinned_back(
+            "Back to sessions",
+            super::COLUMN,
+            p,
+            s.closes(BackLayer::Page),
+        ));
+    let add = model.can_save.then(|| {
+        glass_button(
+            "add-remote",
+            &icons::ADD,
+            Some("Add remote"),
+            "Add remote",
+            p,
+            |s: &mut AppState, tx: &mut rune::Tx| {
+                let entry = s.model.edit_remote(None);
+                open_profile(s, tx, entry.as_ref());
+            },
+        )
+    });
+    let status = model
+        .manage_status
+        .as_ref()
+        .map(|status| catalog_status(status.clone(), p));
+    page = page.child(floating(add, status, insets));
+    page
+}
+
+/// Fill the profile form from `entry` and put the cursor in its first field.
+fn open_profile(s: &mut AppState, tx: &mut rune::Tx, entry: Option<&crate::hosts::HostEntry>) {
+    let (address, user, binary, pin) = match entry {
+        Some(entry) => (
+            entry.address(),
+            entry.profile.username().to_owned(),
+            entry.profile.binary().to_owned(),
+            entry.profile.pin_line().to_owned(),
+        ),
+        None => Default::default(),
+    };
+    s.address = rune::TextEdit::new(address);
+    s.username = rune::TextEdit::new(user);
+    s.binary = rune::TextEdit::new(binary);
+    s.pin = rune::TextEdit::new(pin);
+    focus_next("address")(s, tx);
+}
+
+fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
+    let model = &s.model;
+    let id = remote.id().to_owned();
+    let identity = remote.host.label();
+    let connected = remote.connected();
+    let failed = matches!(remote.conn, Conn::Failed(_));
+    let status = match &remote.conn {
+        Conn::Connected => "Connected",
+        Conn::Failed(_) => "Connection failed",
+        Conn::Retrying(_) => "Retrying…",
+        Conn::Connecting(_) | Conn::Probing => "Connecting…",
+        Conn::Off if remote.enabled => "Waiting to connect",
+        Conn::Off => "",
+    };
+    let (busy, message) = match &remote.conn {
+        Conn::Probing => (true, "Reading SSH host fingerprint…".to_owned()),
+        Conn::Connecting(message) | Conn::Retrying(message) => (true, message.clone()),
+        Conn::Failed(fault) => (false, fault.message.clone()),
+        _ => (false, String::new()),
+    };
+    let key_ready = model.credential().is_some();
+    let editable = !model.editor.saving;
+    let connectable = remote.enabled || (editable && key_ready);
+    let mut header = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(host_label(remote.host.address(), p))
+        .child(
+            text(remote.host.profile.username().to_owned())
+                .font(mono(12.0, 400.0))
+                .color(p.muted)
+                .truncate(),
+        );
+    if !status.is_empty() {
+        header = header.child(
+            text(status)
+                .key(format!("status-{id}"))
+                .font(sans(13.0, 400.0))
+                .color(if connected {
+                    p.green
+                } else if failed {
+                    p.error
+                } else {
+                    p.secondary
+                })
+                .truncate(),
+        );
+    }
+    let toggle_id = id.clone();
+    let enabled = remote.enabled;
+    let mut card = panel(p).key(format!("host-{id}")).padding(4.0).child(
+        row()
+            .key("header")
+            .w_full()
+            .h(if status.is_empty() { 46.0 } else { 63.0 })
+            .pl(10.0)
+            .gap(4.0)
+            .center_y()
+            .child(header)
+            .child(switch(
+                &format!("connect-{id}"),
+                &format!("Connect to {identity}"),
+                enabled,
+                connectable,
+                p,
+                move |s: &mut AppState| {
+                    s.act(|model| model.toggle_connection(&toggle_id, !enabled))
+                },
+            )),
+    );
+    if busy || !message.is_empty() {
+        let mut line = row().key("progress").w_full().px(10.0).gap(7.0).center_y();
+        if busy {
+            line = line.child(spinner(18.0, p));
+        }
+        card = card.child(
+            line.child(
+                text(message)
+                    .font(sans(13.0, 400.0))
+                    .color(if failed { p.error } else { p.secondary })
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
+        );
+    }
+    let confirming = model.confirm_delete.as_deref() == Some(id.as_str());
+    let mut buttons = Vec::new();
+    if failed {
+        let retry_id = id.clone();
+        buttons.push(
+            pill(
+                &format!("retry-{id}"),
+                Some(&icons::RETRY),
+                "Retry",
+                true,
+                editable,
+                p,
+                move |s: &mut AppState| s.act(|model| model.retry(&retry_id)),
+            )
+            .label(format!("Retry {identity}")),
+        );
+    }
+    if remote.host.saved.is_some() {
+        let edit_id = id.clone();
+        buttons.push(
+            pill(
+                &format!("edit-{id}"),
+                Some(&icons::EDIT),
+                "Edit",
+                false,
+                editable && model.can_save,
+                p,
+                move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let entry = s.model.edit_remote(Some(&edit_id));
+                    open_profile(s, tx, entry.as_ref());
+                },
+            )
+            .label(format!("Edit remote {identity}")),
+        );
+        let delete_id = id.clone();
+        buttons.push(
+            pill(
+                &format!("delete-{id}"),
+                Some(&icons::TRASH),
+                "Delete",
+                false,
+                editable && !confirming,
+                p,
+                move |s: &mut AppState| s.act(|model| model.confirm_delete(Some(&delete_id))),
+            )
+            .label(format!("Delete remote {identity}")),
+        );
+    }
+    if !buttons.is_empty() {
+        card = card.child(
+            row()
+                .key("actions")
+                .w_full()
+                .px(8.0)
+                .gap(6.0)
+                .justify_center()
+                .flex_wrap()
+                .children(buttons),
+        );
+    }
+    if confirming {
+        let remove_id = id.clone();
+        card = card.child(
+            col()
+                .key("confirm-delete")
+                .w_full()
+                .px(10.0)
+                .pb(5.0)
+                .gap(4.0)
+                .child(body(
+                    "Delete remote? This disconnects it and removes its saved profile. Your device key and remote sessions are unchanged.",
+                    13.0,
+                    p.ink,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .justify_center()
+                        .child(pill(
+                            "cancel-delete",
+                            Some(&icons::CANCEL),
+                            "Cancel",
+                            false,
+                            true,
+                            p,
+                            |s: &mut AppState| s.act(|model| model.confirm_delete(None)),
+                        ).label(format!("Cancel deleting remote {identity}")))
+                        .child(pill(
+                            "confirm-delete",
+                            Some(&icons::TRASH),
+                            "Delete remote",
+                            false,
+                            true,
+                            p,
+                            move |s: &mut AppState| s.act(|model| model.delete_remote(&remove_id)),
+                        ).label(format!("Confirm deleting remote {identity}"))),
+                ),
+        );
+    }
+    if connected {
+        card = card.child(divider(p).key("sessions-divider"));
+        let sessions = remote.sessions.as_deref().unwrap_or_default();
+        if sessions.is_empty() {
+            card = card.child(
+                body("No sessions on this host.", 13.0, p.muted)
+                    .key("no-sessions")
+                    .px(12.0)
+                    .py(10.0),
+            );
+        }
+        for session in sessions {
+            let attached = remote.picks.contains(&session.session_id);
+            let (remote_id, session_id) = (id.clone(), session.session_id.clone());
+            let running = session.running;
+            card = card.child(
+                toggle(
+                    &format!("attach-{}", session.session_id),
+                    &format!(
+                        "{} on {identity}, {}",
+                        session.name,
+                        if running { "running" } else { "stopped" }
+                    ),
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(session.name.clone())
+                                .font(sans(16.0, 650.0))
+                                .color(if running { p.ink } else { p.muted })
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            text(if running { "Running" } else { "Stopped" })
+                                .font(sans(12.0, 400.0))
+                                .color(p.muted),
+                        ),
+                    attached,
+                    running,
+                    p,
+                    move |s: &mut AppState| {
+                        s.act(|model| model.toggle_session(&remote_id, &session_id, !attached))
+                    },
+                )
+                .w_full()
+                .h(48.0)
+                .pl(12.0),
+            );
+        }
+    }
+    card
+}
+
+fn key_panel(s: &AppState, p: &Palette) -> El {
+    let model = &s.model;
+    let key = match &model.key {
+        Load::Ready(key) => key.clone(),
+        _ => None,
+    };
+    let error = matches!(model.key, Load::Failed(_));
+    let busy = model.key_busy || matches!(model.key, Load::Loading | Load::Idle);
+    let ready = key.is_some() && !busy && !error;
+    let mut card = panel(p)
+        .key("device-key")
+        .padding(10.0)
+        .gap(4.0)
+        .child(section_title("Device SSH key", p));
+    if let Some(public) = key.as_ref().and_then(|key| key.public_line.clone()) {
+        // Fill every line: the space after the algorithm name is not a better place to break.
+        let algorithm = 0..public.find(' ').map_or(0, |space| space + 2);
+        card = card.child(
+            text(public)
+                .key("device-public-key")
+                .label("Device SSH public key")
+                .font(mono(14.0, 400.0))
+                .color(p.secondary)
+                .wrap_anywhere()
+                .no_wrap_range(algorithm)
+                .selectable(true),
+        );
+    }
+    if let Some(key) = &key {
+        card = card
+            .child(section_title("Fingerprint", p).key("fingerprint-title"))
+            .child(
+                text(key.fingerprint.clone())
+                    .key("device-fingerprint")
+                    .font(mono(13.0, 400.0))
+                    .color(p.secondary)
+                    .wrap_anywhere(),
+            );
+    }
+    if let Load::Failed(reason) = &model.key {
+        card = card.child(body(reason.clone(), 13.0, p.error).key("key-error"));
+    }
+    let mut buttons = Vec::new();
+    if let Some(public) = key.as_ref().and_then(|key| key.public_line.clone()) {
+        buttons.push(pill(
+            "copy-public-key",
+            Some(&icons::COPY),
+            "Copy public key",
+            false,
+            !busy,
+            p,
+            move |s: &mut AppState, tx: &mut rune::Tx| {
+                tx.copy(public.clone());
+                s.model.toast = Some("Public key copied".into());
+            },
+        ));
+    }
+    if !ready && (model.can_create_key || error) {
+        let caption = if busy {
+            "Opening key…"
+        } else if error {
+            "Reload key"
+        } else {
+            "Create device key"
+        };
+        buttons.push(pill(
+            "manage-key",
+            Some(if error { &icons::RETRY } else { &icons::KEY }),
+            caption,
+            false,
+            !busy && !model.active(),
+            p,
+            |s: &mut AppState| s.act(|model| model.manage_key()),
+        ));
+    }
+    if ready {
+        buttons.push(
+            pill(
+                "delete-key",
+                Some(&icons::TRASH),
+                "Delete key",
+                false,
+                !busy,
+                p,
+                |s: &mut AppState| s.act(|model| model.toggle_forget(true)),
+            )
+            .label("Delete device SSH key"),
+        );
+    }
+    if !buttons.is_empty() {
+        card = card.child(
+            row()
+                .key("key-actions")
+                .w_full()
+                .gap(6.0)
+                .justify_center()
+                .flex_wrap()
+                .children(buttons),
+        );
+    }
+    let confirming = model.confirm_forget && ready;
+    let active = model.active();
+    let mut confirm = row().w_full().gap(6.0).justify_center().child(pill(
+        "cancel-forget",
+        Some(&icons::CANCEL),
+        "Cancel",
+        false,
+        confirming,
+        p,
+        |s: &mut AppState| s.act(|model| model.toggle_forget(false)),
+    ));
+    if !active {
+        confirm = confirm.child(pill(
+            "confirm-forget",
+            Some(&icons::TRASH),
+            "Confirm deletion",
+            false,
+            confirming && !model.key_busy,
+            p,
+            |s: &mut AppState| s.act(|model| model.forget_key()),
+        ));
+    }
+    let warning = col()
+        .w_full()
+        .gap(5.0)
+        .child(announced(body(
+            if active {
+                "Disconnect your remotes before deleting this device’s SSH key."
+            } else {
+                "Permanently delete this device’s SSH key and clear its remote and session switches? Saved hosts stay. You’ll need to authorize a new key to reconnect."
+            },
+            13.0,
+            p.ink,
+        )))
+        .child(confirm);
+    card.child(card_reveal("confirm-forget-reveal", confirming, warning))
+}
+
+/// The SSH host profile editor.
+pub fn profile(s: &AppState, p: &Palette) -> El {
+    let editor = &s.model.editor;
+    let editing = editor.editing.is_some();
+    let ready = !editor.saving && s.model.modal.is_none();
+    let help = |label: &'static str| body(label, 13.0, p.muted);
+    let options = col()
+        .w_full()
+        .gap(7.0)
+        .child(form_field(
+            &s.binary,
+            "binary",
+            "Remote Bkpr binary path",
+            ready && editor.advanced,
+            p,
+            |s: &mut AppState| &mut s.binary,
+            focus_next("pin"),
+        ))
+        .child(help(
+            "Leave blank to run bkpr from the remote PATH, or enter an absolute path on the server.",
+        ))
+        .child(form_field(
+            &s.pin,
+            "pin",
+            "Ed25519 public host key (optional)",
+            ready && editor.advanced,
+            p,
+            |s: &mut AppState| &mut s.pin,
+            focus_next("save-profile"),
+        ))
+        .child(help(
+            "If you already have the server’s trusted OpenSSH public host key, paste the full ssh-ed25519 line. This is not your device’s SSH key.",
+        ));
+    let form = panel(p)
+        .padding(14.0)
+        .gap(12.0)
+        .child(body(
+            "Save this SSH endpoint on this device. Saving does not open a connection.",
+            14.0,
+            p.secondary,
+        ))
+        .child(
+            announced(
+                text(if editor.saving {
+                    "Checking saved profile…"
+                } else {
+                    ""
+                })
+                .font(sans(13.0, 400.0))
+                .color(p.muted),
+            )
+            .key("profile-busy")
+            .h(18.0),
+        )
+        .child(form_field(
+            &s.address,
+            "address",
+            "Address",
+            ready,
+            p,
+            |s: &mut AppState| &mut s.address,
+            focus_next("username"),
+        ))
+        .child(help(
+            "Use a hostname or IP. SSH defaults to port 22; to specify a port, use host:port or [IPv6]:port.",
+        ))
+        .child(form_field(
+            &s.username,
+            "username",
+            "SSH username",
+            ready,
+            p,
+            |s: &mut AppState| &mut s.username,
+            focus_next(if editor.advanced { "binary" } else { "advanced" }),
+        ))
+        .child(
+            col()
+                .w_full()
+                .child(advanced_disclosure(
+                    "advanced",
+                    editor.advanced,
+                    ready,
+                    p,
+                    |s: &mut AppState| s.act(|model| model.toggle_advanced()),
+                ))
+                .child(card_reveal("advanced-options", editor.advanced, options)),
+        )
+        .child(
+            help(
+                "Without a saved host key, the first connection asks you to compare the server’s fingerprint through a trusted channel.",
+            )
+            .key("pin-note"),
+        )
+        .children(editor.error.as_ref().map(|error| {
+            announced(
+                text(error.clone())
+                    .key("profile-error")
+                    .font(sans(14.0, 400.0))
+                    .color(p.error)
+                    .wrap_anywhere(),
+            )
+        }))
+        .child(
+            row()
+                .key("profile-actions")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    pill(
+                        "cancel-profile",
+                        None,
+                        "Cancel",
+                        false,
+                        ready,
+                        p,
+                        s.closes(BackLayer::Page),
+                    )
+                    .label("Cancel editing"),
+                )
+                .child(rune::el().grow(1.0))
+                .child(pill(
+                    "save-profile",
+                    None,
+                    if editing {
+                        "Replace profile…"
+                    } else {
+                        "Save profile"
+                    },
+                    true,
+                    ready,
+                    p,
+                    |s: &mut AppState| save_profile(s, false),
+                )),
+        );
+    let heading = form_heading("SSH host profile", 26.0, 8.0, p);
+    // The heading stays put with the back button; only the form under it scrolls.
+    col()
+        .w_full()
+        .h_full()
+        .child(
+            col().w_full().pt(theme::BACK_INSET).items_center().child(
+                row()
+                    .w_full()
+                    .max_w(super::COLUMN)
+                    .px(theme::BACK_INSET)
+                    .child(heading),
+            ),
+        )
+        .child(scroll_view("profile", super::COLUMN, col().padding(14.0).child(form), p).grow(1.0))
+        .child(pinned_back(
+            "Back to manage sessions",
+            super::COLUMN,
+            p,
+            s.closes(BackLayer::Page),
+        ))
+}
+
+/// Validate and save the profile form; `confirmed` answers the replacement prompt.
+pub fn save_profile(s: &mut AppState, confirmed: bool) {
+    let fields = ProfileFields {
+        address: &s.address.text,
+        username: &s.username.text,
+        binary: &s.binary.text,
+        pin: &s.pin.text,
+    };
+    s.model.save_profile(&fields, confirmed);
+    s.flush();
+}

@@ -1,0 +1,542 @@
+//! Scripted headless run of the live app for end-to-end smoke tests.
+//!
+//! Drives the real views with pointer taps through Rune's offscreen stepper, following the
+//! production mobile flow (Manage sessions → connect → attach → Home → workspaces → pane →
+//! chat), captures each screen as a PNG and returns a JSON receipt. The app talks to the
+//! endpoint exactly as it does when windowed: this module only replaces the finger and display.
+
+use crate::app::{AppState, PHONE};
+use crate::model::{Conn, InputState, Load, Modal, Page, Summary};
+use anyhow::{Context, Result, anyhow, bail};
+use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
+use rune::{App, TextEdit};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+/// A host to add through the SSH host profile form before connecting.
+pub struct Setup {
+    /// Address typed into the form.
+    pub address: String,
+    /// SSH user typed into the form.
+    pub username: String,
+    /// Remote bkpr executable typed into the form.
+    pub binary: String,
+}
+
+/// What the scripted run expects from the fixture.
+pub struct Script {
+    /// Directory for the screen captures.
+    pub out: PathBuf,
+    /// Add this host through the form (save, verify fingerprint, trust); otherwise use the
+    /// fixed host.
+    pub setup: Option<Setup>,
+    /// Exact session name to attach and open.
+    pub session: String,
+    /// Text the selected pane shows once attached.
+    pub expect_text: String,
+    /// Line to submit to the pane after the input grant is confirmed.
+    pub input_line: String,
+    /// Text the pane shows after it received the line.
+    pub expect_echo: String,
+    /// Body to post in the first postable channel.
+    pub post: String,
+}
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(40);
+const SETTLE_FRAMES: usize = 60;
+
+struct Driver {
+    stepper: HeadlessStepper<AppState>,
+    out: PathBuf,
+    started: Instant,
+    timings: serde_json::Map<String, Value>,
+}
+
+impl Driver {
+    fn step(&mut self) -> Result<()> {
+        self.stepper.step_frame().map_err(|error| anyhow!(error))?;
+        Ok(())
+    }
+
+    fn state(&self) -> &AppState {
+        self.stepper.state()
+    }
+
+    /// Step frames until `done` holds, failing early if `failed` reports a reason.
+    fn wait(
+        &mut self,
+        label: &str,
+        done: impl Fn(&AppState) -> bool,
+        failed: impl Fn(&AppState) -> Option<String>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            self.step()?;
+            if done(self.state()) {
+                self.timings
+                    .insert(label.into(), json!(start.elapsed().as_millis() as u64));
+                return Ok(());
+            }
+            if let Some(reason) = failed(self.state()) {
+                bail!("{label}: {reason}");
+            }
+            if start.elapsed() > STEP_TIMEOUT {
+                let state = self.state();
+                bail!(
+                    "{label}: timed out on page {:?} (toast {:?}, post {:?}, composer {:?})",
+                    state.model.page,
+                    state.model.toast,
+                    state
+                        .model
+                        .chat
+                        .as_ref()
+                        .and_then(|chat| chat.post_status()),
+                    state.composer.text,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn tap(&mut self, key: &str) -> Result<()> {
+        let runtime = self.stepper.runtime_mut();
+        let (x, y) = runtime
+            .find(key)
+            .with_context(|| format!("{key} is not presented"))?;
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        self.step()
+    }
+
+    /// Capture the screen after its navigation transition has settled (one virtual second).
+    fn snap(&mut self, name: &str) -> Result<()> {
+        self.stepper
+            .step_frames(SETTLE_FRAMES)
+            .map_err(|error| anyhow!(error))?;
+        let (frame, _) = self
+            .stepper
+            .step_and_read_rgba()
+            .map_err(|error| anyhow!(error))?;
+        let path = self.out.join(format!("{name}.png"));
+        rune::render::write_png(&path, frame.width, frame.height, &frame.bytes)
+            .with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// The displayed text of a post, one line per block.
+fn post_text(row: &crate::chat::Row) -> String {
+    let blocks: Vec<&str> = row
+        .body
+        .iter()
+        .map(|block| block.text.text.as_str())
+        .collect();
+    blocks.join("\n")
+}
+
+fn pane_text(state: &AppState) -> Vec<String> {
+    state
+        .model
+        .pane
+        .as_ref()
+        .map(|pane| pane.terminal.text_rows())
+        .unwrap_or_default()
+}
+
+fn pane_failure(state: &AppState) -> Option<String> {
+    if state.model.page != Page::Pane {
+        return Some(
+            state
+                .model
+                .toast
+                .clone()
+                .unwrap_or_else(|| "pane closed".into()),
+        );
+    }
+    None
+}
+
+fn remote_failure(state: &AppState, id: &str) -> Option<String> {
+    match state.model.remote(id).map(|remote| &remote.conn) {
+        Some(Conn::Failed(fault)) => Some(fault.message.clone()),
+        None => Some(format!("remote {id} is not listed")),
+        _ => None,
+    }
+}
+
+/// Run the script against a live app and return the receipt.
+pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
+    std::fs::create_dir_all(&script.out)?;
+    let stepper = app
+        .headless_stepper(HeadlessStepperConfig {
+            size: Some(PHONE),
+            scale: 2.0,
+            dark: true,
+            ..HeadlessStepperConfig::default()
+        })
+        .map_err(|error| anyhow!(error))?;
+    let mut driver = Driver {
+        stepper,
+        out: script.out.clone(),
+        started: Instant::now(),
+        timings: serde_json::Map::new(),
+    };
+    driver.step()?;
+    driver.wait(
+        "setup_loaded_ms",
+        |s| s.model.key.ready().is_some_and(Option::is_some) && s.model.hosts_loaded,
+        |s| match &s.model.key {
+            Load::Failed(error) => Some(error.clone()),
+            _ => s
+                .model
+                .message
+                .as_ref()
+                .filter(|(_, error)| *error)
+                .map(|(message, _)| message.clone()),
+        },
+    )?;
+    driver.snap("01-home")?;
+    driver.tap("manage-sessions")?;
+    driver.wait("open_manage_ms", |s| s.model.page == Page::Manage, |_| None)?;
+
+    let mut setup_receipt = Value::Null;
+    let host = match &script.setup {
+        None => "cli".to_owned(),
+        Some(setup) => {
+            driver.tap("add-remote")?;
+            driver.stepper.update(|state, _| {
+                state.address = TextEdit::new(setup.address.clone());
+                state.username = TextEdit::new(setup.username.clone());
+                state.binary = TextEdit::new(setup.binary.clone());
+            });
+            driver.step()?;
+            driver.snap("01a-profile")?;
+            driver.tap("save-profile")?;
+            driver.wait(
+                "save_profile_ms",
+                |s| s.model.page == Page::Manage && !s.model.editor.saving,
+                |s| s.model.editor.error.clone(),
+            )?;
+            let id = driver
+                .state()
+                .model
+                .remotes
+                .iter()
+                .rev()
+                .find(|remote| remote.host.saved.is_some())
+                .map(|remote| remote.id().to_owned())
+                .context("saved remote not listed")?;
+            driver.tap(&format!("connect-{id}"))?;
+            let probed = id.clone();
+            driver.wait(
+                "host_key_probe_ms",
+                |s| matches!(s.model.modal, Some(Modal::Verify { .. })),
+                move |s| remote_failure(s, &probed),
+            )?;
+            driver.snap("01b-verify")?;
+            let observed = match &driver.state().model.modal {
+                Some(Modal::Verify { key, .. }) => key.clone(),
+                _ => bail!("verification dialog closed"),
+            };
+            driver.tap("trust")?;
+            let trusted = id.clone();
+            driver.wait(
+                "trust_ms",
+                move |s| {
+                    s.model
+                        .remote(&trusted)
+                        .is_some_and(|remote| remote.host.verified())
+                },
+                |s| {
+                    s.model
+                        .message
+                        .as_ref()
+                        .filter(|(_, error)| *error)
+                        .map(|(message, _)| message.clone())
+                },
+            )?;
+            let saved = driver
+                .state()
+                .model
+                .remote(&id)
+                .map(|remote| remote.host.profile.pin_line().to_owned())
+                .context("trusted remote not listed")?;
+            if saved != observed.pin_line {
+                bail!("saved pin differs from the probed key");
+            }
+            setup_receipt = json!({
+                "observed_fingerprint": observed.fingerprint,
+                "saved_pin_line": saved,
+                "saved_id": id,
+            });
+            id
+        }
+    };
+
+    if !driver
+        .state()
+        .model
+        .remote(&host)
+        .is_some_and(|remote| remote.enabled)
+    {
+        driver.tap(&format!("connect-{host}"))?;
+    }
+    let connected = host.clone();
+    driver.wait(
+        "connect_to_sessions_ms",
+        move |s| {
+            s.model
+                .remote(&connected)
+                .is_some_and(|remote| remote.connected())
+        },
+        |s| remote_failure(s, &host),
+    )?;
+    driver.snap("02-manage")?;
+    let session = driver
+        .state()
+        .model
+        .remote(&host)
+        .and_then(|remote| remote.sessions.as_ref())
+        .and_then(|sessions| sessions.iter().find(|entry| entry.name == script.session))
+        .cloned()
+        .with_context(|| format!("session {} not listed", script.session))?;
+    if !driver
+        .state()
+        .model
+        .remote(&host)
+        .is_some_and(|remote| remote.picks.contains(&session.session_id))
+    {
+        driver.tap(&format!("attach-{}", session.session_id))?;
+    }
+    let attached = (host.clone(), session.session_id.clone());
+    driver.wait(
+        "attach_ms",
+        move |s| {
+            s.model
+                .remote(&attached.0)
+                .is_some_and(|remote| remote.picks.contains(&attached.1))
+        },
+        |s| remote_failure(s, &host),
+    )?;
+    driver.tap("back")?;
+    let summarized = (host.clone(), session.session_id.clone());
+    driver.wait(
+        "home_summary_ms",
+        move |s| {
+            s.model.page == Page::Home
+                && s.model.remote(&summarized.0).is_some_and(|remote| {
+                    matches!(remote.summaries.get(&summarized.1), Some(Summary::Ready(_)))
+                })
+        },
+        |s| remote_failure(s, &host),
+    )?;
+    driver.snap("03-home")?;
+
+    driver.tap(&format!("open-session-{}", session.session_id))?;
+    driver.wait(
+        "session_to_catalog_ms",
+        |s| s.model.visit().is_some_and(|visit| visit.catalog.is_some()),
+        |s| s.model.message.as_ref().map(|(message, _)| message.clone()),
+    )?;
+    let (workspace, pane_id) = {
+        let visit = driver.state().model.visit().context("visit closed")?;
+        let catalog = visit.catalog.as_ref().context("catalog missing")?;
+        let workspace = catalog
+            .workspaces
+            .iter()
+            .find(|workspace| !workspace.panes.is_empty())
+            .context("session has no pane")?;
+        (
+            workspace.workspace_id.clone(),
+            workspace.panes[0].pane_id.clone(),
+        )
+    };
+    if !driver
+        .state()
+        .model
+        .visit()
+        .is_some_and(|visit| visit.expanded.contains(&workspace))
+    {
+        driver.tap(&format!("expand-{workspace}"))?;
+    }
+    driver.snap("04-workspaces")?;
+
+    driver.tap(&format!("pane-{pane_id}"))?;
+    let expect = script.expect_text.clone();
+    driver.wait(
+        "pane_tap_to_expected_text_ms",
+        move |s| pane_text(s).iter().any(|row| row.contains(&expect)),
+        pane_failure,
+    )?;
+    let attached_revision = driver
+        .state()
+        .model
+        .pane
+        .as_ref()
+        .map(|pane| pane.terminal.revision());
+    driver.wait(
+        "input_grant_ms",
+        |s| {
+            s.model
+                .pane
+                .as_ref()
+                .is_some_and(|pane| pane.input == InputState::Enabled)
+        },
+        |s| match s.model.pane.as_ref().map(|pane| pane.input) {
+            Some(InputState::Blocked) => Some("input blocked".into()),
+            _ => pane_failure(s),
+        },
+    )?;
+    driver.snap("05-pane")?;
+    driver
+        .stepper
+        .update(|state, _| state.type_line(&script.input_line));
+    driver.step()?;
+    driver.tap("send-line")?;
+    let echo = script.expect_echo.clone();
+    driver.wait(
+        "submit_to_echo_ms",
+        move |s| pane_text(s).iter().any(|row| row.contains(&echo)),
+        pane_failure,
+    )?;
+    driver.snap("06-pane-input")?;
+    let (pane_rows, echoed_revision) = {
+        let pane = driver.state().model.pane.as_ref().context("pane closed")?;
+        (pane.terminal.text_rows(), pane.terminal.revision())
+    };
+
+    driver.tap("back")?;
+    driver.wait(
+        "back_workspaces_ms",
+        |s| s.model.page == Page::Workspaces,
+        |_| None,
+    )?;
+    driver.tap(&format!("chat-{workspace}"))?;
+    driver.wait(
+        "chat_to_current_ms",
+        |s| s.model.chat.as_ref().is_some_and(|chat| chat.live()),
+        |s| {
+            let (error, _) = s.model.chat.as_ref()?.reader.failure()?;
+            Some(error.to_owned())
+        },
+    )?;
+    let channel = driver
+        .state()
+        .model
+        .chat
+        .as_ref()
+        .and_then(|chat| chat.reader.selected.clone())
+        .context("no channel selected")?;
+    if !channel.can_post {
+        bail!("selected channel {} does not accept posts", channel.name);
+    }
+    driver.snap("07-chat")?;
+    driver
+        .stepper
+        .update(|state, _| state.type_draft(&script.post));
+    driver.step()?;
+    driver.tap("post")?;
+    let body = script.post.clone();
+    driver.wait(
+        "post_to_receipt_ms",
+        move |s| {
+            s.model.chat.as_ref().is_some_and(|chat| {
+                chat.composer.sending().is_none()
+                    && chat.rows().any(|row| post_text(row).contains(&body))
+            })
+        },
+        |s| {
+            let chat = s.model.chat.as_ref()?;
+            chat.composer
+                .sending()
+                .is_none()
+                .then(|| chat.post_status())?
+        },
+    )?;
+    driver.snap("08-chat-posted")?;
+    let messages: Vec<Value> = driver
+        .state()
+        .model
+        .chat
+        .as_ref()
+        .map(|chat| {
+            chat.rows()
+                .map(|row| {
+                    json!({
+                        "sequence": row.sequence,
+                        "author": row.author,
+                        "text": post_text(row),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    driver.tap("back")?;
+    driver.step()?;
+    // Leave the foreground as Android does when the app is closed: every watch detaches.
+    // The worker owns no completion signal for detach, so give it a bounded grace period
+    // before the process exits and drops its sockets.
+    driver
+        .stepper
+        .update(|state, _| state.act(|model| model.set_foreground(false)));
+    let grace = Instant::now();
+    while grace.elapsed() < Duration::from_secs(2) {
+        driver.step()?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let total = driver.started.elapsed().as_millis() as u64;
+    Ok(json!({
+        "setup": setup_receipt,
+        "host": driver.state().model.remotes.iter().map(|remote| remote.id().to_owned()).collect::<Vec<_>>(),
+        "session": session,
+        "workspace": workspace,
+        "pane_id": pane_id,
+        "attached_revision": attached_revision,
+        "echoed_revision": echoed_revision,
+        "pane_rows": pane_rows,
+        "channel": {"id": channel.id.0, "name": channel.name},
+        "messages": messages,
+        "timings_ms": driver.timings,
+        "total_ms": total,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{app, fixtures};
+
+    #[test]
+    fn demo_post_tap_reaches_the_backend() {
+        let stepper = app::demo_app()
+            .headless_stepper(HeadlessStepperConfig {
+                size: Some(PHONE),
+                scale: 1.0,
+                dark: true,
+                ..HeadlessStepperConfig::default()
+            })
+            .expect("stepper");
+        let mut driver = Driver {
+            stepper,
+            out: std::env::temp_dir(),
+            started: Instant::now(),
+            timings: serde_json::Map::new(),
+        };
+        driver.step().unwrap();
+        let session = fixtures::sessions()[0].session_id.clone();
+        driver.tap(&format!("open-session-{session}")).unwrap();
+        driver.tap("chat-workspace-rune").unwrap();
+        assert!(driver.state().model.chat.as_ref().unwrap().live());
+        driver.stepper.update(|state, _| state.type_draft("hello"));
+        driver.step().unwrap();
+        driver.tap("post").unwrap();
+        let chat = driver.state().model.chat.as_ref().unwrap();
+        let status = chat.post_status().unwrap_or_default();
+        assert!(status.contains("does not post"), "{status}");
+        assert_eq!(driver.state().composer.text, "hello", "the draft is kept");
+    }
+}

@@ -1,5 +1,6 @@
 """Private native session, real OpenSSH and authenticated synthetic OSC actor."""
 
+import contextlib
 import errno
 import json
 import os
@@ -125,8 +126,9 @@ class Host:
         self.daemon, self.endpoint, self.family = start_jailed_daemon(owned, self.prefix, self.bkpr, bkprd, root)
         self.daemon_id = self.request(self.endpoint, "daemon_info")["daemon"]
         require(self.daemon_id["pid"] == self.daemon.pid, "Unexpected native daemon identity")
-        defaults = {"argv": [str(bash), "--noprofile", "--norc"], "cwd": str(root), "home": owned.env["HOME"],
-                    "isolated_environment": True}
+        defaults = {"argv": [str(bash), "--noprofile", "--norc"], "cwd": str(root),
+                    # The daemon prepares this HOME itself and refuses one that already holds files.
+                    "home": str(root / "shell-home"), "isolated_environment": True}
         opened = self.request(self.endpoint, "session_open", name=SESSION, defaults=defaults, initial=None)
         self.session = opened["session"]
         require(self.session["daemon_id"] == self.daemon_id["daemon_id"] and self.session["name"] == SESSION,
@@ -137,7 +139,7 @@ class Host:
         self.fifo = root / "status"
         os.mkfifo(self.fifo, 0o600)
         spec = {**defaults, "argv": [*defaults["argv"], "-c", "exec bkpr run claude -- -- " + shlex.quote(str(self.fifo))],
-                "isolated_environment": False, "title": None,
+                "home": owned.env["HOME"], "isolated_environment": False, "title": None,
                 "size": {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}}
         self.pane = self.request(self.session_endpoint, "workspace_create", name=WORKSPACE, initial=spec)["pane_id"]
         binding = wait_for(self.managed, "Synthetic actor did not acquire real native launch/conversation authority")
@@ -182,6 +184,19 @@ class Host:
             stream.write(state + "\n")
         wait_for(lambda: self.pane_state().get("title") == f"processed-{state}",
                  "Backend did not process actual PTY status")
+
+    def role(self, command):
+        """Send one Coordinator command as the synthetic agent and return the backend's complete reply."""
+        reply = self.fifo.with_name(self.fifo.name + ".role.json")
+        reply.unlink(missing_ok=True)
+        self.emit(command)
+
+        # The title still reads "processed" when a command repeats, so only the new reply shows it was handled.
+        def complete():
+            with contextlib.suppress(FileNotFoundError, json.JSONDecodeError):
+                return json.loads(reply.read_text())
+
+        return wait_for(complete, f"backend reply to {command}")
 
     def post_report(self, text):
         """Post a user-attention report to #desk as the authenticated synthetic agent."""
@@ -248,9 +263,13 @@ args = {accepted!r}.get(command)
 if args is None:
     raise SystemExit("unrecognized fixture Bkpr command")
 os.chdir({owned.env["HOME"]!r})
-os.execve({str(bkpr)!r}, ({str(bkpr)!r}, *args), {owned.env!r})
+argv = ({str(bkpr)!r}, *args)
+if os.path.exists({str(root / "withhold")!r}):
+    argv = ({str(native(sys.executable))!r}, "-IS", {str(root / "withhold.py")!r}, {str(root / "withhold")!r}, *argv)
+os.execve(argv[0], argv, {owned.env!r})
 """)
         login.chmod(0o500)
+        shutil.copy(Path(__file__).with_name("withhold.py"), root / "withhold.py")
         fixture_passwd(self.jail, user, owned.env["HOME"], login, password_hash=password_hash)
         config = root / "sshd.conf"
         config.write_text(f"""ListenAddress 127.0.0.1
@@ -282,6 +301,15 @@ LogLevel VERBOSE
         owned.command([*self.server, "-t"])
         public = (root / "host.pub").read_text().split()
         return {"address": f"127.0.0.1:{SSH_PORT}", "username": user, "remote_bkpr_bin": str(bkpr)}, " ".join(public[:2])
+
+    def withhold_receipt(self, text):
+        """Lose every reply to a later connection once it has carried `text` to the daemon."""
+        (self.root / "withhold").write_text(text)
+
+    def dispatches(self):
+        """How many times a connection has carried the withheld text."""
+        log = self.root / "withhold.log"
+        return len(log.read_text().splitlines()) if log.exists() else 0
 
     def start_ssh(self, label):
         process = self.owned.start(label, self.server)

@@ -39,4 +39,6 @@ Use `.#mobile-android-stream` with `gui/android/smoke/stream-emulator.sh` when t
 
 Tagged foreground APKs use the builder's `release` profile: optimized Rust, D8 release mode and `debuggable=false`. The builder returns an aligned unsigned APK; the tagged workflow alone signs with the retained phone-test keystore. Never publish a debug build as a tagged asset or replace a published asset in place. Local and PR preview builds remain debug-signed; do not rotate the tagged signing identity when changing build profiles.
 
+`apk.sh` holds the packaging that the Slint and Rune apps share: the SDK and NDK pins (`use_sdk`), notices, resources, DEX and alignment. Its options (`offline_inputs`, `launcher_style`, `entry_time`) are off for the Slint app; leave them off unless its own output is meant to change.
+
 The APK's `assets/licenses` comes from [`licenses/collect.py`](../../licenses/README.md). Anything new inside the APK that Cargo cannot see, such as a font, icon, Java archive or prebuilt library, needs an entry in `licenses/components.toml` with the notice of its exact version.

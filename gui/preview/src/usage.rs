@@ -2,145 +2,99 @@ use crate::{
     AppWindow, Brand, UsageAccountRow, UsageLevel, UsageLimitState, UsageRequirementRow,
     UsageWindowRow,
 };
+use bkpr_mobile_core::usage::{self as rows, UsageChange};
 use bkpr_protocol::usage::{
-    AccountUsage, UsageDetail, UsageGroupKind, UsageObservation, UsageProvider, UsageReportRef,
-    UsageSeverity, UsageSource, UsageSummary, UsageThresholds, UsageUnit, UsageView, UsageWindow,
-    UsageWindowRef, time::RelativeTime,
+    UsageDetail, UsageGroupKind, UsageObservation, UsageProvider, UsageReportRef, UsageSource,
+    UsageSummary, UsageThresholds, UsageUnit, UsageView, UsageWindow, UsageWindowRef,
 };
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
-use std::{cell::RefCell, fmt::Write as _, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
-fn amount(value: f64, unit: &UsageUnit) -> String {
-    match unit {
-        UsageUnit::Fraction {} => {
-            let number = format!("{:.2}", value * 100.0);
-            format!("{}%", number.trim_end_matches('0').trim_end_matches('.'))
-        }
-        UsageUnit::Tokens {} => format!("{value} tokens"),
-        UsageUnit::Requests {} => format!("{value} requests"),
-        UsageUnit::Credits {} => format!("{value} credits"),
-        UsageUnit::Resets {} => format!("{value} resets"),
-        UsageUnit::Currency { code } => format!("{value} {code}"),
-        UsageUnit::Other { label } => format!("{value} {label}"),
-    }
-}
-
-/// The headline amount of a detail row; the full native values stay in `amounts`.
-fn compact_value(window: &UsageWindow) -> String {
-    if let (UsageUnit::Fraction {}, Some(used)) = (&window.unit, window.used_fraction()) {
-        return amount(used, &window.unit);
-    }
-    match (window.used, window.remaining, window.limit) {
-        (Some(used), _, Some(limit)) => {
-            let limit = amount(limit, &window.unit);
-            format!("{used} / {limit}")
-        }
-        (Some(used), _, None) => amount(used, &window.unit),
-        (None, Some(remaining), _) => format!("{} left", amount(remaining, &window.unit)),
-        (None, None, _) => "Unknown".into(),
-    }
-}
-
-/// Whole banked resets left, when the native report counts them exactly.
-fn resets_left(window: &UsageWindow) -> Option<i32> {
-    match (&window.unit, window.remaining) {
-        (UsageUnit::Resets {}, Some(left))
-            if left.is_finite()
-                && left >= 0.0
-                && left.fract() == 0.0
-                && left <= f64::from(i32::MAX) =>
-        {
-            Some(left as i32)
-        }
-        _ => None,
-    }
-}
-
-fn window_row(window: &UsageWindow, thresholds: &UsageThresholds) -> UsageWindowRow {
-    let mut amounts = Vec::with_capacity(3);
-    if window.used.is_none() && window.remaining.is_none() {
-        amounts.push("Usage unknown".into());
-    }
-    for (name, value) in [
-        ("used", window.used),
-        ("remaining", window.remaining),
-        ("limit", window.limit),
-    ] {
-        if let Some(value) = value {
-            amounts.push(format!("{} {name}", amount(value, &window.unit)));
+impl From<rows::Brand> for Brand {
+    fn from(brand: rows::Brand) -> Self {
+        match brand {
+            rows::Brand::None => Self::None,
+            rows::Brand::Claude => Self::Claude,
+            rows::Brand::Openai => Self::Openai,
+            rows::Brand::Opencode => Self::Opencode,
         }
     }
-    let fraction = window.used_fraction();
-    let level = match thresholds.classify(fraction) {
-        Some(UsageSeverity::Normal) => UsageLevel::Normal,
-        Some(UsageSeverity::Warning) => UsageLevel::Warning,
-        Some(UsageSeverity::Critical) => UsageLevel::Danger,
-        None => UsageLevel::Unknown,
-    };
-    UsageWindowRow {
-        id: window.id.as_str().into(),
-        label: if window.label.is_empty() {
-            window.id.as_str()
-        } else {
-            window.label.as_str()
+}
+
+impl From<&rows::UsageWindowRow> for UsageWindowRow {
+    fn from(row: &rows::UsageWindowRow) -> Self {
+        Self {
+            id: row.id.as_str().into(),
+            label: row.label.as_str().into(),
+            value: row.value.as_str().into(),
+            amounts: row.amounts.as_str().into(),
+            reset: row.reset.as_str().into(),
+            expiry: row.expiry.as_str().into(),
+            age: row.age.as_str().into(),
+            duration: row.duration.as_str().into(),
+            show_gauge: row.show_gauge,
+            fraction: row.fraction,
+            counted: row.counted,
+            sections: row.sections,
+            level: match row.level {
+                rows::UsageLevel::Unknown => UsageLevel::Unknown,
+                rows::UsageLevel::Normal => UsageLevel::Normal,
+                rows::UsageLevel::Warning => UsageLevel::Warning,
+                rows::UsageLevel::Danger => UsageLevel::Danger,
+            },
+            native_limit: match row.native_limit {
+                rows::UsageLimitState::Unknown => UsageLimitState::Unknown,
+                rows::UsageLimitState::Limited => UsageLimitState::Limited,
+                rows::UsageLimitState::NotLimited => UsageLimitState::NotLimited,
+            },
+            scope: row.scope.as_str().into(),
         }
-        .into(),
-        value: compact_value(window).into(),
-        amounts: amounts.join(" · ").into(),
-        reset: Default::default(),
-        expiry: Default::default(),
-        age: Default::default(),
-        show_gauge: fraction.is_some(),
-        fraction: fraction.unwrap_or_default().clamp(0.0, 1.0) as f32,
-        counted: resets_left(window).is_some(),
-        sections: resets_left(window).unwrap_or_default(),
-        level,
-        native_limit: match window.limited {
-            Some(true) => UsageLimitState::Limited,
-            Some(false) => UsageLimitState::NotLimited,
-            None => UsageLimitState::Unknown,
-        },
-        scope: window.notes.join("\n").into(),
-        duration: window
-            .duration_seconds
-            .map_or_else(Default::default, |seconds| {
-                format!("Window: {seconds} seconds").into()
-            }),
     }
 }
 
-enum WindowTime {
-    Reset(Option<u64>),
-    Expiry(Option<u64>),
+impl From<&rows::UsageAccountRow> for UsageAccountRow {
+    fn from(row: &rows::UsageAccountRow) -> Self {
+        Self {
+            provider_id: row.provider_id.as_str().into(),
+            provider: row.provider.as_str().into(),
+            brand: row.brand.into(),
+            monogram: row.monogram.as_str().into(),
+            account: row.account.as_str().into(),
+            accent: row.accent,
+            source: row.source.as_str().into(),
+            status: row.status.as_str().into(),
+            muted: row.muted,
+            windows: model(&row.windows),
+            summary: row.summary.as_str().into(),
+            sources_start: row.sources_start,
+            sources_count: row.sources_count,
+        }
+    }
 }
 
-struct WindowTimes {
-    clock: WindowTime,
-    observed_at_ms: u64,
+impl From<&rows::UsageRequirementRow> for UsageRequirementRow {
+    fn from(row: &rows::UsageRequirementRow) -> Self {
+        Self {
+            source: row.source.as_str().into(),
+            message: row.message.as_str().into(),
+            muted: row.muted,
+        }
+    }
 }
 
-struct AccountTimes {
-    prefix: String,
-    observed_at_ms: u64,
-    source_at_ms: Option<u64>,
-    empty_windows: bool,
-    windows: Vec<WindowTimes>,
+fn model<'a, S, T>(rows: &'a [S]) -> ModelRc<T>
+where
+    T: Clone + From<&'a S> + 'static,
+{
+    ModelRc::new(rows.iter().map(T::from).collect::<VecModel<_>>())
 }
 
 /// Resident mobile usage rows; time-only refresh preserves account and window model identity.
 pub struct UsageProjection {
+    rows: rows::UsageProjection,
     accounts: ModelRc<UsageAccountRow>,
     details: ModelRc<UsageAccountRow>,
     requirements: ModelRc<UsageRequirementRow>,
-    clocks: [UsageClocks; 2],
-}
-
-#[derive(Default)]
-struct UsageClocks {
-    accounts: Vec<AccountTimes>,
-    rows: Range<usize>,
-    projected_at_ms: Option<u64>,
-    next_change_at_ms: Option<u64>,
 }
 
 impl UsageProjection {
@@ -164,294 +118,26 @@ impl UsageProjection {
     /// With `open`, only that tile's Summary row, or its original observations when `details`
     /// is set, is refreshed; without it, every row of the selected mode is.
     pub fn refresh_time(&mut self, now_ms: u64, details: bool, open: Option<usize>) -> Option<u64> {
-        let count = self.clocks[usize::from(details)].accounts.len();
-        let visible =
-            match open.and_then(|index| self.accounts.row_data(index).map(|row| (index, row))) {
-                None => 0..count,
-                Some((index, _)) if !details => index..index + 1,
-                Some((_, row)) => {
-                    let start = usize::try_from(row.sources_start).unwrap_or(0).min(count);
-                    let end = start + usize::try_from(row.sources_count).unwrap_or(0);
-                    start..end.min(count)
-                }
-            };
-        let clock = &mut self.clocks[usize::from(details)];
-        if clock.rows == visible
-            && clock
-                .projected_at_ms
-                .is_some_and(|previous| now_ms >= previous)
-            && clock
-                .next_change_at_ms
-                .is_none_or(|deadline| now_ms < deadline)
-        {
-            return clock.next_change_at_ms;
-        }
-        let rows = if details {
+        let shown = if details {
             &self.details
         } else {
             &self.accounts
         };
-        let mut next = None;
-        for index in visible.clone() {
-            let times = &clock.accounts[index];
-            let mut row = rows.row_data(index).expect("usage account timing row");
-            let age = RelativeTime::observation_age(times.observed_at_ms, now_ms);
-            note_deadline(&mut next, age);
-            let mut status = times.prefix.clone();
-            if age.is_unknown() {
-                status.push_str(" · Observation age unknown");
-            } else {
-                write!(status, " · Observed {age} ago").unwrap();
-            }
-            if let Some(source_at_ms) = times.source_at_ms {
-                let age = RelativeTime::observation_age(source_at_ms, now_ms);
-                note_deadline(&mut next, age);
-                if age.is_unknown() {
-                    status.push_str(" · Provider age unknown");
-                } else {
-                    write!(status, " · Provider data {age} old").unwrap();
+        self.rows
+            .refresh_time(now_ms, details, open, |change| match change {
+                UsageChange::Account(index, row) => {
+                    if let Some(mut account) = shown.row_data(index) {
+                        account.status = row.status.as_str().into();
+                        shown.set_row_data(index, account);
+                    }
                 }
-            }
-            if times.empty_windows {
-                status.push_str(" · No windows reported");
-            }
-            if row.status.as_str() != status.as_str() {
-                row.status = status.into();
-                rows.set_row_data(index, row.clone());
-            }
-            for (window_index, timing) in times.windows.iter().enumerate() {
-                let mut window = row
-                    .windows
-                    .row_data(window_index)
-                    .expect("usage window timing row");
-                let age = RelativeTime::observation_age(timing.observed_at_ms, now_ms);
-                note_deadline(&mut next, age);
-                let age_label = if age.is_unknown() {
-                    "Quantity observation age unknown".into()
-                } else {
-                    format!("Quantity observed {age} ago")
-                };
-                let mut changed = window.age.as_str() != age_label.as_str();
-                if changed {
-                    window.age = age_label.into();
+                UsageChange::Window(index, window, row) => {
+                    if let Some(account) = shown.row_data(index) {
+                        account.windows.set_row_data(window, row.into());
+                    }
                 }
-                let (timestamp, target, unknown, due, prefix) = match &timing.clock {
-                    WindowTime::Reset(timestamp) => (
-                        timestamp,
-                        &mut window.reset,
-                        "Reset unknown",
-                        "Reset due · awaiting update",
-                        "Resets in",
-                    ),
-                    WindowTime::Expiry(timestamp) => (
-                        timestamp,
-                        &mut window.expiry,
-                        "Next expiry unknown",
-                        "Next expiry elapsed · awaiting update",
-                        "Next expiry in",
-                    ),
-                };
-                let time = RelativeTime::until_reset(*timestamp, now_ms);
-                note_deadline(&mut next, time);
-                let label = if time.is_unknown() {
-                    unknown.into()
-                } else if time.is_due() {
-                    due.into()
-                } else {
-                    format!("{prefix} {time}")
-                };
-                if target.as_str() != label.as_str() {
-                    *target = label.into();
-                    changed = true;
-                }
-                if changed {
-                    row.windows.set_row_data(window_index, window);
-                }
-            }
-        }
-        clock.rows = visible;
-        clock.projected_at_ms = Some(now_ms);
-        clock.next_change_at_ms = next;
-        next
+            })
     }
-}
-
-fn note_deadline(next: &mut Option<u64>, value: RelativeTime) {
-    if let Some(deadline) = value.next_change_at_ms {
-        *next = Some(next.map_or(deadline, |previous| previous.min(deadline)));
-    }
-}
-
-fn provenance(source: &UsageSource) -> String {
-    format!(
-        "{} · Pane {} · Launch {}",
-        source.harness.display_name(),
-        source.pane_id,
-        source.launch_id
-    )
-}
-
-fn observation_windows(usage: &AccountUsage) -> &[UsageWindow] {
-    match &usage.observation {
-        UsageObservation::Available { windows, .. } => windows,
-        UsageObservation::Unavailable { .. } => &[],
-    }
-}
-
-/// Give a Summary row its tile face: provider mark and the accessible description of every quota.
-fn decorate_tile(row: &mut UsageAccountRow, status: &str) {
-    row.brand = match row.provider_id.as_str() {
-        "anthropic" => Brand::Claude,
-        "openai" | "openai-codex" => Brand::Openai,
-        "opencode" | "opencode-go" => Brand::Opencode,
-        _ => Brand::None,
-    };
-    row.monogram = row
-        .provider
-        .chars()
-        .find(|character| character.is_alphanumeric())
-        .map_or_else(String::new, |character| character.to_uppercase().collect())
-        .into();
-    let mut summary = row.provider.to_string();
-    if !row.account.is_empty() {
-        write!(summary, ", {}", row.account).unwrap();
-    }
-    write!(summary, ". {status}").unwrap();
-    for window in row.windows.iter() {
-        write!(summary, ". {}: {}", window.label, window.amounts).unwrap();
-        match window.native_limit {
-            UsageLimitState::Limited => summary.push_str(", limited by provider"),
-            UsageLimitState::NotLimited => summary.push_str(", not limited"),
-            UsageLimitState::Unknown => {}
-        }
-    }
-    row.summary = summary.into();
-}
-
-/// The period that places a quota among its account's others, shortest first.
-///
-/// OpenCode Go names its periods without always reporting a duration. The named values only
-/// order rows: a billing month has no fixed length, so none is ever displayed.
-fn ordering_period(provider_id: &str, window: &UsageWindow) -> Option<u64> {
-    const HOUR: u64 = 3_600;
-    const DAY: u64 = 24 * HOUR;
-    if window.duration_seconds.is_some() || provider_id != "opencode-go" {
-        return window.duration_seconds;
-    }
-    // Omp scopes an ID as a JSON array that starts with the native limit ID.
-    let id = window
-        .id
-        .strip_prefix("[\"")
-        .and_then(|scoped| scoped.split_once('"'))
-        .map_or(window.id.as_str(), |(id, _)| id);
-    match id {
-        "rolling" | "rolling-5h" | "5h" => Some(5 * HOUR),
-        "weekly" => Some(7 * DAY),
-        "monthly" => Some(30 * DAY),
-        _ => None,
-    }
-}
-
-fn display_account<'a>(
-    source: &UsageSource,
-    usage: &AccountUsage,
-    (kind, multiple): (UsageGroupKind, bool),
-    provenance: String,
-    windows: impl Iterator<Item = (u64, &'a UsageWindow)>,
-    thresholds: &UsageThresholds,
-) -> (UsageAccountRow, AccountTimes) {
-    let account = &usage.account;
-    let mut label = if multiple {
-        match kind {
-            UsageGroupKind::LocalProfile => "Local profile".into(),
-            UsageGroupKind::Account => account
-                .account_label
-                .as_deref()
-                .or(account.account_id.as_deref())
-                .unwrap_or("Account")
-                .into(),
-            UsageGroupKind::Unverified => account.account_label.as_deref().map_or_else(
-                || "Unknown account".into(),
-                |label| format!("Unverified · {label}"),
-            ),
-        }
-    } else {
-        String::new()
-    };
-    if multiple
-        && kind == UsageGroupKind::Unverified
-        && source.harness == bkpr_protocol::HarnessKind::Omp
-        && let Some(local_id) = account.local_id.as_deref()
-    {
-        write!(label, " · Credential {local_id}").unwrap();
-    }
-    let mut windows: Vec<_> = windows.collect();
-    // Stable, so equal periods and quotas without one keep the daemon's order.
-    windows.sort_by_key(|(_, window)| {
-        ordering_period(&account.provider_id, window).unwrap_or(u64::MAX)
-    });
-    let (window_times, window_rows): (Vec<_>, Vec<_>) = windows
-        .into_iter()
-        .map(|(at_ms, window)| {
-            (
-                WindowTimes {
-                    clock: match window.unit {
-                        UsageUnit::Resets {} => WindowTime::Expiry(window.next_expiry_at_ms),
-                        _ => WindowTime::Reset(window.resets_at_ms),
-                    },
-                    observed_at_ms: at_ms,
-                },
-                window_row(window, thresholds),
-            )
-        })
-        .unzip();
-    let origin = if source.live {
-        "Live source"
-    } else {
-        "Stale · source ended"
-    };
-    let (prefix, source_at_ms, empty_windows) = match &usage.observation {
-        UsageObservation::Available { source_at_ms, .. } => {
-            (origin.into(), *source_at_ms, window_rows.is_empty())
-        }
-        UsageObservation::Unavailable { reason } => {
-            (format!("Unavailable: {reason} · {origin}"), None, false)
-        }
-    };
-    let observed_at_ms = window_times
-        .iter()
-        .map(|time| time.observed_at_ms)
-        .min()
-        .unwrap_or(usage.observed_at_ms);
-    let provider = if account.provider_name.is_empty() {
-        &account.provider_id
-    } else {
-        &account.provider_name
-    };
-    (
-        UsageAccountRow {
-            provider_id: account.provider_id.as_str().into(),
-            provider: provider.as_str().into(),
-            brand: Brand::None,
-            monogram: Default::default(),
-            account: label.into(),
-            accent: -1,
-            source: provenance.into(),
-            status: Default::default(),
-            muted: !source.live,
-            windows: ModelRc::new(VecModel::from(window_rows)),
-            summary: Default::default(),
-            sources_start: 0,
-            sources_count: 0,
-        },
-        AccountTimes {
-            prefix,
-            observed_at_ms,
-            source_at_ms,
-            empty_windows,
-            windows: window_times,
-        },
-    )
 }
 
 /// Format the daemon's Summary and original Details with client-owned severity and clocks.
@@ -460,97 +146,13 @@ pub fn usage_projection(
     now_ms: u64,
     thresholds: &UsageThresholds,
 ) -> UsageProjection {
-    let mut accounts = Vec::new();
-    let mut times = Vec::new();
-    let mut details = Vec::new();
-    let mut detail_times = Vec::new();
-    for provider in &snapshot.providers {
-        let multiple = provider.multiple_accounts;
-        for (index, group) in provider.summary.iter().enumerate() {
-            let (source, usage) = snapshot.report(group.selected);
-            let (mut row, time) = display_account(
-                source,
-                usage,
-                (group.kind, multiple),
-                if group.agents == 1 {
-                    provenance(source)
-                } else {
-                    format!("{} agents", group.agents)
-                },
-                group.windows.iter().map(|&reference| {
-                    let (_, usage, window) = snapshot.window(reference);
-                    (usage.window_sample_at_ms(window), window)
-                }),
-                thresholds,
-            );
-            decorate_tile(&mut row, &time.prefix);
-            // Several native accounts can share one tile; a ring only tells tiles apart.
-            if provider.summary.len() > 1 {
-                row.accent = index as i32;
-            }
-            // Every original observation that the daemon placed in this Summary group.
-            row.sources_start = details.len() as i32;
-            row.sources_count = group.reports.len() as i32;
-            for &reference in &group.reports {
-                let (source, usage) = snapshot.report(reference);
-                let kind = UsageGroupKind::from_account(source.harness, &usage.account);
-                let (detail, time) = display_account(
-                    source,
-                    usage,
-                    (kind, multiple),
-                    provenance(source),
-                    observation_windows(usage)
-                        .iter()
-                        .map(|window| (usage.window_sample_at_ms(window), window)),
-                    thresholds,
-                );
-                details.push(detail);
-                detail_times.push(time);
-            }
-            accounts.push(row);
-            times.push(time);
-        }
+    let rows = rows::usage_projection(snapshot, now_ms, thresholds);
+    UsageProjection {
+        accounts: model(&rows.accounts),
+        details: model(&rows.details),
+        requirements: model(&rows.requirements),
+        rows,
     }
-    let requirements = snapshot
-        .sources
-        .iter()
-        .filter_map(|source| {
-            let requirement = source.report.version_requirement.as_ref()?;
-            Some(UsageRequirementRow {
-                source: if source.live {
-                    provenance(source)
-                } else {
-                    format!("Stale · source ended · {}", provenance(source))
-                }
-                .into(),
-                message: format!(
-                    "Usage requires {} {} or later\nReported version: {}",
-                    source.harness.display_name(),
-                    requirement.minimum_version,
-                    requirement.actual_version.as_deref().unwrap_or("unknown")
-                )
-                .into(),
-                muted: !source.live,
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut projection = UsageProjection {
-        accounts: ModelRc::new(VecModel::from(accounts)),
-        details: ModelRc::new(VecModel::from(details)),
-        requirements: ModelRc::new(VecModel::from(requirements)),
-        clocks: [
-            UsageClocks {
-                accounts: times,
-                ..UsageClocks::default()
-            },
-            UsageClocks {
-                accounts: detail_times,
-                ..UsageClocks::default()
-            },
-        ],
-    };
-    projection.refresh_time(now_ms, false, None);
-    projection
 }
 
 fn fixture_snapshot(now_ms: u64) -> UsageView {
@@ -778,7 +380,7 @@ fn fixture_view(sources: Vec<UsageSource>) -> UsageView {
                 accounts: vec![account],
                 reports: vec![reference],
                 selected: reference,
-                windows: observation_windows(usage)
+                windows: rows::observation_windows(usage)
                     .iter()
                     .enumerate()
                     .map(|(index, _)| UsageWindowRef(reference, index as u8))

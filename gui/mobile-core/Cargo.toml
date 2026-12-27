@@ -1,0 +1,42 @@
+[package]
+name = "bkpr-mobile-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Presentation rules shared by the mobile front ends, without a UI toolkit."
+
+[dependencies]
+anyhow = { version = "1", optional = true }
+bkpr-file-icons = { path = "../../crates/bkpr-file-icons", optional = true }
+bkpr-foreground-transport = { path = "../transport", optional = true }
+bkpr-protocol = { path = "../../crates/bkpr-protocol" }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+url = "2"
+
+[features]
+# Connected chat, on top of the native transport.
+history = [
+    "dep:anyhow",
+    "dep:bkpr-file-icons",
+    "dep:bkpr-foreground-transport",
+    "dep:chrono",
+    "dep:tokio",
+]
+# Clipboard and download services of the host platform.
+platform = ["dep:anyhow", "dep:bkpr-foreground-transport"]
+# UnifiedPush pairing and notification taps.
+push = [
+    "dep:anyhow",
+    "dep:bkpr-foreground-transport",
+    "dep:serde",
+    "dep:tokio",
+    "tokio/rt",
+]
+# Durable preferences; the web preview has no file system.
+storage = ["dep:anyhow", "dep:serde", "dep:serde_json", "dep:tempfile"]

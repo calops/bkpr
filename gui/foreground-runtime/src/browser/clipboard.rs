@@ -2,8 +2,12 @@ use super::{Page, PaneBrowser};
 use crate::{ClipboardPlatform, ConsentAccess, FiniteWork};
 use anyhow::{Context, Result};
 use bkpr_foreground_transport::{
-    ClipboardDecision, ClipboardOperation, ClipboardPending, ClipboardReceiver, ClipboardResponse,
-    ClipboardResult, ClipboardSender, clipboard_channel,
+    ClipboardDecision, ClipboardPending, ClipboardReceiver, ClipboardResponse, ClipboardSender,
+    clipboard_channel,
+};
+use bkpr_mobile_core::platform::{
+    CLIPBOARD_BUSY, CLIPBOARD_INTERRUPTED, CLIPBOARD_NOTICE, CLIPBOARD_TIMED_OUT,
+    clipboard_outcome, clipboard_prompt, clipboard_unconfirmed,
 };
 use slint::SharedString;
 use std::{
@@ -50,7 +54,7 @@ impl Drop for BusyLease {
 impl Clipboard {
     pub(super) fn pause(&mut self) {
         if self.inflight.is_some() {
-            self.notice = Some("Clipboard access was interrupted; its outcome may be unknown. Nothing was retried.".into());
+            self.notice = Some(CLIPBOARD_INTERRUPTED.into());
         }
         self.finish();
     }
@@ -179,7 +183,7 @@ impl PaneBrowser {
                 clipboard.generation
             ));
             self.view
-                .set_backend_prompt_heading("Clipboard access".into());
+                .set_backend_prompt_heading(CLIPBOARD_NOTICE.into());
             self.view.set_backend_prompt_context("".into());
             self.view.set_backend_prompt_message(notice.as_str().into());
             self.view.set_backend_prompt_affirm("Close".into());
@@ -204,27 +208,16 @@ impl PaneBrowser {
         }) else {
             return false;
         };
-        let (heading, message, affirmation) = match &pending.request.operation {
-            ClipboardOperation::Read { .. } => (
-                "Share clipboard with this terminal?",
-                "The application running in this pane wants to read your system clipboard. Only approve if you trust this application.",
-                "Share clipboard",
-            ),
-            ClipboardOperation::Write { .. } => (
-                "Replace system clipboard?",
-                "The application running in this pane wants to replace your system clipboard. Existing clipboard contents will be replaced.",
-                "Copy to clipboard",
-            ),
-        };
+        let prompt = clipboard_prompt(&pending.request.operation);
         self.view.set_backend_prompt_key(slint::format!(
             "clipboard:{}:{}",
             source.generation,
             pending.request_id
         ));
-        self.view.set_backend_prompt_heading(heading.into());
+        self.view.set_backend_prompt_heading(prompt.heading.into());
         self.view.set_backend_prompt_context(source.context.clone());
-        self.view.set_backend_prompt_message(message.into());
-        self.view.set_backend_prompt_affirm(affirmation.into());
+        self.view.set_backend_prompt_message(prompt.message.into());
+        self.view.set_backend_prompt_affirm(prompt.affirm.into());
         self.view.set_backend_prompt_notice(false);
         self.view
             .set_backend_prompt_busy(clipboard.inflight.is_some());
@@ -259,25 +252,29 @@ impl PaneBrowser {
             return;
         }
         if approve && clipboard.worker_busy.swap(true, Ordering::AcqRel) {
-            self.view.set_backend_prompt_error(
-                "Clipboard is still finishing an earlier operation. You can deny this request."
-                    .into(),
-            );
+            self.view.set_backend_prompt_error(CLIPBOARD_BUSY.into());
             return;
         }
         clipboard.answered = Some(pending.request_id.clone());
         clipboard.inflight = Some(pending.clone());
         let weak = Rc::downgrade(self);
         let timed_source = source.clone();
-        clipboard.deadline.start(slint::TimerMode::SingleShot, Duration::from_secs(10), move || {
-            if let Some(owner) = weak.upgrade().filter(|owner| owner.clipboard_source(&timed_source)) {
-                let mut clipboard = owner.clipboard.borrow_mut();
-                clipboard.finish();
-                clipboard.notice = Some("Clipboard access timed out. Its outcome may be unknown; nothing was retried.".into());
-                drop(clipboard);
-                owner.project_role_prompt();
-            }
-        });
+        clipboard.deadline.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_secs(10),
+            move || {
+                if let Some(owner) = weak
+                    .upgrade()
+                    .filter(|owner| owner.clipboard_source(&timed_source))
+                {
+                    let mut clipboard = owner.clipboard.borrow_mut();
+                    clipboard.finish();
+                    clipboard.notice = Some(CLIPBOARD_TIMED_OUT.into());
+                    drop(clipboard);
+                    owner.project_role_prompt();
+                }
+            },
+        );
         let access = ConsentAccess::new(source.foreground.clone());
         clipboard.access = Some(access.clone());
         if !approve {
@@ -314,30 +311,7 @@ impl PaneBrowser {
                 else {
                     return;
                 };
-                let (response, notice) = match result {
-                    Ok(response) => {
-                        let notice = match response.result {
-                        ClipboardResult::Success => None,
-                        ClipboardResult::Denied => Some("System clipboard access was denied.".into()),
-                        ClipboardResult::Unsupported => Some("This clipboard selection or format is not supported. No contents were substituted.".into()),
-                        ClipboardResult::Busy => Some("The system clipboard is busy. Nothing was retried.".into()),
-                        ClipboardResult::InvalidData => Some("Clipboard data was invalid or exceeded the transfer limit. No contents were substituted.".into()),
-                        ClipboardResult::IoError => Some("System clipboard access failed. Nothing was retried.".into()),
-                    };
-                        (response, notice)
-                    }
-                    Err(error) => (
-                        ClipboardResponse {
-                            result: ClipboardResult::IoError,
-                            contents: Vec::new(),
-                            available: Vec::new(),
-                            remember: false,
-                        },
-                        Some(format!(
-                            "Clipboard operation failed: {error:#}. Nothing was retried."
-                        )),
-                    ),
-                };
+                let (response, notice) = clipboard_outcome(result);
                 owner.send_clipboard(source, pending, response, notice);
             },
         );
@@ -392,9 +366,7 @@ impl PaneBrowser {
             clipboard.finish();
             clipboard.notice = match result {
                 Ok(()) => notice,
-                Err(error) => Some(format!(
-                    "Clipboard response unconfirmed: {error:#}. Nothing was retried."
-                )),
+                Err(error) => Some(clipboard_unconfirmed(&error)),
             };
             drop(clipboard);
             owner.project_role_prompt();

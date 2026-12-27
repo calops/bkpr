@@ -1,5 +1,6 @@
 package dev.bkpr.android;
 
+import android.app.Activity;
 import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -46,7 +47,8 @@ final class AttachmentDownloads {
     private static final int MAX_ACTIVE = 8;
     private static final int MAX_TRANSFERS = 64;
     private long owner;
-    private final BkprActivity activity;
+    private final Activity activity;
+    private final ActivityBridge bridge;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService notifications = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "bkpr-download-notify");
@@ -98,8 +100,9 @@ final class AttachmentDownloads {
         }
     }
 
-    AttachmentDownloads(BkprActivity activity) {
+    AttachmentDownloads(Activity activity, ActivityBridge bridge) {
         this.activity = activity;
+        this.bridge = bridge;
     }
 
     static Intent folderPicker() {
@@ -117,7 +120,7 @@ final class AttachmentDownloads {
         int flags = data.getFlags() & (READ | WRITE);
         if (tree == null || !"content".equals(tree.getScheme())
                 || (flags & (READ | WRITE)) != (READ | WRITE) || !DocumentsContract.isTreeUri(tree)) {
-            activity.notice("That folder did not grant write access.");
+            bridge.notice("That folder did not grant write access.");
             return;
         }
         worker.execute(() -> setFolder(tree, flags));
@@ -132,7 +135,7 @@ final class AttachmentDownloads {
     }
 
     private void publishFolder() {
-        activity.downloadFolderChanged(owner, preferences().getString(LABEL, ""));
+        bridge.downloadFolderChanged(owner, preferences().getString(LABEL, ""));
     }
 
     private void setFolder(Uri tree, int flags) {
@@ -160,7 +163,7 @@ final class AttachmentDownloads {
             if (took && !next.equals(old)) {
                 release(resolver, tree);
             }
-            activity.notice("Could not change the download folder.");
+            bridge.notice("Could not change the download folder.");
             return;
         }
         if (old != null && !old.equals(next)) {
@@ -256,10 +259,10 @@ final class AttachmentDownloads {
         if (pending == null) return;
         if (!enqueueNotification(() -> {
             if (!deliverCompletion(pending)) {
-                activity.notice("Saved to " + pending.label + ".");
+                bridge.notice("Saved to " + pending.label + ".");
             }
         })) {
-            activity.notice("Saved to " + pending.label + ".");
+            bridge.notice("Saved to " + pending.label + ".");
         }
     }
 
@@ -358,11 +361,11 @@ final class AttachmentDownloads {
                 finishSuccess(transfer, destination, mime, label);
             } catch (RuntimeException error) {
                 // The completed file stays published even when notification delivery fails.
-                activity.notice("Saved to " + label + ".");
+                bridge.notice("Saved to " + label + ".");
             }
         } else {
             cancelTransfer(transfer);
-            activity.notice(failure == null
+            bridge.notice(failure == null
                     ? "Could not save the attachment. Check the download folder in Settings."
                     : failure);
         }
@@ -442,7 +445,7 @@ final class AttachmentDownloads {
             synchronized (this) {
                 pendingCompletion = pending;
             }
-            activity.requestNotificationPermission(this::completionPermissionChanged);
+            bridge.requestNotificationPermission(this::completionPermissionChanged);
             return;
         }
         boolean notified;
@@ -454,7 +457,7 @@ final class AttachmentDownloads {
         } catch (ExecutionException | RejectedExecutionException error) {
             notified = false;
         }
-        if (!notified) activity.notice("Saved to " + label + ".");
+        if (!notified) bridge.notice("Saved to " + label + ".");
     }
 
     private static int cumulativePercent(long total, long received, long published) {

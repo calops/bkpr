@@ -32,8 +32,8 @@ class Collect(unittest.TestCase):
                 "licenses": [{"id": name, "text": text, "source_path": path,
                               "used_by": [{"crate": package}]} for name, text, path in licenses]}
 
-    def collect(self, report, supplements=None, accepted=()):
-        crates, texts = collect.collect_crates([report], supplements or {}, accepted)
+    def collect(self, report, supplements=None, accepted=(), repositories=()):
+        crates, texts = collect.collect_crates([report], supplements or {}, accepted, repositories)
         return crates["demo-1.0.0"], texts
 
     def test_missing_text_fails_until_supplied(self):
@@ -42,6 +42,25 @@ class Collect(unittest.TestCase):
             self.collect(report)
         _, texts = self.collect(report, {"demo-1.0.0": {"MIT": ["crate:COPY"]}})
         self.assertEqual(list(texts), ["Copyright Demo\n"])
+
+    def test_a_component_covers_the_crates_of_its_repository(self):
+        repository = "https://example.org/kit"
+        report = self.report(("MIT", "generic", None), source=f"git+{repository}?rev=1#1")
+        record, _ = self.collect(report, repositories=[repository])
+        self.assertEqual(record["selected"], {"MIT"})
+        with self.assertRaisesRegex(SystemExit, "demo-1.0.0: MIT"):
+            self.collect(report, repositories=["https://example.org/other"])
+
+    def test_a_local_crate_is_credited_only_to_the_component_that_claims_it(self):
+        kit = {"source": "https://example.org/kit", "crates": "kit", "files": ["kit:LICENSE"]}
+        notices = {"source": "https://example.org/notices", "files": ["shared:LICENSE"]}
+        crates = {name: {"source": source, "root": self.root / path} for name, source, path in (
+            ("patched", None, "kit/crates/a"), ("ours", None, "kitchen"),
+            ("fetched", "registry+x", "kit/b"), ("beside a notice", None, "shared/c"))}
+        roots = {"kit": self.root / "kit/crates/..", "shared": self.root / "shared"}
+        collect.credit_components(crates, roots, [kit, notices])
+        self.assertEqual([record["source"] for record in crates.values()],
+                         ["https://example.org/kit", None, "registry+x", None])
 
     def test_unfilled_template_needs_a_copyright_line(self):
         report = self.report(("MIT", "Copyright (c) <year> <copyright holders>", "/LICENSE"))

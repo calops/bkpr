@@ -1,33 +1,28 @@
 use crate::{
     ChatAttachment, ChatBlock, ChatBlockKind, ChatTableAlignment, ChatTableCell, ChatTableRow,
 };
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+pub use bkpr_mobile_core::chat_markdown::AttachmentCaption;
+use bkpr_mobile_core::chat_markdown::{self as core, InlineText};
 use slint::{ModelRc, StyledText, VecModel};
-use std::{borrow::Cow, ops::Range};
 
-// GFM pads short rows with empty cells. Bound that expansion before building UI models.
-const TABLE_CELL_BUDGET: usize = 2048;
+/// Slint's inline text for the shared Markdown projection.
+#[derive(Clone, Default)]
+pub struct Styled(StyledText);
 
-struct ParsedImage {
-    span: Range<usize>,
-    alt: String,
-    destination: String,
+impl InlineText for Styled {
+    fn plain(text: &str) -> Self {
+        Self(StyledText::from_plain_text(text))
+    }
+
+    fn from_markdown(source: &str) -> Option<Self> {
+        StyledText::from_markdown(source).ok().map(Self)
+    }
 }
 
 /// Project a UTF-8 chat body once for the shared timeline. The original body is
 /// not modified, and untrusted markup cannot fetch assets or open links.
 pub fn chat_markdown(body: &str) -> ModelRc<ChatBlock> {
     chat_markdown_with_attachments(body, &[], [])
-}
-
-/// A display annotation for one committed inline attachment caption.
-pub struct AttachmentCaption<'a> {
-    /// Exact UTF-8 byte range in the unchanged post body.
-    pub range: Range<usize>,
-    /// Opaque ASCII action key (`A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`).
-    pub action_key: &'a str,
-    /// Optional resolved display glyph, not part of the range or action key.
-    pub glyph: Option<&'a str>,
 }
 
 /// Project previewable same-post `attachment:` images as lazy image blocks.
@@ -39,812 +34,81 @@ pub fn chat_markdown_with_attachments<'a>(
     attachments: &[ChatAttachment],
     captions: impl IntoIterator<Item = AttachmentCaption<'a>>,
 ) -> ModelRc<ChatBlock> {
-    let mut captions: Vec<_> = captions
-        .into_iter()
-        .filter(
-            |AttachmentCaption {
-                 range, action_key, ..
-             }| {
-                range.start < range.end
-                    && body
-                        .get(range.clone())
-                        .and_then(attachment_label)
-                        .is_some_and(|label| !label.is_empty() && !label.contains(['\r', '\n']))
-                    && !action_key.is_empty()
-                    && action_key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-            },
-        )
+    let attachments: Vec<_> = attachments
+        .iter()
+        .map(|attachment| core::ChatAttachment {
+            id: attachment.id.to_string(),
+            name: attachment.name.to_string(),
+            description: attachment.description.to_string(),
+            previewable: attachment.previewable,
+        })
         .collect();
-    captions.sort_unstable_by_key(|caption| caption.range.start);
-    let mut end = 0;
-    captions.retain(|caption| {
-        if caption.range.start < end {
-            return false;
-        }
-        end = caption.range.end;
-        true
-    });
-    ModelRc::new(VecModel::from(blocks(body, attachments, &captions)))
+    chat_blocks(core::chat_markdown_with_attachments(
+        body,
+        &attachments,
+        captions,
+    ))
 }
 
-type Edit<'a> = (Range<usize>, Option<&'a AttachmentCaption<'a>>);
-
-const INLINE_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
-
-fn blocks(
-    body: &str,
-    attachments: &[ChatAttachment],
-    captions: &[AttachmentCaption<'_>],
-) -> Vec<ChatBlock> {
-    let mut result = Vec::new();
-    let options = INLINE_OPTIONS | Options::ENABLE_TABLES;
-    let mut events = Parser::new_ext(body, options).into_offset_iter();
-    let mut table_cells_left = TABLE_CELL_BUDGET;
-    let mut next_image_slot = 0;
-    let mut end = 0;
-    while let Some((event, outer)) = events.next() {
-        let gap = append_gap(body, end..outer.start.max(end), captions, &mut result);
-        end = outer.end.max(end);
-        let mut visibility = SourceVisibility::new(&outer, captions);
-        let fallback_kind = if matches!(event, Event::Start(Tag::CodeBlock(_))) {
-            ChatBlockKind::Code
-        } else {
-            ChatBlockKind::Prose
-        };
-        let block = match event {
-            Event::Start(Tag::Table(alignments)) => table(
-                body,
-                &mut events,
-                &alignments,
-                &mut table_cells_left,
-                captions,
-                &mut visibility,
-            )
-            .map(|rows| ChatBlock {
-                kind: ChatBlockKind::Table,
-                table_rows: ModelRc::new(VecModel::from(rows)),
-                ..ChatBlock::default()
-            }),
-            Event::Start(tag) => {
-                let mut code = String::new();
-                let mut code_captions = Vec::new();
-                let mut inner: Option<Range<usize>> = None;
-                let mut depth = 1;
-                let mut images: Vec<ParsedImage> = Vec::new();
-                let mut active_image: Option<(usize, ParsedImage)> = None;
-                let mut image_parent_depths =
-                    if !attachments.is_empty() && matches!(&tag, Tag::Paragraph) {
-                        vec![1]
-                    } else {
-                        Vec::new()
-                    };
-                for (event, range) in events.by_ref() {
-                    match &event {
-                        Event::Start(child) => {
-                            if !attachments.is_empty()
-                                && active_image.is_none()
-                                && image_parent_depths.contains(&depth)
-                                && let Tag::Image { dest_url, .. } = child
-                            {
-                                active_image = Some((
-                                    depth,
-                                    ParsedImage {
-                                        span: range.clone(),
-                                        alt: String::new(),
-                                        destination: dest_url.to_string(),
-                                    },
-                                ));
-                            }
-                            if !attachments.is_empty()
-                                && matches!(child, Tag::Paragraph | Tag::Item)
-                            {
-                                image_parent_depths.push(depth + 1);
-                            }
-                            depth += 1;
-                        }
-                        Event::End(child_end) => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                            let finished = if let Some((image_depth, image)) = &mut active_image {
-                                if depth == *image_depth && matches!(child_end, TagEnd::Image) {
-                                    image.span.start = image.span.start.min(range.start);
-                                    image.span.end = image.span.end.max(range.end);
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            };
-                            if finished && let Some((_, image)) = active_image.take() {
-                                images.push(image);
-                            }
-                            if matches!(child_end, TagEnd::Paragraph | TagEnd::Item)
-                                && image_parent_depths.last() == Some(&(depth + 1))
-                            {
-                                image_parent_depths.pop();
-                            }
-                        }
-                        Event::Text(text) | Event::Code(text) => {
-                            if let Some((_, image)) = &mut active_image {
-                                image.alt.push_str(text);
-                            }
-                            if matches!(&tag, Tag::CodeBlock(_)) {
-                                // Synthesized indentation has no source offsets.
-                                for caption in visibility.cover(&range) {
-                                    let start = code.len() + caption.range.start - range.start;
-                                    code_captions
-                                        .push((start..start + caption.range.len(), Some(caption)));
-                                }
-                                code.push_str(text);
-                            }
-                        }
-                        Event::SoftBreak | Event::HardBreak => {
-                            if let Some((_, image)) = &mut active_image {
-                                image.alt.push(' ');
-                            }
-                        }
-                        _ => {}
-                    }
-                    if let Some(inner) = &mut inner {
-                        inner.start = inner.start.min(range.start);
-                        inner.end = inner.end.max(range.end);
-                    } else {
-                        inner = Some(range);
-                    }
-                }
-                if !images.is_empty() {
-                    let source = SplitSource {
-                        body,
-                        outer: &outer,
-                        captions,
-                    };
-                    let images = resolved_images(&outer, &images, attachments);
-                    let mut split_visibility = visibility;
-                    let blocks = if matches!(&tag, Tag::BlockQuote(_)) {
-                        split_quote(source, images, &mut split_visibility)
-                    } else {
-                        split_paragraph(source, images, &mut split_visibility)
-                    };
-                    if let Some(blocks) = blocks.filter(|_| split_visibility.is_complete()) {
-                        push_split_blocks(&mut result, blocks, gap, &mut next_image_slot);
-                        continue;
-                    }
-                }
-                Some(match tag {
-                    Tag::Heading { level, .. } => ChatBlock {
-                        kind: ChatBlockKind::Heading,
-                        level: level as i32,
-                        text: inner.map_or_else(StyledText::default, |range| {
-                            visibility.cover(&range);
-                            styled_fragment(body, range, captions, InlineSyntax::Plain)
-                        }),
-                        ..ChatBlock::default()
-                    },
-                    Tag::CodeBlock(_) => ChatBlock {
-                        kind: ChatBlockKind::Code,
-                        text: literal_edited(
-                            code.strip_suffix('\n').unwrap_or(&code),
-                            &code_captions,
-                            captions,
-                        ),
-                        ..ChatBlock::default()
-                    },
-                    Tag::BlockQuote(_) => {
-                        visibility.cover(&outer);
-                        ChatBlock {
-                            kind: ChatBlockKind::Quote,
-                            text: styled_fragment(
-                                body,
-                                outer.clone(),
-                                captions,
-                                InlineSyntax::Quote {
-                                    starts_line: true,
-                                    trim: false,
-                                },
-                            ),
-                            ..ChatBlock::default()
-                        }
-                    }
-                    _ => {
-                        visibility.cover(&outer);
-                        ChatBlock {
-                            text: styled_fragment(
-                                body,
-                                outer.clone(),
-                                captions,
-                                InlineSyntax::Plain,
-                            ),
-                            ..ChatBlock::default()
-                        }
-                    }
-                })
-            }
-            Event::Rule => Some(ChatBlock {
-                kind: ChatBlockKind::Rule,
-                ..ChatBlock::default()
-            }),
-            _ => None,
-        };
-        // Use the parsed block only if its projected source covers every committed caption.
-        // This also catches GFM discarding overflow cells and syntax outside inner ranges.
-        let block = block
-            .filter(|_| visibility.is_complete())
-            .unwrap_or_else(|| ChatBlock {
-                kind: fallback_kind,
-                text: literal_fragment(body, outer, captions),
-                ..ChatBlock::default()
-            });
-        result.push(ChatBlock {
-            blank_lines: gap,
-            ..block
-        });
-    }
-    append_gap(body, end..body.len(), captions, &mut result);
-    result
+/// Present blocks of the shared Markdown projection.
+pub fn chat_blocks(blocks: Vec<core::ChatBlock<Styled>>) -> ModelRc<ChatBlock> {
+    model(blocks.into_iter().map(block))
 }
 
-fn append_gap(
-    body: &str,
-    range: Range<usize>,
-    captions: &[AttachmentCaption<'_>],
-    result: &mut Vec<ChatBlock>,
-) -> i32 {
-    let gap = &body[range.clone()];
-    // Reference definitions can occupy a source range without producing any events.
-    if SourceVisibility::new(&range, captions).is_complete() {
-        return blank_lines(gap);
-    }
-    let from_first_line = gap.trim_start_matches(['\r', '\n']);
-    let source = from_first_line.trim_end_matches(['\r', '\n']);
-    let leading = gap.len() - from_first_line.len();
-    let start = range.start + leading;
-    result.push(ChatBlock {
-        text: literal_fragment(body, start..start + source.len(), captions),
-        blank_lines: blank_lines(&gap[..leading]),
-        ..ChatBlock::default()
-    });
-    (blank_lines(&from_first_line[source.len()..]) - 1).max(0)
+fn model<T: Clone + 'static>(rows: impl Iterator<Item = T>) -> ModelRc<T> {
+    ModelRc::new(rows.collect::<VecModel<_>>())
 }
 
-fn push_split_blocks(
-    result: &mut Vec<ChatBlock>,
-    blocks: Vec<ChatBlock>,
-    gap: i32,
-    next_image_slot: &mut i32,
-) {
-    let mut first = true;
-    for mut block in blocks {
-        if block.kind == ChatBlockKind::Image {
-            block.image_slot = *next_image_slot;
-            *next_image_slot += 1;
-        }
-        result.push(ChatBlock {
-            blank_lines: if first { gap } else { 0 },
-            ..block
-        });
-        first = false;
-    }
-}
-
-fn table<'a>(
-    body: &'a str,
-    events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>,
-    alignments: &[Alignment],
-    cells_left: &mut usize,
-    captions: &[AttachmentCaption<'_>],
-    visibility: &mut SourceVisibility<'_>,
-) -> Option<Vec<ChatTableRow>> {
-    let mut rows = Vec::new();
-    let mut cells = Vec::new();
-    let mut cut_off = false;
-    for (event, range) in events {
-        match event {
-            Event::End(TagEnd::Table) => return (!cut_off).then_some(rows),
-            Event::Start(Tag::TableCell) if !cut_off => {
-                if *cells_left == 0 {
-                    cut_off = true;
-                    continue;
-                }
-                *cells_left -= 1;
-                let alignment = match alignments.get(cells.len()) {
-                    Some(Alignment::Center) => ChatTableAlignment::Center,
-                    Some(Alignment::Right) => ChatTableAlignment::Right,
-                    _ => ChatTableAlignment::Left,
-                };
-                let fragment = &body[range.clone()];
-                let trimmed = fragment.trim_start();
-                let start = range.end - trimmed.len();
-                let range = start..start + trimmed.trim_end().len();
-                visibility.cover(&range);
-                let text = styled_fragment(body, range, captions, InlineSyntax::TableCell);
-                cells.push(ChatTableCell { text, alignment });
-            }
-            Event::End(TagEnd::TableHead | TagEnd::TableRow) if !cut_off => {
-                rows.push(ChatTableRow {
-                    cells: ModelRc::new(VecModel::from(std::mem::take(&mut cells))),
-                });
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn resolved_images<'a>(
-    outer: &Range<usize>,
-    images: &'a [ParsedImage],
-    attachments: &'a [ChatAttachment],
-) -> Vec<(&'a ParsedImage, &'a ChatAttachment)> {
-    let mut resolved = Vec::new();
-    for image in images {
-        let Some(id) = image.destination.strip_prefix("attachment:") else {
-            continue;
-        };
-        let Some(attachment) = attachments
-            .iter()
-            .find(|attachment| attachment.id.as_str() == id && attachment.previewable)
-        else {
-            continue;
-        };
-        if image.span.start < outer.start
-            || image.span.end > outer.end
-            || image.span.start >= image.span.end
-        {
-            continue;
-        }
-        resolved.push((image, attachment));
-    }
-    resolved.sort_by_key(|(image, _)| image.span.start);
-    resolved
-}
-
-fn image_block(image: &ParsedImage, attachment: &ChatAttachment) -> ChatBlock {
-    let alt = image.alt.trim();
-    let label = if !alt.is_empty() {
-        alt.to_owned()
-    } else if !attachment.description.is_empty() {
-        attachment.description.to_string()
-    } else {
-        attachment.name.to_string()
-    };
+fn block(block: core::ChatBlock<Styled>) -> ChatBlock {
     ChatBlock {
-        kind: ChatBlockKind::Image,
-        attachment: attachment.id.clone(),
-        label: label.as_str().into(),
-        text: StyledText::from_plain_text(label.as_str()),
-        ..Default::default()
+        text: block.text.0,
+        kind: match block.kind {
+            core::ChatBlockKind::Prose => ChatBlockKind::Prose,
+            core::ChatBlockKind::Heading => ChatBlockKind::Heading,
+            core::ChatBlockKind::Code => ChatBlockKind::Code,
+            core::ChatBlockKind::Quote => ChatBlockKind::Quote,
+            core::ChatBlockKind::Rule => ChatBlockKind::Rule,
+            core::ChatBlockKind::Table => ChatBlockKind::Table,
+            core::ChatBlockKind::Image => ChatBlockKind::Image,
+        },
+        level: block.level,
+        blank_lines: block.blank_lines,
+        table_rows: model(block.table_rows.into_iter().map(|row| ChatTableRow {
+            cells: model(row.cells.into_iter().map(|cell| ChatTableCell {
+                text: cell.text.0,
+                alignment: match cell.alignment {
+                    core::ChatTableAlignment::Left => ChatTableAlignment::Left,
+                    core::ChatTableAlignment::Center => ChatTableAlignment::Center,
+                    core::ChatTableAlignment::Right => ChatTableAlignment::Right,
+                },
+            })),
+        })),
+        attachment: block.attachment.into(),
+        label: block.label.into(),
+        image_slot: block.image_slot,
     }
-}
-
-struct SplitSource<'a> {
-    body: &'a str,
-    outer: &'a Range<usize>,
-    captions: &'a [AttachmentCaption<'a>],
-}
-
-fn split_paragraph(
-    source: SplitSource<'_>,
-    images: Vec<(&ParsedImage, &ChatAttachment)>,
-    visibility: &mut SourceVisibility<'_>,
-) -> Option<Vec<ChatBlock>> {
-    split_images(source, images, visibility, false)
-}
-
-fn split_quote(
-    source: SplitSource<'_>,
-    images: Vec<(&ParsedImage, &ChatAttachment)>,
-    visibility: &mut SourceVisibility<'_>,
-) -> Option<Vec<ChatBlock>> {
-    split_images(source, images, visibility, true)
-}
-
-fn split_images(
-    source: SplitSource<'_>,
-    images: Vec<(&ParsedImage, &ChatAttachment)>,
-    visibility: &mut SourceVisibility<'_>,
-    quoted: bool,
-) -> Option<Vec<ChatBlock>> {
-    let mut blocks = Vec::new();
-    let mut cursor = source.outer.start;
-    for (image, attachment) in images {
-        if image.span.start < cursor {
-            continue;
-        }
-        // An explicitly annotated caption takes precedence over an image that would hide it.
-        let next = source
-            .captions
-            .partition_point(|caption| caption.range.end <= image.span.start);
-        if source
-            .captions
-            .get(next)
-            .is_some_and(|caption| caption.range.start < image.span.end)
-        {
-            continue;
-        }
-        source.push_text(cursor..image.span.start, quoted, visibility, &mut blocks);
-        blocks.push(image_block(image, attachment));
-        cursor = image.span.end;
-    }
-    if blocks.is_empty() {
-        return None;
-    }
-    source.push_text(cursor..source.outer.end, quoted, visibility, &mut blocks);
-    Some(blocks)
-}
-
-impl SplitSource<'_> {
-    fn push_text(
-        &self,
-        mut range: Range<usize>,
-        quoted: bool,
-        visibility: &mut SourceVisibility<'_>,
-        blocks: &mut Vec<ChatBlock>,
-    ) {
-        let raw = &self.body[range.clone()];
-        let (kind, syntax) =
-            if quoted {
-                let starts_line =
-                    range.start == self.outer.start || self.body[..range.start].ends_with('\n');
-                if raw.lines().enumerate().all(|(index, line)| {
-                    quote_line(line, starts_line || index > 0).trim().is_empty()
-                }) {
-                    return;
-                }
-                (
-                    ChatBlockKind::Quote,
-                    InlineSyntax::Quote {
-                        starts_line,
-                        trim: true,
-                    },
-                )
-            } else {
-                let trimmed = raw.trim_start();
-                let start = range.end - trimmed.len();
-                range = start..start + trimmed.trim_end().len();
-                if range.is_empty() {
-                    return;
-                }
-                (ChatBlockKind::Prose, InlineSyntax::Plain)
-            };
-        visibility.cover(&range);
-        blocks.push(ChatBlock {
-            kind,
-            text: styled_fragment(self.body, range, self.captions, syntax),
-            ..ChatBlock::default()
-        });
-    }
-}
-
-fn quote_body_from(source: &str, starts_line: bool) -> Cow<'_, str> {
-    if !source.contains('\n') {
-        return quote_line(source, starts_line).into();
-    }
-    let mut result = String::with_capacity(source.len());
-    for (index, line) in source.split_inclusive('\n').enumerate() {
-        result.push_str(quote_line(line, starts_line || index > 0));
-    }
-    result.into()
-}
-
-fn quote_line(line: &str, starts_line: bool) -> &str {
-    if starts_line { unquote(line) } else { line }
-}
-
-fn styled(source: &str) -> StyledText {
-    StyledText::from_markdown(source).unwrap_or_else(|_| StyledText::from_plain_text(source))
-}
-
-#[derive(Clone, Copy)]
-enum InlineSyntax {
-    Plain,
-    Quote { starts_line: bool, trim: bool },
-    TableCell,
-}
-
-impl InlineSyntax {
-    fn normalize(self, source: &str) -> Cow<'_, str> {
-        match self {
-            Self::Plain => source.trim_end_matches(['\r', '\n']).into(),
-            Self::Quote { starts_line, .. } => quote_body_from(source, starts_line),
-            // In GFM, the pipe escape is removed even inside a code span.
-            Self::TableCell if source.contains("\\|") => source.replace("\\|", "|").into(),
-            Self::TableCell => source.into(),
-        }
-    }
-
-    fn inline_offset(self, prefix: &str) -> usize {
-        match self {
-            Self::Plain => prefix.len(),
-            Self::Quote { starts_line, .. } => prefix
-                .split_inclusive('\n')
-                .enumerate()
-                .map(|(index, line)| quote_line(line, starts_line || index > 0).len())
-                .sum(),
-            Self::TableCell => prefix.len() - prefix.matches("\\|").count(),
-        }
-    }
-}
-
-fn unquote(line: &str) -> &str {
-    line.trim_start_matches(' ')
-        .strip_prefix('>')
-        .map_or(line, |line| line.strip_prefix(' ').unwrap_or(line))
-}
-
-fn captions_in<'a>(
-    outer: &Range<usize>,
-    captions: &'a [AttachmentCaption<'a>],
-) -> &'a [AttachmentCaption<'a>] {
-    let start = captions.partition_point(|caption| caption.range.start < outer.start);
-    let after_start = &captions[start..];
-    &after_start[..after_start.partition_point(|caption| caption.range.end <= outer.end)]
-}
-
-// Projected children cover source in order. A skipped caption keeps this enclosing fragment
-// incomplete even if later captions are visible; the caller will keep the source instead.
-#[derive(Clone, Copy)]
-struct SourceVisibility<'a> {
-    remaining: &'a [AttachmentCaption<'a>],
-}
-
-impl<'a> SourceVisibility<'a> {
-    fn new(outer: &Range<usize>, captions: &'a [AttachmentCaption<'a>]) -> Self {
-        Self {
-            remaining: captions_in(outer, captions),
-        }
-    }
-
-    fn cover(&mut self, range: &Range<usize>) -> &'a [AttachmentCaption<'a>] {
-        let count = self
-            .remaining
-            .iter()
-            .take_while(|caption| {
-                range.start <= caption.range.start && caption.range.end <= range.end
-            })
-            .count();
-        let (covered, remaining) = self.remaining.split_at(count);
-        self.remaining = remaining;
-        covered
-    }
-
-    fn is_complete(&self) -> bool {
-        self.remaining.is_empty()
-    }
-}
-
-fn literal_fragment(
-    body: &str,
-    range: Range<usize>,
-    captions: &[AttachmentCaption<'_>],
-) -> StyledText {
-    let source = &body[range.clone()];
-    let edits: Vec<_> = captions_in(&range, captions)
-        .iter()
-        .map(|caption| {
-            (
-                caption.range.start - range.start..caption.range.end - range.start,
-                Some(caption),
-            )
-        })
-        .collect();
-    literal_edited(source, &edits, captions)
-}
-
-fn literal_edited(
-    source: &str,
-    edits: &[Edit<'_>],
-    captions: &[AttachmentCaption<'_>],
-) -> StyledText {
-    if !edits.is_empty()
-        && let Some(text) = styled_edited(source, edits, captions, true)
-    {
-        return text;
-    }
-    StyledText::from_plain_text(source)
-}
-
-fn styled_fragment(
-    body: &str,
-    range: Range<usize>,
-    captions: &[AttachmentCaption<'_>],
-    syntax: InlineSyntax,
-) -> StyledText {
-    let untrimmed = syntax.normalize(&body[range.clone()]);
-    let (normalized, leading) = if matches!(syntax, InlineSyntax::Quote { trim: true, .. }) {
-        let left_trimmed = untrimmed.trim_start();
-        (
-            left_trimmed.trim_end(),
-            untrimmed.len() - left_trimmed.len(),
-        )
-    } else {
-        (untrimmed.as_ref(), 0)
-    };
-    if captions.is_empty() {
-        return styled(normalized);
-    }
-
-    let exact = captions_in(&range, captions);
-    let committed: Vec<_> = exact
-        .iter()
-        .filter_map(|caption| {
-            let at = syntax
-                .inline_offset(&body[range.start..caption.range.start])
-                .checked_sub(leading)?;
-            let span = at..at + caption.range.len();
-            (normalized.get(span.clone()) == body.get(caption.range.clone()))
-                .then_some((span, caption))
-        })
-        .collect();
-    if committed.len() != exact.len() {
-        return literal_fragment(body, range, captions);
-    }
-    if committed.is_empty() && !normalized.contains(['[', '<']) {
-        return styled(normalized);
-    }
-    let mut candidates: Vec<_> = committed
-        .iter()
-        .map(|(span, key)| (span.clone(), *key, span.start))
-        .collect();
-    let mut edits = Vec::new();
-    let mut style_depth = 0usize;
-    for (event, range) in Parser::new_ext(normalized, INLINE_OPTIONS).into_offset_iter() {
-        let protected = match event {
-            // Authored HTML can override the native link tint or underline the decoration.
-            Event::InlineHtml(html) if html.starts_with("<font") || html.starts_with("<u") => {
-                style_depth += 1;
-                false
-            }
-            Event::InlineHtml(html) if matches!(html.as_ref(), "</font>" | "</u>") => {
-                style_depth = style_depth.saturating_sub(1);
-                false
-            }
-            Event::Text(_) if style_depth == 0 => {
-                for (caption, _, covered) in &mut candidates {
-                    if range.start <= *covered && *covered < range.end {
-                        *covered = range.end.min(caption.end);
-                    }
-                }
-                false
-            }
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                if has_target(captions, &dest_url) {
-                    edits.push((range.clone(), None));
-                }
-                true
-            }
-            Event::Start(Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock) => true,
-            _ => false,
-        };
-        if protected {
-            candidates.retain(|(span, _, _)| span.end <= range.start || range.end <= span.start);
-        }
-    }
-    candidates.retain(|(range, _, covered)| range.end == *covered);
-    if committed.len() != candidates.len() {
-        let edits = committed
-            .into_iter()
-            .map(|(span, key)| (span, Some(key)))
-            .collect::<Vec<_>>();
-        return literal_edited(normalized, &edits, captions);
-    }
-    edits.extend(
-        candidates
-            .into_iter()
-            .map(|(range, key, _)| (range, Some(key))),
-    );
-    if edits.is_empty() {
-        return styled(normalized);
-    }
-    edits.sort_unstable_by_key(|(range, _)| range.start);
-    styled_edited(normalized, &edits, captions, false).unwrap_or_else(|| {
-        edits.retain(|(_, key)| key.is_some());
-        literal_edited(normalized, &edits, captions)
-    })
-}
-
-fn attachment_label(caption: &str) -> Option<&str> {
-    caption.strip_prefix('[')?.strip_suffix(']')
-}
-
-fn has_target(captions: &[AttachmentCaption<'_>], target: &str) -> bool {
-    captions.iter().any(|caption| caption.action_key == target)
-}
-
-fn styled_edited(
-    source: &str,
-    edits: &[Edit<'_>],
-    captions: &[AttachmentCaption<'_>],
-    literal: bool,
-) -> Option<StyledText> {
-    let mut markdown = String::with_capacity(source.len());
-    let push_source = |output: &mut String, text| {
-        if literal {
-            push_literal(output, text);
-        } else {
-            output.push_str(text);
-        }
-    };
-    let mut generated = Vec::new();
-    let mut end = 0;
-    for (range, caption) in edits {
-        push_source(&mut markdown, source.get(end..range.start)?);
-        if let Some(caption) = caption {
-            if let Some(glyph) = caption.glyph {
-                push_literal(&mut markdown, glyph);
-                markdown.push(' ');
-            }
-            markdown.push_str(r"\[");
-            let start = markdown.len();
-            markdown.push_str("[**");
-            push_literal(&mut markdown, attachment_label(source.get(range.clone())?)?);
-            markdown.push_str("**](<");
-            markdown.push_str(caption.action_key);
-            markdown.push_str(">)");
-            generated.push((start..markdown.len(), caption.action_key));
-            markdown.push_str(r"\]");
-        } else {
-            push_literal(&mut markdown, source.get(range.clone())?);
-        }
-        end = range.end;
-    }
-    push_source(&mut markdown, &source[end..]);
-
-    // Slint uses the same CommonMark options. Prove that every recognized action
-    // link comes from a replacement rather than from authored text or a reference.
-    let mut count = 0;
-    for (event, range) in Parser::new_ext(&markdown, INLINE_OPTIONS).into_offset_iter() {
-        if let Event::Start(Tag::Link { dest_url, .. }) = event
-            && has_target(captions, &dest_url)
-        {
-            if !generated
-                .iter()
-                .any(|(span, key)| span == &range && *key == dest_url.as_ref())
-            {
-                return None;
-            }
-            count += 1;
-        }
-    }
-    if count != generated.len() {
-        return None;
-    }
-    StyledText::from_markdown(&markdown).ok()
-}
-
-fn push_literal(markdown: &mut String, text: &str) {
-    for ch in text.chars() {
-        // Decode whitespace as text, not indentation, blank lines, or emphasis delimiters.
-        let entity = match ch {
-            ' ' => "&#32;",
-            '\t' => "&#9;",
-            '\n' => "&#10;",
-            '\r' => "&#13;",
-            _ => {
-                if ch.is_ascii_punctuation() {
-                    markdown.push('\\');
-                }
-                markdown.push(ch);
-                continue;
-            }
-        };
-        markdown.push_str(entity);
-    }
-}
-
-fn blank_lines(gap: &str) -> i32 {
-    // pulldown's outer ranges normally include the first block's closing LF.
-    gap.bytes().filter(|&byte| byte == b'\n').count() as i32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bkpr_mobile_core::chat_markdown::TABLE_CELL_BUDGET;
     use slint::Model as _;
+
+    fn styled(source: &str) -> StyledText {
+        StyledText::from_markdown(source).unwrap_or_else(|_| StyledText::from_plain_text(source))
+    }
+
+    fn blocks(
+        body: &str,
+        attachments: &[ChatAttachment],
+        captions: &[AttachmentCaption<'_>],
+    ) -> Vec<ChatBlock> {
+        assert!(captions.is_empty(), "captions go through the public entry");
+        chat_markdown_with_attachments(body, attachments, [])
+            .iter()
+            .collect()
+    }
 
     fn attachment(id: &str, description: &str, previewable: bool) -> ChatAttachment {
         ChatAttachment {

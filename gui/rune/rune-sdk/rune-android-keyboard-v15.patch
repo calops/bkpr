@@ -1,0 +1,2318 @@
+diff -ruN rune-v4/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt rune-v15/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt
+--- rune-v4/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt	2026-12-26 01:35:15.134435863 +0100
++++ rune-v15/crates/rune/android/src/main/java/dev/rune/RuneInputConnection.kt	2026-12-26 07:38:55.732280431 +0100
+@@ -27,6 +27,7 @@
+  */
+ internal class RuneInputConnection(
+     private val view: RuneView,
++    private val session: Long,
+ ) : InputConnection {
+ 
+     private var batchDepth: Int = 0
+@@ -108,52 +109,52 @@
+ 
+     override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+         if (!open) return false
+-        view.onImeCommitText(text?.toString() ?: "")
++        view.onImeCommitText(text?.toString() ?: "", session)
+         return true
+     }
+ 
+     override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+         if (!open) return false
+-        view.onImeSetComposingText(text?.toString() ?: "", newCursorPosition)
++        view.onImeSetComposingText(text?.toString() ?: "", newCursorPosition, session)
+         return true
+     }
+ 
+     override fun setComposingRegion(start: Int, end: Int): Boolean {
+         if (!open) return false
+-        view.onImeSetComposingRegion(start, end)
++        view.onImeSetComposingRegion(start, end, session)
+         return true
+     }
+ 
+     override fun finishComposingText(): Boolean {
+         if (!open) return false
+-        view.onImeFinishComposingText()
++        view.onImeFinishComposingText(session)
+         return true
+     }
+ 
+     override fun setSelection(start: Int, end: Int): Boolean {
+         if (!open) return false
+-        view.onImeSetSelection(start, end)
++        view.onImeSetSelection(start, end, session)
+         return true
+     }
+ 
+     override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+         if (!open) return false
+-        view.onImeDeleteSurroundingText(beforeLength, afterLength)
++        view.onImeDeleteSurroundingText(beforeLength, afterLength, session)
+         return true
+     }
+ 
+     override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+         if (!open) return false
+-        view.onImeDeleteSurroundingTextInCodePoints(beforeLength, afterLength)
++        view.onImeDeleteSurroundingTextInCodePoints(beforeLength, afterLength, session)
+         return true
+     }
+ 
+     override fun sendKeyEvent(event: KeyEvent): Boolean {
+-        return open && view.onImeKeyEvent(event)
++        return open && view.onImeKeyEvent(event, session)
+     }
+ 
+     override fun performEditorAction(editorAction: Int): Boolean {
+-        return open && view.onImeEditorAction(editorAction)
++        return open && view.onImeEditorAction(editorAction, session)
+     }
+ 
+     /**
+@@ -166,7 +167,7 @@
+     override fun commitCompletion(text: CompletionInfo?): Boolean {
+         val label = text?.text?.toString() ?: return false
+         if (!open) return false
+-        view.onImeCommitText(label)
++        view.onImeCommitText(label, session)
+         return true
+     }
+ 
+@@ -203,7 +204,7 @@
+ 
+     fun open(): RuneInputConnection {
+         close()
+-        return RuneInputConnection(view).also { current = it }
++        return RuneInputConnection(view, view.openIme()).also { current = it }
+     }
+ 
+     /**
+diff -ruN rune-v4/crates/rune/android/src/main/java/dev/rune/RuneView.kt rune-v15/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+--- rune-v4/crates/rune/android/src/main/java/dev/rune/RuneView.kt	2026-12-26 01:35:15.134571062 +0100
++++ rune-v15/crates/rune/android/src/main/java/dev/rune/RuneView.kt	2026-12-26 07:38:55.732288962 +0100
+@@ -708,13 +708,7 @@
+         if (!value.isText) return
+         val text = value.textValue?.toString() ?: return
+         if (text.isEmpty()) return
+-        val existing = nativeGetWindowText()
+-        if (!existing.isNullOrEmpty()) {
+-            nativeSetSelection(0, existing.length)
+-        } else if (isSensitiveInputType(imeInputType)) {
+-            nativeKeyDown(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON, 0, 0, false)
+-        }
+-        nativeCommitText(text)
++        nativeAutofill(text)
+     }
+ 
+     private fun isSensitiveInputType(inputType: Int): Boolean {
+@@ -886,8 +880,8 @@
+         return super.onKeyMultiple(keyCode, repeatCount, event)
+     }
+ 
+-    internal fun onImeCommitText(text: String) {
+-        if (!detached) nativeCommitText(text)
++    internal fun onImeCommitText(text: String, session: Long) {
++        if (!detached) nativeImeCommitText(text, session)
+     }
+ 
+     internal fun onImeCommitContent(inputContentInfo: InputContentInfo, flags: Int): Boolean {
+@@ -943,28 +937,28 @@
+         return resolved?.let { canonicalContentMime(it) }
+     }
+ 
+-    internal fun onImeSetComposingText(text: String, newCursorPosition: Int) {
+-        if (!detached) nativeSetComposingText(text, newCursorPosition)
++    internal fun onImeSetComposingText(text: String, newCursorPosition: Int, session: Long) {
++        if (!detached) nativeSetComposingText(text, newCursorPosition, session)
+     }
+ 
+-    internal fun onImeSetComposingRegion(start: Int, end: Int) {
+-        if (!detached) nativeSetComposingRegion(start, end)
++    internal fun onImeSetComposingRegion(start: Int, end: Int, session: Long) {
++        if (!detached) nativeSetComposingRegion(start, end, session)
+     }
+ 
+-    internal fun onImeFinishComposingText() {
+-        if (!detached) nativeFinishComposingText()
++    internal fun onImeFinishComposingText(session: Long) {
++        if (!detached) nativeFinishComposingText(session)
+     }
+ 
+-    internal fun onImeSetSelection(start: Int, end: Int) {
+-        if (!detached) nativeSetSelection(start, end)
++    internal fun onImeSetSelection(start: Int, end: Int, session: Long) {
++        if (!detached) nativeImeSetSelection(start, end, session)
+     }
+ 
+-    internal fun onImeDeleteSurroundingText(beforeLength: Int, afterLength: Int) {
+-        if (!detached) nativeDeleteSurroundingText(beforeLength, afterLength)
++    internal fun onImeDeleteSurroundingText(beforeLength: Int, afterLength: Int, session: Long) {
++        if (!detached) nativeDeleteSurroundingText(beforeLength, afterLength, session)
+     }
+ 
+-    internal fun onImeDeleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int) {
+-        if (!detached) nativeDeleteSurroundingTextInCodePoints(beforeLength, afterLength)
++    internal fun onImeDeleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int, session: Long) {
++        if (!detached) nativeDeleteSurroundingTextInCodePoints(beforeLength, afterLength, session)
+     }
+ 
+     internal fun onImeGetTextBeforeCursor(n: Int): String? {
+@@ -987,21 +981,31 @@
+         return if (detached) null else nativeGetSelection()
+     }
+ 
+-    internal fun onImeEditorAction(editorAction: Int): Boolean {
+-        return !detached && nativeEditorAction(editorAction)
++    internal fun onImeEditorAction(editorAction: Int, session: Long): Boolean {
++        return !detached && nativeEditorAction(editorAction, session)
+     }
+ 
++    /** Names the editor a new connection serves, for all it sends. */
++    internal fun openIme(): Long = if (detached) 0L else nativeOpenIme()
++
+     @Suppress("DEPRECATION")
+-    internal fun onImeKeyEvent(event: KeyEvent): Boolean {
++    internal fun onImeKeyEvent(event: KeyEvent, session: Long): Boolean {
+         if (detached) return false
+         return when (event.action) {
+-            KeyEvent.ACTION_DOWN -> dispatchKeyDown(event)
+-            KeyEvent.ACTION_UP -> dispatchKeyUp(event)
++            KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP -> nativeImeKey(
++                event.keyCode,
++                event.metaState,
++                event.unicodeChar,
++                event.getUnicodeChar(0),
++                event.action == KeyEvent.ACTION_DOWN,
++                event.repeatCount > 0,
++                session,
++            )
+             KeyEvent.ACTION_MULTIPLE -> {
+                 if (event.keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+                     val chars = event.characters
+                     if (!chars.isNullOrEmpty()) {
+-                        nativeCommitText(chars)
++                        nativeImeCommitText(chars, session)
+                         return true
+                     }
+                 }
+@@ -1019,6 +1023,7 @@
+             event.unicodeChar,
+             event.getUnicodeChar(0),
+             event.repeatCount > 0,
++            event.eventTime,
+         )
+     }
+ 
+@@ -1029,6 +1034,7 @@
+             event.metaState,
+             event.unicodeChar,
+             event.getUnicodeChar(0),
++            event.eventTime,
+         )
+     }
+ 
+@@ -3192,35 +3198,50 @@
+     private external fun nativeSaveState(): ByteArray?
+     private external fun nativeRestoreState(bytes: ByteArray?)
+     private external fun nativeCommitText(text: String)
++    private external fun nativeImeCommitText(text: String, session: Long)
+     private external fun nativeCommitContent(
+         mimeType: String,
+         bytes: ByteArray,
+         linkUri: String?,
+     ): Boolean
+-    private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
+-    private external fun nativeSetComposingRegion(start: Int, end: Int)
+-    private external fun nativeFinishComposingText()
++    private external fun nativeSetComposingText(text: String, newCursorPosition: Int, session: Long)
++    private external fun nativeSetComposingRegion(start: Int, end: Int, session: Long)
++    private external fun nativeFinishComposingText(session: Long)
+     private external fun nativeSetSelection(start: Int, end: Int)
+-    private external fun nativeDeleteSurroundingText(beforeLength: Int, afterLength: Int)
+-    private external fun nativeDeleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int)
++    private external fun nativeImeSetSelection(start: Int, end: Int, session: Long)
++    private external fun nativeDeleteSurroundingText(beforeLength: Int, afterLength: Int, session: Long)
++    private external fun nativeDeleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int, session: Long)
+     private external fun nativeGetTextBeforeCursor(n: Int): String?
+     private external fun nativeGetTextAfterCursor(n: Int): String?
+     private external fun nativeGetSelectedText(): String?
+     private external fun nativeGetWindowText(): String?
+     private external fun nativeGetSelection(): IntArray?
+-    private external fun nativeEditorAction(actionCode: Int): Boolean
++    private external fun nativeAutofill(text: String)
++    private external fun nativeOpenIme(): Long
++    private external fun nativeEditorAction(actionCode: Int, session: Long): Boolean
++    private external fun nativeImeKey(
++        keyCode: Int,
++        metaState: Int,
++        unicodeChar: Int,
++        unmodifiedChar: Int,
++        pressed: Boolean,
++        repeat: Boolean,
++        session: Long,
++    ): Boolean
+     private external fun nativeKeyDown(
+         keyCode: Int,
+         metaState: Int,
+         unicodeChar: Int,
+         unmodifiedChar: Int,
+         repeat: Boolean,
++        eventTimeMillis: Long,
+     ): Boolean
+     private external fun nativeKeyUp(
+         keyCode: Int,
+         metaState: Int,
+         unicodeChar: Int,
+         unmodifiedChar: Int,
++        eventTimeMillis: Long,
+     ): Boolean
+     private external fun nativeA11yCreateNodeInfo(virtualViewId: Int): AccessibilityNodeInfo?
+     private external fun nativeA11yFindFocus(focusType: Int): AccessibilityNodeInfo?
+diff -ruN rune-v4/crates/rune/src/platform/android/host/jni.rs rune-v15/crates/rune/src/platform/android/host/jni.rs
+--- rune-v4/crates/rune/src/platform/android/host/jni.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android/host/jni.rs	2026-12-26 07:38:55.738339466 +0100
+@@ -25,6 +25,7 @@
+     a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, spell_jni,
+ };
+ use crate::Key;
++use crate::time::Instant;
+ 
+ use super::emit::{dispatch, dispatch_with_target};
+ use super::selection::step_selection;
+@@ -132,11 +133,19 @@
+     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+ }
+ 
+-pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction) -> bool {
++/// Dispatch with `at` as the input's arrival time (`Tx::input_time`). Hold it for the delivery
++/// only: neither the wake nor the frame that follows is this input.
++fn arrived(at: Option<Instant>) -> crate::input::time::Scope {
++    crate::input::time::record_last(crate::time::now());
++    crate::input::time::scope(at)
++}
++
++pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction, at: Option<Instant>) -> bool {
+     let accepted = HOST.with(|slot| {
+         let mut borrow = slot.borrow_mut();
+         let Some(host) = borrow.as_mut() else { return false };
+         if host.state.is_inactive() { return false; }
++        let _input = arrived(at);
+         host.stack.text_input(action)
+     });
+     if accepted { dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
+@@ -148,12 +157,18 @@
+         let mut borrow = slot.borrow_mut();
+         let Some(host) = borrow.as_mut() else { return false };
+         if host.state.is_inactive() { return false; }
++        let _input = arrived(Some(crate::time::now()));
+         host.stack.ime_edit(edit)
+     });
+     if accepted { dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
+     accepted
+ }
+ 
++/// Names the editor the soft keyboard now serves, or 0 without a page.
++pub(crate) fn open_ime() -> i64 {
++    HOST.with(|slot| slot.borrow_mut().as_mut().map_or(0, |host| host.stack.open_ime()))
++}
++
+ pub(crate) fn query_ime_window<R>(f: impl FnOnce(&ImeWindow) -> R) -> Option<R> {
+     HOST.with(|slot| {
+         let borrow = slot.borrow();
+@@ -163,12 +178,13 @@
+     })
+ }
+ 
+-pub(crate) fn deliver_key_up(env: *mut JNIEnv, mapped: MappedKey) -> bool {
++pub(crate) fn deliver_key_up(env: *mut JNIEnv, mapped: MappedKey, at: Option<Instant>) -> bool {
+     let (consumed, needs_frame) = HOST.with(|slot| {
+         let mut borrow = slot.borrow_mut();
+         let Some(host) = borrow.as_mut() else { return (false, false) };
+         if host.state.is_inactive() { return (false, false) };
+         if matches!(mapped.event.key, Key::Media(_)) && !host.stack.media_keys() { return (false, false); }
++        let _input = arrived(at);
+         (true, host.stack.key_up(mapped))
+     });
+     if needs_frame { dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut()); }
+diff -ruN rune-v4/crates/rune/src/platform/android/host/mod.rs rune-v15/crates/rune/src/platform/android/host/mod.rs
+--- rune-v4/crates/rune/src/platform/android/host/mod.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android/host/mod.rs	2026-12-26 07:38:55.738351361 +0100
+@@ -53,7 +53,7 @@
+ pub(super) use self::jni::{
+     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
+     deliver_user_presence_from_jni,
+-    query_ime_window,
++    open_ime, query_ime_window,
+ };
+ pub(super) use self::selection::{
+     handle_selection_caret_tap, handle_selection_grab, handle_selection_move,
+diff -ruN rune-v4/crates/rune/src/platform/android/ime_session_tests.rs rune-v15/crates/rune/src/platform/android/ime_session_tests.rs
+--- rune-v4/crates/rune/src/platform/android/ime_session_tests.rs	1970-01-01 01:00:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android/ime_session_tests.rs	2026-12-26 07:38:55.739190176 +0100
+@@ -0,0 +1,759 @@
++//! What an input connection may do is up to the editor it was opened for: its keys, their
++//! releases and the text of a secure field reach that editor or nothing.
++
++use crate::edit::{Ime, RegionEdit, SeenText, TextEdit};
++use crate::runtime::input::app_ime::KeyboardEdit;
++use crate::time::Instant;
++use crate::{Cx, El, Env, Key, KeyEvent, PhysicalKeyCode, Runtime, TextStyle, Tx, col, el, text_input};
++
++use super::editor;
++use super::ime_window::{ImeEdit, ImeWindow, apply_ime_edit};
++use super::input::{
++    IME_ACTION_DONE, KEYCODE_ENTER, MappedKey, TextInputAction, apply_key_up, apply_text_input_with_driver, key_arrival,
++    map_editor_action, map_key,
++};
++
++const KEYCODE_SPACE: i32 = 62;
++const FIELDS: [&str; 3] = ["a", "b", "secret"];
++
++#[derive(Default)]
++struct Form {
++    fields: [TextEdit; 3],
++    rebuilt: u32,
++    /// Whether the app draws an editor of its own, which has the keyboard while no field does.
++    draws_editor: bool,
++    submitted: Vec<&'static str>,
++    pressed: u32,
++    /// Releases the button heard, if it is to hear any.
++    released: Option<u32>,
++    keys: Vec<(Option<PhysicalKeyCode>, bool, Option<Instant>)>,
++}
++
++/// Every field but the first moves focus to the button when submitted.
++fn form_view(s: &Form, _: &mut Cx<Form>) -> El {
++    let field = |i: usize| {
++        let field = text_input(&s.fields[i], TextStyle::new(14.0, 400.0)).key(FIELDS[i]).single_line();
++        let field = if FIELDS[i] == "secret" { field.secure() } else { field };
++        field
++            .on_edit(move |s: &mut Form| &mut s.fields[i])
++            .on_submit(move |s: &mut Form, tx: &mut Tx| {
++                s.submitted.push(FIELDS[i]);
++                if i > 0 {
++                    tx.focus("go", true);
++                }
++            })
++            .size(200.0, 40.0)
++    };
++    let go = el()
++        .key("go")
++        .focusable(true)
++        .press_on_return()
++        .press_on_space_release()
++        .size(200.0, 40.0)
++        .on_press(|s: &mut Form, _: &mut Tx| s.pressed += 1);
++    let go = if s.released.is_none() {
++        go
++    } else {
++        go.on_key_up(|s: &mut Form, _, _| {
++            s.released = s.released.map(|n| n + 1);
++            false
++        })
++    };
++    col()
++        .key(format!("form-{}", s.rebuilt))
++        .size(320.0, 240.0)
++        .children((0..FIELDS.len()).map(field))
++        .child(go)
++        .children(s.draws_editor.then(|| el().key("caret").ime_cursor().size(2.0, 20.0)))
++}
++
++/// The form and the keyboard's view of it, kept in step after each frame as a page does.
++struct Page {
++    rt: Runtime<Form>,
++    window: ImeWindow,
++    /// How often the keyboard was told to read the field again.
++    rereads: u32,
++}
++
++impl Page {
++    fn new(form: Form) -> Self {
++        let mut rt = Runtime::new(form, form_view, (320.0, 240.0), Env::new(true, 2.0));
++        rt.hooks.on_key_capture = Some(|s: &mut Form, _, tx| {
++            s.keys.push((tx.physical_key(), tx.key_repeat(), tx.input_time()));
++            false
++        });
++        let mut page = Self { rt, window: ImeWindow::default(), rereads: 0 };
++        page.frame();
++        page
++    }
++
++    fn frame(&mut self) {
++        self.rt.frame(0.016);
++        let editor = editor::sample_editor(self.rt.core_mut());
++        let sync = self.window.after_frame(self.rt.core(), &editor);
++        self.rereads += u32::from(sync.restart_input);
++        if self.window.take_track_request() {
++            self.rt.with_scoped_driver(|core, app| core.track_focused_edits(app));
++        }
++    }
++
++    fn frames(&mut self, n: usize) {
++        for _ in 0..n {
++            self.frame();
++        }
++    }
++
++    fn focus(&mut self, key: &'static str) {
++        self.rt.update(move |_, tx| tx.focus(key, true));
++        self.frames(2);
++    }
++
++    /// Whether the edit was taken, though it may yet be dropped.
++    fn ime(&mut self, edit: ImeEdit) -> bool {
++        apply_ime_edit(self.rt.core_mut(), &mut self.window, edit)
++    }
++
++    /// Presses Space on the hardware keyboard, by the route a page takes.
++    fn hardware_space_down(&mut self) {
++        let action = TextInputAction::mapped_key_down(space(), false);
++        self.window.hardware_key(&action);
++        self.unannounced_space_down();
++    }
++
++    /// The same press, without telling the keyboard's side.
++    fn unannounced_space_down(&mut self) {
++        let action = TextInputAction::mapped_key_down(space(), false);
++        self.rt.with_scoped_driver(|core, app| apply_text_input_with_driver(core, app, action));
++    }
++
++    fn hardware_space_up(&mut self) {
++        self.window.hardware_key_up(&space());
++        self.rt.with_scoped_driver(|core, app| apply_key_up(core, app, space()));
++    }
++
++    /// Whether `field` holds `text`, without printing either.
++    fn holds(&self, field: &str, text: &str) -> bool {
++        let at = FIELDS.iter().position(|f| *f == field).unwrap();
++        self.rt.state.fields[at].text == text
++    }
++}
++
++fn space() -> MappedKey {
++    let space = i32::from(b' ');
++    map_key(KEYCODE_SPACE, 0, space, space).unwrap()
++}
++
++fn down(session: i64, key: MappedKey) -> ImeEdit {
++    ImeEdit::KeyDown { session, key, repeat: false }
++}
++
++fn again(session: i64, key: MappedKey) -> ImeEdit {
++    ImeEdit::KeyDown { session, key, repeat: true }
++}
++
++fn up(session: i64, key: MappedKey) -> ImeEdit {
++    ImeEdit::KeyUp { session, key }
++}
++
++fn served(session: i64, edit: ImeEdit) -> ImeEdit {
++    ImeEdit::Served { session, edit: Box::new(edit) }
++}
++
++fn commit(session: i64, text: &str) -> ImeEdit {
++    served(session, ImeEdit::CommitText(text.to_owned()))
++}
++
++fn compose(session: i64, text: &str) -> ImeEdit {
++    served(session, ImeEdit::SetComposingText { text: text.to_owned(), new_cursor_position: 1 })
++}
++
++fn delete(session: i64, before: i32) -> ImeEdit {
++    served(session, ImeEdit::DeleteSurrounding { before, after: 0, in_code_points: false })
++}
++
++/// Done on the action button of the connection opened as `session`.
++fn done(session: i64) -> ImeEdit {
++    let event = map_editor_action(IME_ACTION_DONE).unwrap();
++    down(session, MappedKey { event, physical: None, base: None })
++}
++
++/// `sendKeyEvent` of Return on that connection.
++fn enter(session: i64) -> ImeEdit {
++    down(session, map_key(KEYCODE_ENTER, 0, 0, 0).unwrap())
++}
++
++#[test]
++fn a_key_of_a_connection_still_open_reaches_only_the_editor_it_was_opened_for() {
++    for key in [done, enter] {
++        let mut page = Page::new(Form::default());
++        let none = page.window.open();
++        assert!(!page.ime(key(none)), "no editor");
++
++        // Each step moves the keyboard: to another field, back again, and to a rebuilt one. The
++        // connections of earlier steps stay open and send to the window as it is now.
++        let mut open = vec![none];
++        for (field, rebuild) in [("a", false), ("b", false), ("a", false), ("a", true)] {
++            if rebuild {
++                page.rt.update(|s: &mut Form, _| s.rebuilt += 1);
++            }
++            page.focus(field);
++            assert!(open.iter().all(|&old| !page.ime(key(old))), "before the new connection");
++            let fresh = page.window.open();
++            assert!(open.iter().all(|&old| !page.ime(key(old))), "after it");
++            page.frames(3);
++            assert!(page.rt.state.submitted.is_empty());
++
++            assert!(page.ime(key(fresh)));
++            page.frames(3);
++            assert_eq!(std::mem::take(&mut page.rt.state.submitted), [field]);
++            open.push(fresh);
++        }
++        assert_eq!(page.rt.state.pressed, 0);
++    }
++}
++
++#[test]
++fn a_secure_field_keeps_its_connection_from_frame_to_frame() {
++    let mut page = Page::new(Form::default());
++    page.focus("secret");
++    let session = page.window.open();
++    for typed in ["one", " ", "two"] {
++        assert!(page.ime(commit(session, typed)));
++        page.frames(3);
++        assert_eq!(page.window.origin(), None, "it shows the keyboard nothing");
++    }
++    assert!(page.holds("secret", "one two"));
++    assert!(page.ime(done(session)), "without reconnecting");
++    page.frames(3);
++    assert_eq!((page.rt.state.submitted.as_slice(), page.rt.state.pressed), (&["secret"][..], 0));
++}
++
++#[test]
++fn what_follows_done_never_reaches_the_button_it_moved_to() {
++    for field in ["b", "secret"] {
++        let mut page = Page::new(Form::default());
++        page.focus(field);
++        let session = page.window.open();
++        for edit in [done(session), done(session), enter(session), down(session, space()), up(session, space())] {
++            assert!(page.ime(edit));
++        }
++        page.frames(3);
++        assert_eq!((page.rt.state.submitted.as_slice(), page.rt.state.pressed), (&[field][..], 0));
++        assert!(!page.ime(done(session)), "a button has no keyboard");
++    }
++}
++
++#[test]
++fn text_for_a_secure_field_reaches_that_field_or_nothing() {
++    let mut page = Page::new(Form::default());
++    page.focus("secret");
++    let old = page.window.open();
++    assert!(page.ime(done(old)));
++    assert!(page.ime(commit(old, " ")), "taken, before Done moves on");
++    page.frames(3);
++    assert_eq!((page.rt.state.submitted.len(), page.rt.state.pressed), (1, 0));
++    assert!(page.holds("secret", ""));
++
++    page.focus("secret");
++    let fresh = page.window.open();
++    assert!(!page.ime(commit(old, "old")));
++    assert!(page.ime(commit(fresh, " ")));
++    page.frames(3);
++    assert!(page.holds("secret", " "), "a space is text to it");
++
++    // The keyboard has yet to hear that a field anyone can read has focus.
++    page.rt.update(|_, tx| tx.focus("a", true));
++    page.rt.frame(0.016);
++    page.ime(commit(fresh, "late"));
++    page.frames(3);
++    assert!(page.holds("a", "") && page.holds("secret", " "));
++}
++
++#[test]
++fn a_connection_that_is_over_edits_no_other_field() {
++    for (from, to) in [("secret", "a"), ("a", "secret"), ("a", "b")] {
++        let mut page = Page::new(Form::default());
++        page.focus(to);
++        let earlier = page.window.open();
++        assert!(page.ime(commit(earlier, "kept")));
++        page.frames(3);
++        page.focus(from);
++        let old = page.window.open();
++        page.focus(to);
++        for reopened in [false, true] {
++            if reopened {
++                page.window.open();
++            }
++            let window = page.window.clone();
++            let late = [
++                commit(old, "x"),
++                compose(old, "x"),
++                delete(old, 1),
++                commit(old, " "),
++                served(old, ImeEdit::SetSelection { start: 0, end: 2 }),
++                served(old, ImeEdit::SetComposingRegion { start: 0, end: 2 }),
++                served(old, ImeEdit::FinishComposingText),
++            ];
++            for edit in late {
++                assert!(!page.ime(edit), "{from} to {to}, {reopened}");
++            }
++            assert!(page.window == window, "{from} to {to}, {reopened}");
++            page.frames(3);
++            assert!(page.holds(to, "kept") && page.holds(from, ""), "{from} to {to}, {reopened}");
++        }
++    }
++}
++
++#[test]
++fn an_ordinary_field_composes_commits_and_deletes_for_its_own_connection() {
++    let mut page = Page::new(Form::default());
++    page.focus("b");
++    let session = page.window.open();
++    for (edit, text) in [
++        (compose(session, "ka"), "ka"),
++        (commit(session, "kana "), "kana "),
++        (delete(session, 1), "kana"),
++        (commit(session, "s"), "kanas"),
++        (compose(session, "ne"), "kanasne"),
++        (served(session, ImeEdit::FinishComposingText), "kanasne"),
++    ] {
++        assert!(page.ime(edit));
++        page.frames(3);
++        let composing = page.rt.state.fields[1].is_composing();
++        assert!(composing || page.holds("b", text));
++    }
++    // Queued behind Done, which moves focus on.
++    let finish = served(session, ImeEdit::FinishComposingText);
++    for edit in [done(session), commit(session, " "), delete(session, 1), compose(session, "x"), finish] {
++        assert!(page.ime(edit));
++    }
++    page.frames(3);
++    assert!(page.holds("b", "kanasne"));
++    assert_eq!((page.rt.state.submitted.as_slice(), page.rt.state.pressed), (&["b"][..], 0));
++}
++
++#[test]
++fn text_goes_on_in_its_field_after_either_side_finishes_the_composition() {
++    for by_rune in [false, true] {
++        let mut page = Page::new(Form::default());
++        page.focus("b");
++        let session = page.window.open();
++        assert!(page.ime(compose(session, "ka")));
++        page.frames(2);
++        if by_rune {
++            page.rt.core_mut().finish_composition();
++        } else {
++            assert!(page.ime(served(session, ImeEdit::FinishComposingText)));
++        }
++        assert!(page.ime(commit(session, "s")));
++        page.frames(3);
++        assert!(page.holds("b", "kas"), "in the same frame, by_rune {by_rune}");
++        assert!(page.ime(commit(session, "h")));
++        assert!(page.ime(delete(session, 1)));
++        assert!(page.ime(commit(session, "t")));
++        page.frames(3);
++        assert!(page.holds("b", "kast"), "before the connection restarts, by_rune {by_rune}");
++
++        let fresh = page.window.open();
++        assert!(!page.ime(commit(session, "x")));
++        assert!(page.ime(commit(fresh, "!")));
++        page.frames(3);
++        assert!(page.holds("b", "kast!"), "by_rune {by_rune}");
++        assert!(page.ime(done(fresh)));
++        page.frames(3);
++        assert_eq!(page.rt.state.submitted, ["b"]);
++    }
++}
++
++#[test]
++fn text_after_rune_finishes_a_composition_follows_it_to_no_other_field() {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let session = page.window.open();
++    assert!(page.ime(compose(session, "ka")));
++    page.frames(2);
++    page.rt.core_mut().finish_composition();
++    page.rt.update(|_, tx| tx.focus("b", true));
++    page.rt.frame(0.016);
++    for edit in [commit(session, "x"), delete(session, 1), done(session)] {
++        page.ime(edit);
++    }
++    page.frames(3);
++    assert!(page.holds("a", "ka") && page.holds("b", ""));
++    assert!(page.rt.state.submitted.is_empty());
++}
++
++#[test]
++fn return_meant_for_a_composition_never_submits_once_rune_finished_it() {
++    for key in [done, enter] {
++        let mut page = Page::new(Form::default());
++        page.focus("b");
++        let session = page.window.open();
++        assert!(page.ime(compose(session, "ka")));
++        page.frames(2);
++        assert!(page.ime(key(session)), "it confirms the composition");
++        page.frames(2);
++        assert!(page.rt.state.submitted.is_empty());
++
++        page.rt.core_mut().finish_composition();
++        for edit in [key(session), delete(session, 1), compose(session, "x"), commit(session, "s")] {
++            assert!(page.ime(edit));
++        }
++        page.frames(3);
++        assert!(page.holds("b", "kas"), "only the text goes in");
++        assert!(page.rt.state.submitted.is_empty());
++
++        let fresh = page.window.open();
++        assert!(page.ime(key(fresh)));
++        page.frames(3);
++        assert_eq!((page.rt.state.submitted.as_slice(), page.rt.state.pressed), (&["b"][..], 0));
++    }
++}
++
++#[test]
++fn text_for_a_finished_composition_leaves_newer_marked_text_alone() {
++    let newer: [(fn(i64) -> ImeEdit, &str); 2] = [
++        (|session| compose(session, "ne"), "kane"),
++        (|session| served(session, ImeEdit::SetComposingRegion { start: 0, end: 2 }), "ne"),
++    ];
++    for (mark, text) in newer {
++        let mut page = Page::new(Form::default());
++        page.focus("b");
++        let session = page.window.open();
++        assert!(page.ime(compose(session, "ka")));
++        page.frames(2);
++        let old = page.rt.core().keyboard_target().unwrap();
++        page.rt.core_mut().finish_composition();
++        page.frames(2);
++        let fresh = page.window.open();
++        assert!(page.ime(mark(fresh)));
++        let seen = SeenText { revision: Some(page.rt.state.fields[1].content_revision()), edits: Vec::new() };
++        let late = Ime::Commit("x".into());
++        for edit in [
++            KeyboardEdit::CommitText(late.clone()),
++            KeyboardEdit::ReplaceAll(late),
++            KeyboardEdit::Ime(Ime::Region(RegionEdit::Select { range: 0..1, seen })),
++        ] {
++            page.rt.core_mut().queue_keyboard_edit(old.clone(), edit);
++        }
++        page.frames(2);
++        let field = &page.rt.state.fields[1];
++        assert!(field.is_composing() || field.composing_region() == Some(0..2));
++        assert!(page.ime(commit(fresh, "ne")));
++        page.frames(3);
++        assert!(page.holds("b", text));
++    }
++}
++
++fn select(session: i64, start: i32, end: i32) -> ImeEdit {
++    served(session, ImeEdit::SetSelection { start, end })
++}
++
++#[test]
++fn text_for_a_selection_replaces_it_after_rune_finishes_the_composition() {
++    for ((start, end), text) in [((0, 1), "Xa"), ((1, 2), "kX"), ((1, 1), "kXa"), ((0, 0), "Xka")] {
++        // Rune finishes, the keyboard selects, the keyboard commits: dispatched at once or apart.
++        for apart in [[false, false], [true, false], [false, true], [true, true]] {
++            let mut page = Page::new(Form::default());
++            page.focus("b");
++            let session = page.window.open();
++            assert!(page.ime(compose(session, "ka")));
++            page.frames(2);
++            let seen = page.rt.core().focused_region_report();
++            assert!(seen.tracked);
++            page.rt.core_mut().finish_composition();
++            if apart[0] {
++                page.rt.frame(0.016);
++            }
++            assert!(page.ime(select(session, start, end)));
++            if apart[1] {
++                page.rt.frame(0.016);
++            }
++            assert!(page.ime(commit(session, "X")));
++            page.frames(3);
++            assert!(page.holds("b", text), "{start}..{end}, {apart:?}");
++            let field = page.rt.core().focused_region_report();
++            assert!(field.revision > seen.revision, "it was placed through the edits in between");
++            assert_eq!((field.refused, page.rereads), (0, 0), "{start}..{end}, {apart:?}");
++        }
++    }
++}
++
++#[test]
++fn text_for_a_selection_that_cannot_be_told_goes_nowhere() {
++    for apart in [false, true] {
++        let mut page = Page::new(Form::default());
++        page.focus("b");
++        let session = page.window.open();
++        assert!(page.ime(compose(session, "ka")));
++        page.frames(2);
++        // The keyboard hears of neither.
++        page.rt.core_mut().finish_composition();
++        page.rt.frame(0.016);
++        page.rt.update(|s: &mut Form, _| s.fields[1].insert_user("na"));
++        page.rt.frame(0.016);
++        assert!(page.holds("b", "kana"));
++
++        for edit in [select(session, 0, 1), commit(session, "X"), select(session, 0, 1), commit(session, "")] {
++            assert!(page.ime(edit));
++            if apart {
++                page.rt.frame(0.016);
++            }
++        }
++        assert!(page.ime(delete(session, 1)));
++        page.frames(3);
++        assert!(page.holds("b", "kana"), "apart {apart}");
++        assert!(page.rt.core().focused_region_report().refused > 0);
++        assert_eq!(page.rereads, 1, "apart {apart}");
++
++        let fresh = page.window.open();
++        for edit in [select(fresh, 0, 1), commit(fresh, "X")] {
++            assert!(page.ime(edit));
++        }
++        page.frames(3);
++        assert!(page.holds("b", "Xana"), "apart {apart}");
++    }
++}
++
++#[test]
++fn a_selection_follows_text_typed_before_it() {
++    for (range, at, moved) in [(3..3, 0, (5, 5)), (1..3, 0, (3, 5)), (3..3, 4, (3, 3))] {
++        let mut field = TextEdit::new("kana");
++        field.track_edits();
++        let seen = SeenText { revision: Some(field.content_revision()), edits: Vec::new() };
++        field.set_selection(at, at);
++        field.insert_user("!!");
++        field.ime(&Ime::Region(RegionEdit::Select { range, seen }));
++        assert_eq!(field.range(), moved);
++        assert!(!field.refuses_ime());
++    }
++}
++
++#[test]
++fn autofill_replaces_the_text_of_the_field_it_was_for_or_nothing() {
++    for (from, to) in [("secret", "a"), ("a", "secret"), ("a", "b")] {
++        // Focus moves before the keyboard hears of it, or between taking the text and dispatch.
++        for late in [None, Some(false), Some(true)] {
++            let mut page = Page::new(Form::default());
++            for (field, text) in [(to, "kept"), (from, "one two")] {
++                page.focus(field);
++                let session = page.window.open();
++                assert!(page.ime(commit(session, text)));
++                page.frames(3);
++            }
++            let asked = page.rt.core().keyboard_target().unwrap();
++            if late.is_some() {
++                page.rt.update(move |_, tx| tx.focus(to, true));
++                page.rt.frame(0.016);
++            }
++            if late == Some(true) {
++                let text = Ime::Commit("3".into());
++                page.rt.core_mut().queue_keyboard_edit(asked, KeyboardEdit::ReplaceAll(text));
++            } else {
++                assert!(page.ime(ImeEdit::ReplaceAll("3".into())));
++            }
++            page.frames(3);
++            let text = if late.is_none() { "3" } else { "one two" };
++            assert!(page.holds(from, text) && page.holds(to, "kept"), "{from}, {to}, {late:?}");
++
++            page.focus(from);
++            assert!(page.ime(ImeEdit::ReplaceAll("4 5".into())));
++            page.frames(3);
++            assert!(page.holds(from, "4 5") && page.holds(to, "kept"), "{from}, {to}, {late:?}");
++            assert!(page.rt.state.submitted.is_empty());
++        }
++    }
++}
++
++#[test]
++fn autofill_replaces_text_the_keyboard_sees_only_part_of() {
++    let mut page = Page::new(Form::default());
++    page.focus("b");
++    page.rt.update(|s: &mut Form, _| s.fields[1].insert_user(&"one ".repeat(3000)));
++    page.frames(3);
++    assert!(page.window.origin().is_some_and(|start| start > 0));
++    assert!(page.ime(ImeEdit::ReplaceAll("two".into())));
++    assert_eq!(page.window.origin(), Some(0));
++    assert_eq!(page.window.window_text().as_deref(), Some("two"));
++    page.frames(3);
++    assert!(page.holds("b", "two"));
++    let session = page.window.open();
++    for edit in [select(session, 0, 1), commit(session, "T")] {
++        assert!(page.ime(edit));
++    }
++    page.frames(3);
++    assert!(page.holds("b", "Two"));
++}
++
++#[test]
++fn autofill_leaves_held_keys_as_they_are() {
++    let heard = |fill: bool| {
++        let mut page = Page::new(Form::default());
++        page.focus("secret");
++        page.hardware_space_down();
++        page.frames(2);
++        if fill {
++            assert!(page.ime(ImeEdit::ReplaceAll("3".into())));
++            page.frames(2);
++        }
++        assert!(page.holds("secret", if fill { "3" } else { " " }));
++        page.focus("go");
++        page.rt.state.keys.clear();
++        let held = TextInputAction::mapped_key_down(space(), true);
++        page.rt.with_scoped_driver(|core, app| apply_text_input_with_driver(core, app, held));
++        page.frames(2);
++        let repeats = page.rt.state.keys.len();
++        page.hardware_space_up();
++        page.frames(2);
++        assert_eq!(page.rt.state.pressed, 0, "fill {fill}");
++        page.hardware_space_down();
++        page.frames(2);
++        page.hardware_space_up();
++        page.frames(2);
++        (repeats, page.rt.state.pressed)
++    };
++    assert_eq!(heard(false), (0, 1));
++    assert_eq!(heard(true), (0, 1));
++}
++
++#[test]
++fn autofill_with_the_text_of_a_held_key_is_not_that_key() {
++    let mut page = Page::new(Form { released: Some(0), ..Form::default() });
++    page.focus("go");
++    page.hardware_space_down();
++    page.frames(2);
++    page.focus("secret");
++    assert!(page.ime(ImeEdit::ReplaceAll(" ".into())));
++    page.frames(2);
++    assert!(page.holds("secret", " "));
++    page.hardware_space_up();
++    page.frames(2);
++    assert_eq!(page.rt.state.released, Some(1), "its release is still the button's");
++    assert_eq!(page.rt.state.pressed, 0);
++
++    // A key held for good would hold on to the text too.
++    for text in [" ", "one two"] {
++        assert!(page.ime(ImeEdit::ReplaceAll(text.into())));
++        page.frames(2);
++        assert!(page.holds("secret", text));
++        assert!(!page.rt.core().kbd.has_held_physical_keys());
++    }
++}
++
++#[test]
++fn a_release_belongs_to_the_connection_that_pressed_the_key() {
++    let mut page = Page::new(Form { draws_editor: true, ..Form::default() });
++    page.focus("go");
++    let old = page.window.open();
++    assert!(page.ime(down(old, space())));
++    let session = page.window.open();
++    assert!(page.ime(down(session, space())));
++    page.frames(2);
++    assert!(!page.ime(up(old, space())));
++    assert!(!page.ime(up(session, map_key(KEYCODE_ENTER, 0, 0, 0).unwrap())), "another key");
++    page.frames(2);
++    assert_eq!(page.rt.state.pressed, 0);
++
++    assert!(page.ime(up(session, space())));
++    page.frames(2);
++    assert_eq!(page.rt.state.pressed, 1);
++    assert!(!page.ime(up(session, space())), "released once");
++}
++
++#[test]
++fn a_connection_never_releases_a_key_of_the_hardware_keyboard() {
++    // What the connection sends of Space before and after it goes down on the hardware keyboard.
++    type Sent = fn(i64, MappedKey) -> ImeEdit;
++    let cases: [(&[Sent], &[Sent]); 5] =
++        [(&[], &[]), (&[down], &[]), (&[down, again], &[again]), (&[], &[down]), (&[], &[again])];
++    for (case, (before, after)) in cases.into_iter().enumerate() {
++        let mut page = Page::new(Form { draws_editor: true, ..Form::default() });
++        page.focus("go");
++        let session = page.window.open();
++        for sent in before {
++            assert!(page.ime(sent(session, space())), "{case}");
++        }
++        page.hardware_space_down();
++        page.frames(2);
++        for sent in after {
++            assert!(page.ime(sent(session, space())), "{case}");
++        }
++        assert!(!page.ime(up(session, space())), "{case}");
++        page.frames(2);
++        assert_eq!(page.rt.state.pressed, 0, "{case}");
++        page.hardware_space_up();
++        page.frames(2);
++        assert_eq!(page.rt.state.pressed, 1, "{case}: its own release presses");
++
++        for sent in [down as Sent, again, up] {
++            assert!(page.ime(sent(session, space())), "{case}");
++        }
++        page.frames(2);
++        assert_eq!(page.rt.state.pressed, 2, "{case}: a fresh pair of its own");
++    }
++}
++
++#[test]
++fn a_repeat_gives_no_release() {
++    let mut page = Page::new(Form { draws_editor: true, ..Form::default() });
++    page.focus("go");
++    let session = page.window.open();
++    assert!(page.ime(again(session, space())));
++    assert!(!page.ime(up(session, space())));
++    page.frames(2);
++    assert_eq!(page.rt.state.pressed, 0);
++}
++
++#[test]
++fn a_release_taken_before_focus_moved_presses_nothing_after() {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let session = page.window.open();
++    assert!(page.ime(down(session, space())));
++    page.frames(2);
++    page.rt.update(|_, tx| tx.focus("go", true));
++    page.unannounced_space_down();
++    assert!(page.ime(up(session, space())), "the keyboard has yet to hear of the move");
++    page.frames(3);
++    assert_eq!(page.rt.state.pressed, 0);
++    page.hardware_space_up();
++    page.frames(2);
++    assert_eq!(page.rt.state.pressed, 1);
++}
++
++#[test]
++fn a_key_held_back_by_a_paste_keeps_its_arrival_time_and_how_it_was_pressed() {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let session = page.window.open();
++    page.rt.state.keys.clear();
++    page.rt.core_mut().queue_paste_request(None);
++    assert_eq!(page.rt.take_paste_requests().len(), 1, "no clipboard answers it");
++    let arrived = crate::time::now();
++    {
++        let _input = crate::input::time::scope(Some(arrived));
++        let unmapped = MappedKey { event: KeyEvent::from(Key::Text("é".into())), physical: None, base: Some('é') };
++        for key in [map_key(KEYCODE_ENTER, 0, 0, 0).unwrap(), unmapped] {
++            for repeat in [false, true] {
++                assert!(page.ime(ImeEdit::KeyDown { session, key: key.clone(), repeat }));
++            }
++        }
++    }
++    page.frame();
++    assert!(page.rt.state.keys.is_empty(), "held back");
++    page.frames(60);
++    let (enter, at) = (Some(PhysicalKeyCode::Enter), Some(arrived));
++    assert_eq!(page.rt.state.keys, [(enter, false, at), (enter, true, at), (None, false, at), (None, true, at)]);
++}
++
++#[test]
++fn a_key_arrived_at_its_event_time_or_at_no_known_time() {
++    let now = crate::time::now();
++    let ns = 5_000_000_900;
++    let ago = |ns| now.checked_sub(std::time::Duration::from_nanos(ns)).unwrap();
++    assert_eq!(key_arrival(now, ns, 4_990), Some(ago(10_000_900)));
++    assert_eq!(key_arrival(now, ns, 5_000), Some(ago(900)), "the start of its millisecond");
++    for timeless_or_later in [0, -1, 5_001, i64::MAX] {
++        assert_eq!(key_arrival(now, ns, timeless_or_later), None);
++    }
++}
+diff -ruN rune-v4/crates/rune/src/platform/android/ime_sync_tests.rs rune-v15/crates/rune/src/platform/android/ime_sync_tests.rs
+--- rune-v4/crates/rune/src/platform/android/ime_sync_tests.rs	2026-12-26 01:35:15.134689987 +0100
++++ rune-v15/crates/rune/src/platform/android/ime_sync_tests.rs	2026-12-26 07:38:55.784084808 +0100
+@@ -87,7 +87,7 @@
+             .ime_window
+             .sync_after_frame(ime_allowed, ime_text, preedit, ed.reset);
+         if self.ime_window.take_track_request() {
+-            self.rt.with_driver(&mut |core, app| core.track_focused_edits(app));
++            self.rt.with_scoped_driver(|core, app| core.track_focused_edits(app));
+         }
+         let effects = machine::step(
+             &mut self.machine,
+@@ -105,6 +105,13 @@
+         (effects, sync)
+     }
+ 
++    /// [`Self::tap`] once the last one is too long ago to make it a double tap. Taps are counted by
++    /// the runtime's clock, which only frames move here.
++    fn later_tap(&mut self, id: u64, x: f32, y: f32, t: f64) -> (Vec<Effect>, WindowSync) {
++        self.rt.frame(1.0);
++        self.tap(id, x, y, t)
++    }
++
+     fn tap(&mut self, id: u64, x: f32, y: f32, t: f64) -> (Vec<Effect>, WindowSync) {
+         self.rt.touch(id, TouchPhase::Started, x, y, t);
+         self.rt.frame(0.016);
+@@ -159,7 +166,7 @@
+         }),
+     );
+ 
+-    let (effects, sync) = h.tap(2, 260.0, 20.0, 1.0);
++    let (effects, sync) = h.later_tap(2, 260.0, 20.0, 1.0);
+     assert!(matches!(
+         effects.as_slice(),
+         [Effect::SetIme {
+@@ -190,7 +197,7 @@
+         coalesce(&idle_fx, h.machine.ime_editor.is_some(), idle_sync),
+         (None, None)
+     );
+-    let (retap_fx, retap_sync) = h.tap(3, 260.0, 20.0, 2.0);
++    let (retap_fx, retap_sync) = h.later_tap(3, 260.0, 20.0, 2.0);
+     let (retap_ime, retap_sel) = coalesce(&retap_fx, h.machine.ime_editor.is_some(), retap_sync);
+     assert!(matches!(
+         retap_ime,
+@@ -221,7 +228,7 @@
+     emoji.rt.state.note.set_selection(0, "😀12.50".len());
+     emoji.rt.invalidate();
+     let _ = emoji.step_frame();
+-    let (e_fx, e_sync) = emoji.tap(2, 260.0, 20.0, 1.0);
++    let (e_fx, e_sync) = emoji.later_tap(2, 260.0, 20.0, 1.0);
+     let (_, e_sel) = coalesce(&e_fx, emoji.machine.ime_editor.is_some(), e_sync);
+     assert_eq!(
+         e_sel,
+diff -ruN rune-v4/crates/rune/src/platform/android/ime_window.rs rune-v15/crates/rune/src/platform/android/ime_window.rs
+--- rune-v4/crates/rune/src/platform/android/ime_window.rs	2026-12-26 01:35:15.134724833 +0100
++++ rune-v15/crates/rune/src/platform/android/ime_window.rs	2026-12-26 07:38:55.739152702 +0100
+@@ -7,13 +7,16 @@
+ //! paragraph-change `restartInput` detection are verified off-device without an emulator.
+ 
+ use std::ops::Range;
++use std::sync::atomic::{AtomicI64, Ordering};
+ 
+ use crate::edit::{Ime, ImeText, RegionEdit, RegionReport, SeenText, shift_range};
+ use crate::runtime::RuntimeCore;
++use crate::runtime::input::app_ime::KeyboardTarget;
+ use crate::{Key, KeyEvent};
+ 
++use super::editor::EditorSnapshot;
+ use super::input::{
+-    MAX_DELETE_SURROUNDING, TextInputAction, apply_text_input, clamp_delete_count,
++    MAX_DELETE_SURROUNDING, MappedKey, TextInputAction, apply_text_input, clamp_delete_count,
+     commit_text_event, composing_text_event,
+ };
+ 
+@@ -60,7 +63,7 @@
+ }
+ 
+ /// One `InputConnection` edit request routed through [`ImeWindow`].
+-#[derive(Clone, Debug, PartialEq, Eq)]
++#[derive(Clone, Debug, PartialEq)]
+ pub(crate) enum ImeEdit {
+     CommitText(String),
+     SetComposingText {
+@@ -81,6 +84,14 @@
+         after: i32,
+         in_code_points: bool,
+     },
++    /// Text for all of the editor of the last frame, whose own text the window may not show.
++    ReplaceAll(String),
++    /// An edit of the connection opened as `session` ([`ImeWindow::open`]).
++    Served { session: i64, edit: Box<ImeEdit> },
++    /// A key pressed by the connection opened as `session`.
++    KeyDown { session: i64, key: MappedKey, repeat: bool },
++    /// The release of a [`Self::KeyDown`] of the same connection.
++    KeyUp { session: i64, key: MappedKey },
+ }
+ 
+ /// Active preedit spliced over `base.selection` while `TextEdit::ime_text()` returns `None`.
+@@ -147,6 +158,21 @@
+     /// The host must have the field track its edits (`TextEdit::track_edits`).
+     track: bool,
+     last_reported: Option<SelectionState>,
++    /// The editor that had the keyboard as of the last frame.
++    editor: Option<KeyboardTarget>,
++    served: Option<Served>,
++    /// Keys down on the hardware keyboard, whose releases are its own.
++    hardware: Vec<MappedKey>,
++}
++
++/// What the open connection serves.
++#[derive(Clone, Debug, PartialEq)]
++struct Served {
++    /// The connection's name.
++    session: i64,
++    target: KeyboardTarget,
++    /// Keys it pressed and has yet to release.
++    held: Vec<MappedKey>,
+ }
+ 
+ // The same UTF-16 <-> UTF-8 conversions the Windows and iOS bridges use
+@@ -211,9 +237,66 @@
+         }
+     }
+ 
+-    /// Clears all cached window and selection state (on blur, pause, or destroy).
++    /// Clears all cached window and selection state (on blur, on pause, or for a secure field,
++    /// which shows none). The open connection goes on serving its editor, and keys stay down.
+     pub(crate) fn clear(&mut self) {
+-        *self = Self::default();
++        *self = Self {
++            editor: self.editor.take(),
++            served: self.served.take(),
++            hardware: std::mem::take(&mut self.hardware),
++            ..Self::default()
++        };
++    }
++
++    /// [`Self::clear`] for a page that is hidden, which hears no more releases.
++    pub(crate) fn hide(&mut self) {
++        self.clear();
++        self.hardware.clear();
++    }
++
++    /// Takes in the frame `rt` just finished, whose editor is `editor`. A connection to any other
++    /// editor is over.
++    pub(crate) fn after_frame(&mut self, rt: &RuntimeCore, editor: &EditorSnapshot) -> WindowSync {
++        let allowed = editor.config.is_some();
++        let prev_start = if editor.reset { None } else { self.origin() };
++        let text = if allowed { rt.ime_text_window(prev_start) } else { None };
++        let preedit = if allowed { rt.focused_preedit() } else { None };
++        self.note_field(rt.focused_region_report());
++        let sync = self.sync_after_frame(allowed, text, preedit, editor.reset);
++        self.editor = rt.keyboard_target();
++        let editor = self.editor.as_ref();
++        self.served.take_if(|served| !editor.is_some_and(|now| now.same_editor(&served.target)));
++        sync
++    }
++
++    /// A new connection serves the editor of the last frame. Returns a name for it that no other
++    /// connection ever has; every earlier one is over.
++    pub(crate) fn open(&mut self) -> i64 {
++        static NEXT: AtomicI64 = AtomicI64::new(1);
++        let session = NEXT.fetch_add(1, Ordering::Relaxed);
++        self.served = self.editor.clone().map(|target| Served { session, target, held: Vec::new() });
++        session
++    }
++
++    /// What the connection opened as `session` serves, unless it is over.
++    fn served(&mut self, session: i64) -> Option<&mut Served> {
++        self.served.as_mut().filter(|served| served.session == session)
++    }
++
++    /// A hardware key did `action`. A key it presses is no longer the input method's to release.
++    pub(crate) fn hardware_key(&mut self, action: &TextInputAction) {
++        let TextInputAction::KeyDown { event, physical, base, .. } = action else { return };
++        if let Some(served) = &mut self.served {
++            served.held.retain(|held| !held.is(*physical, &event.key));
++        }
++        if !self.hardware.iter().any(|down| down.is(*physical, &event.key)) {
++            self.hardware.push(MappedKey { event: event.clone(), physical: *physical, base: *base });
++        }
++    }
++
++    /// The hardware keyboard released `key`.
++    pub(crate) fn hardware_key_up(&mut self, key: &MappedKey) {
++        self.hardware.retain(|down| !down.is(key.physical, &key.event.key));
+     }
+ 
+     /// Takes in what the field says of the text the next [`Self::sync_after_frame`] delivers.
+@@ -502,7 +585,48 @@
+                 after,
+                 in_code_points,
+             } => self.edit_delete_surrounding(before, after, in_code_points),
++            ImeEdit::ReplaceAll(text) => self.edit_replace_all(text),
++            // From a connection that is over, nothing is for whatever has focus now.
++            ImeEdit::Served { session, edit } => {
++                let Some(served) = self.served(session) else { return Vec::new() };
++                let target = served.target.clone();
++                let actions = self.apply_edit(*edit).into_iter();
++                actions.map(|action| TextInputAction::Served { target: target.clone(), action: Box::new(action) }).collect()
++            }
++            ImeEdit::KeyDown { session, key, repeat } => {
++                let same = |down: &MappedKey| down.is(key.physical, &key.event.key);
++                let elsewhere = self.hardware.iter().any(same);
++                let Some(served) = self.served(session) else { return Vec::new() };
++                // Only a press of its own is the connection's to release.
++                if !repeat && !elsewhere && !served.held.iter().any(same) {
++                    served.held.push(key.clone());
++                }
++                vec![TextInputAction::ServedKey { target: served.target.clone(), key, repeat }]
++            }
++            // Releasing a key can press what it armed, so it takes the press it belongs to.
++            ImeEdit::KeyUp { session, key } => {
++                let Some(served) = self.served(session) else { return Vec::new() };
++                let Some(at) = served.held.iter().position(|held| held.is(key.physical, &key.event.key)) else {
++                    return Vec::new();
++                };
++                served.held.swap_remove(at);
++                vec![TextInputAction::ServedKeyUp { target: served.target.clone(), key }]
++            }
++        }
++    }
++
++    fn edit_replace_all(&mut self, text: String) -> Vec<TextInputAction> {
++        let Some(target) = self.editor.clone() else { return Vec::new() };
++        self.fold_composing_into_committed();
++        if let WindowPhase::Committed(base) = &mut self.phase {
++            self.region = None;
++            self.seen.revision = None;
++            base.start = 0;
++            base.text = text.clone();
++            base.selection = text.len()..text.len();
+         }
++        let action = Box::new(TextInputAction::ReplaceAll(commit_text_event(text)));
++        vec![TextInputAction::Served { target, action }]
+     }
+ 
+     fn edit_commit_text(&mut self, text: String) -> Vec<TextInputAction> {
+@@ -604,7 +728,8 @@
+         let b_start = utf16_to_byte_floor(&base.text, lo);
+         let b_end = if lo == hi { b_start } else { utf16_to_byte_ceil(&base.text, hi) };
+         let field_range = (base.start + b_start)..(base.start + b_end);
+-        actions.push(TextInputAction::Ime(Ime::Select(field_range)));
++        let select = RegionEdit::Select { range: field_range, seen: self.seen.clone() };
++        actions.push(TextInputAction::Ime(Ime::Region(select)));
+ 
+         base.selection = b_start..b_end;
+         self.phase = WindowPhase::Committed(base);
+diff -ruN rune-v4/crates/rune/src/platform/android/ime_window_tests.rs rune-v15/crates/rune/src/platform/android/ime_window_tests.rs
+--- rune-v4/crates/rune/src/platform/android/ime_window_tests.rs	2026-12-26 01:35:15.134818275 +0100
++++ rune-v15/crates/rune/src/platform/android/ime_window_tests.rs	2026-12-26 07:38:55.739202719 +0100
+@@ -238,7 +238,7 @@
+             self.ime_window
+                 .sync_after_frame(ime_allowed, ime_text, preedit, ed.reset);
+         if self.ime_window.take_track_request() {
+-            self.rt.with_driver(&mut |core, app| core.track_focused_edits(app));
++            self.rt.with_scoped_driver(|core, app| core.track_focused_edits(app));
+         }
+         let effects: Vec<_> = machine::step(
+             &mut self.machine,
+diff -ruN rune-v4/crates/rune/src/platform/android/input/keys.rs rune-v15/crates/rune/src/platform/android/input/keys.rs
+--- rune-v4/crates/rune/src/platform/android/input/keys.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android/input/keys.rs	2026-12-26 07:38:55.738438611 +0100
+@@ -95,6 +95,13 @@
+     pub(crate) base: Option<char>,
+ }
+ 
++impl MappedKey {
++    /// Whether this is the key at `physical`, or without one, the key that types `key`.
++    pub(crate) fn is(&self, physical: Option<PhysicalKeyCode>, key: &Key) -> bool {
++        self.physical == physical && (physical.is_some() || self.event.key == *key)
++    }
++}
++
+ /// Maps Android `KeyEvent.getMetaState()` bits to Rune `Mods`.
+ ///
+ /// Android uses Ctrl as its primary shortcut modifier (`cmd = ctrl`), matching
+diff -ruN rune-v4/crates/rune/src/platform/android/input.rs rune-v15/crates/rune/src/platform/android/input.rs
+--- rune-v4/crates/rune/src/platform/android/input.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android/input.rs	2026-12-26 07:38:55.738419230 +0100
+@@ -7,6 +7,7 @@
+ mod keys;
+ 
+ use crate::edit::Ime;
++use crate::runtime::input::app_ime::{KeyboardEdit, KeyboardTarget};
+ use crate::runtime::{AppDriver, RuntimeCore};
+ use crate::{Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode};
+ 
+@@ -29,6 +30,24 @@
+         base: Option<char>,
+         repeat: bool,
+     },
++    /// An `Ime::Commit` in place of all the text of the editor it is served to.
++    ReplaceAll(Ime),
++    /// What a connection asked for, for the editor it serves alone.
++    Served {
++        target: KeyboardTarget,
++        action: Box<TextInputAction>,
++    },
++    /// A key the input method pressed, for the editor it serves alone.
++    ServedKey {
++        target: KeyboardTarget,
++        key: MappedKey,
++        repeat: bool,
++    },
++    /// The release of a [`Self::ServedKey`].
++    ServedKeyUp {
++        target: KeyboardTarget,
++        key: MappedKey,
++    },
+ }
+ 
+ impl TextInputAction {
+@@ -63,6 +82,18 @@
+     count.clamp(0, MAX_DELETE_SURROUNDING as i32) as usize
+ }
+ 
++/// The modifiers that went into the text of `event`, whose key alone types `base`.
++fn consumed_mods(event: &KeyEvent, base: Option<char>) -> Mods {
++    let text = match &event.key { Key::Text(t) => Some(t.as_str()), _ => None };
++    crate::window::consumed_from(false, event.mods, text, base.map(String::from).as_deref())
++}
++
++/// The editor a connection serves, as it is now: what Rune finishes there before an edit is
++/// dispatched is not what the input method saw.
++fn as_seen(rt: &RuntimeCore, served: KeyboardTarget) -> KeyboardTarget {
++    rt.keyboard_target().filter(|now| now.same_editor(&served)).unwrap_or(served)
++}
++
+ fn apply_text_input_inner(rt: &mut RuntimeCore, app: Option<&mut dyn AppDriver>, action: TextInputAction) -> bool {
+     match action {
+         TextInputAction::Ime(mut ev) => {
+@@ -100,14 +131,52 @@
+             }
+             if let (Some(app), Some(key)) = (app, physical) {
+                 let text = match &event.key { Key::Text(t) => Some(t.clone()), _ => None };
+-                let base_str = base.map(String::from);
+-                let consumed_mods = crate::window::consumed_from(false, event.mods, text.as_deref(), base_str.as_deref());
++                let consumed_mods = consumed_mods(&event, base);
+                 let input = PhysicalInput::Key { key, mods: event.mods, pressed: true, repeat, text, consumed_mods };
+                 return rt.physical_then(app, input, Some(event), base, None);
+             }
+             if repeat { rt.repeat_key(event); } else { rt.key(event); }
+             true
+         }
++        TextInputAction::ReplaceAll(_) => false,
++        TextInputAction::Served { target, action } => {
++            let target = as_seen(rt, target);
++            let mut queue = |edit| rt.queue_keyboard_edit(target.clone(), edit);
++            match *action {
++                TextInputAction::Ime(ev @ Ime::Commit(_)) => queue(KeyboardEdit::CommitText(ev)),
++                TextInputAction::ReplaceAll(ev) => queue(KeyboardEdit::ReplaceAll(ev)),
++                TextInputAction::Ime(ev) => queue(KeyboardEdit::Ime(ev)),
++                TextInputAction::KeyDown { event, .. } => queue(KeyboardEdit::Key(event)),
++                TextInputAction::DeleteSurrounding { before, after } => {
++                    let keys = [(Key::Backspace, before), (Key::Delete, after)];
++                    for (key, times) in keys {
++                        for _ in 0..times {
++                            queue(KeyboardEdit::Key(KeyEvent::from(key.clone())));
++                        }
++                    }
++                }
++                TextInputAction::FinishCompositionFromIme => queue(KeyboardEdit::FinishComposingText),
++                action => return apply_text_input_inner(rt, app, action),
++            }
++            true
++        }
++        TextInputAction::ServedKey { target, key: MappedKey { event, physical, base }, repeat } => {
++            if matches!(event.key, Key::Media(_)) && !rt.media_keys() {
++                return false;
++            }
++            let consumed_mods = consumed_mods(&event, base);
++            let target = as_seen(rt, target);
++            rt.queue_keyboard_edit(target, KeyboardEdit::KeyDown { event, physical, base, repeat, consumed_mods });
++            true
++        }
++        TextInputAction::ServedKeyUp { target, key: MappedKey { event, physical, base } } => {
++            if matches!(event.key, Key::Media(_)) && !rt.media_keys() {
++                return false;
++            }
++            let target = as_seen(rt, target);
++            rt.queue_keyboard_edit(target, KeyboardEdit::KeyUp { event, physical, base });
++            true
++        }
+     }
+ }
+ 
+@@ -139,6 +208,15 @@
+     }
+ }
+ 
++/// When the key of a `KeyEvent.getEventTime()` arrived, at the earliest: the start of its
++/// millisecond. Both that clock and `Instant` are `CLOCK_MONOTONIC`; `now` must be read before
++/// `now_ns`. `None` for a time no key can have: none at all, or one later than `now_ns`.
++#[cfg(any(target_os = "android", test))]
++pub(crate) fn key_arrival(now: crate::time::Instant, now_ns: u64, event_time_ms: i64) -> Option<crate::time::Instant> {
++    let event_ns = u64::try_from(event_time_ms).ok().filter(|ms| *ms > 0)?.checked_mul(1_000_000)?;
++    now.checked_sub(std::time::Duration::from_nanos(now_ns.checked_sub(event_ns)?))
++}
++
+ #[cfg(target_os = "android")]
+ #[allow(unsafe_code)]
+ pub(super) mod jni {
+@@ -147,13 +225,17 @@
+ 
+     use rune_core::android_ffi::{
+         JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jbyteArray, jint, jintArray,
+-        jobject, jstring,
++        jlong, jobject, jstring,
+     };
+ 
+-    use super::{TextInputAction, map_editor_action, map_key};
++    use super::{MappedKey, TextInputAction, key_arrival, map_editor_action, map_key};
+     use crate::platform::android::ime_window::ImeEdit;
+     use crate::platform::android::{bridge, host};
+ 
++    fn key_arrival_now(event_time_ms: jlong) -> Option<crate::time::Instant> {
++        key_arrival(crate::time::now(), crate::frame::host_clock::now_ns(), event_time_ms)
++    }
++
+     pub(in crate::platform::android) fn native_methods() -> Vec<JNINativeMethod> {
+         vec![
+             bridge::jni_method(
+@@ -162,23 +244,28 @@
+                 native_commit_text as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
++                c"nativeImeCommitText",
++                c"(Ljava/lang/String;J)V",
++                native_ime_commit_text as *const () as *mut c_void,
++            ),
++            bridge::jni_method(
+                 c"nativeCommitContent",
+                 c"(Ljava/lang/String;[BLjava/lang/String;)Z",
+                 native_commit_content as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+                 c"nativeSetComposingText",
+-                c"(Ljava/lang/String;I)V",
++                c"(Ljava/lang/String;IJ)V",
+                 native_set_composing_text as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+                 c"nativeFinishComposingText",
+-                c"()V",
++                c"(J)V",
+                 native_finish_composing_text as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+                 c"nativeSetComposingRegion",
+-                c"(II)V",
++                c"(IIJ)V",
+                 native_set_composing_region as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+@@ -187,13 +274,23 @@
+                 native_set_selection as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
++                c"nativeAutofill",
++                c"(Ljava/lang/String;)V",
++                native_autofill as *const () as *mut c_void,
++            ),
++            bridge::jni_method(
++                c"nativeImeSetSelection",
++                c"(IIJ)V",
++                native_ime_set_selection as *const () as *mut c_void,
++            ),
++            bridge::jni_method(
+                 c"nativeDeleteSurroundingText",
+-                c"(II)V",
++                c"(IIJ)V",
+                 native_delete_surrounding_text as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+                 c"nativeDeleteSurroundingTextInCodePoints",
+-                c"(II)V",
++                c"(IIJ)V",
+                 native_delete_surrounding_text_in_code_points as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+@@ -222,23 +319,38 @@
+                 native_get_selection as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
++                c"nativeOpenIme",
++                c"()J",
++                native_open_ime as *const () as *mut c_void,
++            ),
++            bridge::jni_method(
++                c"nativeImeKey",
++                c"(IIIIZZJ)Z",
++                native_ime_key as *const () as *mut c_void,
++            ),
++            bridge::jni_method(
+                 c"nativeEditorAction",
+-                c"(I)Z",
++                c"(IJ)Z",
+                 native_editor_action as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+                 c"nativeKeyDown",
+-                c"(IIIIZ)Z",
++                c"(IIIIZJ)Z",
+                 native_key_down as *const () as *mut c_void,
+             ),
+             bridge::jni_method(
+                 c"nativeKeyUp",
+-                c"(IIII)Z",
++                c"(IIIIJ)Z",
+                 native_key_up as *const () as *mut c_void,
+             ),
+         ]
+     }
+ 
++    /// Delivers an edit of the connection opened as `session`.
++    fn deliver_served(env: *mut JNIEnv, session: jlong, edit: ImeEdit) {
++        let _ = host::deliver_ime_edit(env, ImeEdit::Served { session, edit: Box::new(edit) });
++    }
++
+     unsafe extern "system" fn native_commit_text(
+         env: *mut JNIEnv,
+         _this: jobject,
+@@ -251,6 +363,19 @@
+         });
+     }
+ 
++    unsafe extern "system" fn native_ime_commit_text(
++        env: *mut JNIEnv,
++        _this: jobject,
++        text: jstring,
++        session: jlong,
++    ) {
++        bridge::jni_guard((), || {
++            // SAFETY: `env` and `text` are valid JNI handles on the UI thread.
++            let text = unsafe { bridge::from_jstring(env, text) }.unwrap_or_default();
++            deliver_served(env, session, ImeEdit::CommitText(text));
++        });
++    }
++
+     unsafe extern "system" fn native_commit_content(
+         env: *mut JNIEnv,
+         _this: jobject,
+@@ -295,23 +420,18 @@
+         _this: jobject,
+         text: jstring,
+         new_cursor_position: jint,
++        session: jlong,
+     ) {
+         bridge::jni_guard((), || {
+             // SAFETY: `env` and `text` are valid JNI handles on the UI thread.
+             let text = unsafe { bridge::from_jstring(env, text) }.unwrap_or_default();
+-            let _ = host::deliver_ime_edit(
+-                env,
+-                ImeEdit::SetComposingText {
+-                    text,
+-                    new_cursor_position,
+-                },
+-            );
++            deliver_served(env, session, ImeEdit::SetComposingText { text, new_cursor_position });
+         });
+     }
+ 
+-    unsafe extern "system" fn native_finish_composing_text(env: *mut JNIEnv, _this: jobject) {
++    unsafe extern "system" fn native_finish_composing_text(env: *mut JNIEnv, _this: jobject, session: jlong) {
+         bridge::jni_guard((), || {
+-            let _ = host::deliver_ime_edit(env, ImeEdit::FinishComposingText);
++            deliver_served(env, session, ImeEdit::FinishComposingText);
+         });
+     }
+ 
+@@ -320,9 +440,10 @@
+         _this: jobject,
+         start: jint,
+         end: jint,
++        session: jlong,
+     ) {
+         bridge::jni_guard((), || {
+-            let _ = host::deliver_ime_edit(env, ImeEdit::SetComposingRegion { start, end });
++            deliver_served(env, session, ImeEdit::SetComposingRegion { start, end });
+         });
+     }
+ 
+@@ -337,21 +458,27 @@
+         });
+     }
+ 
++    unsafe extern "system" fn native_ime_set_selection(
++        env: *mut JNIEnv,
++        _this: jobject,
++        start: jint,
++        end: jint,
++        session: jlong,
++    ) {
++        bridge::jni_guard((), || {
++            deliver_served(env, session, ImeEdit::SetSelection { start, end });
++        });
++    }
++
+     unsafe extern "system" fn native_delete_surrounding_text(
+         env: *mut JNIEnv,
+         _this: jobject,
+         before: jint,
+         after: jint,
++        session: jlong,
+     ) {
+         bridge::jni_guard((), || {
+-            let _ = host::deliver_ime_edit(
+-                env,
+-                ImeEdit::DeleteSurrounding {
+-                    before,
+-                    after,
+-                    in_code_points: false,
+-                },
+-            );
++            deliver_served(env, session, ImeEdit::DeleteSurrounding { before, after, in_code_points: false });
+         });
+     }
+ 
+@@ -360,16 +487,10 @@
+         _this: jobject,
+         before: jint,
+         after: jint,
++        session: jlong,
+     ) {
+         bridge::jni_guard((), || {
+-            let _ = host::deliver_ime_edit(
+-                env,
+-                ImeEdit::DeleteSurrounding {
+-                    before,
+-                    after,
+-                    in_code_points: true,
+-                },
+-            );
++            deliver_served(env, session, ImeEdit::DeleteSurrounding { before, after, in_code_points: true });
+         });
+     }
+ 
+@@ -444,12 +565,54 @@
+         env: *mut JNIEnv,
+         _this: jobject,
+         action_code: jint,
++        session: jlong,
+     ) -> jboolean {
+         bridge::jni_guard(JNI_FALSE, || {
+             let Some(event) = map_editor_action(action_code) else {
+                 return JNI_FALSE;
+             };
+-            if host::deliver_text_input(env, TextInputAction::key_down(event, false)) {
++            let key = MappedKey { event, physical: None, base: None };
++            if host::deliver_ime_edit(env, ImeEdit::KeyDown { session, key, repeat: false }) {
++                JNI_TRUE
++            } else {
++                JNI_FALSE
++            }
++        })
++    }
++
++    unsafe extern "system" fn native_autofill(env: *mut JNIEnv, _this: jobject, text: jstring) {
++        bridge::jni_guard((), || {
++            // SAFETY: `env` and `text` are valid JNI handles on the UI thread.
++            let text = unsafe { bridge::from_jstring(env, text) }.unwrap_or_default();
++            let _ = host::deliver_ime_edit(env, ImeEdit::ReplaceAll(text));
++        });
++    }
++
++    unsafe extern "system" fn native_open_ime(_env: *mut JNIEnv, _this: jobject) -> jlong {
++        bridge::jni_guard(0, host::open_ime)
++    }
++
++    unsafe extern "system" fn native_ime_key(
++        env: *mut JNIEnv,
++        _this: jobject,
++        key_code: jint,
++        meta_state: jint,
++        unicode_char: jint,
++        unmodified_char: jint,
++        pressed: jboolean,
++        repeat: jboolean,
++        session: jlong,
++    ) -> jboolean {
++        bridge::jni_guard(JNI_FALSE, || {
++            let Some(key) = map_key(key_code, meta_state, unicode_char, unmodified_char) else {
++                return JNI_FALSE;
++            };
++            let edit = if pressed == JNI_FALSE {
++                ImeEdit::KeyUp { session, key }
++            } else {
++                ImeEdit::KeyDown { session, key, repeat: repeat != JNI_FALSE }
++            };
++            if host::deliver_ime_edit(env, edit) {
+                 JNI_TRUE
+             } else {
+                 JNI_FALSE
+@@ -465,12 +628,13 @@
+         unicode_char: jint,
+         unmodified_char: jint,
+         repeat: jboolean,
++        event_time_ms: jlong,
+     ) -> jboolean {
+         bridge::jni_guard(JNI_FALSE, || {
+             let Some(mapped) = map_key(key_code, meta_state, unicode_char, unmodified_char) else {
+                 return JNI_FALSE;
+             };
+-            if host::deliver_text_input(env, TextInputAction::mapped_key_down(mapped, repeat != JNI_FALSE)) {
++            if host::deliver_text_input(env, TextInputAction::mapped_key_down(mapped, repeat != JNI_FALSE), key_arrival_now(event_time_ms)) {
+                 JNI_TRUE
+             } else {
+                 JNI_FALSE
+@@ -485,12 +649,13 @@
+         meta_state: jint,
+         unicode_char: jint,
+         unmodified_char: jint,
++        event_time_ms: jlong,
+     ) -> jboolean {
+         bridge::jni_guard(JNI_FALSE, || {
+             let Some(mapped) = map_key(key_code, meta_state, unicode_char, unmodified_char) else {
+                 return JNI_FALSE;
+             };
+-            if host::deliver_key_up(env, mapped) {
++            if host::deliver_key_up(env, mapped, key_arrival_now(event_time_ms)) {
+                 JNI_TRUE
+             } else {
+                 JNI_FALSE
+diff -ruN rune-v4/crates/rune/src/platform/android/page/entry/lifecycle.rs rune-v15/crates/rune/src/platform/android/page/entry/lifecycle.rs
+--- rune-v4/crates/rune/src/platform/android/page/entry/lifecycle.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android/page/entry/lifecycle.rs	2026-12-26 07:38:55.738661083 +0100
+@@ -331,7 +331,7 @@
+                 self.observability.report_focus(false);
+             }
+             #[cfg(target_os = "android")]
+-            self.ime_window.clear();
++            self.ime_window.hide();
+         }
+     }
+ 
+diff -ruN rune-v4/crates/rune/src/platform/android/page.rs rune-v15/crates/rune/src/platform/android/page.rs
+--- rune-v4/crates/rune/src/platform/android/page.rs	2026-12-26 01:35:15.134882779 +0100
++++ rune-v15/crates/rune/src/platform/android/page.rs	2026-12-26 07:38:55.739177311 +0100
+@@ -157,6 +157,8 @@
+     #[cfg(target_os = "android")]
+     fn ime_window(&self) -> &ImeWindow;
+     #[cfg(target_os = "android")]
++    fn open_ime(&mut self) -> i64;
++    #[cfg(target_os = "android")]
+     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool;
+     #[cfg(any(target_os = "android", test))]
+     fn finish_composition(&mut self);
+@@ -531,6 +533,8 @@
+         if let TextInputAction::KeyDown { repeat, .. } = &action {
+             self.observability.report_key(true, *repeat, core.has_focus(), None);
+         }
++        #[cfg(target_os = "android")]
++        self.ime_window.hardware_key(&action);
+         let mut action = Some(action);
+         let mut accepted = false;
+         self.state.with_driver(&mut |core, app| {
+@@ -568,11 +572,17 @@
+     }
+ 
+     #[cfg(target_os = "android")]
++    fn open_ime(&mut self) -> i64 {
++        self.ime_window.open()
++    }
++
++    #[cfg(target_os = "android")]
+     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool {
+         self.note_input_dispatch_now();
+         self.ensure_runtime(env, wake);
+         let Some(core) = self.state.core() else { return false };
+         self.observability.report_key(false, false, core.has_focus(), None);
++        self.ime_window.hardware_key_up(&mapped);
+         let mut mapped = Some(mapped);
+         let mut took = false;
+         self.state.with_driver(&mut |core, app| {
+@@ -593,22 +603,11 @@
+     #[cfg(target_os = "android")]
+     fn sample_editor(&mut self) -> (EditorSnapshot, WindowSync) {
+         let Some(core) = self.state.core_mut() else {
+-            self.ime_window.clear();
++            self.ime_window = ImeWindow::default();
+             return (EditorSnapshot::default(), WindowSync::NONE);
+         };
+         let editor = editor::sample_editor(core);
+-        let ime_allowed = editor.config.is_some();
+-        let prev_start = if editor.reset { None } else { self.ime_window.origin() };
+-        let ime_text = if ime_allowed { core.ime_text_window(prev_start) } else { None };
+-        let preedit = if ime_allowed {
+-            core.focused_preedit()
+-        } else {
+-            None
+-        };
+-        self.ime_window.note_field(core.focused_region_report());
+-        let window_sync =
+-            self.ime_window
+-                .sync_after_frame(ime_allowed, ime_text, preedit, editor.reset);
++        let window_sync = self.ime_window.after_frame(core, &editor);
+         if self.ime_window.take_track_request() {
+             self.state.with_driver(&mut |core, app| core.track_focused_edits(app));
+         }
+diff -ruN rune-v4/crates/rune/src/platform/android/stack.rs rune-v15/crates/rune/src/platform/android/stack.rs
+--- rune-v4/crates/rune/src/platform/android/stack.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android/stack.rs	2026-12-26 07:38:55.738852495 +0100
+@@ -309,6 +309,11 @@
+     }
+ 
+     #[cfg(target_os = "android")]
++    pub(crate) fn open_ime(&mut self) -> i64 {
++        self.top_page_mut().map_or(0, |p| p.open_ime())
++    }
++
++    #[cfg(target_os = "android")]
+     pub(crate) fn ime_edit(&mut self, edit: ImeEdit) -> bool {
+         let env = self.env.clone();
+         let wake = self.waker.clone();
+diff -ruN rune-v4/crates/rune/src/platform/android.rs rune-v15/crates/rune/src/platform/android.rs
+--- rune-v4/crates/rune/src/platform/android.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune/src/platform/android.rs	2026-12-26 07:38:55.738027959 +0100
+@@ -57,6 +57,8 @@
+ mod ime_sync_tests;
+ #[cfg(test)]
+ mod ime_window_tests;
++#[cfg(test)]
++mod ime_session_tests;
+ pub(crate) mod input;
+ #[cfg(test)]
+ mod input_tests;
+diff -ruN rune-v4/crates/rune-edit/src/composing_region.rs rune-v15/crates/rune-edit/src/composing_region.rs
+--- rune-v4/crates/rune-edit/src/composing_region.rs	2026-12-26 01:35:15.132887770 +0100
++++ rune-v15/crates/rune-edit/src/composing_region.rs	2026-12-26 07:38:55.637364634 +0100
+@@ -34,6 +34,9 @@
+     Replace(Box<Ime>),
+     /// Deletes the selection, or the composition and what it replaces.
+     DeleteSelection,
++    /// Selects a byte range for what follows. When its text cannot be told, nothing changes, and
++    /// further input method edits are refused until [`TextEdit::track_edits`].
++    Select { range: Range<usize>, seen: SeenText },
+ }
+ 
+ /// What the host tells its input method of a field's marked text.
+@@ -130,7 +133,10 @@
+                 return None;
+             }
+             at = *rev;
+-            if seen.edits.is_empty() {
++            if seen.edits.is_empty() && range.is_empty() && shift.at < range.start {
++                let at = range.start.checked_sub(shift.del).filter(|at| *at >= shift.at)? + shift.ins;
++                range = at..at;
++            } else if seen.edits.is_empty() {
+                 range = shift_range(range, shift.at, shift.del, shift.ins)?;
+             } else if own.next() != Some(&(shift.at..shift.at + shift.del, shift.ins)) {
+                 return None;
+@@ -247,7 +253,8 @@
+     }
+ 
+     /// Whether an input method event is based on a replacement this field refused.
+-    pub(crate) fn refuses_ime(&self) -> bool {
++    #[doc(hidden)]
++    pub fn refuses_ime(&self) -> bool {
+         self.region.0.as_deref().is_some_and(|s| s.refusing)
+     }
+ 
+@@ -285,6 +292,16 @@
+                 }
+             }
+             RegionEdit::DeleteSelection => self.delete_selection_for_ime(),
++            RegionEdit::Select { range, seen } => {
++                let placed = self.region.place(range.clone(), seen, self.content_revision());
++                match placed.filter(|r| !self.is_composing() && self.text.get(r.clone()).is_some()) {
++                    Some(range) => {
++                        self.break_history_group();
++                        self.set_selection(range.start, range.end);
++                    }
++                    None => self.refuse(true),
++                }
++            }
+         }
+         EditOutcome::default()
+     }
+diff -ruN rune-v4/crates/rune-el/src/edit_stub/text_edit.rs rune-v15/crates/rune-el/src/edit_stub/text_edit.rs
+--- rune-v4/crates/rune-el/src/edit_stub/text_edit.rs	2026-12-26 01:35:15.133779312 +0100
++++ rune-v15/crates/rune-el/src/edit_stub/text_edit.rs	2026-12-26 07:38:55.637634092 +0100
+@@ -406,6 +406,7 @@
+     pub fn finish_composition(&mut self) -> bool { false }
+     pub fn composing_region(&self) -> Option<Range<usize>> { None }
+     pub fn clear_composing_region(&mut self) {}
++    pub fn refuses_ime(&self) -> bool { false }
+     pub fn track_edits(&mut self) {}
+     pub fn region_report(&self) -> super::RegionReport { super::RegionReport::default() }
+     pub fn finish_composing_text(&mut self) -> bool { false }
+diff -ruN rune-v4/crates/rune-el/src/edit_stub/types.rs rune-v15/crates/rune-el/src/edit_stub/types.rs
+--- rune-v4/crates/rune-el/src/edit_stub/types.rs	2026-12-26 01:35:15.133817468 +0100
++++ rune-v15/crates/rune-el/src/edit_stub/types.rs	2026-12-26 07:38:55.637645132 +0100
+@@ -316,6 +316,7 @@
+     Mark { range: Range<usize>, seen: SeenText },
+     Replace(Box<Ime>),
+     DeleteSelection,
++    Select { range: Range<usize>, seen: SeenText },
+ }
+ 
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+diff -ruN rune-v4/crates/rune-runtime/src/runtime/input/action/queue.rs rune-v15/crates/rune-runtime/src/runtime/input/action/queue.rs
+--- rune-v4/crates/rune-runtime/src/runtime/input/action/queue.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune-runtime/src/runtime/input/action/queue.rs	2026-12-26 07:38:55.705059715 +0100
+@@ -315,6 +315,9 @@
+                     *key == crate::PhysicalKeyCode::Space
+                         || fb.as_ref().and_then(|f| f.key()).is_some_and(|ev| matches!(&ev.key, crate::Key::Text(t) if t == " "))
+                 }
++                Action::KeyboardEdit { edit: app_ime::KeyboardEdit::KeyUp { event, .. }, .. } => {
++                    matches!(&event.key, crate::Key::Text(t) if t == " ")
++                }
+                 Action::Physical(crate::PhysicalInput::FocusLost, _, _) => true,
+                 _ => false,
+             };
+@@ -330,6 +333,9 @@
+                         ev.mods == crate::Mods::default() && matches!(&ev.key, crate::Key::Text(t) if t == " ")
+                     })
+                 }
++                Action::KeyboardEdit { edit: app_ime::KeyboardEdit::KeyDown { event, repeat: false, .. }, .. } => {
++                    event.mods == crate::Mods::default() && matches!(&event.key, crate::Key::Text(t) if t == " ")
++                }
+                 _ => false,
+             };
+             if is_space_down {
+@@ -568,7 +574,11 @@
+         Action::Ime(_) | Action::FinishIme { .. } if app_ime => "on_ime",
+         Action::KeyboardEdit {
+             target: app_ime::KeyboardTarget::App { .. },
+-            edit: app_ime::KeyboardEdit::Ime(_) | app_ime::KeyboardEdit::FinishComposition,
++            edit: app_ime::KeyboardEdit::Ime(_)
++                | app_ime::KeyboardEdit::FinishComposition
++                | app_ime::KeyboardEdit::FinishComposingText
++                | app_ime::KeyboardEdit::CommitText(_)
++                | app_ime::KeyboardEdit::ReplaceAll(_),
+         }
+         | Action::KeyboardClosed(app_ime::KeyboardTarget::App { .. }) => "on_ime",
+         _ => return None,
+diff -ruN rune-v4/crates/rune-runtime/src/runtime/input/action.rs rune-v15/crates/rune-runtime/src/runtime/input/action.rs
+--- rune-v4/crates/rune-runtime/src/runtime/input/action.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune-runtime/src/runtime/input/action.rs	2026-12-26 07:38:55.705005156 +0100
+@@ -515,7 +515,7 @@
+     match action {
+         Action::Key { ev, .. }
+         | Action::KeyboardEdit {
+-            edit: app_ime::KeyboardEdit::Key(ev),
++            edit: app_ime::KeyboardEdit::Key(ev) | app_ime::KeyboardEdit::KeyDown { event: ev, .. },
+             ..
+         } => key_reads_text_layout(ev),
+         Action::Physical(crate::PhysicalInput::Key { pressed: true, .. }, Some(fb), _)
+@@ -524,6 +524,7 @@
+             true
+         }
+         Action::EditCommands(_)
++        | Action::KeyboardEdit { edit: app_ime::KeyboardEdit::ReplaceAll(_), .. }
+         | Action::Focus(..)
+         | Action::FieldMenu(..)
+         | Action::HandleDrag(..)
+diff -ruN rune-v4/crates/rune-runtime/src/runtime/input/app_ime.rs rune-v15/crates/rune-runtime/src/runtime/input/app_ime.rs
+--- rune-v4/crates/rune-runtime/src/runtime/input/app_ime.rs	2026-12-26 01:35:15.134268784 +0100
++++ rune-v15/crates/rune-runtime/src/runtime/input/app_ime.rs	2026-12-26 07:38:55.705907724 +0100
+@@ -24,17 +24,52 @@
+     },
+ }
+ 
++impl KeyboardTarget {
++    /// Whether both are one editor in one focus instance, whatever Rune has finished in it since.
++    #[doc(hidden)] pub fn same_editor(&self, other: &Self) -> bool {
++        match (self, other) {
++            (Self::Field { path: a, focus_gen: x, .. }, Self::Field { path: b, focus_gen: y, .. }) => a == b && x == y,
++            (Self::App { path: a, .. }, Self::App { path: b, .. }) => a == b,
++            _ => false,
++        }
++    }
++}
++
+ /// One edit emitted by an active platform soft-keyboard input session.
+ #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
+ #[derive(Clone, Debug, PartialEq)]
+ #[doc(hidden)] pub enum KeyboardEdit {
+     /// A logical key press (`Key::Text`, `Key::Backspace`, `Key::Enter`, `Key::Tab`, etc.).
+     Key(crate::KeyEvent),
++    /// A press the input method sent as a hardware key, heard as one (`Tx::physical_key`,
++    /// `Tx::key_base`, `Tx::key_repeat`) by this target alone.
++    KeyDown {
++        event: crate::KeyEvent,
++        physical: Option<crate::PhysicalKeyCode>,
++        base: Option<char>,
++        repeat: bool,
++        /// The modifiers that went into the event's text.
++        consumed_mods: crate::Mods,
++    },
++    /// The release of a [`Self::KeyDown`].
++    KeyUp {
++        event: crate::KeyEvent,
++        physical: Option<crate::PhysicalKeyCode>,
++        base: Option<char>,
++    },
+     /// An input-method composition, commit, or selection event routed to this target alone.
+     Ime(Ime),
+     /// The platform input method itself ended composition (`unmarkText`), committing any open
+     /// composition on this target without requesting a session reset.
+     FinishComposition,
++    /// The input method ended its composition or marked region (Android's `finishComposingText`),
++    /// keeping the field's cursor and requesting no session reset.
++    FinishComposingText,
++    /// An `Ime::Commit`. It still goes into its editor after Rune finished the composition there,
++    /// unless another or marked text is open by then.
++    CommitText(Ime),
++    /// An `Ime::Commit` in place of all the editor's text, as no key press.
++    ReplaceAll(Ime),
+     /// An inline adaptive image glyph (such as an iOS 18.0+ Genmoji) delivered to the focused
+     /// field's `El::on_adaptive_glyph` callback. Boxed to keep `KeyboardEdit` and `Action` small.
+     ///
+@@ -311,7 +346,14 @@
+     #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
+     #[doc(hidden)] pub fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) {
+         self.dismiss_help();
++        let pressed = matches!(edit, KeyboardEdit::KeyDown { .. });
+         self.frame.queue.push(Action::KeyboardEdit { target, edit });
++        if pressed
++            && self.has_active_pointer_or_touch_contact()
++            && let Some(q) = self.frame.queue.last_queued_mut()
++        {
++            q.space_suppressed = true;
++        }
+     }
+ 
+     /// Queues notification that the platform soft-keyboard session for `target` closed.
+@@ -338,7 +380,11 @@
+             Action::FinishIme { .. } => self.app_ime_composing(app),
+             Action::KeyboardEdit {
+                 target: KeyboardTarget::App { .. },
+-                edit: KeyboardEdit::Ime(_) | KeyboardEdit::FinishComposition,
++                edit: KeyboardEdit::Ime(_)
++                    | KeyboardEdit::CommitText(_)
++                    | KeyboardEdit::ReplaceAll(_)
++                    | KeyboardEdit::FinishComposition
++                    | KeyboardEdit::FinishComposingText,
+             }
+             | Action::KeyboardClosed(KeyboardTarget::App { .. }) => true,
+             _ => false,
+@@ -408,6 +454,44 @@
+         ran
+     }
+ 
++    /// Dispatches a key of the input method as the hardware key it stands for: a press with
++    /// whether it repeats and the modifiers spent on its text, or a release.
++    fn run_served_key(
++        &mut self,
++        app: &mut dyn AppDriver,
++        event: crate::KeyEvent,
++        physical: Option<crate::PhysicalKeyCode>,
++        base: Option<char>,
++        press: Option<(bool, crate::Mods)>,
++        one: &mut Tx,
++    ) -> bool {
++        let action = match (physical, press) {
++            (Some(key), _) => {
++                let (repeat, consumed_mods) = press.unwrap_or_default();
++                let mut input = crate::PhysicalInput::Key {
++                    key,
++                    mods: event.mods,
++                    pressed: press.is_some(),
++                    repeat,
++                    text: None,
++                    consumed_mods,
++                };
++                physical_dispatch::pair_text(&mut input, Some(&event));
++                self.observe_mods(&input);
++                Action::Physical(input, Some(physical_dispatch::Fallback::of_key(event, base)), None)
++            }
++            (None, Some((repeat, _))) => Action::Key { ev: event, repeat, stage: false, ime_commit: false },
++            (None, None) => Action::KeyUp(event),
++        };
++        self.dispatch_action_inner(app, action, one)
++    }
++
++    /// What `read` says of the focused field's text as it is now.
++    fn focused_text_is(&self, app: &mut dyn AppDriver, read: fn(&crate::edit::TextEdit) -> bool) -> bool {
++        let access = self.focused_input().and_then(|i| i.access.clone());
++        access.is_some_and(|access| access(app.states()).is_some_and(|edit| read(edit)))
++    }
++
+     /// Executes `Action::KeyboardEdit`, dropping it unless `target` is still current.
+     #[doc(hidden)] pub fn run_keyboard_edit_impl(
+         &mut self,
+@@ -416,11 +500,39 @@
+         edit: KeyboardEdit,
+         one: &mut Tx,
+     ) -> bool {
+-        if self.keyboard_target().as_ref() != Some(&target) {
++        let current = self.keyboard_target();
++        let exact = current.as_ref() == Some(&target);
++        // Not relative to a composition Rune finished in the meantime.
++        let outlives = matches!(
++            edit,
++            KeyboardEdit::CommitText(_)
++                | KeyboardEdit::ReplaceAll(_)
++                | KeyboardEdit::Ime(Ime::Region(crate::edit::RegionEdit::Select { .. }))
++        );
++        let ours = exact
++            || outlives
++                && current.is_some_and(|now| now.same_editor(&target))
++                && !self.composing(app)
++                && !self.focused_text_is(app, |edit| edit.composing_region().is_some());
++        let edit = match edit {
++            KeyboardEdit::CommitText(ev) => KeyboardEdit::Ime(ev),
++            edit => edit,
++        };
++        if !ours {
++            // The key is up all the same, but nothing hears it.
++            if let KeyboardEdit::KeyUp { event, physical, .. } = edit {
++                if let Some(key) = physical { self.kbd.release_held(key); }
++                let composing = self.composing(app);
++                self.kbd.release_unrouted_key(composing, physical, Some(&event.key));
++            }
+             return false;
+         }
+         match edit {
+             KeyboardEdit::Key(ev) => {
++                // Meant for text or a selection the field does not have.
++                if self.focused_text_is(app, |edit| edit.refuses_ime()) {
++                    return false;
++                }
+                 if matches!(ev.key, crate::Key::Media(_)) && !self.kbd.media_keys {
+                     return false;
+                 }
+@@ -431,6 +543,10 @@
+                 self.kbd.note_key_consumed(outcome.consumed());
+                 outcome.commits()
+             }
++            KeyboardEdit::KeyDown { event, physical, base, repeat, consumed_mods } => {
++                self.run_served_key(app, event, physical, base, Some((repeat, consumed_mods)), one)
++            }
++            KeyboardEdit::KeyUp { event, physical, base } => self.run_served_key(app, event, physical, base, None, one),
+             KeyboardEdit::Ime(mut ev) => match target {
+                 KeyboardTarget::Field { .. } => {
+                     if self.has_secure_focus() {
+@@ -479,6 +595,27 @@
+                     false
+                 }
+             },
++            KeyboardEdit::FinishComposingText => self.finish_ime(app, one, false),
++            KeyboardEdit::ReplaceAll(ev) => match target {
++                KeyboardTarget::Field { .. } => {
++                    let Ime::Commit(text) = &ev else { return false };
++                    if self.focused_input_read_only() {
++                        return false;
++                    }
++                    self.finish_ime(app, one, false);
++                    if !self.keyboard_target().is_some_and(|now| now.same_editor(&target)) {
++                        return false;
++                    }
++                    let replace = |edit: &mut crate::edit::TextEdit| {
++                        edit.set_selection(0, edit.text.len());
++                        edit.paste(text)
++                    };
++                    self.with_focused(app, crate::InputCause::Replace, replace, one)
++                }
++                KeyboardTarget::App { path, .. } => self.run_ime_for(app, true, Some(path.as_str()), ev, one),
++            },
++            // Dispatched as the `Ime::Commit` it became above.
++            KeyboardEdit::CommitText(_) => false,
+             KeyboardEdit::AdaptiveGlyph {
+                 glyph,
+                 expected_window,
+@@ -628,7 +765,13 @@
+                     Ime::Enabled | Ime::Select(_) | Ime::Region(_) => {}
+                 },
+                 Action::FinishIme { .. }
+-                | Action::KeyboardEdit { edit: KeyboardEdit::FinishComposition, .. }
++                | Action::KeyboardEdit {
++                    edit: KeyboardEdit::FinishComposition
++                        | KeyboardEdit::FinishComposingText
++                        | KeyboardEdit::CommitText(_)
++                        | KeyboardEdit::ReplaceAll(_),
++                    ..
++                }
+                 | Action::KeyboardClosed(_) => {
+                     visible = false;
+                     empty_start = false;
+diff -ruN rune-v4/crates/rune-runtime/src/runtime/input/physical.rs rune-v15/crates/rune-runtime/src/runtime/input/physical.rs
+--- rune-v4/crates/rune-runtime/src/runtime/input/physical.rs	2026-12-19 17:58:00.000000000 +0100
++++ rune-v15/crates/rune-runtime/src/runtime/input/physical.rs	2026-12-26 07:38:55.705753760 +0100
+@@ -37,6 +37,11 @@
+ }
+ 
+ impl Fallback {
++    /// The logical `key` of a physical one that types `base` without modifiers.
++    #[doc(hidden)] pub fn of_key(key: KeyEvent, base: Option<char>) -> Self {
++        Self { key: Some(key), base, unhandled: None, commands: crate::edit::KeyCommands::default() }
++    }
++
+     #[inline]
+     #[doc(hidden)] pub fn key(&self) -> Option<&KeyEvent> {
+         self.key.as_ref()
+@@ -186,7 +191,7 @@
+     /// Shift held now decides whether the next press extends a text selection, ahead of the
+     /// queue the press itself skips. A key press hides a tooltip. Earlier queued actions keep
+     /// their arrival-time `(held_mods, key_modifier_state)` snapshot before live state mutates.
+-    fn observe_mods(&mut self, event: &PhysicalInput) {
++    #[doc(hidden)] pub fn observe_mods(&mut self, event: &PhysicalInput) {
+         match event {
+             PhysicalInput::Modifiers(m) => {
+                 self.edit.set_shift(m.shift);

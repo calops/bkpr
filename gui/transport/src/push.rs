@@ -303,10 +303,11 @@ where
     validate_destination_page(page)
 }
 
-fn validate_destination_page(page: PushDestinationPage) -> Result<(Vec<PushDestinationInfo>, bool)> {
+fn validate_destination_page(
+    page: PushDestinationPage,
+) -> Result<(Vec<PushDestinationInfo>, bool)> {
     ensure!(
-        page.retained_limit <= 128
-            && page.destinations.len() <= usize::from(page.retained_limit),
+        page.retained_limit <= 128 && page.destinations.len() <= usize::from(page.retained_limit),
         PushHostError::Unavailable
     );
     for (index, row) in page.destinations.iter().enumerate() {
@@ -321,9 +322,10 @@ fn validate_destination_page(page: PushDestinationPage) -> Result<(Vec<PushDesti
                     row.state.as_str(),
                     "pending" | "active" | "revoked" | "expired"
                 )
-                && row.device_label.as_ref().is_none_or(
-                    |label| label.len() <= 160 && !label.chars().any(char::is_control)
-                )
+                && row
+                    .device_label
+                    .as_ref()
+                    .is_none_or(|label| label.len() <= 160 && !label.chars().any(char::is_control))
                 && !page.destinations[..index]
                     .iter()
                     .any(|previous| previous.destination_id == row.destination_id
@@ -621,8 +623,12 @@ mod tests {
             Some(PushHostError::Authority)
         ));
         assert_eq!(*calls.borrow(), [true]);
-        assert!(!capability_probe_can_fallback(&PushHostError::Unknown.into()));
-        assert!(capability_probe_can_fallback(&PushHostError::Rejected.into()));
+        assert!(!capability_probe_can_fallback(
+            &PushHostError::Unknown.into()
+        ));
+        assert!(capability_probe_can_fallback(
+            &PushHostError::Rejected.into()
+        ));
     }
 
     #[tokio::test]

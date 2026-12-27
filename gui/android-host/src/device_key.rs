@@ -1,68 +1,119 @@
+use crate::reason::readable;
 use anyhow::{Context, Result, anyhow, ensure};
-use bkpr_foreground_runtime::{AuthorityChanged, SecureSigner, UserIdentity, p256_public_key};
+use bkpr_foreground_transport::{AuthorityChanged, SecureSigner, UserIdentity, p256_public_key};
 use jni::{
     Env, JValue, jni_sig, jni_str,
     objects::{JByteArray, JObject, JString},
     strings::JNIStr,
     vm::JavaVM,
 };
-use slint::android::AndroidApp;
-use std::sync::{Arc, Mutex};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
-// One identity in this app's AndroidKeyStore namespace, independent of the lab endpoint.
+// One identity in this app's AndroidKeyStore namespace. Changing it orphans enrolled devices.
 const ALIAS: &str = "bkpr.foreground-lab.ssh.p256.v1";
+const EXPORT: &str = "device.pub";
 const PROVIDER: &str = "AndroidKeyStore";
 // The Android host is single-process. Serialize the alias check and generation, and
 // prevent Forget/recreate from racing a signature for the old public key.
 static ALIAS_OPERATION: Mutex<()> = Mutex::new(());
 
-/// The app-local foreground lab SSH identity. Run keystore operations on a worker.
+/// The app-local SSH identity. Run keystore operations on a worker.
 #[derive(Clone)]
-pub(super) struct DeviceKeys {
+pub struct DeviceKeys {
     vm: JavaVM,
+    files: PathBuf,
 }
 
 /// Public enrollment metadata and a signer bound to this exact public key.
-pub(super) struct DeviceKey {
+pub struct DeviceKey {
     signer: Arc<DeviceSigner>,
     public_line: String,
     fingerprint: String,
 }
 
 impl DeviceKeys {
-    /// Bridge to the app's VM without doing any key I/O or retaining the Activity.
-    pub(super) fn new(app: &AndroidApp) -> Result<Self> {
-        let vm = app.vm_as_ptr().cast::<jni::sys::JavaVM>();
-        ensure!(!vm.is_null(), "Android app VM unavailable");
-        // SAFETY: AndroidApp supplies the live, process-owned JNI VM. The wrapper
-        // does not own it or borrow a thread-local Env.
-        Ok(Self {
-            vm: unsafe { JavaVM::from_raw(vm) },
-        })
+    /// Use the app's VM and private `files` directory without doing any key I/O.
+    pub fn new(vm: JavaVM, files: PathBuf) -> Self {
+        Self { vm, files }
     }
 
-    /// Read and validate the existing identity without creating or changing it.
-    pub(super) fn load(&self) -> Result<Option<DeviceKey>> {
+    fn read(&self) -> Result<Option<DeviceKey>> {
         self.with_store("Load Android device key", read_public_key)?
             .map(|spki| self.device_key(spki))
             .transpose()
     }
 
+    /// Publish the public `authorized_keys` line as `device.pub` in the private files directory.
+    fn export(&self, key: DeviceKey) -> Result<DeviceKey> {
+        let temporary = self.files.join("device.pub.new");
+        fs::write(&temporary, &key.public_line).context("Could not export device public key")?;
+        fs::rename(temporary, self.files.join(EXPORT))
+            .context("Could not publish device public key")?;
+        Ok(key)
+    }
+
+    /// Read and export the existing identity, or remove a stale export once absence is confirmed.
+    pub fn load(&self) -> Result<Option<DeviceKey>> {
+        self.with_store("Load Android device key", |env, store, alias| {
+            if let Some(spki) = read_public_key(env, store, alias)? {
+                return self.export(self.device_key(spki)?).map(Some);
+            }
+            // Before Keystore2, getKey can return null on service failure as well as absence.
+            // Don't destroy an existing export or offer reenrollment on that ambiguous result.
+            let sdk = env
+                .get_static_field(
+                    jni_str!("android/os/Build$VERSION"),
+                    jni_str!("SDK_INT"),
+                    jni_sig!("I"),
+                )?
+                .i()?;
+            if sdk >= 31 {
+                self.remove_export()?;
+            } else {
+                ensure!(
+                    !self
+                        .files
+                        .join(EXPORT)
+                        .try_exists()
+                        .context("Could not check the device public key export")?,
+                    "Android Keystore could not confirm the device key is absent; the public export was preserved"
+                );
+            }
+            Ok(None)
+        })
+    }
+
+    /// A transport identity for the exact key with this fingerprint.
+    pub fn identity(&self, fingerprint: &str) -> Result<UserIdentity> {
+        let key = self.read()?.context("Device key no longer enrolled")?;
+        ensure!(
+            key.fingerprint() == fingerprint,
+            AuthorityChanged("Device key changed; reopen the app before connecting")
+        );
+        Ok(key.identity())
+    }
+
     /// Generate a signing-only P-256 identity. Refuses to replace an occupied alias.
-    pub(super) fn generate(&self) -> Result<DeviceKey> {
-        let spki = self.with_store("Generate Android device key", |env, store, alias| {
+    pub fn generate(&self) -> Result<DeviceKey> {
+        self.with_store("Generate Android device key", |env, store, alias| {
             ensure!(
                 private_key(env, store, alias)?.is_none(),
                 "Android device key already exists"
             );
             generate_key_pair(env, alias)?;
-            read_public_key(env, store, alias)?.context("Generated Android device key not found")
-        })?;
-        self.device_key(spki)
+            let spki = read_public_key(env, store, alias)?
+                .context("Generated Android device key not found")?;
+            self.export(self.device_key(spki)?)
+        })
     }
 
-    /// Delete only this app's lab identity. An already absent identity is forgotten.
-    pub(super) fn forget(&self) -> Result<()> {
+    /// Delete only this app's identity and its export. An already absent identity is forgotten.
+    pub fn forget(&self) -> Result<()> {
         self.with_store("Forget Android device key", |env, store, alias| {
             env.call_method(
                 store,
@@ -71,8 +122,17 @@ impl DeviceKeys {
                 &[JValue::Object(alias)],
             )?
             .v()?;
-            Ok(())
+            self.remove_export()
         })
+    }
+
+    fn remove_export(&self) -> Result<()> {
+        match fs::remove_file(self.files.join(EXPORT)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(error).context("Could not remove the device public key export")
+            }
+            _ => Ok(()),
+        }
     }
 
     fn with_store<T>(
@@ -109,6 +169,7 @@ impl DeviceKeys {
                 let alias = env.new_string(ALIAS)?;
                 action(env, &store, &alias)
             })
+            .map_err(readable)
             .context(operation)
     }
 
@@ -127,17 +188,16 @@ impl DeviceKeys {
 
 impl DeviceKey {
     /// OpenSSH authorized_keys line for out-of-band enrollment.
-    pub(super) fn public_line(&self) -> &str {
+    pub fn public_line(&self) -> &str {
         &self.public_line
     }
 
     /// OpenSSH SHA-256 fingerprint of this device's public key.
-    pub(super) fn fingerprint(&self) -> &str {
+    pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
-    /// Make a transport identity without opening the keystore or signing on this thread.
-    pub(super) fn identity(&self) -> UserIdentity {
+    fn identity(&self) -> UserIdentity {
         UserIdentity::secure_signer(self.signer.clone())
     }
 }

@@ -12,6 +12,11 @@ on:
       ANDROID_TEST_STORE_PASSWORD:
         required: false
   workflow_dispatch:
+    inputs:
+      unsigned-release:
+        description: Only check that the release app builds from this branch, unsigned; keeps no APK
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,15 +27,30 @@ concurrency:
 
 jobs:
   apk:
-    name: ${{ inputs.phone-test && 'Signed APK' || 'Debug APKs' }} (arm64-v8a)
+    name: ${{ inputs.phone-test && 'Signed APK' || inputs.unsigned-release && 'Unsigned APK' || 'Debug APK' }} (arm64-v8a)
     env:
       ABI: arm64-v8a
+      PROFILE: ${{ (inputs.phone-test || inputs.unsigned-release) && 'release' || 'debug' }}
+      BUILT: target/gui-rune/android/bkpr-mobile-ci-arm64-v8a-${{ (inputs.phone-test || inputs.unsigned-release) && 'release-unsigned' || 'debug' }}.apk
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - name: Check the ref
+        env:
+          EXPECTED: ${{ inputs.phone-test && 'tag' || inputs.unsigned-release && 'branch' || github.ref_type }}
+        run: |
+          test "$GITHUB_REF_TYPE" = "$EXPECTED"
+          if [[ "$EXPECTED" == tag ]]; then
+            host_dir=gui/rune variant=official origin=ci
+            source "$host_dir/variant.sh"
+            if [[ "$GITHUB_REF_NAME" != "v$version_name" ]]; then
+              printf 'Tag %s does not match Android version %s\n' "$GITHUB_REF_NAME" "$version_name" >&2
+              exit 1
+            fi
+          fi
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ github.token }}
@@ -41,51 +61,21 @@ jobs:
         with:
           path: target/gui-android/unifiedpush
           key: android-maven-${{ hashFiles('gui/android/unifiedpush-maven.lock') }}
-      - name: Build and verify Android packages with the runner SDK
-        env:
-          PHONE_TEST: ${{ inputs.phone-test }}
+      - name: Fetch the pinned inputs
+        run: nix develop .#mobile-rune -c gui/rune/prepare.sh
+      - name: Build offline and verify
         run: |
-          flavors="offline foreground"
-          profile=debug
-          suffix=debug
-          if [ "$PHONE_TEST" = true ]; then
-            flavors=foreground
-            profile=release
-            suffix=release-unsigned
-          fi
-          for flavor in $flavors; do
-            nix develop .#mobile-android -c bash gui/android/build-apk.sh "$ABI" "$flavor" "$profile"
-            package=$flavor
-            if [ "$flavor" = offline ]; then package=preview; fi
-            apk="target/gui-android/bkpr-mobile-$package-$ABI-$suffix.apk"
-            tools="$ANDROID_HOME/build-tools/35.0.0"
-            notices=android
-            if [ "$flavor" = foreground ]; then notices=android-foreground; fi
-            python3 licenses/check.py --output-name "$notices" --target aarch64-linux-android \
-              --notices assets/licenses --binary "lib/$ABI/libbkpr_mobile_android.so" "$apk"
-            unzip -p "$apk" "lib/$ABI/libbkpr_mobile_android.so" > "$RUNNER_TEMP/preview.so"
-            readelf --dyn-syms --wide "$RUNNER_TEMP/preview.so" > "$RUNNER_TEMP/preview-symbols"
-            grep -E 'FUNC +GLOBAL +DEFAULT +[0-9]+ +ANativeActivity_onCreate$' "$RUNNER_TEMP/preview-symbols"
-            if [ "$profile" = debug ]; then "$tools/apksigner" verify --print-certs "$apk"; fi
-            "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/preview-badging"
-            if [ "$profile" = release ]; then
-              if grep -q '^application-debuggable' "$RUNNER_TEMP/preview-badging"; then
-                echo "Release APK must not be debuggable" >&2
-                exit 1
-              fi
-            else
-              grep -q '^application-debuggable' "$RUNNER_TEMP/preview-badging"
-            fi
-            "$tools/aapt2" dump permissions "$apk" > "$RUNNER_TEMP/preview-permissions"
-            sed -n '/^[[:space:]]*uses-permission/{s/^[[:space:]]*//;p;}' "$RUNNER_TEMP/preview-permissions" |
-              LC_ALL=C sort > "$RUNNER_TEMP/requested"
-            : > "$RUNNER_TEMP/expected"
-            if [ "$flavor" = foreground ]; then
-              printf "uses-permission: name='android.permission.%s'\n" INTERNET POST_NOTIFICATIONS WAKE_LOCK > "$RUNNER_TEMP/expected"
-            fi
-            diff -u "$RUNNER_TEMP/expected" "$RUNNER_TEMP/requested"
-          done
-      - name: Sign the tagged foreground APK for phone testing
+          options=("$ABI" "$PROFILE" official ci)
+          nix develop .#mobile-rune -c gui/rune/build-apk.sh "${options[@]}"
+          nix develop .#mobile-rune -c gui/rune/smoke/verify-apk.sh "$BUILT" "${options[@]}"
+      - name: Record the unsigned release
+        if: inputs.unsigned-release
+        run: |
+          bytes=$(stat -c %s "$BUILT")
+          digest=$(sha256sum < "$BUILT")
+          printf 'Unsigned release APK of %s, verified and not kept: %s bytes, SHA-256 %s\n' \
+            "$GITHUB_SHA" "$bytes" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign the tagged APK for phone testing
         if: inputs.phone-test
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_TEST_KEYSTORE }}
@@ -99,13 +89,18 @@ jobs:
           trap 'rm -f -- "$keystore"' EXIT
           printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keystore"
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          apk="target/gui-android/bkpr-mobile-foreground-$ABI-release-unsigned.apk"
           phone="target/gui-android/bkpr-mobile-phone-test-$ABI.apk"
           "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
             --ks-key-alias bkpr-phone-test --ks-pass env:KEYSTORE_PASSWORD \
-            --v4-signing-enabled false --out "$phone" "$apk"
-          "$tools/apksigner" verify --print-certs "$phone"
-          "$tools/zipalign" -c -P 16 4 "$phone"
+            --v1-signing-enabled false --v4-signing-enabled false --out "$phone" "$BUILT"
+      - name: Verify the signed APK
+        if: inputs.phone-test
+        env:
+          # The signer of every release so far; Android updates an installed app only from the same one.
+          CERTIFICATE: cb8f0222ed67417e650d342f1f1c681bb5fd40e03806c402e962c0805cd3d69f
+        run: |
+          nix develop .#mobile-rune -c gui/rune/smoke/verify-signed.sh \
+            "target/gui-android/bkpr-mobile-phone-test-$ABI.apk" "$BUILT" "$CERTIFICATE"
       - uses: actions/upload-artifact@v7
         if: inputs.phone-test
         with:
@@ -114,16 +109,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v7
-        if: ${{ !inputs.phone-test }}
+        if: ${{ !inputs.phone-test && !inputs.unsigned-release }}
         with:
-          name: offline-preview-${{ env.ABI }}-debug
-          path: target/gui-android/bkpr-mobile-preview-${{ env.ABI }}-debug.apk
-          if-no-files-found: error
-          retention-days: 3
-      - uses: actions/upload-artifact@v7
-        if: ${{ !inputs.phone-test }}
-        with:
-          name: foreground-lab-${{ env.ABI }}-debug
-          path: target/gui-android/bkpr-mobile-foreground-${{ env.ABI }}-debug.apk
+          name: bkpr-mobile-${{ env.ABI }}-debug
+          path: ${{ env.BUILT }}
           if-no-files-found: error
           retention-days: 3

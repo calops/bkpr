@@ -1,0 +1,20 @@
+[package]
+name = "bkpr-android-host"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Android services shared by the mobile front ends: JNI bridges to the Java host classes."
+
+[features]
+# Everything that belongs to a connected client; the offline preview only opens links.
+foreground = ["dep:anyhow", "dep:bkpr-foreground-transport", "dep:bkpr-mobile-core", "dep:bkpr-protocol", "dep:serde", "dep:serde_json"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+anyhow = { version = "1", optional = true }
+bkpr-foreground-transport = { path = "../transport", optional = true }
+bkpr-mobile-core = { path = "../mobile-core", features = ["platform", "push"], optional = true }
+bkpr-protocol = { path = "../../crates/bkpr-protocol", optional = true }
+jni = { version = "=0.22.4", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }

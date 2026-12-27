@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { prepare as prepareChangelog } from '@semantic-release/changelog';
 import versionPlugin from './version-plugin.cjs';
 
-const assets = ['CHANGELOG.md', 'Cargo.toml', 'Cargo.lock', 'gui/Cargo.lock'];
+const assets = ['CHANGELOG.md', 'Cargo.toml', 'Cargo.lock', 'gui/Cargo.lock', 'gui/rune/Cargo.lock'];
 
 export async function prepareReleasePR({ nextRelease, lastRelease }, { cwd = process.cwd(), env = process.env } = {}) {
   versionPlugin.assertVersion(nextRelease.version);

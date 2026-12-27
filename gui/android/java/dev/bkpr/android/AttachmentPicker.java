@@ -1,5 +1,6 @@
 package dev.bkpr.android;
 
+import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -13,27 +14,50 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /** Copies one OS-picked document into a bounded private temporary file for upload. */
 final class AttachmentPicker {
-    static final int REQUEST_CODE = 33;
     private static final long MAX_BYTES = 1L << 30;
     private static final String DIRECTORY = "bkpr-uploads";
+    // Android may redeliver a picker result after Activity recreation. Never reuse its code
+    // within this process; the unrelated Bkpr and Rune Activity requests use lower codes.
+    private static int nextRequestCode = 0x10000;
 
-    private final BkprActivity activity;
+    private final Activity activity;
+    private final ActivityBridge bridge;
     private final ThreadPoolExecutor worker;
-    private Future<?> activeCopy;
-    private volatile InputStream activeInput;
-    private long owner;
-    private long request;
+    private Pick chooser;
+    private Pick copying;
 
-    AttachmentPicker(BkprActivity activity) {
+    private static final class Pick {
+        final long owner;
+        final long request;
+        final int requestCode;
+        volatile boolean retired;
+        volatile Thread reader;
+        volatile InputStream input;
+        volatile boolean done;
+        volatile boolean closing;
+
+        Pick(long owner, long request, int requestCode) {
+            this.owner = owner;
+            this.request = request;
+            this.requestCode = requestCode;
+        }
+
+        boolean matches(long owner, long request) {
+            return this.owner == owner && this.request == request;
+        }
+    }
+
+    AttachmentPicker(Activity activity, ActivityBridge bridge) {
         this.activity = activity;
-        this.worker = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+        this.bridge = bridge;
+        // A provider read and its interrupting close may each block. Admit only one copy.
+        this.worker = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(1), runnable -> {
                     Thread thread = new Thread(runnable, "bkpr-attachment-copy");
                     thread.setDaemon(true);
@@ -49,48 +73,65 @@ final class AttachmentPicker {
     }
 
     void launch(long owner, long request) {
-        this.owner = owner;
-        this.request = request;
-        cancelCopy();
+        if (chooser != null || (copying != null && (!copying.done || copying.closing))) {
+            bridge.attachmentPicked(owner, request, "", "", "", "Another document picker is still open.");
+            return;
+        }
+        if (nextRequestCode == Integer.MAX_VALUE) {
+            bridge.attachmentPicked(owner, request, "", "", "", "Document picker is unavailable.");
+            return;
+        }
+        copying = null;
+        chooser = new Pick(owner, request, nextRequestCode++);
         try {
-            activity.startActivityForResult(picker(), REQUEST_CODE);
+            activity.startActivityForResult(picker(), chooser.requestCode);
         } catch (RuntimeException error) {
-            activity.attachmentPicked(owner, request, "", "", "", "No document picker is available.");
+            chooser = null;
+            bridge.attachmentPicked(owner, request, "", "", "", "No document picker is available.");
         }
     }
 
-    void cancel() {
-        cancelCopy();
-        activity.attachmentPicked(owner, request, "", "", "", "");
+    boolean onActivityResult(int requestCode, int resultCode, Intent data) {
+        Pick selected = chooser;
+        if (selected == null || selected.requestCode != requestCode) return false;
+        chooser = null;
+        if (!selected.retired && bridge.attachmentPickerActive(selected.owner, selected.request)) {
+            choose(selected, resultCode == Activity.RESULT_OK && data != null ? data.getData() : null);
+        }
+        return true;
     }
 
-    void choose(Intent data) {
-        Uri uri = data == null ? null : data.getData();
+    private void choose(Pick selected, Uri uri) {
         if (uri == null) {
-            cancel();
+            report(selected, "", "", "", "");
             return;
         }
         if (!"content".equals(uri.getScheme())
                 || uri.getAuthority() == null
                 || uri.getAuthority().isEmpty()
                 || !hasReadGrant(uri)) {
-            cancelCopy();
-            activity.attachmentPicked(owner, request, "", "", "", "Selected file is not accessible.");
+            report(selected, "", "", "", "Selected file is not accessible.");
             return;
         }
-        long selectedOwner = owner;
-        long selectedRequest = request;
-        cancelCopy();
+        copying = selected;
         try {
-            activeCopy = worker.submit(() -> copy(selectedOwner, selectedRequest, uri));
+            worker.execute(() -> copy(selected, uri));
         } catch (RejectedExecutionException error) {
-            activity.attachmentPicked(selectedOwner, selectedRequest, "", "", "", "Document picker is unavailable.");
+            copying = null;
+            report(selected, "", "", "", "Document picker is unavailable.");
         }
     }
 
+    void retire(long owner, long request) {
+        // Keep the OS slot until its result arrives; no overlapping chooser.
+        if (chooser != null && chooser.matches(owner, request)) chooser.retired = true;
+        if (copying != null && copying.matches(owner, request)) cancelCopy(copying);
+    }
+
     void close() {
-        cancelCopy();
-        worker.shutdownNow();
+        if (chooser != null) chooser.retired = true;
+        if (copying != null) cancelCopy(copying);
+        worker.shutdown();
     }
 
     private boolean hasReadGrant(Uri uri) {
@@ -102,26 +143,41 @@ final class AttachmentPicker {
         }
     }
 
-    private void cancelCopy() {
-        Future<?> copy = activeCopy;
-        activeCopy = null;
-        if (copy != null) copy.cancel(true);
-        InputStream input = activeInput;
-        activeInput = null;
+    private void cancelCopy(Pick selected) {
+        if (selected.retired || selected.done) return;
+        selected.retired = true;
+        Thread reader = selected.reader;
+        if (reader != null) reader.interrupt();
+        InputStream input = selected.input;
         if (input != null) {
-            try {
-                input.close();
-            } catch (IOException ignored) {
-                // Cancellation only needs to interrupt a blocked read.
-            }
+            selected.closing = true;
+            worker.execute(() -> {
+                try {
+                    input.close();
+                } catch (IOException ignored) {
+                    // The reader also owns and closes the stream.
+                } finally {
+                    selected.closing = false;
+                }
+            });
         }
     }
 
-    private void copy(long selectedOwner, long selectedRequest, Uri uri) {
+    private boolean report(Pick selected, String path, String name, String mime, String error) {
+        selected.input = null;
+        selected.reader = null;
+        selected.done = true;
+        if (selected.retired) return false;
+        bridge.attachmentPicked(selected.owner, selected.request, path, name, mime, error);
+        return true;
+    }
+
+    private void copy(Pick selected, Uri uri) {
+        selected.reader = Thread.currentThread();
         File temporary = null;
         boolean oversized = false;
-        InputStream input = null;
         try {
+            if (selected.retired) return;
             ContentResolver resolver = activity.getContentResolver();
             String name = displayName(resolver, uri);
             String mime = mimeType(resolver, uri);
@@ -132,14 +188,16 @@ final class AttachmentPicker {
             prune(directory);
             temporary = File.createTempFile("upload-", ".tmp", directory);
             long total = 0;
-            input = resolver.openInputStream(uri);
+            InputStream input = resolver.openInputStream(uri);
             if (input == null) throw new IOException("Document resolver returned no input stream");
-            activeInput = input;
+            selected.input = input;
             try (InputStream read = input;
                  FileOutputStream output = new FileOutputStream(temporary)) {
                 byte[] buffer = new byte[64 * 1024];
                 for (;;) {
-                    if (Thread.currentThread().isInterrupted()) throw new IOException("Interrupted");
+                    if (selected.retired || Thread.currentThread().isInterrupted()) {
+                        throw new IOException("Interrupted");
+                    }
                     int count = read.read(buffer);
                     if (count < 0) break;
                     if (count == 0) continue;
@@ -151,17 +209,18 @@ final class AttachmentPicker {
                     output.write(buffer, 0, count);
                 }
             }
-            activity.attachmentPicked(selectedOwner, selectedRequest, temporary.getAbsolutePath(), name, mime, "");
-            temporary = null;
+            if (report(selected, temporary.getAbsolutePath(), name, mime, "")) temporary = null;
         } catch (IllegalArgumentException error) {
             String message = oversized
                     ? "Selected file exceeds the 1 GiB attachment limit."
                     : "Could not read the selected file.";
-            activity.attachmentPicked(selectedOwner, selectedRequest, "", "", "", message);
+            report(selected, "", "", "", message);
         } catch (IOException | RuntimeException error) {
-            activity.attachmentPicked(selectedOwner, selectedRequest, "", "", "", "Could not read the selected file.");
+            report(selected, "", "", "", "Could not read the selected file.");
         } finally {
-            if (activeInput == input) activeInput = null;
+            selected.input = null;
+            selected.reader = null;
+            selected.done = true;
             if (temporary != null) temporary.delete();
         }
     }

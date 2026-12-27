@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Drive the Rune client against a private native Bkpr over a real OpenSSH fixture.
+
+Run from the checkout as a non-root Linux user inside `nix develop .#mobile-rune`
+(OpenSSH, util-linux user/mount namespaces and a Vulkan driver are required):
+
+  python3 -I gui/rune/smoke/live.py --pair target/debug \
+      --client target/gui-rune/debug/bkpr-rune --out target/smoke/rune/live
+
+The fixture reuses gui/transport-smoke: a private bkprd with its own HOME/XDG, a
+pinned Ed25519 host key, a client file key, a forced-command allowlist (`bkpr list`
+and `bkpr __remote-helper --stdio` only) and owned-process cleanup. Unlike the Slint
+harness, connections are admitted concurrently, because the client keeps a channel
+watch open while it posts. The client runs headlessly (`--drive`), tapping its own
+views; captures and the client's receipt land in --out with acceptance.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+SMOKE = Path(__file__).resolve().parents[2] / "transport-smoke"
+sys.path.insert(0, str(SMOKE))
+sys.path.insert(0, str(SMOKE.parents[1] / "scripts/showcase"))
+
+from run import (  # noqa: E402
+    COMMAND_TIMEOUT,
+    SESSION,
+    STOP_SIGNALS,
+    WORKSPACE,
+    OwnedProcesses,
+    create_fixture_workspace,
+    finish_helper,
+    forced_helper,
+    freeze,
+    pair_versions,
+    prepare_ssh,
+    private_env,
+    read_tail,
+    request,
+    require,
+    spawn_sshd,
+    start_daemon,
+    unprivileged_native,
+)
+from runtime import digest, write_json  # noqa: E402
+
+MARKER = "RUNE FIXTURE PANE READY"
+INPUT = "typed through rune"
+ECHO = f"rune-input: {INPUT}"
+POST = "Posted by the Rune experiment smoke"
+CLIENT_TIMEOUT = 180
+
+PANE = """
+import os
+from pathlib import Path
+import sys
+
+if not all(os.isatty(fd) for fd in (0, 1, 2)):
+    raise SystemExit('fixture pane has no PTY')
+ready, marker = Path(sys.argv[1]), sys.argv[2]
+print(f'\\x1b[1;32m{marker}\\x1b[0m')
+print('styles: \\x1b[31mred\\x1b[0m \\x1b[44;97m blue \\x1b[0m \\x1b[7m inverse \\x1b[0m wide: \\u754c')
+sys.stdout.flush()
+ready.with_suffix('.tmp').write_text(str(os.getpid()))
+ready.with_suffix('.tmp').replace(ready)
+for line in sys.stdin:
+    print(f'rune-input: {line.rstrip()}', flush=True)
+"""
+
+
+class Admission:
+    """Admit every loopback SSH connection and fixed-command handoff, concurrently."""
+
+    def __init__(self, owned, listener, bridge, sshd, bkpr, stop):
+        self.owned, self.listener, self.bridge = owned, listener, bridge
+        self.sshd, self.bkpr, self.stop = sshd, bkpr, stop
+        self.lock = threading.Lock()
+        self.connections: list[subprocess.Popen] = []
+        self.helpers: list[dict] = []
+        self.errors: list[str] = []
+        self.threads = [threading.Thread(target=self.accept_ssh, daemon=True),
+                        threading.Thread(target=self.accept_helpers, daemon=True)]
+
+    def start(self):
+        for thread in self.threads:
+            thread.start()
+
+    def accept_ssh(self):
+        while not self.stop.is_set():
+            try:
+                conn, peer = self.listener.accept()
+            except BlockingIOError:
+                time.sleep(0.01)
+                continue
+            except OSError:
+                if self.stop.is_set():
+                    return
+                raise
+            with conn:
+                if peer[0] != "127.0.0.1":
+                    self.errors.append("SSH peer outside loopback")
+                    continue
+                conn.setblocking(True)
+                index = len(self.connections)
+                log = (self.owned.evidence / f"ssh-{index}.sshd").open("wb")
+                with self.lock:
+                    server = spawn_sshd(self.owned, conn, self.sshd, log)
+                    self.owned.children.append((f"ssh-{index}", server))
+                    self.owned.discover()
+                self.connections.append(server)
+
+    def accept_helpers(self):
+        index = 0
+        while not self.stop.is_set():
+            readable = select_readable(self.bridge, 0.05)
+            if not readable:
+                continue
+            label = f"helper-{index}"
+            index += 1
+            context = forced_helper(self.owned, self.bridge, self.bkpr, label,
+                                    time.monotonic() + CLIENT_TIMEOUT, self.stop.is_set)
+            with self.lock:
+                active = context.__enter__()
+            if active is None:
+                context.__exit__(None, None, None)
+                continue
+            threading.Thread(target=self.finish, args=(label, context, *active), daemon=True).start()
+
+    def finish(self, label, context, conn, helper):
+        record = {"label": label, "argv": helper.args[1:]}
+        self.helpers.append(record)
+        try:
+            record["status"] = finish_helper(conn, helper, time.monotonic() + CLIENT_TIMEOUT)
+        except Exception as error:  # noqa: BLE001 - recorded and failed below
+            record["error"] = str(error)
+        finally:
+            context.__exit__(None, None, None)
+
+
+def allow_concurrent_entries(shell: Path, entry: Path) -> None:
+    """Record each forced-shell entry in its own audit file instead of the harness's single one.
+
+    gui/transport-smoke admits one connection at a time and creates `entry` exclusively; this client
+    keeps a watch open while it lists or posts, so every connection gets `entry.<pid>` instead.
+    """
+    body = shell.read_text()
+    single = f"Path({str(entry)!r}).open('xb')"
+    require(body.count(single) == 1, "unexpected forced-shell audit entry")
+    shell.chmod(0o700)
+    shell.write_text(body.replace(single, f"Path({str(entry)!r} + f'.{{os.getpid()}}').open('xb')"))
+    shell.chmod(0o500)
+
+
+def select_readable(sock, timeout):
+    import select
+    return select.select([sock], [], [], timeout)[0]
+
+
+def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False):
+    cwd = Path(owned.env["HOME"])
+    receipt["versions"] = pair_versions(owned, bkpr, bkprd, cwd)
+    receipt["binaries"] = {exe.name: {"sha256": digest(exe)} for exe in (bkpr, bkprd, client)}
+    ssh_root = root / "ssh"
+    ssh_root.mkdir(mode=0o700)
+    handoff = ssh_root / "stdio.sock"
+    user, entry, sshd = prepare_ssh(owned, tools, ssh_root, handoff, bkpr, file_key=True,
+                                    catalog=True, container=False)
+    allow_concurrent_entries(ssh_root / "forced-shell", entry)
+    daemon, host, family = start_daemon(owned, bkpr, bkprd, cwd)
+    pane_ready = root / "pane-ready"
+    defaults = {"argv": [str(tools["python"]), "-IS", "-c", PANE, str(pane_ready), MARKER],
+                "cwd": str(cwd), "home": str(cwd), "isolated_environment": True}
+    daemon_info, session, endpoint, created, _, before = create_fixture_workspace(
+        owned, bkpr, family, host, daemon, defaults, pane_ready)
+    receipt["fixture"] = {"session": session, "workspace": WORKSPACE, "pane_id": created["pane_id"]}
+
+    client_env = private_env(root / "c")
+    for name in ("LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES"):
+        if name in os.environ:
+            client_env[name] = os.environ[name]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as bridge:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        listener.setblocking(False)
+        bridge.bind(str(handoff))
+        bridge.listen(8)
+        bridge.setblocking(False)
+        config = ssh_root / "endpoint.json"
+        write_json(config, {"address": f"127.0.0.1:{listener.getsockname()[1]}", "username": user,
+                            "remote_bkpr_bin": str(bkpr)})
+        drive = out / "client"
+        address = f"127.0.0.1:{listener.getsockname()[1]}"
+        if setup_flow:
+            # Add the host through the app's form: probe the key, trust it, save it.
+            endpoint_args = ["--hosts", Path(client_env["HOME"]) / "hosts.json",
+                             "--setup-address", address, "--setup-username", user,
+                             "--setup-binary", bkpr]
+        else:
+            endpoint_args = ["--config", config, "--pin", ssh_root / "host.pub"]
+        argv = [client, *endpoint_args, "--identity", ssh_root / "client",
+                "--cache", Path(client_env["HOME"]) / "cache",
+                "--drive", drive, "--session", SESSION, "--expect-text", MARKER,
+                "--input-line", INPUT, "--expect-echo", ECHO, "--post", POST]
+        stop = threading.Event()
+        admission = Admission(owned, listener, bridge, sshd, bkpr, stop)
+        admission.start()
+        started = time.monotonic()
+        with (out / "client.out").open("wb") as stdout, (out / "client.err").open("wb") as stderr:
+            process = subprocess.Popen(list(map(str, argv)), cwd=client_env["HOME"], env=client_env,
+                                       start_new_session=True, stdout=stdout, stderr=stderr)
+            owned.children.append(("rune-client", process))
+            try:
+                code = process.wait(timeout=CLIENT_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise RuntimeError(f"Rune client timed out: {read_tail(out / 'client.err')}")
+        receipt["client_seconds"] = round(time.monotonic() - started, 3)
+        # Let detaching helpers and their sshd processes finish before checking them.
+        deadline = time.monotonic() + COMMAND_TIMEOUT
+        while time.monotonic() < deadline and (
+                any(server.poll() is None for server in admission.connections)
+                or any("status" not in h and "error" not in h for h in admission.helpers)):
+            time.sleep(0.05)
+        stop.set()
+        require(code == 0, f"Rune client failed ({code}): {read_tail(out / 'client.err')}")
+        require(not admission.errors, f"admission errors: {admission.errors}")
+        receipt["ssh_connections"] = len(admission.connections)
+        receipt["sshd_exit"] = [server.poll() for server in admission.connections]
+        receipt["helpers"] = admission.helpers
+        receipt["forced_shell_entries"] = sorted(path.read_bytes().decode() for path in ssh_root.glob("helper-entered.*"))
+        # A host key probe completes key exchange only. Every SSH session must have entered the
+        # forced command.
+        logs = [(owned.evidence / f"ssh-{index}.sshd").read_text(errors="replace")
+                for index in range(len(admission.connections))]
+        authenticated = sum("Accepted publickey" in log for log in logs)
+        sessions = sum("Starting session:" in log for log in logs)
+        receipt["ssh_authenticated"] = authenticated
+        # A watch the client cancels just after authenticating closes without opening any
+        # channel; such a connection never reaches a shell or command.
+        idle = [log for log in logs if "Accepted publickey" in log and "Starting session:" not in log]
+        require(not any("server_input_channel_open" in log for log in idle),
+                "an authenticated SSH connection opened a channel without a session")
+        receipt["ssh_authenticated_without_channel"] = len(idle)
+        require(sessions == len(receipt["forced_shell_entries"]),
+                "an SSH session bypassed the forced command allowlist")
+        if setup_flow:
+            require(authenticated <= len(admission.connections) - 1,
+                    "the host key probe authenticated")
+        require(all(h.get("status") == 0 for h in admission.helpers),
+                f"a fixed helper failed: {admission.helpers}")
+        client_receipt = json.loads((drive / "receipt.json").read_text())
+        receipt["client"] = client_receipt
+
+    if setup_flow:
+        pin = " ".join((ssh_root / "host.pub").read_text().split()[:2])
+        require(client_receipt["setup"]["saved_pin_line"] == pin,
+                "the app saved a pin other than the fixture's exact host key")
+    require(client_receipt["session"]["session_id"] == session["session_id"],
+            "client opened a different session")
+    require(any(MARKER in row for row in client_receipt["pane_rows"]), "pane marker missing")
+    require(any(ECHO in row for row in client_receipt["pane_rows"]), "pane did not echo the submitted line")
+    require(any(m["text"] == POST for m in client_receipt["messages"]), "post receipt missing")
+    after = request(owned, bkpr, family, endpoint, "inspect")
+    receipt["session_still_open"] = any(
+        w["id"] == created["workspace_id"] for w in after["registry"]["workspaces"])
+    require(receipt["session_still_open"], "the client changed the session's workspaces")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--pair", type=Path, required=True, help="directory with matching bkpr and bkprd")
+    parser.add_argument("--client", type=Path, required=True, help="built bkpr-rune executable")
+    parser.add_argument("--sshd", default="sshd", help="native OpenSSH server executable")
+    parser.add_argument("--out", type=Path, required=True, help="new evidence directory")
+    parser.add_argument("--setup-flow", action="store_true",
+                        help="add the host through the app's Add host form instead of --config/--pin")
+    args = parser.parse_args()
+    if sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid():
+        parser.error("requires the current unprivileged Linux user")
+    os.umask(0o077)
+    tools = {name: unprivileged_native(name) for name in ("ssh-keygen", "unshare", "setpriv")}
+    tools["sshd"] = unprivileged_native(args.sshd)
+    tools["python"] = unprivileged_native(sys.executable)
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    out = args.out.resolve()
+    receipt: dict = {"accepted": False}
+    try:
+        with tempfile.TemporaryDirectory(prefix="bkr.", dir="/tmp") as directory, ExitStack():
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(mode=0o700)
+            bkpr = freeze(args.pair / "bkpr", bin_dir / "bkpr")
+            bkprd = freeze(args.pair / "bkprd", bin_dir / "bkprd")
+            client = freeze(args.client, bin_dir / "bkpr-rune")
+            owned = OwnedProcesses(private_env(root / "s"), root)
+            try:
+                run(owned, tools, bkpr, bkprd, client, root, out, receipt, args.setup_flow)
+            finally:
+                previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+                try:
+                    receipt["cleanup"] = owned.close()
+                    for log in root.glob("*.sshd"):
+                        shutil.copyfile(log, out / log.name)
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        receipt["accepted"] = True
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        receipt["error"] = str(error)
+        raise SystemExit(f"Rune live smoke failed: {error}") from error
+    finally:
+        write_json(out / "acceptance.json", receipt)
+    print(out / "acceptance.json")
+
+
+if __name__ == "__main__":
+    main()

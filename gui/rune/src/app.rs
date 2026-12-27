@@ -1,0 +1,721 @@
+//! Rune presentation: application state, backend selection, lifecycle hooks and the root view.
+//!
+//! Views only read [`AppState`] and turn gestures into model intents; every side effect goes
+//! through [`AppState::flush`] to the selected [`Backend`].
+
+use crate::appearance::{self, GlassPreference, RANGES};
+use crate::back::{BackGesture, BackLayer, Shown};
+use crate::chat::{Chat, editor_selection, retire_editor};
+use crate::consent::PromptId;
+use crate::fonts::CellMetrics;
+use crate::model::{
+    Command, Downloads, Event, Modal, Model, Occurrence, Page, SubmitFate, UsageRef,
+};
+use crate::motion::Travel;
+use crate::theme::{self, Palette};
+use crate::ui::COMPOSER_HEIGHT;
+use crate::views::chat::JumpHold;
+use crate::views::chat::table::TableScroll;
+use crate::views::chat::viewer::ViewerPose;
+use crate::views::pane::PaneLines;
+use crate::views::usage::UsageCard;
+use crate::worker::{PushService, Services, Sink, Worker, endpoint};
+use crate::{demo, fonts, motion, views};
+use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollPos, ScrollSource, TextEdit, Tx, col};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Where commands go.
+pub enum Backend {
+    /// The live foreground SSH transport thread.
+    Live(Worker),
+    /// Offline fixtures answering through the real model and scene codec; never claims delivery.
+    Demo,
+    /// Record commands without executing them (tests and snapshot scenes).
+    Recorded(Vec<String>),
+}
+
+/// How long a toast stays up, as production's chat toast.
+const TOAST_SECONDS: f64 = 2.4;
+
+/// Complete state of the Rune client.
+pub struct AppState {
+    /// Presentation-independent navigation and data.
+    pub model: Model,
+    /// Host profile form: address.
+    pub address: TextEdit,
+    /// Host profile form: SSH account.
+    pub username: TextEdit,
+    /// Host profile form: remote `bkpr` executable.
+    pub binary: TextEdit,
+    /// Host profile form: optional pasted host public key.
+    pub pin: TextEdit,
+    /// SSH password; masked and never stored.
+    pub password: TextEdit,
+    /// The form `password` was typed into.
+    password_form: Option<Occurrence>,
+    /// New workspace name.
+    pub workspace_name: TextEdit,
+    /// Chat composer, editing the selected channel's draft.
+    pub composer: TextEdit,
+    /// Private address ranges for the pairing being set up.
+    pub networks: TextEdit,
+    /// The empty editor standing in for `composer` while that is lent, kept for the next time.
+    stand_in: Option<TextEdit>,
+    /// The pane composer's line, and those of the panes visited before.
+    pub lines: PaneLines,
+    /// Where the usage tiles are drawn, for the open tile's details to grow from.
+    pub usage_grid: rune::Live<[f32; 4]>,
+    /// Whether the chat channel menu is open.
+    pub channels_open: bool,
+    /// Height of the chat's floating footer as laid out.
+    pub chat_footer: f32,
+    /// Height of the chat transcript's viewport as laid out.
+    pub chat_viewport: f32,
+    /// Whether the chat's posts, as laid out, are taller than its transcript shows at once.
+    pub chat_overflows: bool,
+    /// The jump circle as painted until the posts that change it are in place.
+    pub jump_hold: JumpHold,
+    /// Horizontal scroll state of the wide tables on screen, by element key.
+    pub tables: HashMap<String, TableScroll>,
+    /// Zoom and pan of the chat image viewer.
+    pub viewer: ViewerPose,
+    /// How far the pages without a visit are scrolled, in points.
+    page_scroll: HashMap<Page, f32>,
+    /// The page last presented, to tell forward from back navigation.
+    shown_page: Page,
+    /// Whether the latest page change walked up the hierarchy.
+    pub navigated_back: bool,
+    /// A page change is moving: pages are opaque until it lands, so the page underneath never
+    /// shows through. Settled pages stay unfilled; a full-page fill under glass makes every
+    /// small repaint (a caret, a terminal cursor) redraw the whole page.
+    route_moving: bool,
+    /// When `poll` first saw the current page change move.
+    route_since: Option<f64>,
+    /// How far a Back gesture had carried the page the latest page change left.
+    route_carried: f32,
+    /// The system Back gesture in flight.
+    pub(crate) gesture: BackGesture,
+    /// Since when the dialog or form on top has been shown.
+    pub(crate) shown: Shown,
+    /// The quota details as painted.
+    pub usage_card: UsageCard,
+    /// Which quota details that card shows or last showed.
+    usage_shown: Option<UsageRef>,
+    /// Next usage-clock deadline already shown, so an unchanged poll does not rebuild.
+    usage_deadline: Option<u64>,
+    toast_since: Option<f64>,
+    /// The terminal already took focus for the hardware keyboard.
+    pane_keys: bool,
+    /// The command executor.
+    pub backend: Backend,
+}
+
+impl AppState {
+    /// A state over `model` that sends commands to `backend`.
+    pub fn new(model: Model, backend: Backend) -> Self {
+        Self {
+            model,
+            address: TextEdit::new(""),
+            username: TextEdit::new(""),
+            binary: TextEdit::new(""),
+            pin: TextEdit::new(""),
+            password: TextEdit::new("").secure(),
+            password_form: None,
+            workspace_name: TextEdit::new(""),
+            composer: TextEdit::new(""),
+            stand_in: None,
+            networks: TextEdit::new(""),
+            lines: PaneLines::default(),
+            usage_grid: rune::Live::new([0.0; 4]),
+            channels_open: false,
+            chat_footer: COMPOSER_HEIGHT,
+            chat_viewport: 0.0,
+            chat_overflows: false,
+            jump_hold: JumpHold::default(),
+            tables: HashMap::new(),
+            viewer: ViewerPose::default(),
+            page_scroll: HashMap::new(),
+            shown_page: Page::Home,
+            navigated_back: false,
+            route_moving: false,
+            route_since: None,
+            route_carried: 0.0,
+            gesture: BackGesture::default(),
+            shown: Shown::default(),
+            usage_card: UsageCard::default(),
+            usage_shown: None,
+            usage_deadline: None,
+            toast_since: None,
+            pane_keys: false,
+            backend,
+        }
+    }
+
+    /// A state that immediately reads the device identity and saved remotes.
+    pub fn started(model: Model, backend: Backend) -> Self {
+        let mut state = Self::new(model, backend);
+        state.model.load_setup();
+        state.flush();
+        state
+    }
+
+    /// Run a model intent, then send the commands it queued.
+    pub fn act(&mut self, intent: impl FnOnce(&mut Model)) {
+        self.change(intent);
+        self.flush();
+    }
+
+    /// Change the model, lending the chat its composer while that is in use: only the chat knows
+    /// when it lets go of the draft being written.
+    fn change(&mut self, change: impl FnOnce(&mut Model)) {
+        if self.model.page == Page::Chat
+            && (self.composer.focused || self.composer.is_composing())
+            && let Some(chat) = &mut self.model.chat
+        {
+            let stand_in = self.stand_in.take().unwrap_or_default();
+            chat.editor = Some(std::mem::replace(&mut self.composer, stand_in));
+        }
+        change(&mut self.model);
+        if let Some(editor) = self.model.chat.as_mut().and_then(|chat| chat.editor.take()) {
+            self.stand_in = Some(std::mem::replace(&mut self.composer, editor));
+        }
+    }
+
+    /// Send every queued command to the backend.
+    pub fn flush(&mut self) {
+        loop {
+            let commands = self.model.take_commands();
+            if commands.is_empty() {
+                break;
+            }
+            for command in commands {
+                self.execute(command);
+            }
+        }
+        self.settle();
+    }
+
+    fn execute(&mut self, command: Command) {
+        let line = match &command {
+            Command::PaneInput { submit, .. } => *submit,
+            _ => None,
+        };
+        match &mut self.backend {
+            Backend::Live(worker) => {
+                if !worker.send(command) {
+                    if let Some(line) = line {
+                        self.lines.settle(line, SubmitFate::NotSent);
+                    }
+                    self.model.toast = Some("The transport stopped. Restart the app.".into());
+                }
+            }
+            Backend::Demo => {
+                for event in demo::answer(command) {
+                    self.change(|model| model.apply(event));
+                }
+            }
+            Backend::Recorded(log) => log.push(command.summary()),
+        }
+    }
+
+    /// Apply a backend result and send any follow-up it requires.
+    pub fn handle(&mut self, event: Event) {
+        self.change(|model| model.apply(event));
+        self.flush();
+    }
+
+    /// Apply a backend result as [`Self::handle`] does, animating only what it opens or closes.
+    pub(crate) fn receive(&mut self, event: Event, tx: &mut Tx) {
+        let (before, jump) = (self.presence(), views::chat::jump_offer(self));
+        self.handle(event);
+        // Backend results apply instantly unless asked otherwise; pages, dialogs and toasts they
+        // open or close still move as they do after a tap.
+        if self.presence() != before {
+            tx.animated();
+        }
+        let offer = views::chat::jump_offer(self);
+        self.jump_hold.keep(jump, offer);
+    }
+
+    /// Keep where the viewport `key` of `place` is scrolled to, and return it there once it is
+    /// laid out again: pages are rebuilt when they are shown.
+    pub(crate) fn scrolled(&mut self, place: ScrollPlace, key: &str, at: ScrollPos, tx: &mut Tx) {
+        tx.live_only();
+        let kept = match place {
+            ScrollPlace::Page(page) => self.page_scroll.entry(page).or_default(),
+            ScrollPlace::Visit(visit) => {
+                let mut visits = self.model.visits.iter_mut();
+                let Some(visit) = visits.find(|shown| shown.occurrence == visit) else {
+                    return;
+                };
+                &mut visit.scroll
+            }
+        };
+        let max = at.max[1].max(0.0);
+        let offset = at.offset[1].clamp(0.0, max);
+        if at.source != ScrollSource::None {
+            *kept = offset;
+            return;
+        }
+        *kept = kept.min(max);
+        if (*kept - offset).abs() > 0.5 {
+            tx.scroll_to_instant(key, 0.0, *kept);
+        }
+    }
+
+    /// Keep view-local drafts and the navigation direction in step with the model after any
+    /// change.
+    fn settle(&mut self) {
+        if self.model.page != self.shown_page {
+            self.navigated_back = depth(self.model.page) < depth(self.shown_page);
+            self.shown_page = self.model.page;
+            self.route_moving = true;
+            self.route_since = None;
+            self.route_carried = self.gesture.committed();
+            self.channels_open = false;
+            // The composer outlives its page, and the page's last frame still takes input after
+            // the change. Reopening the chat must find neither focus nor a word from it.
+            retire_editor(&mut self.composer);
+        }
+        let form = self.model.modal.as_ref().map(Modal::form);
+        if self.password_form != form {
+            self.password_form = form;
+            self.password.clear();
+        }
+        self.lines.follow(self.model.pane.as_ref());
+        for (line, fate) in self.model.take_submit_receipts() {
+            self.lines.settle(line, fate);
+        }
+        self.follow_usage();
+        self.settle_gesture();
+        self.settle_shown();
+        if !self.model.foreground {
+            self.viewer.retire_touch();
+        }
+        let Some(chat) = &mut self.model.chat else {
+            self.viewer.show(None);
+            return;
+        };
+        if let Some((text, selection)) = chat.restore.take() {
+            if self.composer.text != text {
+                self.composer.text = text;
+            }
+            let byte = |offset: i32| usize::try_from(offset).unwrap_or(0);
+            self.composer
+                .set_selection(byte(selection.anchor), byte(selection.caret));
+        }
+        self.viewer
+            .show(chat.viewer.as_ref().map(|viewer| &viewer.key));
+    }
+
+    /// Keep the painted quota details on the tile of their exact accounts, open or closing.
+    fn follow_usage(&mut self) {
+        let visit = (self.model.visit()).filter(|_| self.model.page == Page::Workspaces);
+        if let Some(shown) = &self.usage_shown
+            && visit.is_none_or(|visit| !visit.owns_usage(shown))
+        {
+            self.usage_card.retire();
+            self.usage_shown = None;
+        }
+        let Some(visit) = visit else {
+            return;
+        };
+        if visit.usage.open.is_some() {
+            self.usage_card.follow(visit.usage.open, true, 0.0);
+            if !(self.usage_shown.as_ref()).is_some_and(|shown| visit.shows_usage(shown)) {
+                self.usage_shown = visit.shown_usage();
+            }
+        } else if let Some(shown) = &self.usage_shown {
+            let tile = visit.usage_position(shown);
+            self.usage_card
+                .follow(tile, false, self.gesture.committed());
+        }
+    }
+
+    /// Open or close the chat's channel menu.
+    pub fn show_channels(&mut self, open: bool) {
+        self.channels_open = open;
+        self.settle();
+    }
+
+    /// The user changed the text of the chat composer.
+    pub fn draft_edited(&mut self) {
+        let selection = editor_selection(&self.composer);
+        if let Some(chat) = &mut self.model.chat {
+            chat.edit(self.composer.text.clone(), selection);
+        }
+        self.settle();
+    }
+
+    /// The caret or selection moved in the chat composer.
+    pub fn draft_selected(&mut self) {
+        let selection = editor_selection(&self.composer);
+        if let Some(chat) = &mut self.model.chat {
+            chat.selection = selection;
+        }
+    }
+
+    /// Replace the chat draft with `text`, as typing it would.
+    pub fn type_draft(&mut self, text: &str) {
+        self.composer = TextEdit::new(text);
+        self.draft_edited();
+    }
+
+    /// Replace the presented pane's line with `text`, as typing it would.
+    pub fn type_line(&mut self, text: &str) {
+        self.lines.type_text(text);
+    }
+
+    /// Run a chat intent.
+    pub fn chat(&mut self, intent: impl FnOnce(&mut Chat, u64) -> Vec<Command>) {
+        self.act(|model| model.with_chat(intent));
+    }
+
+    fn presence(&self) -> Presence {
+        Presence {
+            page: self.model.page,
+            modal: self.model.modal.as_ref().map(std::mem::discriminant),
+            toast: self.model.toast.is_some(),
+            prompt: self.model.prompt_id(),
+            viewer: (self.model.chat.as_ref()).is_some_and(|chat| chat.viewer.is_some()),
+            closing_usage: self.usage_card.closing_tile(),
+        }
+    }
+}
+
+/// What is presented as a page, dialog or toast; a change animates even when the backend
+/// caused it.
+#[derive(PartialEq)]
+struct Presence {
+    page: Page,
+    modal: Option<std::mem::Discriminant<Modal>>,
+    toast: bool,
+    prompt: Option<PromptId>,
+    viewer: bool,
+    closing_usage: Option<usize>,
+}
+
+/// The page Back reveals under `page`.
+fn parent(page: Page) -> Option<Page> {
+    match page {
+        Page::Home => None,
+        Page::Manage | Page::Settings | Page::Workspaces => Some(Page::Home),
+        Page::Profile => Some(Page::Manage),
+        Page::Pane | Page::Chat => Some(Page::Workspaces),
+    }
+}
+
+/// How deep `page` sits in the navigation hierarchy (Home 0).
+pub fn depth(page: Page) -> u8 {
+    parent(page).map_or(0, |parent| 1 + depth(parent))
+}
+
+/// How long pages stay opaque after a page change: the navigation transition and a margin.
+const ROUTE_FILL_SECONDS: f64 = 0.45;
+
+/// Logical size of the phone-shaped window used on desktop and for snapshots.
+pub const PHONE: (f32, f32) = (390.0, 844.0);
+
+/// The Rune application spec. `init` builds the offline demo; hosts replace it with
+/// [`App::init`] to attach a live endpoint.
+pub fn spec() -> AppSpec<AppState> {
+    AppSpec {
+        scenes: views::scenes::SCENES,
+        fonts: fonts::FILES,
+        families: fonts::FAMILIES,
+        on_key: Some(on_key),
+        poll: Some(poll),
+        ..AppSpec::new(
+            "Bkpr (Rune experiment)",
+            PHONE,
+            || AppState::new(demo::model(), Backend::Demo),
+            view,
+        )
+    }
+}
+
+/// Android Back and desktop Escape walk up one level; on Home they are not consumed.
+fn on_key(state: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
+    match key.key {
+        // A held key walks up once.
+        Key::Escape | Key::BrowserBack => tx.key_repeat() || state.back(),
+        _ => state.model.page == Page::Chat && views::chat::scroll_key(state, key, tx),
+    }
+}
+
+/// Return and Space from before a dialog or form showed what it asks press nothing in it.
+fn on_key_capture(state: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
+    state.precedes_decision(key, tx.text_focused(), tx.input_time())
+}
+
+/// An app over [`spec`] with the hooks the live and demo apps share.
+fn hooked() -> App<AppState> {
+    App::new(spec())
+        .on_visibility(visibility)
+        .on_focus(focus)
+        .on_key_capture(on_key_capture)
+        .on_frame_drawn(|rt| rt.state.drew(rt))
+}
+
+/// Expire toasts, move the chat transcript and refresh usage clocks.
+fn poll(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
+    let mut changed = views::chat::settle_jump(state, tx);
+    if state.model.page == Page::Chat
+        && let Some(chat) = &mut state.model.chat
+        && let Some(scroll) = chat.scroll.take()
+    {
+        views::chat::perform(scroll, tx);
+    }
+    let (retired, wait) = (state.usage_card).poll(clock, state.gesture.reduced_motion.get());
+    changed |= retired;
+    if let Some(wait) = wait {
+        tx.wake_after(wait);
+    }
+    let pane_keys = state.model.pane_takes_keys();
+    if pane_keys && !state.pane_keys {
+        tx.focus_when_shown(views::pane::WELL, false);
+    }
+    state.pane_keys = pane_keys;
+    match (&state.model.toast, state.toast_since) {
+        (Some(_), None) => {
+            state.toast_since = Some(clock);
+            tx.wake_after(Duration::from_secs_f64(TOAST_SECONDS));
+        }
+        (Some(_), Some(since)) if clock - since >= TOAST_SECONDS => {
+            state.model.toast = None;
+            state.toast_since = None;
+            changed = true;
+        }
+        (None, Some(_)) => state.toast_since = None,
+        _ => {}
+    }
+    if state.route_moving {
+        let since = *state.route_since.get_or_insert(clock);
+        let left = ROUTE_FILL_SECONDS - (clock - since);
+        if left <= 0.0 {
+            state.route_moving = false;
+            state.route_since = None;
+            changed = true;
+        } else {
+            tx.wake_after(Duration::from_secs_f64(left));
+        }
+    }
+    if state.model.page == Page::Workspaces
+        && let Some(next) = state.model.refresh_usage_time(crate::chat::now_ms())
+    {
+        let wait = next.saturating_sub(crate::chat::now_ms());
+        tx.wake_after(Duration::from_millis(wait.max(250)));
+        // The labels were recomputed only when the deadline moved.
+        if state.usage_deadline != Some(next) {
+            state.usage_deadline = Some(next);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// On Android an Activity is in the foreground only while resumed, which [`focus`] reports.
+/// `onStop` can follow `onPause` by many seconds, too late to release SSH connections.
+const FOCUS_IS_FOREGROUND: bool = cfg!(target_os = "android");
+
+fn visibility(state: &mut AppState, visible: bool, _: &mut Tx) {
+    if !(visible && FOCUS_IS_FOREGROUND) {
+        state.act(|model| model.set_foreground(visible));
+    }
+}
+
+fn focus(state: &mut AppState, focused: bool, _: &mut Tx) {
+    if FOCUS_IS_FOREGROUND {
+        state.act(|model| model.set_foreground(focused));
+    }
+}
+
+/// Build the live app over the platform services `connect` makes. Platform and worker results
+/// go through its sink and apply on the UI thread in order. Nothing connects until a remote's
+/// switch is on.
+pub fn live_app(
+    connect: impl FnOnce(Sink) -> anyhow::Result<Services>,
+) -> anyhow::Result<App<AppState>> {
+    let app = hooked();
+    let handle = app.handle();
+    let sink: Sink = Arc::new(move |event| {
+        handle.update(move |state: &mut AppState, tx| state.receive(event, tx))
+    });
+    let mut services = connect(sink.clone())?;
+    let mut model = Model::new();
+    // A few bytes read once before the first frame, so the first frame already has the user's
+    // glass; every later write goes through the worker's blocking pool.
+    model.appearance_stored = services.appearance.is_some();
+    model.hardware_keyboard = services.hardware_keyboard;
+    model.appearance = services
+        .appearance
+        .as_deref()
+        .map_or_else(appearance::defaults, |path| {
+            GlassPreference::load(path, &RANGES)
+        });
+    model.downloads = services.exports.is_some().then(|| Downloads {
+        folder: String::new(),
+        system: services.system_downloads,
+    });
+    match std::mem::replace(&mut services.push, PushService::None) {
+        PushService::None => {}
+        PushService::Unavailable(status) => model.push_unavailable(status),
+        PushService::Ready(platform) => {
+            let identities = services.identities.clone();
+            model.configure_push(
+                platform,
+                Arc::new(move |saved, fingerprint| {
+                    endpoint(identities.as_ref(), saved.profile().clone(), fingerprint)
+                }),
+            );
+        }
+    }
+    let worker = Worker::spawn(services, sink)?;
+    Ok(app.init(move || AppState::started(model, Backend::Live(worker))))
+}
+
+/// What a page's scroll position belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollPlace {
+    /// The page, for as long as the app runs.
+    Page(Page),
+    /// One visit of a session, which opening the session again continues.
+    Visit(Occurrence),
+}
+
+/// The offline demo app.
+pub fn demo_app() -> App<AppState> {
+    hooked().init(|| AppState::new(demo::model(), Backend::Demo))
+}
+
+fn view_page(s: &AppState, page: Page, p: &Palette, insets: views::Insets, scale: f32) -> El {
+    let content = match page {
+        Page::Home => views::catalog::home(s, p, insets),
+        Page::Manage => views::catalog::manage(s, p, insets),
+        Page::Profile => views::catalog::profile(s, p),
+        Page::Settings => views::settings::settings(s, p, insets),
+        Page::Workspaces => views::workspaces::workspaces(s, p, insets),
+        Page::Pane => views::pane::pane(s, p, CellMetrics::new(scale)),
+        Page::Chat => views::chat::page(s, p, insets),
+    };
+    views::framed(content, insets)
+}
+
+/// The colour a page lies on.
+fn page_paper(page: Page, p: &Palette) -> rune::Color {
+    if page == Page::Chat {
+        p.card_face
+    } else {
+        p.backdrop
+    }
+}
+
+/// The root view: the presented page, safe-area insets, modals and the toast.
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    cx.press_on_return();
+    let p = Palette::with(cx.system_dark(), s.model.appearance);
+    let [top, right, bottom, left] = cx.safe_area();
+    let bottom = bottom.max(cx.keyboard_inset());
+    s.gesture.present(cx.is_reduced_motion());
+    s.jump_hold.present();
+    let insets = views::Insets::new([top, right, bottom, left], cx.window_size());
+    // Each page is a card over the one it came from (Slint `RouteCard`): a deeper page grows in
+    // over its parent, and Back recedes it to reveal the parent underneath. Deeper pages paint
+    // above shallower ones, including while one of them is leaving.
+    let back = s.navigated_back;
+    let paper = page_paper(s.model.page, &p);
+    let scale = cx.env().scale;
+    let page = |page: Page| {
+        view_page(s, page, &p, insets, scale)
+            .key(format!("page-{page:?}"))
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .paint_order(i16::from(depth(page)))
+            .exit_fill(page_paper(page, &p))
+    };
+    let travel = s.travel(BackLayer::Page);
+    let mut route = motion::route_page(
+        page(s.model.page).fill(if s.route_moving {
+            paper
+        } else {
+            rune::Color::TRANSPARENT
+        }),
+        travel,
+    );
+    if back {
+        route = route.transition(motion::route_underneath()).mount_whole();
+    }
+    let mut beneath = Vec::new();
+    if let Some(held) = travel.held()
+        && let Some(parent) = parent(s.model.page)
+    {
+        beneath.push(
+            motion::navigation(
+                page(parent)
+                    .fill(page_paper(parent, &p))
+                    .inert()
+                    .mount_whole(),
+                motion::route_underneath(),
+            )
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
+        );
+        beneath.push(motion::shade(held).paint_order(i16::from(depth(parent))));
+    }
+    // A cancelled gesture covers the parent again, whichever way the page itself was reached.
+    let (leaving, leaving_on) = match travel {
+        Travel::Returning(_) => (motion::route_covered(), travel.settling()),
+        _ if back => (
+            motion::route_from(s.route_carried),
+            motion::finish(s.route_carried),
+        ),
+        _ => (motion::route_covered(), theme::NAVIGATION),
+    };
+    let shown_over = (!beneath.is_empty()).then_some(paper);
+    route = route.child(motion::route_back(shown_over, leaving_on));
+    let routes = col()
+        .key("routes")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child_exit(leaving)
+        .child_exit_motion(leaving_on)
+        .children(beneath)
+        .child(route);
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .fill(paper)
+        .child(routes);
+    if let Some(page) = views::modals::new_workspace(s, &p, insets) {
+        if let Some(held) = s.travel(BackLayer::NewWorkspace).held() {
+            root = root.child(motion::shade(held));
+        }
+        root = root.child(s.takes_back(page));
+    }
+    if s.model.page == Page::Workspaces
+        && let Some(details) = views::usage::details(s, &p, insets)
+    {
+        root = root.child(s.takes_back(details));
+    }
+    if let Some(modal) = views::modals::modal_view(s, &p, insets) {
+        root = root
+            .children(modal.scrim)
+            .child(s.takes_back(modal.surface));
+    }
+    if let Some(viewer) = views::chat::viewer::view(s, &p, insets) {
+        root = root.child(s.takes_back(viewer));
+    }
+    if let Some(consent) = views::modals::consent(s, &p, insets) {
+        root = root
+            .children(consent.scrim)
+            .child(s.takes_back(consent.surface));
+    }
+    if let Some(toast) = views::toast(s, &p, insets) {
+        root = root.child(toast);
+    }
+    s.takes_back(root)
+}

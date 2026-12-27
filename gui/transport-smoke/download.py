@@ -190,6 +190,10 @@ def open_fixture_chat(lab: AndroidLab, receipt: dict) -> None:
 
 
 def tap_save(lab: AndroidLab, receipt: dict) -> None:
+    # A post's attachments start collapsed under their count.
+    if not receipt.get("attachments_open"):
+        lab.tap(foreground_control(lab, "Attachments", save="before-attachments", timeout=30))
+        receipt["attachments_open"] = True
     control = foreground_control(lab, "Save file", save="before-save", timeout=30)
     lab.tap(control)
     receipt["save_tap_monotonic_ns"] = time.monotonic_ns()

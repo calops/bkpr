@@ -7,13 +7,13 @@ use anyhow::{Context, Result};
 use bkpr_foreground_transport::{
     ObservedHostKey, SshPasswordAvailable, UserIdentity, discover_host_key, enroll_ssh_key,
 };
+use bkpr_mobile_core::push::{LoadEndpoint, Target};
 use bkpr_mobile_preview::{RemoteConnection, RemoteConnectionStatus};
 use slint::{SharedString, Timer, TimerMode};
 use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 const RETRY_SECONDS: [u64; 5] = [1, 2, 4, 8, 16];
 
-pub(super) type LoadEndpoint = dyn Fn(SavedProfile, &str) -> Result<EndpointRequest> + Send + Sync;
 type DiscoveryResult = Result<(Arc<EndpointRequest>, Vec<SessionEntry>)>;
 
 struct Binding {
@@ -155,20 +155,14 @@ pub(super) struct Connections {
 }
 
 impl Connections {
-    pub(super) fn notification_targets(&self) -> Option<Vec<super::push::Target>> {
+    pub(super) fn notification_targets(&self) -> Option<Vec<Target>> {
         let credential = self.credential.as_ref()?;
         let binding = self.binding.as_ref()?;
         self.profiles_loaded.then(|| {
             self.saved
                 .iter()
                 .filter(|saved| !saved.profile().pin_line().is_empty())
-                .map(|saved| {
-                    super::push::Target::new(
-                        saved.clone(),
-                        credential.clone(),
-                        binding.load.clone(),
-                    )
-                })
+                .map(|saved| Target::new(saved.clone(), credential.clone(), binding.load.clone()))
                 .collect()
         })
     }
@@ -492,7 +486,9 @@ impl PaneBrowser {
             Err(error) => {
                 let host = verification.profile.id().into();
                 connections.verification = None;
-                connections.verification_errors.insert(host, slint::format!("{error:#}"));
+                connections
+                    .verification_errors
+                    .insert(host, slint::format!("{error:#}"));
             }
         }
         drop(connections);
@@ -641,7 +637,12 @@ impl PaneBrowser {
         if self.page.get() != Page::Manage || !self.discovery_available() {
             return;
         }
-        if self.connections.borrow().verification_errors.contains_key(host) {
+        if self
+            .connections
+            .borrow()
+            .verification_errors
+            .contains_key(host)
+        {
             self.set_enabled(host, true);
             return;
         }
