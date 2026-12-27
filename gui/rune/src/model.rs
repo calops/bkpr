@@ -24,7 +24,7 @@ use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster, make_r
 use bkpr_mobile_core::chat_reader::ChatTarget;
 use bkpr_mobile_core::push::{Completion, Job};
 use bkpr_mobile_core::usage::{UsageProjection, usage_projection};
-use rune::{FileHandle, Pixels};
+use rune::{FileHandle, PhysicalKeyCode, Pixels};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1118,6 +1118,9 @@ pub enum InputState {
     Enabling,
     /// Grant confirmed.
     Enabled,
+    /// Input was refused because too much was waiting. Nothing more is sent until the user has
+    /// checked the line: see [`Model::continue_input`].
+    Refused(Occurrence),
     /// An ambiguous or refused outcome blocks this attachment; nothing is replayed.
     Blocked,
 }
@@ -1127,7 +1130,7 @@ const INPUT_UNKNOWN: &str = "Input delivery is unknown. Nothing was retried.";
 const ENTER_UNKNOWN: &str = "Text was queued, but Enter delivery is unknown. Nothing was retried.";
 const SUBMIT_PENDING: &str = "A terminal submission is still pending.";
 const INPUT_NOT_READY: &str = "Input is not ready. This input was not sent.";
-const INPUT_FULL: &str = "Input queue is full. This input was not sent.";
+const INPUT_FULL: &str = "Some input was not sent. Check the line before you continue.";
 
 /// What became of one submitted line. Nothing is sent again whatever the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1190,6 +1193,10 @@ pub struct PaneView {
     status: Option<String>,
     /// What became of input that was not plainly accepted; later accepted keys do not clear it.
     notice: Option<&'static str>,
+    /// Whether input was refused: a key held since before that must be pressed again.
+    stale_holds: bool,
+    /// The last key pressed while input was granted, since a refusal.
+    pressed: Option<PhysicalKeyCode>,
     /// Unconfirmed writes.
     pub pending: usize,
     /// The submitted line that is unconfirmed.
@@ -1234,11 +1241,70 @@ impl PaneView {
         )
     }
 
-    /// Replace the input notice, unless it already reports an unknown delivery.
+    /// Replace the input notice, unless it reports an unknown delivery or why input is stopped.
     fn warn(&mut self, notice: &'static str) {
-        if !self.delivery_unknown() {
+        if !self.delivery_unknown() && !self.refused() {
             self.notice = Some(notice);
         }
+    }
+
+    /// Input was refused for want of room: what is typed next would follow a gap.
+    fn refuse(&mut self) {
+        self.warn(INPUT_FULL);
+        self.stale_holds = true;
+        self.pressed = None;
+        if self.input != InputState::Blocked && !self.refused() {
+            self.input = InputState::Refused(Occurrence::fresh());
+        }
+    }
+
+    /// Whether input waits for the user to check the line.
+    pub fn refused(&self) -> bool {
+        matches!(self.input, InputState::Refused(_))
+    }
+}
+
+/// The exact pane, however its attachment or its session's name changes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PaneIdentity {
+    remote: String,
+    daemon: String,
+    session: String,
+    runtime: String,
+    pane: String,
+}
+
+impl PaneIdentity {
+    /// The identity of `pane`.
+    pub fn of(pane: &PaneView) -> Self {
+        Self {
+            remote: pane.remote.clone(),
+            daemon: pane.session.daemon_id.clone(),
+            session: pane.session.session_id.clone(),
+            runtime: pane.session.session_instance_id.clone(),
+            pane: pane.pane_id.clone(),
+        }
+    }
+
+    /// Whether it is `pane`, without copying anything: this is asked after every key and event.
+    pub fn is(&self, pane: &PaneView) -> bool {
+        self.pane == pane.pane_id
+            && self.runtime == pane.session.session_instance_id
+            && self.session == pane.session.session_id
+            && self.daemon == pane.session.daemon_id
+            && self.remote == pane.remote
+    }
+
+    /// Whether it no longer runs, going by a `catalog` just read from `remote`.
+    fn ended(&self, remote: &str, catalog: &PaneCatalog) -> bool {
+        let live = &catalog.session;
+        self.remote == remote
+            && (self.daemon != live.daemon_id
+                || self.session == live.session_id
+                    && (self.runtime != live.session_instance_id
+                        || !(catalog.workspaces.iter())
+                            .flat_map(|workspace| &workspace.panes)
+                            .any(|entry| entry.pane_id == self.pane)))
     }
 }
 
@@ -1441,6 +1507,10 @@ pub struct Model {
     /// Ends the connection of each remote, with any credential typed for it.
     connections: BTreeMap<String, Cancellation>,
     submit_receipts: Vec<(Occurrence, SubmitFate)>,
+    /// The last pane watch that ran. The worker reports all it refused before another one runs.
+    last_watch: Option<(u64, PaneIdentity)>,
+    /// The panes that refused input since the user last checked their line.
+    unchecked: Vec<PaneIdentity>,
     refreshing: BTreeMap<String, u64>,
     summary_in_flight: Option<(String, String, u64)>,
     generation: u64,
@@ -1493,6 +1563,8 @@ impl Model {
             approval_watches: BTreeMap::new(),
             connections: BTreeMap::new(),
             submit_receipts: Vec::new(),
+            last_watch: None,
+            unchecked: Vec::new(),
             refreshing: BTreeMap::new(),
             summary_in_flight: None,
             generation: 0,
@@ -1736,7 +1808,7 @@ impl Model {
         if let Some(notice) = pane.retirement_notice() {
             self.show_toast(notice);
         }
-        if pane.input == InputState::Enabled {
+        if pane.input == InputState::Enabled || pane.refused() {
             self.send(Command::PaneInput {
                 generation: pane.generation,
                 input: PaneInput::Disable,
@@ -1774,6 +1846,8 @@ impl Model {
                 self.disconnect(old.id());
             }
         }
+        let remotes = &self.remotes;
+        (self.unchecked).retain(|pane| remotes.iter().any(|remote| remote.id() == pane.remote));
         self.push_hosts_changed();
         self.reconcile();
     }
@@ -2546,7 +2620,7 @@ impl Model {
             visit.supersede_read(Some(SHOWING_CACHED));
         }
         self.send(Command::StopUsage);
-        self.pane = Some(PaneView {
+        let mut pane = PaneView {
             remote: remote.clone(),
             generation,
             session: session.clone(),
@@ -2561,10 +2635,16 @@ impl Model {
             input: InputState::Off,
             status: Some("Opening pane…".into()),
             notice: None,
+            stale_holds: false,
+            pressed: None,
             pending: 0,
             submitting: None,
             viewport: None,
-        });
+        };
+        if self.unchecked.iter().any(|unchecked| unchecked.is(&pane)) {
+            pane.refuse();
+        }
+        self.pane = Some(pane);
         self.page = Page::Pane;
         self.clipboard.open(generation);
         self.send(Command::WatchPane {
@@ -2591,10 +2671,13 @@ impl Model {
         pane.paused = false;
         pane.generation = generation;
         pane.running = false;
-        pane.input = InputState::Off;
         pane.viewport = None;
         pane.status = Some("Opening pane…".into());
+        pane.input = InputState::Off;
         pane.notice = None;
+        if self.unchecked.iter().any(|unchecked| unchecked.is(pane)) {
+            pane.refuse();
+        }
         let command = Command::WatchPane {
             remote: pane.remote.clone(),
             generation,
@@ -2627,13 +2710,67 @@ impl Model {
         }
     }
 
-    /// Whether the presented pane takes a hardware keyboard's keys now.
+    /// Take input again after `refusal`, now that the user has checked what it left on the line.
+    /// Does nothing while the pane is covered or its current contents are not shown, or until
+    /// everything accepted before it has settled.
+    pub fn continue_input(&mut self, refusal: Occurrence) {
+        let shown = self.foreground && self.page == Page::Pane && self.modal.is_none();
+        let Some(pane) = (self.pane.as_mut())
+            .filter(|pane| pane.input == InputState::Refused(refusal) && pane.pending == 0)
+            .filter(|pane| shown && pane.running && !pane.paused)
+        else {
+            return;
+        };
+        pane.input = InputState::Off;
+        pane.notice = None;
+        self.unchecked.retain(|unchecked| !unchecked.is(pane));
+        self.maybe_enable();
+    }
+
+    /// The watch `generation` refused input, perhaps after its pane was left: stop input there until
+    /// the user has checked the line.
+    fn hold_input(&mut self, generation: u64) {
+        let Some((_, owner)) = (self.last_watch.as_ref()).filter(|(watch, _)| *watch == generation)
+        else {
+            return;
+        };
+        if !self.unchecked.contains(owner) {
+            self.unchecked.push(owner.clone());
+        }
+        if let Some(pane) = self.pane.as_mut().filter(|pane| owner.is(pane)) {
+            pane.refuse();
+        }
+    }
+
+    /// Whether a hardware keyboard's keys belong to the presented pane now, if only to be refused.
     pub fn pane_takes_keys(&self) -> bool {
         self.hardware_keyboard
             && self.page == Page::Pane
             && self.pane.as_ref().is_some_and(|pane| {
-                pane.input == InputState::Enabled && !pane.paused && pane.terminal.frame().is_some()
+                (pane.input == InputState::Enabled || pane.refused())
+                    && !pane.paused
+                    && pane.terminal.frame().is_some()
             })
+    }
+
+    /// Send the input of a hardware `key`, or its `repeat` while held; returns whether it was sent.
+    /// After a refusal, only the last key pressed since then repeats.
+    pub fn pane_key(
+        &mut self,
+        input: PaneInput,
+        key: Option<PhysicalKeyCode>,
+        repeat: bool,
+    ) -> bool {
+        if let Some(pane) = &mut self.pane {
+            if repeat {
+                if pane.stale_holds && (key.is_none() || key != pane.pressed) {
+                    return false;
+                }
+            } else if pane.input == InputState::Enabled {
+                pane.pressed = key;
+            }
+        }
+        self.pane_input(input)
     }
 
     /// Send one input action with a confirmed grant; returns whether it was sent.
@@ -2683,7 +2820,8 @@ impl Model {
             return false;
         }
         if pane.pending >= 32 {
-            pane.warn(INPUT_FULL);
+            let generation = pane.generation;
+            self.hold_input(generation);
             return false;
         }
         if submit.is_some() {
@@ -3210,8 +3348,9 @@ impl Model {
                         if let Creation::Unknown(_) = visit.creation {
                             visit.creation = Creation::Idle;
                         }
-                        let watch = visit.show_catalog(catalog);
                         let remote = visit.remote.clone();
+                        (self.unchecked).retain(|pane| !pane.ended(&remote, &catalog));
+                        let watch = visit.show_catalog(catalog);
                         self.reconcile_chat_workspaces(&remote);
                         if watch && self.page == Page::Workspaces {
                             self.start_usage();
@@ -3312,9 +3451,11 @@ impl Model {
                     return;
                 };
                 pane.running = running;
-                if !running && pane.input != InputState::Blocked {
+                if !running && pane.input != InputState::Blocked && !pane.refused() {
                     pane.input = InputState::Off;
                 }
+                let owner = PaneIdentity::of(pane);
+                self.last_watch = Some((generation, owner));
                 self.maybe_enable();
             }
             Event::PaneEnded(generation, result) => {
@@ -3349,6 +3490,9 @@ impl Model {
             }
             Event::InputRefused(generation, error, submit) => {
                 self.settle_submit(submit, SubmitFate::NotSent);
+                if error == PaneInputSubmitError::Full {
+                    self.hold_input(generation);
+                }
                 let Some(pane) = self.pane_for(generation) else {
                     return;
                 };
@@ -4827,21 +4971,245 @@ mod tests {
         assert_eq!(pane.message(), Some(ENTER_UNKNOWN));
     }
 
-    #[test]
-    fn a_refused_key_stays_reported_after_later_keys_are_accepted() {
+    const ENTER: Option<PhysicalKeyCode> = Some(PhysicalKeyCode::Enter);
+
+    fn enter() -> PaneInput {
+        PaneInput::Key {
+            key: "Enter".into(),
+            modifiers: 0,
+            repeat: false,
+        }
+    }
+
+    /// The pane inputs queued since the last call, as logged.
+    fn inputs(model: &mut Model) -> Vec<String> {
+        (model.take_commands().iter())
+            .filter(|command| matches!(command, Command::PaneInput { .. }))
+            .map(Command::summary)
+            .collect()
+    }
+
+    /// A pane that refused its second key while the first is still queued.
+    fn refused() -> (Model, u64) {
         let (mut model, generation) = typing();
         for _ in 0..2 {
-            assert!(model.pane_input(PaneInput::Text(")".into())));
+            assert!(model.pane_key(PaneInput::Text(")".into()), None, false));
         }
-        model.apply(Event::InputRefused(
-            generation,
-            PaneInputSubmitError::Full,
-            None,
-        ));
+        model.take_commands();
+        let full = PaneInputSubmitError::Full;
+        model.apply(Event::InputRefused(generation, full, None));
+        assert!(model.pane.as_ref().unwrap().refused());
+        (model, generation)
+    }
+
+    /// Press Continue for the refusal on screen.
+    fn check_line(model: &mut Model) {
+        let InputState::Refused(refusal) = model.pane.as_ref().unwrap().input else {
+            panic!("input was not refused");
+        };
+        model.continue_input(refusal);
+    }
+
+    #[test]
+    fn a_refused_key_stops_input_until_the_user_continues() {
+        let (mut model, generation) = refused();
+        check_line(&mut model);
+        assert!(model.pane.as_ref().unwrap().refused(), "a key is unsettled");
+        model.apply(Event::Input(generation, PaneInputOutcome::NoBytes, None));
+        for running in [false, true] {
+            model.apply(Event::Running(generation, running));
+        }
+        assert!(!model.pane_key(enter(), ENTER, false));
+        assert_eq!(model.submit_line("ls".into()), None);
+        assert_eq!(model.pane.as_ref().unwrap().message(), Some(INPUT_FULL));
+        assert!(inputs(&mut model).is_empty(), "sent or resumed by itself");
+
+        let first = model.pane.as_ref().unwrap().input;
+        check_line(&mut model);
+        assert!(
+            !model.pane_key(enter(), ENTER, false),
+            "input is not granted yet"
+        );
+        assert_eq!(inputs(&mut model), ["enable input"]);
+        model.apply(Event::Input(generation, PaneInputOutcome::Enabled, None));
+        assert!(
+            !model.pane_key(enter(), ENTER, true),
+            "held since the refusal"
+        );
+        assert!(inputs(&mut model).is_empty(), "something was replayed");
+        let other = Some(PhysicalKeyCode::KeyA);
+        assert!(model.pane_key(PaneInput::Text("a".into()), other, false));
+        assert!(!model.pane_key(enter(), ENTER, true), "still held");
+        assert!(!model.pane_key(enter(), None, true), "held, perhaps");
+        assert_eq!(inputs(&mut model), ["send text"]);
         model.apply(Event::Input(generation, PaneInputOutcome::Accepted, None));
+        assert!(model.pane_key(enter(), ENTER, false));
+        assert!(model.pane_key(enter(), ENTER, true));
+        assert_eq!(inputs(&mut model), ["send key Enter"; 2]);
+
+        // A late press for the first refusal does not answer the next one.
+        for _ in 0..2 {
+            let full = PaneInputSubmitError::Full;
+            model.apply(Event::InputRefused(generation, full, None));
+        }
+        let InputState::Refused(first) = first else {
+            panic!("input was not refused");
+        };
+        model.continue_input(first);
+        assert!(model.pane.as_ref().unwrap().refused());
+        model.modal = Some(Modal::Password {
+            remote: "cli".into(),
+            install: false,
+            form: Occurrence::fresh(),
+        });
+        check_line(&mut model);
+        assert!(model.pane.as_ref().unwrap().refused(), "pressed unseen");
+        model.modal = None;
+        check_line(&mut model);
+        assert_eq!(inputs(&mut model), ["enable input"]);
+    }
+
+    #[test]
+    fn a_key_refused_by_the_app_itself_stops_input_too() {
+        let (mut model, generation) = typing();
+        while model.pane_key(PaneInput::Text("a".into()), None, false) {}
+        let sent = model.pane.as_ref().unwrap().pending;
+        model.take_commands();
+        for _ in 0..sent {
+            model.apply(Event::Input(generation, PaneInputOutcome::Accepted, None));
+            assert!(!model.pane_key(enter(), ENTER, false));
+        }
+        assert!(inputs(&mut model).is_empty());
+        check_line(&mut model);
+        assert_eq!(inputs(&mut model), ["enable input"]);
+    }
+
+    /// The pane runs again without being given input unasked; Continue then asks for it.
+    fn waits_for_the_user(model: &mut Model) {
+        let generation = model.pane.as_ref().unwrap().generation;
+        model.take_commands();
+        check_line(model);
+        assert!(model.pane.as_ref().unwrap().refused(), "nothing to check");
+        model.apply(Event::Running(generation, true));
+        assert!(!model.pane_key(enter(), ENTER, false));
+        assert!(inputs(model).is_empty(), "resumed by itself");
+        check_line(model);
+        assert_eq!(inputs(model), ["enable input"]);
+    }
+
+    #[test]
+    fn a_refusal_stays_with_its_pane_when_that_is_left_or_paused() {
+        type Return = fn(&mut Model);
+        let returns: [Return; 2] = [
+            |model| {
+                model.back();
+                model.open_pane("pane-shell");
+            },
+            |model| {
+                model.set_foreground(false);
+                model.set_foreground(true);
+                discovered(model);
+                model.resume_pane();
+            },
+        ];
+        for again in returns {
+            let (mut model, _) = refused();
+            again(&mut model);
+            waits_for_the_user(&mut model);
+            again(&mut model);
+            assert!(!model.pane.as_ref().unwrap().refused(), "asked twice");
+
+            // The refusal is reported only once its watch has ended.
+            let (mut model, generation) = typing();
+            assert!(model.pane_key(PaneInput::Text(")".into()), None, false));
+            again(&mut model);
+            let full = PaneInputSubmitError::Full;
+            model.apply(Event::InputRefused(generation, full, None));
+            waits_for_the_user(&mut model);
+        }
+    }
+
+    #[test]
+    fn a_refusal_does_not_reach_another_pane_or_runtime() {
+        let (mut model, _) = refused();
+        let pane = model.pane.as_mut().unwrap();
+        let owner = PaneIdentity::of(pane);
+        assert!(owner.is(pane));
+        pane.session.session_instance_id.push('2');
+        assert!(!owner.is(pane), "another runtime of the session");
+
+        let (mut model, first) = refused();
+        model.back();
+        model.open_pane("pane-agent");
+        let full = PaneInputSubmitError::Full;
+        model.apply(Event::InputRefused(first, full, None));
+        let generation = model.pane.as_ref().unwrap().generation;
+        model.apply(Event::Running(generation, true));
+        model.apply(Event::Input(generation, PaneInputOutcome::Enabled, None));
+        assert!(model.pane_key(enter(), ENTER, false));
+    }
+
+    #[test]
+    fn a_refusal_is_forgotten_with_its_pane_runtime_or_host() {
+        fn read(model: &mut Model, change: fn(&mut PaneCatalog)) {
+            let generation = model.next();
+            model.visit_mut().unwrap().generation = generation;
+            let mut catalog = crate::fixtures::catalog();
+            // An answer to an earlier request says nothing.
+            let mut empty = catalog.clone();
+            empty.workspaces.clear();
+            model.apply(Event::Catalog {
+                generation: generation - 1,
+                result: Ok(empty),
+            });
+            assert_eq!(model.unchecked.len(), 1);
+            change(&mut catalog);
+            let result = Ok(catalog);
+            model.apply(Event::Catalog { generation, result });
+        }
+        type End = fn(&mut Model);
+        let ends: [(End, bool); 6] = [
+            (|model| read(model, |_| ()), false),
+            // Another session of the same daemon.
+            (
+                |model| read(model, |catalog| catalog.session.session_id.push('2')),
+                false,
+            ),
+            (
+                |model| read(model, |catalog| catalog.workspaces[0].panes.clear()),
+                true,
+            ),
+            (
+                |model| {
+                    read(model, |catalog| {
+                        catalog.session.session_instance_id.push('2')
+                    })
+                },
+                true,
+            ),
+            (
+                |model| read(model, |catalog| catalog.session.daemon_id.push('2')),
+                true,
+            ),
+            (|model| model.set_hosts(Vec::new()), true),
+        ];
+        for (at, (end, forgotten)) in ends.into_iter().enumerate() {
+            let (mut model, generation) = refused();
+            // A watch may end so although its pane lives on.
+            model.apply(Event::PaneEnded(generation, Ok(())));
+            assert_eq!(model.unchecked.len(), 1);
+            end(&mut model);
+            assert_eq!(model.unchecked.is_empty(), forgotten, "case {at}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_delivery_outweighs_a_refusal() {
+        let (mut model, generation) = refused();
+        model.apply(Event::Input(generation, PaneInputOutcome::Unknown, None));
         let pane = model.pane.as_ref().unwrap();
-        assert_eq!((pane.pending, pane.input), (0, InputState::Enabled));
-        assert_eq!(pane.message(), Some(INPUT_FULL));
+        assert_eq!(pane.input, InputState::Blocked);
+        assert_eq!(pane.message(), Some(INPUT_UNKNOWN));
     }
 
     #[test]
