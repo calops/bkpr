@@ -1,7 +1,7 @@
 //! Posts of the transcript: header, tags, Markdown blocks and attachments.
 
 use super::table::table;
-use super::{hold, save};
+use super::{hold, save, widget};
 use crate::app::AppState;
 use crate::chat::{Card, CardContent, Chat, Row, card_key, post_key};
 use crate::fonts::block_line;
@@ -15,6 +15,7 @@ use bkpr_foreground_transport::PostIntent;
 use bkpr_mobile_core::chat_history::PostAttachment;
 use bkpr_mobile_core::chat_images::{ImageState, Key};
 use bkpr_mobile_core::chat_markdown::ChatBlockKind;
+use bkpr_mobile_core::chat_widgets;
 use bkpr_mobile_core::links::external_link_url;
 use rune::{
     Align, Color, El, IntersectionEntry, IntersectionSpec, Link, Pixels, Span, SurfaceFit, Tx, col,
@@ -76,6 +77,15 @@ impl Context<'_> {
         for (index, block) in self.row.body.iter().enumerate() {
             if block.kind == ChatBlockKind::Table {
                 self.s.tables.geometry(self.row, index).hash(&mut hash);
+            }
+            if block.kind == ChatBlockKind::Widget {
+                let (key, widgets) = (self.widget_key(block), &self.chat.widgets);
+                widgets.hash_view(&key, &self.s.model.widget_support, &mut hash);
+                let run = widgets.run(&key);
+                run.map(|run| self.s.widgets.stamp(run)).hash(&mut hash);
+                self.s.widgets.last(&key).is_some().hash(&mut hash);
+                self.chat.awaits(&key).hash(&mut hash);
+                self.s.type_scale.get().to_bits().hash(&mut hash);
             }
         }
         if !self.row.attachments.is_empty() {
@@ -199,6 +209,7 @@ impl Context<'_> {
             ChatBlockKind::Rule => rune::el().w_full().h(1.0).fill(p.rule),
             ChatBlockKind::Table => table(self.s, self.row, index, self.width, p),
             ChatBlockKind::Image => self.image(block),
+            ChatBlockKind::Widget => self.widget(block),
             ChatBlockKind::Code => col()
                 .w_full()
                 .radius(theme::TILE_RADIUS)
@@ -224,6 +235,23 @@ impl Context<'_> {
             .w_full()
             .pt(block.blank_lines.max(0) as f32 * 9.0)
             .child(element)
+    }
+
+    fn widget_key(&self, block: &ChatBlock) -> chat_widgets::Key {
+        chat_widgets::Key {
+            post: self.row.id.clone(),
+            slot: block.image_slot,
+        }
+    }
+
+    /// A widget shown in the body where the author placed it.
+    fn widget(&self, block: &ChatBlock) -> El {
+        let mut files = self.row.attachments.iter();
+        let Some(attachment) = files.find(|file| file.id == block.attachment) else {
+            return body(block.label.clone(), 14.0, self.p.ink);
+        };
+        let key = self.widget_key(block);
+        widget::inline(self.s, key, &block.label, attachment, self.width, self.p)
     }
 
     /// An attachment image shown in the body where the author placed it.

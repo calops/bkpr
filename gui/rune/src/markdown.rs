@@ -344,6 +344,7 @@ mod block_tests {
             name: format!("{id}.png"),
             description: description.into(),
             previewable,
+            widget: false,
         }
     }
 
@@ -665,6 +666,27 @@ mod block_tests {
         assert_eq!(rendered[3].attachment, "img-2");
         assert_eq!(rendered[3].label, "Fallback description");
         assert_eq!(rendered[3].blank_lines, 1);
+    }
+
+    #[test]
+    fn a_widget_script_gets_a_block_of_its_own() {
+        let script = ChatAttachment {
+            widget: true,
+            ..attachment("card", "Fallback", false)
+        };
+        let attachments = [attachment("img-1", "", true), script];
+        let body =
+            "![](attachment:img-1)\n\nTry ![Pick one](attachment:card) now\n\n![](attachment:card)";
+        let rendered = blocks(body, &attachments, []);
+        let widgets = rendered
+            .iter()
+            .filter(|block| block.kind == ChatBlockKind::Widget)
+            .map(|block| (block.label.as_str(), block.image_slot));
+        assert_eq!(
+            widgets.collect::<Vec<_>>(),
+            [("Pick one", 1), ("Fallback", 2)]
+        );
+        assert!(rendered.iter().any(|block| block.text == styled("now")));
     }
 
     #[test]

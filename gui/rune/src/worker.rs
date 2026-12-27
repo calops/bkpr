@@ -31,11 +31,13 @@ use bkpr_mobile_core::chat_draft::PostRequest;
 use bkpr_mobile_core::chat_images::{
     Cancellation, Key, LoadError, MAX_SOURCE_BYTES, Raster, decode_original, original_size,
 };
+use bkpr_mobile_core::chat_widgets::ScriptRequest;
 use bkpr_mobile_core::platform::{
     AttachmentExport, CLIPBOARD_TIMED_OUT, ClipboardPlatform, ExportTransfer, clipboard_outcome,
     clipboard_unconfirmed,
 };
 use bkpr_mobile_core::push::{Job, PAIRING_POLL, PushPlatform};
+use bkpr_widget_client::Support;
 use rune::{FileHandle, Pixels};
 use std::{
     cell::RefCell,
@@ -402,6 +404,14 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                     let key = blocking(move || identities.load()).await;
                     sink(Event::Key(key.map_err(|error| KeyError::from_load(&error))));
                     report_hosts(&services, &sink).await;
+                });
+            }
+            Command::FindWidgetPrograms => {
+                let cache = services.cache.join("widget-gpu");
+                tokio::task::spawn_local(async move {
+                    let support =
+                        blocking(move || Ok(bkpr_widget_client::probe(Some(cache)))).await;
+                    sink(Event::WidgetPrograms(support.unwrap_or(Support::Missing)));
                 });
             }
             Command::CreateKey => {
@@ -909,6 +919,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
         | Command::Upload { at, .. }
         | Command::Post { at, .. }
         | Command::Image { at, .. }
+        | Command::Script { at, .. }
         | Command::Save { at, .. } => Some(at.remote.clone()),
         _ => None,
     };
@@ -1366,6 +1377,19 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 sink(Event::Image(key, attempt, result));
             });
         }
+        Command::Script { at, request } => {
+            tokio::task::spawn_local(async move {
+                let result = tokio::select! {
+                    biased;
+                    () = request.cancel.cancelled() => return,
+                    result = script(&endpoint, &at, &request) => result,
+                };
+                sink(Event::Script(
+                    request.run,
+                    result.map_err(|error| fault(&error)),
+                ));
+            });
+        }
         Command::Save {
             request,
             at,
@@ -1637,6 +1661,25 @@ fn copy_bounded(
     }
 }
 
+/// Read a widget's script under the current channel access, if it is still the posted file.
+/// Nothing is read for a host that can't run it any more.
+async fn script(endpoint: &Endpoint, at: &ChannelRef, request: &ScriptRequest) -> Result<String> {
+    let (programs, posted) = (request.programs.clone(), &request.posted);
+    blocking(move || programs.check()).await?;
+    let read = read_attachment(
+        &endpoint.config,
+        &endpoint.pin,
+        &endpoint.identity,
+        &at.session,
+        &at.channel,
+        posted.id.clone(),
+        DEADLINE,
+        bkpr_widget_client::MAX_SOURCE_BYTES.into(),
+    )
+    .await?;
+    bkpr_widget_client::source(posted, &read.found, read.bytes)
+}
+
 /// Read one attachment image and decode it off the transport thread.
 async fn image(
     endpoint: &Endpoint,
@@ -1857,6 +1900,7 @@ fn not_connected(command: Command, sink: &Sink) {
             attempt,
             Err(LoadError::transient(fault.message)),
         )),
+        Command::Script { request, .. } => sink(Event::Script(request.run, Err(fault))),
         Command::Save { request, .. } => sink(Event::Saved(request, Err(fault))),
         Command::Decide { .. } => sink(Event::Decided(Err(fault.message))),
         _ => {}

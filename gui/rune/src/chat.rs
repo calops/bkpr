@@ -15,9 +15,12 @@ use bkpr_mobile_core::chat_history::{LiveChange, Post, PostAttachment};
 use bkpr_mobile_core::chat_images::{
     Cancellation, ImageState, Key, LoadError, StartRequest, Store, source_limit_status,
 };
+use bkpr_mobile_core::chat_markdown::ChatBlockKind;
 use bkpr_mobile_core::chat_reader::{
     self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, WatchState,
 };
+use bkpr_mobile_core::chat_widgets::{self, Widgets};
+use bkpr_widget_client::Support;
 use rune::{FileHandle, Pixels, TextEdit};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
@@ -45,6 +48,91 @@ pub struct Position {
     pub offset: f32,
     /// At the latest post, and staying there as posts arrive.
     pub follows: bool,
+}
+
+/// A widget to bring into view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arriving {
+    /// The widget.
+    pub key: chat_widgets::Key,
+    /// Height of its card's header as laid out, once it drew.
+    pub header: Option<f32>,
+    /// The height that header goes to: it can still be shrinking since Run.
+    pub settled: Option<f32>,
+    /// The scroll that began with the opening of its card.
+    pub fit: Option<Fit>,
+}
+
+impl Arriving {
+    fn new(key: chat_widgets::Key) -> Self {
+        Self {
+            key,
+            header: None,
+            settled: None,
+            fit: None,
+        }
+    }
+}
+
+/// One scroll of a fixed distance that goes along with a card's height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    /// Points to scroll in all.
+    pub distance: f32,
+    /// How much of it is done, from 0 to 1.
+    pub progress: f32,
+    /// Heights of the card's body where it begins and ends.
+    pub heights: [f32; 2],
+    /// Where the top of the card was on screen as it began.
+    pub top: f32,
+    /// Where the last scroll put it.
+    pub card: f32,
+}
+
+impl Fit {
+    /// Scroll `distance` points, with the top of the card at `card` on screen, while the body goes
+    /// from the first of `heights` to the second.
+    pub fn new(distance: f32, heights: [f32; 2], card: f32) -> Self {
+        Self {
+            distance,
+            progress: 0.0,
+            heights,
+            top: card,
+            card,
+        }
+    }
+
+    /// The body's opening is `progress` done, the top of the card at `card`, and the transcript at
+    /// `offset` of `end`. Returns where to put it, which `end` can hold back for a while.
+    pub fn go(&mut self, progress: f32, card: f32, [offset, end]: [f32; 2]) -> f32 {
+        let missing = card - (self.top - self.distance * progress);
+        let put = (offset + missing).min(end).max(0.0);
+        self.progress = progress;
+        self.card = card - (put - offset);
+        put
+    }
+
+    /// The body now goes to another size, for which `needed` points are missing from where the
+    /// card is. Go on from there, never back and never further than planned, which includes what
+    /// the end held back so far.
+    pub fn resized(
+        &self,
+        needed: f32,
+        heights: [f32; 2],
+        card: f32,
+        [offset, end]: [f32; 2],
+    ) -> Self {
+        // Only the end of the transcript takes back what was scrolled.
+        let from = if offset >= end - 0.5 { card } else { self.card };
+        let needed = needed - (card - from);
+        let left = from - (self.top - self.distance);
+        let distance = if self.distance < 0.0 {
+            needed.clamp(left.min(0.0), 0.0)
+        } else {
+            needed.clamp(0.0, left.max(0.0))
+        };
+        Self::new(distance, heights, from)
+    }
 }
 
 impl Default for Position {
@@ -203,6 +291,14 @@ pub struct Chat {
     pub card: Option<Card>,
     /// The image viewer.
     pub viewer: Option<Viewer>,
+    /// The widgets the reader started. The app runs exactly these.
+    pub widgets: Widgets,
+    /// The widget the reader just ran, to be brought into view as its card opens. The app forgets
+    /// it as soon as the reader does anything else.
+    pub arriving: Option<Arriving>,
+    /// The chat was at its end when a widget was run or stopped there, and hasn't left it since:
+    /// it doesn't follow later posts, but there is nothing to jump to either.
+    pub rests_at_end: bool,
     /// A notice for the app toast.
     pub toast: Option<String>,
     /// Draft text and selection the editor must take over.
@@ -246,6 +342,9 @@ impl Chat {
             expanded: BTreeSet::new(),
             card: None,
             viewer: None,
+            widgets: Widgets::default(),
+            arriving: None,
+            rests_at_end: false,
             toast: None,
             restore: None,
             selection: Selection::default(),
@@ -271,6 +370,11 @@ impl Chat {
     /// Shown posts, oldest first.
     pub fn rows(&self) -> impl Iterator<Item = &Row> {
         self.reader.history.pages.iter().flat_map(|page| &page.rows)
+    }
+
+    /// Whether the widget at `key` is still to come into view.
+    pub fn awaits(&self, key: &chat_widgets::Key) -> bool {
+        (self.arriving.as_ref()).is_some_and(|arriving| arriving.key == *key)
     }
 
     /// The selected channel's name, or empty.
@@ -502,6 +606,7 @@ impl Chat {
         self.history_request = 0;
         self.catalog_generation = 0;
         self.close_card();
+        self.widgets.clear();
     }
 
     fn saved_scroll(&self) -> Scroll {
@@ -727,6 +832,7 @@ impl Chat {
         }
         let present: HashSet<String> = self.rows().map(|row| row.id.clone()).collect();
         let (preview, viewer) = self.reader.images.retain_posts(&present);
+        self.widgets.retain_posts(&present);
         let gone = (self.card.as_ref()).is_some_and(|card| !present.contains(&card.post));
         // Scrolling a post out of the window is no reason to give up the file it is saving.
         if (preview || gone) && !self.saving() {
@@ -1209,6 +1315,36 @@ impl Chat {
         self.load_images(requests)
     }
 
+    /// Run the widget at `key`, for the reader's own press of Run.
+    pub fn run_widget(&mut self, key: chat_widgets::Key, support: &Support) -> Vec<Command> {
+        if !self.live() {
+            return Vec::new();
+        }
+        let Some(at) = self.channel_ref() else {
+            return Vec::new();
+        };
+        let posted = self.rows().find(|row| row.id == key.post).and_then(|row| {
+            let block = row.body.iter().find(|block| {
+                block.kind == ChatBlockKind::Widget && block.image_slot == key.slot
+            })?;
+            let mut files = row.attachments.iter();
+            Some(
+                files
+                    .find(|file| file.id == block.attachment)?
+                    .posted
+                    .clone(),
+            )
+        });
+        let request = posted.and_then(|posted| self.widgets.start(key.clone(), &posted, support));
+        self.arriving = request.is_some().then(|| Arriving::new(key));
+        (request.into_iter())
+            .map(|request| Command::Script {
+                at: at.clone(),
+                request,
+            })
+            .collect()
+    }
+
     fn saving(&self) -> bool {
         self.card
             .as_ref()
@@ -1490,6 +1626,17 @@ impl Chat {
                 let (_, next) = self.reader.images.finish(&key, attempt, result);
                 self.load_images(next)
             }
+            Event::Script(run, result) => {
+                // The script of a widget that ended meanwhile says nothing about this chat.
+                if self.widgets.has(run) {
+                    if let Err(fault) = &result {
+                        self.retires(fault);
+                    }
+                    let script = result.map_err(|fault| fault.message);
+                    self.widgets.loaded(run, script);
+                }
+                Vec::new()
+            }
             Event::AttachmentPicked { request, file } => self.picked(request, file),
             Event::Saved(request, result) => {
                 // An export accepted before its card went still finishes, but reports to no card.
@@ -1556,6 +1703,7 @@ impl Chat {
         self.pick = None;
         self.reading = None;
         self.close_card();
+        self.widgets.clear();
         self.viewer = None;
         self.expanded.clear();
         self.dismiss();

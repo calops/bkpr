@@ -74,6 +74,19 @@ struct Args {
     /// report and the end of its agent, instead. Asks for both as --lifecycle does.
     #[arg(long, requires = "drive", conflicts_with = "lifecycle")]
     usage: bool,
+    /// With --drive: run, hide and end the widget of the session's only post, instead. --post is
+    /// the text that pushes it out of view. Asks for a look at each step as --lifecycle does.
+    #[arg(long, requires = "drive", conflicts_with_all = ["lifecycle", "usage"])]
+    widgets: bool,
+    /// With --drive: only run that widget and capture it, instead.
+    #[arg(long, requires = "drive", conflicts_with_all = ["lifecycle", "usage", "widgets"])]
+    widget_still: bool,
+    /// With --drive: width of the screen in points.
+    #[arg(long, requires = "drive", default_value_t = app::PHONE.0)]
+    drive_width: f32,
+    /// With --drive: pixels per point.
+    #[arg(long, requires = "drive", default_value_t = 2.0)]
+    drive_scale: f32,
     /// Glass appearance preference file (created on first change); not stored without it.
     #[arg(long)]
     appearance: Option<PathBuf>,
@@ -152,6 +165,9 @@ fn main() -> Result<()> {
         post: args.post,
         lifecycle: args.lifecycle,
         usage: args.usage,
+        widgets: args.widgets,
+        still: args.widget_still,
+        screen: ((args.drive_width, app::PHONE.1), args.drive_scale),
     };
     let receipt = drive::drive(app, script)?;
     std::fs::write(

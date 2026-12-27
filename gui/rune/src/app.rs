@@ -19,9 +19,12 @@ use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::pane::PaneLines;
 use crate::views::usage::UsageCard;
+use crate::widgets::{Room, Widgets};
 use crate::worker::{PushService, Services, Sink, Worker, endpoint};
 use crate::{demo, fonts, motion, views};
+use bkpr_mobile_core::chat_widgets::Sight;
 use rune::{App, AppSpec, Cx, El, Key, KeyEvent, ScrollPos, ScrollSource, TextEdit, Tx, col};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,12 +76,20 @@ pub struct AppState {
     pub chat_footer: f32,
     /// Height of the chat transcript's viewport as laid out.
     pub chat_viewport: f32,
+    /// Largest scroll offset of the chat transcript as laid out.
+    pub(crate) chat_end: f32,
+    /// Top and bottom of the chat between its header and footer, in window points as presented.
+    pub(crate) chat_band: Cell<[f32; 2]>,
+    /// The system's text size as presented, 1 by default. Only the card of a widget follows it.
+    pub(crate) type_scale: Cell<f32>,
     /// Whether the chat's posts, as laid out, are taller than its transcript shows at once.
     pub chat_overflows: bool,
     /// The jump circle as painted until the posts that change it are in place.
     pub jump_hold: JumpHold,
     /// Horizontal scroll state of the tables in the active transcript.
     pub(crate) tables: Tables,
+    /// The processes and pictures of the widgets the chat has running.
+    pub(crate) widgets: Widgets,
     /// Zoom and pan of the chat image viewer.
     pub viewer: ViewerPose,
     /// How far the pages without a visit are scrolled, in points.
@@ -132,9 +143,13 @@ impl AppState {
             channels_open: false,
             chat_footer: COMPOSER_HEIGHT,
             chat_viewport: 0.0,
+            chat_end: 0.0,
+            chat_band: Cell::new([0.0; 2]),
+            type_scale: Cell::new(1.0),
             chat_overflows: false,
             jump_hold: JumpHold::default(),
             tables: Tables::default(),
+            widgets: Widgets::default(),
             viewer: ViewerPose::default(),
             page_scroll: HashMap::new(),
             shown_page: Page::Home,
@@ -153,10 +168,12 @@ impl AppState {
         }
     }
 
-    /// A state that immediately reads the device identity and saved remotes.
+    /// A state that immediately reads the device identity and saved remotes, and looks whether
+    /// widgets can run.
     pub fn started(model: Model, backend: Backend) -> Self {
         let mut state = Self::new(model, backend);
         state.model.load_setup();
+        state.model.find_widget_programs();
         state.flush();
         state
     }
@@ -246,6 +263,7 @@ impl AppState {
             _ => None,
         };
         self.handle(event);
+        self.stay(tx);
         if let Some(first) = older
             && let Some(chat) = &self.model.chat
             && chat.scroll.is_none()
@@ -312,6 +330,10 @@ impl AppState {
             self.lines.settle(line, fate);
         }
         self.follow_usage();
+        self.follow_widgets();
+        if !views::chat::widget::uncovered(self) {
+            self.touched();
+        }
         self.settle_gesture();
         self.settle_shown();
         if !self.model.foreground {
@@ -338,6 +360,69 @@ impl AppState {
         }
         self.viewer
             .show(chat.viewer.as_ref().map(|viewer| &viewer.key));
+    }
+
+    /// Run the widgets the chat has, and end every other.
+    fn follow_widgets(&mut self) {
+        match &mut self.model.chat {
+            Some(chat) => {
+                (self.widgets).follow(&mut chat.widgets, &self.model.widget_support);
+                let shows = |post: &str| chat.rows().any(|row| row.id == post);
+                (self.widgets).keep_last(chat.watching(), shows);
+            }
+            None => self.widgets.clear(),
+        }
+        self.present_widgets();
+    }
+
+    /// Let exactly the widgets in sight draw.
+    pub(crate) fn present_widgets(&self) {
+        let Some(chat) = &self.model.chat else {
+            return;
+        };
+        let sight = if !self.model.foreground || self.model.page != Page::Chat {
+            Sight::None
+        } else {
+            match self.back_layer() {
+                Some(BackLayer::Widget) => Sight::Maximized,
+                Some(BackLayer::Page | BackLayer::ChannelMenu) => Sight::Transcript,
+                _ => Sight::None,
+            }
+        };
+        self.widgets.present(&chat.widgets, sight);
+    }
+
+    /// Show what the widgets have new.
+    pub(crate) fn widgets_ready(&mut self, tx: &mut Tx) {
+        let news = (self.model.chat.as_mut())
+            .map(|chat| self.widgets.ready(&mut chat.widgets))
+            .unwrap_or_default();
+        if !news.changed {
+            tx.live_only();
+            return;
+        }
+        if news.moves {
+            // As when the reader opens or closes it.
+            tx.animated();
+            self.stay(tx);
+        }
+        self.settle();
+    }
+
+    /// What the chat shows next must not take a reader along who doesn't follow its end. Rune does
+    /// so again once a card that closed or lost a line there left the view short.
+    fn stay(&self, tx: &mut Tx) {
+        let chat = self.model.chat.as_ref();
+        if chat.is_some_and(|chat| !chat.position.follows) {
+            tx.release_stick_bottom(views::chat::TRANSCRIPT);
+        }
+    }
+
+    /// The reader did something in the chat: a widget that starts no longer moves it.
+    pub(crate) fn touched(&mut self) {
+        if let Some(chat) = &mut self.model.chat {
+            chat.arriving = None;
+        }
     }
 
     /// Keep the painted quota details on the tile of their exact accounts, open or closing.
@@ -372,6 +457,7 @@ impl AppState {
 
     /// The user changed the text of the chat composer.
     pub fn draft_edited(&mut self) {
+        self.touched();
         let selection = editor_selection(&self.composer);
         if let Some(chat) = &mut self.model.chat {
             chat.edit(self.composer.text.clone(), selection);
@@ -415,6 +501,8 @@ impl AppState {
             toast: self.model.toast().map(|(occurrence, _)| occurrence),
             prompt: self.model.prompt_id(),
             viewer: (self.model.chat.as_ref()).is_some_and(|chat| chat.viewer.is_some()),
+            widget: (self.model.chat.as_ref())
+                .is_some_and(|chat| chat.widgets.maximized().is_some()),
             closing_usage: self.usage_card.closing_tile(),
         }
     }
@@ -429,6 +517,7 @@ struct Presence {
     toast: Option<Occurrence>,
     prompt: Option<PromptId>,
     viewer: bool,
+    widget: bool,
     closing_usage: Option<usize>,
 }
 
@@ -482,6 +571,7 @@ fn on_key(state: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Return and Space from before a dialog or form showed what it asks press nothing in it.
 fn on_key_capture(state: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
+    state.touched();
     state.precedes_decision(key, tx.text_focused(), tx.input_time())
 }
 
@@ -582,6 +672,7 @@ pub fn live_app(
 ) -> anyhow::Result<App<AppState>> {
     let app = hooked();
     let handle = app.handle();
+    let widgets = handle.clone();
     let sink: Sink = Arc::new(move |event| {
         handle.update(move |state: &mut AppState, tx| state.receive(event, tx))
     });
@@ -615,7 +706,13 @@ pub fn live_app(
         }
     }
     let worker = Worker::spawn(services, sink)?;
-    Ok(app.init(move || AppState::started(model, Backend::Live(worker))))
+    Ok(app.init(move || {
+        let mut state = AppState::started(model, Backend::Live(worker));
+        (state.widgets).wake_with(move || {
+            widgets.update(|state: &mut AppState, tx| state.widgets_ready(tx));
+        });
+        state
+    }))
 }
 
 /// What a page's scroll position belongs to.
@@ -654,6 +751,9 @@ fn page_paper(page: Page, p: &Palette) -> rune::Color {
     }
 }
 
+/// Text sizes that a widget's card follows; Android offers up to 2.
+const TYPE_SCALES: (f32, f32) = (0.8, 2.0);
+
 /// The root view: the presented page, safe-area insets, modals and the toast.
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.press_on_return();
@@ -662,6 +762,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let bottom = bottom.max(cx.keyboard_inset());
     s.gesture.present(cx.is_reduced_motion());
     s.jump_hold.present();
+    s.type_scale
+        .set(cx.system_text_scale().clamp(TYPE_SCALES.0, TYPE_SCALES.1));
     let insets = views::Insets::new([top, right, bottom, left], cx.window_size());
     // Each page is a card over the one it came from: a deeper page grows in
     // over its parent, and Back recedes it to reveal the parent underneath. Deeper pages paint
@@ -669,6 +771,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let back = s.navigated_back;
     let paper = page_paper(s.model.page, &p);
     let scale = cx.env().scale;
+    let room = Room {
+        scale,
+        column: views::chat::widget::inside(insets.width - 2.0 * views::chat::post::GUTTER),
+        screen: views::chat::widget::screen(insets),
+    };
+    s.widgets.frame(room, &p);
     let page = |page: Page| {
         view_page(s, page, &p, insets, scale)
             .key(format!("page-{page:?}"))
@@ -747,6 +855,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root
             .children(modal.scrim)
             .child(s.takes_back(modal.surface));
+    }
+    if s.model.page == Page::Chat
+        && let Some(widget) = views::chat::widget::maximized(s, &p, insets)
+    {
+        root = root.child(s.takes_back(widget));
     }
     if let Some(viewer) = views::chat::viewer::view(s, &p, insets) {
         root = root.child(s.takes_back(viewer));

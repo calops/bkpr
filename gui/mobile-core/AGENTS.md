@@ -8,7 +8,7 @@ Policy and presentation rules of the mobile app that do not depend on its UI too
 | --- | --- | --- |
 | `chat_markdown`, `links`, `usage` | none | Markdown to blocks, external link validation, usage rows |
 | `terminal_images` | none | Which Kitty image generations to keep, scene validation, draw order |
-| `chat_draft`, `chat_history`, `chat_images`, `chat_reader` | `history` | Drafts and uploads, message windows, image loading, notification targets |
+| `chat_draft`, `chat_history`, `chat_images`, `chat_reader`, `chat_widgets` | `history` | Drafts and uploads, message windows, image loading, notification targets, which widgets run |
 | `appearance` | `storage` | The stored glass preference |
 | `platform` | `platform` | Clipboard and export contracts of the host platform, and their wording |
 | `push` | `push` | UnifiedPush pairing, revocation and tap verification |
@@ -22,6 +22,7 @@ The default modules must not need a file system, Tokio or the transport.
 - `ExportTransfer` reports its end unless the platform took the file over with `hand_off`.
 - `terminal_images::Textures::validate` runs before a scene is applied, so a refused scene leaves the shown one intact.
 - `Store::finish` only bounds its own store. The app keeps the stores of several chats, so it calls `chat_images::make_room` over all of them first.
+- `chat_widgets` starts nothing by itself: only the reader's press of Run does, and only with `Support::Ready`. It has no process or thread. Whatever drops a run cancels the read of its script.
 - Drafts are never resubmitted after an uncertain delivery.
 
 ## Checks

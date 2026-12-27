@@ -223,6 +223,7 @@ dependencies = [
  "bkpr-file-icons",
  "bkpr-foreground-transport",
  "bkpr-protocol",
+ "bkpr-widget-client",
  "chrono",
  "pulldown-cmark",
  "serde",
@@ -247,6 +248,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "bkpr-widget-client"
+version = "0.24.1"
+dependencies = [
+ "anyhow",
+ "bkpr-protocol",
+ "futures",
+ "libc",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2399,6 +2412,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

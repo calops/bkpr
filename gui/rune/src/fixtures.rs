@@ -5,12 +5,14 @@
 
 use crate::hosts::HostEntry;
 use bkpr_foreground_transport::{
-    AttachmentId, ChannelEntry, ChannelId, HostProfile, MessageAttachment, MessageEntry,
-    MessagePresentation, PaneCatalog, PaneEntry, PaneRepository, PostIntent, SessionEntry,
-    SessionInfo, Size, WorkspaceEntry,
+    AttachmentDescriptor, AttachmentId, ChannelEntry, ChannelId, HostProfile, MessageAttachment,
+    MessageEntry, MessagePresentation, PaneCatalog, PaneEntry, PaneRepository, PostIntent,
+    SessionEntry, SessionInfo, Size, WorkspaceEntry,
 };
 use bkpr_protocol::HarnessKind;
-use bkpr_protocol::channels::{ChannelAttachmentSpan, MessageId};
+use bkpr_protocol::channels::{
+    AttachmentFile, AttachmentMediaType, ChannelAttachmentSpan, MessageId,
+};
 use bkpr_protocol::usage::{
     AccountUsage, UsageAccount, UsageDetail, UsageGroupKind, UsageObservation, UsageProvider,
     UsageReport, UsageReportRef, UsageSource, UsageSummary, UsageUnit, UsageView, UsageWindow,
@@ -236,6 +238,24 @@ fn message(sequence: u64, author: &str, text: &str, intent: PostIntent) -> Messa
     }
 }
 
+/// A posted file of the fixture session.
+pub fn attachment(id: &str, name: &str, mime: &str, byte_len: u32) -> MessageAttachment {
+    MessageAttachment::from(AttachmentDescriptor {
+        id: AttachmentId(id.into()),
+        media_type: AttachmentMediaType::File,
+        alt_text: None,
+        byte_len,
+        file: Some(AttachmentFile {
+            session_id: sessions()[0].session_id.clone(),
+            host_path: Default::default(),
+            display_name: name.into(),
+            mime_type: mime.into(),
+            sha256: "0".repeat(64),
+            download_only: false,
+        }),
+    })
+}
+
 /// Fixture attachment ID of the inline screenshot.
 pub const SCREENSHOT: &str = "attachment-screenshot";
 
@@ -250,23 +270,10 @@ pub fn messages() -> Vec<MessageEntry> {
     );
     let marker = report.text.rfind("[Image 1]").expect("marker") as u32;
     report.attachments = vec![
-        MessageAttachment {
-            id: AttachmentId(SCREENSHOT.into()),
-            name: "home.png".into(),
-            description: Some("Home screen in dark mode".into()),
-            mime_type: "image/png".into(),
-            byte_len: 182_344,
-            previewable: true,
-        },
-        MessageAttachment {
-            id: AttachmentId("attachment-log".into()),
-            name: "frame-times.csv".into(),
-            description: None,
-            mime_type: "text/csv".into(),
-            byte_len: 8_412,
-            previewable: false,
-        },
+        attachment(SCREENSHOT, "home.png", "image/png", 182_344),
+        attachment("attachment-log", "frame-times.csv", "text/csv", 8_412),
     ];
+    report.attachments[0].description = Some("Home screen in dark mode".into());
     report.attachment_spans = vec![ChannelAttachmentSpan {
         start: marker,
         end: marker + "[Image 1]".len() as u32,

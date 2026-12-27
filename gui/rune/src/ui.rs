@@ -300,9 +300,59 @@ pub fn pill<M>(
     p: &Palette,
     action: impl IntoPressHandler<M>,
 ) -> El {
-    let ink = if primary { p.primary() } else { p.secondary };
-    let leading = glyph.map(|glyph| icon(glyph, 15.0).color(ink));
-    pill_with(key, leading, caption, primary, enabled, p, action)
+    let look = PillLook::flat(primary, p);
+    let leading = glyph.map(|glyph| icon(glyph, 15.0).color(look.ink));
+    pill_with(key, leading, caption, look, enabled, p, action)
+}
+
+/// A primary [`pill`] with a rim, to stay distinct on a tinted card. It grows with `type_scale`,
+/// the system's text size, and never gets a smaller target.
+pub fn raised_pill<M>(
+    key: &str,
+    glyph: &'static Icon,
+    caption: &str,
+    enabled: bool,
+    type_scale: f32,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let look = PillLook {
+        type_scale,
+        rim: Some(p.primary().alpha(if p.dark { 0.34 } else { 0.24 })),
+        ..PillLook::flat(true, p)
+    };
+    let leading = icon(glyph, 15.0 * type_scale).color(look.ink);
+    pill_with(key, Some(leading), caption, look, enabled, p, action)
+}
+
+/// A button that is only a glyph, beside or in place of a [`raised_pill`] on a tinted card: a
+/// disc as high as a pill's face in a target as high as a pill's. `label` names it.
+pub fn raised_disc<M>(
+    key: &str,
+    glyph: &'static Icon,
+    label: &str,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let face = row()
+        .size(PILL_FACE, PILL_FACE)
+        .radius(PILL_FACE / 2.0)
+        .center()
+        .fill(p.ink.alpha(0.14))
+        .child(icon(glyph, 18.0).color(p.ink));
+    action_surface(
+        row()
+            .size(PILL_HEIGHT, PILL_HEIGHT)
+            .shrink_by(0.0)
+            .radius(PILL_HEIGHT / 2.0)
+            .center()
+            .child(face),
+        key,
+        label,
+        true,
+        p,
+        action,
+    )
 }
 
 /// A [`pill`] led by a full-colour picture, such as another app's icon.
@@ -319,40 +369,68 @@ pub fn picture_pill<M>(
             .size(22.0, 22.0)
             .pixels_fit(picture, SurfaceFit::Fit)
     });
-    pill_with(key, leading, caption, false, enabled, p, action)
+    pill_with(
+        key,
+        leading,
+        caption,
+        PillLook::flat(false, p),
+        enabled,
+        p,
+        action,
+    )
+}
+
+/// How a pill's face looks.
+struct PillLook {
+    ink: Color,
+    fill: Color,
+    rim: Option<Color>,
+    /// Size of its text, over the usual.
+    type_scale: f32,
+}
+
+impl PillLook {
+    fn flat(primary: bool, p: &Palette) -> Self {
+        Self {
+            ink: if primary { p.primary() } else { p.secondary },
+            fill: pill_tint(primary, p),
+            rim: None,
+            type_scale: 1.0,
+        }
+    }
 }
 
 fn pill_with<M>(
     key: &str,
     leading: Option<El>,
     caption: &str,
-    primary: bool,
+    look: PillLook,
     enabled: bool,
     p: &Palette,
     action: impl IntoPressHandler<M>,
 ) -> El {
-    let ink = if primary { p.primary() } else { p.secondary };
-    let face = row()
-        .h(38.0)
+    let target = pill_height(look.type_scale);
+    let height = target - (PILL_HEIGHT - PILL_FACE);
+    let mut face = row()
+        .h(height)
         .px(10.0)
         .gap(6.0)
         .center()
         .grow(1.0)
-        .radius(19.0)
-        .fill(pill_tint(primary, p))
+        .radius(height / 2.0)
+        .fill(look.fill)
         .children(leading)
         .child(
             text(caption.to_owned())
-                .font(sans(14.0, 600.0))
-                .color(ink)
+                .font(sans(14.0 * look.type_scale, 600.0))
+                .color(look.ink)
                 .truncate(),
         );
+    if let Some(rim) = look.rim {
+        face = face.border(1.0, rim);
+    }
     action_surface(
-        row()
-            .h(PILL_HEIGHT)
-            .radius(PILL_HEIGHT / 2.0)
-            .center_y()
-            .child(face),
+        row().h(target).radius(target / 2.0).center_y().child(face),
         key,
         caption,
         enabled,
@@ -363,6 +441,13 @@ fn pill_with<M>(
 
 /// Height of a [`pill`]'s target.
 pub const PILL_HEIGHT: f32 = 44.0;
+/// Height of its visible face.
+const PILL_FACE: f32 = 38.0;
+
+/// Height of the target of a [`raised_pill`] whose text is `type_scale` times the usual size.
+pub fn pill_height(type_scale: f32) -> f32 {
+    PILL_FACE * type_scale.max(1.0) + PILL_HEIGHT - PILL_FACE
+}
 
 /// An icon-only pill: a 28-point disc in a 36-point target.
 pub fn icon_pill<M>(
@@ -395,6 +480,23 @@ fn pill_tint(primary: bool, p: &Palette) -> Color {
     } else {
         p.pill_tint
     }
+}
+
+/// A 40-point tile holding the mark of what a card is about: in the accent ink, or muted and
+/// without a face while there is nothing to do with it.
+pub fn glyph_tile(glyph: &'static Icon, lit: bool, p: &Palette) -> El {
+    let (ink, fill) = if lit {
+        (p.primary(), pill_tint(true, p))
+    } else {
+        (p.muted, Color::TRANSPARENT)
+    };
+    row()
+        .size(40.0, 40.0)
+        .shrink_by(0.0)
+        .radius(6.0)
+        .center()
+        .fill(fill)
+        .child(icon(glyph, 22.0).color(ink))
 }
 
 /// A raised card.

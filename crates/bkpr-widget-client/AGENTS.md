@@ -14,8 +14,8 @@ The client keeps everything about its own surface: offering Run, asking `probe` 
 
 The sandbox is in the widget programs, not here. Limits on replies must allow at least what `experiments/psychoscript-widget/src/wire.rs` does; the tests compare them. A client may offer Run only where those programs have a sandbox, which today is Linux.
 
-The `testing` feature is for the tests of clients. It gives them widgets without a process and starts nothing. Tests that start a program belong here, not in a client.
+The `testing` feature is for the tests of clients. It gives them widgets without a process and starts nothing. Tests that start a program belong here, not in a client. The exception is `matched_frames` in each client, which is ignored by default: only there the client's own area, `Encoder` and pointer mapping meet the real host. `matched.rs` has the widget, the presses and the expected result for both.
 
 ## Verification
 
-`cargo test -p bkpr-widget-client -j 8`, the `inline_widget` tests of `bkpr-client`, and `cargo clippy --all-targets -j 8 -- -D warnings` for both. The tests use shell scripts as widget programs. For changes to requests or replies, also draw a real widget in the TUI.
+`cargo test -p bkpr-widget-client -j 8`, the `inline_widget` tests of `bkpr-client`, and `cargo clippy --all-targets -j 8 -- -D warnings` for both. The tests use shell scripts as widget programs. For changes to requests or replies, also draw a real widget in the TUI. For changes to an area, an `Encoder` or the pointer mapping, run both `matched_frames` tests (`--ignored`, with `BKPR_WIDGET_HOST` naming a host and `BKPR_MATCHED_FRAMES` a new directory) and compare the saved files with `cmp`.

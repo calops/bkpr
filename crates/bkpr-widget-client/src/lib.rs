@@ -6,6 +6,8 @@
 //! placing the picture stay with the client.
 
 mod area;
+#[cfg(feature = "testing")]
+pub mod matched;
 mod posted;
 mod process;
 mod programs;

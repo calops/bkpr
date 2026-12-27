@@ -4,6 +4,8 @@ use crate::chat_markdown::{
     AttachmentCaption, ChatAttachment, ChatBlock, InlineText, chat_markdown_with_attachments,
 };
 use bkpr_foreground_transport::{ChannelEntry, HistoryBound, MessageEntry, PostIntent};
+use bkpr_protocol::channels::AttachmentDescriptor;
+use bkpr_widget_client::is_widget;
 use std::collections::VecDeque;
 
 /// Pages a window holds before it drops the far end.
@@ -29,6 +31,8 @@ pub struct PostAttachment {
     pub glyph: String,
     /// Whether a thumbnail and preview exist.
     pub previewable: bool,
+    /// The posted descriptor, for a widget to be compared with.
+    pub posted: AttachmentDescriptor,
     /// Link key of the attachment's caption in the body, or empty without one.
     pub inline_action: String,
 }
@@ -91,6 +95,7 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                     size: attachment_size(attachment.byte_len),
                     previewable: attachment.previewable,
                     byte_len: attachment.byte_len,
+                    posted: attachment.posted,
                 }
             })
             .collect();
@@ -101,6 +106,7 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                 name: attachment.name.clone(),
                 description: attachment.description.clone(),
                 previewable: attachment.previewable,
+                widget: is_widget(&attachment.posted),
             })
             .collect();
         let body = chat_markdown_with_attachments(
