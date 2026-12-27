@@ -47,6 +47,10 @@
           overlays = [ rust-overlay.overlays.default ];
         };
       toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      # Rune's script engine needs a newer compiler than Bkpr pins.
+      widgetToolchainFor = pkgs: pkgs.rust-bin.stable."1.99.1".minimal.override {
+        extensions = [ "clippy" "rustfmt" ];
+      };
       version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
       src = nixpkgs.lib.fileset.toSource {
         root = ./.;
@@ -59,6 +63,8 @@
           ./vendor/libghostty-rs
           ./vendor/vnc-rs
           ./integration
+          # The client's tests check its limits and colors against the widget host's.
+          ./experiments/psychoscript-widget/src/wire.rs
         ];
       };
     in
@@ -71,9 +77,36 @@
             # Build exactly the checkout's contribution rather than the published copy.
             imageSourcePatch = ./vendor/libghostty-rs/crates/libghostty-vt-sys/native/kitty-image-source.patch;
           };
+          bkpr-widget-host = pkgs.callPackage ./nix/packages/bkpr-widget-host/package.nix {
+            rustPlatform =
+              let
+                toolchain = widgetToolchainFor pkgs;
+              in
+              pkgs.makeRustPlatform {
+                cargo = toolchain;
+                rustc = toolchain;
+              };
+            src = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./experiments/psychoscript-widget/Cargo.toml
+                ./experiments/psychoscript-widget/Cargo.lock
+                ./experiments/psychoscript-widget/build.rs
+                ./experiments/psychoscript-widget/src
+                ./experiments/psychoscript-widget/fixture/ci-card.psychoscript
+                ./experiments/psychoscript-widget/tests
+                # Its tests run the guide's example.
+                ./integration/widgets/guide.md
+                ./LICENSE
+                ./licenses
+              ];
+            };
+          };
           bkpr =
             (pkgs.callPackage ./nix/packages/bkpr/package.nix {
               inherit libghostty-vt;
+              # Only Linux has a sandbox for widgets.
+              bkpr-widget-host = if pkgs.stdenv.hostPlatform.isLinux then bkpr-widget-host else null;
             }).overrideAttrs
               {
                 inherit src version;
@@ -89,6 +122,7 @@
           default = bkpr;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          inherit bkpr-widget-host;
           bkpr-xvnc-host = pkgs.callPackage ./nix/packages/bkpr-xvnc-host/package.nix { };
         }
       );
@@ -125,9 +159,14 @@
             mkdir -p "$out/bin"
             ln -s ${agents.opencode2}/bin/opencode2 "$out/bin/opencode"
           '';
+          # `just build` builds the widget programs with these.
+          widgetEnv = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            BKPR_WIDGET_RUST = "${widgetToolchainFor pkgs}/bin";
+            VULKAN_LOADER = "${pkgs.vulkan-loader}";
+          };
         in
         {
-          default = pkgs.mkShell {
+          default = pkgs.mkShell ({
             name = "bkpr";
             packages = [
               (toolchainFor pkgs)
@@ -151,7 +190,8 @@
               pkgs.glib
               pkgs.xdotool
             ];
-          };
+          }
+          // widgetEnv);
           mobile = pkgs.mkShell ({
             name = "bkpr-mobile-design";
             BKPR_GUI_FONTS = "${pkgs.dejavu_fonts}/share/fonts/truetype";
@@ -186,11 +226,12 @@
             TESSDATA_PREFIX = "${pkgs.tesseract.override { enableLanguages = [ "eng" ]; }}/share/tessdata";
             NIX_LDFLAGS = "-rpath ${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.libx11 pkgs.libxcursor pkgs.libxi pkgs.libxrandr ]}";
           });
-          harnesses = pkgs.mkShell {
+          # `inputsFrom` passes on packages, not variables.
+          harnesses = pkgs.mkShell ({
             name = "bkpr-harnesses";
             inputsFrom = [ self.devShells.${system}.default ];
             packages = harnessPackages ++ [ opencode2 ];
-          };
+          } // widgetEnv);
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           mobile-android = import ./nix/mobile-android.nix {

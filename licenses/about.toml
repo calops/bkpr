@@ -20,6 +20,6 @@ accepted = [
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 
-# Fonts bundled by the Android app's toolkit.
+# Fonts bundled by the Android app's toolkit and inside the widget programs.
 [rune-text-fonts]
 accepted = ["OFL-1.1"]

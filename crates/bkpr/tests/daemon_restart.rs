@@ -509,6 +509,7 @@ fn failed_replacement_start_retains_intent_and_a_retry_resumes_it() -> Result<()
         request: Box::new(Operation::ClientActivate {
             detach_others: false,
             agent_socket: None,
+            widgets: false,
         }),
     };
     for operation in [stale, register_operation(&session)] {

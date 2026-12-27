@@ -1,0 +1,83 @@
+// A recipe that scales: change servings or units, tick off ingredients, run the timers.
+const ui = require("@rune/ui");
+const c = (hex) => ui.hex(hex);
+
+// For 4 people. Cups weigh differently for each ingredient.
+const ITEMS = [
+  { name: "Flour", g: 200, cup: 125 }, { name: "Milk", ml: 300, cup: 240 }, { name: "Eggs", count: 2 },
+  { name: "Sugar", g: 25, spoon: 12.5 }, { name: "Baking powder", g: 12, spoon: 12 }, { name: "Butter, melted", g: 40, spoon: 14 },
+];
+const STEPS = [
+  { text: "Whisk the dry ingredients. Mix in the milk, eggs and butter until just combined." },
+  { text: "Let the batter rest, so the pancakes turn out fluffy.", seconds: 600 },
+  { text: "Pour small rounds into a buttered pan on medium heat. Flip when bubbles stay open.", seconds: 120 },
+];
+let servings = 4, metric = true, have = new Set(), step = 0, left = null, end = 0, timer = null;
+
+function fraction(value) {
+  const quarters = Math.max(1, Math.round(value * 4)), whole = Math.floor(quarters / 4);
+  return [whole || "", ["", "¼", "½", "¾"][quarters % 4]].filter(Boolean).join(" ");
+}
+function amount(item) {
+  const scale = servings / 4;
+  if (item.count) return fraction(item.count * scale);
+  const value = (item.g || item.ml) * scale;
+  if (metric) return `${value < 20 ? Math.round(value) : Math.round(value / 5) * 5} ${item.g ? "g" : "ml"}`;
+  if (item.cup) { const cups = value / item.cup; return `${fraction(cups)} ${cups > 1.12 ? "cups" : "cup"}`; }
+  return `${fraction(value / item.spoon)} tbsp`;
+}
+const clock = (s) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+function pause() { if (timer) clearTimeout(timer); timer = null; }
+// Reads the widget's clock instead of counting ticks, which a busy moment may skip.
+function tick() {
+  const ms = Math.max(0, end - performance.now());
+  left = Math.ceil(ms / 1000);
+  timer = ms > 0 ? setTimeout(tick, ms % 1000 || 1000) : null;
+}
+function go(to) { pause(); left = null; step = to; }
+function toggle() {
+  if (timer) return pause();
+  if (!left) left = STEPS[step].seconds;
+  end = performance.now() + left * 1000;
+  tick();
+}
+const button = (key, label, fill, ink, press, props) => ui.row({ key, h: 28, px: 12, radius: 14, center: true, role: "button", label, fill: c(fill), onPress: press, pressScale: 0.96, ...props },
+  [ui.text(label, { size: 13, weight: "medium", color: c(ink) })]);
+
+module.exports = {
+  render() {
+    const now = STEPS[step], total = now.seconds;
+    return ui.col({ w: "full", pad: 16, gap: 12, radius: 14, fill: c("#1c1410") }, [
+      ui.row({ w: "full", align: "center", gap: 8 }, [
+        ui.text("Fluffy pancakes", { size: 18, weight: "semibold", color: c("#fff7ed") }), ui.spacer(),
+        button("less", "−", "#3b2a20", "#fed7aa", () => { servings = Math.max(1, servings - 1); }, { w: 32, px: 0 }),
+        ui.row({ w: 84, center: true }, [ui.text(`${servings} ${servings === 1 ? "person" : "people"}`, { size: 13, tabular: true, color: c("#fff7ed") })]),
+        button("more", "+", "#3b2a20", "#fed7aa", () => { servings = Math.min(24, servings + 1); }, { w: 32, px: 0 }),
+        button("unit", metric ? "Use cups" : "Use grams", "#3b2a20", "#fed7aa", () => { metric = !metric; }),
+      ]),
+      ui.box({ w: "full", cols: 2, gap: 6 }, ITEMS.map((item) => {
+        const done = have.has(item.name);
+        return ui.row({ key: item.name, h: 34, px: 10, gap: 10, radius: 8, align: "center", cursor: "pointer", role: "checkbox", label: item.name, fill: c("#2a1d15"), hover: c("#3b2a20"),
+          onPress() { if (!have.delete(item.name)) have.add(item.name); } }, [
+          ui.row({ w: 18, h: 18, radius: 5, center: true, fill: c(done ? "#fb923c" : "#1c1410"), border: c("#fb923c"), borderWidth: 1.5 }, [done && ui.text("✓", { size: 12, weight: "bold", color: c("#1c1410") })]),
+          ui.text(item.name, { size: 13, color: c(done ? "#a8a29e" : "#fff7ed") }), ui.spacer(),
+          ui.text(amount(item), { size: 13, weight: "semibold", tabular: true, color: c(done ? "#a8a29e" : "#fdba74") }),
+        ]);
+      })),
+      ui.col({ key: "step", w: "full", pad: 14, gap: 10, radius: 10, fill: c("#2a1d15") }, [
+        ui.row({ w: "full", align: "center" }, [
+          ui.text(`Step ${step + 1} of ${STEPS.length}`, { size: 12, weight: "semibold", color: c("#fb923c") }), ui.spacer(),
+          total && ui.text(left === 0 ? "Done!" : clock(left === null ? total : left), { size: 20, weight: "bold", tabular: true, color: c(left === 0 ? "#86efac" : "#fff7ed") }),
+        ]),
+        ui.text(now.text, { size: 14, lineHeight: 20, color: c("#fff7ed") }),
+        total && ui.box({ key: "bar", w: "full", h: 5, radius: 3, clip: 3, fill: c("#1c1410") },
+          [ui.box({ w: (left === null ? 0 : 100 * (1 - left / total)) + "%", h: 5, radius: 3, fill: c("#fb923c") })]),
+        ui.row({ w: "full", gap: 8 }, [
+          total && button("timer", timer ? "Pause" : left ? "Continue" : "Start timer", "#fb923c", "#1c1410", toggle), ui.spacer(),
+          step > 0 && button("back", "Back", "#3b2a20", "#fed7aa", () => go(step - 1)),
+          button("next", step + 1 < STEPS.length ? "Next step" : "Start over", "#3b2a20", "#fed7aa", () => go((step + 1) % STEPS.length)),
+        ]),
+      ]),
+    ]);
+  },
+};

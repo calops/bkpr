@@ -489,6 +489,8 @@ pub(super) enum Effect {
     None,
     Notify(&'static str),
     Submit(JobKind, Job),
+    /// Fill the screen with one running widget.
+    MaximizeWidget(super::inline_widget::Key),
 }
 
 /// An exact channel message to reveal.
@@ -600,6 +602,7 @@ impl Chat {
         Self {
             copy_action: CopyAction::for_endpoint(endpoint),
             downloads: download_paths::directory(),
+            paint: Paint::with_widget(endpoint),
             ..Self::default()
         }
     }
@@ -753,7 +756,9 @@ impl Chat {
     }
 
     /// End the current preview visit without discarding immutable cached results.
+    /// Also ends running widgets.
     pub(super) fn hide_previews(&mut self) {
+        self.widgets().retire_all();
         self.images.start_frame();
         self.images_wanted.clear();
         self.cancel_stale_image_jobs();
@@ -2463,7 +2468,15 @@ impl Chat {
             (
                 B::WheelUp | B::WheelDown,
                 _,
-                Some(Hit::History(_) | Hit::File(_) | Hit::FileAction(..) | Hit::FileReference(_)),
+                Some(
+                    Hit::History(_)
+                    | Hit::File(_)
+                    | Hit::FileAction(..)
+                    | Hit::FileReference(_)
+                    | Hit::Widget(_)
+                    | Hit::WidgetControl { .. }
+                    | Hit::WidgetMaximize { .. },
+                ),
             ) => self.scroll(if button == B::WheelUp { -3 } else { 3 }),
             (B::Left, A::Press, Some(Hit::File(key))) => self.focus_card(key),
             (B::Left, A::Press, Some(Hit::Channel(index))) => {

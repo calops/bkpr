@@ -105,6 +105,10 @@ def collect_crates(reports, supplements, accepted, repositories=()):
                 if found:
                     add(entry["text"].strip("\n") + "\n", crate, entry["id"])
                 extra = supplements.get(crate, {}).get(entry["id"], [])
+                if not extra and not found:
+                    # Crates of one git revision share the license at its root.
+                    origin = (record["source"] or "").partition("#")[0]
+                    extra = supplements.get(origin, {}).get(entry["id"], [])
                 for name in extra:
                     path = (record["root"] / name.removeprefix("crate:")
                             if name.startswith("crate:") else HERE / name)

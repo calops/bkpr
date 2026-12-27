@@ -876,15 +876,17 @@ not terminal input, to communicate with another agent.
 
 ### Agent communication
 
-Managed harnesses use the same Bkpr MCP tools and full usage guide.
-When present, an explicit installation supplies the registration or extension;
-otherwise supported adapters use launch-local configuration. Antigravity
-requires [explicit installation](#durable-native-integrations). Native MCP
-discovery advertises the available tools and the resources `bkpr://agents/usage`,
-`bkpr://control/reference`, and `bkpr://control/skill`. Omp also ships a
-launch-local `bkpr-control` skill (subject to native skill selection), and Pi
-appends the shared usage instructions to the native system prompt, with or
-without installation.
+Managed harnesses use the same Bkpr MCP tools. When present, an explicit
+installation supplies the registration or extension; otherwise supported
+adapters use launch-local configuration. Antigravity requires
+[explicit installation](#durable-native-integrations). Native MCP discovery
+advertises the tools and these on-demand guides:
+
+- `bkpr://control/skill`: the guide index, also shipped as the launch-local
+  `bkpr-control` skill in Omp, subject to native skill selection.
+- `bkpr://agents/usage`: [coordination, wakes and DMs](../integration/shared/guides/coordination.md).
+- `bkpr://agents/attachments`: [attachments and Markdown](../integration/shared/guides/attachments.md).
+- `bkpr://control/reference`: [pane placement and graphical control](../integration/shared/guides/control.md).
 
 Managed launches also tell the agent it is running inside a Bkpr pane and that
 Bkpr owns panes, windows, workspaces, the sidebar and managed peers. User
@@ -897,14 +899,14 @@ native system prompt, and Pi appends the shared text through its native
 system-prompt guide. Native settings that keep the Bkpr MCP from loading (for
 example an explicit Claude `--mcp-config` without `bkpr`) leave managed capture
 active without this preamble. Claude receives compact instructions, including
-wake handling and reply routing, within its 4,096-character limit. Read
-`bkpr://agents/usage` for the full guide and attachment examples. Unmanaged
-launches and inactive installed integrations do not receive the preamble.
+wake handling and reply routing, within its 4,096-character limit. Read only the
+guide relevant to the task. Unmanaged launches and inactive installed
+integrations do not receive the preamble.
 
 Each managed Omp loads the Bkpr tools automatically, even without `bkpr install omp`.
 Its extension starts the tool server inside that launch, registers its catalog
-with Omp, and handles native binding and wakes. In Omp, read the three
-`bkpr://` resources above directly; they are not entries in the shared
+with Omp, and handles native binding and wakes. In Omp, read the `bkpr://`
+resources above directly; they are not entries in the shared
 `mcp://` catalog. Leave `mcp.shared` at your preferred setting: other MCP
 servers still use it. Plain, unmanaged Omp gets no Bkpr tools.
 
@@ -919,7 +921,7 @@ explicit passthrough invocations remain unchanged.
 
 | Tool | Purpose |
 | --- | --- |
-| `whoami` | Compact launch/binding/ownership/readiness facts and serving daemon `protocol_version` (native wire family); `detail:true` adds context/project |
+| `whoami` | Compact launch/binding/ownership/readiness facts and serving daemon `protocol_version` (native wire family); `widgets: true` while an attached client can run chat widgets, with `widgets_note` if this launch lacks the guide; `detail:true` adds context/project |
 | `set_title` | Discoverable agent label, separate from the pane name |
 | `discover_agents` | Live peers with IDs, label, status and cached CWD/project name/branch; not channel membership |
 | `channel_list`, `channel_members` | Accessible workspace channels and policy; exact channel roster and member IDs |
@@ -1068,6 +1070,19 @@ permissions; an SSH client must not interpret a remote path as local.
 `ResolveAttachment` checks current channel access and returns metadata without
 sending the file. For an old PNG this operation creates a read-only snapshot
 on demand; reading history does not.
+
+Chat widgets are off by default. Start the viewing client with `BKPR_WIDGETS=1 bkpr`
+to opt in on Linux. Run requires confirmed terminal graphics, the packaged widget
+host and kernel sandbox support. Other clients, including macOS, keep the file and
+description. Nothing runs when you open Chat.
+
+To share a widget, attach a UTF-8 `.psychoscript` file (1 byte through 64 KiB)
+and reference it in the same post with `![description](attachment:ID)`. Press
+**Run** on that reference to fetch the script with current channel access and
+run it locally in isolation. Widget input stays local. A managed MCP launch
+that sees a capable viewer suggests widgets to the agent for interactive answers
+and offers `bkpr://widgets/guide` for the details. An agent started before that
+viewer connected gets neither until its next launch.
 
 The file store accepts empty files and files through 1 GiB inclusive.
 Four streams may reserve space per session, with up to 4 GiB and 4096 unposted
@@ -2443,10 +2458,10 @@ agent's current workspace. The agent runs on the display's owning host,
 including when the user views that workspace over SSH. These operations aren't
 available through the terminal input tool or standalone `bkpr api call`.
 
-See the [graphical pane workflow](../integration/omp/SKILL.md#graphical-pane-workflow)
-in `bkpr-control`, also served at `bkpr://control/skill`. It covers discovery,
-authorized launch, capture, input, and release of held controls. Discovery and
-capture use `control`; sending input or releasing holds uses `display_input`.
+The [graphical pane workflow](../integration/shared/guides/control.md#graphical-pane-workflow)
+at `bkpr://control/reference` covers discovery, authorized launch, capture,
+input, and release of held controls. Discovery and capture use `control`;
+sending input or releasing holds uses `display_input`.
 Graphical entries in `session.inspect` include `display_target`, which identifies
 the owning session runtime, pane, source and generation. `display.launch` uses
 the spec in the managed launch above. To give the display its own window, set

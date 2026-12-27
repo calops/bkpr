@@ -1,0 +1,47 @@
+// Flashcards that flip over. The turn is drawn in perspective, so this one needs a GPU.
+const ui = require("@rune/ui");
+const c = (hex) => ui.hex(hex);
+
+const CARDS = [["der Schmetterling", "butterfly"], ["die Brücke", "bridge"], ["das Fernweh", "longing for far places"],
+  ["der Bahnhof", "train station"], ["gemütlich", "cosy"], ["die Schildkröte", "turtle"]];
+let deck = CARDS.map((_, i) => i), known = 0, back = false, turn = 0, timer = null;
+
+function flip(then) {
+  if (timer) return;
+  let t = 0, swapped = false;
+  timer = setInterval(() => {
+    t = Math.min(1, t + 1 / 28);
+    const eased = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    if (eased >= 0.5 && !swapped) { swapped = true; if (then) then(); else back = !back; }
+    turn = (swapped ? eased - 1 : eased) * 160;
+    if (t === 1) { turn = 0; clearInterval(timer); timer = null; }
+  }, 16);
+}
+function answer(knew) {
+  if (!back) return flip();
+  flip(() => { back = false; if (knew) { deck.shift(); known++; } else deck.push(deck.shift()); });
+}
+function again() { flip(() => { deck = CARDS.map((_, i) => i); known = 0; back = false; }); }
+
+const button = (label, fill, press) => ui.row({ key: label, w: 150, h: 34, radius: 17, center: true, role: "button", label, fill: c(fill), onPress: press },
+  [ui.text(label, { size: 13, weight: "medium", color: c("#f8fafc") })]);
+
+module.exports = { render() {
+  const done = deck.length === 0, [front, reverse] = done ? ["All done!", ""] : CARDS[deck[0]];
+  return ui.col({ w: "full", pad: 16, gap: 8, radius: 14, align: "center", fill: c("#111827") }, [
+    ui.row({ w: "full" }, [ui.text("German basics", { size: 15, weight: "semibold", color: c("#f8fafc") }), ui.spacer(),
+      ui.text(`${known} of ${CARDS.length} known`, { size: 12, color: c("#9ca3af") })]),
+    ui.col({ key: "table", w: "full", h: 214, center: true }, [
+      ui.tilt({ key: "card", y: turn, x: 14 - Math.abs(turn) / 12, distance: 900 }, [
+        ui.col({ w: 330, h: 176, radius: 18, center: true, gap: 10, cursor: "pointer", role: "button", label: "Flip the card",
+          fill: c(back ? "#4338ca" : "#1f2937"), border: c(back ? "#a5b4fc" : "#4b5563"), borderWidth: 1.5, onPress() { if (!done) flip(); } }, [
+          ui.text(back ? reverse : front, { size: 26, weight: "bold", color: c("#f9fafb") }),
+          ui.text(done ? "Every word learned" : back ? "English" : "Click to turn over", { size: 12, color: c("#c7d2fe") }),
+        ]),
+      ]),
+    ]),
+    ui.row({ gap: 12, h: 34 }, done ? [button("Start again", "#4338ca", again)]
+      : back ? [button("Still learning", "#374151", () => answer(false)), button("I knew it", "#15803d", () => answer(true))]
+      : [button("Turn over", "#4338ca", () => flip())]),
+  ]);
+} };

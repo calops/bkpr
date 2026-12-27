@@ -1,0 +1,134 @@
+// A weekend trip on a map: pick a day or a stop, drag to pan, zoom in and out.
+const ui = require("@rune/ui");
+const c = (hex) => ui.hex(hex);
+
+const W = 544, H = 236;
+const DAYS = [
+  { name: "Old town", color: "#f97316", stops: [
+    { at: [-9.1364, 38.7075], name: "Praça do Comércio", time: "10:00", tip: "Start by the river, before the square gets busy." },
+    { at: [-9.1335, 38.7139], name: "São Jorge Castle", time: "11:00", tip: "Walk up through Alfama. The walls have the best view of the river." },
+    { at: [-9.1327, 38.7192], name: "Senhora do Monte", time: "13:30", tip: "The highest viewpoint in town, with a kiosk for lunch." },
+    { at: [-9.1459, 38.7070], name: "Time Out Market", time: "19:00", tip: "Dozens of kitchens under one roof. Go early for a seat." } ] },
+  { name: "Belém", color: "#38bdf8", stops: [
+    { at: [-9.2160, 38.6916], name: "Belém Tower", time: "10:00", tip: "Best from outside, with the morning light behind you." },
+    { at: [-9.2068, 38.6979], name: "Jerónimos Monastery", time: "11:00", tip: "Get tickets ahead: the line for the cloister is long." },
+    { at: [-9.1790, 38.7035], name: "LX Factory", time: "15:00", tip: "Old factory halls full of shops, books and cafés." } ] },
+  { name: "Parks", color: "#a3e635", stops: [
+    { at: [-9.1527, 38.7282], name: "Eduardo VII Park", time: "10:00", tip: "Climb to the top for the long view down to the river." },
+    { at: [-9.1546, 38.7372], name: "Gulbenkian Museum", time: "11:30", tip: "A small, excellent collection in a quiet garden." },
+    { at: [-9.0937, 38.7636], name: "Oceanário", time: "15:30", tip: "One of Europe's largest aquariums. Take the metro there." } ] },
+];
+// Rough outlines, as [longitude, latitude].
+const BANK = [[-9.5, 38.685], [-9.26, 38.689], [-9.22, 38.6905], [-9.20, 38.6955], [-9.18, 38.6985], [-9.155, 38.7045], [-9.14, 38.706],
+  [-9.125, 38.7105], [-9.113, 38.72], [-9.10, 38.74], [-9.092, 38.765], [-9.088, 38.79], [-9.08, 38.90], [-9.07, 39.0]];
+const SOUTH = [[-9.5, 38.655], [-9.26, 38.665], [-9.235, 38.673], [-9.20, 38.675], [-9.177, 38.683], [-9.15, 38.6865], [-9.13, 38.682], [-9.11, 38.672], [-9.10, 38.65], [-9.09, 38.5]];
+const PARKS = [[[-9.222, 38.728], [-9.205, 38.741], [-9.186, 38.737], [-9.183, 38.722], [-9.199, 38.715], [-9.215, 38.718]],
+  [[-9.1575, 38.7325], [-9.1520, 38.7325], [-9.1510, 38.7265], [-9.1560, 38.7268]], [[-9.1575, 38.739], [-9.1530, 38.739], [-9.1530, 38.736], [-9.1575, 38.736]]];
+const STREETS = [[[-9.1370, 38.7080], [-9.1375, 38.7135], [-9.1430, 38.7170], [-9.1500, 38.7250], [-9.1495, 38.7330], [-9.1440, 38.7480], [-9.1250, 38.7560], [-9.1000, 38.7600]],
+  [[-9.2160, 38.6935], [-9.1790, 38.7005], [-9.1459, 38.7062], [-9.1364, 38.7078], [-9.1220, 38.7135], [-9.1080, 38.7300]],
+  [[-9.1370, 38.7140], [-9.1335, 38.7270], [-9.1300, 38.7500]], [[-9.1500, 38.7250], [-9.1750, 38.7180], [-9.2068, 38.7050], [-9.2160, 38.6935]],
+  [[-9.1600, 38.7372], [-9.1330, 38.7372]], [[-9.1459, 38.7075], [-9.1500, 38.7180], [-9.1500, 38.7250]]];
+const BRIDGE = [[-9.1778, 38.7000], [-9.1766, 38.6810]];
+
+let day = 0, stop = 0, view = fit(0), goal = null, timer = null, held = null;
+
+function fit(index) {
+  const xs = DAYS[index].stops.map((s) => s.at[0]), ys = DAYS[index].stops.map((s) => s.at[1]);
+  const span = (list) => Math.max(...list) - Math.min(...list);
+  const zoom = Math.min((W - 170) / (span(xs) * 0.78), (H - 90) / span(ys), 14000);
+  return { x: (Math.max(...xs) + Math.min(...xs)) / 2, y: (Math.max(...ys) + Math.min(...ys)) / 2, zoom };
+}
+// A degree of longitude is about 0.78 of a degree of latitude here.
+const put = ([lon, lat]) => [W / 2 + (lon - view.x) * 0.78 * view.zoom, H / 2 - (lat - view.y) * view.zoom];
+
+function glide(to) {
+  goal = to;
+  if (timer) return;
+  timer = setInterval(() => {
+    const step = 0.2, near = Math.abs(Math.log(goal.zoom / view.zoom)) < 0.004
+      && Math.hypot(goal.x - view.x, goal.y - view.y) * view.zoom < 0.5;
+    view = near ? goal : { x: view.x + (goal.x - view.x) * step, y: view.y + (goal.y - view.y) * step,
+      zoom: view.zoom * Math.pow(goal.zoom / view.zoom, step) };
+    if (near) { clearInterval(timer); timer = null; }
+  }, 16);
+}
+function halt() { if (timer) clearInterval(timer); timer = null; }
+function select(i) {
+  stop = i;
+  const [x, y] = DAYS[day].stops[i].at;
+  glide({ x, y, zoom: Math.max(view.zoom, 5200) });
+}
+
+// A path through every point, straight or smoothly curved.
+const lines = (points) => "M" + points.map((p) => put(p).map((v) => v.toFixed(1)).join(" ")).join("L");
+function smooth(points) {
+  const p = points.map(put), near = (i) => p[Math.max(0, Math.min(p.length - 1, i))], f = (v) => v.toFixed(1);
+  let d = `M${f(p[0][0])} ${f(p[0][1])}`;
+  for (let i = 0; i + 1 < p.length; i++) {
+    const [a, b, e, g] = [near(i - 1), p[i], p[i + 1], near(i + 2)];
+    d += `C${f(b[0] + (e[0] - a[0]) / 6)} ${f(b[1] + (e[1] - a[1]) / 6)} ${f(e[0] - (g[0] - b[0]) / 6)} ${f(e[1] - (g[1] - b[1]) / 6)} ${f(e[0])} ${f(e[1])}`;
+  }
+  return d;
+}
+
+function map() {
+  const today = DAYS[day], corners = (points) => lines(points).replace("M", "L");
+  const wide = Math.max(2.5, Math.min(7, view.zoom / 1100)), roads = STREETS.map(smooth).join("");
+  const out = [ui.draw({ key: "land", pin: { left: 0, top: 0 }, w: W, h: H, items: [
+    { d: PARKS.map((park) => lines(park) + "Z").join(""), fill: "#1f3d2b", stroke: "#1f3d2b", width: 6 },
+    { d: smooth(BANK) + corners([[-8.8, 39.0], [-8.8, 38.5], [-9.5, 38.5]]) + "Z", fill: "#1e3a5f" },
+    { d: smooth(SOUTH) + corners([[-9.5, 38.5]]) + "Z", fill: "#262f3d" },
+    { d: lines(BRIDGE), stroke: "#7c879c", width: wide / 2 },
+    { d: roads, stroke: "#465066", width: wide },
+    { d: smooth(today.stops.map((s) => s.at)), stroke: "#0b1120", width: 5 },
+    { d: smooth(today.stops.map((s) => s.at)), stroke: today.color, width: 3, dash: [9, 7] },
+  ] })];
+  const [rx, ry] = put([-9.163, 38.6965]);
+  out.push(ui.text("Tagus", { key: "river", pin: { left: rx, top: ry }, size: 13, color: c("#5b8fc7") }));
+  today.stops.forEach((s, i) => {
+    const [x, y] = put(s.at), on = i === stop, r = on ? 14 : 11;
+    if (x < -20 || x > W + 20 || y < -20 || y > H + 20) return;
+    out.push(ui.row({ key: "s" + day + i, pin: { left: x - r, top: y - r }, w: 2 * r, h: 2 * r, radius: r, center: true, cursor: "pointer",
+      role: "button", label: s.name, fill: c(on ? "#ffffff" : today.color), border: c("#0b1120"), borderWidth: 2, onPress() { select(i); } },
+      [ui.text(String(i + 1), { size: 12, weight: "bold", color: c("#0b1120") })]));
+  });
+  return ui.box({ key: "map", w: W, h: H, clip: 10, radius: 10, fill: c("#262f3d"), cursor: "grab", label: "Map",
+    onDrag(e) {
+      if (e.phase === "down") { halt(); held = [e.x, e.y]; return; }
+      if (held) view = { ...view, x: Math.max(-9.24, Math.min(-9.07, view.x - (e.x - held[0]) / (0.78 * view.zoom))), y: Math.max(38.67, Math.min(38.78, view.y + (e.y - held[1]) / view.zoom)) };
+      held = e.phase === "up" ? null : [e.x, e.y];
+    } }, out);
+}
+const button = (key, label, props, press, ink = "#e5e7eb") => ui.row({ key, h: 26, px: 10, radius: 13, center: true, role: "button", label, onPress: press, ...props },
+  [ui.text(label, { size: 12, weight: "medium", color: c(ink) })]);
+const zoom = (by) => { const from = timer ? goal : view; glide({ ...from, zoom: Math.max(1500, Math.min(20000, from.zoom * by)) }); };
+
+module.exports = {
+  render() {
+    const s = DAYS[day].stops[stop], count = DAYS[day].stops.length;
+    return ui.col({ w: "full", pad: 16, gap: 10, radius: 14, fill: c("#0b1120") }, [
+      ui.row({ w: "full", gap: 6, align: "center" }, [
+        ui.text("3 days in Lisbon", { size: 16, weight: "semibold", color: c("#f9fafb") }), ui.spacer(),
+        ...DAYS.map((d, i) => button("d" + i, `${i + 1} · ${d.name}`, { fill: c(i === day ? d.color : "#1f2937") },
+          () => { day = i; stop = 0; glide(fit(i)); }, i === day ? "#0b1120" : undefined)),
+      ]),
+      ui.box({ w: W, h: H }, [
+        map(),
+        ui.row({ pin: { right: 8, top: 8 }, gap: 4 }, [
+          button("in", "+", { fill: c("#111827"), w: 28 }, () => zoom(1.6)),
+          button("out", "−", { fill: c("#111827"), w: 28 }, () => zoom(1 / 1.6)),
+          button("fit", "Whole day", { fill: c("#111827") }, () => glide(fit(day))),
+        ]),
+      ]),
+      ui.row({ w: "full", gap: 12, align: "center", h: 44 }, [
+        ui.row({ w: 52, h: 28, radius: 8, center: true, fill: c("#1f2937") }, [ui.text(s.time, { size: 13, tabular: true, color: c(DAYS[day].color) })]),
+        ui.col({ grow: 1, w: 10, gap: 2 }, [
+          ui.text(s.name, { size: 14, weight: "semibold", color: c("#f9fafb") }),
+          ui.text(s.tip, { size: 12, color: c("#9ca3af"), truncate: true }),
+        ]),
+        button("next", stop + 1 < count ? "Next stop" : "Back to start", { fill: c("#1f2937") }, () => select((stop + 1) % count)),
+      ]),
+      ui.text("A sketch: places are approximate, and times are suggestions.", { size: 11, color: c("#6b7280") }),
+    ]);
+  },
+};

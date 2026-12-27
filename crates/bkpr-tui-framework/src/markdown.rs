@@ -469,6 +469,23 @@ impl Document {
                     let gutter = quote.columns() as u16;
                     let width = viewport - gutter;
                     let illustration = Illustration::new(width, cells.0, cells.1, images_supported);
+                    if let IllustrationImage::Block { rows } = first {
+                        let start = layout.rows.len();
+                        let end = start + usize::from(rows.max(1));
+                        layout
+                            .rows
+                            .extend((start..end).map(|_| LayoutRow::Illustration(quote)));
+                        layout.illustrations.push(IllustrationBlock::new(
+                            illustration,
+                            image_index,
+                            gutter..viewport,
+                            start..end,
+                            None,
+                        ));
+                        line = link.lines.end;
+                        image_index += 1;
+                        continue;
+                    }
                     let height = illustration.height();
                     let mut row_active = false;
                     let mut row_first_block = 0usize;
@@ -533,7 +550,9 @@ impl Document {
                         {
                             break end_line;
                         }
-                        let Some(next_source) = image(next_index) else {
+                        let Some(next_source) = image(next_index)
+                            .filter(|next| !matches!(next, IllustrationImage::Block { .. }))
+                        else {
                             break end_line;
                         };
                         item_index = next_index;
@@ -2235,6 +2254,43 @@ mod tests {
         assert_eq!(blocks[1].columns, 25..49);
         assert_eq!(blocks[2].columns, 0..60);
         assert_eq!(layout.len(), 24);
+    }
+
+    #[test]
+    fn a_block_keeps_its_own_rows_between_flowing_images() {
+        let document =
+            Document::parse("![a](attachment:a)\n\n![b](attachment:b)\n\n![c](attachment:c)");
+        for (rows, taken) in [(1, 1), (30, 30), (0, 1)] {
+            let mut layout = Layout::default();
+            document.layout_illustrations(60, (10, 20), true, &mut layout, |index| {
+                Some(if index == 1 {
+                    IllustrationImage::Block { rows }
+                } else {
+                    IllustrationImage::Sized {
+                        width: 100,
+                        height: 100,
+                    }
+                })
+            });
+            let blocks = layout.illustrations();
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(blocks[1].columns, 0..60);
+            assert_eq!(blocks[1].rows.len(), taken);
+            assert!(blocks[0].rows.end <= blocks[1].rows.start);
+            assert!(blocks[1].rows.end <= blocks[2].rows.start);
+            assert_eq!(layout.len(), blocks[2].rows.end);
+        }
+    }
+
+    #[test]
+    fn a_quoted_block_leaves_room_for_the_quote_marks() {
+        let document = Document::parse("> > ![a](attachment:a)");
+        let mut layout = Layout::default();
+        document.layout_illustrations(60, (10, 20), true, &mut layout, |_| {
+            Some(IllustrationImage::Block { rows: 4 })
+        });
+        let block = &layout.illustrations()[0];
+        assert_eq!((block.columns.clone(), block.rows.len()), (3..60, 4));
     }
 
     #[test]

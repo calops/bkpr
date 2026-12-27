@@ -112,6 +112,7 @@ table OperationClient {
 table OperationClientActivate {
   detach_others:bool;
   agent_socket:[ubyte];
+  widgets:bool;
 }
 table OperationClientDetach {
 

@@ -1,0 +1,66 @@
+// Example CI card. Its data is invented and nothing it does leaves the widget.
+const ui = require("@rune/ui");
+
+const jobs = [
+  { id: "lint", status: "passed", time: "42s" },
+  { id: "unit-tests", status: "failed", time: "5m 10s", note: "3 assertions failed in parser_spec" },
+  { id: "build-linux", status: "running", time: "1m 35s" },
+];
+const INK = { passed: "#4ade80", failed: "#f87171", running: "#60a5fa", queued: "#fbbf24" };
+let open = null;
+let runs = 0;
+
+function rerunFailed() {
+  const job = jobs[1];
+  if (job.status !== "failed") return;
+  runs += 1;
+  job.status = "running";
+  job.time = `attempt ${runs + 1}`;
+  open = null;
+  task.delay(4, () => { job.status = "passed"; job.time = "4s"; });
+}
+
+// `spin` needs a GPU to turn the layer, so a running job pulses and slides instead.
+function mark(status) {
+  return ui.box({ key: "dot", w: 10, h: 10, radius: 5, fill: ui.hex(INK[status]),
+    loop: status === "running" ? "blink:1.2:0.25" : undefined });
+}
+
+function progress() {
+  return ui.row({ key: "track", w: 60, h: 4, radius: 2, clip: true, fill: ui.hex("#334155") },
+    [ui.box({ w: 24, h: 4, radius: 2, fill: ui.hex(INK.running), loop: "slide:1.2:1.5:0" })]);
+}
+
+function line(job) {
+  return ui.col({ key: job.id, w: "full", layout: true, radius: 6, fill: ui.hex("#1e293b"),
+    hover: ui.hex("#334155"), role: "button", label: job.id,
+    onPress() { open = open === job.id ? null : job.id; } }, [
+    ui.row({ w: "full", h: 34, px: 10, gap: 10, align: "center" }, [
+      mark(job.status),
+      ui.text(job.id, { size: 13, grow: 1, color: ui.hex("#f8fafc") }),
+      job.status === "running" && progress(),
+      ui.text(job.status, { size: 12, color: ui.hex(INK[job.status]) }),
+      ui.text(job.time, { size: 12, color: ui.hex("#94a3b8") }),
+    ]),
+    open === job.id && ui.row({ key: "note", w: "full", h: 30, px: 34, align: "center",
+      enter: "fade slide-down:8 spring:0.25", exit: "fade spring:0.2" },
+      [ui.text(job.note || "Nothing to report", { size: 12, color: ui.hex("#cbd5e1") })]),
+  ]);
+}
+
+module.exports = {
+  render() {
+    const failed = jobs[1].status === "failed";
+    return ui.col({ w: "full", h: "full", pad: 12, gap: 6, radius: 12, fill: ui.hex("#0f172a") }, [
+      ui.row({ w: "full", h: 34, align: "center" }, [
+        ui.text("CI · main", { size: 15, weight: "semibold", grow: 1, color: ui.hex("#f8fafc") }),
+        ui.row({ key: "rerun", h: 30, px: 12, center: true, radius: 6, role: "button",
+          label: "Re-run failed", pressScale: 0.95,
+          fill: ui.hex(failed ? "#2563eb" : "#334155"), hover: ui.hex(failed ? "#3b82f6" : "#334155"),
+          onPress: rerunFailed },
+          [ui.text(failed ? "Re-run failed" : "Nothing to re-run", { size: 12, color: ui.hex("#ffffff") })]),
+      ]),
+      ...jobs.map(line),
+    ]);
+  },
+};

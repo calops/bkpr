@@ -48,6 +48,10 @@ impl Probe {
         })
     }
 
+    pub(super) fn pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+
     pub(super) fn supported(&self) -> bool {
         matches!(self, Self::Supported)
     }
@@ -88,7 +92,7 @@ impl Probe {
     }
 }
 
-fn parse_private_position(params: &[u8]) -> Option<(u16, u16)> {
+pub(super) fn parse_private_position(params: &[u8]) -> Option<(u16, u16)> {
     let mut fields = std::str::from_utf8(params).ok()?.split(';');
     let row: u16 = fields.next()?.parse().ok()?;
     let col: u16 = fields.next()?.parse().ok()?;

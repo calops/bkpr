@@ -1415,6 +1415,7 @@ impl Registry {
                 }
             }
             AgentRequest::Whoami { detail } => {
+                let widgets = self.shows_widgets();
                 let contexts =
                     self.agent_contexts(false, id, ContextSelection::default(), detail)?;
                 let state = self.agent_request_state(&launch)?;
@@ -1431,6 +1432,9 @@ impl Registry {
                 identity["session_instance_id"] = json!(self.session_info().session_instance_id);
                 identity["binding_revision"] = json!(own.binding_revision);
                 identity["workspace_chat"] = json!(own.workspace_chat);
+                if widgets {
+                    identity["widgets"] = json!(true);
+                }
                 Ok(identity)
             }
             AgentRequest::DiscoverAgents {
