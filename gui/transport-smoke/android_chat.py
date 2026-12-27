@@ -297,26 +297,39 @@ def check_history(lab, host, proof):
         lab.shell("drag the chat down", "input", "swipe", width // 2, round(height * 0.25),
                   width // 2, round(height * (0.25 + share)), milliseconds)
 
-    def at_rest():
-        """The screen once its posts stay in place. Dragged past the top, they spring back after the finger lifts."""
-        shot = lab.screenshot()[:2]
-
-        def still():
-            nonlocal shot
-            # Far enough apart to see the end of the spring move.
-            time.sleep(0.2)
-            earlier, shot = shot, lab.screenshot()[:2]
-            band = (0, height // 4, width, height * 3 // 4)
-            return shot if earlier[1].crop(band).tobytes() == shot[1].crop(band).tobytes() else None
-
-        return wait_for(still, "the dragged posts did not come to rest", 8)
-
     def tops(screen):
-        """The top of each archived post in view, by its number. One partly under the glass bars can read as another."""
+        """The top of each archived post in view by its number, or nothing unless the numbers follow each other."""
+        # A number partly under the glass bars can read as another.
         words = [row for row in lab.words(screen) if height * 0.17 <= int(row["top"])
                  and int(row["top"]) + int(row["height"]) <= height * 0.85]
-        found = ((number, label_control(words, archived(number))) for number in range(1, ARCHIVED + 1))
-        return {number: control["text_bounds"][1] for number, control in found if control}
+        found = {number: control["text_bounds"][1] for number in range(1, ARCHIVED + 1)
+                 if (control := label_control(words, archived(number)))}
+        numbers = sorted(found, key=found.get)
+        return found if numbers == list(range(min(numbers, default=0), max(numbers, default=-1) + 1)) else {}
+
+    def waiting(screen):
+        return label_control(lab.words(screen), "Loading older messages…")
+
+    def at_rest(name):
+        """The posts in view once they wait for older ones and stay in place for a second.
+
+        Dragged past the top they spring back, and a slow emulator can stop on one frame of a fling for a moment.
+        """
+        band = (0, height // 4, width, height * 3 // 4)
+        png, kept, since = None, None, 0
+
+        def still():
+            nonlocal png, kept, since
+            png, screen, _ = lab.screenshot()
+            posts = screen.crop(band).tobytes()
+            if posts != kept:
+                kept, since = posts, time.monotonic()
+            return tops(screen) if time.monotonic() - since >= 1 and waiting(screen) else None
+
+        try:
+            return wait_for(still, "the dragged posts did not come to rest while older ones were awaited", 8)
+        finally:
+            lab.save(name, png)
 
     oldest = ARCHIVED - PAGE + 1
     while not (seen := tops(lab.screenshot()[1])) or min(seen) > oldest + 8:
@@ -329,20 +342,15 @@ def check_history(lab, host, proof):
     with frozen(host):
         pull(300)
         pull(300)
-        before = at_rest()
+        first = at_rest("history-top")
         pull(300)
-        held = at_rest()
-    for name, (png, _) in (("history-top", before), ("history-held", held)):
-        lab.save(name, png)
-    first, second = tops(before[1]), tops(held[1])
+        second = at_rest("history-held")
     require(min(second, default=None) == oldest, f"Expected {archived(oldest)} first, got {sorted(second)}")
     require(first.get(oldest) == second[oldest], "Another drag still moved the chat, so it was not at the very top")
-    loading = "Loading older messages…"
-    require(label_control(lab.words(held[1]), loading), "The older posts were not still awaited at the very top")
 
     def arrived():
         png, screen, _ = lab.screenshot()
-        return None if label_control(lab.words(screen), loading) else (png, tops(screen))
+        return None if waiting(screen) or not (seen := tops(screen)) else (png, seen)
 
     png, after = wait_for(arrived, "the older posts did not arrive", 40)
     lab.save("history-arrived", png)
