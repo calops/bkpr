@@ -22,7 +22,7 @@ from run import require, wait_for
 from android import PACKAGE, normalized_text
 from android_checks import check_result, run
 from android_prompts import onboard
-from push import background, boot_device, editor, foreground_control, install, tap_foreground
+from push import background, boot_device, close_keyboard, editor, foreground_control, install, tap_foreground
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
 
@@ -333,7 +333,10 @@ def exercise(args, root, owned, proof):
             foreground_control(lab, COMPOSER, save="chat-empty", text_only=True)
             if not args.shells_only:
                 check_chat(args, lab, host, sshd, proof)
+            # The resumed draft leaves the keyboard open.
+            close_keyboard(lab)
             lab.key("BACK")
+            foreground_control(lab, "New workspace", edge="bottom")
             check_shells(args, lab, host, sshd, proof)
         lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
         host.stop()

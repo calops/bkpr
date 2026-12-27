@@ -21,8 +21,8 @@ from android import ACTIVITY, PACKAGE
 from android_chat import BENCH, COMPOSER, bench_shell, inspect_pane, open_shell, post_count, stored
 from android_checks import check_result, run
 from android_prompts import DeviceKey, onboard
-from push import (background, boot_device, editor, foreground_control, install, labelled, select_text, submit_password,
-                  tap_foreground)
+from push import (background, boot_device, close_keyboard, editor, foreground_control, install, labelled, select_text,
+                  submit_password, tap_foreground)
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
 
@@ -432,9 +432,7 @@ def echoed(host, pane, text):
 
 
 def leave_chat(lab):
-    if lab.settled_keyboard():
-        lab.key("BACK")
-        wait_for(lambda: not lab.settled_keyboard(), "Back did not hide the keyboard after posting")
+    close_keyboard(lab)
     lab.key("BACK")
 
 

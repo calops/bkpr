@@ -399,6 +399,13 @@ def foreground_control(lab, label, **kwargs):
     return screen_control(lab, label, activity=ACTIVITY, **kwargs)
 
 
+def close_keyboard(lab):
+    """Hide an open keyboard with Back, so that the next Back can leave the page."""
+    if lab.settled_keyboard():
+        lab.key("BACK")
+        wait_for(lambda: not lab.settled_keyboard(), "Back did not hide the keyboard")
+
+
 def leave_app(lab):
     """Go Home and return what Android shows once Bkpr has neither the focus nor the resumed activity."""
     lab.key("HOME")

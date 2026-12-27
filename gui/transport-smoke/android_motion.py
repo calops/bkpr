@@ -27,7 +27,7 @@ from android_chat import COMPOSER
 from android_checks import run
 from android_keyboard import center
 from android_prompts import onboard, set_screen
-from push import app_nodes, boot_device, editor, foreground_control, install, middle
+from push import app_nodes, boot_device, close_keyboard, editor, foreground_control, install, middle
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
 
@@ -178,12 +178,6 @@ def tap(lab, label):
 def require_not_typing(lab, what):
     field = editor(lab, COMPOSER)
     require(not lab.settled_keyboard() and not (field and field["focused"]), f"{what}: the message field is in use")
-
-
-def close_keyboard(lab):
-    if lab.settled_keyboard():
-        lab.key("BACK")
-        wait_for(lambda: not lab.settled_keyboard(), "Back did not hide the keyboard")
 
 
 # Android's settings

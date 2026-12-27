@@ -26,8 +26,8 @@ from android_chat import COMPOSER, accepted, inspect_pane, post_count, sever, st
 from android_checks import check_result, run
 from android_keyboard import center, created, field, keyboard_top, rotate
 from android_prompts import onboard
-from push import (app_nodes, boot_device, editor, foreground_control, install, labelled, leave_app, middle, native_xml,
-                  node_labelled, open_settings, restart_adbd, tap_foreground, tap_native_element)
+from push import (app_nodes, boot_device, close_keyboard, editor, foreground_control, install, labelled, leave_app, middle,
+                  native_xml, node_labelled, open_settings, restart_adbd, tap_foreground, tap_native_element)
 from push_host import Host, SESSION
 from runtime import digest, native
 
@@ -418,9 +418,7 @@ def type_line(lab, title, text, moves):
 
 
 def leave_pane(lab):
-    if lab.settled_keyboard():
-        lab.key("BACK")
-        wait_for(lambda: not lab.settled_keyboard(), "Back did not hide the keyboard")
+    close_keyboard(lab)
     lab.key("BACK")
     wait_for(lambda: labelled(lab, f"Collapse {DRAFTS}") or labelled(lab, f"Expand {DRAFTS}"),
              "Back did not leave the pane")
