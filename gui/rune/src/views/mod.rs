@@ -24,6 +24,10 @@ pub struct Bars {
     pub bottom: f32,
 }
 
+/// Least height between the insets for a page to scroll under the bars. In less, Rune shrinks
+/// `scroll_margin` and would leave the focused field under one.
+const BARS_ROOM: f32 = 160.0;
+
 /// Safe-area and keyboard insets of the window, in points.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Insets {
@@ -39,7 +43,7 @@ pub struct Insets {
     pub width: f32,
     /// Usable height between the status bar and the navigation bar or keyboard.
     pub height: f32,
-    /// The system bars above and below that height.
+    /// The system bars above and below that height, or none in a window with little room.
     pub bars: Bars,
     /// Side margin of page content at this width.
     pub gutter: f32,
@@ -58,12 +62,16 @@ impl Insets {
         (width, height): (f32, f32),
     ) -> Self {
         let bottom = bar.max(keyboard);
-        let bars = Bars {
-            top,
-            bottom: if keyboard > bar { 0.0 } else { bar },
-        };
         let width = (width - left - right).max(0.0);
         let height = (height - top - bottom).max(0.0);
+        let bars = if height < BARS_ROOM {
+            Bars::default()
+        } else {
+            Bars {
+                top,
+                bottom: if keyboard > bar { 0.0 } else { bar },
+            }
+        };
         let gutter = theme::gutter(width);
         Self {
             top,

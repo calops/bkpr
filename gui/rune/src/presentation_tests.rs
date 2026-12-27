@@ -4335,6 +4335,47 @@ fn system_bars_and_keyboard_keep_where_a_visit_is_scrolled() {
     }
 }
 
+/// Whatever Tab reaches, forwards and round to the start again, comes to rest clear of the bars,
+/// however little room the keyboard leaves.
+#[test]
+fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
+    const KEYBOARD: f32 = 230.0;
+    const HALF_LINE: f32 = 8.0;
+    for (name, scroller) in [
+        ("new-workspace", "new-workspace-form"),
+        ("profile", "profile"),
+    ] {
+        for room in [70.0, 110.0, 159.0, 160.0, 200.0] {
+            let window = (PHONE.0, STATUS_BAR + room + KEYBOARD);
+            let mut stepper = scene(name, window, true, glass(true));
+            let runtime = stepper.runtime_mut();
+            runtime.set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+            runtime.set_keyboard_inset(KEYBOARD);
+            stepper.step_frames(30).expect("keyboard");
+            let mut inside = 0;
+            for _ in 0..24 {
+                press_key(&mut stepper, rune::Key::Tab);
+                stepper.step_frames(60).expect("focus");
+                let elements = elements(&stepper);
+                let part = format!("/{scroller}/");
+                let Some(at) = (elements.iter()).find(|e| e.focused && e.path.contains(&part))
+                else {
+                    continue;
+                };
+                let middle = at.rect[1] + at.rect[3] / 2.0;
+                assert!(
+                    middle - HALF_LINE >= STATUS_BAR && middle + HALF_LINE <= STATUS_BAR + room,
+                    "{name}, {room} points: {:?} at {:?}",
+                    at.key,
+                    at.rect
+                );
+                inside += 1;
+            }
+            assert!(inside > 2, "{name}, {room} points: only {inside} controls");
+        }
+    }
+}
+
 /// Part of the path of everything on the page or form of scene `name`.
 fn scroller_page(name: &str) -> &'static str {
     match name {
