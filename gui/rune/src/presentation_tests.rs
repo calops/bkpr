@@ -4429,6 +4429,7 @@ fn system_bars_leave_fixed_controls_in_place() {
 /// At either end of its travel, a page's first and last text are whole and clear of the bars.
 #[test]
 fn the_first_and_last_rows_rest_clear_of_the_system_bars() {
+    let mut faults = Vec::new();
     for (name, scroller, _) in PAGE_SCROLLS {
         let mut stepper = framed_scene(name, true);
         let part = format!("/{scroller}/");
@@ -4439,8 +4440,17 @@ fn the_first_and_last_rows_rest_clear_of_the_system_bars() {
             });
             stepper.step_frames(30).expect("scrolled");
             let elements = elements(&stepper);
+            // What a closed card keeps mounted at no height is nobody's last row.
+            let closed: Vec<_> = (elements.iter())
+                .filter(|e| e.path.contains(&part) && e.rect[3] < 0.5)
+                .map(|e| format!("{}/", e.path))
+                .collect();
+            let folded = |e: &ElementInfo| {
+                e.visible[3] < 0.5 && closed.iter().any(|path| e.path.starts_with(path))
+            };
             let rows = (elements.iter())
                 .filter(|e| !e.exiting && e.path.contains(&part) && e.rect[3] > 0.0)
+                .filter(|e| !folded(e))
                 .filter(|e| e.text.as_ref().is_some_and(|text| !text.trim().is_empty()));
             let bottom = |e: &&ElementInfo| e.rect[1] + e.rect[3];
             let row = if last {
@@ -4449,18 +4459,25 @@ fn the_first_and_last_rows_rest_clear_of_the_system_bars() {
                 rows.min_by(|a, b| a.rect[1].total_cmp(&b.rect[1]))
             };
             let row = row.unwrap_or_else(|| panic!("{name}: no text"));
-            let there = format!("{name}, last {last}: {:?} at {:?}", row.text, row.rect);
-            assert!(
-                (row.visible[3] - row.rect[3]).abs() < 0.51,
-                "{there}: cut off"
+            // The elements around it that show less than all of themselves, or are too short for it.
+            let around: Vec<_> = (elements.iter())
+                .filter(|e| row.path.starts_with(&format!("{}/", e.path)))
+                .filter(|e| e.visible[3] < e.rect[3] || e.rect[3] < row.rect[3])
+                .map(|e| (&e.path, e.rect, e.visible))
+                .collect();
+            let there = format!(
+                "{name}, last {last}: {:?} at {:?}, seen {:?}, in {around:?}",
+                row.text, row.rect, row.visible
             );
-            assert!(row.rect[1] >= STATUS_BAR, "{there}: under the status bar");
-            assert!(
-                bottom(&row) <= PHONE.1 - NAVIGATION_BAR,
-                "{there}: under navigation"
-            );
+            if (row.visible[3] - row.rect[3]).abs() >= 0.51 {
+                faults.push(format!("{there}: cut off"));
+            }
+            if row.rect[1] < STATUS_BAR || bottom(&row) > PHONE.1 - NAVIGATION_BAR {
+                faults.push(format!("{there}: under a bar"));
+            }
         }
     }
+    assert!(faults.is_empty(), "{faults:#?}");
 }
 
 #[test]
