@@ -111,6 +111,24 @@ Any checkout builds from the same pinned inputs. For a byte-for-byte comparison,
 
 To change the modifications, edit the patches, update `rune-sdk/RUNE-MODIFICATIONS.txt` (it ships in the APK) and the expected tree in `rune-sdk/source.sh`, then move `target/rune-sdk/source` away and run `prepare.sh`.
 
+### Updating the green phone preview
+
+Keep the last signed APK and its private preview keystore outside the checkout. The green bee alone doesn't identify the app: local builds of `dev.bkpr` have one too. Use `dev.bkpr.rune.experiment` and **never the official signing key**. Increase the experiment version code in `variant.sh` for each new preview, not for each rebuild.
+
+From the repo root in the [Rune shell](#running-it), with `PREVIOUS`, `KEYSTORE` and `ALIAS` set to the last preview APK, its keystore path and key alias:
+
+```sh
+gui/rune/prepare.sh                       # only step that needs the network
+gui/rune/build-apk.sh arm64-v8a release experiment local
+gui/rune/sign-preview.sh experiment "$PREVIOUS" \
+  target/gui-rune/android/bkpr-rune-local-arm64-v8a-release-unsigned.apk \
+  "$KEYSTORE" "$ALIAS" bkpr-green-update.apk
+```
+
+Enter the preview password when asked (the store and key must use the same password). The signer checks the previous signature, package, increasing version code and unsigned release build before asking. It refuses a different key or an existing output. It verifies the signature, alignment and unchanged APK entries before publishing the new file and its hash. Keep the Git revision and both APK hashes with the build.
+
+Install the result **as an update**, not after uninstalling. A new debug key won't work. If the original key is missing, recover it from a private backup; uninstalling deletes the phone's SSH key and saved hosts.
+
 ### Updating the Slint app
 
 Android accepts the official app over an installed Slint app only if both are signed with the same key. For `--upgrade-from`, use a debuggable x86_64 Slint APK (for example one built from v0.23.0 in a separate checkout) signed with the same throwaway key as the Rune APK. The smoke checks both APKs' native libraries, the APK hash Android runs before and after, and that the version code increases without reinstalling. The debug upgrade does not verify the release signature.
