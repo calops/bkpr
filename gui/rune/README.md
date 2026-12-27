@@ -35,6 +35,7 @@ Deliberate:
 - A role decision interrupted by backgrounding is reported as unconfirmed. Slint drops it silently.
 - Pulling down the notification shade doesn't pause Rune's work outside panes.
 - Floating surfaces and the toast keep their shadow with glass off. Slint drops it.
+- When a pane refuses a key because too many are waiting, nothing typed after it is sent until the user checks the line and presses Continue, even after leaving the pane or pausing. The refused key is not sent again.
 - A terminal line belongs to the pane it was typed for. One that was refused returns to that editor. If something newer is typed there, or its delivery is not confirmed, it stays above the editor with a label such as "Not sent" or "Delivery unknown", to be swapped with the typed text or discarded. Another line waits until then. Nothing is sent again by itself. Slint clears the line once it is queued. Lines are held only in memory, for at most 16 panes; past that, a new pane gets its editor once the user discards the oldest text.
 
 Defects of the Slint app that are not copied: overline drawn as strikethrough, the missing message in the role dialog, scrims that stop at the system bars, a block caret that hides its character, the page lost on a theme change, and the composer hidden behind the keyboard when Android reports a doubled top inset.

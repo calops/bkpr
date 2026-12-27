@@ -16,7 +16,8 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One deliberate input action for the currently observed pane.
 pub enum PaneInput {
-    /// Request application input for the exact projected, running pane.
+    /// Request application input for the exact projected, running pane. After a write was refused
+    /// with [`PaneInputSubmitError::Full`], this is also what admits writes again.
     Enable,
     /// Immediately fence local input and revoke the native view's grant.
     Disable,
@@ -65,7 +66,9 @@ pub enum PaneInputOutcome {
 /// Why a command was not queued by the foreground sender.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PaneInputSubmitError {
-    /// Backpressure: the bounded command queue or priority disable slot is full.
+    /// Backpressure: the bounded command queue or priority disable slot is full. Every later write
+    /// is refused like this too, until [`PaneInput::Enable`]: sent without the refused one, it
+    /// could complete something else than what was typed.
     Full,
     /// The exact pane attachment's input worker is gone.
     Closed,
@@ -220,11 +223,34 @@ impl PaneInputSender {
         if self.commands.is_closed() {
             return Err(Error::Closed);
         }
-        let gate = self.gate.borrow();
-        if !*self.running.borrow() || (!matches!(kind, Input::Enable) && !gate.ready) {
-            return Err(Error::NotReady);
+        // Hold the gate across admission, so that no write slips in after a refused one.
+        let mut result = Err(Error::NotReady);
+        self.gate.send_if_modified(|gate| {
+            result = self.admit(gate, kind);
+            // Nothing that waits for the gate depends on `refused`.
+            false
+        });
+        result
+    }
+
+    fn admit(
+        &self,
+        gate: &mut Gate,
+        kind: Input,
+    ) -> std::result::Result<oneshot::Receiver<PaneInputOutcome>, PaneInputSubmitError> {
+        let enable = matches!(kind, Input::Enable);
+        if !*self.running.borrow() || (!enable && !gate.ready) {
+            return Err(PaneInputSubmitError::NotReady);
         }
-        let permit = self.commands.try_reserve().map_err(submit_error)?;
+        if !enable && gate.refused {
+            return Err(PaneInputSubmitError::Full);
+        }
+        let permit = self.commands.try_reserve().map_err(|error| {
+            let error = submit_error(error);
+            gate.refused |= error == PaneInputSubmitError::Full;
+            error
+        })?;
+        gate.refused = false;
         let (receipt, result) = Receipt::new();
         permit.send(Command {
             epoch: gate.epoch,
@@ -252,6 +278,8 @@ fn submit_error(error: mpsc::error::TrySendError<()>) -> PaneInputSubmitError {
 struct Gate {
     epoch: u64,
     ready: bool,
+    /// A write found the queue full, and input was not enabled again since.
+    refused: bool,
 }
 
 impl Gate {
@@ -869,6 +897,52 @@ mod tests {
         for mut receipt in pending {
             assert_eq!(receipt.try_recv().unwrap(), PaneInputOutcome::Canceled);
         }
+    }
+
+    #[test]
+    fn a_refused_key_holds_back_later_input_until_it_is_enabled_again() {
+        let stalled = || {
+            let (sender, receiver) = pane_input_channel();
+            receiver.running.send_replace(true);
+            receiver.gate.send_modify(|gate| gate.ready = true);
+            (sender, receiver)
+        };
+        let (sender, mut receiver) = stalled();
+        let mut accepted: Vec<_> = (0..COMMAND_CAPACITY)
+            .map(|_| sender.try_send(PaneInput::Text("a".into())).unwrap())
+            .collect();
+        let refused = |input| sender.try_send(input).unwrap_err() == PaneInputSubmitError::Full;
+        assert!(refused(PaneInput::Text(")".into())));
+        assert!(refused(PaneInput::Enable), "no room to resume yet");
+
+        // The pane catches up. What was accepted is still sent, and nothing after the refused key.
+        for receipt in &mut accepted {
+            let queued = receiver.commands.try_recv().unwrap();
+            assert!(receiver.gate.borrow().allows(queued.epoch));
+            assert!(matches!(&queued.kind, Input::Text(text) if text == "a"));
+            queued.receipt.finish(PaneInputOutcome::Accepted);
+            assert_eq!(receipt.try_recv().unwrap(), PaneInputOutcome::Accepted);
+        }
+        assert!(refused(key("Enter", 0, false)));
+        assert!(refused(key("Enter", 0, true)));
+        assert!(refused(PaneInput::Submit("ls".into())));
+        assert!(receiver.commands.try_recv().is_err());
+
+        // Another pane is not concerned.
+        let (other, mut others) = stalled();
+        let _receipt = other.try_send(key("Enter", 0, false)).unwrap();
+        assert!(others.commands.try_recv().is_ok());
+
+        let _enabled = sender.try_send(PaneInput::Enable).unwrap();
+        let _receipt = sender.try_send(key("KeyC", 2, false)).unwrap();
+        let next = receiver.commands.try_recv().unwrap();
+        assert!(matches!(next.kind, Input::Enable));
+        let next = receiver.commands.try_recv().unwrap();
+        assert!(matches!(&next.kind, Input::Key(event) if event.key == "KeyC"));
+        assert!(
+            receiver.commands.try_recv().is_err(),
+            "something was replayed"
+        );
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ use crate::app::AppState;
 use crate::back::BackLayer;
 use crate::fonts::CellMetrics;
 use crate::icons;
-use crate::model::{InputState, Occurrence, PaneView, SubmitFate};
+use crate::model::{InputState, Occurrence, PaneIdentity, PaneView, SubmitFate};
 use crate::terminal::Theme;
 use crate::theme::{self, Palette, ansi16};
 use crate::ui::{
@@ -38,36 +38,6 @@ pub const WELL: &str = "terminal-well";
 /// Most panes whose unsent text is held. Another pane gets an editor once there is room again.
 pub(crate) const HELD_PANES: usize = 16;
 
-/// The exact pane a line is typed for, however its attachment or its session's name changes.
-struct Owner {
-    remote: String,
-    daemon: String,
-    session: String,
-    runtime: String,
-    pane: String,
-}
-
-impl Owner {
-    fn of(pane: &PaneView) -> Self {
-        Self {
-            remote: pane.remote.clone(),
-            daemon: pane.session.daemon_id.clone(),
-            session: pane.session.session_id.clone(),
-            runtime: pane.session.session_instance_id.clone(),
-            pane: pane.pane_id.clone(),
-        }
-    }
-
-    /// Whether it is `pane`, without copying anything: this is asked after every key and event.
-    fn is(&self, pane: &PaneView) -> bool {
-        self.pane == pane.pane_id
-            && self.runtime == pane.session.session_instance_id
-            && self.session == pane.session.session_id
-            && self.daemon == pane.session.daemon_id
-            && self.remote == pane.remote
-    }
-}
-
 /// What is known of a line that is no longer in the editor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kept {
@@ -89,7 +59,7 @@ struct KeptLine {
 /// one is open, no other line is submitted that would need its place.
 struct PaneLine {
     id: Occurrence,
-    owner: Owner,
+    owner: PaneIdentity,
     edit: TextEdit,
     kept: Option<KeptLine>,
 }
@@ -153,7 +123,7 @@ impl PaneLines {
             None if self.lines.len() >= HELD_PANES => return,
             None => PaneLine {
                 id: Occurrence::fresh(),
-                owner: Owner::of(pane),
+                owner: PaneIdentity::of(pane),
                 edit: TextEdit::new(""),
                 kept: None,
             },
@@ -528,11 +498,16 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
         }
     };
     let enabled = pane.input == InputState::Enabled && !pane.paused;
+    let refusal = match pane.input {
+        InputState::Refused(refusal) if !pane.paused => Some(refusal),
+        _ => None,
+    };
     let well = col()
         .key(WELL)
         .role("terminal")
         .label(format!("Terminal {}", pane.title))
-        .focusable(enabled)
+        // After a refusal it keeps the keyboard, so that no key does something else instead.
+        .focusable(enabled || refusal.is_some())
         .no_focus_ring()
         .grow(1.0)
         .min_h(0.0)
@@ -548,11 +523,12 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
         .paint_order(1)
         .on_press(|s: &mut AppState| s.act(|model| model.activate_pane()))
         .on_key(|s: &mut AppState, event: &KeyEvent, tx: &mut Tx| {
-            let Some(input) = key_input(event, tx.key_repeat()) else {
+            let (key, repeat) = (tx.physical_key(), tx.key_repeat());
+            let Some(input) = key_input(event, repeat) else {
                 return false;
             };
             s.act(|model| {
-                model.pane_input(input);
+                model.pane_key(input, key, repeat);
             });
             true
         })
@@ -563,14 +539,37 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
     if let Some(notice) = pane.message()
         && presented
     {
-        room -= INPUT_STATUS;
+        let height = if refusal.is_some() {
+            PILL_HEIGHT
+        } else {
+            INPUT_STATUS
+        };
+        room -= height;
+        // The line can be checked once it is shown and every receipt for earlier input is in.
+        let settled = pane.running && pane.pending == 0;
+        let resume = refusal.map(|refusal| {
+            let resume = move |s: &mut AppState| s.act(|model| model.continue_input(refusal));
+            // Never reached by keys still being typed.
+            pill(
+                &format!("continue-input-{refusal}"),
+                None,
+                "Continue",
+                false,
+                settled,
+                p,
+                resume,
+            )
+            .tab_index(-1)
+            .shrink_by(0.0)
+        });
         page = page.child(
             row()
                 .key("input-status")
                 .paint_order(1)
                 .w_full()
-                .h(INPUT_STATUS)
+                .h(height)
                 .px(12.0)
+                .gap(8.0)
                 .center_y()
                 .child(
                     body(notice, 13.0, p.secondary)
@@ -579,7 +578,8 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
                         .max_lines(2)
                         .grow(1.0)
                         .min_w(0.0),
-                ),
+                )
+                .children(resume),
         );
     }
     let composes = !pane.paused && pane.running && !s.model.hardware_keyboard;
