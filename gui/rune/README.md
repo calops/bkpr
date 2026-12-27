@@ -113,7 +113,9 @@ To change the modifications, edit the patches, update `rune-sdk/RUNE-MODIFICATIO
 
 ### Updating the green phone preview
 
-Keep the last signed APK and its private preview keystore outside the checkout. The green bee alone doesn't identify the app: local builds of `dev.bkpr` have one too. Use `dev.bkpr.rune.experiment` and **never the official signing key**. Increase the experiment version code in `variant.sh` for each new preview, not for each rebuild.
+Keep the last signed APK and its private preview keystore outside the checkout. The green bee alone doesn't identify the app: local builds of `dev.bkpr` have one too. Use `dev.bkpr.rune.experiment` and **never the official signing key**.
+
+For a new preview, increase the experiment version code in `variant.sh` on the branch that will ship it. Check the last distributed preview, not just `main`: all previews of this package share one sequence. Rebuilds of the same preview keep its code.
 
 From the repo root in the [Rune shell](#running-it), with `PREVIOUS`, `KEYSTORE` and `ALIAS` set to the last preview APK, its keystore path and key alias:
 
