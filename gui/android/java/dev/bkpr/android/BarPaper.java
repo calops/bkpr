@@ -1,6 +1,6 @@
 package dev.bkpr.android;
 
-import android.animation.ArgbEvaluator;
+import android.animation.TimeInterpolator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.graphics.Bitmap;
@@ -11,6 +11,7 @@ import android.graphics.Rect;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.AnimationUtils;
 import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 
@@ -19,8 +20,12 @@ import android.widget.FrameLayout;
  * under them. It lies above the whole app, dialogs included, and takes no input.
  */
 final class BarPaper extends View {
-    /** As `NAVIGATION` in theme.rs, whose curve it also follows, at which pages change and dialogs dim them. */
+    /** As `NAVIGATION` in theme.rs, at which pages change and dialogs dim them. */
     private static final int CHANGE_MILLIS = 300;
+    private static final TimeInterpolator CHANGE = new PathInterpolator(0.22f, 0.80f, 0.18f, 1);
+    /** As Rune's `REDUCED_FADE`, which it still fades with while Android's animations are off. */
+    private static final int REDUCED_MILLIS = 180;
+    private static final TimeInterpolator REDUCED = new PathInterpolator(0.42f, 0, 0.58f, 1);
 
     private final Paint paint = new Paint();
     private final Rect area = new Rect();
@@ -34,7 +39,13 @@ final class BarPaper extends View {
     private int shadedBar;
     /** The colour drawn now. */
     private int color = Color.TRANSPARENT;
-    private ValueAnimator change;
+    /** The change under way: its colours, when it began, and whether animations are off. */
+    private int from;
+    private int to;
+    private long began;
+    private boolean reduced;
+    // Not an animator: that would jump to its end while animations are off.
+    private final Runnable step = this::step;
 
     private BarPaper(Activity activity, boolean up) {
         super(activity);
@@ -68,31 +79,44 @@ final class BarPaper extends View {
             getLayoutParams().height = height;
             requestLayout();
         }
-        if (change != null) {
-            change.cancel();
-        }
+        removeCallbacks(step);
         boolean shown = getVisibility() == VISIBLE;
         if (bar == 0 && !shown) {
             return;
         }
-        int from = shown ? color : clear(wanted);
-        int to = bar > 0 ? wanted : clear(color);
+        from = shown ? color : clear(wanted);
+        to = bar > 0 ? wanted : clear(color);
         if (from == to) {
             settle(to);
             return;
         }
         paint(from);
         setVisibility(VISIBLE);
-        change = ValueAnimator.ofObject(new ArgbEvaluator(), from, to);
-        change.setDuration(CHANGE_MILLIS);
-        change.setInterpolator(new PathInterpolator(0.22f, 0.80f, 0.18f, 1));
-        change.addUpdateListener(at -> {
-            paint((int) at.getAnimatedValue());
-            if (at.getAnimatedFraction() == 1) {
-                settle(to);
-            }
-        });
-        change.start();
+        reduced = !ValueAnimator.areAnimatorsEnabled();
+        began = AnimationUtils.currentAnimationTimeMillis();
+        postOnAnimation(step);
+    }
+
+    private void step() {
+        float time = AnimationUtils.currentAnimationTimeMillis() - began;
+        float part = Math.max(time, 0) / (reduced ? REDUCED_MILLIS : CHANGE_MILLIS);
+        if (part >= 1) {
+            settle(to);
+            return;
+        }
+        paint(mix((reduced ? REDUCED : CHANGE).getInterpolation(part)));
+        postOnAnimation(step);
+    }
+
+    /** The colour `part` of the way, mixed as Rune blends a fading scrim. */
+    private int mix(float part) {
+        int mixed = 0;
+        for (int shift = 0; shift < 32; shift += 8) {
+            int start = from >>> shift & 0xff;
+            int end = to >>> shift & 0xff;
+            mixed |= Math.round(start + part * (end - start)) << shift;
+        }
+        return mixed;
     }
 
     private static int clear(int color) {
