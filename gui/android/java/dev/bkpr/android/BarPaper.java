@@ -3,13 +3,11 @@ package dev.bkpr.android;
 import android.animation.ArgbEvaluator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.LinearGradient;
 import android.graphics.Paint;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffColorFilter;
-import android.graphics.Shader;
+import android.graphics.Rect;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -25,12 +23,14 @@ final class BarPaper extends View {
     private static final int CHANGE_MILLIS = 300;
 
     private final Paint paint = new Paint();
+    private final Rect area = new Rect();
     private final boolean up;
     /** What was last asked for. */
     private int bar;
     private int height;
     private int target;
-    /** The bar the gradient was made for. */
+    /** How opaque each row of pixels is, and the bar that is for. */
+    private Bitmap rows;
     private int shadedBar;
     /** The colour drawn now. */
     private int color = Color.TRANSPARENT;
@@ -107,25 +107,34 @@ final class BarPaper extends View {
 
     private void paint(int now) {
         color = now;
-        paint.setColorFilter(new PorterDuffColorFilter(now, PorterDuff.Mode.SRC_IN));
+        paint.setColor(now);
         invalidate();
     }
 
-    /** The stops of `under_bars` in ui.rs, which the colour filter then colours. */
+    /**
+     * Work out each row from the stops of `under_bars` in ui.rs. A gradient shader would do, but the
+     * emulator's draws the last row almost opaque, as a line across the page.
+     */
     private void shade() {
         shadedBar = bar;
-        float end = height;
-        float[] stops = {0, 0.75f * bar / end, bar / end, (bar + end) / 2 / end, 1};
+        float[] stops = {0, 0.75f * bar, bar, (bar + height) / 2f, height};
         float[] alphas = {0.97f, 0.92f, 0.74f, 0.26f, 0};
-        int[] shades = new int[alphas.length];
-        for (int at = 0; at < shades.length; at++) {
-            shades[at] = Math.round(alphas[at] * 255) << 24;
+        int[] shades = new int[height];
+        int next = 1;
+        for (int row = 0; row < height; row++) {
+            float middle = row + 0.5f;
+            while (middle > stops[next]) {
+                next++;
+            }
+            float part = (middle - stops[next - 1]) / (stops[next] - stops[next - 1]);
+            float alpha = alphas[next - 1] + part * (alphas[next] - alphas[next - 1]);
+            shades[up ? height - 1 - row : row] = Math.round(alpha * 255) << 24;
         }
-        paint.setShader(new LinearGradient(
-            0, up ? end : 0, 0, up ? 0 : end, shades, stops, Shader.TileMode.CLAMP));
+        rows = Bitmap.createBitmap(shades, 1, height, Bitmap.Config.ALPHA_8);
     }
 
     @Override protected void onDraw(Canvas canvas) {
-        canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
+        area.set(0, 0, getWidth(), getHeight());
+        canvas.drawBitmap(rows, null, area, paint);
     }
 }
