@@ -10,11 +10,10 @@ and util-linux with unprivileged user/mount namespace support):
       --client gui/transport/target/debug/bkpr-foreground-transport \
       --out target/smoke/foreground-ssh
 
-Pass --catalog with the built bkpr-foreground-transport CLI and a native
-Bkpr v0.12.0 pair to check metadata-only discovery against the same private
+Pass --catalog to check metadata-only discovery against the same private
 OpenSSH fixture:
 
-  python3 -I gui/transport-smoke/run.py --pair /path/to/bkpr-0.12.0/bin \
+  python3 -I gui/transport-smoke/run.py --pair target/debug \
       --client gui/transport/target/debug/bkpr-foreground-transport \
       --catalog --out target/smoke/foreground-catalog
 
@@ -30,6 +29,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 import errno
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -226,7 +226,37 @@ def stable_inspect(inspect: dict, created: dict, cwd: Path, home: str) -> dict:
                 "exit_code": None, "isolated_environment": True}
     require({key: pane[key] for key in expected} == expected,
             "inspect did not return the expected live fixture pane metadata")
-    return {"workspace": workspace, "pane": expected}
+    return {"workspace": workspace, "pane": expected, "chat_panes": registry.get("chat_panes", [])}
+
+
+def without_chat(native: dict) -> dict:
+    """What `stable_inspect` returns for a client without chat panes: the daemon hides the workspace's own chat."""
+    workspace, (chat,) = native["workspace"], native["chat_panes"]
+    require(chat["workspace_id"] == workspace["id"], "the native chat pane belongs to another workspace")
+    chat_window, = (window for window in workspace["windows"] if window["id"] == chat["window_id"])
+    require(chat_window["layout"] == {"kind": "chat", "pane_id": chat["id"]},
+            "the native chat pane is not alone in its window")
+    windows = [window for window in workspace["windows"] if window is not chat_window]
+    return {**native, "workspace": {**workspace, "windows": windows}, "chat_panes": []}
+
+
+def differences(seen: object, expected: object, path: str = "inspect"):
+    """Name each field in which two inspections differ, with a short excerpt of both values."""
+    if isinstance(seen, dict) and isinstance(expected, dict):
+        for key in sorted(seen.keys() | expected.keys()):
+            yield from differences(seen.get(key, "(missing)"), expected.get(key, "(missing)"), f"{path}.{key}")
+    elif isinstance(seen, list) and isinstance(expected, list) and len(seen) == len(expected):
+        for index, pair in enumerate(zip(seen, expected)):
+            yield from differences(*pair, f"{path}[{index}]")
+    elif seen != expected:
+        if isinstance(seen, list) and isinstance(expected, list):
+            path = f"{path} ({len(seen)} entries instead of {len(expected)})"
+        yield f"{path}: {seen!r:.120} instead of {expected!r:.120}"
+
+
+def require_inspect(seen: dict, expected: dict, message: str) -> None:
+    if seen != expected:
+        raise RuntimeError(f"{message}: {'; '.join(islice(differences(seen, expected), 4))}")
 
 
 def prepare_ssh(owned: OwnedProcesses, tools: dict[str, Path], root: Path, handoff: Path | None,
@@ -505,13 +535,14 @@ def exercise_catalog(owned: OwnedProcesses, listener: socket.socket, bridge: soc
             "SSH host discovery did not return exactly the private session's projected catalog")
     selected, = sessions
     workspace = metadata["workspace"]
-    window, = workspace["windows"]
+    window, = (entry for entry in workspace["windows"] if entry["id"] == metadata["pane"]["window_id"])
     selection = ("--list-panes", selected["name"], "--expect-daemon-id", selected["daemon_id"])
     panes = successful("catalog-panes", b"helper", *selection, "--expect-session-id", selected["session_id"])
     require(panes == {"session": session, "workspaces": [{
         "workspace_id": workspace["id"], "workspace_name": workspace["name"], "panes": [{
             "window_id": window["id"], "window_name": window["name"],
             "pane_id": metadata["pane"]["id"], "title": metadata["pane"]["title"],
+            "harness": None, "program_state": None, "repository": None,
         }]}]}, "SSH workspace catalog did not return exactly the live fixture identities and metadata")
 
     wrong_session_id = str(uuid.UUID(int=uuid.UUID(selected["session_id"]).int ^ 1))
@@ -566,9 +597,6 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
         root: Path, receipt: dict, *, catalog: bool) -> None:
     cwd = Path(owned.env["HOME"])
     versions = pair_versions(owned, bkpr, bkprd, cwd)
-    version = versions["bkpr"].split()[-1]
-    if catalog:
-        require(version == "0.12.0", "--catalog requires the native Bkpr v0.12.0 pair")
     receipt["binaries"] = {exe.name: {"sha256": digest(exe), "version": versions.get(exe.name)}
                            for exe in (bkpr, bkprd, client, tools["sshd"])}
     ssh_root = root / "ssh"
@@ -605,8 +633,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
                     require(request(owned, bkpr, family, host, "daemon_info")["daemon"] == daemon_info
                             and request(owned, bkpr, family, endpoint, "session_info")["session"] == session,
                             "discovery changed the native daemon or session instance")
-                    require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd,
-                                           str(cwd)) == before, "discovery changed native pane metadata or layout")
+                    current = stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd))
+                    require_inspect(current, before, "discovery changed native pane metadata or layout")
                     require((current := process_identity(pid)) and current["birth"] == pane_birth["birth"]
                             and current["state"] not in ("Z", "X"), "discovery changed the native pane birth")
                     pane_id = created["pane_id"]
@@ -654,8 +682,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
     if not catalog:
         remote = json.loads(stdout)
         require(remote["session"] == session, "SSH session identity did not match the live native session")
-        require(stable_inspect(remote["inspect"], created, cwd, str(cwd)) == before,
-                "remote inspect did not match the native metadata")
+        require_inspect(stable_inspect(remote["inspect"], created, cwd, str(cwd)), without_chat(before),
+                        "remote inspect did not match the native metadata")
         require(remote["detached"] is True, "foreground transport did not report normal detach")
         scene = remote["pane"]
         require(scene["pane_id"] == created["pane_id"] and scene["size"] == SIZE and scene["scene_revision"] > 0,
@@ -664,8 +692,8 @@ def run(owned: OwnedProcesses, tools: dict[str, Path], bkpr: Path, bkprd: Path, 
         require(1 <= len(sample) <= 4 and all(isinstance(row, str) and len(row) <= 32 for row in sample)
                 and sample[0].rstrip() == MARKER, "remote scene did not contain the fixture PTY's printed marker")
         success["scene"] = scene
-        require(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd)) == before,
-                "detach changed native pane metadata or layout")
+        require_inspect(stable_inspect(request(owned, bkpr, family, endpoint, "inspect"), created, cwd, str(cwd)),
+                        before, "detach changed native pane metadata or layout")
         require((after := process_identity(pid)) and after["birth"] == pane_birth["birth"]
                 and after["state"] not in ("Z", "X") and daemon.poll() is None,
                 "detach did not leave the original pane process and daemon alive")

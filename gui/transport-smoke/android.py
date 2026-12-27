@@ -214,11 +214,13 @@ class AndroidLab:
         return match[1] if match else None
 
     def top_resumed_activity(self) -> str | None:
+        """The component on top, with its full class name as in `focused_activity`."""
         output = self.shell("read resumed activity", "dumpsys", "activity", "activities")
         # Android 10 names it only as `ResumedActivity:`, which later versions may print as well.
         for name in ("topResumedActivity=", r"ResumedActivity:\s*"):
             if match := re.search(rf"(?m)^\s*{name}ActivityRecord\{{\S+ u0 (\S+)", output):
-                return match[1]
+                # This report shortens a class inside the app's own package.
+                return re.sub(r"^([^/]+)/\.", r"\1/\1.", match[1])
         return None
 
     def keyboard_visible(self) -> bool:

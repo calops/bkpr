@@ -555,7 +555,7 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
     driver.wait(
         "session_to_catalog_ms",
         |s| s.model.visit().is_some_and(|visit| visit.catalog.is_some()),
-        |s| s.model.message.as_ref().map(|(message, _)| message.clone()),
+        |s| remote_failure(s, &host),
     )?;
     let (workspace, pane_id) = {
         let visit = driver.state().model.visit().context("visit closed")?;

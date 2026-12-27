@@ -19,11 +19,11 @@ from run import require, wait_for
 from android import PACKAGE
 from android_chat import COMPOSER, accepted, send, stored, write
 from android_checks import check_result, run
-from android_fixes import DRAFTS, LINE, draft_panes, open_drafts, tap_row, tap_shown
+from android_fixes import DRAFTS, LINE, draft_panes, open_drafts, tap_row
 from android_keyboard import mask_dots
 from android_prompts import DeviceKey, onboard
 from push import (background, boot_device, editor, foreground_control, install, labelled, sign_in_with_password,
-                  tap_foreground)
+                  tap_foreground, tap_shown)
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
 

@@ -140,6 +140,25 @@ def open_shell(lab, host, pane, workspace, save=None):
              "the pane did not become ready for input", 30)
 
 
+def shell_line(host, pane):
+    """What the last row of the shell in `pane` holds after its prompt."""
+    rows = ["".join(cell["text"] or " " for cell in row["cells"]).strip()
+            for row in inspect_pane(host, pane)["frame"]["rows"]]
+    return next((row for row in reversed(rows) if row), "").partition("$")[2].strip()
+
+
+def type_into_shell(lab, host, pane, *parts):
+    """Type `parts` on one shell line, each once the shell shows the one before.
+
+    Injected keys have no gaps, and the app refuses keys while 16 wait to be sent. No part may be longer.
+    """
+    typed = ""
+    for part in parts:
+        lab.shell("type into the pane", "input", "text", shlex.quote(part.replace(" ", "%s")))
+        typed += part
+        wait_for(lambda: shell_line(host, pane) == typed.strip(), f"the shell does not show {typed!r}")
+
+
 def write(lab, text, label=COMPOSER):
     """Focus the composer named `label` and type `text`."""
     tap_foreground(lab, label)
@@ -241,17 +260,12 @@ def check_chat(args, lab, host, sshd, proof):
 
 def check_held_keys(lab, host, pane, out):
     """A held letter repeats until its release, and a held Backspace then erases all of it."""
-    def line():
-        rows = ["".join(cell["text"] or " " for cell in row["cells"]).strip()
-                for row in inspect_pane(host, pane)["frame"]["rows"]]
-        return next((row for row in reversed(rows) if row), "").partition("$")[2].strip()
-
     def settled():
-        seen = line()
+        seen = shell_line(host, pane)
         time.sleep(1)
-        return seen if line() == seen else None
+        return seen if shell_line(host, pane) == seen else None
 
-    require(line() == "", f"The shell already holds {line()!r}")
+    require((held := shell_line(host, pane)) == "", f"The shell already holds {held!r}")
     letter = lab.hold_hardware("KEY_X", 1.5, out / "held-letter-kernel.txt")
     # Android's own recent key events show whether it repeated the key, whatever the app made of them.
     (out / "held-letter-android.txt").write_text(lab.shell("read Android's recent input", "dumpsys", "input", timeout=20))
@@ -283,9 +297,24 @@ def check_history(lab, host, proof):
         lab.shell("drag the chat down", "input", "swipe", width // 2, round(height * 0.25),
                   width // 2, round(height * (0.25 + share)), milliseconds)
 
+    def at_rest():
+        """The screen once its posts stay in place. Dragged past the top, they spring back after the finger lifts."""
+        shot = lab.screenshot()[:2]
+
+        def still():
+            nonlocal shot
+            # Far enough apart to see the end of the spring move.
+            time.sleep(0.2)
+            earlier, shot = shot, lab.screenshot()[:2]
+            band = (0, height // 4, width, height * 3 // 4)
+            return shot if earlier[1].crop(band).tobytes() == shot[1].crop(band).tobytes() else None
+
+        return wait_for(still, "the dragged posts did not come to rest", 8)
+
     def tops(screen):
-        """The top of each archived post in view, by its number."""
-        words = lab.words(screen)
+        """The top of each archived post in view, by its number. One partly under the glass bars can read as another."""
+        words = [row for row in lab.words(screen) if height * 0.17 <= int(row["top"])
+                 and int(row["top"]) + int(row["height"]) <= height * 0.85]
         found = ((number, label_control(words, archived(number))) for number in range(1, ARCHIVED + 1))
         return {number: control["text_bounds"][1] for number, control in found if control}
 
@@ -300,9 +329,9 @@ def check_history(lab, host, proof):
     with frozen(host):
         pull(300)
         pull(300)
-        before = lab.screenshot()[:2]
+        before = at_rest()
         pull(300)
-        held = lab.screenshot()[:2]
+        held = at_rest()
     for name, (png, _) in (("history-top", before), ("history-held", held)):
         lab.save(name, png)
     first, second = tops(before[1]), tops(held[1])
@@ -355,9 +384,7 @@ def check_shells(args, lab, host, sshd, proof):
     for attempt in ("first", "after-cut"):
         # The fixture's hardware keyboard types straight into the terminal.
         open_shell(lab, host, bench, BENCH, save=f"bench-{attempt}")
-        # Injected keys have no gaps, and the shared transport refuses more than 16 at once.
-        for part in ("echo%s", attempt, "-$((40+2))"):
-            lab.shell("type into the pane", "input", "text", shlex.quote(part))
+        type_into_shell(lab, host, bench, "echo ", attempt, "-$((40+2))")
         lab.key("ENTER")
         foreground_control(lab, f"{attempt}-42", save=f"terminal-{attempt}", text_only=True)
         if attempt == "first":
