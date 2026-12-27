@@ -65,14 +65,13 @@ const LARGE_UPDATE: usize = 1 << 20;
 const HOST: (&str, &str) = ("bkpr-widget-host", "BKPR_WIDGET_HOST");
 /// The same for the program that draws on the GPU. Without it, the CPU draws everything.
 const GPU: (&str, &str) = ("bkpr-widget-gpu", "BKPR_WIDGET_GPU");
-/// Pixel bytes a second that all visible widgets share equally.
 const PIXELS: PixelBudget = PixelBudget {
     cpu: 400 << 20,
     gpu: 1200 << 20,
 };
 static LIMITS: Limits = Limits::new(MAX_RUNNING, 2, PIXELS);
 
-/// Where a widget may draw. Its content picks the height.
+/// `bkpr_widget_client::Area` in cells of the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Area {
     /// Width the script lays out for, in pixels.
@@ -1050,7 +1049,7 @@ impl Item {
         Some((x as i32, y as i32))
     }
 
-    /// Queue an input, or refuse it. Never refuses a release or a leave.
+    /// Queue an input for the surface on screen. Refuses it without one, or as `Worker::send`.
     fn send(&self, input: Input) -> bool {
         let (Some(worker), Some(displayed)) = (&self.worker, self.displayed) else {
             return false;
@@ -1324,29 +1323,6 @@ mod tests {
         }
     }
 
-    // The check goes through `/proc`, and only Linux runs these programs.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_program_that_can_run_and_nobody_can_change_is_trusted() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("host");
-        assert!(trusted(&path).is_err(), "absent");
-        std::fs::write(&path, "").unwrap();
-        for (mode, usable) in [
-            (0o555, true),
-            (0o500, true),
-            (0o444, false),
-            (0o755, false),
-            (0o575, false),
-        ] {
-            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
-            assert_eq!(trusted(&path).is_ok(), usable, "{mode:o}");
-        }
-        assert!(trusted(directory.path()).is_err(), "a directory");
-        assert!(trusted(Path::new("host")).is_err(), "relative");
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn nothing_is_downloaded_for_a_host_that_stopped_being_usable() {
@@ -1429,7 +1405,8 @@ mod tests {
     }
 
     fn inputs(widgets: &InlineWidgets) -> Vec<Input> {
-        widgets.worker().take_inputs()
+        let inputs = widgets.worker().take_inputs();
+        inputs.into_iter().map(|(_, input)| input).collect()
     }
 
     #[test]
@@ -1577,6 +1554,75 @@ mod tests {
         tiler.changed([0, 0, 1, 1]);
         let pixels = vec![255; width as usize * height as usize * 4];
         tiler.encode(&pixels).unwrap().unwrap().output
+    }
+
+    #[test]
+    fn a_later_change_sends_only_its_tile_into_the_view_it_has() {
+        let mut widgets = InlineWidgets::unanswered(KEY, None);
+        paint(&mut widgets, (0, 0), 40);
+        let area = widgets.items[0].area.unwrap();
+        let surface = area.pixels().surface(90.0).unwrap();
+        assert_eq!(surface.pixels, (400, 100), "four tiles of up to 128 pixels");
+        let mut tiler = Tiler::default();
+        tiler.resize(area.pixels(), surface).unwrap();
+        let mut pixels = vec![0; 400 * 100 * 4];
+        let first = tiler.encode(&pixels).unwrap().unwrap();
+        assert!(first.output.fit.is_some());
+        assert!(tiler.encode(&pixels).unwrap().is_none(), "nothing changed");
+        let changed = (5 * 400 + 300) * 4;
+        pixels[changed..changed + 4].fill(255);
+        tiler.changed([300, 5, 301, 6]);
+        let second = tiler.encode(&pixels).unwrap().unwrap();
+        assert!(second.output.fit.is_none());
+        assert_eq!((first.bytes, second.bytes), (pixels.len(), 128 * 100 * 4));
+        let mut show = |output| {
+            let update = Update {
+                revision: 1,
+                output,
+            };
+            widgets.worker().answer(Ok(update));
+            widgets.poll_with_fence(&mut Vec::new(), false);
+            widgets.items[0].frame.images.clone()
+        };
+        let (before, after) = (show(first.output), show(second.output));
+        assert_eq!((before.len(), after.len()), (4, 4));
+        let old = |image: &&Arc<_>| before.iter().any(|old| Arc::ptr_eq(old, image));
+        assert_eq!(after.iter().filter(old).count(), 3);
+    }
+
+    #[test]
+    fn input_names_the_surface_on_screen_in_its_own_pixels() {
+        let mut widgets = InlineWidgets::unanswered(KEY, None);
+        for (revision, columns) in [(1, 40), (2, 30)] {
+            paint(&mut widgets, (0, 0), columns);
+            let area = widgets.items[0].area.unwrap();
+            let surface = area.pixels().surface(85.0).unwrap();
+            assert_ne!(surface.pixels.1 % HISTORY.cell_height, 0);
+            let output = tiles(area, surface);
+            widgets.worker().answer(Ok(Update { revision, output }));
+            widgets.poll_with_fence(&mut Vec::new(), false);
+            paint(&mut widgets, (0, 0), columns);
+            let at = (KEY, (1, 1));
+            widgets.pointer(Some(at));
+            widgets.press(at);
+            widgets.release(Some(at));
+            widgets.pointer(None);
+            let (targets, sent): (Vec<_>, Vec<_>) =
+                widgets.worker().take_inputs().into_iter().unzip();
+            assert_eq!(targets, [(revision, surface.pixels); 4]);
+            assert!(
+                matches!(
+                    sent[..],
+                    [
+                        Input::Move(..),
+                        Input::Down(..),
+                        Input::Up(..),
+                        Input::Leave
+                    ]
+                ),
+                "{sent:?}"
+            );
+        }
     }
 
     #[test]
@@ -1730,6 +1776,9 @@ mod tests {
         assert!(widgets.has_room());
         let running = widgets.items.iter().filter(|item| item.worker.is_some());
         assert_eq!(running.count(), MAX_RUNNING - 1);
+        let wakes = |item: &Item| Some(item.worker.as_ref()?.wake_fd());
+        let running: Vec<_> = widgets.items.iter().filter_map(wakes).collect();
+        assert_eq!(widgets.wake_fds().collect::<Vec<_>>(), running);
     }
 
     #[test]

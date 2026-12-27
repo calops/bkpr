@@ -63,7 +63,8 @@
           ./vendor/libghostty-rs
           ./vendor/vnc-rs
           ./integration
-          # The client's tests check its limits and colors against the widget host's.
+          # Tests check the limits of bkpr-widget-client and the colors of bkpr-client
+          # against the widget host's.
           ./experiments/psychoscript-widget/src/wire.rs
         ];
       };

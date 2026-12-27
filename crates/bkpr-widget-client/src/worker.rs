@@ -4,7 +4,7 @@ use crate::{
     area::{Area, Surface},
     process::{Gpu, GpuState, Host, Picture, Program, draw, rectangles, reply},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
@@ -12,7 +12,7 @@ use std::{
         fd::{AsRawFd, RawFd},
         unix::net::UnixStream,
     },
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -36,7 +36,7 @@ const MAX_INPUTS: usize = 32;
 /// a row, the widget moves to the GPU and stays there.
 const SLOW_FRAMES: (Duration, u32) = (FRAME_INTERVAL, 8);
 
-/// Pixel bytes a second that all visible widgets share equally.
+/// Pixel bytes a second that all visible widgets share equally. Neither may be zero.
 #[derive(Clone, Copy, Debug)]
 pub struct PixelBudget {
     /// For widgets drawn on the CPU.
@@ -62,7 +62,12 @@ pub struct Limits {
 
 impl Limits {
     /// Let `running` host processes exist and `drawing` of them work on a frame at once.
+    ///
+    /// # Panics
+    ///
+    /// When a pixel budget is zero, as nothing could ever be drawn.
     pub const fn new(running: usize, drawing: usize, pixels: PixelBudget) -> Self {
+        assert!(pixels.cpu > 0 && pixels.gpu > 0, "an empty pixel budget");
         Self {
             running: Semaphore::const_new(running),
             drawing: Semaphore::const_new(drawing),
@@ -151,11 +156,15 @@ pub struct Script {
     pub source: String,
     /// Runs the script and draws on the CPU.
     pub host: Program,
-    /// Draws what the CPU can't, or not fast enough.
+    /// Draws what the CPU can't, or not fast enough. Its only argument, if any, is a private
+    /// directory for its driver's cache. The run that fills that cache gets `fill` after it.
     pub gpu: Option<Program>,
 }
 
 /// Turns changed pixels into what one client shows. Runs on a thread of its own.
+///
+/// An error ends the widget, and `Worker::take` returns it. So does a panic, in builds where
+/// panics unwind.
 pub trait Encoder: Send + 'static {
     /// What the client takes and shows.
     type Output: Send + 'static;
@@ -194,9 +203,11 @@ pub struct Presentation<'a> {
     pub area: Option<(u64, Area)>,
     /// Whether any of it is in sight. Without that, it gets no frame requests.
     pub visible: bool,
-    /// Visible widgets, this one included, that share the pixel budget.
+    /// Visible widgets, this one included, that share the pixel budget. Zero counts as one.
     pub sharing: u32,
-    /// Theme colors as the host reads them. `None` keeps the ones it has.
+    /// Theme colors as the host reads them: six hexadecimal digits for each of `NAMES` in
+    /// `experiments/psychoscript-widget/src/wire.rs`, in that order and with nothing between
+    /// them. `None` keeps the ones it has.
     pub colors: Option<&'a Arc<str>>,
 }
 
@@ -244,6 +255,16 @@ struct Untold {
     since: Duration,
 }
 
+#[derive(Debug, PartialEq)]
+enum Handover {
+    Now,
+    /// After this time, or once something changes. `None` while the client still has one to
+    /// take, which must not be replaced: only it carries its changes.
+    Wait(Option<Duration>),
+    Outdated,
+    Stopped,
+}
+
 impl<T> Shared<T> {
     fn count(&mut self, now: Instant) {
         let Some(counted) = &mut self.counted else {
@@ -264,6 +285,22 @@ impl<T> Shared<T> {
             self.untold.before += std::mem::take(&mut self.untold.since);
         }
         self.visible = visible;
+    }
+
+    /// Whether an update drawn for this area can be handed to the client now. `paced` is when
+    /// the pixels of the one before are paid for.
+    fn handover(&self, revision: u64, paced: Instant, now: Instant) -> Handover {
+        if self.stopped {
+            Handover::Stopped
+        } else if self.area.is_some_and(|(wanted, _)| wanted != revision) {
+            Handover::Outdated
+        } else if self.ready.is_some() {
+            Handover::Wait(None)
+        } else if let Some(left) = paced.checked_duration_since(now) {
+            Handover::Wait(Some(left))
+        } else {
+            Handover::Now
+        }
     }
 
     fn take_time(&mut self, now: Instant) -> Untold {
@@ -298,10 +335,8 @@ impl<T: Send + 'static> Worker<T> {
         std::thread::Builder::new()
             .name("inline-widget".into())
             .spawn(move || {
-                let admitted = futures::executor::block_on(
-                    canceled.run_until_cancelled(limits.running.acquire()),
-                );
-                let Some(Ok(permit)) = admitted else { return };
+                let place = futures::executor::block_on(admitted(&limits.running, &canceled));
+                let Some(permit) = place else { return };
                 let result = prepare(&canceled).and_then(|script| {
                     run(
                         script,
@@ -324,7 +359,8 @@ impl<T: Send + 'static> Worker<T> {
         })
     }
 
-    /// Becomes readable when `take` may have something.
+    /// Becomes readable when `take` may have something. `take` clears it even for an update
+    /// that stays held, so call `take` again once there is no reason to hold it.
     pub fn wake_fd(&self) -> RawFd {
         self.wake.as_raw_fd()
     }
@@ -412,7 +448,7 @@ fn encode<E: Encoder>(
 ) -> Result<()> {
     let mut target: Option<(u32, Vec<u8>)> = None;
     let mut publish_at = Instant::now();
-    for mut picture in pictures {
+    'pictures: for mut picture in pictures {
         let budget = pixel_budget.of(picture.on_gpu);
         let revision = picture.revision;
         {
@@ -449,23 +485,18 @@ fn encode<E: Encoder>(
             continue;
         };
         let mut shared = lock.lock().unwrap();
-        while !shared.stopped && shared.area.is_none_or(|(wanted, _)| wanted == revision) {
-            if shared.ready.is_some() {
-                shared = changed.wait(shared).unwrap();
-            } else if let Some(left) = publish_at.checked_duration_since(Instant::now()) {
-                shared = changed.wait_timeout(shared, left).unwrap().0;
-            } else {
-                break;
+        loop {
+            match shared.handover(revision, publish_at, Instant::now()) {
+                Handover::Now => break,
+                Handover::Wait(None) => shared = changed.wait(shared).unwrap(),
+                Handover::Wait(Some(left)) => {
+                    shared = changed.wait_timeout(shared, left).unwrap().0;
+                }
+                Handover::Outdated => continue 'pictures,
+                Handover::Stopped => return Ok(()),
             }
         }
-        if shared.stopped {
-            return Ok(());
-        }
-        if shared.area.is_some_and(|(wanted, _)| wanted != revision) {
-            continue;
-        }
-        let share = bytes as u64 * u64::from(shared.sharing.max(1)) * 1_000_000 / budget;
-        publish_at = Instant::now() + Duration::from_micros(share);
+        publish_at = Instant::now() + share(bytes as u64, shared.sharing, budget);
         shared.ready = Some(Ok(Update { revision, output }));
         drop(shared);
         let _ = notify.write_all(&[1]);
@@ -481,6 +512,15 @@ fn run<E: Encoder>(
     state: &(Mutex<Shared<E::Output>>, Condvar),
     notify: &UnixStream,
 ) -> Result<()> {
+    // When one thread ends, the other may be waiting for it, for a change or for its turn to
+    // draw. This also runs during a panic, so it must not panic itself.
+    let stop = || {
+        let mut shared = state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        shared.stopped = true;
+        drop(shared);
+        state.1.notify_all();
+        limits.1.cancel();
+    };
     std::thread::scope(|scope| {
         let (send, pictures) = mpsc::sync_channel(0);
         let (emptied, reuse) = mpsc::channel();
@@ -488,17 +528,51 @@ fn run<E: Encoder>(
         let encoder = std::thread::Builder::new()
             .name("inline-encoder".into())
             .spawn_scoped(scope, move || {
+                let _stop = OnDrop(stop);
                 encode(&mut encoder, budget, pictures, emptied, state, notify)
             })?;
         // Ends the encoder by dropping its channel.
         let result = produce(script, permit, limits, (send, reuse), state, notify);
         if result.is_err() {
             // A failed producer has no more deltas to preserve behind a terminal fence.
-            state.0.lock().unwrap().stopped = true;
-            state.1.notify_all();
+            stop();
         }
-        encoder.join().expect("encoder panicked").and(result)
+        let encoded = encoder.join();
+        encoded
+            .unwrap_or_else(|_| Err(anyhow!("its encoder panicked")))
+            .and(result)
     })
+}
+
+/// Calls this when dropped, so also during a panic.
+struct OnDrop<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Wait for a place, unless canceled. A place that comes free at the same moment as the
+/// cancellation isn't taken.
+async fn admitted<'a>(
+    places: &'a Semaphore,
+    canceled: &CancellationToken,
+) -> Option<SemaphorePermit<'a>> {
+    let place = canceled.run_until_cancelled(places.acquire()).await?;
+    place.ok().filter(|_| !canceled.is_cancelled())
+}
+
+/// Time that this many pixel bytes are worth in the share of one of `sharing` widgets.
+fn share(bytes: u64, sharing: u32, budget: u64) -> Duration {
+    let bytes = bytes.saturating_mul(sharing.max(1).into());
+    Duration::from_micros(bytes.saturating_mul(1_000_000) / budget)
+}
+
+/// Rest between the starts of two frames: at least as long as this one kept a core busy, and
+/// as its pixels are worth, so a busy widget can't fill a core or the terminal.
+fn rest(busy: Duration, share: Duration) -> Duration {
+    FRAME_INTERVAL.max(busy * 2).max(share)
 }
 
 /// Ask for frames and pass them on, until the widget stops.
@@ -566,12 +640,15 @@ fn produce<T>(
                 };
             }
         }
-        let turn =
-            futures::executor::block_on(canceled.run_until_cancelled(limits.drawing.acquire()));
-        let Some(Ok(turn)) = turn else { return Ok(()) };
+        let Some(turn) = futures::executor::block_on(admitted(&limits.drawing, canceled)) else {
+            return Ok(());
+        };
         let (now, sharing, time, recolor);
         {
             let mut shared = lock.lock().unwrap();
+            if shared.stopped {
+                return Ok(());
+            }
             if !shared.visible || shared.area.is_none() {
                 // It went out of sight while others drew.
                 continue;
@@ -583,7 +660,7 @@ fn produce<T>(
                 moved = true;
                 settling = true;
             }
-            sharing = shared.sharing.max(1);
+            sharing = shared.sharing;
             recolor = shared.colors != colors;
             if recolor {
                 colors.clone_from(&shared.colors);
@@ -698,12 +775,9 @@ fn produce<T>(
         if slow >= SLOW_FRAMES.1 {
             gpu.start(notify, Instant::now() + GPU_DEADLINE);
         }
-        // Rest at least as long as this frame kept a core busy, and as its pixels are worth
-        // in this widget's share, so a busy one can't fill a core or the terminal.
-        let budget = limits.pixels.of(on_gpu);
-        let share = Duration::from_micros(reply.bytes * u64::from(sharing) * 1_000_000 / budget);
+        let share = share(reply.bytes, sharing, limits.pixels.of(on_gpu));
         let busy = scripted.unwrap_or_else(|| now.elapsed());
-        ready = now + FRAME_INTERVAL.max(busy * 2).max(share);
+        ready = now + rest(busy, share);
         due = reply.next.map(|next| ready.max(now + next));
         height = Some(reply.height);
         if wanted.surface(reply.height) != Some(surface) {
@@ -732,7 +806,7 @@ fn produce<T>(
     }
 }
 
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) mod testing;
 
 #[cfg(test)]

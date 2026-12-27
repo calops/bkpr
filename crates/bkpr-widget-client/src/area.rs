@@ -95,6 +95,30 @@ mod tests {
     }
 
     #[test]
+    fn a_surface_rounded_up_to_whole_cells_still_fits() {
+        let (columns, rows) = (500, 250);
+        let area = Area {
+            width: 4096,
+            limit: (columns * 13, rows * 19),
+            cell: (13, 19),
+            base: 19.0 / 18.0,
+            measure: 4500.0,
+            enlarge: true,
+        };
+        for height in [1.0, 4096.0 * 18.0 / 19.0, 10000.0] {
+            let (width, height) = area.surface(height).unwrap().pixels;
+            assert!(width.next_multiple_of(13) <= MAX_SIDE);
+            assert!(height.next_multiple_of(19) <= MAX_SIDE);
+        }
+        let wide = Area {
+            limit: (MAX_SIDE + 1, 19),
+            cell: (MAX_SIDE + 1, 19),
+            ..area
+        };
+        assert_eq!(wide.surface(100.0), None);
+    }
+
+    #[test]
     fn a_narrow_place_keeps_the_layout_and_shrinks_the_picture() {
         // A 376 point column at 2.625 pixels a point, laid out for 400 points.
         let area = Area {

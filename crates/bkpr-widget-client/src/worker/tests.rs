@@ -1,7 +1,11 @@
 use super::*;
 use crate::{host_wire, process::*};
 use anyhow::bail;
-use std::{path::Path, process::Command};
+use std::{
+    path::Path,
+    process::Command,
+    task::{Context as TaskContext, Poll, Waker},
+};
 
 const BUDGET: PixelBudget = PixelBudget {
     cpu: 400 << 20,
@@ -69,14 +73,19 @@ fn next(widget: &mut Worker<Shown>) -> Result<Shown> {
             return ready.map(|update| update.output);
         }
         assert!(Instant::now() < end);
-        let mut wake = libc::pollfd {
-            fd: widget.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one initialized descriptor owned by `widget`.
-        unsafe { libc::poll(&mut wake, 1, 1000) };
+        wakes(widget, 1000);
     }
+}
+
+/// Whether the widget's descriptor is readable, or becomes so within this time.
+fn wakes(widget: &Worker<Shown>, millis: i32) -> bool {
+    let mut wake = libc::pollfd {
+        fd: widget.wake_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one initialized descriptor owned by `widget`.
+    unsafe { libc::poll(&mut wake, 1, millis) == 1 }
 }
 
 fn first_picture(widget: &mut Worker<Shown>) -> Result<Surface> {
@@ -126,6 +135,243 @@ fn a_changed_rectangle_lands_in_its_place_on_an_empty_surface() {
     assert_eq!(&shown.pixels[start..start + 8], b"AAAABBBB");
     assert!(shown.pixels[..start].iter().all(|&byte| byte == 0));
     assert!(shown.pixels[start + 8..].iter().all(|&byte| byte == 0));
+}
+
+/// Fails for a new surface, or only once it gets the picture.
+#[derive(Clone, Copy)]
+enum Broken {
+    Resize,
+    Encode,
+    Panic,
+}
+
+impl Encoder for Broken {
+    type Output = Shown;
+
+    fn resize(&mut self, _area: Area, _surface: Surface) -> Result<()> {
+        ensure!(!matches!(self, Self::Resize), "no surface");
+        Ok(())
+    }
+
+    fn changed(&mut self, _rect: [u32; 4]) {}
+
+    fn encode(&mut self, _pixels: &[u8]) -> Result<Option<Encoded<Shown>>> {
+        assert!(!matches!(self, Self::Panic), "meant to panic");
+        bail!("no picture")
+    }
+}
+
+#[test]
+fn a_failed_encoder_ends_a_widget_at_rest_and_frees_its_place() {
+    for (broken, message) in [
+        (Broken::Resize, "no surface"),
+        (Broken::Encode, "no picture"),
+        (Broken::Panic, "its encoder panicked"),
+    ] {
+        let limits = limits();
+        // One frame, and then nothing that would make it ask for another.
+        let still = |_: &CancellationToken| Ok(script(STILL, None));
+        let mut failed = Worker::start(limits, broken, still).unwrap();
+        show(&failed, true);
+        assert_eq!(next(&mut failed).err().unwrap().to_string(), message);
+        // Only one may run, and the failed one hasn't been dropped.
+        let mut other = Worker::start(limits, Whole::default(), still).unwrap();
+        show(&other, true);
+        assert_eq!(first_picture(&mut other).unwrap().pixels, (400, 100));
+    }
+}
+
+#[test]
+fn a_widget_dropped_at_rest_frees_its_place() {
+    let limits = limits();
+    let still = |_: &CancellationToken| Ok(script(STILL, None));
+    let mut dropped = Worker::start(limits, Whole::default(), still).unwrap();
+    show(&dropped, true);
+    first_picture(&mut dropped).unwrap();
+    drop(dropped);
+    // Only one may run, and a place is free only after its process was reaped.
+    let mut other = Worker::start(limits, Whole::default(), still).unwrap();
+    show(&other, true);
+    first_picture(&mut other).unwrap();
+}
+
+/// Numbers its updates, and says when it makes one.
+struct Counting(u8, mpsc::Sender<u8>);
+
+impl Encoder for Counting {
+    type Output = Shown;
+
+    fn resize(&mut self, _area: Area, _surface: Surface) -> Result<()> {
+        Ok(())
+    }
+
+    fn changed(&mut self, _rect: [u32; 4]) {}
+
+    fn encode(&mut self, _pixels: &[u8]) -> Result<Option<Encoded<Shown>>> {
+        self.0 += 1;
+        let _ = self.1.send(self.0);
+        Ok(Some(Encoded {
+            output: Shown {
+                surface: None,
+                rects: Vec::new(),
+                pixels: vec![self.0],
+            },
+            bytes: 0,
+        }))
+    }
+}
+
+#[test]
+fn an_update_nobody_took_is_kept_and_the_next_one_waits() {
+    let (send, made) = mpsc::channel();
+    // Always wants another frame at once, and changes one pixel in each.
+    let mut widget = Worker::start(limits(), Counting(0, send), |_| {
+        Ok(script(
+            r"while read -r line; do case $line in f*)
+                printf '\0\0\0\0\0\220\137\1\0\1\0\0\0'
+                printf '\0\0\0\0\0\0\0\0\1\0\0\0\1\0\0\0AAAA';; esac; done",
+            None,
+        ))
+    })
+    .unwrap();
+    show(&widget, true);
+    let far = Duration::from_secs(10);
+    for number in 1..=2 {
+        assert_eq!(made.recv_timeout(far), Ok(number));
+    }
+    for number in 1..=4 {
+        assert_eq!(next(&mut widget).unwrap().pixels, [number]);
+    }
+}
+
+#[test]
+fn an_update_waits_for_the_one_before_and_for_its_pixels() {
+    let now = Instant::now();
+    let second = Duration::from_secs(1);
+    let mut shared = Shared::<()> {
+        area: Some((1, AREA)),
+        ..Shared::default()
+    };
+    assert_eq!(shared.handover(1, now - second, now), Handover::Now);
+    let paced = Handover::Wait(Some(second));
+    assert_eq!(shared.handover(1, now + second, now), paced);
+    shared.ready = Some(Ok(Update {
+        revision: 1,
+        output: (),
+    }));
+    assert_eq!(shared.handover(1, now - second, now), Handover::Wait(None));
+    // Nobody waits for what won't be shown.
+    assert_eq!(shared.handover(2, now, now), Handover::Outdated);
+    shared.stopped = true;
+    assert_eq!(shared.handover(1, now, now), Handover::Stopped);
+}
+
+#[test]
+fn a_frame_rests_for_its_time_and_for_its_share_of_the_pixels() {
+    let millis = Duration::from_millis;
+    assert_eq!(share(1000, 1, 1000), millis(1000));
+    assert_eq!(share(1000, 4, 1000), millis(4000));
+    assert_eq!(share(1000, 0, 1000), millis(1000), "it is there itself");
+    // Whatever an encoder claims, there is a time to wait for.
+    let _ = Instant::now() + share(u64::MAX, u32::MAX, 1);
+    assert_eq!(rest(millis(1), millis(2)), FRAME_INTERVAL);
+    assert_eq!(rest(millis(20), millis(2)), millis(40));
+    assert_eq!(rest(millis(20), millis(50)), millis(50));
+}
+
+#[test]
+#[should_panic(expected = "an empty pixel budget")]
+fn a_budget_that_allows_no_pixels_is_refused() {
+    Limits::new(1, 1, PixelBudget { gpu: 0, ..BUDGET });
+}
+
+#[test]
+fn a_place_that_comes_free_during_a_cancellation_isnt_taken() {
+    let places = Semaphore::new(1);
+    let taken = places.try_acquire().unwrap();
+    let canceled = CancellationToken::new();
+    let mut waiting = std::pin::pin!(admitted(&places, &canceled));
+    let mut context = TaskContext::from_waker(Waker::noop());
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    canceled.cancel();
+    drop(taken);
+    assert!(matches!(waiting.poll(&mut context), Poll::Ready(None)));
+    assert_eq!(places.available_permits(), 1);
+}
+
+#[test]
+fn the_descriptor_wakes_once_for_an_update_even_if_it_is_held() {
+    let mut widget =
+        Worker::start(limits(), Whole::default(), |_| Ok(script(STILL, None))).unwrap();
+    show(&widget, true);
+    assert!(wakes(&widget, 10_000));
+    assert!(widget.take(|_| true).is_none(), "held");
+    assert!(!wakes(&widget, 0));
+    assert!(widget.take(|_| false).is_some());
+    assert!(!wakes(&widget, 0));
+}
+
+#[test]
+fn a_full_input_queue_still_takes_a_release_and_a_leave() {
+    let widget = Worker::<()>::unanswered();
+    let mut sent = Vec::new();
+    for x in 0..2 * MAX_INPUTS as i32 {
+        let input = Input::Down(x, 0);
+        if !widget.send(TARGET, input) {
+            break;
+        }
+        sent.push((TARGET, input));
+    }
+    assert_eq!(sent.len(), MAX_INPUTS - 2);
+    assert!(!widget.send(TARGET, Input::Move(1, 1)));
+    for input in [Input::Up(1, 1), Input::Leave] {
+        assert!(widget.send(TARGET, input));
+        sent.push((TARGET, input));
+    }
+    assert_eq!(widget.take_inputs(), sent);
+}
+
+/// Says when it has a picture, and fails when told to.
+struct Stuck(mpsc::Sender<()>, mpsc::Receiver<()>);
+
+impl Encoder for Stuck {
+    type Output = Shown;
+
+    fn resize(&mut self, _area: Area, _surface: Surface) -> Result<()> {
+        Ok(())
+    }
+
+    fn changed(&mut self, _rect: [u32; 4]) {}
+
+    fn encode(&mut self, _pixels: &[u8]) -> Result<Option<Encoded<Shown>>> {
+        self.0.send(())?;
+        self.1.recv()?;
+        bail!("no picture")
+    }
+}
+
+#[test]
+fn a_failed_encoder_ends_the_wait_for_a_turn() {
+    let limits = limits();
+    let (encoding, started) = mpsc::channel();
+    let (fail, failing) = mpsc::channel();
+    let (send, token) = mpsc::channel();
+    let mut widget = Worker::start(limits, Stuck(encoding, failing), move |canceled| {
+        send.send(canceled.clone())?;
+        Ok(script(STILL, None))
+    })
+    .unwrap();
+    show(&widget, true);
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    // Another widget draws, so whoever wants this one's next turn has to wait.
+    let _drawing = futures::executor::block_on(limits.drawing.acquire()).unwrap();
+    let token = token.recv().unwrap();
+    let mut turn = std::pin::pin!(admitted(&limits.drawing, &token));
+    let mut context = TaskContext::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut context).is_pending());
+    fail.send(()).unwrap();
+    assert_eq!(next(&mut widget).err().unwrap().to_string(), "no picture");
+    assert!(matches!(turn.poll(&mut context), Poll::Ready(None)));
 }
 
 #[test]
@@ -231,10 +477,16 @@ fn the_next_host_starts_only_after_the_previous_one_is_reaped() {
         }
     };
     // Widgets stopped while they wait never prepare anything.
+    let (admitted, stopped) = mpsc::channel();
     for _ in 0..20 {
-        let stopped = |_: &CancellationToken| panic!("admitted after Stop");
-        drop(Worker::start(limits, Whole::default(), stopped).unwrap());
+        let admitted = admitted.clone();
+        let prepare = move |_: &CancellationToken| {
+            admitted.send(())?;
+            bail!("admitted after Stop")
+        };
+        drop(Worker::start(limits, Whole::default(), prepare).unwrap());
     }
+    drop(admitted);
     let (send, receive) = std::sync::mpsc::channel();
     let _second = Worker::start(limits, Whole::default(), move |_| {
         let alive = Path::new(&format!("/proc/{}", first_id.trim())).exists();
@@ -245,6 +497,9 @@ fn the_next_host_starts_only_after_the_previous_one_is_reaped() {
     assert!(receive.recv_timeout(Duration::from_millis(100)).is_err());
     drop(first);
     assert!(!receive.recv_timeout(Duration::from_secs(5)).unwrap());
+    // Fails with `Disconnected` once all of them have ended.
+    let stopped = stopped.recv_timeout(Duration::from_secs(5));
+    assert_eq!(stopped, Err(mpsc::RecvTimeoutError::Disconnected));
 }
 
 #[test]
@@ -436,6 +691,42 @@ fn a_host_resize_never_retargets_queued_pointer_events() {
         request,
         format!("d 3 4\nu {} {}\nl\nd 7 8\nu 7 8\n", OUTSIDE.0, OUTSIDE.1)
     );
+}
+
+#[test]
+fn malformed_replies_are_refused_without_waiting_for_more() {
+    let (_wake, cancel) = UnixStream::pair().unwrap();
+    let far = Instant::now() + Duration::from_secs(10);
+    let answering = |bytes: &str| host(&format!("printf '{bytes}'; kill -STOP $$"), &cancel);
+    for (bytes, why) in [
+        // Texts of 4097 and 4 bytes.
+        (r"\1\1\20\0\0", "malformed widget reply"),
+        (r"\1\4\0\0\0nope", "nope"),
+        // A scene of one byte more than 20 MiB.
+        (r"\2\0\0\0\0\0\0\0\0\1\0\100\1", "malformed widget reply"),
+    ] {
+        let error = reply(&mut answering(bytes), &mut Vec::new(), far).err();
+        assert_eq!(error.unwrap().to_string(), why, "{bytes}");
+    }
+    for bytes in [
+        // 65 rectangles.
+        r"\101\0\0\0",
+        // One without width, one without height, one too wide and one too high.
+        r"\1\0\0\0\1\0\0\0\0\0\0\0\1\0\0\0\1\0\0\0",
+        r"\1\0\0\0\0\0\0\0\1\0\0\0\1\0\0\0\1\0\0\0",
+        r"\1\0\0\0\0\0\0\0\0\0\0\0\3\0\0\0\1\0\0\0",
+        r"\1\0\0\0\0\0\0\0\0\0\0\0\1\0\0\0\2\0\0\0",
+    ] {
+        let error = rectangles(&mut answering(bytes), (2, 1), &mut Picture::default(), far).err();
+        assert_eq!(
+            error.unwrap().to_string(),
+            "malformed widget reply",
+            "{bytes}"
+        );
+    }
+    // The client gets what the CPU host says about its failure.
+    let failed = finished(script(r"printf '\1\4\0\0\0nope'; kill -STOP $$", None));
+    assert_eq!(failed.unwrap_err().to_string(), "nope");
 }
 
 #[test]

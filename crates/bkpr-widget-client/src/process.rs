@@ -490,3 +490,79 @@ pub(crate) fn rectangles(
     }
     Ok(())
 }
+
+// The check goes through `/proc`, and only Linux runs these programs.
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_program_that_can_run_and_nobody_can_change_is_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("host");
+        assert!(trusted(&path).is_err(), "absent");
+        std::fs::write(&path, "").unwrap();
+        for (mode, usable) in [
+            (0o555, true),
+            (0o500, true),
+            (0o444, false),
+            (0o755, false),
+            (0o575, false),
+        ] {
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+            assert_eq!(trusted(&path).is_ok(), usable, "{mode:o}");
+        }
+        assert!(trusted(directory.path()).is_err(), "a directory");
+        assert!(trusted(Path::new("host")).is_err(), "relative");
+    }
+
+    /// The program that the next test starts: what it was given, as its only own output.
+    #[test]
+    #[ignore = "a program for another test"]
+    fn tell_what_it_was_given() {
+        let variables = std::env::vars_os().count();
+        let directory = std::env::current_dir().unwrap();
+        println!("given {variables} variables in {}", directory.display());
+    }
+
+    #[test]
+    fn the_checked_file_runs_without_an_environment_even_if_its_path_is_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("host");
+        // Another process copies it. A file that this one had open for writing can be busy, as
+        // other tests start programs meanwhile.
+        let copied = Command::new("cp")
+            .arg(std::env::current_exe().unwrap())
+            .arg(&path)
+            .status();
+        assert!(copied.unwrap().success());
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o500)).unwrap();
+        let mut program = trusted(&path).unwrap();
+        let other = directory.path().join("other");
+        std::fs::write(&other, "not a program").unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        for argument in [
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "process::tests::tell_what_it_was_given",
+        ] {
+            program.arg(argument);
+        }
+        let (_wake, cancel) = UnixStream::pair().unwrap();
+        let mut host = Host::start(&mut program, None, &cancel).unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let (mut said, mut byte) = (Vec::new(), [0]);
+        let ended = loop {
+            match host.read(&mut byte, end) {
+                Ok(()) => said.push(byte[0]),
+                Err(error) => break error.to_string(),
+            }
+        };
+        let said = String::from_utf8_lossy(&said);
+        assert_eq!(ended, "its process ended early", "{said}");
+        assert!(said.contains("given 0 variables in /\n"), "{said}");
+    }
+}

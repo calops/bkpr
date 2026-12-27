@@ -44,10 +44,9 @@ impl<T: Send + 'static> Worker<T> {
         self.shared.0.lock().unwrap().counted = Some(start);
     }
 
-    /// Take the inputs that wait for the host.
-    pub fn take_inputs(&self) -> Vec<Input> {
-        let mut shared = self.shared.0.lock().unwrap();
-        shared.inputs.drain(..).map(|(_, input)| input).collect()
+    /// Take the inputs that wait for the host, and the surface each one is meant for.
+    pub fn take_inputs(&self) -> Vec<(InputTarget, Input)> {
+        self.shared.0.lock().unwrap().inputs.drain(..).collect()
     }
 
     /// Answer in place of the host.
