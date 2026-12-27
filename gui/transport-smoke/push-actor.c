@@ -147,6 +147,11 @@ int main(int argc, char **argv) {
         } else if (!strcmp(line, "clip-query\n")) {
             if (query_clipboard(argv[argc - 1])) return 16;
             fputs("Clipboard query completed\r\n\033]2;processed-clip-query\007", stdout);
+        } else if (!strcmp(line, "resume-echo\n")) {
+            struct pollfd input = { .fd = STDIN_FILENO, .events = POLLIN };
+            char key;
+            if (poll(&input, 1, 15000) <= 0 || read(STDIN_FILENO, &key, 1) != 1 || key != 'x') return 17;
+            fputs("Pane echoed x\r\n\033]2;processed-resume-echo\007", stdout);
         } else {
             return 9;
         }

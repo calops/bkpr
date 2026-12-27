@@ -16,16 +16,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from run import require, wait_for
 from android import PACKAGE
-from android_chat import COMPOSER, run, store_path
-from android_fixes import app_nodes, middle, node_labelled
+from android_chat import COMPOSER, store_path
+from android_checks import check_result, run
 from android_prompts import onboard
-from push import (ACTIVITY, boot_device, foreground_control, install, native_xml, open_settings,
-                  select_text, tap_foreground)
+from push import (ACTIVITY, app_nodes, boot_device, choose_download_folder, foreground_control, install, middle,
+                  native_step, node_labelled, select_text, tap_foreground)
 from push_host import Host, SESSION
 from runtime import digest, native
 
 NAME = "bkpr-pick.txt"
 FOLDER = "BkprPicked"
+PICK, SAVE = "pick and post a file", "choose the download folder and save"
+FITTING, SCROLLED = "attachments in a chat that fits", "jump after chat grows and scrolls"
+
+
+def selection(args):
+    if args.row_only:
+        return check_result(args, (PICK, FITTING), mode="row-only", skipped=(SCROLLED, SAVE))
+    if args.jump_only:
+        return check_result(args, (PICK, FITTING, SCROLLED), mode="jump-only", skipped=(SAVE,))
+    return check_result(args, (PICK, SAVE), mode="save-only", skipped=(FITTING, SCROLLED))
 
 
 def posted_file(host):
@@ -39,17 +49,6 @@ def posted_file(host):
 def last_post(host):
     with contextlib.closing(sqlite3.connect(f"file:{store_path(host)}?mode=ro", uri=True, timeout=10)) as store:
         return store.execute("SELECT CAST(body AS TEXT) FROM posts ORDER BY rowid DESC LIMIT 1").fetchone()[0]
-
-
-def native_step(lab, name, action):
-    """Run one step in an Android system screen, keeping what it looked like."""
-    lab.save(name, lab.screenshot()[0])
-    try:
-        action()
-    except TimeoutError:
-        (lab.output / f"{name}.xml").write_bytes(
-            b"\n".join(repr(node.attrib).encode() for node in native_xml(lab).iter("node")))
-        raise
 
 
 def check_jump(lab, host, proof, *, row_only=False):
@@ -150,22 +149,13 @@ def exercise(args, root, owned, proof):
         foreground_control(lab, "Attachments", save="files-posted", text_only=True)
         if args.jump_only or args.row_only:
             check_jump(lab, host, proof, row_only=args.row_only)
-            proof["passed"] = True
             lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
             host.stop()
             return
 
         lab.shell("restart Bkpr at Home", "am", "force-stop", PACKAGE)
         lab.launch()
-        open_settings(lab)
-        tap_foreground(lab, "Choose folder", save="files-settings")
-        wait_for(lambda: lab.focused_activity() not in (None, ACTIVITY), "the folder picker did not open")
-        time.sleep(1)
-        native_step(lab, "files-folder", lambda: select_text(lab, FOLDER))
-        native_step(lab, "files-folder-open", lambda: select_text(lab, "Use this folder"))
-        native_step(lab, "files-folder-grant", lambda: select_text(lab, "Allow"))
-        wait_for(lambda: lab.focused_activity() == ACTIVITY, "the folder picker did not return")
-        foreground_control(lab, FOLDER, save="files-folder-chosen", text_only=True)
+        choose_download_folder(lab, FOLDER, save="files")
 
         lab.shell("restart Bkpr with its saved folder", "am", "force-stop", PACKAGE)
         lab.launch()
@@ -184,7 +174,6 @@ def exercise(args, root, owned, proof):
         require(wait_for(saved, "the file was not saved in the chosen folder", 40) == digest(source),
                 "The saved file differs from the picked one")
         proof["saved_in_folder"] = FOLDER
-        proof["passed"] = True
         lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
         host.stop()
     finally:
@@ -194,9 +183,10 @@ def exercise(args, root, owned, proof):
 
 def main():
     options = argparse.ArgumentParser(add_help=False)
-    options.add_argument("--jump-only", action="store_true", help="After posting, check only the attachments and jump circle")
-    options.add_argument("--row-only", action="store_true", help="After posting, check only the attachments of a chat that fits")
-    run(exercise, __doc__, options)
+    modes = options.add_mutually_exclusive_group()
+    modes.add_argument("--jump-only", action="store_true", help="After posting, check only the attachments and jump circle")
+    modes.add_argument("--row-only", action="store_true", help="After posting, check only the attachments of a chat that fits")
+    run(exercise, __doc__, options, select=selection)
 
 
 if __name__ == "__main__":

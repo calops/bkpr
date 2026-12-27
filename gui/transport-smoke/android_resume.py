@@ -1,0 +1,208 @@
+"""Verify what a return to Bkpr shows and keeps, on a fresh isolated Android device.
+
+Run like `android_prompts.py`. One boot covers a workspace list that catches up, a pane tapped before its remote is
+back, a workspace read that fails after the chat was opened, and a password that is asked for on every visit.
+"""
+
+import contextlib
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from run import require, wait_for
+from android import PACKAGE
+from android_chat import COMPOSER, accepted, send, stored, write
+from android_checks import check_result, run
+from android_fixes import DRAFTS, LINE, draft_panes, open_drafts, tap_row, tap_shown
+from android_keyboard import mask_dots
+from android_prompts import DeviceKey, onboard
+from push import (background, boot_device, editor, foreground_control, install, labelled, sign_in_with_password,
+                  tap_foreground)
+from push_host import Host, SESSION, WORKSPACE
+from runtime import digest, native
+
+PANE = "draft-01"
+ADDED = "Added while away"
+PASSWORD = "DisposableFixturePassword29"
+CHAT = f"Open chat for {WORKSPACE}"
+ASKED = "SSH password"
+CATCHES_UP, EARLY_TAP, LATE_FAILURE, ASKED_AGAIN = "catches up", "early tap", "late failure", "asked again"
+READ_LIMIT = 30  # seconds until the app gives up on one workspace read
+
+
+def listed(lab, workspace):
+    return labelled(lab, f"Expand {workspace}") or labelled(lab, f"Collapse {workspace}")
+
+
+def catches_up(lab, host, proof):
+    """The open workspace list reads again by itself, and shows what changed meanwhile."""
+    open_drafts(lab)
+    require(not listed(lab, ADDED), f"{ADDED} is already listed")
+    background(lab)
+    spec = {"argv": [str(native("bash")), "--noprofile", "--norc"], "cwd": str(host.root), "title": "added",
+            "home": str(host.root / "added-home"), "isolated_environment": True,
+            "size": {"cols": 80, "rows": 24, "cell_width": 8, "cell_height": 16}}
+    host.request(host.session_endpoint, "workspace_create", name=ADDED, initial=spec)
+    lab.launch()
+    wait_for(lambda: listed(lab, ADDED), "the open list did not show the new workspace", 60)
+    require(listed(lab, DRAFTS), "The open list lost a workspace")
+    lab.save("list-caught-up", lab.screenshot()[0])
+    proof["catches_up"] = True
+
+
+def early_tap(lab, out, sshd, proof):
+    """A pane tapped while its remote reconnects leaves the list and that connection alone."""
+    open_drafts(lab)
+    background(lab)
+    moves = proof.setdefault("scrolls", [])
+    # The kernel still accepts connections for the frozen server, which then says nothing.
+    os.kill(sshd.pid, signal.SIGSTOP)
+    try:
+        logins = accepted(out)
+        lab.launch()
+        tap_row(lab, PANE, moves)
+        time.sleep(3)
+        lab.save("tapped-early", lab.screenshot()[0])
+        require(labelled(lab, PANE) and listed(lab, DRAFTS), "Tapping a pane early left the workspace list")
+        require(editor(lab, LINE) is None, "A pane opened without a connection")
+        require(accepted(out) == logins, "Inconclusive: the frozen server accepted a login")
+    finally:
+        os.kill(sshd.pid, signal.SIGCONT)
+    wait_for(lambda: accepted(out) > logins, "the remote did not come back by itself", 60)
+
+    def opened():
+        if editor(lab, LINE):
+            return True
+        # Until the sessions are read, a tap still does nothing.
+        if labelled(lab, PANE):
+            tap_row(lab, PANE, moves)
+            time.sleep(2)
+        return False
+
+    wait_for(opened, "the pane did not open once its remote was back", 60)
+    lab.save("opened-after-reconnect", lab.screenshot()[0])
+    proof["early_tap"] = {"logins": [logins, accepted(out)]}
+
+
+def late_failure(lab, host, proof):
+    """A workspace read that fails after the chat was opened closes nothing and loses no draft."""
+    text = "late rowan post"
+    tap_foreground(lab, SESSION)
+    wait_for(lambda: labelled(lab, CHAT), "the session does not list its workspaces", 40)
+    lab.key("BACK")
+    foreground_control(lab, "Manage sessions", edge="bottom")
+    time.sleep(3)  # Home reads its own summaries first.
+    before = host.dispatches()
+    # Every connection names its session first, so those opened now never hear back.
+    host.withhold_receipt(SESSION)
+    try:
+        tap_foreground(lab, SESSION)
+        started = time.monotonic()
+        wait_for(lambda: host.dispatches() > before, "the app did not read the workspaces again")
+        time.sleep(3)
+    finally:
+        (host.root / "withhold").unlink()
+    foreground_control(lab, "Refreshing workspaces…", save="read-held", text_only=True, timeout=10)
+    tap_shown(lab, CHAT)
+    foreground_control(lab, COMPOSER, text_only=True)
+    opened = time.monotonic() - started
+    require(opened < READ_LIMIT - 2, f"Inconclusive: the chat opened only {opened:.0f} s after the read began")
+    write(lab, text)
+    time.sleep(max(0, started + READ_LIMIT + 8 - time.monotonic()))
+    draft = editor(lab, COMPOSER)
+    lab.save("read-failed-late", lab.screenshot()[0])
+    require(draft and draft["text"] == text, f"The late failure changed the open chat: {draft}")
+    require(stored(host, text) == 0, "The draft was posted by itself")
+    send(lab, text)
+    wait_for(lambda: stored(host, text), "the chat could not post after the late failure")
+    time.sleep(3)
+    require(stored(host, text) == 1, "The post was stored more than once")
+    proof["late_failure"] = {"chat_opened_after_s": round(opened, 1)}
+
+
+def asked_again(lab, out, keys, proof):
+    """A password typed for one visit is asked for again on the next, and never sent by itself."""
+    open_drafts(lab)
+    background(lab)
+    keys.refuse()
+    lab.launch()
+    before = keys.passwords(out)
+    sign_in_with_password(lab, PASSWORD, save_prompt="password-asked")
+    foreground_control(lab, "Connected", save="password-connected", text_only=True, timeout=60)
+    first = keys.passwords(out)
+    require(first > before, "The visit did not sign in with the password")
+    lab.key("BACK")
+    open_drafts(lab)
+    background(lab)
+
+    left = keys.passwords(out)
+    lab.launch()
+    foreground_control(lab, ASKED, save="password-asked-again", text_only=True, timeout=60)
+    time.sleep(3)
+    # Accessibility never tells a password's text, so count the dots drawn for it.
+    seen = wait_for(lambda: editor(lab, "Password"), "the password form has no field")
+    dots = mask_dots(lab.screenshot()[1], seen["bounds"], lab.display_scale())
+    require(dots == 0, f"The password form was already filled in with {dots} characters")
+    require(keys.passwords(out) == left, "The app sent the password of an earlier visit")
+    proof["asked_again"] = {"password_logins": [before, first, left]}
+
+    # The next return finds the key accepted and asks nothing.
+    background(lab)
+    keys.allow()
+    logins = accepted(out)
+    lab.launch()
+    foreground_control(lab, "Connected", save="key-accepted-again", text_only=True, timeout=60)
+    require(accepted(out) > logins and keys.passwords(out) == left, "The return did not sign in with the device key")
+
+
+def exercise(args, root, owned, proof):
+    host_root = root / "h"
+    ca = host_root / "ca.pem"
+    owned.command([native("openssl"), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                   "-subj", "/CN=Bkpr private resume fixture", "-keyout", host_root / "ca.key", "-out", ca])
+    host = Host(args.pair, owned, host_root, ca, proof)
+    keys = DeviceKey(host, PASSWORD)
+    lab = boot_device(args, root, owned, args.out, hardware_keyboard=False)
+    proof["emulator"], proof["stages"], failures = lab.receipt, {}, []
+    try:
+        install(lab, args.apk, PACKAGE)
+        proof["apk_sha256"] = digest(args.apk)
+        sshd = onboard(lab, host)
+        draft_panes(host, 1)
+        for name, stage, *arguments in ((CATCHES_UP, catches_up, host), (EARLY_TAP, early_tap, args.out, sshd),
+                                        (LATE_FAILURE, late_failure, host), (ASKED_AGAIN, asked_again, args.out, keys)):
+            lab.shell("stop Bkpr", "am", "force-stop", PACKAGE)
+            lab.launch()
+            try:
+                stage(lab, *arguments, proof)
+            except (RuntimeError, OSError, ValueError, LookupError, AttributeError, sqlite3.Error,
+                    subprocess.SubprocessError) as error:
+                failures.append(f"{name}: {error}")
+                proof["stages"][name] = str(error)
+                with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
+                    lab.save(f"failed-{name.replace(' ', '-')}", lab.screenshot()[0])
+            else:
+                proof["stages"][name] = "passed"
+            print("stage", name, proof["stages"][name], flush=True)
+        require(not failures, "; ".join(failures))
+        lab.shell("stop owned foreground app", "am", "force-stop", PACKAGE)
+        host.stop()
+    finally:
+        with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
+            proof["last_frame"] = lab.save("last-android", lab.screenshot()[0])
+        (args.out / "android.log").write_bytes(
+            lab.command("collect owned Android diagnostics", *lab.adb, "logcat", "-d", "-v", "threadtime", timeout=20))
+
+
+def main():
+    run(exercise, __doc__, select=lambda args: check_result(args, (CATCHES_UP, EARLY_TAP, LATE_FAILURE, ASKED_AGAIN)))
+
+
+if __name__ == "__main__":
+    main()

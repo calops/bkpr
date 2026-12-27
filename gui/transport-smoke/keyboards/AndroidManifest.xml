@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.bkpr.fixture.ime"
+    android:versionCode="1" android:versionName="1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- Since Android 11, a keyboard can only switch to one that it can see. -->
+    <queries><intent><action android:name="android.view.InputMethod" /></intent></queries>
+    <application android:label="Bkpr test keyboard @variant@" android:allowBackup="false">
+        <service android:name="dev.bkpr.fixture.ime.Keys" android:exported="true"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter><action android:name="android.view.InputMethod" /></intent-filter>
+            <meta-data android:name="android.view.im" android:resource="@xml/keyboard" />
+        </service>
+    </application>
+</manifest>

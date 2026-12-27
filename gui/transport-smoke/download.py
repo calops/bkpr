@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
 """Focused Android attachment-download notification acceptance.
 
-Uses the existing private transport-smoke AndroidLab/push fixture against an
-already-booted pristine API 35 emulator. Seeds one real file attachment via
-`channel_file_fixture`, connects the foreground APK over real SSH, then drives
-Save and observes Android notifications, MediaStore bytes, permission outcomes
-and actual notification taps. No provider, model service or physical device.
-
-Run inside a private user/mount namespace (the fixture starts chrooted OpenSSH)
-while keeping the host network namespace so the private ADB server is reachable:
+Run inside .#mobile-android-lab. Boots a fresh API 35 emulator in a private
+network namespace, seeds one real file attachment via `channel_file_fixture`,
+and uses real SSH to drive Save and observe MediaStore bytes and notifications.
+No prebooted emulator, build tools, model service or physical device is used.
 
   python3 -I -B gui/transport-smoke/download.py \
-    --pair target/debug --seeder target/debug/channel_file_fixture \
-    --apk target/gui-android/bkpr-mobile-foreground-x86_64-debug.apk \
-    --sdk /path/to/android-sdk --out target/smoke/android-download
+    --pair target/debug --seeder target/debug/examples/channel_file_fixture \
+    --apk target/gui-rune/android/bkpr-mobile-local-x86_64-debug.apk \
+    --sdk "$BKPR_ANDROID_EMULATOR_SDK" --out target/smoke/android-download
 
-The script wraps itself in `unshare --map-current-user --mount --pid` unless
-`--fixture-root` is supplied. Required environment for the prebooted AVD:
-`ANDROID_ADB_SERVER_PORT` (for example 5038), `ANDROID_USER_HOME`/`HOME` for
-its private console home, and serial `emulator-5556` (or `--serial`). Run once
-with `--permission allow` and once with `--permission deny` on fresh installs;
-`--mime application/x-bkpr-unhandled` checks the unavailable-handler path.
+Run once with --permission allow and once with --permission deny;
+--mime application/x-bkpr-unhandled checks the unavailable-handler path.
 """
 
 from __future__ import annotations
@@ -32,7 +24,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
 import sys
@@ -44,18 +35,21 @@ sys.dont_write_bytecode = True
 here = Path(__file__).resolve().parent
 sys.path[:0] = [str(here), str(here.parents[1] / "scripts/showcase")]
 
-from android import ACTIVITY, PACKAGE, SERIAL, AndroidLab
+from android import ACTIVITY, PACKAGE, AndroidLab
 from push import (
     active_alerts,
+    boot_device,
     connect_host,
     foreground_control,
+    install,
     native_xml,
+    private_network,
     screen_control,
     tap_native_element,
     tap_foreground,
 )
 from push_host import Host, SESSION, WORKSPACE
-from run import SIZE, private_env, require, wait_for
+from run import private_env, require, wait_for
 from runtime import OwnedProcesses, digest, native, write_json
 
 SEED_MARKER = "Download fixture attachment"
@@ -297,11 +291,25 @@ def progress_observed(lab: AndroidLab, deadline: float, expected_complete: int) 
     return {"samples": seen, "complete": 0}
 
 
+def install_fixture(lab: AndroidLab, apk: Path) -> dict:
+    """Verify the foreground debug package using Android's installed package metadata."""
+    identity = install(lab, apk, PACKAGE)
+    state = lab.shell("read requested APK permissions", "dumpsys", "package", PACKAGE)
+    requested = re.search(r"(?m)^[ \t]*requested permissions:\n((?:[ \t]+[\w.]+\n)+)", state)
+    permissions = sorted(requested[1].split()) if requested else []
+    require(permissions == ["android.permission.INTERNET", "android.permission.POST_NOTIFICATIONS",
+                            "android.permission.WAKE_LOCK"], "APK does not request the exact foreground permissions")
+    lab.shell("verify debuggable fixture package", "run-as", PACKAGE, "id")
+    return identity | {"package": PACKAGE, "permissions": permissions}
+
+
 def run_child(args, root: Path, receipt: dict) -> None:
     os.umask(0o077)
+    network = private_network()
     receipt.update({
         "permission_mode": args.permission,
-        "network_namespace": os.readlink("/proc/self/ns/net"),
+        "network": network,
+        "network_namespace": network["namespace"],
         "mount_namespace": os.readlink("/proc/self/ns/mnt"),
     })
     owned = OwnedProcesses(private_env(root / "env"), args.out)
@@ -339,137 +347,118 @@ def run_child(args, root: Path, receipt: dict) -> None:
                              "filename": filename, "mime": mime, "size": source_size,
                              "workspace": workspace["id"]}
 
-        android_home = Path(os.environ.get("ANDROID_USER_HOME") or os.environ.get("HOME", "")).resolve(strict=True)
-        sdk = args.sdk or os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
-        require(sdk, "--sdk or ANDROID_HOME is required")
-        sdk = Path(sdk).resolve(strict=True)
-        adb = sdk / "platform-tools/adb"
-        aapt2 = sdk / "build-tools/35.0.0/aapt2"
-        require(adb.is_file() and aapt2.is_file(), "pinned Android SDK is incomplete")
-        port = int(os.environ["ANDROID_ADB_SERVER_PORT"])
-        lab_env = {name: os.environ[name] for name in (
-            "ANDROID_USER_HOME", "ANDROID_EMULATOR_HOME", "ANDROID_AVD_HOME",
-            "LD_LIBRARY_PATH", "TESSDATA_PREFIX",
-        ) if name in os.environ}
-        lab_env.update(HOME=str(android_home), LANG="C")
-        ocr = shutil.which(args.ocr) or args.ocr
-        lab = AndroidLab(native(adb), native(aapt2), native(ocr), port, lab_env, args.out, SIZE,
-                         receipt.setdefault("android", {}), serial=args.serial, local=True,
-                         keyboard=None, terminal_only=False)
-        with lab.installed_fixture(args.apk):
-            connect_host(lab, host, receipt, enable_session=True)
-            open_fixture_chat(lab, receipt)
+        lab = boot_device(args, root, owned, args.out)
+        receipt["android"] = lab.receipt
+        receipt["android"]["apk"] = install_fixture(lab, args.apk)
+        connect_host(lab, host, receipt, enable_session=True)
+        open_fixture_chat(lab, receipt)
+        tap_save(lab, receipt)
+        permission = wait_permission(lab, args.permission == "allow")
+        receipt["permission_dialog"] = permission
+        wait_for(lambda: lab.focused_activity() == ACTIVITY, "Android returned to Bkpr", 20)
+        rows = wait_for(lambda: (items := saved_rows(lab, filename)) or None,
+                        "saved MediaStore download row", 35)
+        receipt["media_rows"] = rows
+        require(any(int(row.get("_size", "0")) == source_size for row in rows),
+                "MediaStore row did not report the exact saved size")
+        names = [row["_display_name"] for row in rows]
+        digests = {name: saved_file_digest(lab, name) for name in names}
+        receipt["saved_files"] = {"names": names, "digests": digests}
+        require(source_sha in digests.values(), "saved file bytes did not match exact source")
+
+        if args.permission == "deny":
+            require(not any(record_kind(record) for record in notification_records(lab)),
+                    "A download notification was posted after permission denial")
+            # A later save must remain possible and truthful without prompting again.
+            foreground_control(lab, SEED_MARKER, timeout=25, text_only=True)
             tap_save(lab, receipt)
-            permission = wait_permission(lab, args.permission == "allow")
-            receipt["permission_dialog"] = permission
-            wait_for(lambda: lab.focused_activity() == ACTIVITY, "Android returned to Bkpr", 20)
-            rows = wait_for(lambda: (items := saved_rows(lab, filename)) or None,
-                            "saved MediaStore download row", 35)
-            receipt["media_rows"] = rows
-            source_size = source.stat().st_size
-            require(any(int(row.get("_size", "0")) == source_size for row in rows),
-                    "MediaStore row did not report the exact saved size")
-            names = [row["_display_name"] for row in rows]
-            digests = {name: saved_file_digest(lab, name) for name in names}
-            receipt["saved_files"] = {"names": names, "digests": digests}
-            require(source_sha in digests.values(), "saved file bytes did not match exact source")
+            rows = wait_for(lambda: (items := saved_rows(lab, filename))
+                            and len(items) >= 2 and items or None,
+                            "second saved row after permission denial", 35)
+            receipt["media_rows_after_denial"] = rows
+            require(not any(record_kind(record) for record in notification_records(lab)),
+                    "Denied notifications reappeared on a later save")
+            require(not any(node.attrib.get("resource-id", "").endswith("permission_allow_button")
+                            for node in native_xml(lab).iter("node")),
+                    "Permission prompt was shown again after denial")
+            digest_map = {row["_display_name"]: saved_file_digest(lab, row["_display_name"])
+                          for row in rows}
+            require(sum(1 for value in digest_map.values() if value == source_sha) >= 2,
+                    "Denied notification permission blocked or corrupted saving")
+            return
 
-            if args.permission == "deny":
-                require(not any(record_kind(record) for record in notification_records(lab)),
-                        "A download notification was posted after permission denial")
-                # A later save must remain possible and truthful without prompting again.
-                foreground_control(lab, SEED_MARKER, timeout=25, text_only=True)
-                tap_save(lab, receipt)
-                rows = wait_for(lambda: (items := saved_rows(lab, filename))
-                                and len(items) >= 2 and items or None,
-                                "second saved row after permission denial", 35)
-                receipt["media_rows_after_denial"] = rows
-                require(not any(record_kind(record) for record in notification_records(lab)),
-                        "Denied notifications reappeared on a later save")
-                require(not any(node.attrib.get("resource-id", "").endswith("permission_allow_button")
-                                for node in native_xml(lab).iter("node")),
-                        "Permission prompt was shown again after denial")
-                digest_map = {row["_display_name"]: saved_file_digest(lab, row["_display_name"])
-                              for row in rows}
-                require(sum(1 for value in digest_map.values() if value == source_sha) >= 2,
-                        "Denied notification permission blocked or corrupted saving")
-                receipt["passed"] = True
-                return
+        def completed():
+            seen = notification_records(lab)
+            return seen if any(record_kind(record) == "complete" for record in seen) else None
 
-            records = wait_for(lambda: (rows := notification_records(lab)) or None,
-                               "completion notification after permission", 35)
-            completion = [record for record in records if record_kind(record) == "complete"]
-            require(completion, "No completion notification posted after permission grant")
-            require(not any(record_kind(record) == "progress" for record in records),
-                    "Progress notification remained after completion")
-            flags = record_flags(completion[0])
-            require(flags is not None and not flags & 0x2 and not flags & 0x20,
-                    f"Completion notification is not dismissible: flags={flags}")
-            receipt["first_completion"] = {"flags": flags, "raw": completion[0][:3000]}
+        records = wait_for(completed, "completion notification after permission", 35)
+        completion = next(record for record in records if record_kind(record) == "complete")
+        require(not any(record_kind(record) == "progress" for record in records),
+                "Progress notification remained after completion")
+        flags = record_flags(completion)
+        require(flags is not None and not flags & 0x2 and not flags & 0x20,
+                f"Completion notification is not dismissible: flags={flags}")
+        receipt["first_completion"] = {"flags": flags, "raw": completion[:3000]}
 
-            # Second transfer while the first completion notification persists:
-            # permission is granted, so progress and independent completion must show.
-            foreground_control(lab, SEED_MARKER, timeout=20, text_only=True)
-            tap_save(lab, receipt)
-            progress = progress_observed(lab, time.monotonic() + 50, 2)
-            receipt["second_transfer"] = progress
-            require(progress["complete"] >= 2, "Second transfer did not keep two completions")
-            observed = [sample for sample in progress["samples"] if sample["progress"]]
-            require(observed, "No Android progress notification was observed during the transfer")
-            progress_infos = [info for sample in observed for info in sample["progress"]]
-            identities = {info["identity"] for info in progress_infos}
-            require(len(identities) == 1 and None not in identities,
-                    f"Expected one stable progress notification identity, got "
-                    f"{sorted(map(str, identities))}")
-            phases = {info["phase"] for info in progress_infos}
-            require(phases and phases <= PROGRESS_PHASES,
-                    f"Unexpected progress phase labels: {sorted(map(str, phases))}")
-            percentages = [info["progress"][0] for info in progress_infos
-                           if info["progress"] and info["progress"][1] == 100]
-            require(any(0 < value < 100 for value in percentages)
-                    and percentages == sorted(percentages),
-                    f"Expected advancing Android progress, got {percentages}")
-            rows = saved_rows(lab, filename)
-            receipt["media_rows_second"] = rows
-            require(len(rows) >= 2, "Second save did not allocate a distinct MediaStore row")
-            names_now = [row["_display_name"] for row in rows]
-            digests_second = {name: saved_file_digest(lab, name) for name in names_now}
-            receipt["saved_files_second"] = digests_second
-            require(sum(1 for value in digests_second.values() if value == source_sha) >= 2,
-                    "Second saved file did not match exact source bytes")
+        # Second transfer while the first completion notification persists:
+        # permission is granted, so progress and independent completion must show.
+        foreground_control(lab, SEED_MARKER, timeout=20, text_only=True)
+        tap_save(lab, receipt)
+        progress = progress_observed(lab, time.monotonic() + 50, 2)
+        receipt["second_transfer"] = progress
+        require(progress["complete"] >= 2, "Second transfer did not keep two completions")
+        observed = [sample for sample in progress["samples"] if sample["progress"]]
+        require(observed, "No Android progress notification was observed during the transfer")
+        progress_infos = [info for sample in observed for info in sample["progress"]]
+        identities = {info["identity"] for info in progress_infos}
+        require(len(identities) == 1 and None not in identities,
+                f"Expected one stable progress notification identity, got "
+                f"{sorted(map(str, identities))}")
+        phases = {info["phase"] for info in progress_infos}
+        require(phases and phases <= PROGRESS_PHASES,
+                f"Unexpected progress phase labels: {sorted(map(str, phases))}")
+        percentages = [info["progress"][0] for info in progress_infos
+                       if info["progress"] and info["progress"][1] == 100]
+        require(any(0 < value < 100 for value in percentages)
+                and percentages == sorted(percentages),
+                f"Expected advancing Android progress, got {percentages}")
+        rows = saved_rows(lab, filename)
+        receipt["media_rows_second"] = rows
+        require(len(rows) >= 2, "Second save did not allocate a distinct MediaStore row")
+        names_now = [row["_display_name"] for row in rows]
+        digests_second = {name: saved_file_digest(lab, name) for name in names_now}
+        receipt["saved_files_second"] = digests_second
+        require(sum(1 for value in digests_second.values() if value == source_sha) >= 2,
+                "Second saved file did not match exact source bytes")
 
-            expected = "image/png"
-            if args.mime == expected:
-                open_shade_tap(lab, filename, "android-download-first")
-                expected_names = set(names_now)
-                viewer = wait_viewer(lab, expected_names)
-                receipt["viewer_first"] = viewer
-                remaining = [record for record in notification_records(lab)
-                             if record_kind(record) == "complete"]
-                require(len(remaining) == 1,
-                        f"Tapping one of two completions dismissed {2 - len(remaining)} notifications")
-                open_shade_tap(lab, filename, "android-download-second")
-                receipt["viewer_second"] = wait_viewer(lab, expected_names - {viewer["display_name"]})
-                require(not any(record_kind(record) == "complete"
-                                for record in notification_records(lab)),
-                        "Remaining completion notification was not dismissed after its tap")
-            else:
-                open_shade_tap(lab, filename, "android-download-unhandled")
-                time.sleep(2)
-                focused = lab.focused_activity()
-                receipt["unhandled_tap"] = {
-                    "focused": focused,
-                    "completions": len([record for record in notification_records(lab)
-                                        if record_kind(record) == "complete"]),
-                    "screenshot": lab.save("android-unhandled-tap", lab.screenshot()[0]),
-                }
-                require(not (focused and not focused.startswith(PACKAGE + "/")),
-                        f"Unavailable handler opened an unexpected viewer: {focused}")
-                require(receipt["unhandled_tap"]["completions"] == 2,
-                        "Unavailable handler dismissed the completion notification")
-                receipt["passed"] = True
-                return
-            receipt["passed"] = True
+        if mime == "image/png":
+            open_shade_tap(lab, filename, "android-download-first")
+            expected_names = set(names_now)
+            viewer = wait_viewer(lab, expected_names)
+            receipt["viewer_first"] = viewer
+            remaining = [record for record in notification_records(lab)
+                         if record_kind(record) == "complete"]
+            require(len(remaining) == 1,
+                    f"Tapping one of two completions dismissed {2 - len(remaining)} notifications")
+            open_shade_tap(lab, filename, "android-download-second")
+            receipt["viewer_second"] = wait_viewer(lab, expected_names - {viewer["display_name"]})
+            require(not any(record_kind(record) == "complete"
+                            for record in notification_records(lab)),
+                    "Remaining completion notification was not dismissed after its tap")
+        else:
+            open_shade_tap(lab, filename, "android-download-unhandled")
+            time.sleep(2)
+            focused = lab.focused_activity()
+            receipt["unhandled_tap"] = {
+                "focused": focused,
+                "completions": len([record for record in notification_records(lab)
+                                    if record_kind(record) == "complete"]),
+                "screenshot": lab.save("android-unhandled-tap", lab.screenshot()[0]),
+            }
+            require(not (focused and not focused.startswith(PACKAGE + "/")),
+                    f"Unavailable handler opened an unexpected viewer: {focused}")
+            require(receipt["unhandled_tap"]["completions"] == 2,
+                    "Unavailable handler dismissed the completion notification")
     except BaseException as error:
         receipt["failure"] = str(error)
         if lab is not None:
@@ -498,12 +487,11 @@ def main() -> None:
     parser.add_argument("--pair", type=Path, required=True)
     parser.add_argument("--apk", type=Path, required=True)
     parser.add_argument("--seeder", type=Path, help="built channel_file_fixture (default: PAIR/channel_file_fixture)")
-    parser.add_argument("--sdk", type=Path)
+    parser.add_argument("--sdk", type=Path, required=True, help="emulator SDK from .#mobile-android-lab")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--permission", choices=("allow", "deny"), default="allow")
     parser.add_argument("--mime", default="image/png")
     parser.add_argument("--size-mib", type=int, default=24)
-    parser.add_argument("--serial", default=os.environ.get("ANDROID_SERIAL", SERIAL))
     parser.add_argument("--ocr", default="tesseract")
     parser.add_argument("--fixture-root", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -512,11 +500,12 @@ def main() -> None:
         args.pair = args.pair.resolve(strict=True)
         args.apk = args.apk.resolve(strict=True)
         require(args.pair.is_dir() and args.apk.is_file(), "expected frozen pair directory and APK")
+        require(os.access("/dev/kvm", os.R_OK | os.W_OK), "Owned emulator requires KVM access")
         args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
         with tempfile.TemporaryDirectory(prefix="bd-", dir="/tmp") as root:
             argv = [
                 native("unshare"), "--map-current-user", "--keep-caps", "--mount",
-                "--propagation", "private", "--pid", "--fork", "--kill-child=TERM",
+                "--propagation", "private", "--net", "--pid", "--fork", "--kill-child=KILL",
                 "--mount-proc", "--", sys.executable, "-I", "-B", __file__,
                 *sys.argv[1:], "--out", str(args.out), "--fixture-root", root,
             ]
@@ -537,14 +526,14 @@ def main() -> None:
     args.out = args.out.resolve()
     if args.seeder is not None:
         args.seeder = args.seeder.resolve(strict=True)
-    if args.sdk is not None:
-        args.sdk = args.sdk.resolve(strict=True)
+    args.sdk = args.sdk.resolve(strict=True)
     receipt: dict = {"passed": False}
     try:
         run_child(args, root, receipt)
     except BaseException:
         write_json(args.out / "acceptance.json", receipt)
         raise
+    receipt["passed"] = True
     write_json(args.out / "acceptance.json", receipt)
 
 

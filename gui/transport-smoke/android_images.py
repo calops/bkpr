@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from run import require, wait_for
 from android import PACKAGE
-from android_chat import COMPOSER, run
+from android_chat import COMPOSER
+from android_checks import run
 from android_prompts import onboard
 from download import make_png
 from push import ACTIVITY, boot_device, foreground_control, install, tap_foreground

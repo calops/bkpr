@@ -271,8 +271,11 @@ class AndroidLab:
 
     def top_resumed_activity(self) -> str | None:
         output = self.shell("read resumed activity", "dumpsys", "activity", "activities")
-        match = re.search(r"(?m)^\s*topResumedActivity=ActivityRecord\{\S+ u0 (\S+)", output)
-        return match[1] if match else None
+        # Android 10 names it only as `ResumedActivity:`, which later versions may print as well.
+        for name in ("topResumedActivity=", r"ResumedActivity:\s*"):
+            if match := re.search(rf"(?m)^\s*{name}ActivityRecord\{{\S+ u0 (\S+)", output):
+                return match[1]
+        return None
 
     def keyboard_visible(self) -> bool:
         output = self.shell("read keyboard visibility", "dumpsys", "input_method")
@@ -307,8 +310,9 @@ class AndroidLab:
             self.shell(f"tap {control['label']}", "input", "tap", x, y)
         return triggered
 
-    def key(self, name: str) -> None:
-        if self.focused_activity() != ACTIVITY:
+    def key(self, name: str, *, focus: str = ACTIVITY) -> None:
+        """Send one key while the window `focus` has the focus: Bkpr's, or one that the caller had Bkpr open."""
+        if self.focused_activity() != focus:
             raise RuntimeError(f"Refusing to send {name} outside the foreground fixture")
         self.shell(f"send {name}", "input", "keyevent", f"KEYCODE_{name}")
 
