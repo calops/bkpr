@@ -53,6 +53,17 @@ fn assert_frame(s: &mut Stepper, file: &str, page: Option<Page>) {
     }
 }
 
+fn workspace_clears_chrome(s: &Stepper, workspace: &str) {
+    let shown = elements(s);
+    let [_, y, _, height] = keyed(&shown, &format!("expand-{workspace}")).rect;
+    let [_, bar_top, _, bar_height] = keyed(&shown, "page-header").rect;
+    let [_, actions_top, _, _] = keyed(&shown, "floating").rect;
+    assert!(
+        y >= bar_top + bar_height && y + height <= actions_top,
+        "{workspace} at {y} + {height} is covered by chrome ({bar_top} + {bar_height}, {actions_top})"
+    );
+}
+
 #[test]
 fn notification_cold_start_presents_loading_then_workspace() {
     let mut model = Model::new();
@@ -85,12 +96,8 @@ fn notification_cold_start_presents_loading_then_workspace() {
     };
     s.update(move |state, tx| state.receive(Event::AlertVerified(id, Ok(visit)), tx));
     assert_frame(&mut s, "cold-02-target", Some(Page::Workspaces));
-    let shown = elements(&s);
-    let [_, y, _, height] = keyed(&shown, "expand-workspace-rune").rect;
-    assert!(
-        y > 0.0 && y + height < PHONE.1,
-        "workspace not revealed: {y} + {height}"
-    );
+    workspace_clears_chrome(&s, "workspace-rune");
+    assert!(offset(&s, "workspaces") > 300.0);
     assert!(
         s.state()
             .model
@@ -99,8 +106,22 @@ fn notification_cold_start_presents_loading_then_workspace() {
             .expanded
             .contains("workspace-rune")
     );
+    let (_, mut top_visit) = alert("other-0");
+    top_visit.destination = NotificationDestination::Workspace {
+        workspace_id: Some("other-0".into()),
+    };
+    let mut activation = None;
+    s.update(|state, _| {
+        top_visit.panes = state.model.visit().unwrap().catalog.clone().unwrap();
+        activation = Some(verifying(&mut state.model).0);
+        state.flush();
+    });
+    let id = activation.expect("activation on the existing visit");
+    s.update(move |state, tx| state.receive(Event::AlertVerified(id, Ok(top_visit)), tx));
+    assert_frame(&mut s, "cold-03-first-row", Some(Page::Workspaces));
+    workspace_clears_chrome(&s, "other-0");
     s.update(|state, _| assert!(state.back()));
-    assert_frame(&mut s, "cold-03-back", Some(Page::Home));
+    assert_frame(&mut s, "cold-04-back", Some(Page::Home));
 }
 
 #[test]
