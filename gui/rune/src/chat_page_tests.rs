@@ -375,11 +375,15 @@ fn numbered(sequences: RangeInclusive<u64>, older: Option<u64>) -> HistoryPage {
     }
 }
 
-fn receive(stepper: &mut Stepper, update: ChannelUpdate) {
+fn deliver(stepper: &mut Stepper, update: ChannelUpdate) {
     stepper.update(move |s: &mut AppState, tx: &mut Tx| {
         let watch = s.model.chat.as_ref().expect("chat").watching();
         s.receive(Event::Channel(watch, update), tx);
     });
+}
+
+fn receive(stepper: &mut Stepper, update: ChannelUpdate) {
+    deliver(stepper, update);
     stepper.step_frames(30).expect("received");
 }
 
@@ -394,6 +398,240 @@ fn chat_with_older_posts() -> Stepper {
     receive(&mut stepper, ChannelUpdate::Snapshot(page));
     receive(&mut stepper, ChannelUpdate::Current);
     stepper
+}
+
+fn delivery(sequence: u64, kind: ParticipantKind) -> HistoryPage {
+    let mut page = numbered(sequence..=sequence, None);
+    if kind == ParticipantKind::Agent {
+        page.messages[0].author = "Fixture agent".into();
+    }
+    page.messages[0].presentation.author_identity = Some(AuthorIdentity {
+        id: ParticipantId(format!("{kind:?}")),
+        kind,
+        harness: None,
+    });
+    page
+}
+
+fn received(stepper: &Stepper, sequence: u64) -> ElementInfo {
+    let key = crate::chat::post_key(sequence);
+    keyed(&elements(stepper), &key).clone()
+}
+
+#[test]
+fn arrival_glides_to_the_moving_bottom_and_releases_when_the_reader_scrolls() {
+    let mut stepper = chat_with_older_posts();
+    let before = offset(&stepper, "transcript");
+    deliver(
+        &mut stepper,
+        ChannelUpdate::Appended(delivery(41, ParticipantKind::Agent)),
+    );
+    stepper.step_frames(2).expect("first delivery");
+    let after = offset(&stepper, "transcript");
+    let first = received(&stepper, 41);
+    assert!(first.opacity < 0.9, "{first:?}");
+    assert!(after >= before && after < f64::from(stepper.state().chat_end) - 1.0);
+
+    stepper.step_frames(4).expect("first glide");
+    let mid = offset(&stepper, "transcript");
+    assert!(mid > after);
+    let alpha = received(&stepper, 41).opacity;
+    deliver(
+        &mut stepper,
+        ChannelUpdate::Appended(delivery(42, ParticipantKind::Agent)),
+    );
+    stepper.step_frames(2).expect("next delivery");
+    assert!(received(&stepper, 41).opacity >= alpha);
+    assert!(offset(&stepper, "transcript") > mid);
+    assert!(offset(&stepper, "transcript") < f64::from(stepper.state().chat_end) - 1.0);
+
+    wheel(&mut stepper, 350.0);
+    stepper.step_frames(45).expect("reader scrolls back");
+    let reading = offset(&stepper, "transcript");
+    assert!(reading < before);
+    receive(
+        &mut stepper,
+        ChannelUpdate::Appended(delivery(43, ParticipantKind::Agent)),
+    );
+    assert!((offset(&stepper, "transcript") - reading).abs() < 1.0);
+    assert_eq!(received(&stepper, 43).opacity, 1.0);
+    stepper.step_frames(1).expect("idle");
+    assert!(!stepper.runtime().animating());
+    assert!(stepper.runtime().next_wake().is_none());
+}
+
+#[test]
+fn a_large_arrival_glides_from_the_presented_offset_without_a_cut() {
+    let mut stepper = chat_with_older_posts();
+    let before = offset(&stepper, "transcript");
+    deliver(
+        &mut stepper,
+        ChannelUpdate::Appended(numbered(41..=72, None)),
+    );
+    stepper.step_by(0.0).expect("burst lands in the transcript");
+    let end = f64::from(stepper.state().chat_end);
+    assert!(end - before > 2.0 * f64::from(PHONE.1));
+    let first = offset(&stepper, "transcript");
+    assert!(
+        (first - before).abs() <= 1.0,
+        "{before} -> {first} of {end}"
+    );
+    stepper.step_frames(1).expect("glide begins");
+    assert!(offset(&stepper, "transcript") > first);
+    stepper.step_frames(60).expect("glide lands");
+    assert!((offset(&stepper, "transcript") - end).abs() <= 1.0);
+    assert!(!stepper.runtime().animating());
+}
+
+#[test]
+fn an_arrival_after_catch_up_lands_with_reduced_motion() {
+    let mut stepper = chat_with_older_posts();
+    deliver(&mut stepper, ChannelUpdate::Retrying);
+    deliver(
+        &mut stepper,
+        ChannelUpdate::Appended(delivery(41, ParticipantKind::Agent)),
+    );
+    deliver(&mut stepper, ChannelUpdate::Current);
+    stepper.step_frames(1).expect("caught up");
+    assert_eq!(received(&stepper, 41).opacity, 1.0);
+    assert!((offset(&stepper, "transcript") - f64::from(stepper.state().chat_end)).abs() < 1.0);
+    stepper.runtime_mut().set_system_reduced_motion(true);
+    stepper.step_frames(2).expect("reduce motion enabled");
+    deliver(
+        &mut stepper,
+        ChannelUpdate::Appended(delivery(42, ParticipantKind::Agent)),
+    );
+    stepper.step_frames(1).expect("arrival");
+    assert_eq!(received(&stepper, 42).opacity, 1.0);
+    assert!((offset(&stepper, "transcript") - f64::from(stepper.state().chat_end)).abs() < 1.0);
+}
+
+#[test]
+fn an_arrival_keeps_the_editor_and_its_unfinished_word_at_large_text() {
+    let mut stepper = chat_with_older_posts();
+    let at = stepper.runtime().find("draft").expect("draft editor");
+    press_at(&mut stepper, at);
+    stepper.step_frames(2).expect("focus");
+    let runtime = stepper.runtime_mut();
+    runtime.set_system_text_scale(1.6);
+    runtime.set_keyboard_inset(290.0);
+    runtime.ime(rune::Ime::Preedit("unfinished".into(), None, Vec::new()));
+    stepper.step_frames(30).expect("editor settles");
+    let before = keyed(&elements(&stepper), "draft").rect;
+    assert!(stepper.state().composer.is_composing());
+
+    receive(
+        &mut stepper,
+        ChannelUpdate::Appended(delivery(41, ParticipantKind::Agent)),
+    );
+    let shown = elements(&stepper);
+    let editor = keyed(&shown, "draft");
+    assert!(editor.focused && stepper.state().composer.is_composing());
+    assert!(
+        editor
+            .rect
+            .into_iter()
+            .zip(before)
+            .all(|(after, before)| (before - after).abs() < 0.5)
+    );
+    assert!((offset(&stepper, "transcript") - f64::from(stepper.state().chat_end)).abs() < 1.0);
+}
+
+#[test]
+fn switching_channels_does_not_transfer_an_in_flight_arrival_to_cached_history() {
+    let mut stepper = chat_with_older_posts();
+    let choose = |stepper: &mut Stepper, channel| {
+        stepper.update(move |s: &mut AppState, _: &mut Tx| {
+            s.chat(|chat, generation| chat.choose(generation, channel));
+        });
+        stepper.step_frames(1).expect("channel switch");
+    };
+    choose(&mut stepper, "channel-team");
+    let mut page = numbered(41..=41, None);
+    page.messages[0].text = "Cached team post".into();
+    page.messages[0].presentation.id = Some(MessageId("team-message-41".into()));
+    receive(&mut stepper, ChannelUpdate::Snapshot(page));
+    receive(&mut stepper, ChannelUpdate::Current);
+    choose(&mut stepper, "channel-desk");
+    receive(&mut stepper, ChannelUpdate::Current);
+    deliver(
+        &mut stepper,
+        ChannelUpdate::Appended(delivery(41, ParticipantKind::Agent)),
+    );
+    stepper.step_frames(1).expect("desk arrival");
+    assert!(received(&stepper, 41).opacity < 0.9);
+
+    choose(&mut stepper, "channel-team");
+    let cached = received(&stepper, 41);
+    assert_eq!(cached.opacity, 1.0);
+    assert!(elements(&stepper).iter().any(|e| {
+        e.path.starts_with(&cached.path) && e.text.as_deref() == Some("Cached team post")
+    }));
+}
+
+fn post_for_receipt(stepper: &mut Stepper, sequence: u64) -> Event {
+    use bkpr_foreground_transport::PostOutcome;
+
+    let message = delivery(sequence, ParticipantKind::User).messages.remove(0);
+    let text = message.text.clone();
+    stepper.update(move |s: &mut AppState, _: &mut Tx| {
+        s.chat(|chat, _| {
+            assert!(chat.edit(text, Default::default()));
+            chat.send()
+        });
+    });
+    stepper.step_frames(1).expect("post dispatched");
+    let chat = stepper.state().model.chat.as_ref().expect("chat");
+    Event::Posted {
+        remote: chat.place.remote.clone(),
+        request: chat.posting().expect("post attempt"),
+        outcome: PostOutcome::Accepted(Box::new(message)),
+    }
+}
+
+#[test]
+fn a_local_receipt_and_watch_post_have_one_entrance_in_either_order() {
+    for receipt_first in [true, false] {
+        let mut stepper = chat_with_older_posts();
+        let mut event = Some(post_for_receipt(&mut stepper, 41));
+        let mut receipt = |stepper: &mut Stepper| {
+            let event = event.take().expect("one receipt");
+            stepper.update(move |s: &mut AppState, tx: &mut Tx| s.receive(event, tx));
+        };
+        let watch = |stepper: &mut Stepper| {
+            deliver(
+                stepper,
+                ChannelUpdate::Appended(delivery(41, ParticipantKind::User)),
+            );
+        };
+        if receipt_first {
+            receipt(&mut stepper);
+        } else {
+            watch(&mut stepper);
+        }
+        stepper.step_frames(3).expect("first result");
+        let alpha = received(&stepper, 41).opacity;
+        assert!(alpha < 0.95, "{receipt_first}: {alpha}");
+        if receipt_first {
+            watch(&mut stepper);
+        } else {
+            receipt(&mut stepper);
+        }
+        stepper.step_frames(2).expect("second result");
+        assert!(received(&stepper, 41).opacity >= alpha);
+        stepper.step_frames(70).expect("settled");
+        let shown = posts(&stepper);
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|(key, _, _)| key == "message-41")
+                .count(),
+            1
+        );
+        assert_eq!(received(&stepper, 41).opacity, 1.0);
+        assert!(stepper.state().composer.text.is_empty());
+        assert!((offset(&stepper, "transcript") - f64::from(stepper.state().chat_end)).abs() < 1.0);
+    }
 }
 
 /// Anyone may be called "Bkpr"; only the tag tells its own events apart.

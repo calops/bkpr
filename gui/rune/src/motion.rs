@@ -1,4 +1,4 @@
-//! Presence transitions of pages, dialogs, menus, toasts and draft chips.
+//! Presence transitions of pages, dialogs, menus, toasts and chat content.
 //!
 //! Durations and the easing are [`theme::FEEDBACK`] / [`theme::NAVIGATION`] with
 //! [`theme::CURVE`]. Rune applies the platform's Reduce Motion to every presence track (travel
@@ -280,6 +280,11 @@ pub fn around_carried(surface: El, transition: Transition, travel: Travel) -> El
     surface
         .transition(Transition::asymmetric(Transition::identity(), transition))
         .transition_motion(theme::NAVIGATION, travel.leaving())
+}
+
+/// Fade new chat ink in without displacing its layout or fading out retained history.
+pub(crate) fn message(element: El) -> El {
+    feedback(element, Transition::asymmetric(fade(), Transition::none()))
 }
 
 /// `element` enters and leaves on `transition` at [`theme::FEEDBACK`]'s pace.

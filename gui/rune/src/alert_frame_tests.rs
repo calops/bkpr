@@ -225,12 +225,35 @@ fn notification_replaces_an_old_tap_and_reveals_its_exact_message_in_the_first_c
             sequence: 35,
         },
     };
+    let append = |sequence| {
+        let mut post = original.clone();
+        post.author = "Fixture agent".into();
+        post.sequence = sequence;
+        post.presentation.author_identity = Some(bkpr_foreground_transport::AuthorIdentity {
+            id: ParticipantId("fixture-agent".into()),
+            kind: ParticipantKind::Agent,
+            harness: None,
+        });
+        post.presentation.id = Some(MessageId(format!("message-{sequence}")));
+        post.text = format!("Live message {sequence}");
+        ChannelUpdate::Appended(HistoryPage {
+            messages: vec![post],
+            next_before: None,
+            next_after: None,
+            cursor: ChannelCursor {
+                channel_id: channel.id.clone(),
+                sequence,
+            },
+        })
+    };
+    let competing = append(36);
     s.update(move |state, tx| {
         state.receive(Event::Channel(watch, ChannelUpdate::Snapshot(snapshot)), tx)
     });
     assert_frame(&mut s, "warm-05-positioning-message", None);
     s.update(move |state, tx| {
         state.receive(Event::Channel(watch, ChannelUpdate::Current), tx);
+        state.receive(Event::Channel(watch, competing), tx);
         state.receive(Event::HardwareKeyboard(true), tx);
         tx.animated();
     });
@@ -245,6 +268,28 @@ fn notification_replaces_an_old_tap_and_reveals_its_exact_message_in_the_first_c
         "target outside transcript in its first frame: {:?}, {top}..{bottom}",
         target.rect
     );
+    assert_eq!(target.opacity, 1.0);
+    assert_eq!(keyed(&shown, "message-36").opacity, 1.0);
+
+    let reading = offset(&s, "transcript");
+    let new = append(37);
+    s.update(move |state, tx| state.receive(Event::Channel(watch, new), tx));
+    assert_frame(&mut s, "warm-07-reading-target", Some(Page::Chat));
+    assert!((offset(&s, "transcript") - reading).abs() < 1.0);
+    assert!((keyed(&elements(&s), "message-7").rect[1] - target.rect[1]).abs() < 1.0);
+
+    s.update(|state, _| state.chat(|chat, _| chat.load_latest()));
+    s.step_frames(30).expect("reader returns to the end");
+    let latest = offset(&s, "transcript");
+    let live = append(38);
+    s.update(move |state, tx| state.receive(Event::Channel(watch, live), tx));
+    assert_frame(&mut s, "warm-08-live-arrival", Some(Page::Chat));
+    let end = scroll_max(&s, "transcript");
+    assert!(end > latest && offset(&s, "transcript") < end - 1.0);
+    assert!(keyed(&elements(&s), "message-38").opacity < 0.9);
+    s.step_frames(60).expect("live arrival settles");
+    assert!((offset(&s, "transcript") - end).abs() < 1.0);
+
     s.update(|state, _| assert!(state.back()));
-    assert_frame(&mut s, "warm-07-back", Some(Page::Workspaces));
+    assert_frame(&mut s, "warm-09-back", Some(Page::Workspaces));
 }
