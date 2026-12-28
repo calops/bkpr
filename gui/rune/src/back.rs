@@ -643,6 +643,25 @@ mod tests {
     }
 
     #[test]
+    fn back_held_on_an_old_alert_cannot_cancel_its_replacement() {
+        let mut state = scene("home");
+        let start = |state: &mut AppState| {
+            state.act(|model| {
+                crate::notifications::tests::verifying(model);
+            });
+            state.model.alert_opening().expect("activation")
+        };
+        let old = start(&mut state);
+        hold(&mut state, BackSwipeEdge::Left, 0.5);
+        let current = start(&mut state);
+        assert_ne!(old, current);
+        assert!(commit(&mut state));
+        assert_eq!(state.model.alert_opening(), Some(current));
+        assert!(commit(&mut state));
+        assert!(state.model.alert_opening().is_none());
+    }
+
+    #[test]
     fn a_gesture_never_closes_another_image() {
         let mut state = scene("chat");
         let show = |state: &mut AppState, name: &str| {
