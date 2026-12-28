@@ -44,6 +44,8 @@ use std::time::Instant;
 
 #[path = "alert_frame_tests.rs"]
 mod alert_frame_tests;
+#[path = "catalog_page_tests.rs"]
+mod catalog_page_tests;
 #[path = "chat_page_tests.rs"]
 mod chat_page_tests;
 #[path = "composer_tests.rs"]
@@ -654,6 +656,12 @@ fn navigation_grows_a_page_in_and_recedes_it_on_back() {
     );
     assert!(manage.rect[0] > 0.0, "entering page sits to the side");
     assert_eq!(manage.fill.a, 1.0, "a moving page is opaque");
+    let row = format!("attach-{}", crate::fixtures::sessions()[0].session_id);
+    assert_eq!(
+        keyed(&mid, &row).opacity,
+        manage.opacity,
+        "retained rows appear with the page, not after it"
+    );
     let home = mid
         .iter()
         .find(|element| element.key.as_deref() == Some("page-Home"))

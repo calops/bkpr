@@ -1,6 +1,6 @@
 //! Sessions home, Manage sessions, the SSH host profile editor and Settings.
 
-use super::{Bars, Insets, catalog_status, floating, pinned_back, scene};
+use super::{Bars, Insets, catalog_status, floating, offline_status, pinned_back, scene};
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
 use crate::icons;
@@ -25,6 +25,11 @@ fn connection_notice(s: &AppState) -> Vec<String> {
         .filter_map(|remote| {
             let label = remote.host.label();
             match &remote.conn {
+                Conn::Probing | Conn::Connecting(_) | Conn::Retrying(_)
+                    if remote.sessions.is_some() =>
+                {
+                    None
+                }
                 Conn::Probing => Some(format!("{label}: Reading SSH host fingerprint…")),
                 Conn::Connecting(status) | Conn::Retrying(status) => {
                     Some(format!("{label}: {status}"))
@@ -59,26 +64,17 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
     if !s.model.hosts_loaded {
         children.push(catalog_status("Opening saved remotes…", p).key("loading"));
     }
-    let notices = connection_notice(s).join("\n");
-    if !notices.is_empty() {
-        children.push(catalog_status(notices.clone(), p).max_w_full().w_full());
-    }
     if !s.model.push.notice.is_empty() {
-        children.insert(
-            1,
-            catalog_status(s.model.push.notice.clone(), p)
-                .key("notification-notice")
-                .max_w_full()
-                .w_full(),
-        );
+        children.push(catalog_status(s.model.push.notice.clone(), p).key("notification-notice"));
     }
     let mut shown = 0;
-    for remote in s.model.remotes.iter().filter(|remote| remote.connected()) {
+    for remote in s.model.remotes.iter().filter(|remote| remote.enabled) {
         for session in remote.shown() {
             shown += 1;
             children.push(session_card(remote, session, p));
         }
     }
+    let notices = connection_notice(s).join("\n");
     if shown == 0 && notices.is_empty() && s.model.hosts_loaded {
         children.push(
             body(
@@ -88,6 +84,9 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
             )
             .key("empty"),
         );
+    }
+    if !notices.is_empty() {
+        children.push(catalog_status(notices, p));
     }
     col()
         .w_full()
@@ -110,7 +109,7 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
                 p,
                 |s: &mut AppState| s.act(|model| model.open_manage()),
             )),
-            None,
+            remote_status(s, p),
             insets,
         ))
 }
@@ -135,7 +134,7 @@ fn session_card(remote: &Remote, session: &SessionEntry, p: &Palette) -> El {
         move |s: &mut AppState| s.act(|model| model.open_session(&remote_id, &session_id, None))
     };
     let mut card = panel(p)
-        .key(format!("session-{}", session.session_id))
+        .key(format!("session-{}-{}", remote.id(), session.session_id))
         .padding(3.0)
         .gap(2.0)
         .child(action_surface(
@@ -294,8 +293,23 @@ pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
             },
         )
     });
-    page = page.child(floating(add, None, insets));
+    page = page.child(floating(add, remote_status(s, p), insets));
     page
+}
+
+fn remote_status(s: &AppState, p: &Palette) -> Option<El> {
+    let count = s
+        .model
+        .remotes
+        .iter()
+        .filter(|remote| s.model.remote_offline(remote.id()))
+        .count();
+    let caption = match count {
+        0 => return None,
+        1 if s.model.remotes.len() == 1 => "Offline".to_owned(),
+        count => format!("{count} offline"),
+    };
+    Some(offline_status(caption, p))
 }
 
 /// Fill the profile form from `entry` and put the cursor in its first field.
@@ -322,27 +336,32 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
     let id = remote.id().to_owned();
     let identity = remote.host.label();
     let connected = remote.connected();
+    let cached = remote.sessions.is_some();
+    let offline = model.remote_offline(&id);
     let refresh_error = remote.session_refresh_error.as_deref();
     let refreshing = remote.refreshing_sessions;
     let failed = matches!(remote.conn, Conn::Failed(_)) || refresh_error.is_some();
     let status = match &remote.conn {
-        Conn::Connected if refreshing => "Refreshing sessions…",
-        Conn::Connected if refresh_error.is_some() => "Session list refresh failed",
+        Conn::Connected if refreshing && refresh_error.is_some() => "Retrying list…",
+        Conn::Connected if refresh_error.is_some() => "List refresh failed",
         Conn::Connected => "Connected",
         Conn::Failed(fault) if fault.kind == FaultKind::SessionList => "Session list failed",
         Conn::Failed(_) => "Connection failed",
-        Conn::Retrying(_) => "Retrying…",
-        Conn::Connecting(_) | Conn::Probing => "Connecting…",
+        _ if offline => "Offline",
+        Conn::Probing => "Reading SSH host fingerprint…",
+        Conn::Connecting(message) | Conn::Retrying(message) => message.as_str(),
         Conn::Off if remote.enabled => "Waiting to connect",
         Conn::Off => "",
     };
-    let (busy, message) = match &remote.conn {
-        Conn::Probing => (true, "Reading SSH host fingerprint…".to_owned()),
-        Conn::Connecting(message) | Conn::Retrying(message) => (true, message.clone()),
-        Conn::Failed(fault) => (false, fault.message.clone()),
-        Conn::Connected if refreshing => (true, "Waiting for the remote session list…".into()),
-        Conn::Connected => (false, refresh_error.unwrap_or_default().to_owned()),
-        _ => (false, String::new()),
+    let busy = !cached
+        && matches!(
+            remote.conn,
+            Conn::Probing | Conn::Connecting(_) | Conn::Retrying(_)
+        );
+    let message = match &remote.conn {
+        Conn::Failed(fault) => fault.message.as_str(),
+        Conn::Connected => refresh_error.unwrap_or_default(),
+        _ => "",
     };
     let key_ready = model.credential().is_some();
     let editable = !model.editor.saving;
@@ -359,19 +378,40 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
         );
     if !status.is_empty() {
         header = header.child(
-            text(status)
-                .key(format!("status-{id}"))
-                .font(sans(13.0, 400.0))
-                .color(if failed && !refreshing {
-                    p.error
-                } else if connected && !refreshing {
-                    p.green
-                } else {
-                    p.secondary
-                })
-                .truncate(),
+            row()
+                .key("connection-status")
+                .gap(5.0)
+                .center_y()
+                .children(busy.then(|| spinner(14.0, p).key("spinner")))
+                .child(
+                    text(status.to_owned())
+                        .key(format!("status-{id}"))
+                        .font(sans(13.0, 400.0))
+                        .color(if failed && !refreshing {
+                            p.error
+                        } else if connected {
+                            p.green
+                        } else {
+                            p.secondary
+                        })
+                        .min_w(0.0)
+                        .truncate(),
+                ),
         );
     }
+    let mut retry = failed.then(|| {
+        let retry_id = id.clone();
+        pill(
+            &format!("retry-{id}"),
+            Some(&icons::RETRY),
+            "Retry",
+            true,
+            editable && !refreshing,
+            p,
+            move |s: &mut AppState| s.act(|model| model.retry(&retry_id)),
+        )
+        .label(format!("Retry {identity}"))
+    });
     let toggle_id = id.clone();
     let enabled = remote.enabled;
     let mut card = panel(p).key(format!("host-{id}")).padding(4.0).child(
@@ -383,6 +423,7 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
             .gap(4.0)
             .center_y()
             .child(header)
+            .children(if cached { retry.take() } else { None })
             .child(switch(
                 &format!("connect-{id}"),
                 &format!("Connect to {identity}"),
@@ -395,22 +436,7 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
             )),
     );
     let confirming = model.confirm_delete.as_deref() == Some(id.as_str());
-    let mut buttons = Vec::new();
-    if failed && !refreshing {
-        let retry_id = id.clone();
-        buttons.push(
-            pill(
-                &format!("retry-{id}"),
-                Some(&icons::RETRY),
-                "Retry",
-                true,
-                editable,
-                p,
-                move |s: &mut AppState| s.act(|model| model.retry(&retry_id)),
-            )
-            .label(format!("Retry {identity}")),
-        );
-    }
+    let mut buttons: Vec<_> = retry.into_iter().collect();
     if remote.host.saved.is_some() {
         let edit_id = id.clone();
         buttons.push(
@@ -454,22 +480,8 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
                 .children(buttons),
         );
     }
-    if busy || !message.is_empty() {
-        let mut line = row().key("progress").w_full().px(10.0).gap(7.0).center_y();
-        if busy {
-            line = line.child(spinner(18.0, p));
-        }
-        card = card.child(
-            line.child(
-                text(message)
-                    .font(sans(13.0, 400.0))
-                    .color(if failed { p.error } else { p.secondary })
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
-        );
-    }
+    let diagnostic =
+        (!message.is_empty()).then(|| body(message, 13.0, p.error).key("message").px(10.0));
     if confirming {
         let remove_id = id.clone();
         card = card.child(
@@ -513,16 +525,8 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
     if let Some(sessions) = &remote.sessions {
         let stale = !connected || refreshing || refresh_error.is_some();
         card = card.child(divider(p).key("sessions-divider"));
-        if stale {
-            card = card.child(
-                body(CACHED_SESSIONS, 13.0, p.muted)
-                    .key("cached-sessions")
-                    .px(12.0)
-                    .pt(8.0),
-            );
-        }
         if sessions.is_empty() {
-            let empty = if stale {
+            let empty = if !connected || refresh_error.is_some() {
                 "No sessions in the last successful list."
             } else {
                 "No sessions on this host."
@@ -577,7 +581,15 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
             );
         }
     }
-    card
+    if cached && failed {
+        card = card.child(
+            body(CACHED_SESSIONS, 13.0, p.muted)
+                .key("cached-sessions")
+                .px(12.0)
+                .pt(8.0),
+        );
+    }
+    card.children(diagnostic)
 }
 
 fn key_panel(s: &AppState, p: &Palette) -> El {

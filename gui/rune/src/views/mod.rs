@@ -10,10 +10,10 @@ pub mod usage;
 pub mod workspaces;
 
 use crate::app::{AppState, ScrollPlace};
-use crate::motion;
 use crate::theme::{self, Palette};
-use crate::ui::{Blur, announced, back_button, glass_capsule, page_scroll, sans};
-use rune::{El, col, row, text};
+use crate::ui::{Blur, announced, back_button, glass, glass_capsule, page_scroll, sans};
+use crate::{icons, motion};
+use rune::{El, col, icon, row, text};
 
 /// Heights of the system bars that what a page scrolls passes under, in points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -136,7 +136,7 @@ pub(crate) fn scene(
             s.scrolled(place, key, at, tx);
         })
     };
-    page_scroll(key, COLUMN, column, insets.bars, p, follow)
+    page_scroll(key, COLUMN, column, insets.bars, p, follow).mount_whole()
 }
 
 /// The page's back button, drawn over its content at the start of a centred column at most
@@ -176,6 +176,29 @@ pub fn floating(button: Option<El>, status: Option<El>, insets: Insets) -> El {
                 .child(row().grow(1.0).min_w(0.0).children(status))
                 .children(button),
         )
+}
+
+/// A compact status for a retained catalog that cannot reach its host.
+pub(super) fn offline_status(caption: impl Into<String>, p: &Palette) -> El {
+    let caption = caption.into();
+    announced(
+        glass(32.0, p, Blur::Own)
+            .key("offline-status")
+            .role("status")
+            .label(caption.clone())
+            .max_w_full()
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .child(icon(&icons::OFFLINE, 15.0).color(p.muted).a11y_hidden())
+            .child(
+                text(caption)
+                    .font(sans(13.0, 600.0))
+                    .color(p.ink)
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+    )
 }
 
 /// A floating status sentence on glass.
