@@ -294,11 +294,7 @@ pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
             },
         )
     });
-    let status = model
-        .manage_status
-        .as_ref()
-        .map(|status| catalog_status(status.clone(), p));
-    page = page.child(floating(add, status, insets));
+    page = page.child(floating(add, None, insets));
     page
 }
 
@@ -327,7 +323,7 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
     let identity = remote.host.label();
     let connected = remote.connected();
     let refresh_error = remote.session_refresh_error.as_deref();
-    let refreshing = model.refreshing_sessions(&id);
+    let refreshing = remote.refreshing_sessions;
     let failed = matches!(remote.conn, Conn::Failed(_)) || refresh_error.is_some();
     let status = match &remote.conn {
         Conn::Connected if refreshing => "Refreshing sessions…",
@@ -398,22 +394,6 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
                 },
             )),
     );
-    if busy || !message.is_empty() {
-        let mut line = row().key("progress").w_full().px(10.0).gap(7.0).center_y();
-        if busy {
-            line = line.child(spinner(18.0, p));
-        }
-        card = card.child(
-            line.child(
-                text(message)
-                    .font(sans(13.0, 400.0))
-                    .color(if failed { p.error } else { p.secondary })
-                    .wrap_anywhere()
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
-        );
-    }
     let confirming = model.confirm_delete.as_deref() == Some(id.as_str());
     let mut buttons = Vec::new();
     if failed && !refreshing {
@@ -472,6 +452,22 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
                 .justify_center()
                 .flex_wrap()
                 .children(buttons),
+        );
+    }
+    if busy || !message.is_empty() {
+        let mut line = row().key("progress").w_full().px(10.0).gap(7.0).center_y();
+        if busy {
+            line = line.child(spinner(18.0, p));
+        }
+        card = card.child(
+            line.child(
+                text(message)
+                    .font(sans(13.0, 400.0))
+                    .color(if failed { p.error } else { p.secondary })
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
         );
     }
     if confirming {

@@ -24,10 +24,12 @@ use tokio::time::timeout;
 
 const MAX_LIST_STDOUT: usize = 1024 * 1024;
 const MAX_LIST_STDERR: usize = 64 * 1024;
+const MAX_DIAGNOSTIC_LINES: usize = 12;
 const MAX_SESSIONS: usize = 1024;
 
 /// Pinned SSH confirmed that `bkpr list` closed with a nonzero exit status.
-/// The display text contains only the status and a bounded, sanitized stderr excerpt.
+/// The display text contains only the status and a sanitized stderr excerpt bounded by bytes
+/// and lines. An ellipsis indicates truncation.
 #[derive(Debug)]
 pub struct SessionListFailed {
     exit_status: u32,
@@ -439,7 +441,7 @@ pub(super) async fn collect_exec_output(
                 }
                 return Err(SessionListFailed {
                     exit_status,
-                    diagnostic: session_list_diagnostic(&list_diagnostic),
+                    diagnostic: session_list_diagnostic(&list_diagnostic, stderr_len),
                 }
                 .into());
             }
@@ -452,19 +454,38 @@ pub(super) async fn collect_exec_output(
     }
 }
 
-fn session_list_diagnostic(stderr: &[u8]) -> String {
+fn session_list_diagnostic(stderr: &[u8], stderr_len: usize) -> String {
+    let mut truncated = stderr_len > stderr.len();
     let stderr = String::from_utf8_lossy(stderr);
     let mut diagnostic = String::new();
+    let mut lines = 1;
     for ch in stderr.trim().chars() {
+        let ch = match ch {
+            '\u{2028}' | '\u{2029}' => '\n',
+            _ => ch,
+        };
         if (ch.is_control() && !matches!(ch, '\n' | '\t'))
             || matches!(ch, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         {
             continue;
         }
-        if diagnostic.len() + ch.len_utf8() > remote_wire::MAX_FAILURE {
+        if ch == '\n' {
+            lines += 1;
+        }
+        if lines > MAX_DIAGNOSTIC_LINES
+            || diagnostic.len() + ch.len_utf8() > remote_wire::MAX_FAILURE
+        {
+            truncated = true;
             break;
         }
         diagnostic.push(ch);
+    }
+    if truncated {
+        while diagnostic.len() + '…'.len_utf8() > remote_wire::MAX_FAILURE {
+            diagnostic.pop();
+        }
+        diagnostic.truncate(diagnostic.trim_end().len());
+        diagnostic.push('…');
     }
     diagnostic
 }
@@ -773,6 +794,27 @@ mod tests {
         assert!(
             (remote_wire::MAX_FAILURE - 2..=remote_wire::MAX_FAILURE).contains(&diagnostic.len())
         );
+    }
+
+    #[tokio::test]
+    async fn a_line_heavy_refusal_keeps_the_start_and_marks_truncation() {
+        let stderr = format!("Refused{}", "\u{2028}More detail\nContinuation".repeat(80));
+        let mut messages = [
+            ChannelMsg::ExitStatus { exit_status: 7 },
+            ChannelMsg::ExtendedData {
+                ext: 1,
+                data: stderr.into_bytes().into(),
+            },
+            ChannelMsg::Close,
+        ]
+        .into_iter();
+        let error = collect_exec_output(ExecCommand::List, async || messages.next())
+            .await
+            .unwrap_err();
+        let displayed = error.to_string();
+        assert!(displayed.contains("status 7:\nRefused\nMore detail"));
+        assert!(displayed.lines().count() <= MAX_DIAGNOSTIC_LINES + 1);
+        assert!(displayed.ends_with('…'));
     }
 
     #[tokio::test]
