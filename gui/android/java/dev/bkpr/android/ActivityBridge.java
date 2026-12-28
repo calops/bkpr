@@ -3,6 +3,7 @@ package dev.bkpr.android;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.RectF;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -26,6 +27,20 @@ final class ActivityBridge {
     private final AttachmentPicker attachments;
     /** Over the status bar and the navigation bar, once the app has a page to match. */
     private BarPaper[] bars;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Object paperLock = new Object();
+    private Papers pendingPapers = new Papers();
+    private Papers drawingPapers = new Papers();
+    private boolean paperPosted;
+    private final Runnable drawPaperFrame = this::drawPapers;
+
+    private static final class Papers {
+        int status, statusHeight, statusColor, statusInside;
+        int navigation, navigationHeight, navigationColor, navigationInside;
+        final RectF route = new RectF();
+        float radius;
+        boolean exact;
+    }
 
     ActivityBridge(Activity activity) {
         this.activity = activity;
@@ -42,19 +57,63 @@ final class ActivityBridge {
     }
 
     /** Paper over the status bar and the navigation bar, each as {@link BarPaper#show} takes it. */
-    private void paperBars(int status, int statusHeight, int statusColor,
-            int navigation, int navigationHeight, int navigationColor) {
-        // Posted, as the app also calls this before the Activity has its content.
-        new Handler(Looper.getMainLooper()).post(() -> {
-            if (activity.isDestroyed()) {
+    private void paperBars(int status, int statusHeight, int statusColor, int statusInside,
+            int navigation, int navigationHeight, int navigationColor, int navigationInside,
+            float left, float top, float right, float bottom, float radius, boolean exact) {
+        // Rune draws in Choreographer's animation callback. Invalidate attached papers before
+        // the same traversal; posting would let the SurfaceView visibly get a frame ahead.
+        boolean immediate = exact && Looper.myLooper() == main.getLooper() && bars != null;
+        boolean queued;
+        synchronized (paperLock) {
+            pendingPapers.status = status;
+            pendingPapers.statusHeight = statusHeight;
+            pendingPapers.statusColor = statusColor;
+            pendingPapers.statusInside = statusInside;
+            pendingPapers.navigation = navigation;
+            pendingPapers.navigationHeight = navigationHeight;
+            pendingPapers.navigationColor = navigationColor;
+            pendingPapers.navigationInside = navigationInside;
+            pendingPapers.route.set(left, top, right, bottom);
+            pendingPapers.radius = radius;
+            pendingPapers.exact = exact;
+            queued = paperPosted;
+            if (queued && !immediate) {
                 return;
             }
-            if (bars == null) {
-                bars = new BarPaper[] {BarPaper.over(activity, false), BarPaper.over(activity, true)};
+            paperPosted = true;
+        }
+        if (immediate) {
+            if (queued) {
+                main.removeCallbacks(drawPaperFrame);
             }
-            bars[0].show(status, statusHeight, statusColor);
-            bars[1].show(navigation, navigationHeight, navigationColor);
-        });
+            drawPapers();
+        } else {
+            // The first update can arrive before the Activity has installed its content.
+            main.post(drawPaperFrame);
+        }
+    }
+
+    private void drawPapers() {
+        synchronized (paperLock) {
+            if (!paperPosted) {
+                return;
+            }
+            Papers spare = drawingPapers;
+            drawingPapers = pendingPapers;
+            pendingPapers = spare;
+            paperPosted = false;
+        }
+        if (activity.isDestroyed()) {
+            return;
+        }
+        if (bars == null) {
+            bars = new BarPaper[] {BarPaper.over(activity, false), BarPaper.over(activity, true)};
+        }
+        Papers papers = drawingPapers;
+        bars[0].show(papers.status, papers.statusHeight, papers.statusColor, papers.statusInside,
+                papers.route, papers.radius, papers.exact);
+        bars[1].show(papers.navigation, papers.navigationHeight, papers.navigationColor,
+                papers.navigationInside, papers.route, papers.radius, papers.exact);
     }
 
     void setResumed(boolean value) {

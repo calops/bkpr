@@ -1278,15 +1278,34 @@ fn back_leaves_a_full_screen_widget_before_the_chat() {
     });
     stepper.step_frames(30).expect("full screen");
     keyed(&elements(&stepper), "widget-screen");
-    let papers = |stepper: &Stepper| stepper.state().bar_papers.get().map(|paper| paper.bar);
-    assert_eq!(papers(&stepper), [0, 0], "paper over the widget");
+    let device = Papered::attach(&mut stepper);
+    assert_eq!(
+        device.papers(),
+        [BarPaper::default(); 2],
+        "paper over the widget"
+    );
     assert_eq!(stepper.state().back_layer(), Some(BackLayer::Widget));
+    hold_back(&mut stepper, 0.45);
+    assert!(
+        device
+            .papers()
+            .into_iter()
+            .all(|paper| (1..255).contains(&paper_alpha(paper)))
+    );
+    back(&mut stepper, BackGestureEvent::Cancelled);
+    stepper.step_frames(30).expect("widget restored");
+    assert_eq!(device.papers(), [BarPaper::default(); 2]);
     stepper.update(|s: &mut AppState, _: &mut Tx| assert!(s.back()));
     stepper.step_frames(60).expect("back");
     let state = stepper.state();
     assert_eq!(state.model.page, Page::Chat);
     assert_eq!(state.back_layer(), Some(BackLayer::Page));
-    assert!(papers(&stepper).into_iter().all(|bar| bar > 0));
+    assert!(
+        device
+            .papers()
+            .into_iter()
+            .all(|paper| paper_alpha(paper) == 255)
+    );
 }
 
 /// The element `key` inside the widget.

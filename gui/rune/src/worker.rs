@@ -85,8 +85,35 @@ pub struct BarPaper {
     pub bar: u32,
     /// Height of the paper, which reaches past the bar.
     pub height: u32,
-    /// Opaque sRGB, as `0xAARRGGBB`.
+    /// Straight sRGB and opacity, as `0xAARRGGBB`.
     pub color: u32,
+}
+
+/// Native bar papers for one frame, optionally split around a receding route.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BarFrame {
+    /// Status and navigation bar; their colours apply outside the split.
+    pub edges: [BarPaper; 2],
+    /// Present only when at least one bar intersects a differently coloured route.
+    pub split: Option<BarSplit>,
+}
+
+impl BarFrame {
+    /// Both bars in a single tint each, with no route cutting through them.
+    pub fn plain(edges: [BarPaper; 2]) -> Self {
+        Self { edges, split: None }
+    }
+}
+
+/// The part of the window where a route changes the native bar paper.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarSplit {
+    /// Presented bounds `[left, top, right, bottom]` in window pixels.
+    pub bounds: [f32; 4],
+    /// Presented corner radius in pixels.
+    pub radius: f32,
+    /// Straight ARGB over the route, in status then navigation order.
+    pub inside: [u32; 2],
 }
 
 /// Device features outside what Rune draws.
@@ -101,9 +128,9 @@ pub trait Device: Send + Sync {
     fn pick_attachment(&self, request: i64) -> Result<()>;
     /// End the pick `request` and any copy it started. Does nothing once it was answered.
     fn cancel_attachment_pick(&self, request: i64);
-    /// Lay this paper over the status bar and the navigation bar, above the whole app. Called on
-    /// the UI thread, so it must not wait.
-    fn paper_bars(&self, papers: [BarPaper; 2]);
+    /// Lay this paper above the whole app. With `exact`, use the drawn frame's colour and opacity
+    /// without starting a fade. Called from the render thread, so it must not wait for Android.
+    fn paper_bars(&self, frame: BarFrame, exact: bool);
 }
 
 /// Platform services the worker needs besides the network.
@@ -2462,7 +2489,7 @@ mod tests {
         fn cancel_attachment_pick(&self, request: i64) {
             self.1.lock().unwrap().push(format!("cancel {request}"));
         }
-        fn paper_bars(&self, _: [BarPaper; 2]) {}
+        fn paper_bars(&self, _: BarFrame, _: bool) {}
     }
 
     #[test]

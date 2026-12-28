@@ -17,6 +17,13 @@ const ROUTE_SCALE: f32 = 0.9;
 const ROUTE_RADIUS: f32 = 22.0;
 /// How dark an open route's shade on its parent is.
 const ROUTE_SHADE: f32 = 0.16;
+/// The shade on the parent while a route recedes over it.
+pub(crate) const ROUTE_SHADE_KEY: &str = "route-shade";
+
+/// The colour of the route shade at its presented opacity.
+pub(crate) fn route_shade(opacity: f32) -> Color {
+    Color::BLACK.alpha(ROUTE_SHADE * opacity)
+}
 
 /// What a page looks like while it is not there: smaller, shifted towards the trailing edge and
 /// transparent, becoming opaque over the first part of its travel.
@@ -179,9 +186,9 @@ pub fn route_page(page: El, travel: Travel) -> El {
 pub fn shade(progress: f32) -> El {
     let progress = progress.clamp(0.0, 1.0);
     rune::el()
-        .key("route-shade")
+        .key(ROUTE_SHADE_KEY)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::BLACK.alpha(ROUTE_SHADE))
+        .fill(route_shade(1.0))
         .opacity(1.0 - progress)
         .opacity_motion(Curve::Instant)
         .transition(Transition::asymmetric(Transition::identity(), fade()))

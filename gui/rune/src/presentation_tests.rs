@@ -15,7 +15,7 @@ use crate::ui::BAR_FADES;
 use crate::views::chat::jump_offer;
 use crate::views::modals;
 use crate::views::scenes::SCENES;
-use crate::worker::{BarPaper, Device};
+use crate::worker::{BarFrame, BarPaper, Device};
 use crate::{motion, theme};
 use bkpr_foreground_transport::{
     ChannelUpdate, ClipboardLocation, ClipboardOperation, ClipboardPending, ClipboardRequest,
@@ -4407,7 +4407,7 @@ fn the_device_papers_the_bars_a_page_scrolls_under() {
             let elements = elements(&stepper);
             let page = keyed(&elements, "root").fill.premul_srgb(1.0);
             let page = [0, 1, 2].map(|part| (page[part] * 255.0).round() as u8);
-            let papers = stepper.state().bar_papers.get();
+            let papers = stepper.state().settled_bar_papers();
             for (edge, bar) in [STATUS_BAR, NAVIGATION_BAR].into_iter().enumerate() {
                 let under = (elements.iter())
                     .any(|e| e.key.as_deref() == Some(BAR_FADES[edge]) && !e.exiting);
@@ -4438,7 +4438,7 @@ fn the_device_papers_the_bars_as_a_dialog_dims_them() {
         let frame = stepper.read_rgba_buffer().expect("frame");
         // In the page's margin, half way down.
         let at = 4 * (PHONE.0 as usize * (PHONE.1 as usize / 2) + 4);
-        for paper in stepper.state().bar_papers.get() {
+        for paper in stepper.state().settled_bar_papers() {
             for (paper, page) in device_rgb(paper.color).into_iter().zip(&frame.bytes[at..]) {
                 assert!(
                     paper.abs_diff(*page) <= 1,
@@ -4450,13 +4450,38 @@ fn the_device_papers_the_bars_as_a_dialog_dims_them() {
     let mut stepper = zoomed_picture();
     (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
     stepper.step_frames(2).expect("bars");
-    let papers = stepper.state().bar_papers.get();
+    let papers = stepper.state().settled_bar_papers();
     assert_eq!(papers, [BarPaper::default(); 2], "over the image");
 }
 
 /// A device that notes the paper it is given.
 #[derive(Default)]
-struct Papered(Mutex<Vec<[BarPaper; 2]>>);
+struct Papered(Mutex<Vec<(BarFrame, bool)>>);
+
+impl Papered {
+    fn attach(stepper: &mut Stepper) -> Arc<Self> {
+        let device = Arc::new(Self::default());
+        let given = device.clone();
+        stepper.update(move |s: &mut AppState, _: &mut Tx| s.device = Some(given));
+        stepper
+            .runtime_mut()
+            .set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+        stepper.step_frames(30).expect("bars");
+        device
+    }
+
+    fn frame(&self) -> BarFrame {
+        self.0.lock().unwrap().last().expect("a native update").0
+    }
+
+    fn papers(&self) -> [BarPaper; 2] {
+        self.frame().edges
+    }
+
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
 
 impl Device for Papered {
     fn configure_downloads(&self, _: bool) {}
@@ -4465,8 +4490,8 @@ impl Device for Papered {
         Ok(())
     }
     fn cancel_attachment_pick(&self, _: i64) {}
-    fn paper_bars(&self, papers: [BarPaper; 2]) {
-        self.0.lock().unwrap().push(papers);
+    fn paper_bars(&self, papers: BarFrame, exact: bool) {
+        self.0.lock().unwrap().push((papers, exact));
     }
 }
 
@@ -4481,24 +4506,264 @@ fn the_device_gets_paper_only_when_it_changes() {
         s.act(|model| model.open_pane("pane-shell"));
     });
     stepper.step_frames(60).expect("pane");
-    assert_eq!(*device.0.lock().unwrap(), [[BarPaper::default(); 2]]);
+    assert_eq!(*device.0.lock().unwrap(), [(BarFrame::default(), false)]);
     stepper.update(|s: &mut AppState, _: &mut Tx| setup("chat")(s));
     stepper.step_frames(60).expect("chat");
     let given = device.0.lock().unwrap().clone();
     assert_eq!(given.len(), 2, "{given:?}");
-    assert_eq!(given[1], stepper.state().bar_papers.get());
-    assert!(given[1].iter().all(|paper| paper.bar > 0));
+    assert_eq!(
+        given[1],
+        (BarFrame::plain(stepper.state().settled_bar_papers()), false)
+    );
+    assert!(given[1].0.edges.iter().all(|paper| paper.bar > 0));
     let end = offset(&stepper, "transcript");
     press_key(&mut stepper, rune::Key::Up);
     stepper.step_frames(60).expect("scrolled");
     assert!(offset(&stepper, "transcript") < end);
-    assert_eq!(device.0.lock().unwrap().len(), 2, "scrolling changed it");
+    assert_eq!(device.count(), 2, "scrolling changed it");
     // A page step is as long as what shows between the bars.
     let step = stepper.state().chat_viewport;
     assert!(
         (step - (PHONE.1 - STATUS_BAR - NAVIGATION_BAR)).abs() < 0.01,
         "{step}"
     );
+}
+
+fn paper_alpha(paper: BarPaper) -> u8 {
+    paper.color.to_be_bytes()[0]
+}
+
+fn paper_at_drawn_scrim(stepper: &mut Stepper, device: &Papered, name: &str) -> u8 {
+    let frame = stepper.read_rgba_buffer().expect("frame");
+    let at = (frame.width as usize * (frame.height as usize / 2) + 4) * 4;
+    let papers = device.papers();
+    for paper in papers {
+        assert_eq!(paper_alpha(paper), 255);
+        for (paper, pixel) in device_rgb(paper.color).into_iter().zip(&frame.bytes[at..]) {
+            assert!(paper.abs_diff(*pixel) <= 1, "{name}: {paper} vs {pixel}");
+        }
+    }
+    device_rgb(papers[1].color)[0]
+}
+
+#[test]
+fn predictive_bar_paper_matches_the_drawn_scrim() {
+    for (name, dark, glassy) in [
+        ("verify", false, true),
+        ("verify", true, false),
+        ("consent", true, true),
+        ("consent", false, false),
+    ] {
+        let mut stepper = scene(name, PHONE, dark, glass(glassy));
+        let device = Papered::attach(&mut stepper);
+        let sample = |stepper: &mut Stepper| paper_at_drawn_scrim(stepper, &device, name);
+        let open = sample(&mut stepper);
+        hold_back(&mut stepper, 0.65);
+        let forward = sample(&mut stepper);
+        back(&mut stepper, progressed(0.3));
+        stepper.step_frames(2).expect("reversed");
+        let reverse = sample(&mut stepper);
+        assert!(open < reverse && reverse < forward, "{name}");
+        let held = device.count();
+        stepper.step_frames(4).expect("held still");
+        assert_eq!(device.count(), held, "{name}: a stationary bar redrew");
+        back(&mut stepper, BackGestureEvent::Cancelled);
+        let mut returning = false;
+        for _ in 0..15 {
+            stepper.step_frames(1).expect("returning");
+            let tint = sample(&mut stepper);
+            returning |= open < tint && tint < reverse;
+        }
+        assert!(returning, "{name}: cancel skipped the intervening tints");
+        assert_eq!(sample(&mut stepper), open, "{name}: cancelled");
+        hold_back(&mut stepper, 0.3);
+        back(&mut stepper, BackGestureEvent::Committed);
+        let mut finishing = Vec::new();
+        for _ in 0..25 {
+            stepper.step_frames(1).expect("finishing");
+            finishing.push(sample(&mut stepper));
+        }
+        let end = *finishing.last().unwrap();
+        assert!(
+            finishing
+                .into_iter()
+                .any(|tint| reverse < tint && tint < end)
+        );
+        assert_eq!(device.papers(), stepper.state().settled_bar_papers());
+    }
+}
+
+#[test]
+fn predictive_bar_paper_keeps_the_scrim_until_a_refusal_fades() {
+    for reduced in [false, true] {
+        let mut stepper = scene("chat", PHONE, false, glass(true));
+        stepper.runtime_mut().set_system_reduced_motion(reduced);
+        let device = Papered::attach(&mut stepper);
+        record(&mut stepper);
+        stepper.update(|s: &mut AppState, _: &mut Tx| role(s, "one", 1));
+        stepper.step_frames(30).expect("consent");
+        hold_back(&mut stepper, 0.4);
+        back(&mut stepper, BackGestureEvent::Committed);
+        stepper.step_frames(20).expect("waiting for daemon");
+        assert!(stepper.state().model.answering_prompt());
+        let before = paper_at_drawn_scrim(&mut stepper, &device, "waiting");
+        stepper.update(|s: &mut AppState, tx: &mut Tx| s.receive(Event::Decided(Ok(())), tx));
+        let mut in_between = false;
+        for _ in 0..25 {
+            stepper.step_frames(1).expect("refusal scrim leaving");
+            let now = paper_at_drawn_scrim(&mut stepper, &device, "received");
+            in_between |=
+                before < now && now < device_rgb(stepper.state().settled_bar_papers()[1].color)[0];
+        }
+        assert!(
+            in_between,
+            "the native tint skipped the exit (reduced {reduced})"
+        );
+        assert_eq!(stepper.state().back_layer(), Some(BackLayer::Page));
+    }
+}
+
+#[test]
+fn predictive_bar_paper_changes_with_the_receding_page() {
+    for reduced in [false, true] {
+        let mut stepper = scene("chat", PHONE, false, glass(true));
+        stepper.runtime_mut().set_system_reduced_motion(reduced);
+        let device = Papered::attach(&mut stepper);
+        let chat = device.frame();
+        let tint = |frame: BarFrame| device_rgb(frame.edges[1].color)[0];
+        hold_back(&mut stepper, 0.3);
+        let held = device.frame();
+        if reduced {
+            assert_eq!(held, chat, "Reduce Motion previews nothing");
+        } else {
+            assert!(tint(held) < tint(chat), "{held:?}");
+            let split = held.split.expect("the page intersects the bar paper");
+            let [x, y, w, h] = pose_rect(&stepper, "page-Chat");
+            assert_eq!(split.bounds, [x, y, x + w, y + h]);
+            assert!(split.radius > 0.0);
+            assert_eq!(split.inside, chat.edges.map(|paper| paper.color));
+            let frame = stepper.read_rgba_buffer().expect("held frame");
+            let at = (frame.width as usize * (frame.height as usize / 2) + 3) * 4;
+            for (paper, pixel) in device_rgb(held.edges[1].color)
+                .into_iter()
+                .zip(&frame.bytes[at..])
+            {
+                assert!(
+                    paper.abs_diff(*pixel) <= 1,
+                    "paper over parent: {paper} vs {pixel}"
+                );
+            }
+            back(&mut stepper, progressed(0.15));
+            stepper.step_frames(2).expect("reversed");
+            let reversed = device.frame().split.expect("part of the parent is visible");
+            assert!(reversed.bounds[1] < split.bounds[1]);
+            back(&mut stepper, BackGestureEvent::Cancelled);
+            stepper.step_frames(30).expect("cancelled");
+            assert_eq!(device.frame(), chat);
+            hold_back(&mut stepper, 0.3);
+            assert_eq!(device.frame(), held);
+        }
+        back(&mut stepper, BackGestureEvent::Committed);
+        let mut tints = Vec::new();
+        for _ in 0..25 {
+            stepper.step_frames(1).expect("leaving chat");
+            tints.push(tint(device.frame()));
+        }
+        assert_eq!(stepper.state().model.page, Page::Workspaces);
+        let parent = tint(BarFrame::plain(stepper.state().settled_bar_papers()));
+        let (lo, hi) = (tint(held).min(parent), tint(held).max(parent));
+        assert!(
+            tints.into_iter().any(|tint| lo < tint && tint < hi),
+            "paper snapped to its parent (reduced {reduced})"
+        );
+        assert_eq!(device.papers(), stepper.state().settled_bar_papers());
+    }
+}
+
+#[test]
+fn predictive_bar_paper_appears_from_behind_a_terminal() {
+    let mut stepper = scene("pane", PHONE, true, glass(true));
+    let device = Papered::attach(&mut stepper);
+    assert_eq!(device.papers(), [BarPaper::default(); 2]);
+    hold_back(&mut stepper, 0.35);
+    let held = device.frame();
+    let split = held.split.expect("only the revealed parent has paper");
+    assert_eq!(split.inside, [0; 2]);
+    assert!(
+        held.edges
+            .into_iter()
+            .all(|paper| paper_alpha(paper) == 255)
+    );
+    back(&mut stepper, BackGestureEvent::Cancelled);
+    stepper.step_frames(30).expect("terminal is back");
+    assert_eq!(device.papers(), [BarPaper::default(); 2]);
+    hold_back(&mut stepper, 0.35);
+    back(&mut stepper, BackGestureEvent::Committed);
+    stepper.step_frames(30).expect("terminal closed");
+    assert_eq!(device.papers(), stepper.state().settled_bar_papers());
+    assert!(
+        device
+            .papers()
+            .into_iter()
+            .all(|paper| paper_alpha(paper) == 255)
+    );
+}
+
+#[test]
+fn predictive_bar_paper_respects_missing_insets_and_the_image_viewer() {
+    let mut stepper = zoomed_picture();
+    let device = Papered::attach(&mut stepper);
+    let no_paper = BarPaper::default();
+    assert_eq!(device.papers(), [no_paper; 2]);
+    hold_back(&mut stepper, 0.4);
+    let exposed = device.papers();
+    assert!(
+        exposed
+            .into_iter()
+            .all(|paper| (1..255).contains(&paper_alpha(paper)))
+    );
+    stepper.runtime_mut().set_safe_area([0.0; 4]);
+    stepper.step_frames(2).expect("no insets");
+    assert_eq!(device.papers(), [no_paper; 2]);
+    stepper
+        .runtime_mut()
+        .set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+    stepper.step_frames(2).expect("insets restored");
+    assert_eq!(device.papers(), exposed);
+    back(&mut stepper, BackGestureEvent::Cancelled);
+    stepper.step_frames(30).expect("viewer restored");
+    assert_eq!(device.papers(), [no_paper; 2]);
+    hold_back(&mut stepper, 0.4);
+    back(&mut stepper, BackGestureEvent::Committed);
+    stepper.step_frames(30).expect("viewer dismissed");
+    assert!(
+        device
+            .papers()
+            .into_iter()
+            .all(|paper| paper_alpha(paper) == 255)
+    );
+}
+
+#[test]
+fn predictive_bar_paper_does_not_follow_a_replaced_prompt() {
+    let mut stepper = scene("chat", PHONE, false, glass(true));
+    let device = Papered::attach(&mut stepper);
+    stepper.update(|s: &mut AppState, _: &mut Tx| role(s, "one", 1));
+    stepper.step_frames(30).expect("prompt");
+    assert_eq!(stepper.state().back_layer(), Some(BackLayer::Consent));
+    let settled = device.papers();
+    hold_back(&mut stepper, 0.5);
+    assert_ne!(device.papers(), settled);
+    stepper.update(|s: &mut AppState, _: &mut Tx| role(s, "one", 2));
+    stepper.step_frames(1).expect("replacement");
+    let prompt = stepper.state().model.prompt_id();
+    assert_eq!(device.papers(), settled);
+    let before = device.count();
+    back(&mut stepper, progressed(0.8));
+    back(&mut stepper, BackGestureEvent::Committed);
+    stepper.step_frames(30).expect("stale commit");
+    assert_eq!(stepper.state().model.prompt_id(), prompt);
+    assert_eq!(device.count(), before);
 }
 
 /// Beside a navigation bar at the side, a page keeps to the rest of the window.

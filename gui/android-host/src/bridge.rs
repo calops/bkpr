@@ -102,17 +102,45 @@ impl Bridge {
         &self.0.vm
     }
 
-    /// Lay paper over the status bar and the navigation bar, each a bar's height in pixels, or 0
-    /// for none, the paper's own height and an ARGB colour. This only posts to the main thread, so
-    /// the UI thread may call it too.
-    pub fn paper_bars(&self, papers: [[i32; 3]; 2]) -> Result<()> {
+    /// Lay paper over the status bar and the navigation bar. Each entry gives the bar's height in
+    /// pixels (0 for none), the paper's height and straight ARGB outside and inside the rounded
+    /// `route` (`[left, top, right, bottom, radius]` in pixels). With `exact`, Android applies the
+    /// drawn pose without another fade. Calls off the main thread post without waiting for it.
+    pub fn paper_bars(
+        &self,
+        [
+            [status, status_height, status_color, status_inside],
+            [
+                navigation,
+                navigation_height,
+                navigation_color,
+                navigation_inside,
+            ],
+        ]: [[i32; 4]; 2],
+        [left, top, right, bottom, radius]: [f32; 5],
+        exact: bool,
+    ) -> Result<()> {
         self.with(|env, bridge| {
-            let papers: Vec<_> = papers.into_iter().flatten().map(JValue::Int).collect();
             env.call_method(
                 bridge,
                 jni_str!("paperBars"),
-                jni_sig!("(IIIIII)V"),
-                &papers,
+                jni_sig!("(IIIIIIIIFFFFFZ)V"),
+                &[
+                    JValue::Int(status),
+                    JValue::Int(status_height),
+                    JValue::Int(status_color),
+                    JValue::Int(status_inside),
+                    JValue::Int(navigation),
+                    JValue::Int(navigation_height),
+                    JValue::Int(navigation_color),
+                    JValue::Int(navigation_inside),
+                    JValue::Float(left),
+                    JValue::Float(top),
+                    JValue::Float(right),
+                    JValue::Float(bottom),
+                    JValue::Float(radius),
+                    JValue::Bool(exact),
+                ],
             )?
             .v()
         })
