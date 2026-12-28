@@ -1133,6 +1133,7 @@ impl Chat {
         );
         if change == LiveChange::Replace {
             self.window_changed(true);
+            self.reader.clear_obsolete_history_failure();
         }
     }
 

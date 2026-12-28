@@ -752,6 +752,52 @@ fn an_accepted_post_clears_the_draft_without_bridging_a_history_gap() {
     );
 }
 
+#[test]
+fn an_accepted_post_retires_an_evicted_older_retry_before_the_watch_echo() {
+    use bkpr_mobile_core::chat_history::{HISTORY_PAGES, LIVE_PAGE_ROWS};
+
+    let first = 21;
+    let size = LIVE_PAGE_ROWS as u64;
+    let full = first + size * HISTORY_PAGES as u64 - 1;
+    let mut reading = Reading::live(history(first..=first + size - 1, Some(first)));
+    for page in 1..HISTORY_PAGES {
+        let start = first + page as u64 * size;
+        reading.update(ChannelUpdate::Appended(history(
+            start..=(start + size - 1).min(full - 1),
+            None,
+        )));
+    }
+
+    reading.chat.position.follows = false;
+    let request = read(&reading.chat.load_older(), HistoryBound::Before(first));
+    reading.fail_history(request, "older page refused");
+    let retry = warning("History unavailable: older page refused", true);
+    assert_eq!(reading.chat.status(), retry);
+    assert!(reading.chat.load_latest().is_empty());
+
+    for (sequence, expected) in [(full, retry), (full + 1, None)] {
+        reading.write("one post");
+        let commands = reading.chat.send();
+        let [Command::Post { request, .. }] = commands.as_slice() else {
+            panic!("expected one post");
+        };
+        let accepted = history(sequence..=sequence, None).messages.remove(0);
+        reading
+            .chat
+            .posted(*request, PostOutcome::Accepted(Box::new(accepted)));
+        assert_eq!(
+            reading.chat.rows().last().map(|row| row.sequence),
+            Some(sequence)
+        );
+        assert_eq!(reading.chat.status(), expected);
+    }
+    reading.chat.position.follows = false;
+    read(
+        &reading.chat.load_older(),
+        HistoryBound::Before(first + size),
+    );
+}
+
 fn pick_text_file(reading: &mut Reading, request: i64) -> Vec<Command> {
     let file = FileHandle::from_bytes("notes.txt", b"notes".to_vec()).with_mime("text/plain");
     let file = Ok(Some(UploadSource::File(file)));
