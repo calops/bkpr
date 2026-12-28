@@ -135,13 +135,23 @@ PY
         --output="$stage/res/drawable-nodpi/notification_bee.png" "$repo_dir/crates/bkpr-client/assets/bee.svg"
 }
 
+# Use the same stripped bytes when packaging the app and checking a preview before signing.
+stage_rune_library() {
+    local ndk_bin=("$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+    "${ndk_bin[0]}/llvm-strip" --strip-debug -o "$stage/libbkpr_mobile_rune.so" \
+        "$CARGO_TARGET_DIR/$triple/$profile/libbkpr_mobile_rune.so"
+}
+
+# Check the copy, as another build may replace the original meanwhile. Preserve links for rejection.
+stage_widget_host() {
+    cp -RPT -- "$repo_dir/target/widget-host-android/$abi-$profile" "$stage/widgets"
+    bash "$repo_dir/experiments/psychoscript-widget/android/check.sh" "$abi" "$profile" "$stage/widgets"
+}
+
 # Let the app run chat widgets: add the isolated services, their Java side, and the host library
 # with its notices, which experiments/psychoscript-widget/android/build.sh made before.
 add_widgets() {
-    # Check the copy that is packaged, as another build may replace the original meanwhile. Links are
-    # copied as links, which the check refuses.
-    cp -RPT -- "$repo_dir/target/widget-host-android/$abi-$profile" "$stage/widgets"
-    bash "$repo_dir/experiments/psychoscript-widget/android/check.sh" "$abi" "$profile" "$stage/widgets"
+    stage_widget_host
     mkdir -p "$stage/assets"
     mv -T -- "$stage/widgets/licenses" "$stage/assets/licenses-widgets"
     extra_libraries+=("$stage/widgets/libbkpr_widget_host.so")

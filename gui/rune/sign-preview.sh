@@ -4,6 +4,7 @@
 set -euo pipefail
 (( $# == 5 )) || { sed -n 's/^# Usage: /Usage: /p' "$0" >&2; exit 2; }
 previous=$1 unsigned=$2 keystore=$3 alias=$4 out=$5 variant=experiment origin=local
+abi=arm64-v8a triple=aarch64-linux-android profile=release
 host_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 android_dir=$host_dir/../android
 source "$host_dir/variant.sh"
@@ -15,7 +16,8 @@ fail() { printf 'Cannot sign preview: %s\n' "$1" >&2; exit 1; }
 use_sdk
 
 umask 077
-work=$(mktemp -d -- "$(dirname -- "$out")/.preview.XXXXXXXX")
+parent=$(realpath -e -- "$(dirname -- "$out")")
+work=$(mktemp -d -- "$parent/.preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 # Inspect and sign the same bytes even if another build replaces either input.
 cp -- "$previous" "$work/previous.apk"
@@ -29,17 +31,15 @@ old_package=$(sed -nE "s/^package: name='([^']*)'.*/\1/p" <<< "$badging")
 old_code=$(sed -nE "s/^package: .* versionCode='([0-9]+)'.*/\1/p" <<< "$badging")
 [[ $old_package == "$package" ]] || fail "previous app is not $package"
 [[ $old_code =~ ^[0-9]+$ ]] && (( version_code > 10#$old_code )) || fail "version code must increase from $old_code"
-"$host_dir/smoke/verify-apk.sh" "$work/unsigned.apk" arm64-v8a release "$variant" local
+"$host_dir/smoke/verify-apk.sh" "$work/unsigned.apk" "$abi" "$profile" "$variant" "$origin"
 
 # Android's debuggable flag says nothing about Rust optimizations.
-target=$(cd -- "$host_dir" && cd -- "${CARGO_TARGET_DIR:-$repo_dir/target/gui-rune}" && pwd -P)
-ndk_bin=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
-"$ndk_bin/llvm-strip" --strip-debug -o "$work/libbkpr_mobile_rune.so" \
-    "$target/aarch64-linux-android/release/libbkpr_mobile_rune.so"
-cp -RPT -- "$repo_dir/target/widget-host-android/arm64-v8a-release" "$work/widgets"
-bash "$repo_dir/experiments/psychoscript-widget/android/check.sh" arm64-v8a release "$work/widgets"
+CARGO_TARGET_DIR=$(cd -- "$host_dir" && cd -- "${CARGO_TARGET_DIR:-$repo_dir/target/gui-rune}" && pwd -P)
+stage=$work
+stage_rune_library
+stage_widget_host
 for library in "$work/libbkpr_mobile_rune.so" "$work/widgets/libbkpr_widget_host.so"; do
-    unzip -p "$work/unsigned.apk" "lib/arm64-v8a/${library##*/}" | cmp -s "$library" - \
+    unzip -p "$work/unsigned.apk" "lib/$abi/${library##*/}" | cmp -s "$library" - \
         || fail "${library##*/} differs from the ARM64 release build"
 done
 

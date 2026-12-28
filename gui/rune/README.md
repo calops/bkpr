@@ -135,19 +135,22 @@ The experiment version code in `variant.sh` must be higher than the last distrib
 From the repository root, set `PREVIOUS`, `KEYSTORE` and `ALIAS` to the last signed preview APK, its keystore path and key alias. Build both libraries in release mode. Only the two preparation steps need the network.
 
 ```sh
+export CARGO_TARGET_DIR="$PWD/target/gui-rune"
 host=experiments/psychoscript-widget/android
 nix develop --impure .#mobile-widget-host -c bash "$host/prepare.sh"
 nix develop --impure .#mobile-rune -c gui/rune/prepare.sh
 nix develop --impure --offline .#mobile-widget-host -c bash "$host/build.sh" arm64-v8a release
 nix develop --impure --offline .#mobile-rune -c gui/rune/build-apk.sh arm64-v8a release experiment local
 nix develop --impure --offline .#mobile-rune -c gui/rune/sign-preview.sh "$PREVIOUS" \
-  target/gui-rune/android/bkpr-rune-local-arm64-v8a-release-unsigned.apk \
+  "$CARGO_TARGET_DIR/android/bkpr-rune-local-arm64-v8a-release-unsigned.apk" \
   "$KEYSTORE" "$ALIAS" bkpr-green-update.apk
 ```
 
 Sign in the same checkout with the same Cargo target directory. Before asking for the password, the signer checks the previous signature, package, increasing version code and unsigned APK. It compares both packaged libraries with the ARM64 release outputs. Disabling Android debugging alone doesn't make a debug build fast.
 
-Use the same password for the store and key. The signer refuses another key or an existing output. It verifies the new signature, alignment and unchanged APK entries before writing the update and its hash. Keep the Git revision and both APK hashes with the build.
+Use the same password for the store and key. The signer refuses another key or an existing output. It checks the signature, alignment and unchanged APK files, writes the update and prints its hash. Keep the Git revision and both APK hashes with the build.
+
+To test the signer without a preview key, run `bash gui/rune/smoke/preview-update.sh "$PREVIOUS" "$DEBUG_APK"` in the Rune shell after the release build. Use an ARM64 debug APK from the same sources. The smoke signs a private copy with a throwaway key and checks that replacing either library with its debug build blocks the update.
 
 Install the result **as an update**, not after uninstalling. A new debug key won't work. If the original key is missing, recover it from a private backup; uninstalling deletes the phone's SSH key and saved hosts.
 
