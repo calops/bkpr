@@ -24,7 +24,7 @@ pub enum BackLayer {
     Viewer,
     /// The chat's full-screen widget.
     Widget,
-    /// A dialog of the remote pages.
+    /// A dialog for host setup or choosing a managed agent.
     Modal,
     /// The quota details.
     Usage,
@@ -51,7 +51,7 @@ enum Subject {
     Prompt(PromptId),
     Image(Place, Key),
     Widget(Place, u64),
-    Dialog(Place, Modal),
+    Dialog(Place, Occurrence),
     Usage(UsageRef),
     Place(Place),
 }
@@ -237,7 +237,7 @@ impl AppState {
                 Subject::Widget(self.place(), run)
             }
             BackLayer::Modal | BackLayer::NewWorkspace => {
-                Subject::Dialog(self.place(), model.modal.clone()?)
+                Subject::Dialog(self.place(), model.modal.as_ref()?.form())
             }
             BackLayer::Usage => Subject::Usage(model.visit()?.shown_usage()?),
             BackLayer::ChannelMenu | BackLayer::Page => Subject::Place(self.place()),
@@ -272,9 +272,8 @@ impl AppState {
                             .and_then(|chat| chat.widgets.maximized())
                             .is_some_and(|(shown, _)| shown == *run)
                 }
-                Subject::Dialog(place, modal) => {
-                    self.place() == *place
-                        && (model.modal.as_ref()).is_some_and(|shown| shown.same_form(modal))
+                Subject::Dialog(place, form) => {
+                    self.place() == *place && model.modal.as_ref().map(Modal::form) == Some(*form)
                 }
                 Subject::Usage(shown) => {
                     model.visit().is_some_and(|visit| visit.shows_usage(shown))

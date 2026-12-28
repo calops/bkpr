@@ -1,8 +1,8 @@
 use super::{
-    AuthorityChanged, Config, HostPin, MAX_METADATA, NativeClient, NativeRejection, SessionFence,
-    SessionInfo, UserIdentity, control_payload,
+    AuthorityChanged, Config, HostPin, MAX_METADATA, NativeClient, NativeRejection, SessionInfo,
+    UserIdentity, control_payload,
     observer::{read_client_event, watch_registered_with_events},
-    prepare,
+    prepare_exact_session,
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
@@ -29,16 +29,7 @@ pub async fn watch_usage(
     stop: watch::Receiver<bool>,
     updates: mpsc::Sender<UsageView>,
 ) -> Result<()> {
-    let prepared = prepare(
-        config,
-        pin,
-        session.name.clone(),
-        Some(SessionFence {
-            session_id: &session.session_id,
-            daemon_id: &session.daemon_id,
-            session_instance_id: Some(&session.session_instance_id),
-        }),
-    )?;
+    let prepared = prepare_exact_session(config, pin, session)?;
     watch_registered_with_events(
         config,
         identity,

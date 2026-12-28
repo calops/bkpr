@@ -19,7 +19,6 @@ import subprocess
 import sys
 import threading
 import time
-from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -27,8 +26,8 @@ from PIL import Image, ImageChops
 from run import require, wait_for
 from android import ACTIVITY, PACKAGE
 from android_checks import check_result, run
-from push import (boot_device, choose_download_folder, foreground_control, install, native_xml, open_settings,
-                  replace, reveal_pairing, tap_foreground)
+from push import (app_nodes, boot_device, choose_download_folder, close_keyboard, foreground_control, install,
+                  labelled, middle, node_labelled, open_settings, replace, reveal_pairing, tap_foreground, tap_shown)
 from push_host import Host, SESSION, SSH_PORT, WORKSPACE
 from runtime import digest, native
 from labels import label_control, label_matches
@@ -395,48 +394,28 @@ def check_clipboard(lab, host, proof, *, deny):
         require(evidence["outcome"] == "ended by action", f"The denial was not shown to end the request: {evidence}")
 
 
-def shows_home(lab):
-    """Whether the app itself still describes Home to Android's accessibility service.
-
-    A stalled emulator can keep showing Home after the page opened, so a screenshot alone doesn't prove it.
-    """
-    try:
-        nodes = list(native_xml(lab).iter("node"))
-    except (RuntimeError, subprocess.TimeoutExpired, ElementTree.ParseError):
-        return False
-    labels = {node.get(name) for node in nodes if node.get("package") == PACKAGE for name in ("content-desc", "text")}
-    return MANAGE in labels and DEVICE_KEY not in labels
-
-
 def open_manage_sessions(lab):
     """Open Manage sessions from Home, tapping again only while Home is still open.
 
     Android drops a tap that lands while a fresh device relaunches its first activity. The times stay in the receipt.
     """
-    began, previous, tapped = time.monotonic(), None, None
+    began, tapped = time.monotonic(), None
     steps = lab.receipt["manage_sessions"] = {"taps_s": [], "recognized_s": None}
 
     def opened():
-        nonlocal previous, tapped
-        before, previous = previous, None
-        if lab.focused_activity() != ACTIVITY:
-            return False
-        png, screen, _ = lab.screenshot()
-        words = lab.words(screen)
-        if label_matches(words, DEVICE_KEY):
+        nonlocal tapped
+        nodes = app_nodes(lab)
+        if node_labelled(nodes, DEVICE_KEY):
             steps["recognized_s"] = round(time.monotonic() - began, 2)
-            lab.save("manage-ready", png)
+            lab.save("manage-ready", lab.screenshot()[0])
             return True
-        # Home's introduction names the button too, but only the button is this low.
-        previous = label_control([word for word in words if int(word["top"]) >= screen.height * 3 // 4], MANAGE, 0, 0)
-        if previous is None or previous != before or (tapped and time.monotonic() - tapped < 8):
+        button = node_labelled(nodes, MANAGE)
+        if not button or (tapped and time.monotonic() - tapped < 8):
             return False
-        if tapped and not shows_home(lab):
-            return False
-        lab.save("before-manage", png)
+        lab.save("before-manage", lab.screenshot()[0])
         tapped = time.monotonic()
         steps["taps_s"].append(round(tapped - began, 2))
-        lab.tap(previous, hold_ms=120)
+        lab.tap({"label": MANAGE, "tap": middle(button)}, hold_ms=120)
         return False
 
     wait_for(opened, "Manage sessions did not open", 60)
@@ -446,7 +425,7 @@ def onboard(lab, host):
     """Create the device key, save the fixture host and attach its session from Home."""
     lab.launch()
     open_manage_sessions(lab)
-    tap_foreground(lab, "Create device key", below=(DEVICE_KEY, 500), save="before-create-key")
+    tap_shown(lab, "Create device key")
     public = wait_for(lab.device_key, "real Android public device key")
     config, pin = host.prepare_ssh(public)
     host.remote = config, pin
@@ -454,12 +433,15 @@ def onboard(lab, host):
     lab.command("forward owned SSH endpoint", *lab.adb, "reverse", f"tcp:{SSH_PORT}", f"tcp:{SSH_PORT}")
     config["address"] = f"localhost:{SSH_PORT}"
     lab.add_host(config, pin, label="consent-host")
-    tap_foreground(lab, "Off")
-    foreground_control(lab, SESSION, save="connected-session")
-    tap_foreground(lab, SESSION)
+    close_keyboard(lab)
+    identity = f"{config['username']}@{config['address']}"
+    tap_shown(lab, f"Connect to {identity}")
+    session_switch = f"{SESSION} on {identity}, running"
+    tap_shown(lab, session_switch, timeout=90)
+    wait_for(lambda: (node := labelled(lab, session_switch)) and node["checked"] == "true",
+             "Fixture session switch did not become checked")
     lab.key("BACK")
-    # Only Home has this button at the bottom: "Manage sessions" also matches "Sessions" at the top.
-    foreground_control(lab, "Manage sessions", edge="bottom", save="home-after-back")
+    wait_for(lambda: labelled(lab, f"Open session {SESSION}"), "Session did not appear on Home")
     return sshd
 
 

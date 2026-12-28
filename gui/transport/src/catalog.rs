@@ -1,12 +1,13 @@
 use super::{
-    Config, ExecCommand, HostPin, MAX_METADATA, SessionFence, SshExec, UserIdentity,
-    control_payload, disconnect_ssh, exchange, native_payload, open_exec, prepare, prepare_exec,
-    validate_identity,
+    Config, ExecCommand, HostPin, MAX_ACK, MAX_METADATA, NativeClient, SessionFence, SshExec,
+    UserIdentity, control_payload, disconnect_ssh, exchange, native_payload, open_exec, prepare,
+    prepare_exact_session, prepare_exec, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    Operation, PaneSpawnSpec, PaneStatus, RequestFailure, RequestOutcome, SessionInfo, Size,
-    SpawnDefaults, remote_wire, valid_session_name,
+    HarnessKind, ManagedHarnessCatalog, ManagedLaunchRejection, Operation, PaneSpawnSpec,
+    PaneStatus, RequestFailure, RequestOutcome, Response, SessionInfo, Size, SpawnDefaults,
+    remote_wire, valid_session_name,
 };
 use russh::ChannelMsg;
 use serde::{
@@ -218,12 +219,59 @@ pub async fn list_existing_panes(
     })
 }
 
-/// The outcome of one workspace or shell-window creation attempt.
+/// List the managed harnesses recognized by this client and available on the selected host.
+/// An older daemon, a replaced session or an incomplete reply is an error, not an empty catalog.
+pub async fn list_managed_harnesses(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    deadline: Duration,
+) -> Result<Vec<HarnessKind>> {
+    let prepared = prepare_exact_session(config, pin, session)?;
+    let (_, catalog) = timeout(
+        deadline,
+        exchange(config, identity, prepared, None, async |client, _| {
+            require_managed_launch(&session_info(client).await?)?;
+            let payload = client
+                .request(&Operation::ManagedHarnesses, MAX_ACK)
+                .await?;
+            serde_json::from_value::<ManagedHarnessCatalog>(control_payload(payload)?)
+                .context("Invalid managed harness catalog")
+        }),
+    )
+    .await
+    .context("Timed out checking the host for managed harnesses")??;
+    Ok(catalog.managed_harnesses)
+}
+
+async fn session_info(client: &mut NativeClient<'_>) -> Result<Value> {
+    control_payload(
+        client
+            .request(&Operation::SessionInfo, MAX_METADATA)
+            .await?,
+    )
+}
+
+fn require_managed_launch(info: &Value) -> Result<()> {
+    ensure!(
+        info["supports_managed_harnesses"] == true,
+        "Update Bkpr on this host to start agents"
+    );
+    Ok(())
+}
+
+/// The outcome of one workspace, shell or managed agent creation attempt.
 #[derive(Debug)]
 pub enum CreationOutcome {
     /// The exact creation receipt was verified, independent of cleanup.
-    Accepted(PaneCatalog),
-    /// It is known that the creation was not dispatched.
+    Accepted {
+        /// Session and running workspaces at creation.
+        catalog: PaneCatalog,
+        /// The pane in the new window, not inferred from registry order.
+        pane_id: String,
+    },
+    /// The request was not dispatched or the host confirmed it started no process.
     Rejected(String),
     /// Creation may have committed; refresh the exact session before another attempt.
     Unknown(String),
@@ -246,25 +294,87 @@ pub async fn create_shell(
     deadline: Duration,
     cancelled: impl Future<Output = ()>,
 ) -> CreationOutcome {
-    settle_creation(session, cancelled, async |progress| {
-        let prepared = prepare(
-            config,
-            pin,
-            session.name.clone(),
-            Some(SessionFence {
-                session_id: &session.session_id,
-                daemon_id: &session.daemon_id,
-                session_instance_id: Some(&session.session_instance_id),
-            }),
-        )?;
-        timeout(
-            deadline,
-            exchange(config, identity, prepared, None, async |client, _| {
-                let mut info = control_payload(
-                    client
-                        .request(&Operation::SessionInfo, MAX_METADATA)
-                        .await?,
-                )?;
+    create(
+        config,
+        pin,
+        identity,
+        session,
+        Creation::Shell { workspace, name },
+        size,
+        deadline,
+        cancelled,
+    )
+    .await
+}
+
+/// Start the chosen managed harness in a new window of this exact session and workspace.
+/// Never substitutes a shell or retries an ambiguous launch. Await the outcome even after cancellation.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_agent(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    workspace: &str,
+    kind: HarnessKind,
+    size: Size,
+    deadline: Duration,
+    cancelled: impl Future<Output = ()>,
+) -> CreationOutcome {
+    create(
+        config,
+        pin,
+        identity,
+        session,
+        Creation::Agent { workspace, kind },
+        size,
+        deadline,
+        cancelled,
+    )
+    .await
+}
+
+enum Creation<'a> {
+    Shell {
+        workspace: Option<&'a str>,
+        name: Option<String>,
+    },
+    Agent {
+        workspace: &'a str,
+        kind: HarnessKind,
+    },
+}
+
+async fn workspace_revision(client: &mut NativeClient<'_>, id: &str) -> Result<u64> {
+    let current = control_payload(client.request(&Operation::Inspect, MAX_METADATA).await?)?;
+    current
+        .pointer("/registry/workspaces")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id)))
+        .and_then(|row| row["revision"].as_u64())
+        .context("Workspace no longer exists")
+}
+
+impl<'a> Creation<'a> {
+    async fn operation(
+        self,
+        client: &mut NativeClient<'_>,
+        size: Size,
+    ) -> Result<(Operation, Option<&'a str>)> {
+        let mut info = session_info(client).await?;
+        match self {
+            Self::Agent { workspace, kind } => {
+                require_managed_launch(&info)?;
+                ensure!(kind.is_managed(), "Not a managed harness");
+                let operation = Operation::ManagedWindowCreate {
+                    workspace_id: workspace.into(),
+                    expected_revision: workspace_revision(client, workspace).await?,
+                    kind,
+                    size,
+                };
+                Ok((operation, Some(workspace)))
+            }
+            Self::Shell { workspace, name } => {
                 let defaults: SpawnDefaults = serde_json::from_value(
                     info.as_object_mut()
                         .and_then(|object| object.remove("spawn_defaults"))
@@ -278,48 +388,53 @@ pub async fn create_shell(
                     size,
                     title: None,
                 };
-                let operation = if let Some(id) = workspace {
-                    let current =
-                        control_payload(client.request(&Operation::Inspect, MAX_METADATA).await?)?;
-                    let revision = current
-                        .pointer("/registry/workspaces")
-                        .and_then(Value::as_array)
-                        .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(id)))
-                        .and_then(|row| row["revision"].as_u64())
-                        .context("Workspace no longer exists")?;
-                    Operation::WindowCreate {
+                let operation = match workspace {
+                    Some(id) => Operation::WindowCreate {
                         workspace_id: id.into(),
-                        expected_revision: revision,
+                        expected_revision: workspace_revision(client, id).await?,
                         name,
                         spec,
-                    }
-                } else {
-                    Operation::WorkspaceCreate {
+                    },
+                    None => Operation::WorkspaceCreate {
                         name,
                         initial: Some(spec),
-                    }
+                    },
                 };
+                Ok((operation, workspace))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    creation: Creation<'_>,
+    size: Size,
+    deadline: Duration,
+    cancelled: impl Future<Output = ()>,
+) -> CreationOutcome {
+    settle_creation(session, cancelled, async |progress| {
+        let prepared = prepare_exact_session(config, pin, session)?;
+        timeout(
+            deadline,
+            exchange(config, identity, prepared, None, async |client, _| {
+                let (operation, workspace) = creation.operation(client, size).await?;
                 let response = client
                     .request_response(&operation, MAX_METADATA, || {
                         *progress = CreationProgress::Dispatched;
                         Ok(())
                     })
                     .await?;
-                if !response.ok
-                    && response.result.is_none()
-                    && matches!(
-                        response.failure,
-                        Some(RequestFailure::Busy { .. })
-                            | Some(RequestFailure::SessionClosing {
-                                outcome: RequestOutcome::NotDispatched,
-                            })
-                    )
-                {
-                    *progress = CreationProgress::BeforeDispatch;
-                }
-                let created = control_payload(native_payload(response)?)?;
-                *progress = CreationProgress::Verified(creation_receipt(created, workspace)?);
-                Ok(())
+                finish_creation(
+                    progress,
+                    response,
+                    workspace,
+                    matches!(operation, Operation::ManagedWindowCreate { .. }),
+                )
             }),
         )
         .await
@@ -332,7 +447,44 @@ pub async fn create_shell(
 enum CreationProgress {
     BeforeDispatch,
     Dispatched,
-    Verified(Vec<WorkspaceEntry>),
+    Verified(CreatedPane),
+}
+
+struct CreatedPane {
+    workspaces: Vec<WorkspaceEntry>,
+    pane_id: String,
+}
+
+fn finish_creation(
+    progress: &mut CreationProgress,
+    response: Response,
+    workspace: Option<&str>,
+    managed: bool,
+) -> Result<()> {
+    if !response.ok && response.result.is_none() {
+        match &response.failure {
+            Some(
+                RequestFailure::Busy { .. }
+                | RequestFailure::SessionClosing {
+                    outcome: RequestOutcome::NotDispatched,
+                },
+            ) => *progress = CreationProgress::BeforeDispatch,
+            Some(RequestFailure::ManagedLaunchRejected { reason }) if managed => {
+                *progress = CreationProgress::BeforeDispatch;
+                bail!(match reason {
+                    ManagedLaunchRejection::HarnessUnavailable =>
+                        "This harness is no longer available on the host",
+                    ManagedLaunchRejection::WorkspaceChanged =>
+                        "The workspace changed. Reopen it to start an agent",
+                    ManagedLaunchRejection::NotStarted => "The host could not start this agent",
+                });
+            }
+            _ => {}
+        }
+    }
+    let created = control_payload(native_payload(response)?)?;
+    *progress = CreationProgress::Verified(creation_receipt(created, workspace)?);
+    Ok(())
 }
 
 async fn settle_creation(
@@ -347,10 +499,13 @@ async fn settle_creation(
         result = exchange(&mut progress) => result,
     };
     match progress {
-        CreationProgress::Verified(workspaces) => CreationOutcome::Accepted(PaneCatalog {
-            session: session.clone(),
-            workspaces,
-        }),
+        CreationProgress::Verified(created) => CreationOutcome::Accepted {
+            catalog: PaneCatalog {
+                session: session.clone(),
+                workspaces: created.workspaces,
+            },
+            pane_id: created.pane_id,
+        },
         CreationProgress::BeforeDispatch => CreationOutcome::Rejected(format!(
             "{:#}",
             result.expect_err("the creation exchange ended without a receipt")
@@ -362,7 +517,7 @@ async fn settle_creation(
     }
 }
 
-fn creation_receipt(value: Value, workspace: Option<&str>) -> Result<Vec<WorkspaceEntry>> {
+fn creation_receipt(value: Value, workspace: Option<&str>) -> Result<CreatedPane> {
     #[derive(Deserialize)]
     struct Receipt {
         workspace_id: String,
@@ -383,7 +538,10 @@ fn creation_receipt(value: Value, workspace: Option<&str>) -> Result<Vec<Workspa
             }),
         "Creation receipt did not confirm the requested pane owner"
     );
-    Ok(workspaces)
+    Ok(CreatedPane {
+        workspaces,
+        pane_id: receipt.pane_id,
+    })
 }
 
 pub(super) async fn collect_exec_output(
@@ -1019,11 +1177,45 @@ mod tests {
                 },
             )
             .await;
-            let CreationOutcome::Accepted(catalog) = outcome else {
+            let CreationOutcome::Accepted { catalog, pane_id } = outcome else {
                 panic!("verified creation was lost: {outcome:?}");
             };
+            assert_eq!(pane_id, "running");
             assert_eq!(catalog.session, session);
             assert_eq!(catalog.workspaces[1].panes[0].pane_id, "running");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_unambiguous_managed_refusal_rules_out_a_launch() {
+        let session = exact_session();
+        for (managed, contradictory, rejected) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let outcome = settle_creation(&session, std::future::pending(), async |progress| {
+                *progress = CreationProgress::Dispatched;
+                let response = Response {
+                    version: bkpr_protocol::PROTOCOL_VERSION,
+                    ok: false,
+                    result: contradictory
+                        .then(|| bkpr_protocol::Payload::Control(created_window())),
+                    error: None,
+                    failure: Some(RequestFailure::ManagedLaunchRejected {
+                        reason: ManagedLaunchRejection::HarnessUnavailable,
+                    }),
+                };
+                finish_creation(progress, response, Some("workspace-b"), managed)
+            })
+            .await;
+            if rejected {
+                assert!(
+                    matches!(outcome, CreationOutcome::Rejected(message) if message.contains("no longer available"))
+                );
+            } else {
+                assert!(matches!(outcome, CreationOutcome::Unknown(_)));
+            }
         }
     }
 

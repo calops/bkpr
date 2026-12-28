@@ -2,12 +2,13 @@
 
 use super::{CatalogIdentity, CatalogStatus, Insets, catalog_header, catalog_page, usage};
 use crate::app::{AppState, ScrollPlace};
+use crate::back::BackLayer;
 use crate::icons;
 use crate::model::{Creation, Visit};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, announced, body, card_reveal, disabled_button, divider, glass_button, mono,
-    panel, pill, sans,
+    panel, pill, sans, scaled_pill,
 };
 use bkpr_foreground_transport::{PaneEntry, WorkspaceEntry};
 use rune::{Color, El, Icon, Tx, col, icon, row, text};
@@ -30,6 +31,7 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
         });
     let offline = s.model.remote_offline(&visit.remote);
     let ready = s.model.visit_ready();
+    let can_create = s.model.creation_allowed();
     let mut children = Vec::new();
     if visit.catalog.is_none() {
         let message = if offline {
@@ -46,9 +48,10 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
                 body("No workspaces in this session.", 15.0, p.secondary).key("no-workspaces"),
             );
         }
-        let creating = visit.creation == Creation::Creating;
         for workspace in &catalog.workspaces {
-            children.push(workspace_card(visit, workspace, ready, creating, insets, p));
+            children.push(workspace_card(
+                s, visit, workspace, ready, can_create, insets, p,
+            ));
         }
         children.extend(usage::notice(&visit.usage, p));
     }
@@ -97,7 +100,7 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
                 s.act(|model| model.open_new_workspace());
             },
         );
-        if ready {
+        if can_create {
             button
         } else {
             disabled_button(button).opacity(0.6)
@@ -158,10 +161,11 @@ pub(crate) fn reveal_alert(workspace: &str, tx: &mut Tx) {
 }
 
 fn workspace_card(
+    s: &AppState,
     visit: &Visit,
     workspace: &WorkspaceEntry,
     ready: bool,
-    creating: bool,
+    can_create: bool,
     insets: Insets,
     p: &Palette,
 ) -> El {
@@ -278,31 +282,61 @@ fn workspace_card(
                     .align_y(rune::Align::Center),
             );
         }
-        let shell_id = id.clone();
-        reveal = reveal.child(
-            row()
-                .key("new-shell")
-                .w_full()
-                .h(53.0)
-                .pt(4.0)
-                .pb(5.0)
-                .justify_center()
-                .child(
-                    pill(
-                        &format!("new-shell-{id}"),
-                        Some(&icons::TERMINAL),
-                        "New shell",
-                        false,
-                        ready && !creating,
-                        p,
-                        move |s: &mut AppState| s.act(|model| model.new_shell(&shell_id)),
-                    )
-                    .label(format!("New shell in {}", workspace.workspace_name)),
-                ),
-        );
+        reveal = reveal.child(creation_actions(s, workspace, can_create, insets, p));
     }
     card = card.child(card_reveal(&format!("reveal-{id}"), expanded, reveal));
     card
+}
+
+fn creation_actions(
+    s: &AppState,
+    workspace: &WorkspaceEntry,
+    enabled: bool,
+    insets: Insets,
+    p: &Palette,
+) -> El {
+    let id = &workspace.workspace_id;
+    let shell_id = id.clone();
+    let agent_id = id.clone();
+    let name = &workspace.workspace_name;
+    let scale = s.type_scale.get();
+    let shell = scaled_pill(
+        &format!("new-shell-{id}"),
+        Some(&icons::TERMINAL),
+        "New shell",
+        enabled,
+        scale,
+        p,
+        s.on_layer(BackLayer::Page, move |s| {
+            s.act(|model| model.new_shell(&shell_id))
+        }),
+    )
+    .label(format!("New shell in {name}"));
+    let agent = scaled_pill(
+        &format!("new-agent-{id}"),
+        Some(&icons::BEE),
+        "New agent",
+        enabled,
+        scale,
+        p,
+        s.on_layer(BackLayer::Page, move |s| {
+            s.act(|model| model.open_new_agent(&agent_id));
+        }),
+    )
+    .label(format!("New agent in {name}"));
+    let controls = if insets.column < 48.0 + 181.0 * scale {
+        col()
+            .child(row().w_full().justify_center().child(shell))
+            .child(row().w_full().justify_center().child(agent))
+    } else {
+        row().gap(8.0).justify_center().child(shell).child(agent)
+    };
+    controls
+        .key("creation-actions")
+        .w_full()
+        .min_h(53.0)
+        .pt(4.0)
+        .pb(5.0)
 }
 
 fn pane_row(pane: &PaneEntry, compact: bool, ready: bool, p: &Palette) -> El {

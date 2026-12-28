@@ -468,21 +468,19 @@ class Stages:
         require(not self.failures, f"Failed stages: {', '.join(self.failures)}")
 
 
-def visit(args, root, owned, proof, checks):
-    """Install the app on an owned emulator with a session and a long chat, and run `checks(lab, host, stage)`."""
+def visit(args, root, owned, proof, checks, *, gpu="swiftshader"):
+    """Install the app on an owned emulator, attach its session and run `checks(lab, host, stage)`."""
     host_root = root / "h"
     ca = host_root / "ca.pem"
     owned.command([native("openssl"), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                    "-subj", "/CN=Bkpr private motion fixture", "-keyout", host_root / "ca.key", "-out", ca])
     host = Host(args.pair, owned, host_root, ca, proof)
-    lab = boot_device(args, root, owned, args.out, hardware_keyboard=False)
+    lab = boot_device(args, root, owned, args.out, hardware_keyboard=False, gpu=gpu)
     proof["emulator"] = lab.receipt
     try:
         install(lab, args.apk, PACKAGE)
         proof["apk_sha256"] = digest(args.apk)
         onboard(lab, host)
-        for index in range(14):
-            host.post_report(REPORT.format(index))
         stages = Stages(lab, proof)
         checks(lab, host, stages)
         stages.done()
@@ -499,6 +497,8 @@ def visit(args, root, owned, proof, checks):
 
 def exercise(args, root, owned, proof):
     def checks(lab, host, stage):
+        for index in range(14):
+            host.post_report(REPORT.format(index))
         navigate_by(lab, GESTURAL)
         motion(lab, proof, stage, "dark" if args.night else "light")
 

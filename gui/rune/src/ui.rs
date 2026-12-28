@@ -367,6 +367,24 @@ pub fn pill<M>(
     pill_with(key, leading, caption, look, enabled, p, action)
 }
 
+/// A secondary [`pill`] sized to the system text scale.
+pub(crate) fn scaled_pill<M>(
+    key: &str,
+    glyph: Option<&'static Icon>,
+    caption: &str,
+    enabled: bool,
+    type_scale: f32,
+    p: &Palette,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let look = PillLook {
+        type_scale,
+        ..PillLook::flat(false, enabled, p)
+    };
+    let leading = glyph.map(|glyph| icon(glyph, 15.0 * type_scale).color(look.ink));
+    pill_with(key, leading, caption, look, enabled, p, action)
+}
+
 /// A primary [`pill`] with a rim, to stay distinct on a tinted card. It grows with `type_scale`,
 /// the system's text size, and never gets a smaller target.
 pub fn raised_pill<M>(

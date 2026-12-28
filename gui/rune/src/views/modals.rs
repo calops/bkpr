@@ -6,13 +6,13 @@ use crate::app::AppState;
 use crate::back::BackLayer;
 use crate::consent::PromptId;
 use crate::icons;
-use crate::model::Modal;
+use crate::model::{AgentChoices, AgentPicker, Modal};
 use crate::motion;
 use crate::theme::{self, Palette};
 use crate::ui::{
-    BAR_FADES, Dialog, DialogLook, DialogPlace, actions, announced, body, checkbox, form_field,
-    form_heading, form_scroll, in_view_between, modal, mono, panel, pill, sans, scroll_view,
-    section_title, spinner,
+    BAR_FADES, Dialog, DialogLook, DialogPlace, action_surface, actions, announced, body, checkbox,
+    form_field, form_heading, form_scroll, in_view_between, modal, mono, panel, pill, sans,
+    scaled_pill, scroll_view, section_title, spinner,
 };
 use rune::{El, ElementInfo, Runtime, col, row, text};
 
@@ -179,6 +179,7 @@ pub fn modal_view(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
                 )
         }
         Modal::NewWorkspace { .. } => return None,
+        Modal::NewAgent { picker, .. } => new_agent(s, picker, &surface, p),
     };
     Some(modal(
         &surface,
@@ -189,6 +190,72 @@ pub fn modal_view(s: &AppState, p: &Palette, insets: Insets) -> Option<Dialog> {
         s.travel(BackLayer::Modal),
         close,
     ))
+}
+
+fn new_agent(s: &AppState, picker: &AgentPicker, surface: &str, p: &Palette) -> El {
+    let scale = s.type_scale.get();
+    let mut content = col()
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .child(body("New agent", 18.0 * scale, p.ink).key("new-agent-title"))
+        .child(
+            body(
+                format!("Start an agent in {}.", picker.workspace_name),
+                14.0 * scale,
+                p.secondary,
+            )
+            .key(decision_key(surface)),
+        );
+    let status = match &picker.choices {
+        AgentChoices::Loading(_) => Some(("Checking the host for managed harnesses…", p.secondary)),
+        AgentChoices::Ready(kinds) if kinds.is_empty() => Some((
+            "No managed harnesses are available on this host.",
+            p.secondary,
+        )),
+        AgentChoices::Ready(kinds) => {
+            for &kind in kinds {
+                let name = kind.display_name();
+                let key = format!("start-agent-{}", kind.as_str());
+                content = content.child(action_surface(
+                    row()
+                        .w_full()
+                        .min_h(44.0)
+                        .padding(8.0)
+                        .radius(8.0)
+                        .gap(10.0)
+                        .center_y()
+                        .child(icons::harness(kind, 18.0 * scale, p.secondary, p.dark))
+                        .child(body(name, 15.0 * scale, p.ink).grow(1.0).min_w(0.0)),
+                    &key,
+                    &format!("Start {name}"),
+                    true,
+                    p,
+                    s.on_layer(BackLayer::Modal, move |s| {
+                        s.act(|model| model.start_agent(kind))
+                    }),
+                ));
+            }
+            None
+        }
+        AgentChoices::Starting => Some(("Starting agent…", p.secondary)),
+        AgentChoices::Failed(error) => Some((error.as_str(), p.error)),
+    };
+    if let Some((message, color)) = status {
+        content = content.child(announced(
+            body(message, 14.0 * scale, color).key("managed-harness-status"),
+        ));
+    }
+    content.child(actions([scaled_pill(
+        "close-agent-picker",
+        None,
+        "Close",
+        true,
+        scale,
+        p,
+        s.closes(BackLayer::Modal),
+    )
+    .autofocus()]))
 }
 
 fn submit_password(s: &mut AppState) {
@@ -301,6 +368,7 @@ pub fn new_workspace(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
 pub(crate) fn form_key(modal: &Modal) -> String {
     let kind = match modal {
         Modal::NewWorkspace { .. } => "new-workspace",
+        Modal::NewAgent { .. } => "new-agent-picker",
         _ => "remote-modal",
     };
     format!("{kind}-{}", modal.form())

@@ -25,6 +25,7 @@ use bkpr_mobile_core::chat_reader::ChatTarget;
 use bkpr_mobile_core::chat_widgets::ScriptRequest;
 use bkpr_mobile_core::push::{Completion, Job, PushTap, TapJob, Visit as AlertVisit};
 use bkpr_mobile_core::usage::{UsageProjection, usage_projection};
+use bkpr_protocol::HarnessKind;
 use bkpr_widget_client::Support;
 use rune::{FileHandle, PhysicalKeyCode, Pixels};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -257,6 +258,30 @@ pub enum Command {
         generation: u64,
         /// The session.
         session: SessionEntry,
+    },
+    /// Read the managed harness catalog of the exact host session, not the client installation.
+    ListManagedHarnesses {
+        /// Remote ID.
+        remote: String,
+        /// Request generation.
+        generation: u64,
+        /// Exact session runtime.
+        session: SessionInfo,
+    },
+    /// Launch one chosen harness once in the exact workspace.
+    CreateAgent {
+        /// Remote ID.
+        remote: String,
+        /// Request generation.
+        generation: u64,
+        /// Exact session runtime.
+        session: SessionInfo,
+        /// Workspace that owns the new pane.
+        workspace: String,
+        /// Exact harness family requested.
+        kind: HarnessKind,
+        /// Withdrawn if the endpoint or runtime is retired; not proof that no pane started.
+        cancel: Cancellation,
     },
     /// Create a shell in a workspace, or a new workspace with `name`.
     Create {
@@ -531,6 +556,10 @@ impl Command {
             Self::ListSessions { remote, .. } => format!("list sessions of {remote}"),
             Self::Summary { session, .. } => format!("summarize {}", session.name),
             Self::OpenSession { session, .. } => format!("open session {}", session.name),
+            Self::ListManagedHarnesses { .. } => "list managed harnesses".into(),
+            Self::CreateAgent {
+                workspace, kind, ..
+            } => format!("create {} in {workspace}", kind.as_str()),
             Self::Create { workspace, .. } => match workspace {
                 Some(workspace) => format!("create shell in {workspace}"),
                 None => "create workspace".into(),
@@ -675,6 +704,13 @@ pub enum Event {
         generation: u64,
         /// The catalog.
         result: Result<PaneCatalog, Fault>,
+    },
+    /// A host returned its exact session's managed harness list or a diagnostic.
+    ManagedHarnesses {
+        /// Request generation.
+        generation: u64,
+        /// Available harnesses, or a user-presentable reason they could not be read.
+        result: Result<Vec<HarnessKind>, String>,
     },
     /// A creation finished.
     Created {
@@ -1009,6 +1045,9 @@ const SHOWING_CACHED: &str = "Showing cached workspaces";
 const CREATION_UNKNOWN: &str =
     "Creation unconfirmed. Reopen this session to check before trying again.";
 
+const AGENT_TARGET_CHANGED: &str =
+    "The session or workspace changed or disconnected. Close this picker and check Workspaces.";
+
 /// Sessions-in-flight creation state of the workspace overview.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Creation {
@@ -1123,6 +1162,22 @@ fn same_runtime(a: &SessionInfo, b: &SessionInfo) -> bool {
         && a.session_instance_id == b.session_instance_id
 }
 
+struct CreationRequest {
+    generation: u64,
+    agent: Option<AgentLaunch>,
+}
+
+struct AgentLaunch {
+    form: Occurrence,
+    cancel: Cancellation,
+}
+
+impl Drop for AgentLaunch {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// One opened session: its overview, disclosure and usage.
 pub struct Visit {
     /// Remote ID.
@@ -1137,10 +1192,10 @@ pub struct Visit {
     pub expanded: BTreeSet<String>,
     /// Status line, such as "Refreshing workspaces…".
     pub status: Option<String>,
-    /// Shell or workspace creation.
+    /// Shell, workspace or managed agent creation.
     pub creation: Creation,
     /// The creation whose receipt is awaited, whatever is read meanwhile.
-    creation_request: Option<u64>,
+    creation_request: Option<CreationRequest>,
     /// Provider usage.
     pub usage: Usage,
     /// This visit, from opening the session until opening it again.
@@ -1180,6 +1235,7 @@ impl Visit {
             .is_some_and(|shown| same_runtime(shown, session));
         let watch = self.info() != Some(session);
         if !same_runtime {
+            self.retire_agent_launch();
             if self.catalog.is_some() {
                 self.occurrence = Occurrence::fresh();
             }
@@ -1215,7 +1271,18 @@ impl Visit {
     fn invalidate(&mut self) {
         self.supersede_read(None);
         self.retire_usage();
+        self.retire_agent_launch();
         self.verified = false;
+    }
+
+    fn retire_agent_launch(&self) {
+        if let Some(agent) = self
+            .creation_request
+            .as_ref()
+            .and_then(|request| request.agent.as_ref())
+        {
+            agent.cancel.cancel();
+        }
     }
 
     /// Which quota details are open.
@@ -1469,6 +1536,30 @@ impl std::fmt::Display for Occurrence {
     }
 }
 
+/// The host catalog or launch phase of a managed-agent picker.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AgentChoices {
+    /// Reading the host catalog for this generation.
+    Loading(u64),
+    /// The exact kinds reported by the host.
+    Ready(Vec<HarnessKind>),
+    /// A single launch was requested and its outcome is pending.
+    Starting,
+    /// There is no actionable catalog; show why.
+    Failed(String),
+}
+
+/// One opening of the picker for an exact workspace of the presented visit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentPicker {
+    visit: Occurrence,
+    workspace: String,
+    /// Workspace display name.
+    pub(crate) workspace_name: String,
+    /// Whether there are choices to show and, if not, why.
+    pub(crate) choices: AgentChoices,
+}
+
 /// A modal dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Modal {
@@ -1495,6 +1586,13 @@ pub enum Modal {
         /// Validation or creation error.
         error: Option<String>,
         /// This opening of the form, whatever error it shows.
+        form: Occurrence,
+    },
+    /// Pick one of the selected workspace's host-managed harnesses.
+    NewAgent {
+        /// Workspace and picker state for this opening.
+        picker: AgentPicker,
+        /// This picker only; never reused on reopening.
         form: Occurrence,
     },
     /// Replace a saved profile.
@@ -1538,13 +1636,9 @@ impl Modal {
             Self::Verify { form, .. }
             | Self::Password { form, .. }
             | Self::NewWorkspace { form, .. }
+            | Self::NewAgent { form, .. }
             | Self::ReplaceProfile { form } => *form,
         }
-    }
-
-    /// Whether `other` is this dialog, whatever the user or a refusal changed in it.
-    pub fn same_form(&self, other: &Self) -> bool {
-        self.form() == other.form()
     }
 }
 
@@ -2681,6 +2775,9 @@ impl Model {
     }
 
     fn present_visit(&mut self, mut visit: Visit) {
+        if matches!(self.modal, Some(Modal::NewAgent { .. })) {
+            self.modal = None;
+        }
         visit.occurrence = Occurrence::fresh();
         self.visits.push_front(visit);
         self.visits.truncate(RETAINED_VISITS);
@@ -2750,13 +2847,17 @@ impl Model {
             .and_then(|projection| projection.refresh_time(now_ms, sources, open))
     }
 
-    /// Whether a shell or workspace of the presented session is being created. Its outcome is
-    /// awaited in place, so Back waits too.
+    /// Whether a shell or workspace creation must be awaited before going Back. An agent launch
+    /// still delivers its result after the picker is dismissed.
     pub fn creating(&self) -> bool {
         self.page == Page::Workspaces
-            && self
-                .visit()
-                .is_some_and(|visit| visit.creation == Creation::Creating)
+            && self.visit().is_some_and(|visit| {
+                visit.creation == Creation::Creating
+                    && visit
+                        .creation_request
+                        .as_ref()
+                        .is_none_or(|request| request.agent.is_none())
+            })
     }
 
     /// Put the presented session's creation in `creation`.
@@ -2781,7 +2882,8 @@ impl Model {
         self.page == Page::Profile && self.editor.saving
     }
 
-    fn creation_allowed(&self) -> bool {
+    /// Whether the presented live session can accept a new creation.
+    pub(crate) fn creation_allowed(&self) -> bool {
         self.page == Page::Workspaces
             && self.visit_ready()
             && self.visit().is_some_and(|visit| {
@@ -2797,7 +2899,10 @@ impl Model {
         let generation = self.next();
         let visit = self.visits.front_mut().expect("visit");
         visit.creation = Creation::Creating;
-        visit.creation_request = Some(generation);
+        visit.creation_request = Some(CreationRequest {
+            generation,
+            agent: None,
+        });
         let session = visit.info().cloned().expect("catalog");
         let remote = visit.remote.clone();
         self.send(Command::Create {
@@ -2809,9 +2914,118 @@ impl Model {
         });
     }
 
+    /// Show a picker for one existing workspace and ask its host for the available harnesses.
+    pub(crate) fn open_new_agent(&mut self, workspace: &str) {
+        if self.modal.is_some() || !self.creation_allowed() {
+            return;
+        }
+        let Some((visit, workspace_name)) = self.visit().and_then(|visit| {
+            let workspace = visit
+                .catalog
+                .as_ref()?
+                .workspaces
+                .iter()
+                .find(|entry| entry.workspace_id == workspace)?;
+            Some((visit, workspace.workspace_name.clone()))
+        }) else {
+            return;
+        };
+        let remote = visit.remote.clone();
+        let session = visit.info().cloned().expect("catalog");
+        let occurrence = visit.occurrence;
+        let generation = self.next();
+        self.modal = Some(Modal::NewAgent {
+            picker: AgentPicker {
+                visit: occurrence,
+                workspace: workspace.to_owned(),
+                workspace_name,
+                choices: AgentChoices::Loading(generation),
+            },
+            form: Occurrence::fresh(),
+        });
+        self.send(Command::ListManagedHarnesses {
+            remote,
+            generation,
+            session,
+        });
+    }
+
+    fn agent_target_current(&self, picker: &AgentPicker) -> bool {
+        self.page == Page::Workspaces
+            && self.visit_ready()
+            && self.visit().is_some_and(|visit| {
+                visit.occurrence == picker.visit
+                    && visit.catalog.as_ref().is_some_and(|catalog| {
+                        catalog
+                            .workspaces
+                            .iter()
+                            .any(|workspace| workspace.workspace_id == picker.workspace)
+                    })
+            })
+    }
+
+    fn reconcile_agent_picker(&mut self) {
+        let Some(Modal::NewAgent { picker, form }) = &self.modal else {
+            return;
+        };
+        let stale = match picker.choices {
+            AgentChoices::Loading(_) | AgentChoices::Ready(_) => !self.agent_target_current(picker),
+            AgentChoices::Starting => !self.visits.iter().any(|visit| {
+                visit
+                    .creation_request
+                    .as_ref()
+                    .and_then(|request| request.agent.as_ref())
+                    .is_some_and(|agent| agent.form == *form)
+            }),
+            AgentChoices::Failed(_) => false,
+        };
+        if stale && let Some(Modal::NewAgent { picker, .. }) = &mut self.modal {
+            picker.choices = AgentChoices::Failed(AGENT_TARGET_CHANGED.into());
+        }
+    }
+
+    /// Dispatch one selection of a still-current picker, only for a host-reported kind.
+    pub(crate) fn start_agent(&mut self, kind: HarnessKind) {
+        let Some(Modal::NewAgent { picker, form }) = &self.modal else {
+            return;
+        };
+        if !self.agent_target_current(picker)
+            || !self.creation_allowed()
+            || !matches!(&picker.choices, AgentChoices::Ready(kinds) if kinds.contains(&kind))
+        {
+            return;
+        }
+        let form = *form;
+        let workspace = picker.workspace.clone();
+        let generation = self.next();
+        let cancel = Cancellation::default();
+        let visit = self.visit_mut().expect("current picker visit");
+        visit.creation = Creation::Creating;
+        visit.creation_request = Some(CreationRequest {
+            generation,
+            agent: Some(AgentLaunch {
+                form,
+                cancel: cancel.clone(),
+            }),
+        });
+        let session = visit.info().cloned().expect("catalog");
+        let remote = visit.remote.clone();
+        if let Some(Modal::NewAgent { picker, .. }) = &mut self.modal {
+            picker.choices = AgentChoices::Starting;
+        }
+        self.send(Command::CreateAgent {
+            remote,
+            generation,
+            session,
+            workspace,
+            kind,
+            cancel,
+        });
+    }
+
     /// Open the new-workspace page for the connected session.
     pub fn open_new_workspace(&mut self) {
-        if self.page == Page::Workspaces && !self.creating() && self.visit_ready() {
+        if self.modal.is_none() && self.creation_allowed() {
             self.modal = Some(Modal::NewWorkspace {
                 error: None,
                 form: Occurrence::fresh(),
@@ -2837,7 +3051,10 @@ impl Model {
         let generation = self.next();
         let visit = self.visits.front_mut().expect("visit");
         visit.creation = Creation::Creating;
-        visit.creation_request = Some(generation);
+        visit.creation_request = Some(CreationRequest {
+            generation,
+            agent: None,
+        });
         let session = visit.info().cloned().expect("catalog");
         let remote = visit.remote.clone();
         self.send(Command::Create {
@@ -2847,6 +3064,92 @@ impl Model {
             workspace: None,
             name: Some(name.to_owned()),
         });
+    }
+
+    fn finish_creation(&mut self, generation: u64, outcome: CreationOutcome) {
+        let Some(position) = self.visits.iter().position(|visit| {
+            visit
+                .creation_request
+                .as_ref()
+                .is_some_and(|request| request.generation == generation)
+        }) else {
+            return;
+        };
+        let request = self.visits[position]
+            .creation_request
+            .take()
+            .expect("matched");
+        let presented = position == 0 && self.page == Page::Workspaces;
+        let picker = match (&self.modal, &request.agent) {
+            (Some(Modal::NewAgent { picker, form }), Some(agent)) if *form == agent.form => {
+                Some(picker)
+            }
+            _ => None,
+        };
+        let open_agent = presented
+            && picker.is_some_and(|picker| self.agent_target_current(picker))
+            && !self.prompting()
+            && self.alert_opening().is_none();
+        let visit = &mut self.visits[position];
+        let mut recheck = false;
+        let mut open = None;
+        let mut picker_error = None;
+        visit.creation = match outcome {
+            CreationOutcome::Accepted { catalog, pane_id } => {
+                // A receipt supersedes earlier reads, but cannot verify an endpoint or
+                // put a retired runtime back.
+                if visit
+                    .info()
+                    .is_some_and(|session| same_runtime(session, &catalog.session))
+                {
+                    if let Some(picker) = picker
+                        && open_agent
+                    {
+                        if catalog.workspaces.iter().any(|workspace| {
+                            workspace.workspace_id == picker.workspace
+                                && workspace.panes.iter().any(|pane| pane.pane_id == pane_id)
+                        }) {
+                            open = Some(pane_id);
+                        } else {
+                            picker_error =
+                                Some("The agent started, but its pane is no longer available.");
+                        }
+                    }
+                    visit.supersede_read(None);
+                    visit.catalog = Some(catalog);
+                    recheck = presented && !visit.verified;
+                } else if request.agent.is_some() {
+                    visit.status = Some(AGENT_TARGET_CHANGED.into());
+                    picker_error = Some(AGENT_TARGET_CHANGED);
+                }
+                if picker_error.is_none()
+                    && (picker.is_some()
+                        || (presented && matches!(self.modal, Some(Modal::NewWorkspace { .. }))))
+                {
+                    self.modal = None;
+                }
+                Creation::Idle
+            }
+            CreationOutcome::Rejected(message) => Creation::Failed(message),
+            CreationOutcome::Unknown(error) => {
+                visit.supersede_read(None);
+                Creation::Unknown(format!("{CREATION_UNKNOWN}\n{error}"))
+            }
+        };
+        if let Some(Modal::NewAgent { picker, form }) = &mut self.modal
+            && request
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.form == *form)
+            && let Some(error) = picker_error.or_else(|| visit.creation.error())
+        {
+            picker.choices = AgentChoices::Failed(error.to_owned());
+        }
+        if let Some(pane) = open {
+            self.open_pane(&pane);
+        } else if recheck {
+            self.refresh_visit();
+        }
     }
 
     // ---- pane -----------------------------------------------------------------------------
@@ -3470,7 +3773,9 @@ impl Model {
                 self.go_home();
             } else if changed_runtime {
                 self.leave_page();
-                self.modal = None;
+                if !matches!(self.modal, Some(Modal::NewAgent { .. })) {
+                    self.modal = None;
+                }
                 self.show_overview();
             }
         }
@@ -3493,6 +3798,7 @@ impl Model {
     pub fn apply(&mut self, event: Event) {
         self.apply_event(event);
         self.advance_alert();
+        self.reconcile_agent_picker();
     }
 
     fn apply_event(&mut self, event: Event) {
@@ -3840,46 +4146,20 @@ impl Model {
                     }
                 }
             }
+            Event::ManagedHarnesses { generation, result } => {
+                if let Some(Modal::NewAgent { picker, .. }) = &mut self.modal
+                    && picker.choices == AgentChoices::Loading(generation)
+                {
+                    picker.choices = match result {
+                        Ok(kinds) => AgentChoices::Ready(kinds),
+                        Err(error) => AgentChoices::Failed(error),
+                    };
+                }
+            }
             Event::Created {
                 generation,
                 outcome,
-            } => {
-                let Some(position) = (self.visits.iter())
-                    .position(|visit| visit.creation_request == Some(generation))
-                else {
-                    return;
-                };
-                let presented = position == 0 && self.page == Page::Workspaces;
-                let visit = &mut self.visits[position];
-                let mut recheck = false;
-                visit.creation_request = None;
-                visit.creation = match outcome {
-                    CreationOutcome::Accepted(catalog) => {
-                        // The receipt wins over reads already dispatched, but cannot verify a
-                        // new endpoint or put a retired runtime back.
-                        if visit
-                            .info()
-                            .is_some_and(|session| same_runtime(session, &catalog.session))
-                        {
-                            visit.supersede_read(None);
-                            visit.catalog = Some(catalog);
-                            recheck = presented && !visit.verified;
-                        }
-                        if presented && matches!(self.modal, Some(Modal::NewWorkspace { .. })) {
-                            self.modal = None;
-                        }
-                        Creation::Idle
-                    }
-                    CreationOutcome::Rejected(message) => Creation::Failed(message),
-                    CreationOutcome::Unknown(error) => {
-                        visit.supersede_read(None);
-                        Creation::Unknown(format!("{CREATION_UNKNOWN}\n{error}"))
-                    }
-                };
-                if recheck {
-                    self.refresh_visit();
-                }
-            }
+            } => self.finish_creation(generation, outcome),
             Event::Usage { generation, result } => {
                 let now = crate::chat::now_ms();
                 let thresholds = self.thresholds;
@@ -4635,6 +4915,233 @@ mod tests {
         assert_eq!(model.remote("cli").unwrap().conn, Conn::Off);
     }
 
+    fn request_agent_choices(model: &mut Model, workspace: &str) -> u64 {
+        model.open_new_agent(workspace);
+        let commands = model.take_commands();
+        let [
+            Command::ListManagedHarnesses {
+                remote,
+                generation,
+                session,
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected one host catalog request");
+        };
+        assert_eq!(remote, "cli");
+        assert_eq!(Some(session), model.visit().unwrap().info());
+        *generation
+    }
+
+    fn agent_choices(model: &Model) -> &AgentChoices {
+        let Some(Modal::NewAgent { picker, .. }) = &model.modal else {
+            panic!("expected a managed agent picker");
+        };
+        &picker.choices
+    }
+
+    fn request_agent_launch(model: &mut Model) -> (u64, Cancellation) {
+        let generation = request_agent_choices(model, "workspace-docs");
+        model.apply(Event::ManagedHarnesses {
+            generation,
+            result: Ok(vec![HarnessKind::Claude]),
+        });
+        model.start_agent(HarnessKind::Claude);
+        let commands = model.take_commands();
+        let [
+            Command::CreateAgent {
+                generation,
+                workspace,
+                kind: HarnessKind::Claude,
+                session,
+                cancel,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("expected one exact managed launch");
+        };
+        assert_eq!(workspace, "workspace-docs");
+        assert_eq!(Some(session), model.visit().unwrap().info());
+        (*generation, cancel.clone())
+    }
+
+    fn accepted_agent() -> CreationOutcome {
+        let mut catalog = crate::fixtures::catalog();
+        let docs = &mut catalog.workspaces[1];
+        let mut new_pane = docs.panes[0].clone();
+        new_pane.pane_id = "pane-new-claude".into();
+        new_pane.window_id = "window-new-claude".into();
+        new_pane.harness = Some(HarnessKind::Claude);
+        docs.panes.push(new_pane);
+        CreationOutcome::Accepted {
+            catalog,
+            pane_id: "pane-new-claude".into(),
+        }
+    }
+
+    #[test]
+    fn managed_agent_catalog_is_scoped_to_its_picker_and_workspace() {
+        let mut model = workspaces();
+        let abandoned = request_agent_choices(&mut model, "workspace-rune");
+        assert!(model.back());
+        let shown = request_agent_choices(&mut model, "workspace-docs");
+        model.apply(Event::ManagedHarnesses {
+            generation: abandoned,
+            result: Ok(vec![HarnessKind::Omp]),
+        });
+        assert_eq!(agent_choices(&model), &AgentChoices::Loading(shown));
+        model.start_agent(HarnessKind::Omp);
+        assert!(model.take_commands().is_empty());
+
+        model.apply(Event::ManagedHarnesses {
+            generation: shown,
+            result: Ok(vec![HarnessKind::Claude]),
+        });
+        model.start_agent(HarnessKind::Omp);
+        assert!(model.take_commands().is_empty());
+
+        model.refresh_visit();
+        let generation = model.visit().unwrap().generation;
+        let mut catalog = crate::fixtures::catalog();
+        catalog
+            .workspaces
+            .retain(|workspace| workspace.workspace_id != "workspace-docs");
+        model.apply(Event::Catalog {
+            generation,
+            result: Ok(catalog),
+        });
+        assert_eq!(
+            agent_choices(&model),
+            &AgentChoices::Failed(AGENT_TARGET_CHANGED.into())
+        );
+        model.take_commands();
+        model.start_agent(HarnessKind::Claude);
+        assert!(model.take_commands().is_empty());
+    }
+
+    #[test]
+    fn managed_agent_opens_only_the_exact_receipt_without_redispatch() {
+        let mut model = workspaces();
+        let (generation, _) = request_agent_launch(&mut model);
+        model.start_agent(HarnessKind::Claude);
+        model.new_shell("workspace-docs");
+        assert!(model.take_commands().is_empty());
+        model.apply(Event::Created {
+            generation,
+            outcome: accepted_agent(),
+        });
+        assert!(model.modal.is_none());
+        assert_eq!(model.page, Page::Pane);
+        let commands = model.take_commands();
+        assert!(commands.iter().any(|command| matches!(
+            command,
+            Command::WatchPane { pane_id, .. } if pane_id == "pane-new-claude"
+        )));
+        assert!(commands.iter().all(|command| !matches!(
+            command,
+            Command::WatchPane { pane_id, .. } if pane_id != "pane-new-claude"
+        )));
+        model.apply(Event::Created {
+            generation,
+            outcome: accepted_agent(),
+        });
+        assert!(model.take_commands().is_empty());
+    }
+
+    #[test]
+    fn managed_agent_receipt_does_not_open_a_pane_after_back_or_background() {
+        for background in [false, true] {
+            let mut model = workspaces();
+            let (generation, cancel) = request_agent_launch(&mut model);
+            if background {
+                model.set_foreground(false);
+            } else {
+                assert!(model.back());
+            }
+            assert!(model.modal.is_none());
+            assert_eq!(cancel.is_cancelled(), background);
+            model.take_commands();
+            model.apply(Event::Created {
+                generation,
+                outcome: accepted_agent(),
+            });
+            assert_eq!(model.page, Page::Workspaces);
+            assert!(model.pane.is_none());
+            assert!(
+                model.visit().unwrap().catalog.as_ref().unwrap().workspaces[1]
+                    .panes
+                    .iter()
+                    .any(|pane| pane.pane_id == "pane-new-claude")
+            );
+            assert!(model.take_commands().is_empty());
+        }
+    }
+
+    #[test]
+    fn managed_agent_never_opens_or_restores_a_restarted_session() {
+        let mut model = workspaces();
+        let (generation, cancel) = request_agent_launch(&mut model);
+        model.refresh_visit();
+        let read = model.visit().unwrap().generation;
+        let mut restarted = crate::fixtures::catalog();
+        restarted.session.session_instance_id = "restarted".into();
+        model.apply(Event::Catalog {
+            generation: read,
+            result: Ok(restarted),
+        });
+        assert!(cancel.is_cancelled());
+        model.take_commands();
+        model.apply(Event::Created {
+            generation,
+            outcome: accepted_agent(),
+        });
+        assert_eq!(
+            model.visit().unwrap().info().unwrap().session_instance_id,
+            "restarted"
+        );
+        assert_eq!(model.page, Page::Workspaces);
+        assert_eq!(
+            agent_choices(&model),
+            &AgentChoices::Failed(AGENT_TARGET_CHANGED.into())
+        );
+        assert!(model.take_commands().is_empty());
+    }
+
+    #[test]
+    fn managed_agent_rejection_refreshes_only_on_request_and_unknown_locks_creation() {
+        for (outcome, error, can_create) in [
+            (
+                CreationOutcome::Rejected("Claude is no longer available on this host.".into()),
+                "Claude is no longer available on this host.".to_owned(),
+                true,
+            ),
+            (
+                CreationOutcome::Unknown("SSH ended without a receipt".into()),
+                format!("{CREATION_UNKNOWN}\nSSH ended without a receipt"),
+                false,
+            ),
+        ] {
+            let mut model = workspaces();
+            let (generation, _) = request_agent_launch(&mut model);
+            model.apply(Event::Created {
+                generation,
+                outcome,
+            });
+            assert_eq!(agent_choices(&model), &AgentChoices::Failed(error));
+            model.start_agent(HarnessKind::Claude);
+            assert!(model.take_commands().is_empty());
+            assert!(model.back());
+            assert_eq!(model.creation_allowed(), can_create);
+            if can_create {
+                request_agent_choices(&mut model, "workspace-docs");
+            } else {
+                model.open_new_agent("workspace-docs");
+                assert!(model.take_commands().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn unknown_creation_locks_until_a_fresh_catalog() {
         let mut model = ready();
@@ -4647,7 +5154,13 @@ mod tests {
             result: Ok(crate::fixtures::catalog()),
         });
         model.new_shell("workspace-docs");
-        let creating = model.visit().unwrap().creation_request.unwrap();
+        let creating = model
+            .visit()
+            .unwrap()
+            .creation_request
+            .as_ref()
+            .unwrap()
+            .generation;
         model.apply(Event::Created {
             generation: creating,
             outcome: CreationOutcome::Unknown("timeout".into()),
@@ -5530,7 +6043,10 @@ mod tests {
     fn a_new_workspace_page_waits_for_its_outcome() {
         for (outcome, open, error) in [
             (
-                CreationOutcome::Accepted(crate::fixtures::catalog()),
+                CreationOutcome::Accepted {
+                    catalog: crate::fixtures::catalog(),
+                    pane_id: "pane-shell".into(),
+                },
                 false,
                 None,
             ),
@@ -5553,7 +6069,13 @@ mod tests {
             model.create_workspace("Bench");
             assert!(model.back());
             assert!(model.modal.is_some() && model.creating());
-            let generation = model.visit().unwrap().creation_request.unwrap();
+            let generation = model
+                .visit()
+                .unwrap()
+                .creation_request
+                .as_ref()
+                .unwrap()
+                .generation;
             model.apply(Event::Created {
                 generation,
                 outcome,
@@ -5579,7 +6101,7 @@ mod tests {
         );
         assert!(model.back());
         model.open_new_workspace();
-        assert!(!model.modal.as_ref().expect("form").same_form(&opened));
+        assert_ne!(model.modal.as_ref().expect("form").form(), opened.form());
     }
 
     /// A private hosts file with one saved remote, removed when dropped.
@@ -6507,7 +7029,10 @@ mod tests {
         let unknown = || CreationOutcome::Unknown("timeout".into());
         for (outcome, settled) in [
             (
-                CreationOutcome::Accepted(crate::fixtures::catalog()),
+                CreationOutcome::Accepted {
+                    catalog: crate::fixtures::catalog(),
+                    pane_id: "pane-shell".into(),
+                },
                 Creation::Idle,
             ),
             (
@@ -6517,7 +7042,13 @@ mod tests {
         ] {
             let mut model = workspaces();
             model.new_shell("workspace-docs");
-            let created = model.visit().unwrap().creation_request.unwrap();
+            let created = model
+                .visit()
+                .unwrap()
+                .creation_request
+                .as_ref()
+                .unwrap()
+                .generation;
             model.set_foreground(false);
             model.take_commands();
             model.set_foreground(true);
@@ -6558,13 +7089,22 @@ mod tests {
     fn a_creation_receipt_never_restores_an_ended_session_runtime() {
         let mut model = workspaces();
         model.new_shell("workspace-docs");
-        let created = model.visit().unwrap().creation_request.unwrap();
+        let created = model
+            .visit()
+            .unwrap()
+            .creation_request
+            .as_ref()
+            .unwrap()
+            .generation;
         let mut restarted = crate::fixtures::catalog();
         restarted.session.session_instance_id = "instance-2".into();
         model.visit_mut().unwrap().catalog = Some(restarted);
         model.apply(Event::Created {
             generation: created,
-            outcome: CreationOutcome::Accepted(crate::fixtures::catalog()),
+            outcome: CreationOutcome::Accepted {
+                catalog: crate::fixtures::catalog(),
+                pane_id: "pane-docs".into(),
+            },
         });
         let visit = model.visit().unwrap();
         assert_eq!(visit.info().unwrap().session_instance_id, "instance-2");
@@ -6970,7 +7510,13 @@ mod tests {
     fn a_creation_settled_after_leaving_shows_at_the_next_visit() {
         let mut model = workspaces();
         model.new_shell("workspace-docs");
-        let created = model.visit().unwrap().creation_request.unwrap();
+        let created = model
+            .visit()
+            .unwrap()
+            .creation_request
+            .as_ref()
+            .unwrap()
+            .generation;
         model.go_home();
         let mut catalog = crate::fixtures::catalog();
         let mut workspace = catalog.workspaces[0].clone();
@@ -6978,7 +7524,10 @@ mod tests {
         catalog.workspaces.push(workspace);
         model.apply(Event::Created {
             generation: created,
-            outcome: CreationOutcome::Accepted(catalog),
+            outcome: CreationOutcome::Accepted {
+                catalog,
+                pane_id: "pane-docs".into(),
+            },
         });
         assert_eq!(model.page, Page::Home);
         model.open_session("cli", "s1", None);

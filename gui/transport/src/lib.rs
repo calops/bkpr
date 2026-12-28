@@ -67,7 +67,8 @@ pub use bkpr_protocol::{
 };
 pub use catalog::{
     CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, SessionListFailed,
-    WorkspaceEntry, create_shell, list_existing_panes, list_existing_sessions,
+    WorkspaceEntry, create_agent, create_shell, list_existing_panes, list_existing_sessions,
+    list_managed_harnesses,
 };
 pub use chat::{
     AttachmentBytes, AttachmentPreview, AuthorIdentity, ChannelAttachmentSpan, ChannelEntry,
@@ -652,6 +653,23 @@ struct PreparedNative<'a> {
     exec: PreparedExec,
     hello: Hello,
     fence: Option<SessionFence<'a>>,
+}
+
+fn prepare_exact_session<'a>(
+    config: &Config,
+    pin: &HostPin,
+    session: &'a SessionInfo,
+) -> Result<PreparedNative<'a>> {
+    prepare(
+        config,
+        pin,
+        session.name.clone(),
+        Some(SessionFence {
+            session_id: &session.session_id,
+            daemon_id: &session.daemon_id,
+            session_instance_id: Some(&session.session_instance_id),
+        }),
+    )
 }
 
 fn prepare<'a>(

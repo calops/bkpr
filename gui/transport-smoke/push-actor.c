@@ -106,13 +106,18 @@ static int query_clipboard(const char *fifo) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3 || strcmp(argv[argc - 2], "--")) return 1;
+    int scripted = argc >= 3 && !strcmp(argv[argc - 2], "--");
     char *capture = getenv("BKPR_CAPTURE_PROGRAM");
     if (!capture) return 2;
     char *bind[] = {capture, "capture", "bind", "--source", "claude_hook",
-                    "--session-id", "PUSH_SYNTHETIC_0", NULL};
+                    "--session-id", scripted ? "PUSH_SYNTHETIC_0" : "MOBILE_SYNTHETIC_1", NULL};
     int bound = run_capture(bind, -1);
     if (bound) return bound;
+    if (!scripted) {
+        puts("Remote agent ready");
+        fflush(stdout);
+        for (;;) pause();
+    }
 
     int fd = open(argv[argc - 1], O_RDWR | O_CLOEXEC);
     if (fd < 0) return 7;
