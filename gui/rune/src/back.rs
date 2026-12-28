@@ -474,6 +474,7 @@ mod tests {
     use crate::app::Backend;
     use crate::chat::Viewer;
     use crate::fixtures;
+    use crate::model::{Command, Discovery, Event};
     use crate::views::scenes::SCENES;
     use bkpr_foreground_transport::UsageView;
     use bkpr_protocol::usage::UsageReportRef;
@@ -715,6 +716,93 @@ mod tests {
         assert_eq!(state.travel(BackLayer::Usage), Travel::Rest);
         assert!(commit(&mut state));
         assert_eq!(state.model.page, Page::Workspaces);
+    }
+
+    #[test]
+    fn refreshing_the_same_usage_keeps_its_held_back() {
+        let mut state = scene("workspaces");
+        state.act(|model| {
+            assert!(model.open_usage(Some(0)));
+            model.set_foreground(false);
+        });
+        hold(&mut state, BackSwipeEdge::Left, 0.5);
+
+        state.act(|model| model.set_foreground(true));
+        assert!(state.model.visit_ready());
+        assert_eq!(state.travel(BackLayer::Usage), Travel::Held(0.5));
+        assert!(commit(&mut state));
+        assert_eq!(state.model.page, Page::Workspaces);
+        assert_eq!(state.back_layer(), Some(BackLayer::Page));
+    }
+
+    #[test]
+    fn refreshing_the_same_session_keeps_back_unless_its_runtime_is_replaced() {
+        for (daemon, instance) in [
+            (None, None),
+            (Some("new daemon"), None),
+            (None, Some("new instance")),
+        ] {
+            let replaced = daemon.is_some() || instance.is_some();
+            let mut state = scene("workspaces");
+            state.act(|model| model.set_foreground(false));
+            hold(&mut state, BackSwipeEdge::Left, 0.5);
+
+            state.act(|model| {
+                model.set_foreground(true);
+                let mut sessions = fixtures::sessions();
+                let mut catalog = fixtures::catalog();
+                if let Some(daemon) = daemon {
+                    sessions[0].daemon_id = Some(daemon.into());
+                    catalog.session.daemon_id = daemon.into();
+                }
+                if let Some(instance) = instance {
+                    catalog.session.session_instance_id = instance.into();
+                }
+                let connect = model
+                    .take_commands()
+                    .into_iter()
+                    .find_map(|command| match command {
+                        Command::Connect { generation, .. } => Some(generation),
+                        _ => None,
+                    })
+                    .expect("reconnect");
+                model.apply(Event::Discovery {
+                    remote: crate::demo::HOST.into(),
+                    generation: connect,
+                    status: Discovery::Connected(sessions),
+                });
+                let catalog_read = model
+                    .take_commands()
+                    .into_iter()
+                    .find_map(|command| match command {
+                        Command::OpenSession { generation, .. } => Some(generation),
+                        _ => None,
+                    })
+                    .expect("refresh catalog");
+                model.apply(Event::Catalog {
+                    generation: catalog_read,
+                    result: Ok(catalog),
+                });
+            });
+            assert!(state.model.visit_ready());
+            assert_eq!(
+                state.travel(BackLayer::Page),
+                if replaced {
+                    Travel::Rest
+                } else {
+                    Travel::Held(0.5)
+                }
+            );
+            assert!(commit(&mut state));
+            assert_eq!(
+                state.model.page,
+                if replaced {
+                    Page::Workspaces
+                } else {
+                    Page::Home
+                }
+            );
+        }
     }
 
     #[test]
