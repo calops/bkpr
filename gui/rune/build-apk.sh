@@ -97,7 +97,5 @@ kotlinc -language-version 2.2 -api-version 2.2 -cp "$ANDROID_JAR" -jvm-target 11
 compile_java
 
 cargo ndk --target "$abi" --platform 26 build --locked --lib --jobs "${BKPR_BUILD_JOBS:-4}" "${build_flags[@]}"
-so="$stage/libbkpr_mobile_rune.so"
-ndk_bin=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
-"$ndk_bin/llvm-strip" --strip-debug -o "$so" "$CARGO_TARGET_DIR/$triple/$profile/libbkpr_mobile_rune.so"
-package_apk "$so" "$CARGO_TARGET_DIR/android/$name-$abi"
+stage_rune_library
+package_apk "$stage/libbkpr_mobile_rune.so" "$CARGO_TARGET_DIR/android/$name-$abi"
