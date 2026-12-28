@@ -643,24 +643,30 @@ pub fn host_label(address: impl Into<String>, offline: bool, p: &Palette) -> El 
         .min_w(0.0)
 }
 
-/// A page title after the room left for a pinned back button.
-pub fn page_header(title: &str, p: &Palette) -> El {
-    row()
+/// A page title that leaves room for the pinned back button when `back` is set.
+pub fn page_header(title: &str, back: bool, p: &Palette) -> El {
+    let mut header = row()
         .key("page-header")
         .w_full()
-        .h(theme::BACK_SIZE)
+        .h(if back { theme::BACK_SIZE } else { 53.0 })
         .gap(10.0)
-        .center_y()
-        .child(rune::el().w(theme::BACK_SIZE))
-        .child(
-            text(title.to_owned())
-                .key("title")
-                .font(sans(24.0, 650.0).tracking(-0.5))
-                .color(p.ink)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        .center_y();
+    if back {
+        header = header.child(rune::el().w(theme::BACK_SIZE));
+    }
+    header.child(
+        text(title.to_owned())
+            .key("title")
+            .font(if back {
+                sans(24.0, 650.0).tracking(-0.5)
+            } else {
+                sans(32.0, 650.0).tracking(-0.5)
+            })
+            .color(p.ink)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    )
 }
 
 /// The title of a form page, `gap` points after the room it leaves for the pinned back button.
