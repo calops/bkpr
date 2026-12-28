@@ -415,7 +415,10 @@ fn checked_payload_response(response: Response) -> Result<Payload> {
             Some(RequestFailure::Busy { target_id }) => {
                 return Err(anyhow::Error::msg(message).context(RequestBusy { target_id }));
             }
-            Some(RequestFailure::AuthorityChanged { .. }) => {
+            Some(
+                RequestFailure::AuthorityChanged { .. }
+                | RequestFailure::ManagedLaunchRejected { .. },
+            ) => {
                 return Err(anyhow::Error::msg(message));
             }
             None => anyhow::Error::msg(message),

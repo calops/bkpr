@@ -13,6 +13,8 @@ pub(crate) mod display_access;
 pub(crate) mod files;
 mod graphical;
 mod legacy_channels;
+mod managed_launch;
+pub(crate) use managed_launch::ManagedLaunchRefused;
 pub(crate) mod notification_capture;
 mod project;
 pub(crate) mod recovery;
@@ -78,6 +80,16 @@ impl std::fmt::Display for RegistryBusy {
     }
 }
 impl std::error::Error for RegistryBusy {}
+
+/// The target workspace is gone, reserved by a spawn, or at another revision.
+#[derive(Debug)]
+struct WorkspaceConflict(String);
+impl std::fmt::Display for WorkspaceConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+impl std::error::Error for WorkspaceConflict {}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
@@ -551,11 +563,13 @@ impl SpawnTarget {
                     .workspaces
                     .iter()
                     .find(|w| &w.id == workspace_id)
-                    .context("unknown workspace")?;
+                    .ok_or_else(|| WorkspaceConflict("unknown workspace".into()))?;
                 ensure!(
                     w.revision == *expected_revision,
-                    "stale workspace revision for {workspace_id}: current {}",
-                    w.revision
+                    WorkspaceConflict(format!(
+                        "stale workspace revision for {workspace_id}: current {}",
+                        w.revision
+                    ))
                 );
                 if let Some(name) = name.as_deref().filter(|name| !name.trim().is_empty()) {
                     valid_name(name)?;
@@ -1489,6 +1503,7 @@ impl Registry {
                 "spawn_defaults": self.inner.spawn_defaults.get(),
                 "supports_graphical_panes": true,
                 "supports_chat_panes": true,
+                "supports_managed_harnesses": true,
             })),
             Operation::DaemonInfo | Operation::SessionOpen { .. } | Operation::DaemonShutdown { .. } => {
                 bail!("host operations require the host control endpoint")
@@ -1684,6 +1699,19 @@ impl Registry {
                 })?;
                 Ok(json!({"registry":registry}))
             }
+            Operation::ManagedHarnesses => {
+                ensure!(control.is_none(), "the managed harness catalog requires user authority");
+                self.managed_harnesses()
+            }
+            Operation::ManagedWindowCreate {
+                workspace_id,
+                expected_revision,
+                kind,
+                size,
+            } => {
+                ensure!(control.is_none(), "managed harness launch requires user authority");
+                self.launch_managed_window(workspace_id, expected_revision, kind, size)
+            }
             Operation::ChatOpen { workspace_id, placement } => {
                 ensure!(support.chat_panes, "this operation requires a chat-pane-capable user client");
                 self.open_chat(&workspace_id, placement, author)
@@ -1725,6 +1753,7 @@ impl Registry {
                 None,
                 true,
                 control,
+                &mut false,
             ),
             Operation::PaneReopen {
                 workspace_id,
@@ -1908,6 +1937,7 @@ impl Registry {
             None,
             false,
             control,
+            &mut false,
         )
     }
     fn spawn_inner(
@@ -1927,8 +1957,11 @@ impl Registry {
             origin,
             false,
             None,
+            &mut false,
         )
     }
+    // `started` becomes true before the first exec attempt; earlier errors ran nothing.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_batch(
         &self,
         mut target: SpawnTarget,
@@ -1937,6 +1970,7 @@ impl Registry {
         origin: Option<(&crate::harness::Launch, &crate::harness::Peer)>,
         report_created: bool,
         control: Option<&control::ControlOrigin<'_>>,
+        started: &mut bool,
     ) -> Result<Value> {
         ensure!(!entries.is_empty(), "invalid pane batch size");
         ensure!(
@@ -2166,6 +2200,7 @@ impl Registry {
                 let _transaction = self.inner.transaction.lock().unwrap();
                 self.authorize_control(control)?;
             }
+            *started = true;
             let pane = Pane::spawn_with_id(
                 spec,
                 info.id.clone(),
@@ -3014,7 +3049,7 @@ fn workspace_available(state: &State, workspace_id: &str) -> Result<()> {
     );
     ensure!(
         !state.spawn_workspaces.contains(workspace_id),
-        "workspace busy: pane spawn in progress"
+        WorkspaceConflict("workspace busy: pane spawn in progress".into())
     );
     Ok(())
 }
@@ -4040,7 +4075,8 @@ fn response_snapshot_target(
         | Operation::WorkspaceClose { workspace_id, .. } => {
             (Some(workspace_id.as_str()), None, None)
         }
-        Operation::WindowCreate { workspace_id, .. } => (
+        Operation::WindowCreate { workspace_id, .. }
+        | Operation::ManagedWindowCreate { workspace_id, .. } => (
             Some(workspace_id.as_str()),
             registry
                 .workspaces

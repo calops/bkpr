@@ -143,6 +143,27 @@ pub(super) fn write_operation(
                 g::OperationChatOpen::create(builder, workspace, kind, window, revision, split);
             g::Operation::create_operation_chat_open(builder, offset)
         }
+        Operation::ManagedHarnesses => {
+            let offset = g::OperationManagedHarnesses::create(builder);
+            g::Operation::create_operation_managed_harnesses(builder, offset)
+        }
+        Operation::ManagedWindowCreate {
+            workspace_id,
+            expected_revision,
+            kind,
+            size,
+        } => {
+            let workspace_id = write_text(builder, workspace_id, budget)?;
+            let size = write_size(builder, size, budget, depth + 1)?;
+            let offset = g::OperationManagedWindowCreate::create(
+                builder,
+                workspace_id,
+                *expected_revision,
+                write_harness_kind(*kind),
+                size,
+            );
+            g::Operation::create_operation_managed_window_create(builder, offset)
+        }
         Operation::PaneGuiLaunch {
             placement,
             argv,
@@ -800,6 +821,13 @@ pub(super) fn read_operation(
                     )?,
                 },
             },
+        },
+        g::OperationRef::OperationManagedHarnesses(_) => Operation::ManagedHarnesses,
+        g::OperationRef::OperationManagedWindowCreate(value) => Operation::ManagedWindowCreate {
+            workspace_id: read_text(value.workspace_id()?, budget)?,
+            expected_revision: value.expected_revision()?,
+            kind: read_harness_kind(value.kind()?.context("managed launch omits its harness")?),
+            size: read_size(value.size()?, budget, depth + 1)?,
         },
         g::OperationRef::OperationPaneGuiLaunch(value) => {
             let cwd = value.cwd()?;
@@ -1680,6 +1708,16 @@ pub(super) fn write_request_failure(
             let offset = g::RequestFailureAuthorityChanged::create(builder, reason);
             g::RequestFailure::create_request_failure_authority_changed(builder, offset)
         }
+        RequestFailure::ManagedLaunchRejected { reason } => {
+            use crate::ManagedLaunchRejection as Reason;
+            let reason = match reason {
+                Reason::HarnessUnavailable => g::ManagedLaunchRejection::HarnessUnavailable,
+                Reason::WorkspaceChanged => g::ManagedLaunchRejection::WorkspaceChanged,
+                Reason::NotStarted => g::ManagedLaunchRejection::NotStarted,
+            };
+            let offset = g::RequestFailureManagedLaunchRejected::create(builder, reason);
+            g::RequestFailure::create_request_failure_managed_launch_rejected(builder, offset)
+        }
     })
 }
 
@@ -1709,6 +1747,19 @@ pub(super) fn read_request_failure(
                     }
                     g::RequestAuthorityLoss::Unspecified => {
                         anyhow::bail!("authority refusal omitted its reason")
+                    }
+                },
+            }
+        }
+        g::RequestFailureRef::RequestFailureManagedLaunchRejected(value) => {
+            use crate::ManagedLaunchRejection as Reason;
+            RequestFailure::ManagedLaunchRejected {
+                reason: match value.reason()? {
+                    g::ManagedLaunchRejection::HarnessUnavailable => Reason::HarnessUnavailable,
+                    g::ManagedLaunchRejection::WorkspaceChanged => Reason::WorkspaceChanged,
+                    g::ManagedLaunchRejection::NotStarted => Reason::NotStarted,
+                    g::ManagedLaunchRejection::Unspecified => {
+                        anyhow::bail!("managed launch refusal omitted its reason")
                     }
                 },
             }

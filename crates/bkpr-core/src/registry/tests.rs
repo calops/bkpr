@@ -669,6 +669,8 @@ mod completion_tests;
 mod context_exec_tests;
 #[path = "forget_tests.rs"]
 mod forget_tests;
+#[path = "managed_launch_tests.rs"]
+mod managed_launch_tests;
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
 #[path = "reopen_tests.rs"]
