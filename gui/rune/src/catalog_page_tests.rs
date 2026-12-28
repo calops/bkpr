@@ -418,7 +418,7 @@ fn workspace_chat_shortcut_goes_straight_to_chat_and_back_to_scrolled_sessions()
         keyed(&shown, CHAT)
             .label
             .as_deref()
-            .is_some_and(|label| label.starts_with("Open chat for Long workspace name"))
+            .is_some_and(|label| label.starts_with("Open workspace chat for Long workspace name"))
     );
     capture(&mut stepper, "shortcut-sessions");
 

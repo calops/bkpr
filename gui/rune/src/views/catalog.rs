@@ -235,7 +235,10 @@ fn session_card(remote: &Remote, session: &SessionEntry, offline: bool, p: &Pale
                     s.act(|model| model.open_session(&open_remote, &open_session, Some(&id)))
                 },
             );
-            let chat_label = format!("Open chat for {name} in {} on {host}", session.name);
+            let chat_label = format!(
+                "Open workspace chat for {name} in {} on {host}",
+                session.name
+            );
             let (remote, session) = (remote_id.clone(), session_id.clone());
             let instance = runtime.session_instance_id.clone();
             let workspace = workspace_id.clone();
