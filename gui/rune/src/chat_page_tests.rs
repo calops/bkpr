@@ -471,6 +471,17 @@ fn older_posts_read_at_the_very_top_come_in_above_the_one_shown() {
     older_posts_arrive(&mut chat_with_older_posts(), 0.0);
 }
 
+/// The transcript starts under the status bar, but the post being read is below the header.
+#[test]
+fn older_posts_keep_the_one_shown_in_place_under_the_system_bars() {
+    for from_top in [0.0, 10.0, 60.0] {
+        let mut stepper = chat_with_older_posts();
+        (stepper.runtime_mut()).set_safe_area([40.0, 0.0, 24.0, 0.0]);
+        stepper.step_frames(30).expect("bars");
+        older_posts_arrive(&mut stepper, from_top);
+    }
+}
+
 /// Scroll the chat to its very top; returns the read of older posts this starts.
 fn reading_older(stepper: &mut Stepper) -> u64 {
     let travel = offset(stepper, "transcript");
@@ -750,6 +761,7 @@ fn only_a_press_of_run_reads_the_script() {
 fn back_leaves_a_full_screen_widget_before_the_chat() {
     let programs = Support::Ready(Arc::new(Programs::new("/host".into(), None, None)));
     let mut stepper = widget(programs.clone());
+    (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
     stepper.update(move |s: &mut AppState, _: &mut Tx| {
         let key = chat_widgets::Key {
             post: "message-2".into(),
@@ -767,12 +779,15 @@ fn back_leaves_a_full_screen_widget_before_the_chat() {
     });
     stepper.step_frames(30).expect("full screen");
     keyed(&elements(&stepper), "widget-screen");
+    let papers = |stepper: &Stepper| stepper.state().bar_papers.get().map(|paper| paper.bar);
+    assert_eq!(papers(&stepper), [0, 0], "paper over the widget");
     assert_eq!(stepper.state().back_layer(), Some(BackLayer::Widget));
     stepper.update(|s: &mut AppState, _: &mut Tx| assert!(s.back()));
     stepper.step_frames(60).expect("back");
     let state = stepper.state();
     assert_eq!(state.model.page, Page::Chat);
     assert_eq!(state.back_layer(), Some(BackLayer::Page));
+    assert!(papers(&stepper).into_iter().all(|bar| bar > 0));
 }
 
 /// The element `key` inside the widget.
@@ -1009,6 +1024,27 @@ fn a_widget_that_was_just_run_comes_into_view_once_with_its_whole_card() {
         ChannelUpdate::Appended(numbered(101..=101, None)),
     );
     assert!((offset(&stepper, "transcript") - at).abs() < 1.0);
+}
+
+#[test]
+fn a_widget_that_was_just_run_opens_clear_of_the_system_bars() {
+    for later in [false, true] {
+        let mut stepper = post("nothing");
+        (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+        show_widget(&mut stepper, ready(), "Pick a plan", 12);
+        run_widget(&mut stepper, widget_key());
+        if later {
+            posts_below(&mut stepper);
+        }
+        stepper.step_frames(60).expect("running");
+        draws(&mut stepper, widget_key(), (354, 300));
+        stepper.step_frames(60).expect("open");
+        let (top, composer) = room(&stepper);
+        let (first, last) = extent(&stepper);
+        assert!(first >= top, "{later}: {first} behind {top}");
+        let bottom = composer - NAVIGATION_BAR;
+        assert!(last <= bottom + 1.0, "{later}: {last} behind {bottom}");
+    }
 }
 
 #[test]

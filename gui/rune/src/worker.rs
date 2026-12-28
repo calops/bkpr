@@ -78,7 +78,18 @@ pub enum PushService {
     Ready(Arc<dyn PushPlatform>),
 }
 
-/// Device features outside the app's own window.
+/// The page's colour over a system bar, which fades out just past it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BarPaper {
+    /// Height of the bar in screen pixels, or 0 for no paper.
+    pub bar: u32,
+    /// Height of the paper, which reaches past the bar.
+    pub height: u32,
+    /// Opaque sRGB, as `0xAARRGGBB`.
+    pub color: u32,
+}
+
+/// Device features outside what Rune draws.
 pub trait Device: Send + Sync {
     /// Return to the system Downloads folder, or let the user choose another. The result
     /// arrives as [`Event::DownloadFolder`].
@@ -90,6 +101,9 @@ pub trait Device: Send + Sync {
     fn pick_attachment(&self, request: i64) -> Result<()>;
     /// End the pick `request` and any copy it started. Does nothing once it was answered.
     fn cancel_attachment_pick(&self, request: i64);
+    /// Lay this paper over the status bar and the navigation bar, above the whole app. Called on
+    /// the UI thread, so it must not wait.
+    fn paper_bars(&self, papers: [BarPaper; 2]);
 }
 
 /// Platform services the worker needs besides the network.
@@ -2379,6 +2393,7 @@ mod tests {
         fn cancel_attachment_pick(&self, request: i64) {
             self.1.lock().unwrap().push(format!("cancel {request}"));
         }
+        fn paper_bars(&self, _: [BarPaper; 2]) {}
     }
 
     #[test]

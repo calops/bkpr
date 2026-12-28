@@ -8,7 +8,7 @@
 use crate::app;
 use crate::identity::{DeviceKey, Identities};
 use crate::model::{Event, UploadSource};
-use crate::worker::{Device, PushService, Services, Sink};
+use crate::worker::{BarPaper, Device, PushService, Services, Sink};
 use anyhow::{Context, Result};
 use bkpr_android_host::{Bridge, DeviceKeys, FileEvent, Files, Push};
 use bkpr_foreground_transport::UserIdentity;
@@ -32,6 +32,8 @@ static BRIDGE: OnceLock<Bridge> = OnceLock::new();
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 /// The latest keyboard state, read once at start.
 static HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
+/// The latest paper over the system bars, for an Activity attached later.
+static BAR_PAPERS: Mutex<Option<[BarPaper; 2]>> = Mutex::new(None);
 
 struct Active {
     sink: Sink,
@@ -47,6 +49,7 @@ fn current_files() -> Option<Files> {
 }
 
 fn retire() {
+    *BAR_PAPERS.lock().unwrap() = None;
     let old = ACTIVE.lock().unwrap().take();
     if let Some(files) = old.and_then(|app| app.files) {
         files.close();
@@ -92,8 +95,17 @@ impl Identities for DeviceKeys {
 }
 
 struct Phone {
+    bridge: Bridge,
     files: Files,
     push: Option<Push>,
+}
+
+fn paper_bars(bridge: &Bridge, papers: [BarPaper; 2]) {
+    // Both fit: heights are pixels of one screen, and Java keeps colours in a signed `int`.
+    let papers = papers.map(|paper| [paper.bar, paper.height, paper.color].map(|part| part as i32));
+    if let Err(error) = bridge.paper_bars(papers) {
+        eprintln!("bkpr-rune: system bars: {error}");
+    }
 }
 
 impl Device for Phone {
@@ -107,6 +119,11 @@ impl Device for Phone {
 
     fn cancel_attachment_pick(&self, request: i64) {
         self.files.cancel_pick(request);
+    }
+
+    fn paper_bars(&self, papers: [BarPaper; 2]) {
+        *BAR_PAPERS.lock().unwrap() = Some(papers);
+        paper_bars(&self.bridge, papers);
     }
 
     fn open_distributor_listing(&self) {
@@ -162,7 +179,11 @@ fn services(bridge: &Bridge, private: PathBuf, sink: Sink) -> Result<Services> {
             Some(push) => PushService::Ready(Arc::new(push.clone())),
             None => PushService::Unavailable("Android UnifiedPush connector unavailable."),
         },
-        device: Some(Arc::new(Phone { files, push })),
+        device: Some(Arc::new(Phone {
+            bridge: bridge.clone(),
+            files,
+            push,
+        })),
         widgets: widgets.ok().map(|widgets| Arc::new(widgets) as _),
         ..Services::new(
             Arc::new(DeviceKeys::new(bridge.vm().clone(), private)),
@@ -207,6 +228,10 @@ extern "system" fn Java_dev_bkpr_android_BkprActivity_attach<'local>(
         }
         bridge.attach(env, &services)?;
         hardware_keyboard(keyboard);
+        let papers = *BAR_PAPERS.lock().unwrap();
+        if let Some(papers) = papers {
+            paper_bars(bridge, papers);
+        }
         if let Some(files) = files {
             files.resume()?;
         }

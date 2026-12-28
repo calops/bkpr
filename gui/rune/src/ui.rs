@@ -9,7 +9,9 @@ use crate::fonts::block_line;
 use crate::icons;
 use crate::motion;
 use crate::theme::{self, Palette};
-use crate::views::Insets;
+use crate::views::{Bars, Insets};
+use crate::worker::BarPaper;
+use rune::color::{extended_srgb_decode, extended_srgb_encode};
 use rune::{
     Autocapitalize, Color, Cycle, El, ElementInfo, Icon, IntoPressHandler, Live, LiveRegion,
     Pixels, ScrollPos, ScrollSpec, Shadow, SurfaceFit, TextEdit, Transition, Tx, col, icon, row,
@@ -69,7 +71,44 @@ pub fn glass(height: f32, p: &Palette, blur: Blur) -> El {
 
 /// [`glass`] tinted with `tint` instead of the canvas.
 pub fn glass_tinted(height: f32, tint: Color, p: &Palette, blur: Blur) -> El {
-    material(row().h(height), height / 2.0, tint, p, blur, Taps::Stop)
+    glass_washed(height, tint, Color::TRANSPARENT, p, blur)
+}
+
+/// [`glass_tinted`] under a translucent `wash`, as one layer.
+pub fn glass_washed(height: f32, tint: Color, wash: Color, p: &Palette, blur: Blur) -> El {
+    let element = row().h(height);
+    material(element, height / 2.0, tint, wash, p, blur, Taps::Stop)
+}
+
+/// `face` under `wash`, as one colour that looks the same over anything.
+pub(crate) fn washed(face: Color, wash: Color) -> Color {
+    let alpha = 1.0 - (1.0 - face.a) * (1.0 - wash.a);
+    if wash.a <= 0.0 {
+        return face;
+    }
+    blended(face, wash, wash.a / alpha).alpha(alpha)
+}
+
+/// What to draw over a [`washed`] face for the look of `rim` between that face and `wash`.
+fn washed_rim(rim: Color, wash: Color) -> Color {
+    if wash.a <= 0.0 {
+        return rim;
+    }
+    blended(rim, wash, wash.a).alpha(rim.a)
+}
+
+/// `part` of `over` in `under`, mixed gamma-encoded as Rune blends layers.
+fn blended(under: Color, over: Color, part: f32) -> Color {
+    let channel = |under: f32, over: f32| {
+        let [under, over] = [under, over].map(extended_srgb_encode);
+        extended_srgb_decode(under * (1.0 - part) + over * part)
+    };
+    Color {
+        r: channel(under.r, over.r),
+        g: channel(under.g, over.g),
+        b: channel(under.b, over.b),
+        a: under.a,
+    }
 }
 
 /// [`glass`] for a surface that is itself a control. The caller gives it the press handler, which
@@ -79,6 +118,7 @@ pub fn glass_control(height: f32, p: &Palette, blur: Blur) -> El {
         row().h(height),
         height / 2.0,
         p.canvas,
+        Color::TRANSPARENT,
         p,
         blur,
         Taps::Control,
@@ -91,6 +131,7 @@ pub fn glass_capsule(p: &Palette) -> El {
         row(),
         theme::CAPSULE_RADIUS,
         p.canvas,
+        Color::TRANSPARENT,
         p,
         Blur::Own,
         Taps::Stop,
@@ -107,11 +148,20 @@ enum Taps {
 }
 
 /// The glass material on `element`, rounded to `radius`: a backdrop blur (its own, or a plate's)
-/// under a drop shadow, then a face with a translucent `tint` and a hairline rim. When the user
-/// turned glass off, the face is opaque and keeps its shadow, with no blur pass. Every glass
+/// under a drop shadow, then a face with a translucent `tint` and a hairline rim, both under
+/// `wash`. When the user turned glass off, the face is opaque and keeps its shadow, with no blur pass. Every glass
 /// surface goes through here so the preference reaches all of them. Content goes in as further
 /// children, over the face, and gets its own taps whatever `taps` says.
-fn material(element: El, radius: f32, tint: Color, p: &Palette, blur: Blur, taps: Taps) -> El {
+fn material(
+    element: El,
+    radius: f32,
+    tint: Color,
+    wash: Color,
+    p: &Palette,
+    blur: Blur,
+    taps: Taps,
+) -> El {
+    let face = |tint: Color| washed(p.glass_face(tint), wash);
     let mut element = element.radius(radius);
     if let (Blur::Own, Some(backdrop)) = (blur, p.backdrop()) {
         element = element.backdrop_blur(backdrop);
@@ -135,11 +185,11 @@ fn material(element: El, radius: f32, tint: Color, p: &Palette, blur: Blur, taps
     }
     element.child(shadow).child(
         cover("glass-face")
-            .fill(p.glass_face(tint))
-            .border(1.0, p.glass_rim())
-            .group_fill(p.glass_face(p.hover))
+            .fill(face(tint))
+            .border(1.0, washed_rim(p.glass_rim(), wash))
+            .group_fill(face(p.hover))
             .group_press()
-            .press_fill(p.glass_face(p.pressed))
+            .press_fill(face(p.pressed))
             .press_motion(theme::FEEDBACK, theme::FEEDBACK),
     )
 }
@@ -608,7 +658,7 @@ pub fn form_field<S: 'static>(
     lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + 'static,
     entered: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
-    let input = text_input(edit, mono(15.0, 400.0))
+    let input = text_input(edit, mono(FIELD_TEXT, 400.0))
         .key(key.to_owned())
         .label(label.to_owned())
         .single_line()
@@ -616,7 +666,7 @@ pub fn form_field<S: 'static>(
         .autocorrect(false)
         .color(p.ink)
         .w_full()
-        .h(44.0)
+        .h(FIELD_HEIGHT)
         .align_y(rune::Align::Center)
         .px(10.0)
         .radius(theme::TILE_RADIUS)
@@ -925,19 +975,19 @@ const THUMB: f32 = 3.0;
 /// Shortest scroll thumb.
 const THUMB_MIN: f32 = 24.0;
 
-/// Top and height of the thumb of a viewport scrolled to `at`, on a track inset by `inset` at
-/// both ends. A viewport that shows all its content has none.
-fn thumb_span(at: ScrollPos, inset: f32) -> (f32, f32) {
+/// Top and height of the thumb of a viewport scrolled to `at`, on a track `start` and `end` short
+/// of its two ends. A viewport that shows all its content has none.
+fn thumb_span(at: ScrollPos, [start, end]: [f32; 2]) -> (f32, f32) {
     let (visible, hidden) = (at.viewport[1], at.max[1]);
-    let track = (visible - 2.0 * inset).max(0.0);
+    let track = (visible - start - end).max(0.0);
     if hidden <= 0.0 {
-        return (inset, 0.0);
+        return (start, 0.0);
     }
     let height = (track * visible / (visible + hidden))
         .max(THUMB_MIN)
         .min(track);
     let progress = (at.offset[1] / hidden).clamp(0.0, 1.0);
-    (inset + (track - height) * progress, height)
+    (start + (track - height) * progress, height)
 }
 
 /// A vertical scroll viewport over `content`, a centred column at most `column` points wide with
@@ -945,14 +995,130 @@ fn thumb_span(at: ScrollPos, inset: f32) -> (f32, f32) {
 /// parent allows, and scrolls beside the column too. The thumb follows the scroll without
 /// rebuilding the view.
 pub fn scroll_view(key: &str, column: f32, content: El, p: &Palette) -> El {
-    scroll_view_with(key, column, content, p, |viewport| viewport)
+    scroller(key, column, content, Bars::default(), p, |viewport| {
+        viewport
+    })
 }
 
-/// [`scroll_view`] with its viewport passed through `finish`, such as to follow its position.
-pub fn scroll_view_with(
+/// A [`scroll_view`] that fills the rest of its page and passes [`under_bars`]. Scrolled to
+/// either end, `content` rests clear of them. The viewport passes through `finish`, such as to
+/// follow its position.
+pub fn page_scroll(
     key: &str,
     column: f32,
     content: El,
+    bars: Bars,
+    p: &Palette,
+    finish: impl FnOnce(El) -> El,
+) -> El {
+    let content = col().pt(bars.top).pb(bars.bottom).child(content.w_full());
+    under_bars(
+        scroller(key, column, content, bars, p, finish),
+        bars,
+        p.backdrop,
+    )
+}
+
+/// Height of a [`form_field`], in points.
+const FIELD_HEIGHT: f32 = 44.0;
+/// Size of its text.
+const FIELD_TEXT: f32 = 15.0;
+/// The most of a field there is above or below its caret, which is centred in it and at least as
+/// tall as the text's size.
+const FIELD_REST: f32 = (FIELD_HEIGHT - FIELD_TEXT) / 2.0;
+
+/// The [`page_scroll`] of a page of [`form_field`]s. As the keyboard opens, Rune keeps only the
+/// caret above it, so this leaves room for the rest of the field too.
+pub fn form_scroll(key: &str, column: f32, content: El, bars: Bars, p: &Palette) -> El {
+    page_scroll(key, column, content, bars, p, |viewport| {
+        viewport.scroll_margin(covered(bars).max(FIELD_REST))
+    })
+}
+
+/// How far past a system bar the paper over it fades out, in points. Android draws its icons down
+/// to near the end of the bar, so the paper only starts to clear there.
+const BAR_FADE_REACH: f32 = 12.0;
+
+/// What a device lays over a system bar `bar` points tall, at `scale` screen pixels a point, to
+/// cover what [`under_bars`] does.
+pub(crate) fn bar_paper(bar: f32, paper: Option<Color>, scale: f32) -> BarPaper {
+    let Some(paper) = paper.filter(|_| bar > 0.0) else {
+        return BarPaper::default();
+    };
+    let pixels = |points: f32| (points * scale).round() as u32;
+    let level = |part: f32| (part * 255.0).round() as u8;
+    let [r, g, b, _] = paper.alpha(1.0).premul_srgb(1.0).map(level);
+    BarPaper {
+        bar: pixels(bar),
+        height: pixels(bar + BAR_FADE_REACH),
+        color: u32::from_be_bytes([255, r, g, b]),
+    }
+}
+
+/// Keys of the paper over what scrolls under the status bar and the navigation bar.
+pub const BAR_FADES: [&str; 2] = ["status-bar-fade", "navigation-bar-fade"];
+
+/// The scroll viewport `view`, filling the rest of its page and reaching `bars` beyond it. What
+/// passes under a bar fades into the page's `paper`, so that the system's icons stay readable.
+/// `view` must keep its content clear of the bars at both ends.
+///
+/// On Android `BarPaper.java` draws the paper, over the whole app, and the elements here only say
+/// where it lies. Keep its stops the same as these.
+pub fn under_bars(view: El, bars: Bars, paper: Color) -> El {
+    let fade = |key: &'static str, bar: f32, angle: f32| {
+        let height = bar + BAR_FADE_REACH;
+        let fade = rune::el()
+            .key(key)
+            .h(height)
+            .inert()
+            .a11y_hidden()
+            .occludes(false);
+        if cfg!(target_os = "android") {
+            return fade;
+        }
+        // Nearly solid over the bar's icons, then eased out to clear.
+        let at = |past: f32| (bar + past * BAR_FADE_REACH) / height;
+        let stops = [
+            (0.0, 0.97),
+            (0.75 * bar / height, 0.92),
+            (at(0.0), 0.74),
+            (at(0.5), 0.26),
+            (1.0, 0.0),
+        ];
+        fade.linear_gradient(angle, stops.map(|(at, alpha)| (at, paper.alpha(alpha))))
+    };
+    let [status, navigation] = BAR_FADES;
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(view.pin(Some(0.0), Some(-bars.top), Some(0.0), Some(-bars.bottom)))
+        .children((bars.top > 0.0).then(|| {
+            fade(status, bars.top, std::f32::consts::PI).pin(
+                Some(0.0),
+                Some(-bars.top),
+                Some(0.0),
+                None,
+            )
+        }))
+        .children((bars.bottom > 0.0).then(|| {
+            fade(navigation, bars.bottom, 0.0).pin(Some(0.0), None, Some(0.0), Some(-bars.bottom))
+        }))
+}
+
+/// How far in from its ends `bars` and their paper cover a viewport, at most.
+fn covered(bars: Bars) -> f32 {
+    match bars.top.max(bars.bottom) {
+        bar if bar > 0.0 => bar + BAR_FADE_REACH,
+        _ => 0.0,
+    }
+}
+
+fn scroller(
+    key: &str,
+    column: f32,
+    content: El,
+    bars: Bars,
     p: &Palette,
     finish: impl FnOnce(El) -> El,
 ) -> El {
@@ -970,8 +1136,10 @@ pub fn scroll_view_with(
                 .min_w(0.0)
                 .items_center()
                 .scroll(ScrollSpec::default())
+                // What takes the focus comes to rest clear of the bars and their paper.
+                .scroll_margin(covered(bars))
                 .on_scroll_offset(move |at| {
-                    let (top, height) = thumb_span(at, THUMB);
+                    let (top, height) = thumb_span(at, [bars.top + THUMB, bars.bottom + THUMB]);
                     let width = at.viewport[0];
                     let right = (width + width.min(column)) / 2.0;
                     moved.snap([right - 2.0 * THUMB, top, THUMB, height]);
@@ -1081,8 +1249,14 @@ pub fn modal<S: 'static>(
 
 /// Whether a drawn element is at rest with about a line's height of it in view.
 pub(crate) fn in_view(e: &ElementInfo) -> bool {
+    in_view_between(e, [f32::MIN, f32::MAX])
+}
+
+/// [`in_view`], counting only what lies between the heights `top` and `bottom` of the window.
+pub(crate) fn in_view_between(e: &ElementInfo, [top, bottom]: [f32; 2]) -> bool {
     const LINE: f32 = 13.0;
-    let ([_, _, _, height], [_, _, wide, tall]) = (e.rect, e.visible);
+    let ([_, _, _, height], [_, y, wide, tall]) = (e.rect, e.visible);
+    let tall = (y + tall).min(bottom) - y.max(top);
     !(e.exiting || e.moving || e.scrolling) && wide > 0.0 && tall > 0.0 && tall >= height.min(LINE)
 }
 
@@ -1216,6 +1390,7 @@ pub fn composer_face(editor: El, room: f32, actions: Vec<El>, p: &Palette, blur:
         row().w_full().min_h(COMPOSER_HEIGHT),
         COMPOSER_RADIUS,
         p.canvas,
+        Color::TRANSPARENT,
         p,
         blur,
         Taps::Stop,
@@ -1302,7 +1477,7 @@ fn composer_text(editor: El, room: f32, p: &Palette) -> El {
         .scroll(ScrollSpec::default())
         .on_scroll_offset(move |at| {
             let left = at.viewport[0] + 1.0;
-            let (top, height) = thumb_span(at, INSET);
+            let (top, height) = thumb_span(at, [INSET, INSET]);
             let length = if height > 0.0 {
                 at.viewport[1] - 2.0 * INSET
             } else {
@@ -1373,6 +1548,49 @@ pub fn draft_chip<M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One layer looks like the two it stands for, over anything, and with glass off.
+    #[test]
+    fn a_washed_face_looks_like_the_wash_over_it() {
+        let over = |top: Color, under: [f32; 3]| -> [f32; 3] {
+            let top = top.premul_srgb(1.0);
+            std::array::from_fn(|at| top[at] + under[at] * (1.0 - top[3]))
+        };
+        for dark in [false, true] {
+            let p = Palette::new(dark);
+            let (rim, wash) = (p.glass_rim(), p.pill_tint);
+            let faces = [p.card_face, p.hover, p.pressed];
+            let faces = faces.into_iter().flat_map(|c| [c, p.glass_face(c)]);
+            for (face, under) in faces.flat_map(|c| [(c, [0.0; 3]), (c, [0.2, 0.6, 1.0])]) {
+                let one = over(washed(face, wash), under);
+                let pairs = [
+                    (one, over(wash, over(face, under))),
+                    (
+                        over(washed_rim(rim, wash), one),
+                        over(wash, over(rim, over(face, under))),
+                    ),
+                ];
+                for (one, two) in pairs {
+                    let mut apart = one.iter().zip(two).map(|(one, two)| (one - two).abs());
+                    assert!(apart.all(|apart| apart < 0.001), "{one:?} for {two:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bar_paper_is_measured_in_screen_pixels() {
+        let paper = Some(Color::srgb(0x00fa_fbfc));
+        let expected = BarPaper {
+            bar: 63,
+            height: 95,
+            color: 0xfffa_fbfc,
+        };
+        assert_eq!(bar_paper(24.0, paper, 2.625), expected);
+        for (bar, paper) in [(0.0, paper), (24.0, None)] {
+            assert_eq!(bar_paper(bar, paper, 2.625), BarPaper::default());
+        }
+    }
 
     /// One row at least, and never more than leave room for a one-line composer.
     #[test]
