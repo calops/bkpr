@@ -818,7 +818,7 @@ pub enum RequestFailure {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ManagedLaunchRejection {
-    /// The harness does not resolve on the owning host.
+    /// The harness does not resolve on the owning host, or has no managed integration.
     HarnessUnavailable,
     /// The workspace is gone, busy or at another revision.
     WorkspaceChanged,

@@ -127,8 +127,11 @@ impl Fixture {
         command
     }
     fn start_host(&self) -> Daemon {
+        self.start_host_command(self.host_command())
+    }
+    fn start_host_command(&self, mut command: Command) -> Daemon {
         let mut daemon = Daemon {
-            child: self.host_command().spawn().unwrap(),
+            child: command.spawn().unwrap(),
             socket: self.socket.clone(),
             host_socket: self.host_socket(),
         };
@@ -2402,6 +2405,130 @@ fn pane_process_cannot_obtain_user_channel_authority_by_registering() {
             channels, ..
         })) if channels.iter().any(|entry| entry.id == channel.id)
     ));
+    daemon.shutdown_host();
+}
+
+fn managed_launch(workspace_id: &str, expected_revision: u64) -> Operation {
+    Operation::ManagedWindowCreate {
+        workspace_id: workspace_id.into(),
+        expected_revision,
+        kind: bkpr_protocol::HarnessKind::Omp,
+        size: Size {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        },
+    }
+}
+
+#[test]
+#[ignore = "owned subprocess fixture; requires its private working-directory marker"]
+fn owned_managed_launch_fixture() {
+    let cwd = std::env::current_dir().unwrap();
+    assert_eq!(
+        fs::read(cwd.join("owned-managed-launch")).unwrap(),
+        b"private"
+    );
+    let socket = PathBuf::from(std::env::var_os("BKPR_SOCKET").unwrap());
+    let identity = control(&socket, Operation::SessionInfo);
+    let endpoint = bkpr_protocol::SessionEndpoint {
+        session: serde_json::from_value(identity["session"].clone()).unwrap(),
+        socket,
+    };
+    let (_lifetime, authority) = register_channel_client(&endpoint);
+    activate_channel_client(&endpoint, &authority);
+    let registry: RegistryResult =
+        serde_json::from_value(control(&endpoint.socket, Operation::Inspect)).unwrap();
+    let workspace = &registry.registry.workspaces[0];
+    for operation in [
+        Operation::ManagedHarnesses,
+        managed_launch(&workspace.id, workspace.revision),
+    ] {
+        for operation in [
+            operation.clone(),
+            as_channel_client(&authority, operation.clone()),
+        ] {
+            let response = request(&endpoint.socket, operation).unwrap();
+            assert!(!response.ok);
+            assert!(
+                response
+                    .error
+                    .unwrap()
+                    .contains("daemon-owned processes cannot act as the")
+            );
+        }
+    }
+    fs::write(cwd.join("managed-launch-denied"), b"denied").unwrap();
+    // Keep the workspace open for the positive check from outside the daemon.
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
+#[test]
+fn only_external_users_can_list_and_launch_managed_harnesses() {
+    let mut fixture = Fixture::new();
+    let bin = fixture._root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    // The host runs this private stand-in for bkpr, never an installed harness.
+    fixture.utility = fixture._root.path().join("fake-bkpr");
+    for path in [&fixture.utility, &bin.join("omp")] {
+        fs::write(path, "#!/bin/sh\nread -r _\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(fixture.cwd.join("owned-managed-launch"), b"private").unwrap();
+    let mut command = fixture.host_command();
+    command.env("PATH", &bin);
+    let mut daemon = fixture.start_host_command(command);
+    let mut spec = sleeping_spec(&fixture);
+    spec.argv = vec![
+        std::env::current_exe().unwrap().to_str().unwrap().into(),
+        "--exact".into(),
+        "owned_managed_launch_fixture".into(),
+        "--ignored".into(),
+    ];
+    let endpoint: bkpr_protocol::SessionEndpoint =
+        serde_json::from_value(daemon.host_send(Operation::SessionOpen {
+            name: bkpr_protocol::DEFAULT_SESSION_NAME.into(),
+            defaults: Some(Box::new(SpawnDefaults {
+                argv: vec!["/bin/sh".into()],
+                cwd: fixture.cwd.clone(),
+                home: fixture.home.clone(),
+                isolated_environment: true,
+                shell: None,
+            })),
+            initial: Some(spec),
+        }))
+        .unwrap();
+    wait_for(&fixture.cwd.join("managed-launch-denied"), b"denied");
+    assert_eq!(daemon.snapshot().panes.len(), 1, "a denied launch ran");
+
+    let (_lifetime, authority) = register_channel_client(&endpoint);
+    activate_channel_client(&endpoint, &authority);
+    for registered in [false, true] {
+        let send = |operation| {
+            control(
+                &endpoint.socket,
+                if registered {
+                    as_channel_client(&authority, operation)
+                } else {
+                    operation
+                },
+            )
+        };
+        assert_eq!(
+            send(Operation::ManagedHarnesses)["managed_harnesses"],
+            serde_json::json!(["omp"])
+        );
+        let workspace = daemon.snapshot().workspaces.remove(0);
+        let receipt = send(managed_launch(&workspace.id, workspace.revision));
+        assert!(
+            daemon
+                .snapshot()
+                .panes
+                .iter()
+                .any(|pane| receipt["pane_id"] == pane.id.as_str())
+        );
+    }
     daemon.shutdown_host();
 }
 
