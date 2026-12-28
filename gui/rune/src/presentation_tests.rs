@@ -585,6 +585,58 @@ fn click_from(stepper: &mut Stepper, key: &str, pressed: Option<Instant>) {
 }
 
 #[test]
+fn a_paused_pane_exposes_explicit_retry_after_a_session_list_refusal() {
+    let mut stepper = scene("home", PHONE, true, glass(true));
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.act(|model| {
+            model.open_manage();
+            let generation = model
+                .take_commands()
+                .into_iter()
+                .find_map(|command| match command {
+                    Command::ListSessions { generation, remote } if remote == demo::HOST => {
+                        Some(generation)
+                    }
+                    _ => None,
+                })
+                .expect("read sessions");
+            model.apply(Event::Sessions {
+                remote: demo::HOST.into(),
+                generation,
+                result: Err(Fault {
+                    message: "Session registry unavailable".into(),
+                    kind: crate::model::FaultKind::SessionList,
+                }),
+            });
+            assert!(model.back());
+        });
+        setup("pane")(s);
+    });
+    stepper.step_by(0.5).expect("pane");
+    assert_eq!(stepper.state().model.page, Page::Pane);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.act(|model| model.set_foreground(false));
+        s.act(|model| model.set_foreground(true));
+    });
+    stepper.step_by(0.5).expect("Manage after resume");
+    assert_eq!(stepper.state().model.page, Page::Manage);
+    assert!(stepper.state().model.remote_offline(demo::HOST));
+    let retry = format!("retry-{}", demo::HOST);
+    assert!(!keyed(&elements(&stepper), &retry).disabled);
+    tap(&mut stepper, &retry);
+    stepper.step_by(0.5).expect("retry");
+    assert!(
+        stepper
+            .state()
+            .model
+            .remote(demo::HOST)
+            .unwrap()
+            .connected()
+    );
+    assert_eq!(stepper.state().model.page, Page::Manage);
+}
+
+#[test]
 fn navigation_grows_a_page_in_and_recedes_it_on_back() {
     let mut stepper = stepper(PHONE, true);
     tap(&mut stepper, "manage-sessions");
