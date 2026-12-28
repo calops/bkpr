@@ -20,12 +20,12 @@ use bkpr_foreground_transport::{
     ClipboardDecision, ClipboardPending, ClipboardResponse, ClipboardSender, ConsentAccess,
     CreationOutcome, DownloadedAttachment, Endpoint, HostProfile, MAX_ATTACHMENT_BYTES,
     PaneInputOutcome, PaneInputSender, PaneScene, PostOutcome, RoleApproval, RoleDecision,
-    SessionRefused, Size, SshPasswordAvailable, UsageView, UserIdentity, clipboard_channel,
-    create_shell, discover_host_key, download_attachment_with_progress, enroll_ssh_key,
-    find_workspace_channel, list_existing_panes, list_existing_sessions, list_workspace_channels,
-    new_post_key, pane_input_channel, post_channel, read_attachment, read_attachment_preview,
-    read_channel_history, read_channel_member_names, upload_channel_file, watch_channel,
-    watch_existing_with_input, watch_role_approvals, watch_usage,
+    SessionListFailed, SessionRefused, Size, SshPasswordAvailable, UsageView, UserIdentity,
+    clipboard_channel, create_shell, discover_host_key, download_attachment_with_progress,
+    enroll_ssh_key, find_workspace_channel, list_existing_panes, list_existing_sessions,
+    list_workspace_channels, new_post_key, pane_input_channel, post_channel, read_attachment,
+    read_attachment_preview, read_channel_history, read_channel_member_names, upload_channel_file,
+    watch_channel, watch_existing_with_input, watch_role_approvals, watch_usage,
 };
 use bkpr_mobile_core::chat_draft::PostRequest;
 use bkpr_mobile_core::chat_images::{
@@ -209,6 +209,8 @@ fn fault(error: &anyhow::Error) -> Fault {
         FaultKind::Refused
     } else if error.chain().any(|cause| cause.is::<AuthorityChanged>()) {
         FaultKind::Authority
+    } else if error.is::<SessionListFailed>() {
+        FaultKind::SessionList
     } else if error
         .chain()
         .any(|cause| cause.is::<SshPasswordAvailable>())

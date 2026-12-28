@@ -81,6 +81,8 @@ pub enum FaultKind {
     Other,
     /// The helper refused the session; the remote stays connected.
     Refused,
+    /// `bkpr list` completed unsuccessfully; do not reconnect automatically.
+    SessionList,
     /// Authority changed; the remote is retired and must be reviewed.
     Authority,
     /// The server offers SSH password authentication for this account.
@@ -805,8 +807,12 @@ pub struct Remote {
     pub picks: Vec<String>,
     /// Connection state.
     pub conn: Conn,
-    /// Listed sessions, kept while refreshing.
+    /// Last successfully listed sessions, kept while refreshing.
     pub sessions: Option<Vec<SessionEntry>>,
+    /// A completed refresh failure. The endpoint stays available for already selected sessions.
+    pub(crate) session_refresh_error: Option<String>,
+    /// A list refresh is outstanding for this remote's current generation.
+    pub(crate) refreshing_sessions: bool,
     /// Home card summaries by session ID.
     pub summaries: BTreeMap<String, Summary>,
     /// Shown sessions whose summary is read again.
@@ -843,6 +849,8 @@ impl Remote {
             picks,
             conn: Conn::Off,
             sessions: None,
+            session_refresh_error: None,
+            refreshing_sessions: false,
             summaries: BTreeMap::new(),
             stale: BTreeSet::new(),
             password_visit: false,
@@ -857,9 +865,16 @@ impl Remote {
         &self.host.id
     }
 
-    /// Whether this remote's sessions are listed.
+    /// Whether an authenticated endpoint is available for requests.
     pub fn connected(&self) -> bool {
         self.conn == Conn::Connected
+    }
+
+    /// Replace the known session list with a verified successful result.
+    pub(crate) fn replace_sessions(&mut self, sessions: Vec<SessionEntry>) {
+        self.sessions = Some(sessions);
+        self.session_refresh_error = None;
+        self.refreshing_sessions = false;
     }
 
     /// Whether the server refused the device key and offers a password instead.
@@ -1488,8 +1503,6 @@ pub struct Model {
     pub confirm_delete: Option<String>,
     /// Manage page receipt or error. Why a remote is not connected is on its card instead.
     pub message: Option<(String, bool)>,
-    /// Manage refresh status.
-    pub manage_status: Option<String>,
     /// The presented page.
     pub page: Page,
     /// The open modal.
@@ -1544,7 +1557,6 @@ pub struct Model {
     last_watch: Option<(u64, PaneIdentity)>,
     /// The panes that refused input since the user last checked their line.
     unchecked: Vec<PaneIdentity>,
-    refreshing: BTreeMap<String, u64>,
     summary_in_flight: Option<(String, String, u64)>,
     generation: u64,
     out: Vec<Command>,
@@ -1570,7 +1582,6 @@ impl Model {
             can_save: false,
             confirm_delete: None,
             message: None,
-            manage_status: None,
             page: Page::Home,
             modal: None,
             editor: Editor::default(),
@@ -1599,7 +1610,6 @@ impl Model {
             submit_receipts: Vec::new(),
             last_watch: None,
             unchecked: Vec::new(),
-            refreshing: BTreeMap::new(),
             summary_in_flight: None,
             generation: 0,
             out: Vec::new(),
@@ -1719,7 +1729,7 @@ impl Model {
 
     // ---- navigation -----------------------------------------------------------------------
 
-    /// Open Manage sessions and refresh every connected remote's sessions.
+    /// Open Manage sessions and refresh connected remotes not waiting for an explicit retry.
     pub fn open_manage(&mut self) {
         if self.page != Page::Home {
             return;
@@ -1730,19 +1740,11 @@ impl Model {
         let connected: Vec<String> = self
             .remotes
             .iter()
-            .filter(|remote| remote.connected())
+            .filter(|remote| remote.connected() && remote.session_refresh_error.is_none())
             .map(|remote| remote.id().to_owned())
             .collect();
-        if !connected.is_empty() {
-            self.manage_status = Some("Refreshing sessions…".into());
-        }
         for remote in connected {
-            let generation = self.next();
-            if let Some(entry) = self.remote_mut(&remote) {
-                entry.generation = generation;
-            }
-            self.refreshing.insert(remote.clone(), generation);
-            self.send(Command::ListSessions { remote, generation });
+            self.refresh_sessions(&remote);
         }
         let mut waiting = self.remotes.iter().filter(|remote| remote.wants_password());
         if let (Some(remote), None) = (waiting.next(), waiting.next()) {
@@ -1814,10 +1816,6 @@ impl Model {
             Page::Home => {}
             Page::Settings => self.push.close(),
             Page::Manage => {
-                if !self.refreshing.is_empty() {
-                    self.manage_status = Some("Showing cached sessions".into());
-                }
-                self.refreshing.clear();
                 self.confirm_delete = None;
                 self.confirm_forget = false;
             }
@@ -1870,6 +1868,8 @@ impl Model {
             {
                 remote.conn = old.conn.clone();
                 remote.sessions = old.sessions.clone();
+                remote.session_refresh_error = old.session_refresh_error.clone();
+                remote.refreshing_sessions = old.refreshing_sessions;
                 remote.summaries = old.summaries.clone();
                 remote.password_visit = old.password_visit;
                 remote.password_attempt = old.password_attempt;
@@ -1931,7 +1931,10 @@ impl Model {
         if let Some(remote) = self.remote_mut(id) {
             remote.conn = Conn::Off;
             remote.sessions = None;
+            remote.session_refresh_error = None;
+            remote.refreshing_sessions = false;
             remote.summaries.clear();
+            remote.stale.clear();
             remote.generation = 0;
         }
         if (self.deciding.as_ref()).is_some_and(|deciding| deciding.remote == id) {
@@ -2033,21 +2036,40 @@ impl Model {
         }
     }
 
-    /// Retry a failed remote.
+    /// Retry discovery, or refresh the sessions again without replacing a valid endpoint.
     pub fn retry(&mut self, id: &str) {
-        let Some(credential) = self.credential() else {
+        if !self.foreground {
             return;
-        };
+        }
         let Some(remote) = self.remote(id) else {
             return;
         };
-        if matches!(remote.conn, Conn::Failed(_)) {
+        if remote.connected() && remote.session_refresh_error.is_some() {
+            self.refresh_sessions(id);
+        } else if matches!(remote.conn, Conn::Failed(_)) {
+            let Some(credential) = self.credential() else {
+                return;
+            };
             if remote.host.verified() {
                 self.connect(id, credential, None, false);
             } else {
                 self.toggle_connection(id, true);
             }
         }
+    }
+
+    fn refresh_sessions(&mut self, id: &str) {
+        let generation = self.next();
+        let remote = self.remote_mut(id).expect("listed remote");
+        if remote.refreshing_sessions {
+            return;
+        }
+        remote.generation = generation;
+        remote.refreshing_sessions = true;
+        self.send(Command::ListSessions {
+            remote: id.to_owned(),
+            generation,
+        });
     }
 
     /// Answer the fingerprint verification.
@@ -2131,6 +2153,12 @@ impl Model {
         let Some(remote) = self.remote_mut(id) else {
             return;
         };
+        if !remote.connected()
+            || remote.refreshing_sessions
+            || remote.session_refresh_error.is_some()
+        {
+            return;
+        }
         match (remote.host.saved.clone(), credential) {
             (Some(saved), Some(credential)) => {
                 let generation = self.next();
@@ -3095,11 +3123,23 @@ impl Model {
                 visit.retire_usage();
             }
             for remote in &mut self.remotes {
-                if remote.conn != Conn::Off {
-                    remote.conn = Conn::Off;
-                    remote.generation = 0;
-                    remote.summaries.clear();
+                if remote.conn == Conn::Off {
+                    continue;
                 }
+                remote.generation = 0;
+                remote.refreshing_sessions = false;
+                remote.summaries.clear();
+                if matches!(&remote.conn, Conn::Failed(fault) if fault.kind == FaultKind::SessionList)
+                {
+                    continue;
+                }
+                remote.conn = match remote.session_refresh_error.take() {
+                    Some(message) => Conn::Failed(Fault {
+                        message,
+                        kind: FaultKind::SessionList,
+                    }),
+                    None => Conn::Off,
+                };
             }
             self.send(Command::StopAll);
             return;
@@ -3109,6 +3149,17 @@ impl Model {
             Page::Pane => self.pane.as_ref().is_some_and(|pane| pane.resumes),
             _ => false,
         };
+        let unavailable = self
+            .remotes
+            .iter()
+            .find(|remote| {
+                matches!(&remote.conn, Conn::Failed(fault) if fault.kind == FaultKind::SessionList)
+                    && self.presents(remote.id())
+            })
+            .map(|remote| remote.id().to_owned());
+        if let Some(id) = unavailable {
+            self.show_failure(&id);
+        }
         self.reconcile();
         self.push_changed();
     }
@@ -3188,6 +3239,21 @@ impl Model {
                         let paired = self.push_targets();
                         self.push_identity_changed(paired.unwrap_or_default());
                         self.key = Load::Ready(None);
+                        let remotes = self
+                            .remotes
+                            .iter()
+                            .map(|remote| remote.id().to_owned())
+                            .collect::<Vec<_>>();
+                        for id in remotes {
+                            self.disconnect(&id);
+                            let remote = self.remote_mut(&id).expect("listed remote");
+                            remote.enabled = false;
+                            remote.picks.clear();
+                        }
+                        self.visits.clear();
+                        self.unchecked.clear();
+                        self.summary_in_flight = None;
+                        self.reconcile_approvals();
                         self.message = Some((KEY_NEEDED.into(), false));
                     }
                     Err(error) => self.message = Some((error, true)),
@@ -3266,7 +3332,7 @@ impl Model {
                     Discovery::Retrying(message) => entry.conn = Conn::Retrying(message),
                     Discovery::Connected(sessions) => {
                         entry.conn = Conn::Connected;
-                        entry.sessions = Some(sessions);
+                        entry.replace_sessions(sessions);
                         self.reconcile_chat_sessions(&remote);
                         self.return_to_page(&remote);
                         self.reconcile_approvals();
@@ -3289,37 +3355,29 @@ impl Model {
                 generation,
                 result,
             } => {
-                let awaited = self.refreshing.get(&remote) == Some(&generation);
-                if awaited {
-                    self.refreshing.remove(&remote);
-                }
-                let (mut failed, mut listed) = (None, false);
-                if let Some(entry) = self
+                let shown = self.page == Page::Manage;
+                let Some(entry) = self
                     .remote_mut(&remote)
-                    .filter(|entry| entry.generation == generation)
-                {
-                    match result {
-                        Ok(sessions) => {
-                            entry.sessions = Some(sessions);
-                            listed = true;
-                        }
-                        Err(fault) if awaited && fault.kind != FaultKind::Offline => {
-                            failed = Some(fault);
-                        }
-                        Err(_) => {}
+                    .filter(|entry| entry.generation == generation && entry.refreshing_sessions)
+                else {
+                    return;
+                };
+                entry.refreshing_sessions = false;
+                match result {
+                    Ok(sessions) => {
+                        entry.replace_sessions(sessions);
+                        self.reconcile_chat_sessions(&remote);
+                        self.update_approvals(Some(&remote));
                     }
+                    Err(fault) if fault.kind == FaultKind::SessionList => {
+                        entry.session_refresh_error = Some(fault.message);
+                    }
+                    Err(fault) if shown && fault.kind != FaultKind::Offline => {
+                        let message = format!("Could not refresh sessions: {}", fault.message);
+                        self.host_failed(&remote, message, fault.kind == FaultKind::Authority);
+                    }
+                    Err(_) => {}
                 }
-                if let Some(fault) = failed {
-                    let message = format!("Could not refresh sessions: {}", fault.message);
-                    self.host_failed(&remote, message, fault.kind == FaultKind::Authority);
-                }
-                self.reconcile_chat_sessions(&remote);
-                if self.refreshing.is_empty()
-                    && self.manage_status.as_deref() == Some("Refreshing sessions…")
-                {
-                    self.manage_status = None;
-                }
-                self.update_approvals(listed.then_some(remote.as_str()));
             }
             Event::Summary {
                 remote,
@@ -4613,6 +4671,173 @@ mod tests {
             );
             assert_eq!(connects, reconnects);
         }
+    }
+
+    fn list_refusal() -> Fault {
+        Fault {
+            message: "Bkpr session catalog exited with status 7:\nSession registry unavailable"
+                .into(),
+            kind: FaultKind::SessionList,
+        }
+    }
+
+    #[test]
+    fn completed_discovery_failure_requires_explicit_retry_even_after_resume() {
+        let mut model = ready();
+        model.open_manage();
+        model.toggle_connection("cli", true);
+        let (generation, _) = connecting(&mut model);
+        let refused = list_refusal();
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation,
+            status: Discovery::Failed(refused.clone()),
+        });
+
+        model.set_foreground(false);
+        model.set_foreground(true);
+        assert_eq!(failure(&model, "cli"), refused.message);
+        assert!(model.remote("cli").unwrap().sessions.is_none());
+        assert!(!model.take_commands().iter().any(|command| {
+            matches!(
+                command,
+                Command::Connect { .. } | Command::ListSessions { .. }
+            )
+        }));
+
+        model.retry("cli");
+        let (retried, _) = connecting(&mut model);
+        assert_ne!(generation, retried);
+        model.apply(Event::Discovery {
+            remote: "cli".into(),
+            generation: retried,
+            status: Discovery::Connected(vec![session("recovered")]),
+        });
+        let remote = model.remote("cli").unwrap();
+        assert!(remote.connected());
+        assert_eq!(
+            remote.sessions.as_deref(),
+            Some(&[session("recovered")][..])
+        );
+    }
+
+    #[test]
+    fn completed_refresh_failure_keeps_list_and_selection_until_a_successful_retry() {
+        let mut model = ready();
+        connected(&mut model);
+        model.toggle_session("cli", "s1", true);
+        model.open_manage();
+        let generation = model.remote("cli").unwrap().generation;
+        model.take_commands();
+        model.go_home();
+        model.apply(Event::Sessions {
+            remote: "cli".into(),
+            generation,
+            result: Err(list_refusal()),
+        });
+        model.open_manage();
+        let remote = model.remote("cli").unwrap();
+        assert!(remote.connected());
+        assert_eq!(
+            remote.sessions.as_deref(),
+            Some(&[session("s1"), session("s2")][..])
+        );
+        assert_eq!(
+            remote.session_refresh_error.as_deref(),
+            Some(list_refusal().message.as_str())
+        );
+        model.toggle_session("cli", "s2", true);
+        assert_eq!(model.remote("cli").unwrap().picks, ["s1"]);
+        assert!(!model.take_commands().iter().any(|command| {
+            matches!(
+                command,
+                Command::Connect { .. } | Command::Disconnect(_) | Command::ListSessions { .. }
+            )
+        }));
+
+        model.retry("cli");
+        model.go_home();
+        model.open_manage();
+        model.retry("cli");
+        let refreshes: Vec<_> = model
+            .take_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                Command::ListSessions { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .collect();
+        let [retried] = refreshes[..] else {
+            panic!("expected exactly one refresh, got {refreshes:?}");
+        };
+        model.apply(Event::Sessions {
+            remote: "cli".into(),
+            generation,
+            result: Ok(vec![session("superseded")]),
+        });
+        assert!(model.remote("cli").unwrap().refreshing_sessions);
+        assert!(model.remote("cli").unwrap().session_refresh_error.is_some());
+        model.apply(Event::Sessions {
+            remote: "cli".into(),
+            generation: retried,
+            result: Ok(vec![session("s1"), session("new")]),
+        });
+        let remote = model.remote("cli").unwrap();
+        assert!(remote.session_refresh_error.is_none());
+        assert_eq!(
+            remote.sessions.as_deref(),
+            Some(&[session("s1"), session("new")][..])
+        );
+        assert_eq!(remote.picks, ["s1"]);
+    }
+
+    #[test]
+    fn a_refused_refresh_keeps_the_exact_selection_until_the_device_key_is_forgotten() {
+        let mut model = ready();
+        connected(&mut model);
+        model.toggle_session("cli", "s1", true);
+        model.open_manage();
+        model.apply(Event::Sessions {
+            remote: "cli".into(),
+            generation: model.remote("cli").unwrap().generation,
+            result: Err(list_refusal()),
+        });
+
+        model.go_home();
+        model.take_commands();
+        model.open_session("cli", "s1", None);
+        assert!(model.take_commands().iter().any(|command| {
+            matches!(command, Command::OpenSession { remote, session: selected, .. }
+                if remote == "cli" && *selected == session("s1"))
+        }));
+
+        model.set_foreground(false);
+        model.set_foreground(true);
+        assert_eq!(model.page, Page::Manage);
+        assert_eq!(failure(&model, "cli"), list_refusal().message);
+        assert!(
+            !model
+                .take_commands()
+                .iter()
+                .any(|command| matches!(command, Command::Connect { .. }))
+        );
+
+        model.toggle_forget(true);
+        model.forget_key();
+        assert!(
+            model
+                .take_commands()
+                .iter()
+                .any(|command| matches!(command, Command::ForgetKey))
+        );
+        model.apply(Event::KeyForgotten(Ok(())));
+        model.apply(Event::Hosts {
+            hosts: Ok(vec![fixed()]),
+            writable: false,
+        });
+        let remote = model.remote("cli").unwrap();
+        assert_eq!(remote.conn, Conn::Off);
+        assert!(remote.sessions.is_none() && remote.picks.is_empty());
     }
 
     #[test]

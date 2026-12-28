@@ -66,8 +66,8 @@ pub use bkpr_protocol::{
     PushEndpointPolicy, PushJobDiagnostic, PushRevision, PushSubscription, SessionInfo, Size,
 };
 pub use catalog::{
-    CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, WorkspaceEntry,
-    create_shell, list_existing_panes, list_existing_sessions,
+    CreationOutcome, PaneCatalog, PaneEntry, PaneRepository, SessionEntry, SessionListFailed,
+    WorkspaceEntry, create_shell, list_existing_panes, list_existing_sessions,
 };
 pub use chat::{
     AttachmentBytes, AttachmentPreview, AuthorIdentity, ChannelAttachmentSpan, ChannelEntry,

@@ -340,7 +340,7 @@ impl Model {
         if adopted {
             remote.adopt(generation);
         }
-        remote.sessions = Some(sessions);
+        remote.replace_sessions(sessions);
         if adopted {
             self.end_connection(&host);
             self.send(Command::Adopt {
@@ -475,6 +475,48 @@ mod tests {
                 .iter()
                 .any(|command| matches!(command, Command::Disconnect(id) if id == demo::HOST))
         );
+    }
+
+    #[test]
+    fn an_alert_catalog_supersedes_a_pending_manage_refresh() {
+        let (mut model, visit) = alert("workspace-rune");
+        model.open_alert(visit);
+        model.remote_mut(demo::HOST).unwrap().enabled = true;
+        model.go_home();
+        model.open_manage();
+        let generation = model
+            .take_commands()
+            .into_iter()
+            .find_map(|command| match command {
+                Command::ListSessions { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .expect("Manage refresh");
+        let (_, new_visit) = alert("workspace-rune");
+        model.open_alert(new_visit);
+        assert!(
+            !model
+                .take_commands()
+                .iter()
+                .any(|command| matches!(command, Command::Adopt { .. }))
+        );
+        model.apply(Event::Sessions {
+            remote: demo::HOST.into(),
+            generation,
+            result: Err(Fault {
+                message: "old refusal".into(),
+                kind: FaultKind::SessionList,
+            }),
+        });
+        let remote = model.remote(demo::HOST).unwrap();
+        assert!(remote.session_refresh_error.is_none());
+        assert!(!remote.refreshing_sessions);
+
+        model.go_home();
+        model.open_manage();
+        assert!(model.take_commands().iter().any(|command| {
+            matches!(command, Command::ListSessions { generation: new, .. } if *new != generation)
+        }));
     }
 
     #[test]
