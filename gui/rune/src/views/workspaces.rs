@@ -7,8 +7,8 @@ use crate::icons;
 use crate::model::{Creation, Visit};
 use crate::theme::{self, Palette};
 use crate::ui::{
-    action_surface, announced, body, card_reveal, divider, glass_button, mono, page_header, panel,
-    pill, sans,
+    action_surface, announced, body, card_reveal, disabled_button, divider, glass_button, mono,
+    page_header, panel, pill, sans,
 };
 use bkpr_foreground_transport::{PaneEntry, WorkspaceEntry};
 use rune::{Color, El, Icon, col, icon, row, text};
@@ -83,7 +83,7 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
             s.closes(BackLayer::Page),
         ));
     let create = visit.catalog.is_some().then(|| {
-        glass_button(
+        let button = glass_button(
             "new-workspace",
             &icons::ADD,
             Some("New workspace"),
@@ -93,10 +93,12 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
                 s.workspace_name.clear();
                 s.act(|model| model.open_new_workspace());
             },
-        )
-        .focusable(ready)
-        .disabled(!ready)
-        .opacity(if ready { 1.0 } else { 0.6 })
+        );
+        if ready {
+            button
+        } else {
+            disabled_button(button).opacity(0.6)
+        }
     });
     let status = match &visit.creation {
         Creation::Creating => Some("Creating…"),

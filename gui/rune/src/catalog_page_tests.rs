@@ -179,9 +179,27 @@ fn workspaces_keep_quota_and_expanded_rows_through_refresh_and_back() {
     assert!(keyed(&shown, pane).disabled && keyed(&shown, chat).disabled);
     assert!(keyed(&shown, "new-workspace").disabled);
     assert!(!keyed(&shown, "expand-workspace-rune").disabled);
-    tap(&mut stepper, pane);
-    stepper.step_frame().expect("offline tap");
-    assert_eq!(stepper.state().model.page, Page::Workspaces);
+    let chat_path = format!("{}/", keyed(&shown, chat).path);
+    let caption = shown
+        .iter()
+        .find(|item| item.path.starts_with(&chat_path) && item.text.as_deref() == Some("Open chat"))
+        .expect("chat caption");
+    assert_eq!(
+        caption.text_color,
+        Some(crate::theme::Palette::with(true, glass(true)).muted)
+    );
+    for key in [pane, chat, "new-workspace"] {
+        tap(&mut stepper, key);
+        stepper.step_frames(25).expect("offline tap");
+        let model = &stepper.state().model;
+        assert_eq!(model.page, Page::Workspaces);
+        assert!(model.modal.is_none());
+        assert!(
+            model.visit().unwrap().expanded.contains("workspace-rune"),
+            "tapping unavailable {key} collapsed the card"
+        );
+        assert_eq!(bounds(&stepper, anchors), baseline);
+    }
     capture(&mut stepper, "workspaces-offline");
 
     stepper.update(|s: &mut AppState, _: &mut Tx| s.act(|m| m.set_foreground(true)));
