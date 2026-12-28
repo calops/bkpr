@@ -42,6 +42,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[path = "alert_frame_tests.rs"]
+mod alert_frame_tests;
 #[path = "catalog_page_tests.rs"]
 mod catalog_page_tests;
 #[path = "chat_page_tests.rs"]
@@ -100,9 +102,15 @@ impl DerefMut for Stepper {
 }
 
 fn stepper(size: (f32, f32), dark: bool) -> Stepper {
+    let mut stepper = stepper_for(app::demo_app(), size, dark);
+    stepper.step_frames(5).expect("first frames");
+    stepper
+}
+
+fn stepper_for(app: rune::App<AppState>, size: (f32, f32), dark: bool) -> Stepper {
     let drew = Rc::new(Cell::new(false));
     let drawn = drew.clone();
-    let app = app::demo_app()
+    let app = app
         .on_frame_encoded(move |frame| {
             if frame.outcome() == FrameOutcome::Drawn {
                 drawn.set(true);
@@ -115,9 +123,7 @@ fn stepper(size: (f32, f32), dark: bool) -> Stepper {
             ..HeadlessStepperConfig::default()
         })
         .expect("headless stepper");
-    let mut stepper = Stepper { app, drew };
-    stepper.step_frames(5).expect("first frames");
-    stepper
+    Stepper { app, drew }
 }
 
 fn setup(name: &str) -> fn(&mut AppState) {
@@ -2350,7 +2356,7 @@ enum Change {
 type Setup = fn(&mut AppState);
 type Arrivals = &'static [Setup];
 /// The exact commands, or `None` where only the effect on screen is checked.
-type Commands = Option<&'static [&'static str]>;
+type Commands<'a> = Option<&'a [&'a str]>;
 
 /// Record commands instead of answering them.
 fn record(stepper: &mut Stepper) {
@@ -2705,7 +2711,8 @@ fn saved_profile() -> SavedProfile {
 /// The same controls still do exactly their own work on what they show.
 #[test]
 fn a_fresh_press_sends_exactly_its_own_answer() {
-    let cases: &[(&str, Setup, &str, Commands)] = &[
+    let stop_pairing = Command::StopPush.summary();
+    let cases: &[(&str, Setup, &str, Commands<'_>)] = &[
         (
             "pane",
             |s| role(s, "one", 1),
@@ -2751,7 +2758,7 @@ fn a_fresh_press_sends_exactly_its_own_answer() {
             saved_replacement,
             "replace-profile",
             Some(&[
-                "stop notification job",
+                stop_pairing.as_str(),
                 "disconnect demo",
                 "stop approvals of SESSION",
                 "store replace remote SAVED with new.example.org:2222",

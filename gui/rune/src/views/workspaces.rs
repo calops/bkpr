@@ -10,7 +10,7 @@ use crate::ui::{
     panel, pill, sans,
 };
 use bkpr_foreground_transport::{PaneEntry, WorkspaceEntry};
-use rune::{Color, El, Icon, col, icon, row, text};
+use rune::{Color, El, Icon, Tx, col, icon, row, text};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// The workspace overview of the current visit.
@@ -150,6 +150,15 @@ fn status_tint(status: &str, p: &Palette) -> Color {
     }
 }
 
+fn heading_key(workspace: &str) -> String {
+    format!("expand-{workspace}")
+}
+
+/// Position the verified alert workspace, even if its card is taller than the viewport.
+pub(crate) fn reveal_alert(workspace: &str, tx: &mut Tx) {
+    tx.scroll_center_in_instant("workspaces", heading_key(workspace));
+}
+
 fn workspace_card(
     visit: &Visit,
     workspace: &WorkspaceEntry,
@@ -242,7 +251,7 @@ fn workspace_card(
                         .child(heading)
                         .child(meta),
                 ),
-            &format!("expand-{id}"),
+            &heading_key(&id),
             &format!(
                 "{} {}",
                 if expanded { "Collapse" } else { "Expand" },

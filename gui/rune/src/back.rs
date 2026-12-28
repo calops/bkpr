@@ -16,6 +16,8 @@ use std::time::Instant;
 /// A surface Back can close, topmost first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackLayer {
+    /// The exact notification activation being resolved.
+    Alert,
     /// The consent dialog.
     Consent,
     /// The chat's full-screen image.
@@ -45,6 +47,7 @@ struct BackTarget {
 
 #[derive(Clone)]
 enum Subject {
+    Alert(Occurrence),
     Prompt(PromptId),
     Image(Place, Key),
     Widget(Place, u64),
@@ -138,7 +141,9 @@ impl AppState {
         let model = &self.model;
         let chat = model.chat.as_ref().filter(|_| model.page == Page::Chat);
         let creation = matches!(model.modal, Some(Modal::NewWorkspace { .. }));
-        if model.prompting() {
+        if model.alert_opening().is_some() {
+            Some(BackLayer::Alert)
+        } else if model.prompting() {
             Some(BackLayer::Consent)
         } else if chat.is_some_and(|chat| chat.viewer.is_some()) {
             Some(BackLayer::Viewer)
@@ -180,9 +185,11 @@ impl AppState {
             BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => {
                 !self.model.creating() && !self.model.saving_profile()
             }
-            BackLayer::Viewer | BackLayer::Widget | BackLayer::Usage | BackLayer::ChannelMenu => {
-                true
-            }
+            BackLayer::Alert
+            | BackLayer::Viewer
+            | BackLayer::Widget
+            | BackLayer::Usage
+            | BackLayer::ChannelMenu => true,
         }
     }
 
@@ -190,6 +197,7 @@ impl AppState {
         let model = &self.model;
         let layer = self.back_layer()?;
         let subject = match layer {
+            BackLayer::Alert => Subject::Alert(model.alert_opening()?),
             BackLayer::Consent => Subject::Prompt(model.prompt_id()?),
             BackLayer::Viewer => {
                 let viewer = model.chat.as_ref()?.viewer.as_ref()?;
@@ -218,6 +226,7 @@ impl AppState {
         self.back_layer() == Some(target.layer)
             && self.dismissible(target.layer) == target.dismissible
             && match &target.subject {
+                Subject::Alert(id) => model.alert_opening() == Some(*id),
                 Subject::Prompt(prompt) => model.shows_prompt(prompt),
                 Subject::Image(place, key) => {
                     self.place() == *place
@@ -260,9 +269,10 @@ impl AppState {
                 model.open_usage(None);
             }),
             BackLayer::ChannelMenu => self.show_channels(false),
-            BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => self.act(|model| {
-                model.back();
-            }),
+            BackLayer::Alert | BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => self
+                .act(|model| {
+                    model.back();
+                }),
         }
         true
     }
@@ -457,11 +467,15 @@ fn on_back_gesture(state: &mut AppState, event: BackGestureEvent, tx: &mut Tx) -
         .flatten();
     let used = state.back_gesture(event);
     let moves = match event {
-        BackGestureEvent::Committed => closing.is_some_and(|target| !state.presents(&target)),
+        BackGestureEvent::Committed => closing
+            .as_ref()
+            .is_some_and(|target| !state.presents(target)),
         BackGestureEvent::Cancelled => matches!(state.gesture.phase, Phase::Returning { .. }),
         _ => false,
     };
-    if moves {
+    if moves && closing.is_some_and(|target| target.layer == BackLayer::Alert) {
+        tx.instant();
+    } else if moves {
         // Rune does not count the gesture as input, and drops what closes without a cause at once.
         tx.animated();
     }
@@ -627,6 +641,25 @@ mod tests {
         );
         assert!(commit(&mut state));
         assert!(!state.model.prompting());
+    }
+
+    #[test]
+    fn back_held_on_an_old_alert_cannot_cancel_its_replacement() {
+        let mut state = scene("home");
+        let start = |state: &mut AppState| {
+            state.act(|model| {
+                crate::notifications::tests::verifying(model);
+            });
+            state.model.alert_opening().expect("activation")
+        };
+        let old = start(&mut state);
+        hold(&mut state, BackSwipeEdge::Left, 0.5);
+        let current = start(&mut state);
+        assert_ne!(old, current);
+        assert!(commit(&mut state));
+        assert_eq!(state.model.alert_opening(), Some(current));
+        assert!(commit(&mut state));
+        assert!(state.model.alert_opening().is_none());
     }
 
     #[test]

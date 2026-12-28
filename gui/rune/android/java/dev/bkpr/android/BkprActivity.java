@@ -31,8 +31,21 @@ public final class BkprActivity extends RuneActivity {
         bridge = new ActivityBridge(this);
         System.loadLibrary(nativeLibraryName());
         attach(bridge, hasHardwareKeyboard(getResources().getConfiguration()));
+        openNotification(launch);
         return true;
     }
+
+    @Override protected void onNewIntent(Intent intent) {
+        if (bridge != null) openNotification(intent);
+        super.onNewIntent(intent);
+    }
+
+    private static void openNotification(Intent intent) {
+        String destination = PushBridge.takeTap(intent.getData());
+        if (destination != null) notificationTapped(destination);
+    }
+
+    private static native void notificationTapped(String destination);
 
     /** Hand this Activity's services to the app, including one that outlived its last Activity. */
     private static native void attach(ActivityBridge bridge, boolean hardwareKeyboard);

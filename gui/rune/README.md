@@ -23,7 +23,7 @@ Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18
 
 Sessions and Workspaces keep the last successful lists in place while they refresh. During a reconnect, the header marks the retained lists as offline, even while you scroll. You can still browse them, but opening panes or chats and creating workspaces or shells need a verified connection.
 
-Notifications, clipboard consent and downloads use the shared Android host code (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications.
+Notifications, clipboard consent and downloads use the shared Android host code (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications. Tapped alerts show a centered progress indicator until the destination is ready. They open directly on the workspace or message, and Back follows that destination's normal hierarchy.
 
 ### Differences from the Slint app
 

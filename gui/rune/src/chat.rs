@@ -942,7 +942,7 @@ impl Chat {
     /// Save an unfinished word in the draft it was typed into, and end what the input method had
     /// marked there. Call it while that draft is still selected and holds its uploads. Returns
     /// whether the draft has all that was written.
-    fn finish_word(&mut self) -> bool {
+    pub(crate) fn finish_word(&mut self) -> bool {
         let Some(editor) = &mut self.editor else {
             return true;
         };
