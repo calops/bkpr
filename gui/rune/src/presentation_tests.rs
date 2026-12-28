@@ -2356,7 +2356,7 @@ enum Change {
 type Setup = fn(&mut AppState);
 type Arrivals = &'static [Setup];
 /// The exact commands, or `None` where only the effect on screen is checked.
-type Commands = Option<&'static [&'static str]>;
+type Commands<'a> = Option<&'a [&'a str]>;
 
 /// Record commands instead of answering them.
 fn record(stepper: &mut Stepper) {
@@ -2711,7 +2711,8 @@ fn saved_profile() -> SavedProfile {
 /// The same controls still do exactly their own work on what they show.
 #[test]
 fn a_fresh_press_sends_exactly_its_own_answer() {
-    let cases: &[(&str, Setup, &str, Commands)] = &[
+    let stop_pairing = Command::StopPush.summary();
+    let cases: &[(&str, Setup, &str, Commands<'_>)] = &[
         (
             "pane",
             |s| role(s, "one", 1),
@@ -2757,7 +2758,7 @@ fn a_fresh_press_sends_exactly_its_own_answer() {
             saved_replacement,
             "replace-profile",
             Some(&[
-                "stop notification job",
+                stop_pairing.as_str(),
                 "disconnect demo",
                 "stop approvals of SESSION",
                 "store replace remote SAVED with new.example.org:2222",
