@@ -7,12 +7,13 @@ use std::{
     fs::File,
     io::{BufReader, ErrorKind, Read, Write},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsRawFd, OwnedFd, RawFd},
         unix::{fs::MetadataExt, net::UnixStream},
     },
     path::Path,
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -27,11 +28,38 @@ pub(crate) const MAX_SCENE: usize = 20 << 20;
 pub(crate) const MAX_ERROR_BYTES: usize = 4096;
 pub(crate) const MAX_RECTS: u32 = 64;
 
+/// Runs widgets where a client can't start programs of its own, such as in an Android service.
+///
+/// It takes the place of the checked host program, so what it starts must come with the client.
+pub trait Launcher: Send + Sync {
+    /// Let a new process speak the host's protocol over these pipe ends, which it reads from and
+    /// writes to. It must lock itself in before it reads anything.
+    ///
+    /// Don't wait for it: a process that never comes up, or fails, closes its ends.
+    ///
+    /// # Errors
+    ///
+    /// When no process can be started. Its pipe ends are closed then.
+    fn launch(&self, input: OwnedFd, output: OwnedFd) -> Result<Box<dyn Launched>>;
+}
+
+/// One process that a [`Launcher`] started.
+pub trait Launched: Send {
+    /// End the process, even if a script is stuck in it, and wait until it is gone or can't be
+    /// waited for any longer. Called once, on one of the widget's own threads.
+    fn end(&mut self);
+}
+
 /// A widget program that was checked, and stays the checked one until it is started.
-pub struct Program {
-    pub(crate) command: Command,
-    /// The open file that `command` names, if that is how it is named.
-    _file: Option<File>,
+pub struct Program(Start);
+
+enum Start {
+    Command {
+        command: Box<Command>,
+        /// The open file that `command` names, if that is how it is named.
+        _file: Option<File>,
+    },
+    Launcher(Arc<dyn Launcher>),
 }
 
 /// Open a widget program and check that it can run and nobody else could have written it.
@@ -59,17 +87,22 @@ pub fn trusted(path: &Path) -> Result<Program> {
         unsafe { libc::access(checked.as_ptr(), libc::X_OK) } == 0,
         "a widget program can't be run"
     );
-    Ok(Program {
-        command: Command::new(path),
+    Ok(Program(Start::Command {
+        command: Box::new(Command::new(path)),
         _file: Some(file),
-    })
+    }))
 }
 
-/// One host process, killed and reaped on every exit path.
+pub(crate) enum Process {
+    Child(Child),
+    Launched(Box<dyn Launched>),
+}
+
+/// One host process, ended on every exit path, and reaped if it is a child.
 pub(crate) struct Host<'a> {
-    pub(crate) child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    pub(crate) process: Process,
+    input: File,
+    output: BufReader<File>,
     /// Becomes readable when the widget is dropped.
     cancel: HostCancel<'a>,
     startup_cancel: Option<UnixStream>,
@@ -105,19 +138,11 @@ impl<'a> Host<'a> {
         permit: Option<SemaphorePermit<'static>>,
         cancel: HostCancel<'a>,
     ) -> Result<Self> {
-        let mut child = program
-            .command
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("starting the widget host")?;
+        let (process, input, output) = program.start().context("starting the widget host")?;
         let host = Self {
-            input: child.stdin.take().expect("piped"),
-            output: BufReader::with_capacity(PIPE_BYTES, child.stdout.take().expect("piped")),
-            child,
+            process,
+            input: input.into(),
+            output: BufReader::with_capacity(PIPE_BYTES, output.into()),
             cancel,
             startup_cancel: None,
             _permit: permit,
@@ -209,18 +234,48 @@ impl<'a> Host<'a> {
 }
 
 impl Program {
-    /// Add an argument.
+    /// Add an argument. A launcher has none.
     pub fn arg(&mut self, value: impl AsRef<OsStr>) {
-        self.command.arg(value);
+        if let Start::Command { command, .. } = &mut self.0 {
+            command.arg(value);
+        }
+    }
+
+    pub(crate) fn launched(launcher: Arc<dyn Launcher>) -> Self {
+        Self(Start::Launcher(launcher))
+    }
+
+    /// Start it. Returns the ends of its pipes to write to and to read from.
+    fn start(&mut self) -> Result<(Process, OwnedFd, OwnedFd)> {
+        match &mut self.0 {
+            Start::Command { command, .. } => {
+                let mut child = command
+                    .env_clear()
+                    .current_dir("/")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                let input = child.stdin.take().expect("piped").into();
+                let output = child.stdout.take().expect("piped").into();
+                Ok((Process::Child(child), input, output))
+            }
+            Start::Launcher(launcher) => {
+                let (its_input, input) = std::io::pipe()?;
+                let (output, its_output) = std::io::pipe()?;
+                let process = launcher.launch(its_input.into(), its_output.into())?;
+                Ok((Process::Launched(process), input.into(), output.into()))
+            }
+        }
     }
 
     /// A program that nobody checked.
     #[cfg(test)]
     pub(crate) fn unchecked(command: Command) -> Self {
-        Self {
-            command,
+        Self(Start::Command {
+            command: Box::new(command),
             _file: None,
-        }
+        })
     }
 }
 
@@ -230,8 +285,13 @@ fn retry(error: &std::io::Error) -> bool {
 
 impl Drop for Host<'_> {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.process {
+            Process::Child(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Process::Launched(process) => process.end(),
+        }
     }
 }
 
@@ -318,9 +378,9 @@ impl Gpu {
     /// the driver compiled. It ends by itself.
     fn fill_cache(&self) {
         static DONE: AtomicBool = AtomicBool::new(false);
-        let Some(Program {
+        let Some(Program(Start::Command {
             command: program, ..
-        }) = &self.program
+        })) = &self.program
         else {
             return;
         };

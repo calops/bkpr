@@ -11,6 +11,7 @@ anyhow = "1"
 bkpr-foreground-transport = { path = "../transport" }
 bkpr-mobile-core = { path = "../mobile-core", features = ["platform", "push"] }
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
+bkpr-widget-client = { path = "../../crates/bkpr-widget-client" }
 jni = { version = "=0.22.4", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

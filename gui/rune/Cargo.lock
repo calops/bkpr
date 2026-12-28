@@ -183,6 +183,7 @@ dependencies = [
  "bkpr-foreground-transport",
  "bkpr-mobile-core",
  "bkpr-protocol",
+ "bkpr-widget-client",
  "jni",
  "serde",
  "serde_json",

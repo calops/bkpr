@@ -41,25 +41,7 @@ impl Push {
     pub fn new(bridge: &Bridge, changed: impl Fn() + Send + Sync + 'static) -> Result<Self> {
         let (class, context) = bridge
             .with(|env, object| -> jni::errors::Result<_> {
-                let owner = env.get_object_class(object)?;
-                let loader = env
-                    .call_method(
-                        &owner,
-                        jni_str!("getClassLoader"),
-                        jni_sig!("()Ljava/lang/ClassLoader;"),
-                        &[],
-                    )?
-                    .l()?;
-                let name = env.new_string("dev.bkpr.android.PushBridge")?;
-                let class = env
-                    .call_method(
-                        &loader,
-                        jni_str!("loadClass"),
-                        jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
-                        &[JValue::Object(&name)],
-                    )?
-                    .l()?;
-                let class = env.cast_local::<JClass>(class)?;
+                let (class, context) = Bridge::class(env, object, "dev.bkpr.android.PushBridge")?;
                 // SAFETY: matches the static native PushBridge.dispatchChange ABI.
                 unsafe {
                     env.register_native_methods(
@@ -71,14 +53,6 @@ impl Push {
                         )],
                     )?;
                 }
-                let context = env
-                    .call_method(
-                        object,
-                        jni_str!("context"),
-                        jni_sig!("()Landroid/content/Context;"),
-                        &[],
-                    )?
-                    .l()?;
                 env.call_static_method(&class, jni_str!("enableChanges"), jni_sig!("()V"), &[])?
                     .v()?;
                 Ok((env.new_global_ref(class)?, env.new_global_ref(context)?))

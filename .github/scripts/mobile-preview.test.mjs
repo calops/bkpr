@@ -155,13 +155,18 @@ function apkFixture(t) {
   exec('bin/nix', `
     while (( $# )) && [[ $1 != -c ]]; do shift; done
     shift
+    if [[ $1 == bash ]]; then shift; fi
     case "$1" in
-      gui/rune/build-apk.sh|gui/rune/smoke/verify-apk.sh|gui/rune/smoke/verify-signed.sh)
+      experiments/psychoscript-widget/android/build.sh|gui/rune/build-apk.sh|gui/rune/smoke/verify-apk.sh|gui/rune/smoke/verify-signed.sh)
         exec bash --noprofile --norc "$@" ;;
       *) exit 99 ;;
     esac
   `);
-  exec('gui/rune/build-apk.sh', 'cp -- "$BUILD_INPUT" "$BUILT"');
+  exec('experiments/psychoscript-widget/android/build.sh', 'printf "%s\\n" "$1 $2" > widget-host');
+  exec('gui/rune/build-apk.sh', `
+    [[ $(< widget-host) == "$1 $2" ]] || { echo 'no widget host for this build' >&2; exit 1; }
+    cp -- "$BUILD_INPUT" "$BUILT"
+  `);
   for (const path of [
     'gui/rune/smoke/verify-apk.sh', 'gui/rune/smoke/verify-signed.sh', 'gui/android/apk.sh', 'nix/mobile-ndk.json',
   ]) {

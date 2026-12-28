@@ -3,6 +3,8 @@
 # Usage (inside `nix develop --impure .#mobile-rune`):
 #   gui/rune/build-apk.sh [x86_64|arm64-v8a] [debug|release] [experiment|official] [local|ci]
 # `official` is the released app, `dev.bkpr`; `experiment` installs beside it.
+# Both contain the library that runs chat widgets, which has its own shell and is built before:
+#   experiments/psychoscript-widget/android/{prepare.sh,build.sh ABI PROFILE}
 # `local` has a green launcher bee, `ci` the usual yellow one; the build is otherwise the same.
 # Debug APKs are signed with this checkout's throwaway key; release APKs are left unsigned.
 set -euo pipefail
@@ -83,6 +85,7 @@ manifest.write_text(text, encoding="utf-8")
 PY
 extra_link+=(--rename-manifest-package "$package" --custom-package dev.bkpr)
 java_sources+=(android/java/dev/bkpr/android/BkprActivity.java)
+add_widgets
 # The connector already brings a Kotlin standard library; two copies would not link.
 java_deps+=("$stage/rune.jar")
 if [[ ! ${java_deps[*]} == *kotlin-stdlib* ]]; then java_deps+=("$stdlib"); fi

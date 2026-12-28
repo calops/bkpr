@@ -62,12 +62,15 @@ jobs:
           path: target/gui-android/unifiedpush
           key: android-maven-${{ hashFiles('gui/android/unifiedpush-maven.lock') }}
       - name: Fetch the pinned inputs
-        run: nix develop .#mobile-rune -c gui/rune/prepare.sh
+        run: |
+          nix develop .#mobile-rune -c gui/rune/prepare.sh
+          nix develop .#mobile-widget-host -c bash experiments/psychoscript-widget/android/prepare.sh
       - name: Build offline and verify
         run: |
           options=("$ABI" "$PROFILE" official ci)
-          nix develop .#mobile-rune -c gui/rune/build-apk.sh "${options[@]}"
-          nix develop .#mobile-rune -c gui/rune/smoke/verify-apk.sh "$BUILT" "${options[@]}"
+          nix develop --offline .#mobile-widget-host -c bash experiments/psychoscript-widget/android/build.sh "$ABI" "$PROFILE"
+          nix develop --offline .#mobile-rune -c gui/rune/build-apk.sh "${options[@]}"
+          nix develop --offline .#mobile-rune -c gui/rune/smoke/verify-apk.sh "$BUILT" "${options[@]}"
       - name: Record the unsigned release
         if: inputs.unsigned-release
         run: |

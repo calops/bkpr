@@ -202,6 +202,10 @@
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           mobile-rune = import ./nix/mobile-rune.nix { inherit pkgs; };
+          mobile-widget-host = import ./nix/mobile-android.nix {
+            inherit pkgs;
+            toolchain = widgetToolchainFor pkgs;
+          };
           mobile-android-emulator = import ./nix/mobile-android-emulator.nix {
             inherit pkgs;
             api = "35";

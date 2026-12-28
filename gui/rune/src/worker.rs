@@ -37,7 +37,7 @@ use bkpr_mobile_core::platform::{
     clipboard_unconfirmed,
 };
 use bkpr_mobile_core::push::{Job, PAIRING_POLL, PushPlatform};
-use bkpr_widget_client::Support;
+use bkpr_widget_client::{Launcher, Programs, Support};
 use rune::{FileHandle, Pixels};
 use std::{
     cell::RefCell,
@@ -116,6 +116,8 @@ pub struct Services {
     pub push: PushService,
     /// Other device features.
     pub device: Option<Arc<dyn Device>>,
+    /// Runs chat widgets, on a device where the app can't start programs for them.
+    pub widgets: Option<Arc<dyn Launcher>>,
 }
 
 impl Services {
@@ -133,6 +135,7 @@ impl Services {
             hardware_keyboard: false,
             push: PushService::None,
             device: None,
+            widgets: None,
         }
     }
 }
@@ -409,6 +412,12 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                 });
             }
             Command::FindWidgetPrograms => {
+                if let Some(launcher) = services.widgets.clone() {
+                    let programs = Arc::new(Programs::launched(launcher));
+                    state.widgets.send_replace(true);
+                    sink(Event::WidgetPrograms(Support::Ready(programs)));
+                    continue;
+                }
                 let cache = services.cache.join("widget-gpu");
                 let report = state.widgets.clone();
                 tokio::task::spawn_local(async move {
