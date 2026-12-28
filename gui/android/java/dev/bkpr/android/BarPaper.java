@@ -173,22 +173,16 @@ final class BarPaper extends View {
     }
 
     /**
-     * Work out each row from the stops of `under_bars` in ui.rs. A gradient shader would do, but the
-     * emulator's draws the last row almost opaque, as a line across the page.
+     * The same smootherstep as `under_bars` in ui.rs. The emulator's gradient shader can draw
+     * the last row almost opaque, as a line across the page.
      */
     private void shade() {
         shadedBar = bar;
-        float[] stops = {0, 0.75f * bar, bar, (bar + height) / 2f, height};
-        float[] alphas = {0.97f, 0.92f, 0.74f, 0.26f, 0};
+        float start = bar * 0.5f;
         int[] shades = new int[height];
-        int next = 1;
         for (int row = 0; row < height; row++) {
-            float middle = row + 0.5f;
-            while (middle > stops[next]) {
-                next++;
-            }
-            float part = (middle - stops[next - 1]) / (stops[next] - stops[next - 1]);
-            float alpha = alphas[next - 1] + part * (alphas[next] - alphas[next - 1]);
+            float t = Math.min(1f, (height - row - 0.5f) / (height - start));
+            float alpha = 0.78f * t * t * t * (t * (6f * t - 15f) + 10f);
             shades[up ? height - 1 - row : row] = Math.round(alpha * 255) << 24;
         }
         rows = Bitmap.createBitmap(shades, 1, height, Bitmap.Config.ALPHA_8);

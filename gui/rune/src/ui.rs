@@ -1073,9 +1073,8 @@ pub fn form_scroll(key: &str, column: f32, content: El, bars: Bars, p: &Palette)
     })
 }
 
-/// How far past a system bar the paper over it fades out, in points. Android draws its icons down
-/// to near the end of the bar, so the paper only starts to clear there.
-const BAR_FADE_REACH: f32 = 12.0;
+/// Fixed controls leave this much space beyond either bar for the shade, in points.
+pub(crate) const BAR_FADE_REACH: f32 = 12.0;
 
 /// What a device lays over a system bar `bar` points tall, at `scale` screen pixels a point, to
 /// cover what [`under_bars`] does.
@@ -1102,7 +1101,7 @@ pub const BAR_FADES: [&str; 2] = ["status-bar-fade", "navigation-bar-fade"];
 /// `view` must keep its content clear of the bars at both ends.
 ///
 /// On Android `BarPaper.java` draws the paper, over the whole app, and the elements here only say
-/// where it lies. Keep its stops the same as these.
+/// where it lies. Keep the two curves in sync.
 pub fn under_bars(view: El, bars: Bars, paper: Color) -> El {
     let fade = |key: &'static str, bar: f32, angle: f32| {
         let height = bar + BAR_FADE_REACH;
@@ -1115,16 +1114,13 @@ pub fn under_bars(view: El, bars: Bars, paper: Color) -> El {
         if cfg!(target_os = "android") {
             return fade;
         }
-        // Nearly solid over the bar's icons, then eased out to clear.
-        let at = |past: f32| (bar + past * BAR_FADE_REACH) / height;
-        let stops = [
-            (0.0, 0.97),
-            (0.75 * bar / height, 0.92),
-            (at(0.0), 0.74),
-            (at(0.5), 0.26),
-            (1.0, 0.0),
-        ];
-        fade.linear_gradient(angle, stops.map(|(at, alpha)| (at, paper.alpha(alpha))))
+        let start = bar * 0.5 / height;
+        let stops: [_; 16] = std::array::from_fn(|i| {
+            let t = 1.0 - i as f32 / 15.0;
+            let alpha = 0.78 * t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+            (1.0 - (1.0 - start) * t, paper.alpha(alpha))
+        });
+        fade.linear_gradient(angle, stops)
     };
     let [status, navigation] = BAR_FADES;
     col()

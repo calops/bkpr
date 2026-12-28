@@ -11,7 +11,7 @@ use crate::hosts;
 use crate::model::{
     Approval, Command, Event, Fault, Modal, Model, Occurrence, Page, UploadSource, Visit,
 };
-use crate::ui::BAR_FADES;
+use crate::ui::{BAR_FADE_REACH as REACH, BAR_FADES};
 use crate::views::chat::jump_offer;
 use crate::views::modals;
 use crate::views::scenes::SCENES;
@@ -4325,8 +4325,6 @@ const PAGE_SCROLLS: [(&str, &str, bool); 7] = [
 /// The system bars of [`framed_scene`].
 const STATUS_BAR: f32 = 40.0;
 const NAVIGATION_BAR: f32 = 24.0;
-/// How far past them their paper fades out.
-const REACH: f32 = 12.0;
 
 /// Top and bottom of the element `key`.
 fn span(stepper: &Stepper, key: &str) -> [f32; 2] {
@@ -4409,23 +4407,45 @@ fn the_device_papers_the_bars_a_page_scrolls_under() {
             let page = [0, 1, 2].map(|part| (page[part] * 255.0).round() as u8);
             let papers = stepper.state().settled_bar_papers();
             for (edge, bar) in [STATUS_BAR, NAVIGATION_BAR].into_iter().enumerate() {
-                let under = (elements.iter())
-                    .any(|e| e.key.as_deref() == Some(BAR_FADES[edge]) && !e.exiting);
-                let (bar, page) = if under {
-                    (bar as u32, page)
-                } else {
-                    (0, [0; 3])
+                let fade = (elements.iter())
+                    .find(|e| e.key.as_deref() == Some(BAR_FADES[edge]) && !e.exiting);
+                let expected = match fade {
+                    Some(e) => (bar as u32, e.rect[3].round() as u32, page),
+                    None => (0, 0, [0; 3]),
                 };
                 let paper = papers[edge];
                 assert_eq!(
-                    (paper.bar, device_rgb(paper.color)),
-                    (bar, page),
+                    (paper.bar, paper.height, device_rgb(paper.color)),
+                    expected,
                     "{name}: {}",
                     BAR_FADES[edge]
                 );
             }
         }
     }
+}
+
+#[test]
+fn the_system_bars_leave_a_tall_chat_composer_clear() {
+    let keyboard = 230.0;
+    let size = (PHONE.0, STATUS_BAR + 192.0 + keyboard);
+    let mut chat = scene("chat", size, false, glass(true));
+    chat.runtime_mut()
+        .set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
+    chat.step_frames(30).expect("bars");
+    let [_, bottom] = span(&chat, "composer");
+    let [_, nav] = chat.state().settled_bar_papers();
+    assert!(nav.height > 0 && bottom <= size.1 - nav.height as f32);
+
+    tap(&mut chat, "draft");
+    chat.runtime_mut().set_keyboard_inset(keyboard);
+    press_key(&mut chat, rune::Key::Text("words ".repeat(200)));
+    chat.step_frames(30).expect("expanded draft");
+    let [top, _] = span(&chat, "composer");
+    let [status, nav] = chat.state().settled_bar_papers();
+    assert!(offset(&chat, "composer-text") > 0.0);
+    assert!(status.height > 0 && top >= status.height as f32);
+    assert_eq!(nav.height, 0);
 }
 
 /// Paper over a scrolling edge matches the dimmed page, and over the image viewer there is none.
@@ -5053,7 +5073,7 @@ fn what_scrolls_under_a_bar_fades_into_the_paper() {
         assert!(end > 120.0, "nothing to scroll: {end}");
         // How far from the paper anything gets, over many positions: in the rows that hold the
         // system's icons, down to near the end of the bar, and in one just before the fade ends.
-        let (mut edge, mut inner) = ([0_u8; 2], [0_u8; 2]);
+        let mut contrast = [[0_u8; 4]; 2];
         for step in 0..24 {
             let y = (end * f64::from(step) / 24.0) as f32;
             stepper.update(move |_: &mut AppState, tx: &mut Tx| {
@@ -5073,25 +5093,24 @@ fn what_scrolls_under_a_bar_fades_into_the_paper() {
                 let row = &levels[row..row + width];
                 (row.iter().map(|level| level.abs_diff(paper)).max()).expect("a row")
             };
-            for (at, rows) in [
-                (0, [1.0, 0.75 * STATUS_BAR, STATUS_BAR + REACH - 2.0]),
-                (
-                    1,
-                    [
-                        PHONE.1 - 2.0,
-                        PHONE.1 - 0.75 * NAVIGATION_BAR,
-                        PHONE.1 - NAVIGATION_BAR - REACH + 2.0,
-                    ],
-                ),
-            ] {
-                let [outer, icons, page] = rows.map(apart);
-                edge[at] = edge[at].max(outer).max(icons);
-                inner[at] = inner[at].max(page);
+            for (at, bar) in [STATUS_BAR, NAVIGATION_BAR].into_iter().enumerate() {
+                let rows = [1.0, 0.75 * bar, bar, bar + REACH - 2.0];
+                for (peak, row) in contrast[at].iter_mut().zip(rows) {
+                    let y = if at == 0 { row } else { PHONE.1 - 1.0 - row };
+                    *peak = (*peak).max(apart(y));
+                }
             }
         }
-        for at in 0..2 {
-            assert!(edge[at] <= 24, "dark {dark}: {edge:?} behind the icons");
-            assert!(inner[at] > 40, "dark {dark}: only {inner:?} shows");
+        for [edge, icons, boundary, page] in contrast {
+            // Some text shows through at the edge, then gains contrast across the inset.
+            assert!(page > 40, "dark {dark}: only {page} shows");
+            assert!(
+                edge > page / 10
+                    && edge.max(icons) < page / 2
+                    && icons < boundary
+                    && boundary < page,
+                "dark {dark}: edge {edge}, icons {icons}, boundary {boundary}, page {page}"
+            );
         }
     }
 }
