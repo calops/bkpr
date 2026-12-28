@@ -178,7 +178,7 @@ final class BarPaper extends View {
      */
     private void shade() {
         shadedBar = bar;
-        float start = bar * 0.4f;
+        float start = bar * 0.5f;
         int[] shades = new int[height];
         for (int row = 0; row < height; row++) {
             float t = Math.min(1f, (height - row - 0.5f) / (height - start));
