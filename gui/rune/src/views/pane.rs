@@ -9,7 +9,7 @@ use crate::terminal::Theme;
 use crate::theme::{self, Palette, ansi16};
 use crate::ui::{
     BLOCK_ROUNDING, Blur, COMPOSER_RIM, ComposerText, PILL_HEIGHT, back_button, body,
-    composer_action, composer_bubble, composer_editor, mono, pill, sans,
+    composer_action, composer_bubble, composer_editor, mono, pill, sans, server_name,
 };
 use crate::views::Insets;
 use bkpr_foreground_transport::{PaneInput, Size};
@@ -235,21 +235,29 @@ fn kept_label(kept: &KeptLine, pending: Option<Occurrence>) -> Option<String> {
     Some(format!("{known}: {}", kept.text))
 }
 
-/// The breadcrumb of a pane or chat: muted session › workspace, then the pane title.
-pub fn breadcrumb(session: &str, workspace: &str, pane: Option<&str>, p: &Palette) -> El {
+/// The breadcrumb of a pane or chat: a server glyph and session › workspace, then the pane title.
+pub fn breadcrumb(
+    session: &str,
+    workspace: &str,
+    pane: Option<&str>,
+    offline: bool,
+    p: &Palette,
+) -> El {
     let has_pane = pane.is_some();
     let crumbs = row()
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(
+        .child(server_name(
             text(session.to_owned())
                 .font(sans(if has_pane { 12.0 } else { 13.0 }, 400.0))
                 .color(p.muted)
                 .truncate()
                 .max_w(160.0)
                 .pr(BLOCK_ROUNDING),
-        )
+            offline,
+            p,
+        ))
         .child(
             text("›")
                 .font(sans(14.0, 400.0))
@@ -465,6 +473,7 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
             &pane.session_name,
             &pane.workspace_name,
             Some(&pane.title),
+            s.model.remote_offline(&pane.remote),
             p,
         ));
     let shown = (!pane.paused)

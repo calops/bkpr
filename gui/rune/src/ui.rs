@@ -615,19 +615,32 @@ pub fn card_reveal(key: &str, open: bool, content: El) -> El {
         .child(content)
 }
 
-/// The host address with the server or disconnected glyph.
-pub fn host_label(address: impl Into<String>, offline: bool, p: &Palette) -> El {
-    let (glyph, icon_ink, caption_ink) = if offline {
-        (&icons::OFFLINE, p.error, p.error)
+/// A named session or standalone host preceded by its server glyph.
+pub(crate) fn server_name(label: El, offline: bool, p: &Palette) -> El {
+    let (glyph, ink) = if offline {
+        (&icons::TABLER_SERVER_OFF, p.error)
     } else {
-        (&icons::SERVER, p.muted, p.secondary)
+        (&icons::TABLER_SERVER, p.muted)
     };
     row()
+        .key("server-identity")
         .gap(5.0)
         .center_y()
         .min_w(0.0)
-        .child(icon(glyph, 14.0).color(icon_ink).a11y_hidden())
-        .child(caps(address, p).color(caption_ink).min_w(0.0))
+        .child(
+            icon(glyph, 14.0)
+                .key("server-icon")
+                .color(ink)
+                .a11y_hidden(),
+        )
+        .child(label.min_w(0.0))
+}
+
+/// The host address, tinted red when offline.
+pub fn host_label(address: impl Into<String>, offline: bool, p: &Palette) -> El {
+    caps(address, p)
+        .color(if offline { p.error } else { p.secondary })
+        .min_w(0.0)
 }
 
 /// A page title after the room left for a pinned back button.

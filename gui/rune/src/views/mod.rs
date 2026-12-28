@@ -10,7 +10,7 @@ pub mod settings;
 pub mod usage;
 pub mod workspaces;
 
-use self::identity::{CatalogStatus, IdentityPill};
+use self::identity::{CatalogIdentity, CatalogStatus, IdentityPill};
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
 use crate::motion;
@@ -181,15 +181,14 @@ pub(super) struct CatalogHeader {
 
 /// The glass catalog identity and its adjacent navigation control.
 fn catalog_header(
-    title: &str,
+    identity: CatalogIdentity<'_>,
     control: CatalogControl,
-    host: Option<String>,
     status: Option<CatalogStatus<'_>>,
     scale: f32,
     insets: Insets,
     p: &Palette,
 ) -> CatalogHeader {
-    let identity = IdentityPill::catalog(title, host, status, scale, p);
+    let identity = IdentityPill::catalog(identity, status, scale, p);
     let nested = matches!(control, CatalogControl::Back(_));
     let control_height = if nested {
         theme::BACK_SIZE

@@ -11,8 +11,8 @@ use crate::notifications::Revoking;
 use crate::theme::{self, Palette};
 use crate::ui::{
     SliderEdit, advanced_disclosure, announced, body, card_reveal, form_field, host_label,
-    icon_pill, page_header, panel, picture_pill, pill, sans, section_title, slider, spinner,
-    toggle,
+    icon_pill, page_header, panel, picture_pill, pill, sans, section_title, server_name, slider,
+    spinner, toggle,
 };
 use bkpr_mobile_core::push::{PushDestinationRow, PushHostRow};
 use rune::{El, TextEdit, col, row, text};
@@ -152,7 +152,11 @@ fn host_panel(s: &AppState, host: &PushHostRow, p: &Palette) -> El {
         .key(format!("push-{}", host.id))
         .padding(10.0)
         .gap(8.0)
-        .child(host_label(host.label.clone(), false, p));
+        .child(server_name(
+            host_label(host.label.clone(), false, p),
+            false,
+            p,
+        ));
     if !host.status.is_empty() {
         card = card.child(
             row()
