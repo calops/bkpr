@@ -4313,10 +4313,10 @@ fn framed_scene(name: &str, on: bool) -> Stepper {
 
 /// What each page scrolls, and whether it reaches the status bar.
 const PAGE_SCROLLS: [(&str, &str, bool); 7] = [
-    ("home", "home", false),
-    ("manage", "manage", false),
+    ("home", "home", true),
+    ("manage", "manage", true),
     ("settings", "settings", true),
-    ("workspaces", "workspaces", false),
+    ("workspaces", "workspaces", true),
     ("new-workspace", "new-workspace-form", true),
     ("profile", "profile", false),
     ("chat", "transcript", true),
@@ -4427,8 +4427,7 @@ fn the_device_papers_the_bars_a_page_scrolls_under() {
     }
 }
 
-/// Paper over a scrolling edge matches the dimmed page. Fixed headers and the image viewer
-/// don't have paper there.
+/// Paper over a scrolling edge matches the dimmed page, and over the image viewer there is none.
 #[test]
 fn the_device_papers_the_bars_as_a_dialog_dims_them() {
     for (name, on) in [("verify", true), ("verify", false), ("consent", true)] {
@@ -4438,17 +4437,13 @@ fn the_device_papers_the_bars_as_a_dialog_dims_them() {
         let frame = stepper.read_rgba_buffer().expect("frame");
         // In the page's margin, half way down.
         let at = 4 * (PHONE.0 as usize * (PHONE.1 as usize / 2) + 4);
-        let [status, navigation] = stepper.state().bar_papers.get();
-        assert_eq!(status, BarPaper::default(), "{name}: fixed header");
-        assert_eq!(navigation.bar, NAVIGATION_BAR as u32);
-        for (paper, page) in device_rgb(navigation.color)
-            .into_iter()
-            .zip(&frame.bytes[at..])
-        {
-            assert!(
-                paper.abs_diff(*page) <= 1,
-                "{name}, glass {on}: {paper}, not {page}"
-            );
+        for paper in stepper.state().bar_papers.get() {
+            for (paper, page) in device_rgb(paper.color).into_iter().zip(&frame.bytes[at..]) {
+                assert!(
+                    paper.abs_diff(*page) <= 1,
+                    "{name}, glass {on}: {paper}, not {page}"
+                );
+            }
         }
     }
     let mut stepper = zoomed_picture();

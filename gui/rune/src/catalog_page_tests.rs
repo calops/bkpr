@@ -206,7 +206,7 @@ fn workspaces_keep_quota_and_expanded_rows_through_refresh_and_back() {
 }
 
 #[test]
-fn offline_status_stays_in_the_heading_above_scrolling_rows_and_away_from_actions() {
+fn offline_status_floats_over_scrolling_rows_and_away_from_actions() {
     for (name, control, route) in [
         ("home", "settings", Page::Home),
         ("manage", "back", Page::Manage),
@@ -237,23 +237,43 @@ fn offline_status_stays_in_the_heading_above_scrolling_rows_and_away_from_action
                 });
             }
             stepper.step_frames(5).expect("catalog and text scale");
-            let fixed = ["page-header", "title", control, name];
+            let fixed = ["breadcrumb", "title", control, name];
             let connected = bounds(&stepper, fixed);
+            capture(&mut stepper, &format!("{name}-online-{format}"));
+            if route == Page::Workspaces {
+                stepper.runtime_mut().wheel(180.0, 320.0, -180.0);
+                stepper.step_frames(60).expect("scroll while connected");
+                assert!(offset(&stepper, name) > 40.0);
+                assert_eq!(bounds(&stepper, fixed), connected);
+                capture(&mut stepper, &format!("{name}-online-{format}-scrolled"));
+                stepper.runtime_mut().wheel(180.0, 320.0, 180.0);
+                stepper.step_frames(60).expect("return to the top");
+                assert_offset(&stepper, name, 0.0, "back at the top");
+            }
             let host = (route == Page::Workspaces).then(|| bounds(&stepper, ["catalog-host"]));
-            stepper.update(|s: &mut AppState, _: &mut Tx| s.act(|m| m.set_foreground(false)));
+            stepper.update(|s: &mut AppState, _: &mut Tx| {
+                s.backend = Backend::Recorded(Vec::new());
+                s.act(|m| m.set_foreground(false));
+                s.act(|m| m.set_foreground(true));
+            });
             stepper.step_frame().expect("offline layout");
             assert_eq!(bounds(&stepper, fixed), connected);
             let shown = elements(&stepper);
             let status = keyed(&shown, "offline-status");
             let [x, y, w, h] = status.rect;
-            let [left, top, width, height] = keyed(&shown, "page-header").rect;
+            let pill = keyed(&shown, "breadcrumb");
+            let [left, top, width, height] = pill.rect;
             let [_, title_top, _, title_height] = keyed(&shown, "title").rect;
             assert_eq!(status.text.as_deref(), Some("Offline"));
             assert!(!status.text_cut && status.visible[2] == w && status.visible[3] == h);
             assert!(y >= title_top + title_height - 0.1);
             assert!(x >= left && x + w <= left + width && y >= top && y + h <= top + height);
-            assert!(top + height <= keyed(&shown, name).rect[1]);
-            assert!(status.path.starts_with(&keyed(&shown, "page-header").path));
+            assert!(keyed(&shown, name).rect[1] < top);
+            assert!(status.path.starts_with(&pill.path));
+            assert_eq!(
+                status.text_color,
+                Some(crate::theme::Palette::with(true, glass(true)).error)
+            );
             if let Some(host) = host {
                 let host_rect = keyed(&shown, "catalog-host").rect;
                 assert_eq!([host_rect], host);
@@ -267,11 +287,35 @@ fn offline_status_stays_in_the_heading_above_scrolling_rows_and_away_from_action
                 assert!(offset(&stepper, name) > 40.0);
                 assert_eq!(bounds(&stepper, fixed), connected);
                 assert_eq!(bounds(&stepper, ["offline-status"]), [status.rect]);
+                let scrolled = elements(&stepper);
+                let first = keyed(&scrolled, "workspace-workspace-rune");
+                assert!(first.rect[1] < top + height && first.visible[3] > 0.0);
                 capture(&mut stepper, &format!("{name}-offline-{format}-scrolled"));
             }
             tap(&mut stepper, "offline-status");
             stepper.step_frame().expect("tap the status");
             assert_eq!(stepper.state().model.page, route);
+            if route == Page::Workspaces {
+                assert!(
+                    stepper
+                        .state()
+                        .model
+                        .visit()
+                        .unwrap()
+                        .expanded
+                        .contains("workspace-rune")
+                );
+            }
+            tap(&mut stepper, control);
+            stepper.step_frame().expect("adjacent control");
+            assert_eq!(
+                stepper.state().model.page,
+                if route == Page::Home {
+                    Page::Settings
+                } else {
+                    Page::Home
+                },
+            );
         }
     }
 }

@@ -152,7 +152,7 @@ fn host_panel(s: &AppState, host: &PushHostRow, p: &Palette) -> El {
         .key(format!("push-{}", host.id))
         .padding(10.0)
         .gap(8.0)
-        .child(host_label(host.label.clone(), p));
+        .child(host_label(host.label.clone(), false, p));
     if !host.status.is_empty() {
         card = card.child(
             row()

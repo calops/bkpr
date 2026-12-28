@@ -4,6 +4,7 @@ Run like `android_prompts.py`. One boot covers a workspace list that catches up,
 back, a workspace read that fails after the chat was opened, and a password that is asked for on every visit.
 """
 
+import argparse
 import contextlib
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ from android_chat import COMPOSER, accepted, send, stored, write
 from android_checks import check_result, run
 from android_fixes import DRAFTS, LINE, draft_panes, open_drafts, tap_row
 from android_keyboard import mask_dots
-from android_prompts import DeviceKey, onboard
+from android_prompts import SMALL_SCREEN, DeviceKey, display, onboard, set_screen
 from push import (background, boot_device, editor, foreground_control, install, labelled, sign_in_with_password,
                   tap_foreground, tap_shown)
 from push_host import Host, SESSION, WORKSPACE
@@ -93,12 +94,27 @@ def early_tap(lab, out, sshd, proof):
     proof["early_tap"] = {"logins": [logins, accepted(out)]}
 
 
+def workspace_chat(lab, capture, timeout):
+    """Require a rendered workspace and wait for its exact chat action to stop moving."""
+    foreground_control(lab, WORKSPACE, save=capture, text_only=True, timeout=timeout)
+    previous = None
+
+    def settled():
+        nonlocal previous
+        chat = labelled(lab, CHAT)
+        bounds = chat["bounds"] if chat and chat["enabled"] == "true" else None
+        stable = bounds and bounds != "[0,0][0,0]" and bounds == previous
+        previous = bounds
+        return chat if stable else None
+
+    return wait_for(settled, f"{CHAT} did not settle on the workspace list", timeout)
+
+
 def late_failure(lab, host, proof):
     """A workspace read that fails after the chat was opened closes nothing and loses no draft."""
     text = "late rowan post"
     tap_foreground(lab, SESSION)
-    foreground_control(lab, "Open chat", save="list-before-read")
-    before_chat = wait_for(lambda: labelled(lab, CHAT), "the session does not list its workspaces", 40)
+    before_chat = workspace_chat(lab, "list-before-read", 40)
     lab.key("BACK")
     foreground_control(lab, "Manage sessions", edge="bottom")
     time.sleep(3)  # Home reads its own summaries first.
@@ -112,8 +128,7 @@ def late_failure(lab, host, proof):
         time.sleep(3)
     finally:
         (host.root / "withhold").unlink()
-    held_chat = wait_for(lambda: labelled(lab, CHAT), "the held workspace read hid the cached rows", 10)
-    lab.save("read-held", lab.screenshot()[0])
+    held_chat = workspace_chat(lab, "read-held", 10)
     require(held_chat["bounds"] == before_chat["bounds"],
             f"The held read moved the cached chat action from {before_chat['bounds']} to {held_chat['bounds']}")
     tap_shown(lab, CHAT)
@@ -180,6 +195,9 @@ def exercise(args, root, owned, proof):
     lab = boot_device(args, root, owned, args.out, hardware_keyboard=False)
     proof["emulator"], proof["stages"], failures = lab.receipt, {}, []
     try:
+        if args.small_screen:
+            set_screen(lab, SMALL_SCREEN)
+        proof["display"] = display(lab)
         install(lab, args.apk, PACKAGE)
         proof["apk_sha256"] = digest(args.apk)
         sshd = onboard(lab, host)
@@ -210,7 +228,12 @@ def exercise(args, root, owned, proof):
 
 
 def main():
-    run(exercise, __doc__, select=lambda args: check_result(args, (CATCHES_UP, EARLY_TAP, LATE_FAILURE, ASKED_AGAIN)))
+    options = argparse.ArgumentParser(add_help=False)
+    options.add_argument("--small-screen", action="store_true",
+                         help="run all checks at 720 × 1440 and 280 dpi instead of the usual emulator resolution")
+    run(exercise, __doc__, options,
+        select=lambda args: check_result(args, (CATCHES_UP, EARLY_TAP, LATE_FAILURE, ASKED_AGAIN),
+                                         mode="small-screen" if args.small_screen else "full"))
 
 
 if __name__ == "__main__":

@@ -59,9 +59,10 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
     }
     let mut shown = 0;
     for remote in s.model.remotes.iter().filter(|remote| remote.enabled) {
+        let offline = s.model.remote_offline(remote.id());
         for session in remote.shown() {
             shown += 1;
-            children.push(session_card(remote, session, p));
+            children.push(session_card(remote, session, offline, p));
         }
     }
     let notices = connection_notice(s).join("\n");
@@ -113,7 +114,7 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
     )
 }
 
-fn session_card(remote: &Remote, session: &SessionEntry, p: &Palette) -> El {
+fn session_card(remote: &Remote, session: &SessionEntry, offline: bool, p: &Palette) -> El {
     let summary = remote.summaries.get(&session.session_id);
     let (status, notice) = match summary {
         None => ("Loading workspaces…", None),
@@ -122,6 +123,7 @@ fn session_card(remote: &Remote, session: &SessionEntry, p: &Palette) -> El {
         Some(Summary::Ready(workspaces)) if workspaces.is_empty() => ("No workspaces", None),
         Some(Summary::Ready(_)) => ("Running", None),
     };
+    let status = if offline { "Offline" } else { status };
     let host = format!(
         "{}@{}",
         remote.host.profile.username(),
@@ -149,14 +151,18 @@ fn session_card(remote: &Remote, session: &SessionEntry, p: &Palette) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(3.0)
-                        .child(host_label(host.clone(), p))
+                        .child(host_label(host.clone(), offline, p))
                         .child(
                             text(session.name.clone())
                                 .font(mono(20.0, 750.0))
                                 .color(p.ink)
                                 .truncate(),
                         )
-                        .child(caps(status, p).font(mono(11.0, 700.0))),
+                        .child(caps(status, p).font(mono(11.0, 700.0)).color(if offline {
+                            p.error
+                        } else {
+                            p.muted
+                        })),
                 )
                 .child(
                     text("›")
@@ -363,7 +369,7 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
     let mut header = col()
         .grow(1.0)
         .min_w(0.0)
-        .child(host_label(remote.host.address(), p))
+        .child(host_label(remote.host.address(), offline, p))
         .child(
             text(remote.host.profile.username().to_owned())
                 .font(mono(12.0, 400.0))
@@ -381,7 +387,7 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
                     text(status.to_owned())
                         .key(format!("status-{id}"))
                         .font(sans(13.0, 400.0))
-                        .color(if failed && !refreshing {
+                        .color(if offline || (failed && !refreshing) {
                             p.error
                         } else if connected {
                             p.green
