@@ -3,7 +3,7 @@
 use super::AppState;
 use crate::back::PaperTravel;
 use crate::motion;
-use crate::ui::{bar_paper, blended, washed};
+use crate::ui::{BAR_FADE_REACH, bar_paper, blended, washed};
 use crate::worker::{BarFrame, BarPaper, BarSplit, Device};
 use rune::el::ElKey;
 use rune::{Color, El, Runtime};
@@ -20,7 +20,14 @@ pub(super) struct BarLayout {
 
 impl BarLayout {
     fn pixels(self, papers: Papers) -> [BarPaper; 2] {
-        std::array::from_fn(|edge| bar_paper(self.bars[edge], papers[edge], self.scale))
+        std::array::from_fn(|edge| {
+            bar_paper(
+                self.bars[edge],
+                BAR_FADE_REACH[edge],
+                papers[edge],
+                self.scale,
+            )
+        })
     }
 
     fn split(self, parent: Papers, route: Papers, rect: [f32; 4], radius: f32) -> BarFrame {

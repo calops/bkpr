@@ -11,7 +11,7 @@ use crate::hosts;
 use crate::model::{
     Approval, Command, Event, Fault, Modal, Model, Occurrence, Page, UploadSource, Visit,
 };
-use crate::ui::BAR_FADES;
+use crate::ui::{BAR_FADE_REACH as REACH, BAR_FADES};
 use crate::views::chat::jump_offer;
 use crate::views::modals;
 use crate::views::scenes::SCENES;
@@ -3119,7 +3119,7 @@ fn a_question_under_a_system_bar_is_not_shown() {
     let mut stepper = scene("new-workspace", SHORT, true, glass(true));
     (stepper.runtime_mut()).set_safe_area([STATUS_BAR, 0.0, NAVIGATION_BAR, 0.0]);
     stepper.step_frames(60).expect("settled");
-    let clear = [STATUS_BAR + REACH, SHORT.1 - NAVIGATION_BAR - REACH];
+    let clear = [STATUS_BAR + REACH[0], SHORT.1 - NAVIGATION_BAR - REACH[1]];
     let end = scroll_max(&stepper, "new-workspace-form");
     let (mut shown, mut covered) = (0, 0);
     for step in 0..=40 {
@@ -4325,8 +4325,6 @@ const PAGE_SCROLLS: [(&str, &str, bool); 7] = [
 /// The system bars of [`framed_scene`].
 const STATUS_BAR: f32 = 40.0;
 const NAVIGATION_BAR: f32 = 24.0;
-/// How far past them their paper fades out.
-const REACH: f32 = 12.0;
 
 /// Top and bottom of the element `key`.
 fn span(stepper: &Stepper, key: &str) -> [f32; 2] {
@@ -4342,10 +4340,10 @@ fn pages_scroll_under_the_system_bars() {
         assert_eq!(top == 0.0, tops, "{name}: from {top}");
         assert!((bottom - PHONE.1).abs() < 0.01, "{name}: to {bottom}");
         let bars = [
-            (BAR_FADES[0], [0.0, STATUS_BAR + REACH], tops),
+            (BAR_FADES[0], [0.0, STATUS_BAR + REACH[0]], tops),
             (
                 BAR_FADES[1],
-                [PHONE.1 - NAVIGATION_BAR - REACH, PHONE.1],
+                [PHONE.1 - NAVIGATION_BAR - REACH[1], PHONE.1],
                 true,
             ),
         ];
@@ -4798,8 +4796,8 @@ fn focus_rests_between_the_system_bars() {
         let [_, y, _, height] = at.rect;
         let middle = y + height / 2.0;
         assert!(
-            middle - HALF_LINE >= STATUS_BAR + REACH
-                && middle + HALF_LINE <= window.1 - NAVIGATION_BAR - REACH,
+            middle - HALF_LINE >= STATUS_BAR + REACH[0]
+                && middle + HALF_LINE <= window.1 - NAVIGATION_BAR - REACH[1],
             "{:?} at {:?}",
             at.key,
             at.rect
@@ -4858,7 +4856,7 @@ fn focus_rests_clear_of_the_system_bars_above_the_keyboard() {
         ("profile", "profile"),
     ] {
         // The page passes under the bars from 160 points.
-        for (room, reach) in [(70.0, 0.0), (159.0, 0.0), (160.0, REACH)] {
+        for (room, reach) in [(70.0, 0.0), (159.0, 0.0), (160.0, REACH[0])] {
             let window = (PHONE.0, STATUS_BAR + room + KEYBOARD);
             let mut stepper = scene(name, window, true, glass(true));
             let runtime = stepper.runtime_mut();
@@ -5053,7 +5051,7 @@ fn what_scrolls_under_a_bar_fades_into_the_paper() {
         assert!(end > 120.0, "nothing to scroll: {end}");
         // How far from the paper anything gets, over many positions: in the rows that hold the
         // system's icons, down to near the end of the bar, and in one just before the fade ends.
-        let (mut edge, mut inner) = ([0_u8; 2], [0_u8; 2]);
+        let (mut edge, mut icons, mut inner) = ([0_u8; 2], [0_u8; 2], [0_u8; 2]);
         for step in 0..24 {
             let y = (end * f64::from(step) / 24.0) as f32;
             stepper.update(move |_: &mut AppState, tx: &mut Tx| {
@@ -5074,24 +5072,29 @@ fn what_scrolls_under_a_bar_fades_into_the_paper() {
                 (row.iter().map(|level| level.abs_diff(paper)).max()).expect("a row")
             };
             for (at, rows) in [
-                (0, [1.0, 0.75 * STATUS_BAR, STATUS_BAR + REACH - 2.0]),
+                (0, [1.0, 0.75 * STATUS_BAR, STATUS_BAR + REACH[0] - 2.0]),
                 (
                     1,
                     [
                         PHONE.1 - 2.0,
                         PHONE.1 - 0.75 * NAVIGATION_BAR,
-                        PHONE.1 - NAVIGATION_BAR - REACH + 2.0,
+                        PHONE.1 - NAVIGATION_BAR - REACH[1] + 2.0,
                     ],
                 ),
             ] {
-                let [outer, icons, page] = rows.map(apart);
-                edge[at] = edge[at].max(outer).max(icons);
+                let [outer, behind, page] = rows.map(apart);
+                edge[at] = edge[at].max(outer);
+                icons[at] = icons[at].max(behind);
                 inner[at] = inner[at].max(page);
             }
         }
         for at in 0..2 {
-            assert!(edge[at] <= 24, "dark {dark}: {edge:?} behind the icons");
+            // The page still shows at the edge, but loses most of its contrast behind the icons.
             assert!(inner[at] > 40, "dark {dark}: only {inner:?} shows");
+            assert!(
+                edge[at] > inner[at] / 10 && edge[at].max(icons[at]) < inner[at] / 2,
+                "dark {dark}: edge {edge:?}, icons {icons:?}, page {inner:?}"
+            );
         }
     }
 }

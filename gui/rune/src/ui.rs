@@ -1073,13 +1073,13 @@ pub fn form_scroll(key: &str, column: f32, content: El, bars: Bars, p: &Palette)
     })
 }
 
-/// How far past a system bar the paper over it fades out, in points. Android draws its icons down
-/// to near the end of the bar, so the paper only starts to clear there.
-const BAR_FADE_REACH: f32 = 12.0;
+/// How far the status and navigation shades reach past their bars, in points.
+/// The lower shade must end before the Chat composer.
+pub(crate) const BAR_FADE_REACH: [f32; 2] = [20.0, 12.0];
 
 /// What a device lays over a system bar `bar` points tall, at `scale` screen pixels a point, to
 /// cover what [`under_bars`] does.
-pub(crate) fn bar_paper(bar: f32, paper: Option<Color>, scale: f32) -> BarPaper {
+pub(crate) fn bar_paper(bar: f32, reach: f32, paper: Option<Color>, scale: f32) -> BarPaper {
     let pixels = |points: f32| (points * scale).round() as u32;
     let bar_pixels = pixels(bar);
     let level = |part: f32| (part * 255.0).round() as u8;
@@ -1089,7 +1089,7 @@ pub(crate) fn bar_paper(bar: f32, paper: Option<Color>, scale: f32) -> BarPaper 
     let [r, g, b, _] = paper.alpha(1.0).premul_srgb(1.0).map(level);
     BarPaper {
         bar: bar_pixels,
-        height: pixels(bar + BAR_FADE_REACH),
+        height: pixels(bar + reach),
         color: u32::from_be_bytes([level(paper.a), r, g, b]),
     }
 }
@@ -1102,12 +1102,12 @@ pub const BAR_FADES: [&str; 2] = ["status-bar-fade", "navigation-bar-fade"];
 /// `view` must keep its content clear of the bars at both ends.
 ///
 /// On Android `BarPaper.java` draws the paper, over the whole app, and the elements here only say
-/// where it lies. Keep its stops the same as these.
+/// where it lies. Keep the two curves in sync.
 pub fn under_bars(view: El, bars: Bars, paper: Color) -> El {
-    let fade = |key: &'static str, bar: f32, angle: f32| {
-        let height = bar + BAR_FADE_REACH;
+    let fade = |edge: usize, bar: f32, angle: f32| {
+        let height = bar + BAR_FADE_REACH[edge];
         let fade = rune::el()
-            .key(key)
+            .key(BAR_FADES[edge])
             .h(height)
             .inert()
             .a11y_hidden()
@@ -1115,42 +1115,37 @@ pub fn under_bars(view: El, bars: Bars, paper: Color) -> El {
         if cfg!(target_os = "android") {
             return fade;
         }
-        // Nearly solid over the bar's icons, then eased out to clear.
-        let at = |past: f32| (bar + past * BAR_FADE_REACH) / height;
-        let stops = [
-            (0.0, 0.97),
-            (0.75 * bar / height, 0.92),
-            (at(0.0), 0.74),
-            (at(0.5), 0.26),
-            (1.0, 0.0),
-        ];
-        fade.linear_gradient(angle, stops.map(|(at, alpha)| (at, paper.alpha(alpha))))
+        let start = bar * 0.4 / height;
+        let stops: [_; 16] = std::array::from_fn(|i| {
+            let t = 1.0 - i as f32 / 15.0;
+            let alpha = 0.78 * t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+            (1.0 - (1.0 - start) * t, paper.alpha(alpha))
+        });
+        fade.linear_gradient(angle, stops)
     };
-    let [status, navigation] = BAR_FADES;
     col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(view.pin(Some(0.0), Some(-bars.top), Some(0.0), Some(-bars.bottom)))
         .children((bars.top > 0.0).then(|| {
-            fade(status, bars.top, std::f32::consts::PI).pin(
-                Some(0.0),
-                Some(-bars.top),
-                Some(0.0),
-                None,
-            )
+            fade(0, bars.top, std::f32::consts::PI).pin(Some(0.0), Some(-bars.top), Some(0.0), None)
         }))
-        .children((bars.bottom > 0.0).then(|| {
-            fade(navigation, bars.bottom, 0.0).pin(Some(0.0), None, Some(0.0), Some(-bars.bottom))
-        }))
+        .children(
+            (bars.bottom > 0.0).then(|| {
+                fade(1, bars.bottom, 0.0).pin(Some(0.0), None, Some(0.0), Some(-bars.bottom))
+            }),
+        )
 }
 
 /// How far in from its ends `bars` and their paper cover a viewport, at most.
 fn covered(bars: Bars) -> f32 {
-    match bars.top.max(bars.bottom) {
-        bar if bar > 0.0 => bar + BAR_FADE_REACH,
-        _ => 0.0,
-    }
+    [bars.top, bars.bottom]
+        .into_iter()
+        .zip(BAR_FADE_REACH)
+        .filter(|(bar, _)| *bar > 0.0)
+        .map(|(bar, reach)| bar + reach)
+        .fold(0.0, f32::max)
 }
 
 fn scroller(
@@ -1625,9 +1620,9 @@ mod tests {
             height: 95,
             color: 0xfffa_fbfc,
         };
-        assert_eq!(bar_paper(24.0, paper, 2.625), expected);
+        assert_eq!(bar_paper(24.0, 12.0, paper, 2.625), expected);
         for (bar, paper) in [(0.0, paper), (0.1, paper), (24.0, None)] {
-            assert_eq!(bar_paper(bar, paper, 2.625), BarPaper::default());
+            assert_eq!(bar_paper(bar, 12.0, paper, 2.625), BarPaper::default());
         }
     }
 
