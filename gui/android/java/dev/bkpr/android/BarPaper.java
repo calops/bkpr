@@ -7,7 +7,9 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -29,6 +31,11 @@ final class BarPaper extends View {
 
     private final Paint paint = new Paint();
     private final Rect area = new Rect();
+    private final Paint routePaint = new Paint();
+    private final RectF route = new RectF();
+    private final Path routeClip = new Path();
+    private final int[] offset = new int[2];
+    private float radius;
     private final boolean up;
     /** What was last asked for. */
     private int bar;
@@ -50,6 +57,7 @@ final class BarPaper extends View {
     private BarPaper(Activity activity, boolean up) {
         super(activity);
         this.up = up;
+        paint.setColor(color);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setVisibility(GONE);
     }
@@ -63,11 +71,12 @@ final class BarPaper extends View {
     }
 
     /**
-     * Fade to opaque `wanted` over a bar `newBar` pixels tall, clearing `newHeight` pixels from the
-     * screen's edge, or to nothing if the bar is 0.
+     * Paper over a bar `newBar` pixels tall, clearing `newHeight` pixels from the screen's edge.
+     * With `exact`, use the frame's ARGB colours, splitting the same row mask at `card` only when
+     * the colour differs from `inside`; hide if the bar is 0.
      */
-    void show(int newBar, int newHeight, int wanted) {
-        if (newBar == bar && newHeight == height && wanted == target) {
+    void show(int newBar, int newHeight, int wanted, int inside, RectF card, float corner, boolean exact) {
+        if (!exact && route.isEmpty() && newBar == bar && newHeight == height && wanted == target) {
             return;
         }
         boolean moved = newBar > 0 && (newBar != shadedBar || newHeight != getLayoutParams().height);
@@ -80,6 +89,31 @@ final class BarPaper extends View {
             requestLayout();
         }
         removeCallbacks(step);
+        if (exact) {
+            int now = bar > 0 ? wanted : Color.TRANSPARENT;
+            boolean split = bar > 0 && wanted != inside;
+            boolean changed = split
+                    ? !route.equals(card) || radius != corner || routePaint.getColor() != inside
+                    : !route.isEmpty();
+            if (changed) {
+                if (split) {
+                    route.set(card);
+                    radius = corner;
+                    routePaint.setColor(inside);
+                } else {
+                    route.setEmpty();
+                }
+                if (color == now) {
+                    invalidate();
+                }
+            }
+            settle(now);
+            return;
+        }
+        if (!route.isEmpty()) {
+            route.setEmpty();
+            invalidate();
+        }
         boolean shown = getVisibility() == VISIBLE;
         if (bar == 0 && !shown) {
             return;
@@ -126,13 +160,16 @@ final class BarPaper extends View {
     /** Draw in `now`; a view with nothing to draw goes, so that it costs no blending. */
     private void settle(int now) {
         paint(now);
-        setVisibility(Color.alpha(now) == 0 ? GONE : VISIBLE);
+        boolean visible = Color.alpha(now) != 0 || !route.isEmpty() && routePaint.getAlpha() != 0;
+        setVisibility(visible ? VISIBLE : GONE);
     }
 
     private void paint(int now) {
-        color = now;
-        paint.setColor(now);
-        invalidate();
+        if (color != now) {
+            color = now;
+            paint.setColor(now);
+            invalidate();
+        }
     }
 
     /**
@@ -159,6 +196,26 @@ final class BarPaper extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         area.set(0, 0, getWidth(), getHeight());
-        canvas.drawBitmap(rows, null, area, paint);
+        if (route.isEmpty()) {
+            canvas.drawBitmap(rows, null, area, paint);
+            return;
+        }
+        // Both tints use the same stationary row mask. Only the clip follows the card.
+        getLocationInWindow(offset);
+        routeClip.rewind();
+        routeClip.addRoundRect(route.left - offset[0], route.top - offset[1],
+                route.right - offset[0], route.bottom - offset[1], radius, radius, Path.Direction.CW);
+        if (paint.getAlpha() != 0) {
+            int saved = canvas.save();
+            canvas.clipOutPath(routeClip);
+            canvas.drawBitmap(rows, null, area, paint);
+            canvas.restoreToCount(saved);
+        }
+        if (routePaint.getAlpha() != 0) {
+            int saved = canvas.save();
+            canvas.clipPath(routeClip);
+            canvas.drawBitmap(rows, null, area, routePaint);
+            canvas.restoreToCount(saved);
+        }
     }
 }

@@ -98,7 +98,7 @@ fn washed_rim(rim: Color, wash: Color) -> Color {
 }
 
 /// `part` of `over` in `under`, mixed gamma-encoded as Rune blends layers.
-fn blended(under: Color, over: Color, part: f32) -> Color {
+pub(crate) fn blended(under: Color, over: Color, part: f32) -> Color {
     let channel = |under: f32, over: f32| {
         let [under, over] = [under, over].map(extended_srgb_encode);
         extended_srgb_decode(under * (1.0 - part) + over * part)
@@ -1074,16 +1074,17 @@ const BAR_FADE_REACH: f32 = 12.0;
 /// What a device lays over a system bar `bar` points tall, at `scale` screen pixels a point, to
 /// cover what [`under_bars`] does.
 pub(crate) fn bar_paper(bar: f32, paper: Option<Color>, scale: f32) -> BarPaper {
-    let Some(paper) = paper.filter(|_| bar > 0.0) else {
+    let pixels = |points: f32| (points * scale).round() as u32;
+    let bar_pixels = pixels(bar);
+    let level = |part: f32| (part * 255.0).round() as u8;
+    let Some(paper) = paper.filter(|paper| bar_pixels > 0 && level(paper.a) > 0) else {
         return BarPaper::default();
     };
-    let pixels = |points: f32| (points * scale).round() as u32;
-    let level = |part: f32| (part * 255.0).round() as u8;
     let [r, g, b, _] = paper.alpha(1.0).premul_srgb(1.0).map(level);
     BarPaper {
-        bar: pixels(bar),
+        bar: bar_pixels,
         height: pixels(bar + BAR_FADE_REACH),
-        color: u32::from_be_bytes([255, r, g, b]),
+        color: u32::from_be_bytes([level(paper.a), r, g, b]),
     }
 }
 
@@ -1619,7 +1620,7 @@ mod tests {
             color: 0xfffa_fbfc,
         };
         assert_eq!(bar_paper(24.0, paper, 2.625), expected);
-        for (bar, paper) in [(0.0, paper), (24.0, None)] {
+        for (bar, paper) in [(0.0, paper), (0.1, paper), (24.0, None)] {
             assert_eq!(bar_paper(bar, paper, 2.625), BarPaper::default());
         }
     }

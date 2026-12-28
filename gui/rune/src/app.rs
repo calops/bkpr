@@ -4,7 +4,7 @@
 //! through [`AppState::flush`] to the selected [`Backend`].
 
 use crate::appearance::{self, GlassPreference, RANGES};
-use crate::back::{BackGesture, BackLayer, Shown};
+use crate::back::{BackGesture, BackLayer, PaperTravel, Shown};
 use crate::chat::{Chat, editor_selection, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
@@ -13,14 +13,14 @@ use crate::model::{
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
-use crate::ui::{COMPOSER_HEIGHT, announced, bar_paper, body, spinner, washed};
+use crate::ui::{COMPOSER_HEIGHT, announced, body, spinner, washed};
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::chat::{Arrivals, JumpHold};
 use crate::views::pane::PaneLines;
 use crate::views::usage::UsageCard;
 use crate::widgets::{Room, Widgets};
-use crate::worker::{BarPaper, Device, PushService, Services, Sink, Worker, endpoint};
+use crate::worker::{Device, PushService, Services, Sink, Worker, endpoint};
 use crate::{demo, fonts, motion, views};
 use bkpr_foreground_transport::{ChannelUpdate, PostOutcome};
 use bkpr_mobile_core::chat_widgets::Sight;
@@ -33,6 +33,10 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+mod bar_paper;
+
+use bar_paper::{BackPaper, BarLayout, BarPresentation, PaperEffect};
 
 /// Where commands go.
 pub enum Backend {
@@ -130,9 +134,7 @@ pub struct AppState {
     toast_since: Option<(Occurrence, f64)>,
     /// The terminal already took focus for the hardware keyboard.
     pane_keys: bool,
-    /// The paper the latest view wants over the system bars, and what the device last got.
-    pub(crate) bar_papers: Cell<[BarPaper; 2]>,
-    papered: Cell<Option<[BarPaper; 2]>>,
+    bars: BarPresentation,
     /// The device that lays it, or `None` where the pages draw it themselves.
     pub(crate) device: Option<Arc<dyn Device>>,
     /// The command executor.
@@ -183,8 +185,7 @@ impl AppState {
             usage_deadline: None,
             toast_since: None,
             pane_keys: false,
-            bar_papers: Cell::default(),
-            papered: Cell::default(),
+            bars: BarPresentation::default(),
             device: None,
             backend,
         }
@@ -565,13 +566,14 @@ impl AppState {
     /// `rt` has just handed a frame to the screen.
     pub(crate) fn frame_drawn(&self, rt: &Runtime<Self>) {
         self.drew(rt);
-        // The paper over the system bars goes with the frame it was made for.
-        let papers = self.bar_papers.get();
-        if let Some(device) = &self.device
-            && self.papered.replace(Some(papers)) != Some(papers)
-        {
-            device.paper_bars(papers);
+        if let Some(device) = &self.device {
+            self.bars.drawn(rt, self.paper_travel(), device.as_ref());
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settled_bar_papers(&self) -> [crate::worker::BarPaper; 2] {
+        self.bars.settled()
     }
 
     fn presence(&self) -> Presence {
@@ -872,13 +874,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.type_scale
         .set(cx.system_text_scale().clamp(TYPE_SCALES.0, TYPE_SCALES.1));
     let scale = cx.env().scale;
-    let insets = views::Insets::new(cx.safe_area(), cx.keyboard_inset(), cx.window_size());
+    let window = cx.window_size();
+    let insets = views::Insets::new(cx.safe_area(), cx.keyboard_inset(), window);
+    let bars = BarLayout {
+        window,
+        bars: [insets.bars.top, insets.bars.bottom],
+        scale,
+    };
     if let Some(id) = s.model.alert_opening() {
-        let paper = Some(p.backdrop);
-        s.bar_papers.set([
-            bar_paper(insets.bars.top, paper, scale),
-            bar_paper(insets.bars.bottom, paper, scale),
-        ]);
+        s.bars
+            .prepare(bars, [Some(p.backdrop); 2], PaperTravel::None, None);
         let loading = col()
             .center()
             .gap(12.0)
@@ -929,6 +934,23 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     } else if back {
         route = route.transition(motion::route_underneath()).mount_whole();
     }
+    let papers_travel = s.paper_travel();
+    let follows = |layer| matches!(papers_travel, PaperTravel::Open(shown, _) if shown == layer);
+    let mut papers = bar_papers(s.model.page, &p);
+    let mut back_paper = if follows(BackLayer::Page)
+        && let Some(parent) = parent(s.model.page)
+    {
+        Some(BackPaper::from(
+            &route,
+            PaperEffect::Route {
+                front: papers,
+                parent: bar_papers(parent, &p),
+                shade_key: motion::ROUTE_SHADE_KEY,
+            },
+        ))
+    } else {
+        None
+    };
     let mut beneath = Vec::new();
     if let Some(held) = travel.held()
         && let Some(parent) = parent(s.model.page)
@@ -973,14 +995,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .transition(Transition::none())
         .mount_whole()
         .child(routes);
-    let mut papers = bar_papers(s.model.page, &p);
-    // The device lays the paper over a dialog's scrim, so it takes the scrim's shade itself.
-    let dim = |papers: [Option<rune::Color>; 2]| {
-        papers.map(|paper| paper.map(|paper| washed(paper, p.scrim())))
-    };
     if let Some(page) = views::modals::new_workspace(s, &p, insets) {
+        const SHADE_KEY: &str = "new-workspace-shade";
+        if follows(BackLayer::NewWorkspace) {
+            back_paper = Some(BackPaper::from(
+                &page,
+                PaperEffect::Route {
+                    front: papers,
+                    parent: papers,
+                    shade_key: SHADE_KEY,
+                },
+            ));
+        }
         if let Some(held) = s.travel(BackLayer::NewWorkspace).held() {
-            root = root.child(motion::shade(held));
+            root = root.child(motion::shade(held).key(SHADE_KEY));
         }
         root = root.child(s.takes_back(page));
     }
@@ -989,7 +1017,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     {
         root = root.child(s.takes_back(details));
     }
+    // The paper lies above the scrim, so tint it by the same wash as the page underneath.
+    let wash = p.scrim();
+    let dim = |papers: [Option<rune::Color>; 2]| {
+        papers.map(|paper| paper.map(|paper| washed(paper, wash)))
+    };
+    let scrim = |dialog: &crate::ui::Dialog, under| {
+        BackPaper::from(
+            dialog.scrim.as_ref().unwrap_or(&dialog.surface),
+            PaperEffect::Scrim { under, wash },
+        )
+    };
     if let Some(modal) = views::modals::modal_view(s, &p, insets) {
+        if follows(BackLayer::Modal) {
+            back_paper = Some(scrim(&modal, papers));
+        }
         papers = dim(papers);
         root = root
             .children(modal.scrim)
@@ -998,14 +1040,29 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if s.model.page == Page::Chat
         && let Some(widget) = views::chat::widget::maximized(s, &p, insets)
     {
+        if follows(BackLayer::Widget) {
+            back_paper = Some(BackPaper::from(
+                &widget,
+                PaperEffect::Cover { under: papers },
+            ));
+        }
         papers = [None, None];
         root = root.child(s.takes_back(widget));
     }
     if let Some(viewer) = views::chat::viewer::view(s, &p, insets) {
+        if follows(BackLayer::Viewer) {
+            back_paper = Some(BackPaper::from(
+                &viewer,
+                PaperEffect::Cover { under: papers },
+            ));
+        }
         papers = [None, None];
         root = root.child(s.takes_back(viewer));
     }
     if let Some(consent) = views::modals::consent(s, &p, insets) {
+        if follows(BackLayer::Consent) {
+            back_paper = Some(scrim(&consent, papers));
+        }
         papers = dim(papers);
         root = root
             .children(consent.scrim)
@@ -1014,10 +1071,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(toast) = views::toast(s, &p, insets) {
         root = root.child(toast);
     }
-    let [status, navigation] = papers;
-    s.bar_papers.set([
-        bar_paper(insets.bars.top, status, scale),
-        bar_paper(insets.bars.bottom, navigation, scale),
-    ]);
+    s.bars.prepare(bars, papers, papers_travel, back_paper);
     s.takes_back(root)
 }

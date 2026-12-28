@@ -80,12 +80,32 @@ enum Phase {
     Lost,
     /// Let go this far, and on its way back.
     Returning { target: BackTarget, from: f32 },
+    /// Committed: the retained exit belongs to the view revealed by this Back.
+    Finished {
+        revealed: Option<BackTarget>,
+        waiting: Option<PromptId>,
+    },
+}
+
+/// Which part of predictive Back can still affect the paper on a drawn frame.
+#[derive(Clone, Copy)]
+pub(crate) enum PaperTravel {
+    /// No gesture pose is visible.
+    None,
+    /// A previewed layer that is still open, under a finger or awaiting its answer.
+    Open(BackLayer, u64),
+    /// The held layer is settling open again.
+    Returning(u64),
+    /// The held layer can still be drawn as it exits.
+    Finished(u64),
 }
 
 /// The system Back gesture in flight.
 #[derive(Default)]
 pub struct BackGesture {
     phase: Phase,
+    /// Fences the last drawn pose from a newer gesture handled before the next frame.
+    sequence: u64,
     committed: f32,
     /// How far the view last built shows what is held, which later steps of the same frame can
     /// leave behind.
@@ -138,14 +158,20 @@ impl AppState {
 
     /// The topmost surface Back can close, or `None` where Back leaves the app.
     pub(crate) fn back_layer(&self) -> Option<BackLayer> {
+        if self.model.alert_opening().is_some() {
+            Some(BackLayer::Alert)
+        } else if self.model.prompting() {
+            Some(BackLayer::Consent)
+        } else {
+            self.beneath_consent()
+        }
+    }
+
+    fn beneath_consent(&self) -> Option<BackLayer> {
         let model = &self.model;
         let chat = model.chat.as_ref().filter(|_| model.page == Page::Chat);
         let creation = matches!(model.modal, Some(Modal::NewWorkspace { .. }));
-        if model.alert_opening().is_some() {
-            Some(BackLayer::Alert)
-        } else if model.prompting() {
-            Some(BackLayer::Consent)
-        } else if chat.is_some_and(|chat| chat.viewer.is_some()) {
+        if chat.is_some_and(|chat| chat.viewer.is_some()) {
             Some(BackLayer::Viewer)
         } else if chat.is_some_and(|chat| chat.widgets.maximized().is_some()) {
             Some(BackLayer::Widget)
@@ -194,8 +220,11 @@ impl AppState {
     }
 
     fn back_target(&self) -> Option<BackTarget> {
+        self.target(self.back_layer()?)
+    }
+
+    fn target(&self, layer: BackLayer) -> Option<BackTarget> {
         let model = &self.model;
-        let layer = self.back_layer()?;
         let subject = match layer {
             BackLayer::Alert => Subject::Alert(model.alert_opening()?),
             BackLayer::Consent => Subject::Prompt(model.prompt_id()?),
@@ -222,9 +251,12 @@ impl AppState {
 
     /// Whether Back would still close exactly `target`, or still have to wait for it.
     fn presents(&self, target: &BackTarget) -> bool {
+        self.back_layer() == Some(target.layer) && self.matches_target(target)
+    }
+
+    fn matches_target(&self, target: &BackTarget) -> bool {
         let model = &self.model;
-        self.back_layer() == Some(target.layer)
-            && self.dismissible(target.layer) == target.dismissible
+        self.dismissible(target.layer) == target.dismissible
             && match &target.subject {
                 Subject::Alert(id) => model.alert_opening() == Some(*id),
                 Subject::Prompt(prompt) => model.shows_prompt(prompt),
@@ -395,9 +427,63 @@ impl AppState {
         let next = match &self.gesture.phase {
             Phase::Held { target, .. } if !self.presents(target) => Phase::Lost,
             Phase::Returning { target, .. } if !self.presents(target) => Phase::Idle,
+            Phase::Finished { revealed, waiting } => {
+                let layer = if waiting.as_ref().is_some_and(|id| self.waits_for_answer(id)) {
+                    self.beneath_consent()
+                } else {
+                    self.back_layer()
+                };
+                if revealed.as_ref().map(|target| target.layer) == layer
+                    && revealed
+                        .as_ref()
+                        .is_none_or(|target| self.matches_target(target))
+                {
+                    return;
+                }
+                Phase::Idle
+            }
             _ => return,
         };
         self.gesture.phase = next;
+    }
+
+    fn waits_for_answer(&self, prompt: &PromptId) -> bool {
+        self.back_layer() == Some(BackLayer::Consent)
+            && self.model.answering_prompt()
+            && self.model.shows_prompt(prompt)
+    }
+
+    /// The native paper uses the drawn preview and release of this exact gesture.
+    pub(crate) fn paper_travel(&self) -> PaperTravel {
+        let sequence = self.gesture.sequence;
+        match &self.gesture.phase {
+            Phase::Held { target, .. } if target.dismissible => {
+                PaperTravel::Open(target.layer, sequence)
+            }
+            Phase::Returning { .. } => PaperTravel::Returning(sequence),
+            Phase::Finished {
+                waiting: Some(id), ..
+            } if self.waits_for_answer(id) => PaperTravel::Open(BackLayer::Consent, sequence),
+            Phase::Finished { .. } => PaperTravel::Finished(sequence),
+            _ => PaperTravel::None,
+        }
+    }
+
+    fn finish_gesture(&mut self, target: BackTarget, viewed: f32) {
+        self.gesture.committed = viewed;
+        self.back();
+        self.gesture.committed = 0.0;
+        // A refusal can leave its scrim on screen until the exact answer comes back.
+        let waiting = match target.subject {
+            Subject::Prompt(id) if self.waits_for_answer(&id) => Some(id),
+            _ => None,
+        };
+        let revealed = if waiting.is_some() {
+            self.beneath_consent().and_then(|layer| self.target(layer))
+        } else {
+            self.back_target()
+        };
+        self.gesture.phase = Phase::Finished { revealed, waiting };
     }
 
     /// Follow one step of the system Back gesture. Returns whether it was used.
@@ -405,6 +491,8 @@ impl AppState {
         self.settle_gesture();
         match event {
             BackGestureEvent::Started { .. } => {
+                self.gesture.sequence += 1;
+                self.gesture.viewed.set(0.0);
                 let target = self.back_target();
                 if (target.as_ref()).is_some_and(|target| target.layer == BackLayer::Viewer) {
                     self.viewer.yield_to_back(Instant::now());
@@ -436,15 +524,17 @@ impl AppState {
                 match std::mem::take(&mut self.gesture.phase) {
                     Phase::Held { target, .. } => {
                         if target.dismissible {
-                            self.gesture.committed = self.gesture.viewed.get();
-                            self.back();
-                            self.gesture.committed = 0.0;
+                            self.finish_gesture(target, self.gesture.viewed.get());
                         }
+                        true
+                    }
+                    Phase::Returning { target, .. } => {
+                        self.finish_gesture(target, 0.0);
                         true
                     }
                     Phase::Lost => true,
                     // The Back button, or a system without gesture previews.
-                    Phase::Idle | Phase::Returning { .. } => self.back(),
+                    Phase::Idle | Phase::Finished { .. } => self.back(),
                 }
             }
         }
