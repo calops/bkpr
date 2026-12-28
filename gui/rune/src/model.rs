@@ -837,7 +837,9 @@ impl Remote {
 
     fn new(host: HostEntry, credential: Option<&str>, fixed: Option<&Remote>) -> Self {
         let (enabled, picks) = match (credential, fixed) {
-            (_, Some(previous)) if host.saved.is_none() => {
+            (_, Some(previous))
+                if host.saved.is_none() && host.profile == previous.host.profile =>
+            {
                 (previous.enabled, previous.picks.clone())
             }
             (Some(credential), _) => host.preferences(credential),
@@ -872,6 +874,27 @@ impl Remote {
 
     /// Replace the known session list with a verified successful result.
     pub(crate) fn replace_sessions(&mut self, sessions: Vec<SessionEntry>) {
+        if let Some(previous) = &self.sessions
+            && previous != &sessions
+            && (!self.summaries.is_empty() || !self.stale.is_empty())
+        {
+            let previous: BTreeMap<_, _> = previous
+                .iter()
+                .filter(|session| session.running)
+                .map(|session| (session.session_id.as_str(), &session.daemon_id))
+                .collect();
+            let unchanged: BTreeSet<_> = sessions
+                .iter()
+                .filter(|session| {
+                    session.running
+                        && previous.get(session.session_id.as_str()) == Some(&&session.daemon_id)
+                })
+                .map(|session| session.session_id.as_str())
+                .collect();
+            self.summaries
+                .retain(|id, _| unchanged.contains(id.as_str()));
+            self.stale.retain(|id| unchanged.contains(id.as_str()));
+        }
         self.sessions = Some(sessions);
         self.session_refresh_error = None;
         self.refreshing_sessions = false;
@@ -891,13 +914,33 @@ impl Remote {
             .map_or("", |session| session.name.as_str())
     }
 
+    fn mark_summaries_stale(&mut self) {
+        self.stale = self
+            .shown_sessions()
+            .map(|session| session.session_id.clone())
+            .collect();
+    }
+
+    fn retire_endpoint(&mut self) {
+        self.conn = match self.session_refresh_error.take() {
+            Some(message) => Conn::Failed(Fault {
+                message,
+                kind: FaultKind::SessionList,
+            }),
+            None => Conn::Off,
+        };
+    }
+
     /// Attached running sessions, in listing order.
     pub fn shown(&self) -> Vec<&SessionEntry> {
+        self.shown_sessions().collect()
+    }
+
+    fn shown_sessions(&self) -> impl Iterator<Item = &SessionEntry> {
         self.sessions
             .iter()
             .flatten()
             .filter(|session| session.running && self.picks.contains(&session.session_id))
-            .collect()
     }
 }
 
@@ -1043,6 +1086,12 @@ impl Usage {
     }
 }
 
+fn same_runtime(a: &SessionInfo, b: &SessionInfo) -> bool {
+    a.session_id == b.session_id
+        && a.daemon_id == b.daemon_id
+        && a.session_instance_id == b.session_instance_id
+}
+
 /// One opened session: its overview, disclosure and usage.
 pub struct Visit {
     /// Remote ID.
@@ -1068,6 +1117,7 @@ pub struct Visit {
     /// How far its overview is scrolled, in points.
     pub scroll: f32,
     generation: u64,
+    verified: bool,
 }
 
 impl Visit {
@@ -1086,6 +1136,7 @@ impl Visit {
             occurrence: Occurrence::fresh(),
             scroll: 0.0,
             generation: 0,
+            verified: false,
         }
     }
 
@@ -1093,16 +1144,22 @@ impl Visit {
     /// be watched anew: a watch opens its session by name, so a renamed one needs that too.
     pub(crate) fn show_catalog(&mut self, catalog: PaneCatalog) -> bool {
         let session = &catalog.session;
-        let same_runtime = self.info().is_some_and(|shown| {
-            shown.session_id == session.session_id
-                && shown.daemon_id == session.daemon_id
-                && shown.session_instance_id == session.session_instance_id
-        });
+        let same_runtime = self
+            .info()
+            .is_some_and(|shown| same_runtime(shown, session));
         let watch = self.info() != Some(session);
         if !same_runtime {
             self.usage = Usage::default();
         }
+        self.expanded.retain(|id| {
+            catalog
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.workspace_id == *id)
+        });
+        self.supersede_read(None);
         self.catalog = Some(catalog);
+        self.verified = true;
         watch
     }
 
@@ -1119,6 +1176,12 @@ impl Visit {
     fn retire_usage(&mut self) {
         self.usage.generation = 0;
         self.usage.current = false;
+    }
+
+    fn invalidate(&mut self) {
+        self.supersede_read(None);
+        self.retire_usage();
+        self.verified = false;
     }
 
     /// Which quota details are open.
@@ -1652,6 +1715,20 @@ impl Model {
         self.remotes.iter().find(|remote| remote.id() == id)
     }
 
+    /// Whether a remote's last verified list remains on screen without a live endpoint.
+    pub fn remote_offline(&self, id: &str) -> bool {
+        !self.reaches(id)
+            && self
+                .remote(id)
+                .is_some_and(|remote| remote.sessions.is_some())
+    }
+
+    /// Whether the presented catalog was verified on the live endpoint and can authorize actions.
+    pub fn visit_ready(&self) -> bool {
+        self.visit()
+            .is_some_and(|visit| visit.verified && self.reaches(&visit.remote))
+    }
+
     pub(crate) fn remote_mut(&mut self, id: &str) -> Option<&mut Remote> {
         self.remotes.iter_mut().find(|remote| remote.id() == id)
     }
@@ -1676,7 +1753,9 @@ impl Model {
 
     /// Read the device identity and saved remotes, for example at startup.
     pub fn load_setup(&mut self) {
-        self.key = Load::Loading;
+        if matches!(self.key, Load::Idle) {
+            self.key = Load::Loading;
+        }
         self.confirm_forget = false;
         self.send(Command::LoadSetup);
     }
@@ -1783,14 +1862,13 @@ impl Model {
         true
     }
 
-    /// Show the current visit's workspaces again, or once its remote is back.
+    /// Show the current visit immediately, then refresh it on the live endpoint.
     fn show_overview(&mut self) {
         self.page = Page::Workspaces;
-        if (self.visit()).is_some_and(|visit| self.reaches(&visit.remote)) {
-            self.start_usage();
-        } else {
-            self.returning = true;
-        }
+        self.returning = self
+            .visit()
+            .is_some_and(|visit| !self.reaches(&visit.remote));
+        self.refresh_visit();
     }
 
     /// Leave whatever is open for Home.
@@ -1822,7 +1900,6 @@ impl Model {
             Page::Profile => self.editor = Editor::default(),
             Page::Workspaces => {
                 if let Some(visit) = self.visit_mut() {
-                    visit.supersede_read(None);
                     visit.retire_usage();
                 }
                 self.send(Command::StopUsage);
@@ -1859,30 +1936,35 @@ impl Model {
 
     fn set_hosts(&mut self, hosts: Vec<HostEntry>) {
         let credential = self.credential();
-        let previous = std::mem::take(&mut self.remotes);
+        let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.remotes)
+            .into_iter()
+            .map(|remote| (remote.id().to_owned(), remote))
+            .collect();
         for host in hosts {
-            let old = previous.iter().find(|remote| remote.id() == host.id);
-            let mut remote = Remote::new(host, credential.as_deref(), old);
-            if let Some(old) = old
-                && old.host.profile == remote.host.profile
-            {
-                remote.conn = old.conn.clone();
-                remote.sessions = old.sessions.clone();
-                remote.session_refresh_error = old.session_refresh_error.clone();
-                remote.refreshing_sessions = old.refreshing_sessions;
-                remote.summaries = old.summaries.clone();
-                remote.password_visit = old.password_visit;
-                remote.password_attempt = old.password_attempt;
-                remote.visiting = old.visiting;
-                remote.generation = old.generation;
-            } else if old.is_some_and(|old| old.conn != Conn::Off) {
-                self.disconnect(remote.id());
+            let old = previous.remove(&host.id);
+            let mut remote = Remote::new(host, credential.as_deref(), old.as_ref());
+            if let Some(old) = old {
+                let same_scope = match (&old.host.saved, &remote.host.saved) {
+                    (Some(old), Some(new)) => old.same_enrollment(new),
+                    (None, None) => old.host.profile == remote.host.profile,
+                    _ => false,
+                };
+                if same_scope && (!old.enabled || remote.enabled) {
+                    remote = Remote {
+                        host: remote.host,
+                        enabled: remote.enabled,
+                        picks: remote.picks,
+                        ..old
+                    };
+                } else if old.conn != Conn::Off || old.sessions.is_some() {
+                    self.disconnect(remote.id());
+                }
             }
             self.remotes.push(remote);
         }
-        for old in previous {
-            if !self.remotes.iter().any(|remote| remote.id() == old.id()) && old.conn != Conn::Off {
-                self.disconnect(old.id());
+        for (id, old) in previous {
+            if old.conn != Conn::Off || old.sessions.is_some() {
+                self.disconnect(&id);
             }
         }
         let remotes = &self.remotes;
@@ -1919,28 +2001,53 @@ impl Model {
         self.pump();
     }
 
-    /// Close a remote's connection and forget its lists, chat and drafts.
+    /// Close a remote's connection and forget its lists, visits, chat and drafts.
     pub(crate) fn disconnect(&mut self, id: &str) {
+        if self.presents(id) {
+            self.show_failure(id);
+        }
+        self.forget_remote_data(id);
+        self.close_connection(id);
+    }
+
+    fn forget_remote_data(&mut self, id: &str) {
         self.parked.remove(id);
         self.chat.take_if(|chat| chat.place.remote == id);
-        self.close_connection(id);
+        self.visits.retain(|visit| visit.remote != id);
+        self.unchecked.retain(|pane| pane.remote != id);
+        if let Some(remote) = self.remote_mut(id) {
+            remote.sessions = None;
+            remote.session_refresh_error = None;
+            remote.summaries.clear();
+            remote.stale.clear();
+            remote.password_attempt = false;
+            remote.password_visit = false;
+            remote.visiting = false;
+        }
     }
 
     fn close_connection(&mut self, id: &str) {
         self.end_connection(id);
+        self.invalidate_remote_reads(id);
         if let Some(remote) = self.remote_mut(id) {
-            remote.conn = Conn::Off;
-            remote.sessions = None;
-            remote.session_refresh_error = None;
-            remote.refreshing_sessions = false;
-            remote.summaries.clear();
-            remote.stale.clear();
-            remote.generation = 0;
+            remote.retire_endpoint();
         }
         if (self.deciding.as_ref()).is_some_and(|deciding| deciding.remote == id) {
             self.revoke_decision();
         }
         self.send(Command::Disconnect(id.to_owned()));
+    }
+
+    fn invalidate_remote_reads(&mut self, id: &str) {
+        self.supersede_summary(id);
+        if let Some(remote) = self.remote_mut(id) {
+            remote.refreshing_sessions = false;
+            remote.generation = 0;
+            remote.mark_summaries_stale();
+        }
+        for visit in self.visits.iter_mut().filter(|visit| visit.remote == id) {
+            visit.invalidate();
+        }
     }
 
     /// Stop a remote's connection attempt and forget a password typed for it, before the worker
@@ -1952,6 +2059,9 @@ impl Model {
     }
 
     fn connect(&mut self, id: &str, fingerprint: String, password: Option<String>, install: bool) {
+        if password.is_some() {
+            self.forget_remote_data(id);
+        }
         let generation = self.next();
         let Some(remote) = self.remote_mut(id) else {
             return;
@@ -1994,7 +2104,7 @@ impl Model {
             self.message = Some((KEY_NEEDED.into(), true));
             return;
         };
-        let Some(remote) = self.remote(id).cloned() else {
+        let Some(remote) = self.remote(id) else {
             return;
         };
         if enabled && !remote.host.verified() {
@@ -2030,7 +2140,12 @@ impl Model {
                 });
             }
             None => {
-                self.remote_mut(id).expect("remote").enabled = enabled;
+                let remote = self.remote_mut(id).expect("remote");
+                remote.enabled = enabled;
+                if !enabled {
+                    remote.visiting = false;
+                    self.disconnect(id);
+                }
                 self.reconcile();
             }
         }
@@ -2059,11 +2174,15 @@ impl Model {
     }
 
     fn refresh_sessions(&mut self, id: &str) {
-        let generation = self.next();
-        let remote = self.remote_mut(id).expect("listed remote");
-        if remote.refreshing_sessions {
+        if !self.reaches(id)
+            || self
+                .remote(id)
+                .is_some_and(|remote| remote.refreshing_sessions)
+        {
             return;
         }
+        let generation = self.next();
+        let remote = self.remote_mut(id).expect("listed remote");
         remote.generation = generation;
         remote.refreshing_sessions = true;
         self.send(Command::ListSessions {
@@ -2285,13 +2404,8 @@ impl Model {
 
     /// Read every shown session's summary again; the last one stays up meanwhile.
     fn reset_summaries(&mut self) {
-        self.summary_in_flight = None;
         for remote in &mut self.remotes {
-            remote.stale = remote
-                .shown()
-                .into_iter()
-                .map(|session| session.session_id.clone())
-                .collect();
+            remote.mark_summaries_stale();
         }
     }
 
@@ -2303,7 +2417,7 @@ impl Model {
         }
         let mut connected = self.remotes.iter().filter(|remote| remote.connected());
         let next = connected.find_map(|remote| {
-            remote.shown().into_iter().find_map(|session| {
+            remote.shown_sessions().find_map(|session| {
                 (remote.stale.contains(&session.session_id)
                     || !remote.summaries.contains_key(&session.session_id))
                 .then(|| (remote.id().to_owned(), session.clone()))
@@ -2418,7 +2532,7 @@ impl Model {
 
     /// Whether commands reach `remote`.
     fn reaches(&self, remote: &str) -> bool {
-        self.remote(remote).is_some_and(Remote::connected)
+        self.foreground && self.remote(remote).is_some_and(Remote::connected)
     }
 
     /// Open one attached session, optionally with one workspace expanded. While its remote
@@ -2438,42 +2552,53 @@ impl Model {
             return;
         }
         self.cancel_tap();
-        if matches!(
-            self.remote(remote).map(|entry| &entry.conn),
-            Some(Conn::Failed(_))
-        ) {
-            self.show_failure(remote);
-            self.prompt_password(remote);
-            return;
+        if self.page != Page::Workspaces
+            || self.visit().is_none_or(|visit| {
+                visit.remote != remote || visit.session.session_id != session_id
+            })
+        {
+            self.leave_page();
+            let mut visit = self
+                .take_visit(remote, session_id)
+                .filter(|visit| visit.session.daemon_id == session.daemon_id)
+                .unwrap_or_else(|| Visit::new(remote, session.clone()));
+            visit.session = session;
+            self.present_visit(visit);
         }
-        let mut visit = match self.take_visit(remote, session_id) {
-            Some(visit) => Visit {
-                session: session.clone(),
-                status: Some("Refreshing workspaces…".into()),
-                ..visit
-            },
-            None => Visit::new(remote, session.clone()),
-        };
         if let Some(workspace) = workspace {
-            visit.expanded.insert(workspace.to_owned());
+            self.visit_mut()
+                .expect("presented visit")
+                .expanded
+                .insert(workspace.to_owned());
         }
-        if !self.reaches(remote) {
-            visit.status = None;
-            visit.retire_usage();
-            self.show_visit(visit);
-            self.returning = true;
+        self.returning = !self.reaches(remote);
+        self.refresh_visit();
+    }
+
+    fn refresh_visit(&mut self) {
+        let Some(visit) = self.visit().filter(|visit| self.reaches(&visit.remote)) else {
             return;
+        };
+        if !visit.refreshing {
+            let remote = visit.remote.clone();
+            let session = visit.session.clone();
+            let generation = self.next();
+            let visit = self.visit_mut().expect("presented visit");
+            visit.generation = generation;
+            visit.refreshing = true;
+            visit.status = visit
+                .catalog
+                .as_ref()
+                .map(|_| "Refreshing workspaces…".into());
+            self.send(Command::OpenSession {
+                remote,
+                generation,
+                session,
+            });
         }
-        let generation = self.next();
-        visit.generation = generation;
-        visit.refreshing = true;
-        self.show_visit(visit);
-        self.send(Command::OpenSession {
-            remote: remote.to_owned(),
-            generation,
-            session,
-        });
-        self.start_usage();
+        if self.visit_ready() {
+            self.start_usage();
+        }
     }
 
     /// Take the retained visit of one session.
@@ -2485,27 +2610,35 @@ impl Model {
         self.visits.remove(position)
     }
 
-    /// Present `visit`, dropping the oldest retained one when there are too many.
-    pub(crate) fn show_visit(&mut self, mut visit: Visit) {
+    /// Present a verified alert visit instead of any summary pending for its remote.
+    pub(crate) fn show_visit(&mut self, visit: Visit) {
+        self.supersede_summary(&visit.remote);
+        self.present_visit(visit);
+    }
+
+    fn present_visit(&mut self, mut visit: Visit) {
         visit.occurrence = Occurrence::fresh();
         self.visits.push_front(visit);
         self.visits.truncate(RETAINED_VISITS);
         self.page = Page::Workspaces;
-        self.summary_in_flight = None;
     }
 
     pub(crate) fn start_usage(&mut self) {
-        let generation = self.next();
-        let Some(visit) = self.visits.front_mut() else {
+        let Some(visit) = self
+            .visit()
+            .filter(|visit| visit.verified && visit.usage.generation == 0)
+        else {
             return;
         };
         let Some(session) = visit.info().cloned() else {
             return;
         };
-        visit.usage.generation = generation;
-        visit.usage.current = false;
-        visit.usage.error = None;
         let remote = visit.remote.clone();
+        let generation = self.next();
+        let usage = &mut self.visit_mut().expect("presented visit").usage;
+        usage.generation = generation;
+        usage.current = false;
+        usage.error = None;
         self.send(Command::WatchUsage {
             remote,
             generation,
@@ -2586,10 +2719,9 @@ impl Model {
 
     fn creation_allowed(&self) -> bool {
         self.page == Page::Workspaces
+            && self.visit_ready()
             && self.visit().is_some_and(|visit| {
-                self.reaches(&visit.remote)
-                    && visit.info().is_some()
-                    && !matches!(visit.creation, Creation::Creating | Creation::Unknown(_))
+                !matches!(visit.creation, Creation::Creating | Creation::Unknown(_))
             })
     }
 
@@ -2615,12 +2747,7 @@ impl Model {
 
     /// Open the new-workspace page for the connected session.
     pub fn open_new_workspace(&mut self) {
-        if self.page == Page::Workspaces
-            && !self.creating()
-            && self
-                .visit()
-                .is_some_and(|visit| self.reaches(&visit.remote))
-        {
+        if self.page == Page::Workspaces && !self.creating() && self.visit_ready() {
             self.modal = Some(Modal::NewWorkspace {
                 error: None,
                 form: Occurrence::fresh(),
@@ -2662,7 +2789,7 @@ impl Model {
 
     /// Open one pane of the current visit. Does nothing until its remote is connected.
     pub fn open_pane(&mut self, pane_id: &str) {
-        let Some(visit) = self.visit().filter(|visit| self.reaches(&visit.remote)) else {
+        let Some(visit) = self.visit().filter(|_| self.visit_ready()) else {
             return;
         };
         let Some(catalog) = &visit.catalog else {
@@ -2685,6 +2812,7 @@ impl Model {
         let generation = self.next();
         if let Some(visit) = self.visit_mut() {
             visit.supersede_read(Some(SHOWING_CACHED));
+            visit.retire_usage();
         }
         self.send(Command::StopUsage);
         let mut pane = PaneView {
@@ -2948,7 +3076,7 @@ impl Model {
 
     /// Open a workspace's chat once connected, on the message a notification points at if any.
     pub(crate) fn open_chat_at(&mut self, workspace: &str, target: Option<ChatTarget>) {
-        let Some(visit) = self.visit().filter(|visit| self.reaches(&visit.remote)) else {
+        let Some(visit) = self.visit().filter(|_| self.visit_ready()) else {
             return;
         };
         let Some(catalog) = &visit.catalog else {
@@ -2971,6 +3099,7 @@ impl Model {
         let remote = place.remote.clone();
         if let Some(visit) = self.visit_mut() {
             visit.supersede_read(Some(SHOWING_CACHED));
+            visit.retire_usage();
         }
         debug_assert!(
             (self.chat.as_ref()).is_none_or(|chat| chat.editor.is_none()),
@@ -3118,9 +3247,17 @@ impl Model {
             if let Some(chat) = &mut self.chat {
                 chat.pause();
             }
-            if let Some(visit) = self.visits.front_mut() {
-                visit.supersede_read(None);
-                visit.retire_usage();
+            let passwords: Vec<_> = self
+                .remotes
+                .iter()
+                .filter(|remote| remote.password_visit)
+                .map(|remote| remote.id().to_owned())
+                .collect();
+            for id in passwords {
+                self.disconnect(&id);
+            }
+            for visit in &mut self.visits {
+                visit.invalidate();
             }
             for remote in &mut self.remotes {
                 if remote.conn == Conn::Off {
@@ -3128,18 +3265,12 @@ impl Model {
                 }
                 remote.generation = 0;
                 remote.refreshing_sessions = false;
-                remote.summaries.clear();
-                if matches!(&remote.conn, Conn::Failed(fault) if fault.kind == FaultKind::SessionList)
+                remote.mark_summaries_stale();
+                if matches!(&remote.conn, Conn::Failed(fault) if matches!(fault.kind, FaultKind::SessionList | FaultKind::Authority))
                 {
                     continue;
                 }
-                remote.conn = match remote.session_refresh_error.take() {
-                    Some(message) => Conn::Failed(Fault {
-                        message,
-                        kind: FaultKind::SessionList,
-                    }),
-                    None => Conn::Off,
-                };
+                remote.retire_endpoint();
             }
             self.send(Command::StopAll);
             return;
@@ -3149,47 +3280,80 @@ impl Model {
             Page::Pane => self.pane.as_ref().is_some_and(|pane| pane.resumes),
             _ => false,
         };
-        let unavailable = self
-            .remotes
-            .iter()
-            .find(|remote| {
-                matches!(&remote.conn, Conn::Failed(fault) if fault.kind == FaultKind::SessionList)
-                    && self.presents(remote.id())
-            })
-            .map(|remote| remote.id().to_owned());
-        if let Some(id) = unavailable {
-            self.show_failure(&id);
-        }
         self.reconcile();
         self.push_changed();
     }
 
     /// Continue the presented page on `remote`, which just connected after the app came back.
     fn return_to_page(&mut self, remote: &str) {
-        let Some(visit) = self
-            .visits
-            .front()
-            .filter(|visit| self.returning && visit.remote == remote)
-        else {
+        if !self.returning || self.visit().is_none_or(|visit| visit.remote != remote) {
             return;
-        };
+        }
         self.returning = false;
         match self.page {
-            Page::Workspaces => {
-                let session = visit.session.session_id.clone();
-                let runs = self.remote(remote).is_some_and(|entry| {
-                    (entry.sessions.iter().flatten())
-                        .any(|listed| listed.session_id == session && listed.running)
-                });
-                if runs {
-                    self.open_session(remote, &session, None);
-                } else {
-                    self.session_refused(remote, &session, SESSION_GONE.into());
-                }
-            }
+            Page::Workspaces => self.refresh_visit(),
             Page::Chat => self.with_chat(|chat, generation| chat.resume(generation)),
             Page::Pane => self.resume_pane(),
             _ => {}
+        }
+    }
+
+    fn reconcile_listed_visits(&mut self, remote: &str) {
+        let presented_session = self
+            .presents(remote)
+            .then(|| self.visit().map(|visit| visit.session.session_id.clone()))
+            .flatten();
+        let sessions = self
+            .remotes
+            .iter()
+            .find(|entry| entry.id() == remote)
+            .and_then(|entry| entry.sessions.as_deref())
+            .unwrap_or_default();
+        let selected = |id: &str| {
+            sessions
+                .iter()
+                .find(|entry| entry.running && entry.session_id == id)
+        };
+        let mut changed_runtime = false;
+        self.visits.retain_mut(|visit| {
+            if visit.remote != remote {
+                return true;
+            }
+            let Some(session) = selected(&visit.session.session_id) else {
+                return false;
+            };
+            if session.daemon_id != visit.session.daemon_id {
+                let occurrence = visit.occurrence;
+                changed_runtime |= presented_session.as_ref() == Some(&session.session_id);
+                *visit = Visit {
+                    occurrence,
+                    ..Visit::new(remote, session.clone())
+                };
+            } else if visit.session != *session {
+                visit.session = session.clone();
+            }
+            true
+        });
+        if let Some(id) = presented_session {
+            if selected(&id).is_none() {
+                self.go_home();
+                self.session_refused(remote, &id, SESSION_GONE.into());
+            } else if changed_runtime {
+                self.leave_page();
+                self.modal = None;
+                self.show_overview();
+            }
+        }
+    }
+
+    /// Retire pending Home results of a remote whose catalog was read by another path.
+    pub(crate) fn supersede_summary(&mut self, remote: &str) {
+        if self
+            .summary_in_flight
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == remote)
+        {
+            self.summary_in_flight = None;
         }
     }
 
@@ -3215,6 +3379,20 @@ impl Model {
                 };
                 if previous != self.credential() {
                     self.push_identity_changed(paired.unwrap_or_default());
+                    if previous.is_some() {
+                        let ids: Vec<_> = self
+                            .remotes
+                            .iter()
+                            .map(|remote| remote.id().to_owned())
+                            .collect();
+                        for id in ids {
+                            self.disconnect(&id);
+                            let remote = self.remote_mut(&id).expect("listed remote");
+                            remote.enabled = false;
+                            remote.picks.clear();
+                        }
+                        self.reconcile_approvals();
+                    }
                 }
                 if self.hosts_loaded {
                     let hosts = self
@@ -3321,10 +3499,10 @@ impl Model {
                 generation,
                 status,
             } => {
-                let Some(entry) = self
-                    .remote_mut(&remote)
-                    .filter(|entry| entry.generation == generation)
-                else {
+                let Some(entry) = self.remote_mut(&remote).filter(|entry| {
+                    entry.generation == generation
+                        && matches!(entry.conn, Conn::Connecting(_) | Conn::Retrying(_))
+                }) else {
                     return;
                 };
                 match status {
@@ -3334,15 +3512,21 @@ impl Model {
                         entry.conn = Conn::Connected;
                         entry.replace_sessions(sessions);
                         self.reconcile_chat_sessions(&remote);
+                        self.reconcile_listed_visits(&remote);
                         self.return_to_page(&remote);
-                        self.reconcile_approvals();
+                        self.refresh_approvals(&remote);
                         self.pump();
                     }
                     Discovery::Failed(fault) => {
                         let asks = !entry.password_attempt;
+                        let invalid =
+                            matches!(fault.kind, FaultKind::Authority | FaultKind::Password);
                         entry.conn = Conn::Failed(fault);
-                        if self.presents(&remote) {
+                        if self.presents(&remote) && (invalid || self.page != Page::Workspaces) {
                             self.show_failure(&remote);
+                        }
+                        if invalid {
+                            self.forget_remote_data(&remote);
                         }
                         if asks {
                             self.prompt_password(&remote);
@@ -3355,7 +3539,6 @@ impl Model {
                 generation,
                 result,
             } => {
-                let shown = self.page == Page::Manage;
                 let Some(entry) = self
                     .remote_mut(&remote)
                     .filter(|entry| entry.generation == generation && entry.refreshing_sessions)
@@ -3365,16 +3548,38 @@ impl Model {
                 entry.refreshing_sessions = false;
                 match result {
                     Ok(sessions) => {
-                        entry.replace_sessions(sessions);
+                        let superseded =
+                            self.summary_in_flight
+                                .as_ref()
+                                .is_some_and(|(id, session, _)| {
+                                    id == &remote
+                                        && self.remote(id).and_then(|entry| {
+                                            entry
+                                                .sessions
+                                                .iter()
+                                                .flatten()
+                                                .find(|listed| &listed.session_id == session)
+                                        }) != sessions
+                                            .iter()
+                                            .find(|listed| &listed.session_id == session)
+                                });
+                        self.remote_mut(&remote)
+                            .expect("listed remote")
+                            .replace_sessions(sessions);
+                        if superseded {
+                            self.supersede_summary(&remote);
+                        }
                         self.reconcile_chat_sessions(&remote);
-                        self.update_approvals(Some(&remote));
+                        self.reconcile_listed_visits(&remote);
+                        self.refresh_approvals(&remote);
+                        self.pump();
                     }
                     Err(fault) if fault.kind == FaultKind::SessionList => {
                         entry.session_refresh_error = Some(fault.message);
                     }
-                    Err(fault) if shown && fault.kind != FaultKind::Offline => {
+                    Err(fault) if fault.kind != FaultKind::Offline => {
                         let message = format!("Could not refresh sessions: {}", fault.message);
-                        self.host_failed(&remote, message, fault.kind == FaultKind::Authority);
+                        self.host_failed(&remote, message, fault.kind, true);
                     }
                     Err(_) => {}
                 }
@@ -3385,72 +3590,92 @@ impl Model {
                 session_id,
                 result,
             } => {
-                if self
+                if !self
                     .summary_in_flight
                     .as_ref()
-                    .map(|(_, _, current)| *current)
-                    != Some(generation)
+                    .is_some_and(|(id, session, current)| {
+                        id == &remote && session == &session_id && *current == generation
+                    })
                 {
                     return;
                 }
                 self.summary_in_flight = None;
-                if let Some(entry) = self.remote_mut(&remote) {
-                    let summary = match result {
-                        Ok(catalog) => Summary::Ready(
-                            catalog
-                                .workspaces
-                                .iter()
-                                .map(|workspace| {
-                                    (
-                                        workspace.workspace_id.clone(),
-                                        workspace.workspace_name.clone(),
-                                        workspace.panes.len(),
-                                    )
-                                })
-                                .collect(),
-                        ),
-                        Err(fault) if fault.kind == FaultKind::Refused => {
-                            Summary::Unavailable(fault.message)
+                match result {
+                    Err(fault)
+                        if matches!(fault.kind, FaultKind::Authority | FaultKind::Password) =>
+                    {
+                        let message = format!("Could not read workspaces: {}", fault.message);
+                        self.host_failed(&remote, message, fault.kind, true);
+                    }
+                    result => {
+                        let Some(entry) = self.remote_mut(&remote) else {
+                            return;
+                        };
+                        entry.stale.remove(&session_id);
+                        match result {
+                            Ok(catalog) => {
+                                let summary = Summary::Ready(
+                                    catalog
+                                        .workspaces
+                                        .into_iter()
+                                        .map(|workspace| {
+                                            (
+                                                workspace.workspace_id,
+                                                workspace.workspace_name,
+                                                workspace.panes.len(),
+                                            )
+                                        })
+                                        .collect(),
+                                );
+                                entry.summaries.insert(session_id, summary);
+                            }
+                            Err(fault) if fault.kind == FaultKind::Refused => {
+                                entry
+                                    .summaries
+                                    .insert(session_id, Summary::Unavailable(fault.message));
+                            }
+                            Err(_) => {
+                                entry
+                                    .summaries
+                                    .entry(session_id)
+                                    .or_insert_with(|| Summary::Unavailable(String::new()));
+                            }
                         }
-                        Err(_) => Summary::Unavailable(String::new()),
-                    };
-                    entry.stale.remove(&session_id);
-                    entry.summaries.insert(session_id, summary);
+                    }
                 }
                 self.pump();
             }
             Event::Catalog { generation, result } => {
-                let Some(visit) = self
+                let Some(position) = self
                     .visits
-                    .front_mut()
-                    .filter(|visit| visit.generation == generation)
+                    .iter()
+                    .position(|visit| visit.refreshing && visit.generation == generation)
                 else {
                     return;
                 };
-                visit.refreshing = false;
+                let presented = position == 0 && self.page == Page::Workspaces;
+                let visit = &mut self.visits[position];
+                visit.supersede_read(None);
                 match result {
                     Ok(catalog) => {
-                        let missing: Vec<String> = visit
-                            .expanded
-                            .iter()
-                            .filter(|id| {
-                                !catalog
-                                    .workspaces
-                                    .iter()
-                                    .any(|workspace| &&workspace.workspace_id == id)
-                            })
-                            .cloned()
-                            .collect();
-                        visit.status = (!missing.is_empty())
-                            .then(|| "That workspace is no longer available.".into());
+                        let missing = visit.expanded.iter().any(|id| {
+                            !catalog
+                                .workspaces
+                                .iter()
+                                .any(|workspace| workspace.workspace_id == *id)
+                        });
+                        visit.status =
+                            missing.then(|| "That workspace is no longer available.".into());
                         if let Creation::Unknown(_) = visit.creation {
                             visit.creation = Creation::Idle;
                         }
                         let remote = visit.remote.clone();
                         (self.unchecked).retain(|pane| !pane.ended(&remote, &catalog));
-                        let watch = visit.show_catalog(catalog);
-                        self.reconcile_chat_workspaces(&remote);
-                        if watch && self.page == Page::Workspaces {
+                        if visit.show_catalog(catalog) {
+                            visit.retire_usage();
+                        }
+                        if presented {
+                            self.reconcile_chat_workspaces(&remote);
                             self.start_usage();
                         }
                     }
@@ -3461,10 +3686,15 @@ impl Model {
                         let remote = visit.remote.clone();
                         if fault.kind == FaultKind::Refused {
                             let session = visit.session.session_id.clone();
+                            if presented {
+                                self.go_home();
+                            }
                             self.session_refused(&remote, &session, fault.message);
                         } else {
+                            // Failure after discovery must not loop discovery and inspection.
+                            let retry = visit.verified;
                             let message = format!("Could not read workspaces: {}", fault.message);
-                            self.host_failed(&remote, message, fault.kind == FaultKind::Authority);
+                            self.host_failed(&remote, message, fault.kind, retry);
                         }
                     }
                 }
@@ -3480,15 +3710,19 @@ impl Model {
                 };
                 let presented = position == 0 && self.page == Page::Workspaces;
                 let visit = &mut self.visits[position];
+                let mut recheck = false;
                 visit.creation_request = None;
                 visit.creation = match outcome {
                     CreationOutcome::Accepted(catalog) => {
-                        // A daemon that restarted meanwhile no longer has what was created.
-                        if visit.info().is_some_and(|session| {
-                            session.session_instance_id == catalog.session.session_instance_id
-                        }) {
+                        // The receipt wins over reads already dispatched, but cannot verify a
+                        // new endpoint or put a retired runtime back.
+                        if visit
+                            .info()
+                            .is_some_and(|session| same_runtime(session, &catalog.session))
+                        {
                             visit.supersede_read(None);
                             visit.catalog = Some(catalog);
+                            recheck = presented && !visit.verified;
                         }
                         if presented && matches!(self.modal, Some(Modal::NewWorkspace { .. })) {
                             self.modal = None;
@@ -3501,6 +3735,9 @@ impl Model {
                         Creation::Unknown(format!("{CREATION_UNKNOWN}\n{error}"))
                     }
                 };
+                if recheck {
+                    self.refresh_visit();
+                }
             }
             Event::Usage { generation, result } => {
                 let now = crate::chat::now_ms();
@@ -3522,7 +3759,7 @@ impl Model {
                         visit.usage.error = None;
                     }
                     Err(error) => {
-                        visit.usage.current = false;
+                        visit.retire_usage();
                         visit.usage.error = Some(error);
                     }
                 }
@@ -3568,7 +3805,7 @@ impl Model {
                     }
                     Err(fault) => {
                         let message = format!("Pane watch ended: {}", fault.message);
-                        self.host_failed(&remote, message, fault.kind == FaultKind::Authority);
+                        self.host_failed(&remote, message, fault.kind, true);
                         return;
                     }
                 };
@@ -3785,7 +4022,7 @@ impl Model {
         }
         if lost {
             let message = "Authority changed; review this remote before reconnecting";
-            self.host_failed(remote, message.into(), true);
+            self.host_failed(remote, message.into(), FaultKind::Authority, false);
         }
     }
 
@@ -3843,62 +4080,84 @@ impl Model {
         }
     }
 
-    /// Retire the dead connection and its visits. Keep drafts and their receipts for reconnect
-    /// unless authority changed. Explain it on Manage or warn about an off-screen post.
-    fn host_failed(&mut self, id: &str, mut message: String, terminal: bool) {
+    /// Retire the dead endpoint. Only same-scope metadata and drafts may survive a transport loss.
+    fn host_failed(&mut self, id: &str, mut message: String, kind: FaultKind, retry: bool) {
+        let terminal = matches!(kind, FaultKind::Authority | FaultKind::Password);
         let shown = self.presents(id);
         let (input, post) = self.unconfirmed(id);
         if post && !shown {
             self.show_toast("Post unconfirmed. Check history.");
         }
-        if terminal {
-            self.disconnect(id);
-        } else {
-            if let Some(chat) = self.chat_of(id) {
-                chat.leave();
-            }
-            self.close_connection(id);
+        let forget = terminal || self.remote(id).is_some_and(|remote| remote.password_visit);
+        if forget {
+            self.forget_remote_data(id);
+        } else if let Some(chat) = self.chat_of(id) {
+            chat.leave();
         }
-        self.visits.retain(|visit| visit.remote != id);
+        self.close_connection(id);
         if self.pane.take_if(|pane| pane.remote == id).is_some() {
             self.clipboard.interrupt();
         }
-        if terminal && let Some(entry) = self.remote_mut(id) {
+        if (terminal || !retry)
+            && let Some(entry) = self.remote_mut(id)
+        {
             entry.conn = Conn::Failed(Fault {
-                message: std::mem::take(&mut message),
-                kind: FaultKind::Authority,
+                message: if terminal {
+                    std::mem::take(&mut message)
+                } else {
+                    message.clone()
+                },
+                kind: kind.clone(),
             });
         }
         if shown {
             self.send(Command::StopUsage);
             self.modal = None;
-            self.returning = false;
-            self.page = Page::Manage;
-            self.message = None;
+            if !forget && self.page == Page::Workspaces {
+                self.returning = true;
+                if let Some(visit) = self.visit_mut() {
+                    visit.status = Some(message.clone());
+                }
+            } else {
+                self.returning = false;
+                self.page = Page::Manage;
+                self.message = None;
+            }
         }
         if self.page == Page::Manage {
             self.report_failure(message, input, post);
         }
         self.reconcile();
+        if kind == FaultKind::Password {
+            self.prompt_password(id);
+        }
     }
 
     /// A session refused to open: forget its visit and show why on its Home card, or above the
     /// cards if it has none, as after an alert of a remote that is switched off.
     fn session_refused(&mut self, id: &str, session: &str, message: String) {
+        if self
+            .summary_in_flight
+            .as_ref()
+            .is_some_and(|(remote, pending, _)| remote == id && pending == session)
+        {
+            self.summary_in_flight = None;
+        }
         self.visits
             .retain(|visit| visit.remote != id || visit.session.session_id != session);
-        self.go_home();
         let Some(entry) = self
             .remote_mut(id)
             .filter(|entry| (entry.shown().iter()).any(|attached| attached.session_id == session))
         else {
             self.push.notice = message;
+            self.pump();
             return;
         };
         entry.stale.remove(session);
         entry
             .summaries
             .insert(session.to_owned(), Summary::Unavailable(message));
+        self.pump();
     }
 
     fn input_outcome(&mut self, generation: u64, outcome: PaneInputOutcome, submitted: bool) {
@@ -4349,6 +4608,14 @@ mod tests {
         });
         assert!(sends(&mut model));
         model.open_pane("pane-shell");
+        assert!(!watches_pane(&mut model));
+        let generation = model.visit().unwrap().generation;
+        model.apply(Event::Catalog {
+            generation,
+            result: Ok(crate::fixtures::catalog()),
+        });
+        assert!(!watches_pane(&mut model)); // The earlier tap was not replayed.
+        model.open_pane("pane-shell");
         assert!(watches_pane(&mut model));
     }
 
@@ -4483,6 +4750,19 @@ mod tests {
                 .any(|command| matches!(command, Command::Create { .. }))
         );
         model.create_workspace("notes");
+        assert!(model.take_commands().is_empty());
+        let generation = model.visit().unwrap().generation;
+        model.apply(Event::Catalog {
+            generation,
+            result: Ok(crate::fixtures::catalog()),
+        });
+        assert!(
+            !model
+                .take_commands()
+                .iter()
+                .any(|command| matches!(command, Command::Create { .. }))
+        );
+        model.create_workspace("notes");
         assert!(matches!(
             model.take_commands().as_slice(),
             [Command::Create { workspace: None, name: Some(name), .. }] if name == "notes"
@@ -4526,7 +4806,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_reconnect_is_explained_on_manage_and_keeps_the_chat() {
+    fn a_refused_key_cannot_hand_its_cache_to_a_password_visit() {
         type Open = fn(&mut Model);
         let pages: [Open; 3] = [
             |_| {},
@@ -4537,7 +4817,6 @@ mod tests {
             let mut model = workspaces();
             model.receive_usage(crate::fixtures::usage(crate::chat::now_ms()));
             open(&mut model);
-            let chat = model.chat.is_some();
             model.set_foreground(false);
             let usage = &model.visit().unwrap().usage;
             assert!(usage.projection.is_some() && !usage.current);
@@ -4559,14 +4838,19 @@ mod tests {
             );
             assert_eq!(model.message, None);
             assert!(matches!(model.modal, Some(Modal::Password { .. })));
-            assert!(model.visit().is_some() && model.chat.is_some() == chat);
-            // Its cached card leads to the same explanation instead of a dead page.
-            model.modal = None;
-            model.go_home();
+            assert!(model.visit().is_none() && model.chat.is_none());
+            assert!(model.remote("cli").unwrap().sessions.is_none());
+
+            model.submit_password("fixture".into());
+            discovered(&mut model);
             model.open_session("cli", "s1", None);
-            assert_eq!(model.page, Page::Manage);
-            assert_eq!(model.message, None);
-            assert!(matches!(model.modal, Some(Modal::Password { .. })));
+            assert!(model.visit().unwrap().catalog.is_none());
+            assert!(!model.visit_ready());
+            read_workspaces(&mut model, "password-only");
+            assert!(model.visit_ready());
+            model.set_foreground(false);
+            assert!(model.visit().is_none());
+            assert!(model.remote("cli").unwrap().sessions.is_none());
         }
     }
 
@@ -4657,7 +4941,8 @@ mod tests {
                 }),
             ));
             assert_eq!(model.page, Page::Manage);
-            assert!(model.visits.is_empty() && model.pane.is_none());
+            assert_eq!(model.visits.is_empty(), !reconnects);
+            assert!(model.pane.is_none());
             // The card keeps the reason unless its remote reconnects by itself.
             let reason = "Pane watch ended: early eof";
             if reconnects {
@@ -4813,7 +5098,8 @@ mod tests {
 
         model.set_foreground(false);
         model.set_foreground(true);
-        assert_eq!(model.page, Page::Manage);
+        assert_eq!(model.page, Page::Workspaces);
+        assert!(model.remote_offline("cli"));
         assert_eq!(failure(&model, "cli"), list_refusal().message);
         assert!(
             !model
@@ -4868,28 +5154,21 @@ mod tests {
                 });
             }
             model.open_manage();
-            let left = model.remote("cli").unwrap().generation;
-            model.go_home();
-            model.apply(failed(left, &kind));
-            assert!(model.remote("cli").unwrap().connected());
-            model.open_manage();
-            model.apply(failed(left, &kind));
-            assert!(model.remote("cli").unwrap().connected());
-
-            model.take_commands();
-            let earlier = Some(("about another remote".to_owned(), true));
-            model.message = earlier.clone();
             let generation = model.remote("cli").unwrap().generation;
+            model.go_home();
+            model.take_commands();
             model.apply(failed(generation, &kind));
             assert!(!model.remote("cli").unwrap().connected());
             assert!(model.remote("other").unwrap().connected());
-            assert_eq!(model.page, Page::Manage);
-            let reason = "Could not refresh sessions: early eof";
+            assert_eq!(model.page, Page::Home);
             if reconnects {
-                assert_eq!(model.message, Some((reason.into(), true)));
+                assert!(model.remote_offline("cli"));
             } else {
-                assert_eq!(failure(&model, "cli"), reason);
-                assert_eq!(model.message, earlier);
+                assert_eq!(
+                    failure(&model, "cli"),
+                    "Could not refresh sessions: early eof"
+                );
+                assert!(model.remote("cli").unwrap().sessions.is_none());
             }
             let commands = model.take_commands();
             let disconnected: Vec<_> = (commands.iter())
@@ -5993,8 +6272,15 @@ mod tests {
             });
             let visit = model.visit().unwrap();
             assert_eq!(visit.creation, settled);
-            assert!(!visit.refreshing);
             assert_eq!(visit.catalog.as_ref().unwrap().workspaces.len(), 2);
+            assert!(!model.visit_ready());
+            let commands = model.take_commands();
+            assert_eq!(
+                commands.iter().any(|command| matches!(command,
+                    Command::OpenSession { generation, .. } if *generation != read
+                )),
+                settled == Creation::Idle,
+            );
         }
     }
 
@@ -6588,9 +6874,9 @@ mod tests {
             generation: watch,
             result: Ok(outdated("3.0.0")),
         });
-        let (_, messages, notice) = usage(&model);
+        let (_, messages, _) = usage(&model);
         assert!(messages[0].contains("2.0.0"));
-        assert!(notice.starts_with("Cached observations"));
+        assert!(!model.visit().unwrap().usage.current);
     }
 
     /// Two saved remotes that are connected, each with its session "s1" attached, and their IDs.
@@ -6667,6 +6953,188 @@ mod tests {
             read_workspaces(&mut model, "renamed");
             assert_eq!(shown(&model), (Some("renamed".into()), None));
             model.back();
+        }
+    }
+
+    #[test]
+    fn a_workspace_survives_loss_and_revisit_without_replaying_offline_taps() {
+        let mut model = workspaces();
+        let coverage = || crate::fixtures::usage(crate::chat::now_ms());
+        model.receive_usage(coverage());
+        let old_usage = model.visit().unwrap().usage.generation;
+        let old_summary = model.summary_in_flight.as_ref().unwrap().2;
+        model.apply(Event::Summary {
+            remote: "cli".into(),
+            generation: old_summary,
+            session_id: "s1".into(),
+            result: Ok(crate::fixtures::catalog()),
+        });
+        let summary = model.remote("cli").unwrap().summaries["s1"].clone();
+        model.toggle_workspace("workspace-rune");
+        model.visit_mut().unwrap().scroll = 95.0;
+        model.back();
+        model.open_session("cli", "s1", None);
+        let old_catalog = model.visit().unwrap().generation;
+        let old_summary = model.summary_in_flight.as_ref().unwrap().2;
+        model.take_commands();
+        model.apply(Event::Catalog {
+            generation: old_catalog,
+            result: Err(Fault::other("connection dropped")),
+        });
+
+        let kept = |model: &Model| {
+            assert_eq!(model.page, Page::Workspaces);
+            let visit = model.visit().unwrap();
+            assert!(visit.catalog.is_some());
+            assert!(visit.expanded.contains("workspace-rune"));
+            assert_eq!(visit.scroll, 95.0);
+            assert!(visit.usage.projection.is_some());
+            assert!(!visit.usage.current);
+        };
+        kept(&model);
+        let (reconnecting, _) = connecting(&mut model);
+        assert!(model.remote_offline("cli"));
+        assert_eq!(model.remote("cli").unwrap().summaries["s1"], summary);
+
+        model.back();
+        assert_eq!(attached(&model, "cli"), ["s1"]);
+        model.open_manage();
+        assert!(model.remote_offline("cli"));
+        assert!(
+            model
+                .remote("cli")
+                .unwrap()
+                .sessions
+                .as_ref()
+                .unwrap()
+                .len()
+                > 1
+        );
+        model.toggle_session("cli", "s2", true);
+        model.back();
+        model.open_session("cli", "s1", None);
+        kept(&model);
+        assert_eq!(attached(&model, "cli"), ["s1"]);
+        model.apply(Event::Summary {
+            remote: "cli".into(),
+            generation: old_summary,
+            session_id: "s1".into(),
+            result: Ok(PaneCatalog {
+                workspaces: Vec::new(),
+                ..crate::fixtures::catalog()
+            }),
+        });
+        model.apply(Event::Usage {
+            generation: old_usage,
+            result: Ok(UsageView::default()),
+        });
+        assert_eq!(model.remote("cli").unwrap().summaries["s1"], summary);
+
+        model.apply(discovery(
+            "cli",
+            reconnecting,
+            Discovery::Failed(Fault::other("still offline")),
+        ));
+        kept(&model);
+        assert!(model.remote_offline("cli"));
+        model.retry("cli");
+        let (retried, _) = connecting(&mut model);
+        model.apply(discovery(
+            "cli",
+            retried,
+            Discovery::Connected(vec![session("s1")]),
+        ));
+        let commands = model.take_commands();
+        let reads: Vec<_> = commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::OpenSession { generation, .. } => Some(*generation),
+                _ => None,
+            })
+            .collect();
+        let [fresh] = reads[..] else {
+            panic!("expected one catalog read, got {reads:?}")
+        };
+        model.back();
+        model.open_session("cli", "s1", None);
+        model.open_pane("pane-shell");
+        model.open_chat("workspace-rune");
+        model.new_shell("workspace-rune");
+        model.open_new_workspace();
+        assert!(model.modal.is_none());
+        assert!(!model.take_commands().iter().any(|command| matches!(
+            command,
+            Command::OpenSession { .. }
+                | Command::WatchUsage { .. }
+                | Command::WatchPane { .. }
+                | Command::ListChannels { .. }
+                | Command::Create { .. }
+        )));
+        model.apply(Event::Catalog {
+            generation: old_catalog,
+            result: Ok(crate::fixtures::catalog()),
+        });
+        assert!(!model.visit_ready());
+        kept(&model);
+
+        model.apply(Event::Catalog {
+            generation: fresh,
+            result: Ok(crate::fixtures::catalog()),
+        });
+        assert!(model.visit_ready());
+        let commands = model.take_commands();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, Command::WatchUsage { .. }))
+        );
+        assert!(!commands.iter().any(|command| matches!(
+            command,
+            Command::WatchPane { .. } | Command::ListChannels { .. } | Command::Create { .. }
+        )));
+        model.open_pane("pane-shell");
+        assert!(watches_pane(&mut model));
+    }
+
+    #[test]
+    fn cached_metadata_does_not_follow_a_replaced_or_disabled_authority() {
+        let pin_changed = |model: &mut Model| {
+            let mut host = fixed();
+            host.profile = HostProfile::new("new.example.org", "other", "", PIN).unwrap();
+            model.apply(Event::Hosts {
+                hosts: Ok(vec![host]),
+                writable: false,
+            });
+        };
+        let removed = |model: &mut Model| {
+            model.apply(Event::Hosts {
+                hosts: Ok(vec![]),
+                writable: false,
+            })
+        };
+        let key_changed = |model: &mut Model| {
+            model.apply(Event::Key(Ok(Some(DeviceKey {
+                fingerprint: "replacement key".into(),
+                ..key()
+            }))))
+        };
+        let disabled = |model: &mut Model| model.toggle_connection("cli", false);
+        for change in [
+            pin_changed as fn(&mut Model),
+            removed,
+            key_changed,
+            disabled,
+        ] {
+            let mut model = workspaces();
+            model.set_foreground(false);
+            change(&mut model);
+            assert!(model.visit().is_none());
+            assert!(!model.remote_offline("cli"));
+            assert!(
+                model
+                    .remote("cli")
+                    .is_none_or(|remote| remote.sessions.is_none() && remote.summaries.is_empty())
+            );
         }
     }
 
