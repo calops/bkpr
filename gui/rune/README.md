@@ -189,7 +189,7 @@ python3 -I -B gui/transport-smoke/download.py \
   --permission allow --out target/smoke/android-download-allow
 ```
 
-Repeat with `--permission deny` and a new output directory; for the no-handler tap path use `--permission allow --mime application/x-bkpr-unhandled`.
+The default checks a tap from Home with Bkpr in memory and again after its process has stopped. In both cases the viewer must open the saved file and Back must return to Home. Repeat with `--permission deny`, `--move-before-tap`, `--remove-before-tap` and `--mime application/x-bkpr-unhandled` in separate output directories for denied notifications, a renamed file, a deleted file and no viewer. Use `--small-screen` if the software renderer can't finish frames at 1080×2160.
 
 #### Testing an older Android
 

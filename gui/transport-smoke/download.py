@@ -11,7 +11,8 @@ No prebooted emulator, build tools, model service or physical device is used.
     --apk target/gui-rune/android/bkpr-mobile-local-x86_64-debug.apk \
     --sdk "$BKPR_ANDROID_EMULATOR_SDK" --out target/smoke/android-download
 
-Run once with --permission allow and once with --permission deny;
+Run once with --permission allow and once with --permission deny.
+Use --move-before-tap or --remove-before-tap for a renamed or deleted file.
 --mime application/x-bkpr-unhandled checks the unavailable-handler path.
 """
 
@@ -36,19 +37,18 @@ here = Path(__file__).resolve().parent
 sys.path[:0] = [str(here), str(here.parents[1] / "scripts/showcase")]
 
 from android import ACTIVITY, PACKAGE, AndroidLab
+from android_prompts import SMALL_SCREEN, set_screen
 from push import (
-    active_alerts,
+    background,
     boot_device,
     connect_host,
     foreground_control,
     install,
     native_xml,
     private_network,
-    screen_control,
     tap_native_element,
-    tap_foreground,
 )
-from push_host import Host, SESSION, WORKSPACE
+from push_host import Host, SESSION, WORKSPACE, ssh_connections
 from run import private_env, require, wait_for
 from runtime import OwnedProcesses, digest, native, write_json
 
@@ -248,6 +248,7 @@ def open_shade_tap(lab: AndroidLab, name: str, label: str) -> None:
 
     node = wait_for(displayed, f"completion notification for {name} in shade", 30)
     lab.save(label + "-shade", lab.screenshot()[0])
+    lab.shell("clear the private emulator's activity events", "logcat", "-b", "events", "-c")
     tap_native_element(lab, node, f"tap {label} completion notification")
 
 
@@ -268,6 +269,51 @@ def wait_viewer(lab: AndroidLab, expected: set[str], timeout: float = 25) -> dic
         return None
 
     return wait_for(viewer, "system viewer reading the exact saved attachment", timeout)
+
+
+def require_launcher(lab: AndroidLab, home: dict) -> None:
+    wait_for(lambda: lab.focused_activity() == home["focused"]
+             and lab.top_resumed_activity() == home["top_resumed"],
+             "return to the launcher, not to the Bkpr task")
+
+
+def no_app_landing(lab: AndroidLab, label: str) -> None:
+    events = lab.shell("read activity launches and resumes after the tap",
+                       "logcat", "-b", "events", "-d", "-s",
+                       "wm_create_activity", "wm_resume_activity", "wm_on_resume_called")
+    (lab.output / f"{label}-events.txt").write_text(events)
+    require("BkprActivity" not in events, "The file tap started or resumed the Bkpr activity")
+    require(not ssh_connections(), "The file tap opened a foreground SSH connection")
+
+
+def completion_records(lab: AndroidLab) -> list[str]:
+    return [record for record in notification_records(lab) if record_kind(record) == "complete"]
+
+
+def view_and_return(lab: AndroidLab, filename: str, label: str, home: dict,
+                    expected: dict[str, str], remaining: int) -> dict:
+    open_shade_tap(lab, filename, label)
+    viewer = wait_viewer(lab, set(expected))
+    viewer["sha256"] = expected[viewer["display_name"]]
+
+    def displayed():
+        # make_png's red and green gradients distinguish the rendered image from Gallery chrome.
+        png, frame, _ = lab.screenshot()
+        x, y = frame.width // 2, frame.height // 2
+        left, right = (frame.getpixel((x + offset, y))[0] for offset in (-16, 16))
+        top, bottom = (frame.getpixel((x, y + offset))[1] for offset in (-16, 16))
+        return png if right - left > 4 and bottom - top > 4 else None
+
+    png = wait_for(displayed, "Gallery did not render the saved image", 25)
+    viewer["screenshot"] = lab.save(label + "-viewer", png)
+    tasks = lab.shell("read task assignment before Back", "dumpsys", "activity", "activities")
+    (lab.output / f"{label}-tasks.txt").write_text(tasks)
+    wait_for(lambda: len(completion_records(lab)) == remaining,
+             f"exactly {remaining} remaining completion notifications")
+    lab.key("BACK", focus=viewer["focused"])
+    require_launcher(lab, home)
+    no_app_landing(lab, label)
+    return viewer
 
 
 def progress_observed(lab: AndroidLab, deadline: float, expected_complete: int) -> dict:
@@ -349,6 +395,9 @@ def run_child(args, root: Path, receipt: dict) -> None:
 
         lab = boot_device(args, root, owned, args.out)
         receipt["android"] = lab.receipt
+        if args.small_screen:
+            set_screen(lab, SMALL_SCREEN)
+        receipt["android"]["screen_pixels"] = lab.screenshot()[1].size
         receipt["android"]["apk"] = install_fixture(lab, args.apk)
         connect_host(lab, host, receipt, enable_session=True)
         open_fixture_chat(lab, receipt)
@@ -400,6 +449,31 @@ def run_child(args, root: Path, receipt: dict) -> None:
                 f"Completion notification is not dismissible: flags={flags}")
         receipt["first_completion"] = {"flags": flags, "raw": completion[:3000]}
 
+        if args.move_before_tap or args.remove_before_tap:
+            row, = (row for row in rows if digests[row["_display_name"]] == source_sha)
+            name = row["_display_name"]
+            home = background(lab)
+            if args.move_before_tap:
+                moved = f"bkpr-{STAMP}-renamed.png"
+                lab.shell("rename the exact saved fixture file", "mv",
+                          f"/sdcard/Download/{name}", f"/sdcard/Download/{moved}")
+                wait_for(lambda: any(item["_id"] == row["_id"] for item in saved_rows(lab, moved)),
+                         "MediaStore kept the same published URI after rename")
+                require(saved_file_digest(lab, moved) == source_sha, "Renaming changed the saved bytes")
+                receipt["moved_tap"] = view_and_return(
+                    lab, filename, "android-download-renamed", home, {moved: source_sha}, 0)
+                return
+            path = f"/sdcard/Download/{name}"
+            lab.shell("delete the exact saved fixture file", "rm", path)
+            lab.shell("verify the saved path was removed", "test", "!", "-e", path)
+            label = "android-download-deleted"
+            open_shade_tap(lab, filename, label)
+            wait_for(lambda: not completion_records(lab), "deleted attachment notification retired")
+            require_launcher(lab, home)
+            no_app_landing(lab, label)
+            receipt["deleted_tap"] = {"name": name, "focused": home["focused"]}
+            return
+
         # Second transfer while the first completion notification persists:
         # permission is granted, so progress and independent completion must show.
         foreground_control(lab, SEED_MARKER, timeout=20, text_only=True)
@@ -431,32 +505,34 @@ def run_child(args, root: Path, receipt: dict) -> None:
         require(sum(1 for value in digests_second.values() if value == source_sha) >= 2,
                 "Second saved file did not match exact source bytes")
 
+        home = background(lab)
         if mime == "image/png":
-            open_shade_tap(lab, filename, "android-download-first")
-            expected_names = set(names_now)
-            viewer = wait_viewer(lab, expected_names)
+            exact = {name: sha for name, sha in digests_second.items() if sha == source_sha}
+            viewer = view_and_return(lab, filename, "android-download-warm", home, exact, 1)
             receipt["viewer_first"] = viewer
-            remaining = [record for record in notification_records(lab)
-                         if record_kind(record) == "complete"]
-            require(len(remaining) == 1,
-                    f"Tapping one of two completions dismissed {2 - len(remaining)} notifications")
-            open_shade_tap(lab, filename, "android-download-second")
-            receipt["viewer_second"] = wait_viewer(lab, expected_names - {viewer["display_name"]})
-            require(not any(record_kind(record) == "complete"
-                            for record in notification_records(lab)),
-                    "Remaining completion notification was not dismissed after its tap")
+            del exact[viewer["display_name"]]
+
+            def ended() -> bool:
+                # A force-stop would remove the notifications and invalidate the test.
+                lab.shell("end the cached Bkpr process", "am", "kill", PACKAGE)
+                return PACKAGE not in lab.shell("list process names", "ps", "-A", "-o", "NAME").split()
+
+            wait_for(ended, "Android kept the cached Bkpr process")
+            require(len(completion_records(lab)) == 1, "The cold tap no longer had a notification")
+            receipt["viewer_second"] = view_and_return(
+                lab, filename, "android-download-cold", home, exact, 0)
+            lab.launch()
+            wait_for(lambda: lab.focused_activity() == ACTIVITY, "explicit launcher entry opens Bkpr")
         else:
-            open_shade_tap(lab, filename, "android-download-unhandled")
-            time.sleep(2)
-            focused = lab.focused_activity()
+            label = "android-download-unhandled"
+            open_shade_tap(lab, filename, label)
+            require_launcher(lab, home)
+            no_app_landing(lab, label)
             receipt["unhandled_tap"] = {
-                "focused": focused,
-                "completions": len([record for record in notification_records(lab)
-                                    if record_kind(record) == "complete"]),
+                "focused": home["focused"],
+                "completions": len(completion_records(lab)),
                 "screenshot": lab.save("android-unhandled-tap", lab.screenshot()[0]),
             }
-            require(not (focused and not focused.startswith(PACKAGE + "/")),
-                    f"Unavailable handler opened an unexpected viewer: {focused}")
             require(receipt["unhandled_tap"]["completions"] == 2,
                     "Unavailable handler dismissed the completion notification")
     except BaseException as error:
@@ -491,10 +567,21 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--permission", choices=("allow", "deny"), default="allow")
     parser.add_argument("--mime", default="image/png")
+    mutations = parser.add_mutually_exclusive_group()
+    mutations.add_argument("--remove-before-tap", action="store_true",
+                           help="delete the saved file before tapping its completion")
+    mutations.add_argument("--move-before-tap", action="store_true",
+                           help="rename the saved image before tapping its completion")
     parser.add_argument("--size-mib", type=int, default=24)
+    parser.add_argument("--small-screen", action="store_true",
+                        help="use 720×1440 pixels at 280 dpi for software graphics")
     parser.add_argument("--ocr", default="tesseract")
     parser.add_argument("--fixture-root", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if (args.remove_before_tap or args.move_before_tap) and args.permission != "allow":
+        parser.error("file changes before tapping require --permission allow")
+    if args.move_before_tap and args.mime != "image/png":
+        parser.error("--move-before-tap requires --mime image/png")
     if not args.fixture_root:
         os.umask(0o077)
         args.pair = args.pair.resolve(strict=True)

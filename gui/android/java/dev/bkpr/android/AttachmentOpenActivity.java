@@ -2,6 +2,7 @@ package dev.bkpr.android;
 
 import android.app.Activity;
 import android.app.NotificationManager;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
 import android.net.Uri;
@@ -51,20 +52,22 @@ public final class AttachmentOpenActivity extends Activity {
             finish();
             return;
         }
+        // The dispatcher has no task affinity. The viewer must not join its hidden task.
         Intent open = new Intent(Intent.ACTION_VIEW)
                 .setDataAndType(destination, mime)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         open.setClipData(ClipData.newRawUri(name == null || name.isEmpty() ? "attachment" : name,
                 destination));
         try {
             startActivity(open);
-        } catch (RuntimeException unavailable) {
+            cancel(tag);
+        } catch (ActivityNotFoundException unavailable) {
             Toast.makeText(this, "No app can open this file.", Toast.LENGTH_SHORT).show();
+        } catch (SecurityException unavailable) {
+            Toast.makeText(this, "Android couldn't open the saved file.", Toast.LENGTH_SHORT).show();
+        } finally {
             finish();
-            return;
         }
-        cancel(tag);
-        finish();
     }
 
     private void cancel(String tag) {
