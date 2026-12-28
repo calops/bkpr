@@ -63,7 +63,8 @@
           ./vendor/libghostty-rs
           ./vendor/vnc-rs
           ./integration
-          # The client's tests check its limits and colors against the widget host's.
+          # Tests check the limits of bkpr-widget-client and the colors of bkpr-client
+          # against the widget host's.
           ./experiments/psychoscript-widget/src/wire.rs
         ];
       };
@@ -201,6 +202,10 @@
         }
         // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
           mobile-rune = import ./nix/mobile-rune.nix { inherit pkgs; };
+          mobile-widget-host = import ./nix/mobile-android.nix {
+            inherit pkgs;
+            toolchain = widgetToolchainFor pkgs;
+          };
           mobile-android-emulator = import ./nix/mobile-android-emulator.nix {
             inherit pkgs;
             api = "35";

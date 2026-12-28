@@ -43,7 +43,19 @@ icons! {
 /// The Bkpr bee, also the mark of harnesses without one of their own.
 pub static BEE: Icon = Icon::svg("BEE", include_str!(concat!(env!("OUT_DIR"), "/bee.svg")));
 
-/// Stroked paths (attachment glyphs, the composer's send arrow and the chat disclosure chevron),
+/// Start something.
+pub static PLAY: Icon = Icon::svg(
+    "PLAY",
+    r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><path d="M8 5.2 V18.8 A0.9 0.9 0 0 0 9.4 19.55 L19.6 12.75 A0.9 0.9 0 0 0 19.6 11.25 L9.4 4.45 A0.9 0.9 0 0 0 8 5.2 Z"/></svg>"#,
+);
+
+/// End something that runs.
+pub static STOP: Icon = Icon::svg(
+    "STOP",
+    r#"<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><rect x="5.5" y="5.5" width="13" height="13" rx="2.2"/></svg>"#,
+);
+
+/// Stroked paths (attachment glyphs, a widget's mark, the composer's send arrow and the chat disclosure chevron),
 /// with stroke widths in units of the 24-unit view box.
 macro_rules! stroked {
     ($($name:ident: $doc:literal, $width:literal => $path:literal),* $(,)?) => {
@@ -67,6 +79,8 @@ stroked! {
     PAPERCLIP: "Attachment paperclip.", "3" => "M21.44 11.05 L12.25 20.24 A6 6 0 0 1 3.76 11.76 L12.95 2.57 A4 4 0 0 1 18.61 8.23 L9.41 17.43 A2 2 0 0 1 6.59 14.59 L14.41 6.78",
     SEND: "Composer send arrow.", "3" => "M12 20 V4 M5 11 L12 4 L19 11",
     CHEVRON_DOWN: "Disclosure chevron.", "4" => "M6 9 L12 15 L18 9",
+    WIDGET: "Chat widget.", "2" => "M6.5 4 H17.5 A3.5 3.5 0 0 1 21 7.5 V16.5 A3.5 3.5 0 0 1 17.5 20 H6.5 A3.5 3.5 0 0 1 3 16.5 V7.5 A3.5 3.5 0 0 1 6.5 4 Z M7.5 15.5 V12.5 M12 15.5 V8.5 M16.5 15.5 V10.5",
+    MAXIMIZE: "Fill the screen.", "2.4" => "M4 9 V6 A2 2 0 0 1 6 4 H9 M15 4 H18 A2 2 0 0 1 20 6 V9 M20 15 V18 A2 2 0 0 1 18 20 H15 M9 20 H6 A2 2 0 0 1 4 18 V15",
     CLOSE: "Dismiss cross.", "2" => "M6 6 L18 18 M18 6 L6 18",
 }
 

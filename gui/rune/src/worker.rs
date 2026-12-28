@@ -31,11 +31,13 @@ use bkpr_mobile_core::chat_draft::PostRequest;
 use bkpr_mobile_core::chat_images::{
     Cancellation, Key, LoadError, MAX_SOURCE_BYTES, Raster, decode_original, original_size,
 };
+use bkpr_mobile_core::chat_widgets::ScriptRequest;
 use bkpr_mobile_core::platform::{
     AttachmentExport, CLIPBOARD_TIMED_OUT, ClipboardPlatform, ExportTransfer, clipboard_outcome,
     clipboard_unconfirmed,
 };
 use bkpr_mobile_core::push::{Job, PAIRING_POLL, PushPlatform};
+use bkpr_widget_client::{Launcher, Programs, Support};
 use rune::{FileHandle, Pixels};
 use std::{
     cell::RefCell,
@@ -128,6 +130,8 @@ pub struct Services {
     pub push: PushService,
     /// Other device features.
     pub device: Option<Arc<dyn Device>>,
+    /// Runs chat widgets, on a device where the app can't start programs for them.
+    pub widgets: Option<Arc<dyn Launcher>>,
 }
 
 impl Services {
@@ -145,6 +149,7 @@ impl Services {
             hardware_keyboard: false,
             push: PushService::None,
             device: None,
+            widgets: None,
         }
     }
 }
@@ -310,6 +315,8 @@ struct State {
     push: Option<oneshot::Sender<()>>,
     clipboard_busy: Arc<AtomicBool>,
     staging_busy: Arc<AtomicBool>,
+    /// Whether chat widgets can run here, for the agents of every watched session.
+    widgets: watch::Sender<bool>,
 }
 
 impl State {
@@ -416,6 +423,23 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                     let key = blocking(move || identities.load()).await;
                     sink(Event::Key(key.map_err(|error| KeyError::from_load(&error))));
                     report_hosts(&services, &sink).await;
+                });
+            }
+            Command::FindWidgetPrograms => {
+                if let Some(launcher) = services.widgets.clone() {
+                    let programs = Arc::new(Programs::launched(launcher));
+                    state.widgets.send_replace(true);
+                    sink(Event::WidgetPrograms(Support::Ready(programs)));
+                    continue;
+                }
+                let cache = services.cache.join("widget-gpu");
+                let report = state.widgets.clone();
+                tokio::task::spawn_local(async move {
+                    let support =
+                        blocking(move || Ok(bkpr_widget_client::probe(Some(cache)))).await;
+                    let support = support.unwrap_or(Support::Missing);
+                    report.send_replace(matches!(support, Support::Ready(_)));
+                    sink(Event::WidgetPrograms(support));
                 });
             }
             Command::CreateKey => {
@@ -923,6 +947,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
         | Command::Upload { at, .. }
         | Command::Post { at, .. }
         | Command::Image { at, .. }
+        | Command::Script { at, .. }
         | Command::Save { at, .. } => Some(at.remote.clone()),
         _ => None,
     };
@@ -1380,6 +1405,19 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 sink(Event::Image(key, attempt, result));
             });
         }
+        Command::Script { at, request } => {
+            tokio::task::spawn_local(async move {
+                let result = tokio::select! {
+                    biased;
+                    () = request.cancel.cancelled() => return,
+                    result = script(&endpoint, &at, &request) => result,
+                };
+                sink(Event::Script(
+                    request.run,
+                    result.map_err(|error| fault(&error)),
+                ));
+            });
+        }
         Command::Save {
             request,
             at,
@@ -1432,6 +1470,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
             );
             let (updates, mut received) = mpsc::channel::<Vec<RoleApproval>>(1);
             let session_id = session.session_id.clone();
+            let widgets = state.widgets.subscribe();
             tokio::task::spawn_local(async move {
                 let Endpoint {
                     config,
@@ -1440,7 +1479,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 } = &*endpoint;
                 // Approval watches end with their session; nothing reconnects them implicitly.
                 let watched = watch_role_approvals(
-                    config, pin, identity, &session, stopped, updates, decided,
+                    config, pin, identity, &session, stopped, updates, decided, widgets,
                 );
                 let forward = async {
                     while let Some(approvals) = received.recv().await {
@@ -1649,6 +1688,25 @@ fn copy_bounded(
             .write_all(&buffer[..read])
             .context("staging the upload")?;
     }
+}
+
+/// Read a widget's script under the current channel access, if it is still the posted file.
+/// Nothing is read for a host that can't run it any more.
+async fn script(endpoint: &Endpoint, at: &ChannelRef, request: &ScriptRequest) -> Result<String> {
+    let (programs, posted) = (request.programs.clone(), &request.posted);
+    blocking(move || programs.check()).await?;
+    let read = read_attachment(
+        &endpoint.config,
+        &endpoint.pin,
+        &endpoint.identity,
+        &at.session,
+        &at.channel,
+        posted.id.clone(),
+        DEADLINE,
+        bkpr_widget_client::MAX_SOURCE_BYTES.into(),
+    )
+    .await?;
+    bkpr_widget_client::source(posted, &read.found, read.bytes)
 }
 
 /// Read one attachment image and decode it off the transport thread.
@@ -1871,6 +1929,7 @@ fn not_connected(command: Command, sink: &Sink) {
             attempt,
             Err(LoadError::transient(fault.message)),
         )),
+        Command::Script { request, .. } => sink(Event::Script(request.run, Err(fault))),
         Command::Save { request, .. } => sink(Event::Saved(request, Err(fault))),
         Command::Decide { .. } => sink(Event::Decided(Err(fault.message))),
         _ => {}

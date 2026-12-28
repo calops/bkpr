@@ -11,11 +11,14 @@ use bkpr_foreground_transport::{
 use bkpr_mobile_core::chat_draft::{Composer, Phase, Selection, Target};
 use bkpr_mobile_core::chat_images::{Key, LoadError};
 use bkpr_mobile_core::chat_reader::{ChatTarget, LookupState};
+use bkpr_mobile_core::chat_widgets::{self, ScriptRequest};
 use bkpr_protocol::channels::{
     AttachmentFile, AttachmentId, AttachmentMediaType, ChannelCursor, MessageId,
 };
+use bkpr_widget_client::{Programs, Support, WIDGET_MIME};
 use rune::FileHandle;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 const GONE: &str = "Channel is no longer available.";
 
@@ -757,4 +760,101 @@ fn only_the_current_load_of_an_image_can_report_lost_authority() {
     assert!(reading.chat.image(&key).busy);
     reading.apply(lost(current));
     assert!(reading.chat.authority_lost);
+}
+
+/// A live chat whose only post shows the widget `card`, and where.
+fn with_widget() -> (Reading, chat_widgets::Key) {
+    let mut page = history(1..=1, None);
+    page.messages[0].text = "![Pick one](attachment:card)".into();
+    page.messages[0].attachments = vec![fixtures::attachment(
+        "card",
+        "card.psychoscript",
+        WIDGET_MIME,
+        9,
+    )];
+    page.messages[0].attachment_spans.clear();
+    let key = chat_widgets::Key {
+        post: "message-1".into(),
+        slot: 0,
+    };
+    (Reading::live(page), key)
+}
+
+fn programs() -> Support {
+    Support::Ready(Arc::new(Programs::new("/host".into(), None, None)))
+}
+
+/// Press Run at `key`, and return the read it asks for.
+fn run_widget(reading: &mut Reading, key: &chat_widgets::Key) -> ScriptRequest {
+    let commands = reading.act(|chat, _| chat.run_widget(key.clone(), &programs()));
+    match commands.as_slice() {
+        [Command::Script { at, request }] => {
+            assert_eq!(at.channel.id.as_ref(), "desk");
+            request.clone()
+        }
+        _ => panic!("expected to read one script"),
+    }
+}
+
+#[test]
+fn only_run_reads_a_widget_and_only_the_posted_file() {
+    let (mut reading, key) = with_widget();
+    let missing = reading.act(|chat, _| chat.run_widget(key.clone(), &Support::Missing));
+    assert!(missing.is_empty());
+    let elsewhere = chat_widgets::Key {
+        slot: 1,
+        ..key.clone()
+    };
+    let elsewhere = reading.act(|chat, _| chat.run_widget(elsewhere, &programs()));
+    assert!(elsewhere.is_empty());
+
+    let posted = (reading.chat.rows().next().unwrap().attachments[0].posted).clone();
+    let request = run_widget(&mut reading, &key);
+    assert_eq!(request.posted, posted);
+    assert!(
+        reading
+            .apply(Event::Script(request.run, Ok("x".into())))
+            .is_empty()
+    );
+    let loaded = reading.chat.widgets.take_loaded();
+    assert_eq!(loaded, Some((request.run, "x".into())));
+}
+
+#[test]
+fn a_widget_ends_with_what_the_reader_leaves() {
+    type End = fn(&mut Reading);
+    let ends: [(&str, End); 5] = [
+        ("leave", |reading| reading.chat.leave()),
+        ("background", |reading| reading.chat.pause()),
+        ("closed", |reading| {
+            reading.update(ChannelUpdate::Closed);
+        }),
+        ("notification", |reading| {
+            let target = target("desk", "message-9", 9);
+            reading.act(|chat, generation| chat.enter_at(generation, target));
+        }),
+        ("gone", |reading| {
+            reading.update(ChannelUpdate::Snapshot(history(8..=9, None)));
+        }),
+    ];
+    for (name, end) in ends {
+        let (mut reading, key) = with_widget();
+        let request = run_widget(&mut reading, &key);
+        end(&mut reading);
+        assert!(!reading.chat.widgets.has(request.run), "{name}");
+        assert!(request.cancel.is_cancelled(), "{name}");
+        reading.apply(Event::Script(request.run, Err(authority())));
+        assert!(!reading.chat.authority_lost, "{name}");
+    }
+}
+
+#[test]
+fn a_running_widget_outlives_a_reconnect_and_reports_lost_authority() {
+    let (mut reading, key) = with_widget();
+    let request = run_widget(&mut reading, &key);
+    reading.update(ChannelUpdate::Retrying);
+    assert!(reading.chat.widgets.has(request.run));
+    reading.apply(Event::Script(request.run, Err(authority())));
+    assert!(reading.chat.authority_lost);
+    assert!(!reading.chat.widgets.has(request.run));
 }

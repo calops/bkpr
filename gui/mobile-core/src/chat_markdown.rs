@@ -35,6 +35,8 @@ pub enum ChatBlockKind {
     Table,
     /// A same-post previewable attachment image.
     Image,
+    /// A same-post widget script, shown as its label until the reader runs it.
+    Widget,
 }
 
 /// Horizontal alignment of one table column.
@@ -78,11 +80,11 @@ pub struct ChatBlock<T> {
     pub blank_lines: i32,
     /// Table rows for [`ChatBlockKind::Table`].
     pub table_rows: Vec<ChatTableRow<T>>,
-    /// Attachment ID of an image block.
+    /// Attachment ID of an image or widget block.
     pub attachment: String,
-    /// Accessible label of an image block.
+    /// Accessible label of an image or widget block.
     pub label: String,
-    /// Zero-based index among the post's image blocks.
+    /// Zero-based index among the post's image and widget blocks.
     pub image_slot: i32,
 }
 
@@ -97,6 +99,8 @@ pub struct ChatAttachment {
     pub description: String,
     /// Whether a bounded thumbnail exists.
     pub previewable: bool,
+    /// Whether it is a widget script.
+    pub widget: bool,
 }
 
 /// Most table cells one post projects. GFM pads short rows with empty cells, so the expansion is
@@ -125,7 +129,8 @@ pub struct AttachmentCaption<'a> {
     pub glyph: Option<&'a str>,
 }
 
-/// Project previewable same-post `attachment:` images as lazy image blocks.
+/// Project same-post `attachment:` images as lazy image blocks if they are previewable, and as
+/// widget blocks if they name a widget script.
 /// Render only the label inside each committed caption as a bold, theme-colored native link.
 /// The caller must authorize each action in the displayed post before acting. Invalid ranges
 /// stay inert; source that would hide an authorized caption is shown literally.
@@ -414,7 +419,7 @@ fn push_split_blocks<T: InlineText>(
 ) {
     let mut first = true;
     for mut block in blocks {
-        if block.kind == ChatBlockKind::Image {
+        if matches!(block.kind, ChatBlockKind::Image | ChatBlockKind::Widget) {
             block.image_slot = *next_image_slot;
             *next_image_slot += 1;
         }
@@ -480,10 +485,9 @@ fn resolved_images<'a>(
         let Some(id) = image.destination.strip_prefix("attachment:") else {
             continue;
         };
-        let Some(attachment) = attachments
-            .iter()
-            .find(|attachment| attachment.id == id && attachment.previewable)
-        else {
+        let Some(attachment) = attachments.iter().find(|attachment| {
+            attachment.id == id && (attachment.previewable || attachment.widget)
+        }) else {
             continue;
         };
         if image.span.start < outer.start
@@ -508,7 +512,11 @@ fn image_block<T: InlineText>(image: &ParsedImage, attachment: &ChatAttachment) 
         attachment.name.clone()
     };
     ChatBlock {
-        kind: ChatBlockKind::Image,
+        kind: if attachment.widget {
+            ChatBlockKind::Widget
+        } else {
+            ChatBlockKind::Image
+        },
         attachment: attachment.id.clone(),
         label: label.clone(),
         text: T::plain(label.as_str()),

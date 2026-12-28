@@ -8,10 +8,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "android")]
+mod android;
 mod chart;
 mod draw;
 pub mod sandbox;
 pub mod scene;
+pub mod serve;
 pub mod theme;
 pub mod wire;
 

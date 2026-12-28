@@ -25,6 +25,7 @@ below; this file is the entry point, not another copy of them.
   - [`crates/bkpr-protocol/AGENTS.md`](crates/bkpr-protocol/AGENTS.md)
   - [`crates/bkpr-terminal-engine/AGENTS.md`](crates/bkpr-terminal-engine/AGENTS.md)
   - [`crates/bkpr-rfb/AGENTS.md`](crates/bkpr-rfb/AGENTS.md)
+  - [`crates/bkpr-widget-client/AGENTS.md`](crates/bkpr-widget-client/AGENTS.md)
 - [`docs/reference.md`](docs/reference.md) is the detailed reference for the
   CLI, remote sessions, harnesses, contracts, [build](docs/reference.md#build),
   [tests](docs/reference.md#tests), [issue board

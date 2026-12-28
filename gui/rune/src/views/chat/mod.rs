@@ -4,6 +4,7 @@
 pub mod post;
 pub(crate) mod table;
 pub mod viewer;
+pub mod widget;
 
 use super::pane::breadcrumb;
 use super::{Bars, Insets};
@@ -50,7 +51,7 @@ const TABS: usize = 3;
 /// Inset of the tabs in the rail.
 const RAIL_PADDING: f32 = 3.0;
 /// Key of the transcript's scroll viewport.
-const TRANSCRIPT: &str = "transcript";
+pub(crate) const TRANSCRIPT: &str = "transcript";
 const DRAFT: &str = "draft";
 const POST_NOTE: &str = "post-note";
 
@@ -212,11 +213,20 @@ fn close_channels(s: &mut AppState) {
     s.show_channels(false);
 }
 
+/// Size of the circle that jumps to the latest post, and its distance from the composer.
+const JUMP: f32 = 44.0;
+const JUMP_GAP: f32 = 8.0;
+/// What the circle covers of the chat above the composer.
+const JUMP_ROOM: f32 = JUMP + JUMP_GAP;
+
 // ---- transcript -------------------------------------------------------------------------------
 
 /// The posts, laid out for a viewport that reaches under the system bars.
 fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
     let bars = insets.bars;
+    let bottom = insets.height - footer_top(s, insets);
+    s.chat_band
+        .set([HEADER, bottom.max(HEADER)].map(|y| insets.top + y));
     let width = insets.width - 2.0 * post::GUTTER;
     let mut content = col()
         .key("transcript-content")
@@ -245,6 +255,10 @@ fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
         .scroll_margin((bars.top + HEADER).max(bars.bottom + footer_top(s, insets)) + FOOTER_MARGIN)
         .on_scroll_offset_state(move |s: &mut AppState, at: ScrollPos, tx: &mut Tx| {
             scrolled(s, at, bars, tx);
+        })
+        .on_any_press(|s: &mut AppState, _, _, tx: &mut Tx| {
+            s.touched();
+            tx.live_only();
         })
         .child(content)
 }
@@ -356,14 +370,21 @@ pub(crate) fn settle_jump(s: &mut AppState, tx: &mut Tx) -> bool {
 
 /// Whether the circle that jumps to the latest post shows.
 fn offers_jump(s: &AppState) -> bool {
-    let away =
-        |chat: &Chat| chat.reader.history.newer || (s.chat_overflows && !chat.position.follows);
+    let away = |chat: &Chat| {
+        let left = !chat.position.follows && !chat.rests_at_end;
+        chat.reader.history.newer || (s.chat_overflows && left)
+    };
     !s.channels_open && s.model.chat.as_ref().is_some_and(away)
 }
 
 /// Remember where the transcript is, and read the next page at either end. Returns whether it
 /// asked for one.
 fn follow(s: &mut AppState, at: ScrollPos) -> bool {
+    s.chat_end = at.max[1].max(0.0);
+    let opening = s.model.chat.as_ref().is_some_and(|chat| {
+        let run = (chat.arriving.as_ref()).and_then(|arriving| chat.widgets.run(&arriving.key));
+        run.is_some_and(|run| s.widgets.size(run).is_some())
+    });
     let Some(chat) = &mut s.model.chat else {
         return false;
     };
@@ -377,8 +398,15 @@ fn follow(s: &mut AppState, at: ScrollPos) -> bool {
     let offset = at.offset[1].clamp(0.0, at.max[1].max(0.0));
     chat.position.offset = offset;
     let by_hand = matches!(at.source, ScrollSource::Direct | ScrollSource::Momentum);
+    let at_end = offset >= at.max[1] - 1.0;
     if by_hand {
-        let at_end = offset >= at.max[1] - 1.0;
+        chat.arriving = None;
+    }
+    // The scroll that goes along with an opening card is a frame behind its height.
+    if !at_end && (by_hand || !opening) {
+        chat.rests_at_end = false;
+    }
+    if by_hand {
         chat.position.follows = at_end;
         if offset < before.offset && offset <= OLDER_WITHIN && chat.may_load_older() {
             chat.position.follows = false;
@@ -424,7 +452,7 @@ pub fn scroll_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(chat) = &mut s.model.chat else {
         return false;
     };
-    if chat.viewer.is_some() {
+    if chat.viewer.is_some() || chat.widgets.maximized().is_some() {
         return false;
     }
     let height = s.chat_viewport;
@@ -753,8 +781,8 @@ fn footer(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
             22.0,
             |e| {
                 motion::feedback(
-                    e.size(44.0, 44.0)
-                        .pin(None, None, Some(0.0), Some(s.chat_footer + 8.0)),
+                    e.size(JUMP, JUMP)
+                        .pin(None, None, Some(0.0), Some(s.chat_footer + JUMP_GAP)),
                     motion::fade(),
                 )
             },

@@ -22,6 +22,7 @@ anyhow = "1"
 bkpr-foreground-transport = { path = "../transport" }
 bkpr-mobile-core = { path = "../mobile-core", features = ["history", "platform", "push", "storage"] }
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
+bkpr-widget-client = { path = "../../crates/bkpr-widget-client" }
 # Same pin and features as bkpr-foreground-transport: key parsing and fingerprints only.
 russh = { version = "=0.65.4", default-features = false, features = ["ring"] }
 # Same pin as the shared crate's chat projection.
@@ -37,6 +38,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
+bkpr-widget-client = { path = "../../crates/bkpr-widget-client", features = ["testing"] }
 # Same pin as `rune`: its test hooks expose the backdrop-blur batch plan to the headless checks.
 rune-render-fx = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75", features = ["test-hooks"] }
 tokio = { version = "1", features = ["net", "test-util"] }

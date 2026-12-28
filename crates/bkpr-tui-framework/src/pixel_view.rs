@@ -71,6 +71,11 @@ impl Fit {
         self.viewport
     }
 
+    /// Size of the source picture, in pixels.
+    pub fn source(self) -> (u32, u32) {
+        self.source
+    }
+
     /// Map an exact view-local destination pixel to the source pixel it samples.
     /// Letterbox pixels have no mapping. The caller must check scene occlusion.
     pub fn source_pixel(self, x: u32, y: u32) -> Option<(u32, u32)> {

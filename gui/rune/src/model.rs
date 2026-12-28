@@ -21,8 +21,10 @@ use bkpr_foreground_transport::{
 use bkpr_mobile_core::chat_draft::{Composer, POST_UNKNOWN, PostRequest};
 use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster, make_room};
 use bkpr_mobile_core::chat_reader::ChatTarget;
+use bkpr_mobile_core::chat_widgets::ScriptRequest;
 use bkpr_mobile_core::push::{Completion, Job};
 use bkpr_mobile_core::usage::{UsageProjection, usage_projection};
+use bkpr_widget_client::Support;
 use rune::{FileHandle, PhysicalKeyCode, Pixels};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -386,6 +388,15 @@ pub enum Command {
         /// Set when the image is no longer wanted.
         cancel: Cancellation,
     },
+    /// Look for the programs that run widgets.
+    FindWidgetPrograms,
+    /// Read the script of a widget that the reader started.
+    Script {
+        /// The channel.
+        at: ChannelRef,
+        /// The start, and the posted file.
+        request: ScriptRequest,
+    },
     /// Download an attachment.
     Save {
         /// This request, echoed with its result.
@@ -518,6 +529,8 @@ impl Command {
             ),
             Self::Image { key, .. } if key.full => format!("open image {}", key.attachment),
             Self::Image { key, .. } => format!("preview {}", key.attachment),
+            Self::FindWidgetPrograms => "find widget programs".into(),
+            Self::Script { request, .. } => format!("read script {}", request.posted.id.as_ref()),
             Self::Save { key, .. } => format!("save {}", key.attachment),
             Self::ConfigureDownloads { system: true } => "use the system downloads".into(),
             Self::ConfigureDownloads { system: false } => "choose a download folder".into(),
@@ -682,6 +695,10 @@ pub enum Event {
     },
     /// An image attempt finished; `None` when the attachment has no thumbnail.
     Image(Key, u64, Result<Option<Raster<Pixels>>, LoadError>),
+    /// Whether widgets can run here.
+    WidgetPrograms(Support),
+    /// The script read for one start of a widget, compared with the posted file.
+    Script(u64, Result<String, Fault>),
     /// The download of this request finished.
     Saved(Occurrence, Result<(), Fault>),
     /// The platform's document picker answered; `None` when the user picked nothing.
@@ -1502,6 +1519,8 @@ pub struct Model {
     pub hardware_keyboard: bool,
     /// Why the last appearance write failed, or empty.
     pub appearance_status: String,
+    /// Whether chat widgets can run here.
+    pub widget_support: Support,
     approval_watches: BTreeMap<(String, String), ApprovalWatch>,
     /// Ends the connection of each remote, with any credential typed for it.
     connections: BTreeMap<String, Cancellation>,
@@ -1559,6 +1578,7 @@ impl Model {
             appearance_stored: false,
             hardware_keyboard: false,
             appearance_status: String::new(),
+            widget_support: Support::Unknown,
             approval_watches: BTreeMap::new(),
             connections: BTreeMap::new(),
             submit_receipts: Vec::new(),
@@ -1634,6 +1654,11 @@ impl Model {
         self.key = Load::Loading;
         self.confirm_forget = false;
         self.send(Command::LoadSetup);
+    }
+
+    /// Ask once whether widgets can run here. Until the answer, no Run is offered.
+    pub fn find_widget_programs(&mut self) {
+        self.send(Command::FindWidgetPrograms);
     }
 
     /// Create the device identity, or reload it after an error.
@@ -3135,6 +3160,7 @@ impl Model {
                 }
             }
             Event::KeyCreatable(creatable) => self.can_create_key = creatable,
+            Event::WidgetPrograms(support) => self.widget_support = support,
             Event::AppearanceSaved(result) => {
                 self.appearance_status = result
                     .err()

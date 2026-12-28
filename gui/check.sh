@@ -20,6 +20,7 @@ export VK_DRIVER_FILES=${BKPR_SOFTWARE_VULKAN:?run this in nix develop .#mobile-
 android=(cargo ndk --target x86_64 --platform 26)
 
 bash "$android_dir/test-push-payload.sh"
+bash "$android_dir/test-widget-process.sh"
 
 cd "$gui"
 shared=(-p bkpr-mobile-core -p bkpr-android-host -p bkpr-foreground-transport)

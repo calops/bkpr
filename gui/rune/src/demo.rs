@@ -158,6 +158,9 @@ pub fn answer(command: Command) -> Vec<Event> {
             };
             vec![Event::Image(key, attempt, result)]
         }
+        Command::Script { request, .. } => {
+            vec![Event::Script(request.run, Err(Fault::other(OFFLINE)))]
+        }
         Command::Save { request, .. } => vec![Event::Saved(request, Err(Fault::other(OFFLINE)))],
         Command::WatchApprovals {
             remote,
@@ -177,6 +180,7 @@ pub fn answer(command: Command) -> Vec<Event> {
         | Command::StopChat
         | Command::StopApprovals { .. }
         | Command::StopAll
+        | Command::FindWidgetPrograms
         | Command::SaveAppearance(_)
         | Command::ConfigureDownloads { .. }
         | Command::Clipboard { .. }

@@ -52,6 +52,7 @@ pub struct Palette {
     /// Opaque modal scrim when glass is off.
     solid_scrim: Color,
     table_heading: Color,
+    widget: [Rgb; 13],
 }
 
 type Rgb = [u8; 3];
@@ -89,6 +90,10 @@ impl Palette {
         let card_face = if dark { mix(ink, inset, 0.045) } else { canvas };
         let accent = pick(0x5fafd7, 0x0087af);
         let backdrop = if dark { canvas } else { inset };
+        let info = pick(0xd7875f, 0x005f87);
+        let green = pick(0x5faf00, 0x008700);
+        let amber = pick(0xd7af5f, 0x5f8700);
+        let error = pick(0xff8787, 0xaf0000);
         Self {
             dark,
             ink: color(ink),
@@ -103,16 +108,38 @@ impl Palette {
             hover: color(mix(ink, inset, if dark { 0.18 } else { 0.06 })),
             pressed: color(mix(ink, inset, if dark { 0.25 } else { 0.12 })),
             accent: color(accent),
-            info: color(pick(0xd7875f, 0x005f87)),
-            green: color(pick(0x5faf00, 0x008700)),
-            amber: color(pick(0xd7af5f, 0x5f8700)),
-            error: color(pick(0xff8787, 0xaf0000)),
+            info: color(info),
+            green: color(green),
+            amber: color(amber),
+            error: color(error),
             segment: color(if dark { mix(ink, canvas, 0.32) } else { canvas }),
             appearance: appearance.clamped(&RANGES),
             rims: (ink, accent, canvas),
             table_heading: color(mix(ink, card_face, if dark { 0.12 } else { 0.06 })),
+            widget: [
+                card_face,
+                // The pill tint of attachment cards, over the page.
+                mix(ink, card_face, if dark { 0.075 } else { 0.06 }),
+                ink,
+                mix(ink, canvas, 0.88),
+                mix(ink, canvas, 0.16),
+                mix(ink, inset, if dark { 0.18 } else { 0.06 }),
+                mix(ink, inset, if dark { 0.25 } else { 0.12 }),
+                accent,
+                green,
+                amber,
+                error,
+                info,
+                if dark { accent } else { info },
+            ],
             solid_scrim: color(mix([0, 0, 0], backdrop, if dark { 0.62 } else { 0.36 })),
         }
+    }
+
+    /// The opaque colours a chat widget starts from, in the order of
+    /// `bkpr_widget_client::encode_colors`.
+    pub fn widget_colors(&self) -> [[u8; 3]; 13] {
+        self.widget
     }
 
     /// Whether floating surfaces are blurred translucent glass rather than solid.

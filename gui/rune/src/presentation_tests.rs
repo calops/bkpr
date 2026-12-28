@@ -1152,8 +1152,11 @@ fn tap_jump(stepper: &mut Stepper) {
 fn shown(stepper: &Stepper) -> Option<f32> {
     let key = jump_key(stepper)?;
     let face = pose(stepper, &key, |e| e.opacity);
-    let plate = pose(stepper, &format!("{key}-plate"), |e| e.opacity);
-    assert_eq!(face, plate);
+    // Without glass it has no plate.
+    if stepper.state().model.appearance.glass {
+        let plate = pose(stepper, &format!("{key}-plate"), |e| e.opacity);
+        assert_eq!(face, plate);
+    }
     face
 }
 

@@ -5,11 +5,15 @@
 //! chat), captures each screen as a PNG and returns a JSON receipt. The app talks to the
 //! endpoint exactly as it does when windowed: this module only replaces the finger and display.
 
-use crate::app::{AppState, PHONE};
+use crate::app::AppState;
 use crate::model::{Conn, FaultKind, InputState, Load, Modal, Page, Summary, Visit};
 use crate::ui::in_view;
+use crate::widgets::element_key;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bkpr_foreground_transport::SessionEntry;
+use bkpr_mobile_core::chat_markdown::ChatBlockKind;
+use bkpr_mobile_core::chat_widgets::{Key, Sight};
+use bkpr_widget_client::Support;
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
 use rune::{App, TextEdit};
 use rune_core::input_scope::time as input_time;
@@ -53,6 +57,13 @@ pub struct Script {
     /// Follow the quotas of the session's only account through a new report and the end of its
     /// agent instead, asking for each change in the same way.
     pub usage: bool,
+    /// Run, hide and end the widget of the session's only post instead, asking for a look at its
+    /// programs after each step in the same way.
+    pub widgets: bool,
+    /// Only run that widget and capture it.
+    pub still: bool,
+    /// Size of the screen in points, and pixels per point.
+    pub screen: ((f32, f32), f32),
 }
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(40);
@@ -373,13 +384,265 @@ fn usage(driver: &mut Driver, session: &SessionEntry) -> Result<Value> {
     }))
 }
 
+/// The first widget the chat shows, once it is current.
+fn posted_widget(state: &AppState) -> Option<Key> {
+    let chat = state.model.chat.as_ref().filter(|chat| chat.live())?;
+    chat.rows().find_map(|row| {
+        let mut blocks = row.body.iter();
+        let block = blocks.find(|block| block.kind == ChatBlockKind::Widget)?;
+        Some(Key {
+            post: row.id.clone(),
+            slot: block.image_slot,
+        })
+    })
+}
+
+/// The start of the widget at `key`, while it runs.
+fn running(state: &AppState, key: &Key) -> Option<u64> {
+    state.model.chat.as_ref()?.widgets.run(key)
+}
+
+/// Whether the transcript shows the widget at `key` running.
+fn in_transcript(state: &AppState, key: &Key) -> bool {
+    let chat = state.model.chat.as_ref();
+    chat.zip(running(state, key))
+        .is_some_and(|(chat, run)| chat.widgets.draws(run, Sight::Transcript))
+}
+
+/// Why the chat or its widget can't go on.
+fn widget_failure(state: &AppState, key: &Key) -> Option<String> {
+    let Some(chat) = &state.model.chat else {
+        return Some("the chat closed".into());
+    };
+    let row = chat.rows().find(|row| row.id == key.post)?;
+    let posted = &row.attachments.first()?.posted;
+    let note = (chat.widgets).note(key, posted, &state.model.widget_support, true);
+    running(state, key).is_none().then_some(note)
+}
+
+/// Turn the wheel over the transcript until `done` holds, `dy` points at a time.
+fn wheel_until(
+    driver: &mut Driver,
+    label: &str,
+    dy: f32,
+    done: impl Fn(&Driver) -> bool,
+) -> Result<()> {
+    for _ in 0..80 {
+        if done(driver) {
+            return Ok(());
+        }
+        driver.stepper.runtime_mut().wheel(200.0, 400.0, dy);
+        for _ in 0..SETTLE_FRAMES {
+            driver.step()?;
+        }
+    }
+    bail!("no position for {label}")
+}
+
+/// Scroll the control `key` to where nothing floats over it, and tap it.
+fn reach(driver: &mut Driver, key: &str) -> Result<()> {
+    let middle = |driver: &Driver| {
+        let elements = driver.stepper.runtime().elements();
+        let control = (elements.iter())
+            .find(|element| in_view(element) && element.key.as_deref() == Some(key))?;
+        Some(control.rect[1] + control.rect[3] / 2.0)
+    };
+    // The newest posts come first, so it can only be above.
+    wheel_until(driver, key, 200.0, |driver| {
+        middle(driver).is_some_and(|y| (120.0..640.0).contains(&y))
+    })?;
+    driver.tap(key)
+}
+
+/// Whether the post of the widget at `key` shows it with the controls that fit `run`, each once.
+fn check_controls(driver: &Driver, key: &Key, run: Option<u64>) -> Result<()> {
+    let id = element_key(key);
+    let elements = driver.stepper.runtime().elements();
+    let shown: Vec<_> = (elements.iter())
+        .filter(|element| !element.exiting)
+        .filter_map(|element| Some((element.key.as_deref()?, element.path.split('/'))))
+        .collect();
+    let of_run = |name: &str| (format!("{name}-"), run.map(|run| format!("{name}-{run}")));
+    let offer = format!("run-{id}");
+    // Those of every run start the same.
+    for (control, own) in [
+        (offer.clone(), run.is_none().then_some(offer)),
+        of_run(&format!("stop-{id}")),
+        of_run(&format!("maximize-{id}")),
+        of_run("content"),
+    ] {
+        let wanted = own.is_some();
+        let mut found = shown.iter().filter(|(key, _)| key.starts_with(&control));
+        let place = found.next().map(|(_, path)| path.clone());
+        ensure!(
+            place.is_some() == wanted && found.next().is_none(),
+            "{control} must be shown {}",
+            if wanted { "once" } else { "nowhere" }
+        );
+        let mut place = place.into_iter().flatten();
+        ensure!(
+            own.is_none_or(|own| place.any(|part| part == own)),
+            "{control} is not the one of {run:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Press Run and wait for the first picture.
+fn run_widget(driver: &mut Driver, key: &Key, timing: &str) -> Result<u64> {
+    reach(driver, &format!("run-{}", element_key(key)))?;
+    driver.wait(
+        timing,
+        |s| running(s, key).is_some_and(|run| s.widgets.picture(run).is_some()),
+        |s| widget_failure(s, key),
+    )?;
+    // The controls that came with the picture are in the next frames.
+    driver.run_for(QUIET, |_| false)?;
+    let run = running(driver.state(), key).context("the widget ended")?;
+    check_controls(driver, key, Some(run))?;
+    Ok(run)
+}
+
+/// Open the chat of `workspace` from its session and wait until it is current.
+fn open_chat(driver: &mut Driver, workspace: &str, timing: &str) -> Result<()> {
+    driver.tap(&format!("chat-{workspace}"))?;
+    driver.wait(timing, |s| posted_widget(s).is_some(), |_| None)
+}
+
+/// Open the chat of `session`, which is shown on Home, and wait until its only widget can be
+/// run. Returns the workspace and the widget.
+fn offered_widget(driver: &mut Driver, session: &SessionEntry) -> Result<(String, Key)> {
+    driver.tap(&format!("open-session-{}", session.session_id))?;
+    driver.wait(
+        "session_to_catalog_ms",
+        |s| s.model.visit().is_some_and(|visit| visit.catalog.is_some()),
+        |s| s.model.message.as_ref().map(|(message, _)| message.clone()),
+    )?;
+    let workspace = (driver.state().model.visit())
+        .and_then(|visit| visit.catalog.as_ref())
+        .and_then(|catalog| catalog.workspaces.first())
+        .map(|workspace| workspace.workspace_id.clone())
+        .context("the session has no workspace")?;
+    open_chat(driver, &workspace, "chat_to_current_ms")?;
+    driver.wait(
+        "widget_programs_ms",
+        |s| matches!(s.model.widget_support, Support::Ready(_)),
+        |s| {
+            let support = &s.model.widget_support;
+            matches!(support, Support::Off | Support::Missing).then(|| format!("{support:?}"))
+        },
+    )?;
+    let key = posted_widget(driver.state()).context("no widget is posted")?;
+    Ok((workspace, key))
+}
+
+/// Run the only widget of `session` and capture it.
+fn still(driver: &mut Driver, session: &SessionEntry) -> Result<Value> {
+    let (_, key) = offered_widget(driver, session)?;
+    let run = run_widget(driver, &key, "run_to_picture_ms")?;
+    driver.snap("05-still")?;
+    let size = driver.state().widgets.picture(run).map(|(_, size)| size);
+    Ok(json!({"session": session, "inline": size}))
+}
+
+/// Run the only widget of `session`, hide it in every way and end it in every way. `text` is a
+/// post long enough to push it out of view.
+fn widgets(driver: &mut Driver, session: &SessionEntry, text: &str) -> Result<Value> {
+    let (workspace, key) = offered_widget(driver, session)?;
+    let id = element_key(&key);
+    driver.snap("05-offered")?;
+    // Lets every read of the opened chat end first.
+    driver.run_for(QUIET, |_| false)?;
+    ask("offered")?;
+    driver.run_for(QUIET, |_| false)?;
+    ask("still-offered")?;
+
+    let first = run_widget(driver, &key, "run_to_picture_ms")?;
+    let size = |s: &AppState| s.widgets.picture(first).map(|(_, size)| size);
+    let inline = size(driver.state());
+    driver.snap("06-running")?;
+    ask("running")?;
+
+    driver.stepper.update(|state, _| state.type_draft(text));
+    driver.step()?;
+    driver.tap("post")?;
+    driver.wait(
+        "post_to_receipt_ms",
+        |s| {
+            (s.model.chat.as_ref()).is_some_and(|chat| {
+                chat.composer.sending().is_none() && chat.rows().any(|row| row.id != key.post)
+            })
+        },
+        |_| None,
+    )?;
+    wheel_until(driver, "a hidden widget", -400.0, |driver| {
+        !in_transcript(driver.state(), &key)
+    })?;
+    driver.snap("07-scrolled-away")?;
+    ask("scrolled-away")?;
+    wheel_until(driver, "the widget", 200.0, |driver| {
+        in_transcript(driver.state(), &key)
+    })?;
+    driver.run_for(QUIET, |_| false)?;
+    ask("scrolled-back")?;
+
+    reach(driver, &format!("maximize-{id}-{first}"))?;
+    driver.wait(
+        "full_screen_ms",
+        |s| size(s) != inline,
+        |s| widget_failure(s, &key),
+    )?;
+    let full = size(driver.state());
+    driver.snap("08-full-screen")?;
+    ask("full-screen")?;
+    driver.tap("close-widget")?;
+    driver.wait(
+        "restored_ms",
+        |s| size(s) == inline,
+        |s| widget_failure(s, &key),
+    )?;
+    driver.snap("09-restored")?;
+    ask("restored")?;
+    ensure!(
+        running(driver.state(), &key) == Some(first),
+        "the widget was started again"
+    );
+
+    reach(driver, &format!("stop-{id}-{first}"))?;
+    ask("stopped")?;
+    driver.run_for(QUIET, |_| false)?;
+    check_controls(driver, &key, None)?;
+
+    run_widget(driver, &key, "second_run_ms")?;
+    ask("running-again")?;
+    driver.tap("back")?;
+    driver.wait("left_ms", |s| s.model.page == Page::Workspaces, |_| None)?;
+    ask("left")?;
+    open_chat(driver, &workspace, "chat_again_ms")?;
+    driver.run_for(QUIET, |_| false)?;
+    ask("reopened")?;
+    check_controls(driver, &key, None)?;
+
+    run_widget(driver, &key, "third_run_ms")?;
+    ask("running-last")?;
+    driver.leave()?;
+    ask("background")?;
+    (driver.stepper).update(|state, _| state.act(|model| model.set_foreground(true)));
+    driver.wait("resumed_ms", |s| posted_widget(s).is_some(), |_| None)?;
+    driver.run_for(QUIET, |_| false)?;
+    ask("resumed")?;
+    check_controls(driver, &key, None)?;
+    driver.snap("10-resumed")?;
+    Ok(json!({"session": session, "inline": inline, "full": full}))
+}
+
 /// Run the script against a live app and return the receipt.
 pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
     std::fs::create_dir_all(&script.out)?;
     let stepper = app
         .headless_stepper(HeadlessStepperConfig {
-            size: Some(PHONE),
-            scale: 2.0,
+            size: Some(script.screen.0),
+            scale: script.screen.1,
             dark: true,
             ..HeadlessStepperConfig::default()
         })
@@ -540,8 +803,12 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
         |s| remote_failure(s, &host),
     )?;
     driver.snap("03-home")?;
-    if script.lifecycle || script.usage {
-        let mut receipt = if script.usage {
+    if script.lifecycle || script.usage || script.widgets || script.still {
+        let mut receipt = if script.widgets {
+            widgets(&mut driver, &session, &script.post)?
+        } else if script.still {
+            still(&mut driver, &session)?
+        } else if script.usage {
             usage(&mut driver, &session)?
         } else {
             lifecycle(&mut driver, &host, &session)?
@@ -714,7 +981,10 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app, fixtures};
+    use crate::{
+        app::{self, PHONE},
+        fixtures,
+    };
 
     #[test]
     fn demo_post_tap_reaches_the_backend() {
