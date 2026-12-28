@@ -1133,6 +1133,9 @@ impl Visit {
             .is_some_and(|shown| same_runtime(shown, session));
         let watch = self.info() != Some(session);
         if !same_runtime {
+            if self.catalog.is_some() {
+                self.occurrence = Occurrence::fresh();
+            }
             self.usage = Usage::default();
         }
         self.expanded.retain(|id| {
@@ -2519,8 +2522,8 @@ impl Model {
         self.foreground && self.remote(remote).is_some_and(Remote::connected)
     }
 
-    /// Open one attached session, optionally with one workspace expanded. While its remote
-    /// connects, what was read before is shown, and read again once it is back.
+    /// Navigate to one attached session, optionally with one workspace expanded. Reuse its
+    /// cached content without keeping the Back target of the route this replaces.
     pub fn open_session(&mut self, remote: &str, session_id: &str, workspace: Option<&str>) {
         let Some(session) = self.remote(remote).and_then(|entry| {
             entry
@@ -2542,19 +2545,16 @@ impl Model {
             })
         {
             self.leave_page();
-            let mut visit = self
-                .take_visit(remote, session_id)
-                .filter(|visit| visit.session.daemon_id == session.daemon_id)
-                .unwrap_or_else(|| Visit::new(remote, session.clone()));
-            visit.session = session;
-            self.present_visit(visit);
         }
+        let mut visit = self
+            .take_visit(remote, session_id)
+            .filter(|visit| visit.session.daemon_id == session.daemon_id)
+            .unwrap_or_else(|| Visit::new(remote, session.clone()));
+        visit.session = session;
         if let Some(workspace) = workspace {
-            self.visit_mut()
-                .expect("presented visit")
-                .expanded
-                .insert(workspace.to_owned());
+            visit.expanded.insert(workspace.to_owned());
         }
+        self.present_visit(visit);
         self.returning = !self.reaches(remote);
         self.refresh_visit();
     }
@@ -3314,12 +3314,8 @@ impl Model {
                 return false;
             };
             if session.daemon_id != visit.session.daemon_id {
-                let occurrence = visit.occurrence;
                 changed_runtime |= presented_session.as_ref() == Some(&session.session_id);
-                *visit = Visit {
-                    occurrence,
-                    ..Visit::new(remote, session.clone())
-                };
+                *visit = Visit::new(remote, session.clone());
             } else if visit.session != *session {
                 visit.session = session.clone();
             }
