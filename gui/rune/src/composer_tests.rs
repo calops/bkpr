@@ -568,7 +568,7 @@ impl Phone {
             let accepted = Event::Posted {
                 remote: chat.place.remote.clone(),
                 request: chat.posting().expect("a post under way"),
-                outcome: PostOutcome::Accepted(fixtures::messages().remove(0)),
+                outcome: PostOutcome::Accepted(Box::new(fixtures::messages().remove(0))),
             };
             s.handle(accepted);
         });

@@ -13,10 +13,11 @@ use crate::identity::{DeviceKey, KeyError};
 use crate::notifications::Push;
 use crate::terminal::TerminalScreen;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelPage, ChannelUpdate, ClipboardPending,
-    ConsentAccess, CreationOutcome, Endpoint, HistoryBound, HistoryPage, HostProfile, PaneCatalog,
-    PaneInput, PaneInputOutcome, PaneInputSubmitError, PaneScene, PostOutcome, RoleApproval,
-    SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds, UsageView,
+    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelMemberNames, ChannelPage, ChannelUpdate,
+    ClipboardPending, ConsentAccess, CreationOutcome, Endpoint, HistoryBound, HistoryPage,
+    HostProfile, PaneCatalog, PaneInput, PaneInputOutcome, PaneInputSubmitError, PaneScene,
+    PostOutcome, RoleApproval, SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds,
+    UsageView,
 };
 use bkpr_mobile_core::chat_draft::{Composer, POST_UNKNOWN, PostRequest};
 use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster, make_room};
@@ -342,6 +343,15 @@ pub enum Command {
         /// Which page.
         bound: HistoryBound,
     },
+    /// Resolve unstamped recipient IDs through a read-only channel member snapshot.
+    ChannelMembers {
+        /// Exact selected channel and session.
+        at: ChannelRef,
+        /// Lookup identity, revoked when the membership snapshot is invalidated.
+        request: Occurrence,
+        /// Stops the read when its owner retires it.
+        cancel: Cancellation,
+    },
     /// Stop the channel watch.
     StopChat,
     /// Upload one file into a draft.
@@ -519,6 +529,7 @@ impl Command {
             Self::FindChannel { channel, .. } => format!("find channel {}", channel.0),
             Self::WatchChannel { at, .. } => format!("watch channel {}", at.channel.id.0),
             Self::History { at, .. } => format!("read history of {}", at.channel.id.0),
+            Self::ChannelMembers { at, .. } => format!("read members of {}", at.channel.id.0),
             Self::StopChat => "stop chat".into(),
             Self::Upload { at, .. } => format!("upload to {}", at.channel.id.0),
             Self::PickAttachment { .. } => "pick a document".into(),
@@ -671,10 +682,14 @@ pub enum Event {
     ChannelFound(u64, Result<Option<ChannelEntry>, Fault>),
     /// A channel watch update.
     Channel(u64, ChannelUpdate),
+    /// The exact channel watch enabled or invalidated its live roster lookup.
+    ChannelRoster(u64),
     /// The channel watch ended.
     ChannelEnded(u64, Result<(), Fault>),
     /// A history page was read.
     History(u64, Result<HistoryPage, Fault>),
+    /// Names for exactly this lookup, or `None` when the roster was unavailable.
+    ChannelMembers(Occurrence, Option<ChannelMemberNames>),
     /// A draft file finished uploading.
     Uploaded {
         /// The draft's channel.
@@ -5423,7 +5438,7 @@ mod tests {
     }
 
     fn accepted_post() -> PostOutcome {
-        PostOutcome::Accepted(crate::fixtures::messages().remove(0))
+        PostOutcome::Accepted(Box::new(crate::fixtures::messages().remove(0)))
     }
 
     fn lose_chat_authority(model: &mut Model) {

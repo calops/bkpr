@@ -1,6 +1,6 @@
 //! A widget in its post, and the one that fills the screen.
 
-use super::{JUMP_ROOM, TRANSCRIPT, hold};
+use super::{JUMP_ROOM, TRANSCRIPT, hold, post::POST_INSET};
 use crate::app::AppState;
 use crate::back::BackLayer;
 use crate::chat::{Arriving, Fit};
@@ -43,9 +43,8 @@ pub fn inside(width: f32) -> f32 {
     (width - 2.0 * (CARD_PADDING + CARD_BORDER)).max(0.0)
 }
 
-/// The widget `attachment` that a post shows at `key` in a column `width` wide: a card with its
-/// label and controls, which opens below them once the widget draws. A device that can't run
-/// widgets shows plain text.
+/// The widget `attachment` shown at `key` in the full transcript column `width`.
+/// On a device that can't run widgets its plain text stays inset with the post.
 pub fn inline(
     s: &AppState,
     key: Key,
@@ -126,7 +125,8 @@ pub fn inline(
     }
     let mut card = col()
         .key(id)
-        .w_full()
+        .w(width.max(0.0))
+        .mx(-POST_INSET)
         .radius(theme::CARD_RADIUS)
         .border(CARD_BORDER, p.rule)
         .border_layout()

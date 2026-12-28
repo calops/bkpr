@@ -4634,6 +4634,7 @@ mod tests {
                 text: String::new(),
                 attachments,
                 current_delegation: None,
+                author_harness: None,
             },
         )
     }
@@ -5839,6 +5840,7 @@ mod tests {
                     text: text.into(),
                     attachments: Vec::new(),
                     current_delegation: None,
+                    author_harness: None,
                 },
             )
         };
@@ -6945,6 +6947,7 @@ mod tests {
                     text: text.into(),
                     attachments: Vec::new(),
                     current_delegation: None,
+                    author_harness: None,
                 },
             )
         })

@@ -16,7 +16,7 @@ The app keeps the pages, flow, labels, palette, glass controls and states of the
 | Verify / password dialogs | Unpinned remotes are probed (`discover_host_key`) and the fingerprint is shown; the pin is stored only after **Trust and connect**. A refused device key opens the password dialog. Installing the key (`enroll_ssh_key`) is off until ticked; the password is never stored. |
 | Workspaces | Usage card (`WatchUsage`), workspace cards with project tint, status, harness icons, expandable pane rows, **Open chat**, **New shell**; floating **New workspace** page. |
 | Pane | Breadcrumb, live terminal well (canonical scene projected to a Rune grid; viewport reported from layout), hardware keys, line composer, explicit input state. |
-| Chat | Channel rail, markdown (headings, emphasis, strike, code, quotes, rules, lists, tables, links, inline images), intents/tags, reply sources, attachments with thumbnails, preview viewer and save, [chat widgets](../../docs/reference.md) (on Linux with a `bkpr-widget-host` beside the program), upload with draft chips, older-history paging, jump to latest, post receipts. |
+| Chat | Channel rail, tinted user posts, colored agent names and known harness icons, Coordinator badges, addressed recipients, Markdown, intents/tags, reply sources, attachments with thumbnail preview and save, [chat widgets](../../docs/reference.md) (on Linux with a `bkpr-widget-host` beside the program), upload with draft chips, older-history paging, jump to latest, post receipts. |
 | Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination and notifications status; workspace Coordinator consent dialog. |
 
 Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
@@ -33,6 +33,8 @@ Deliberate:
   - With less than 160 points between the bars, or above the keyboard, the page ends at the bars, so that the focused field is never under one.
 - The device key wraps, and text uses real monospace and italic faces.
 - The chat and pane headers show the session name before the workspace.
+- Chat messages follow the system text size. Older hosts still show messages, but may not have a harness mark for the sender.
+- `Addressed:` lists the recipients recorded on a post, including on backend events. It uses a name recorded with the post when available; otherwise it uses the exact channel member's name or their ID.
 - Status pills wrap instead of running off the screen.
 - A page scrolls from anywhere across its width, not only over its column.
 - Open quota details close when their exact accounts change. Slint moves them to a tile with the same label.
@@ -66,7 +68,8 @@ cargo clippy -j8 --all-targets -- -D warnings
 cargo run -j8 --bin bkpr-rune                         # windowed offline demo
 cargo run -j8 --bin bkpr-rune -- --snap ../../target/smoke/rune/scenes/chat.png --scene chat
 #   scenes (`--list-scenes`): home manage profile settings verify password workspaces
-#   new-workspace pane chat chat-attachments chat-channels chat-widgets settings-solid chat-solid; add `--theme light`
+#   new-workspace pane chat chat-editorial chat-recipients chat-attachments chat-channels
+#   chat-widgets settings-solid chat-solid; add `--theme light` for light mode
 cargo run -j8 --release --bin bkpr-rune -- --perf ../../target/smoke/rune/perf.json
 #   headless GPU frame times at default (4 pt) and minimum (1 pt) blur and with glass off
 cargo test -j8 --lib blur_diagnostics -- --ignored --nocapture

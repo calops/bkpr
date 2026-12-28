@@ -16,16 +16,16 @@ use crate::model::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, AuthorityChanged, ChannelUpdate, ClipboardDecision,
-    ClipboardPending, ClipboardResponse, ClipboardSender, ConsentAccess, CreationOutcome,
-    DownloadedAttachment, Endpoint, HostProfile, MAX_ATTACHMENT_BYTES, PaneInputOutcome,
-    PaneInputSender, PaneScene, PostOutcome, RoleApproval, RoleDecision, SessionRefused, Size,
-    SshPasswordAvailable, UsageView, UserIdentity, clipboard_channel, create_shell,
-    discover_host_key, download_attachment_with_progress, enroll_ssh_key, find_workspace_channel,
-    list_existing_panes, list_existing_sessions, list_workspace_channels, new_post_key,
-    pane_input_channel, post_channel, read_attachment, read_attachment_preview,
-    read_channel_history, upload_channel_file, watch_channel, watch_existing_with_input,
-    watch_role_approvals, watch_usage,
+    AttachmentDescriptor, AttachmentId, AuthorityChanged, ChannelUpdate, ChannelWatchUpdates,
+    ClipboardDecision, ClipboardPending, ClipboardResponse, ClipboardSender, ConsentAccess,
+    CreationOutcome, DownloadedAttachment, Endpoint, HostProfile, MAX_ATTACHMENT_BYTES,
+    PaneInputOutcome, PaneInputSender, PaneScene, PostOutcome, RoleApproval, RoleDecision,
+    SessionRefused, Size, SshPasswordAvailable, UsageView, UserIdentity, clipboard_channel,
+    create_shell, discover_host_key, download_attachment_with_progress, enroll_ssh_key,
+    find_workspace_channel, list_existing_panes, list_existing_sessions, list_workspace_channels,
+    new_post_key, pane_input_channel, post_channel, read_attachment, read_attachment_preview,
+    read_channel_history, read_channel_member_names, upload_channel_file, watch_channel,
+    watch_existing_with_input, watch_role_approvals, watch_usage,
 };
 use bkpr_mobile_core::chat_draft::PostRequest;
 use bkpr_mobile_core::chat_images::{
@@ -944,6 +944,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
         | Command::Decide { remote, .. } => Some(remote.clone()),
         Command::WatchChannel { at, .. }
         | Command::History { at, .. }
+        | Command::ChannelMembers { at, .. }
         | Command::Upload { at, .. }
         | Command::Post { at, .. }
         | Command::Image { at, .. }
@@ -1295,11 +1296,24 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
             state.stop_chat();
             let (stop, stopped) = watch::channel(false);
             state.channel = Some((at.remote, stop));
-            let (updates, mut received) = mpsc::channel::<ChannelUpdate>(1);
+            let (transcript, mut received) = mpsc::channel::<ChannelUpdate>(1);
+            let (roster, mut roster_changed) = watch::channel(());
             let forward = sink.clone();
             tokio::task::spawn_local(async move {
-                while let Some(update) = received.recv().await {
-                    forward(Event::Channel(generation, update));
+                let mut roster_open = true;
+                loop {
+                    tokio::select! {
+                        changed = roster_changed.changed(), if roster_open => {
+                            roster_open = changed.is_ok();
+                            if roster_open {
+                                forward(Event::ChannelRoster(generation));
+                            }
+                        }
+                        update = received.recv() => {
+                            let Some(update) = update else { break };
+                            forward(Event::Channel(generation, update));
+                        }
+                    }
                 }
             });
             tokio::task::spawn_local(async move {
@@ -1315,7 +1329,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     &at.session,
                     &at.channel,
                     stopped,
-                    updates,
+                    ChannelWatchUpdates { transcript, roster },
                 )
                 .await;
                 sink(Event::ChannelEnded(
@@ -1349,6 +1363,32 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     generation,
                     result.map_err(|error| fault(&error)),
                 ));
+            });
+        }
+        Command::ChannelMembers {
+            at,
+            request,
+            cancel,
+        } => {
+            tokio::task::spawn_local(async move {
+                let Endpoint {
+                    config,
+                    pin,
+                    identity,
+                } = &*endpoint;
+                let read = read_channel_member_names(
+                    config,
+                    pin,
+                    identity,
+                    &at.session,
+                    &at.channel,
+                    DEADLINE,
+                );
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {},
+                    names = read => sink(Event::ChannelMembers(request, names.ok())),
+                }
             });
         }
         Command::Upload {
@@ -1914,6 +1954,7 @@ fn not_connected(command: Command, sink: &Sink) {
             sink(Event::ChannelEnded(generation, Err(fault)))
         }
         Command::History { generation, .. } => sink(Event::History(generation, Err(fault))),
+        Command::ChannelMembers { request, .. } => sink(Event::ChannelMembers(request, None)),
         Command::Upload { at, request, .. } => sink(Event::Uploaded {
             at,
             request,

@@ -4,7 +4,8 @@
 //! licence in `<metadata>`); the hive mark is Material Design Icons (Apache-2.0), as recorded with
 //! `crates/bkpr-client/assets`. All draw in their element's colour.
 
-use rune::Icon;
+use bkpr_protocol::HarnessKind;
+use rune::{Color, El, Icon, icon};
 
 macro_rules! icons {
     ($($name:ident => $path:literal),* $(,)?) => {
@@ -82,10 +83,28 @@ stroked! {
     WIDGET: "Chat widget.", "2" => "M6.5 4 H17.5 A3.5 3.5 0 0 1 21 7.5 V16.5 A3.5 3.5 0 0 1 17.5 20 H6.5 A3.5 3.5 0 0 1 3 16.5 V7.5 A3.5 3.5 0 0 1 6.5 4 Z M7.5 15.5 V12.5 M12 15.5 V8.5 M16.5 15.5 V10.5",
     MAXIMIZE: "Fill the screen.", "2.4" => "M4 9 V6 A2 2 0 0 1 6 4 H9 M15 4 H18 A2 2 0 0 1 20 6 V9 M20 15 V18 A2 2 0 0 1 18 20 H15 M9 20 H6 A2 2 0 0 1 4 18 V15",
     CLOSE: "Dismiss cross.", "2" => "M6 6 L18 18 M18 6 L6 18",
+    PERSON: "An authenticated human author.", "1.9" => "M12 11 A3.5 3.5 0 1 0 12 4 A3.5 3.5 0 1 0 12 11 M5 20 V19 A4.5 4.5 0 0 1 9.5 14.5 H14.5 A4.5 4.5 0 0 1 19 19 V20",
+}
+
+/// The bundled mark for a known harness, including the Bkpr fallback for unbranded harnesses.
+pub fn harness(kind: HarnessKind, size: f32, tint: Color, dark: bool) -> El {
+    let glyph = match kind {
+        HarnessKind::Claude => &CLAUDE,
+        HarnessKind::Codex => &OPENAI,
+        HarnessKind::Omp | HarnessKind::Pi => &PI,
+        HarnessKind::Opencode => return opencode(size, dark),
+        HarnessKind::Agy
+        | HarnessKind::Cursor
+        | HarnessKind::Copilot
+        | HarnessKind::Aider
+        | HarnessKind::Cline
+        | HarnessKind::Goose => &BEE,
+    };
+    icon(glyph, size).color(tint)
 }
 
 /// The OpenCode logo in its own colours at `size` points; its trademark guidelines forbid tints.
-pub fn opencode(size: f32, dark: bool) -> rune::El {
+pub fn opencode(size: f32, dark: bool) -> El {
     let (logo, ink) = if dark {
         (&OPENCODE_DARK, 0xEEEEEE)
     } else {

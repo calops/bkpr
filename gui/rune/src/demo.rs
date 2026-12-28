@@ -129,11 +129,15 @@ pub fn answer(command: Command) -> Vec<Event> {
                         },
                     }),
                 ),
+                Event::ChannelRoster(generation),
                 Event::Channel(generation, ChannelUpdate::Current),
             ]
         }
         Command::History { generation, .. } => {
             vec![Event::History(generation, Err(Fault::other(OFFLINE)))]
+        }
+        Command::ChannelMembers { request, .. } => {
+            vec![Event::ChannelMembers(request, Some(fixtures::recipient_members()))]
         }
         Command::PickAttachment { request, .. } => vec![Event::AttachmentPicked {
             request,

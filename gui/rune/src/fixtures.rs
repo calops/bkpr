@@ -5,13 +5,15 @@
 
 use crate::hosts::HostEntry;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, ChannelEntry, ChannelId, HostProfile, MessageAttachment,
-    MessageEntry, MessagePresentation, PaneCatalog, PaneEntry, PaneRepository, PostIntent,
-    SessionEntry, SessionInfo, Size, WorkspaceEntry,
+    AttachmentDescriptor, AttachmentId, AuthorIdentity, ChannelEntry, ChannelId,
+    ChannelMemberNames, HostProfile, MessageAttachment, MessageEntry, MessagePresentation,
+    MessageRecipient, PaneCatalog, PaneEntry, PaneRepository, PostIntent, SessionEntry,
+    SessionInfo, Size, WorkspaceEntry,
 };
 use bkpr_protocol::HarnessKind;
 use bkpr_protocol::channels::{
-    AttachmentFile, AttachmentMediaType, ChannelAttachmentSpan, MessageId,
+    AttachmentFile, AttachmentMediaType, ChannelAttachmentSpan, MessageId, ParticipantId,
+    ParticipantKind,
 };
 use bkpr_protocol::usage::{
     AccountUsage, UsageAccount, UsageDetail, UsageGroupKind, UsageObservation, UsageProvider,
@@ -280,6 +282,11 @@ pub fn messages() -> Vec<MessageEntry> {
         attachment_id: AttachmentId(SCREENSHOT.into()),
     }];
     report.presentation.coordinator = true;
+    report.presentation.author_identity = Some(AuthorIdentity {
+        id: ParticipantId("demo-claude".into()),
+        kind: ParticipantKind::Agent,
+        harness: Some(HarnessKind::Claude),
+    });
     let mut question = message(
         3,
         "claude",
@@ -288,16 +295,144 @@ pub fn messages() -> Vec<MessageEntry> {
     );
     question.presentation.reply_to = Some(MessageId("message-1".into()));
     question.presentation.has_source = true;
-    vec![
-        message(
-            1,
-            "you",
-            "Can the Rune client match the Slint mobile design?",
-            PostIntent::Note,
+    question.presentation.author_identity = report.presentation.author_identity.clone();
+    let mut user = message(
+        1,
+        "you",
+        "Can the Rune client match the Slint mobile design?",
+        PostIntent::Note,
+    );
+    user.presentation.author_identity = Some(demo_user());
+    vec![user, report, question]
+}
+
+fn demo_user() -> AuthorIdentity {
+    AuthorIdentity {
+        id: ParticipantId("demo-user".into()),
+        kind: ParticipantKind::User,
+        harness: None,
+    }
+}
+
+/// Short, attachment-free chat for comparing the transcript in both appearances.
+pub(crate) fn editorial_messages() -> Vec<MessageEntry> {
+    use HarnessKind::{Claude, Codex, Omp};
+    let entries = [
+        (
+            "You",
+            "demo-user",
+            None,
+            false,
+            "Can we make reconnect quieter? Keep my draft if the link drops.",
         ),
-        report,
-        question,
+        (
+            "Mira",
+            "agent-5",
+            Some(Claude),
+            false,
+            "I’ll test losing the connection before Send. The draft should stay in the composer.",
+        ),
+        (
+            "Mira",
+            "agent-5",
+            Some(Claude),
+            false,
+            "And no automatic resend.",
+        ),
+        (
+            "Ren",
+            "agent-2",
+            Some(Codex),
+            false,
+            "I’ll check what happens if the link drops right after Send.",
+        ),
+        (
+            "Sam",
+            "agent-3",
+            Some(Omp),
+            true,
+            "Mira, cover the draft. Ren, check the send receipt. Keep the two cases separate.",
+        ),
+        (
+            "You",
+            "demo-user",
+            None,
+            false,
+            "Yes. If delivery is unknown, say so.",
+        ),
+    ];
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, id, harness, coordinator, body))| {
+            let index = i as u64;
+            let mut entry = message(index + 1, name, body, PostIntent::Note);
+            entry.presentation.posted_at_ms = Some(1_766_163_660_000 + index * 60_000);
+            entry.presentation.author_identity = Some(if harness.is_some() {
+                AuthorIdentity {
+                    id: ParticipantId(id.into()),
+                    kind: ParticipantKind::Agent,
+                    harness,
+                }
+            } else {
+                demo_user()
+            });
+            entry.presentation.coordinator = coordinator;
+            entry
+        })
+        .collect()
+}
+
+/// Recipient cases: an addressed event, a regular addressed post, and an event with no targets.
+pub fn recipient_messages() -> Vec<MessageEntry> {
+    let event = |sequence, body| {
+        let mut post = message(sequence, "Bkpr", body, PostIntent::Note);
+        post.presentation.author_identity = Some(AuthorIdentity {
+            id: ParticipantId("demo-bkpr".into()),
+            kind: ParticipantKind::System,
+            harness: None,
+        });
+        post
+    };
+    let mut addressed = event(1, "The Linux build failed.");
+    addressed.presentation.recipients = vec![
+        MessageRecipient {
+            id: ParticipantId("demo-mira".into()),
+            name_at_commit: None,
+            coordinator: false,
+        },
+        MessageRecipient {
+            id: ParticipantId("retired-5fd968f3".into()),
+            name_at_commit: None,
+            coordinator: false,
+        },
+    ];
+    let mut user = message(
+        2,
+        "You",
+        "Can you check the test log?",
+        PostIntent::Question,
+    );
+    user.presentation.author_identity = Some(demo_user());
+    user.presentation.recipients.push(MessageRecipient {
+        id: ParticipantId("demo-sam".into()),
+        name_at_commit: Some("Sam".into()),
+        coordinator: true,
+    });
+    vec![addressed, user, event(3, "The release build passed.")]
+}
+
+/// The current demonstration roster. The stamped name on the message predates Sam's rename.
+pub fn recipient_members() -> ChannelMemberNames {
+    [
+        (
+            ParticipantId("demo-mira".into()),
+            "Mira (Build and Release)".into(),
+        ),
+        (ParticipantId("demo-sam".into()), "Samantha".into()),
     ]
+    .into_iter()
+    .collect()
 }
 
 /// A small gradient thumbnail of the fixture screenshot, as tightly packed RGBA.

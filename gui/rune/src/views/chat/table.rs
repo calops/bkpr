@@ -1,7 +1,7 @@
 //! Markdown tables: a ruled grid sized by its content, scrolling
 //! sideways across the whole screen when it is wider than the text column.
 
-use super::post::{GUTTER, rich_text};
+use super::post::{GUTTER, POST_INSET, rich_text};
 use crate::app::AppState;
 use crate::chat::{Chat, Row};
 use crate::model::Occurrence;
@@ -106,7 +106,14 @@ impl TableScroll {
 }
 
 /// The table in block `index` of `row`, in a text column `width` wide.
-pub(super) fn table(s: &AppState, row: &Row, index: usize, width: f32, p: &Palette) -> El {
+pub(super) fn table(
+    s: &AppState,
+    row: &Row,
+    index: usize,
+    width: f32,
+    p: &Palette,
+    text_scale: f32,
+) -> El {
     let block = &row.body[index];
     let columns = block
         .table_rows
@@ -137,7 +144,7 @@ pub(super) fn table(s: &AppState, row: &Row, index: usize, width: f32, p: &Palet
                     } else {
                         p.card_face
                     })
-                    .child(rich_text(&cell.text, 14.0, false, p.ink, p).align(align)),
+                    .child(rich_text(&cell.text, 14.0 * text_scale, false, p.ink, p).align(align)),
             );
         }
     }
@@ -158,12 +165,12 @@ pub(super) fn table(s: &AppState, row: &Row, index: usize, width: f32, p: &Palet
             } else {
                 "Table"
             })
-            .mx(-GUTTER)
+            .mx(-(GUTTER + POST_INSET))
             .scroll_x()
             .on_scroll_offset_state(move |s: &mut AppState, at: ScrollPos, tx: &mut Tx| {
                 scrolled(s, epoch, slot, &post, width, at, tx);
             })
-            .child(rune::row().px(GUTTER).child(grid)),
+            .child(rune::row().px(GUTTER + POST_INSET).child(grid)),
     );
     if let Some(scroll) = scroll {
         table = table.pb(7.0).child(

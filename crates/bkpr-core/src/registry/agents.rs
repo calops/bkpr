@@ -663,6 +663,7 @@ impl Registry {
                 workspace_name,
                 participants: Vec::new(),
                 launch_id: None,
+                author_harness: None,
             });
         }
 
@@ -671,15 +672,18 @@ impl Registry {
             healthy_agents(&agents)?;
         }
         let captures = self.inner.captures.lock().unwrap();
-        let actor = if let Some(caller) = caller {
+        let (actor, author_harness) = if let Some(caller) = caller {
             ensure!(writable, ChannelAccessLost);
             let pane = channel_pane(&state, &caller.grant.pane_id).context(ChannelAccessLost)?;
             let (current, agent) =
                 channel_caller(&state, pane, workspace, caller, &agents, &captures)
                     .context(ChannelAccessLost)?;
-            channel_agent(current, agent, &state, pane)
+            (
+                channel_agent(current, agent, &state, pane),
+                Some(current.grant.kind),
+            )
         } else {
-            self.channel_user()
+            (self.channel_user(), None)
         };
         let mut participants = Vec::new();
         if with_roster {
@@ -743,6 +747,7 @@ impl Registry {
         }
         Ok(ChannelAuthority {
             actor,
+            author_harness,
             writable,
             workspace_open,
             workspace_name,

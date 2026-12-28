@@ -10,7 +10,6 @@ use crate::ui::{
     action_surface, body, card_reveal, divider, glass_button, mono, page_header, panel, pill, sans,
 };
 use bkpr_foreground_transport::{PaneEntry, WorkspaceEntry};
-use bkpr_protocol::HarnessKind;
 use rune::{Color, El, Icon, col, icon, row, text};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -122,39 +121,6 @@ fn status_tint(status: &str, p: &Palette) -> Color {
         "Error" => p.error,
         _ => p.muted,
     }
-}
-
-/// A harness's bundled mark.
-#[derive(Clone, Copy)]
-enum Mark {
-    Tinted(&'static Icon),
-    Opencode,
-}
-
-impl Mark {
-    fn draw(self, size: f32, tint: Color, p: &Palette) -> El {
-        match self {
-            Self::Tinted(glyph) => icon(glyph, size).color(tint),
-            Self::Opencode => icons::opencode(size, p.dark),
-        }
-    }
-}
-
-fn harness(kind: Option<HarnessKind>) -> Option<(&'static str, Mark)> {
-    let bee = Mark::Tinted(&icons::BEE);
-    Some(match kind? {
-        HarnessKind::Claude => ("Claude", Mark::Tinted(&icons::CLAUDE)),
-        HarnessKind::Codex => ("Codex", Mark::Tinted(&icons::OPENAI)),
-        HarnessKind::Omp => ("Omp", Mark::Tinted(&icons::PI)),
-        HarnessKind::Pi => ("Pi", Mark::Tinted(&icons::PI)),
-        HarnessKind::Agy => ("Antigravity", bee),
-        HarnessKind::Opencode => ("OpenCode", Mark::Opencode),
-        HarnessKind::Cursor => ("Cursor", bee),
-        HarnessKind::Copilot => ("Copilot", bee),
-        HarnessKind::Aider => ("Aider", bee),
-        HarnessKind::Cline => ("Cline", bee),
-        HarnessKind::Goose => ("Goose", bee),
-    })
 }
 
 fn workspace_card(
@@ -308,7 +274,7 @@ fn pane_row(pane: &PaneEntry, compact: bool, p: &Palette) -> El {
     let tint = pane.repository.as_ref().map_or(p.secondary, |repository| {
         project_tint(&repository.common_dir, p)
     });
-    let harness = harness(pane.harness);
+    let harness = pane.harness;
     let status = status_of(pane);
     let branch = pane
         .repository
@@ -323,8 +289,8 @@ fn pane_row(pane: &PaneEntry, compact: bool, p: &Palette) -> El {
     if !pane.window_name.is_empty() {
         label.push_str(&format!(", window {}", pane.window_name));
     }
-    if let Some((name, _)) = harness {
-        label.push_str(&format!(", {name}"));
+    if let Some(kind) = harness {
+        label.push_str(&format!(", {}", kind.display_name()));
     }
     if let Some((status, _)) = status {
         label.push_str(&format!(", {status}"));
@@ -367,14 +333,18 @@ fn pane_row(pane: &PaneEntry, compact: bool, p: &Palette) -> El {
             .grow(1.0)
             .min_w(0.0),
     );
-    if let Some((name, glyph)) = harness {
+    if let Some(kind) = harness {
         metadata = metadata.child(
             row()
                 .min_w(65.0)
                 .gap(4.0)
                 .center_y()
-                .child(glyph.draw(14.0, p.secondary, p))
-                .child(text(name).font(mono(12.0, 400.0)).color(p.secondary)),
+                .child(icons::harness(kind, 14.0, p.secondary, p.dark))
+                .child(
+                    text(kind.display_name())
+                        .font(mono(12.0, 400.0))
+                        .color(p.secondary),
+                ),
         );
     }
     let pane_id = pane.pane_id.clone();

@@ -918,6 +918,9 @@ pub struct ChannelMessage {
     /// Exact historical tenure still current in the viewing workspace at admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_delegation: Option<crate::roles::RoleGrantId>,
+    /// Authenticated agent harness at commit time, absent for other authors and older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_harness: Option<crate::HarnessKind>,
 }
 
 impl ChannelMessage {
@@ -958,6 +961,7 @@ impl ChannelMessage {
                 event.kind.len() + event.id.len() + event.url.as_ref().map_or(0, String::len)
             })
             + self.current_delegation.as_ref().map_or(0, |id| id.0.len())
+            + usize::from(self.author_harness.is_some())
             + self
                 .attachment_spans
                 .iter()

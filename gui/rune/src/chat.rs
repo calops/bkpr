@@ -7,8 +7,8 @@
 use crate::markdown::Rich;
 use crate::model::{ChannelRef, Command, Event, Fault, FaultKind, Occurrence, UploadSource};
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelUpdate, HistoryBound, PostOutcome,
-    SessionInfo,
+    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelMemberNames, ChannelUpdate, HistoryBound,
+    MessageEntry, PostOutcome, SessionInfo,
 };
 use bkpr_mobile_core::chat_draft::{Composer, Draft, Phase, Selection, Target, UploadCompletion};
 use bkpr_mobile_core::chat_history::{LiveChange, Post, PostAttachment};
@@ -20,6 +20,7 @@ use bkpr_mobile_core::chat_reader::{
     self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, WatchState,
 };
 use bkpr_mobile_core::chat_widgets::{self, Widgets};
+use bkpr_protocol::channels::ParticipantId;
 use bkpr_widget_client::Support;
 use rune::{FileHandle, Pixels, TextEdit};
 use std::cell::Cell;
@@ -269,6 +270,25 @@ struct Refusal {
     shown: Cell<Option<Instant>>,
 }
 
+#[derive(Default)]
+enum Members {
+    #[default]
+    NoObserver,
+    Unread,
+    Reading {
+        request: Occurrence,
+        _cancel: CancelOnDrop,
+    },
+    Read(ChannelMemberNames),
+}
+
+fn needs_member_names(post: &MessageEntry) -> bool {
+    post.presentation
+        .recipients
+        .iter()
+        .any(|recipient| recipient.name_at_commit.is_none())
+}
+
 /// One workspace's chat, with the drafts of every channel of its remote.
 pub struct Chat {
     /// Its workspace.
@@ -326,6 +346,7 @@ pub struct Chat {
     catalog_generation: u64,
     watch_generation: u64,
     history_request: u64,
+    members: Members,
 }
 
 impl Chat {
@@ -362,6 +383,7 @@ impl Chat {
             catalog_generation: 0,
             watch_generation: 0,
             history_request: 0,
+            members: Members::default(),
         }
     }
 
@@ -375,6 +397,41 @@ impl Chat {
     /// Whether the widget at `key` is still to come into view.
     pub fn awaits(&self, key: &chat_widgets::Key) -> bool {
         (self.arriving.as_ref()).is_some_and(|arriving| arriving.key == *key)
+    }
+
+    /// The current channel member name for this exact ID, if observed.
+    pub(crate) fn member_name(&self, id: &ParticipantId) -> Option<&str> {
+        match &self.members {
+            Members::Read(members) => members.get(id).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    fn read_member_names(&mut self, needed: bool) -> Option<Command> {
+        if !needed || !self.live() || !matches!(self.members, Members::Unread) {
+            return None;
+        }
+        let at = self.channel_ref().filter(|at| !at.channel.direct)?;
+        let request = Occurrence::fresh();
+        let cancel = Cancellation::new();
+        self.members = Members::Reading {
+            request,
+            _cancel: CancelOnDrop(cancel.clone()),
+        };
+        Some(Command::ChannelMembers {
+            at,
+            request,
+            cancel,
+        })
+    }
+
+    fn retained_need_member_names(&self) -> bool {
+        matches!(self.members, Members::Unread)
+            && self.rows().any(|post| {
+                post.recipients
+                    .iter()
+                    .any(|recipient| recipient.name_at_commit.is_none())
+            })
     }
 
     /// The selected channel's name, or empty.
@@ -604,6 +661,7 @@ impl Chat {
         self.listing = None;
         self.watch_generation = 0;
         self.history_request = 0;
+        self.members = Members::default();
         self.catalog_generation = 0;
         self.close_card();
         self.widgets.clear();
@@ -720,6 +778,7 @@ impl Chat {
         };
         self.reader.watch = WatchState::Opening;
         self.watch_generation = generation;
+        self.members = Members::default();
         vec![Command::WatchChannel { at, generation }]
     }
 
@@ -1592,7 +1651,14 @@ impl Chat {
                 }
             }
             Event::Channel(watch, update) if watch == self.watch_generation => self.updated(update),
+            Event::ChannelRoster(watch) if watch == self.watch_generation => {
+                self.members = Members::Unread;
+                self.read_member_names(self.retained_need_member_names())
+                    .into_iter()
+                    .collect()
+            }
             Event::ChannelEnded(watch, result) if watch == self.watch_generation => {
+                self.members = Members::default();
                 if let Err(fault) = result
                     && !self.retires(&fault)
                     && self.reader.watch.active()
@@ -1601,6 +1667,11 @@ impl Chat {
                         WatchState::Failed(format!("Live updates stopped: {}", fault.message));
                     self.reader.images.pause_loading();
                 }
+                Vec::new()
+            }
+            Event::ChannelMembers(request, result) if matches!(&self.members, Members::Reading { request: pending, .. } if *pending == request) =>
+            {
+                self.members = Members::Read(result.unwrap_or_default());
                 Vec::new()
             }
             Event::History(read, result) if read == self.history_request => {
@@ -1613,10 +1684,15 @@ impl Chat {
                     return Vec::new();
                 }
                 let result = result.map_err(|fault| fault.message);
-                if let Some(inserted) = self.reader.history_read(result, bound, tail) {
+                let needed = if let Some(inserted) = self.reader.history_read(result, bound, tail) {
                     self.window_changed(inserted);
-                }
-                self.advance_target()
+                    self.retained_need_member_names()
+                } else {
+                    false
+                };
+                let mut commands = self.advance_target();
+                commands.extend(self.read_member_names(needed));
+                commands
             }
             Event::Image(key, attempt, result) => {
                 if !self.reader.images.is_live_attempt(&key, attempt) {
@@ -1672,6 +1748,7 @@ impl Chat {
                 let wanted = self.reader.images.start_wanted();
                 let mut commands = self.load_images(wanted);
                 commands.extend(self.start_waiting());
+                commands.extend(self.read_member_names(self.retained_need_member_names()));
                 return commands;
             }
             ChannelUpdate::Closed => {
@@ -1679,16 +1756,21 @@ impl Chat {
                 return Vec::new();
             }
         };
+        let need_members =
+            matches!(self.members, Members::Unread) && page.messages.iter().any(needs_member_names);
         let change = self.reader.live_page(page, snapshot, self.position.follows);
         if change == LiveChange::Replace {
             self.window_changed(false);
         }
         self.reader.clear_obsolete_history_failure();
-        self.advance_target()
+        let mut commands = self.advance_target();
+        commands.extend(self.read_member_names(need_members));
+        commands
     }
 
     fn closed(&mut self) {
         self.cancel_uploads();
+        self.members = Members::default();
         let Some(closed) = self.reader.close() else {
             return;
         };

@@ -121,6 +121,7 @@ impl Fixture {
             Vec::new()
         };
         Ok(ChannelAuthority {
+            author_harness: None,
             actor: actor.clone(),
             launch_id: match actor.id.as_ref() {
                 "participant-a" => Some("launch-a".into()),
@@ -435,6 +436,93 @@ fn messages(channel: &ChannelId, before: Option<u64>, limit: u16) -> ChannelRequ
         after: None,
         limit,
     }
+}
+
+#[test]
+fn author_harness_is_committed_with_its_post_without_changing_the_legacy_store() {
+    use bkpr_protocol::HarnessKind;
+
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let version = |fixture: &Fixture| {
+        fixture
+            .engine
+            .with_store(|store| {
+                Ok(store
+                    .connection
+                    .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?)
+            })
+            .unwrap()
+    };
+    let before = version(&f);
+    let unknown = posted(
+        f.as_actor(&f.b, send(&channel, post("historical")))
+            .unwrap(),
+    );
+    let human = posted(f.request(send(&channel, post("human"))).unwrap());
+    let request = send(&channel, post("attributed"));
+    let post_as = |kind| {
+        f.engine.request(
+            request.clone(),
+            |workspace| {
+                let mut authority = f.authority(&f.a, workspace)?;
+                authority.author_harness = Some(kind);
+                Ok(authority)
+            },
+            |_| true,
+            || false,
+        )
+    };
+    let attributed = posted(post_as(HarnessKind::Claude).unwrap());
+    assert_eq!(posted(post_as(HarnessKind::Omp).unwrap()), attributed);
+    let f = f.reopen();
+    assert_eq!(version(&f), before);
+    f.engine
+        .with_store(|store| {
+            let old_summary: String = store.connection.query_row(
+                "SELECT summary FROM posts WHERE id=?1",
+                [attributed.id.as_ref()],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                serde_json::from_str::<MessageSummary>(&old_summary)?,
+                attributed
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let ChannelResponse::History {
+        messages: history, ..
+    } = f.request(messages(&channel, None, 10)).unwrap()
+    else {
+        panic!("channel history");
+    };
+    assert_eq!(
+        history
+            .iter()
+            .map(|post| (&post.message, post.author_harness))
+            .collect::<Vec<_>>(),
+        [
+            (&unknown, None),
+            (&human, None),
+            (&attributed, Some(HarnessKind::Claude))
+        ]
+    );
+    let ChannelResponse::Message { message } = f
+        .request(ChannelRequest::Read {
+            channel_id: channel,
+            message_id: attributed.id.clone(),
+            supports_attachment_spans: false,
+            supports_events: true,
+            supports_file_attachments: true,
+        })
+        .unwrap()
+    else {
+        panic!("exact post");
+    };
+    assert_eq!(message.message, attributed);
+    assert_eq!(message.author_harness, Some(HarnessKind::Claude));
 }
 
 #[test]
@@ -2056,6 +2144,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
             request,
             |_| {
                 Ok(ChannelAuthority {
+                    author_harness: None,
                     actor: user.clone(),
                     launch_id: None,
                     writable: true,
@@ -2127,6 +2216,7 @@ fn recovery_preserves_explicit_membership_and_author_snapshot_not_display_name_a
             request,
             |_| {
                 Ok(ChannelAuthority {
+                    author_harness: None,
                     actor: actor.clone(),
                     launch_id: None,
                     writable,
@@ -2376,6 +2466,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
             |workspace| {
                 assert_eq!(workspace, WORKSPACE);
                 Ok(ChannelAuthority {
+                    author_harness: None,
                     actor: user.clone(),
                     launch_id: None,
                     writable: true,
@@ -3016,6 +3107,7 @@ fn archive_scan_is_bounded_and_continues_after_empty_pages_without_agent_disclos
                 |workspace| {
                     examined.set(examined.get() + 1);
                     Ok(ChannelAuthority {
+                        author_harness: None,
                         actor: actor.clone(),
                         launch_id: None,
                         writable: false,
