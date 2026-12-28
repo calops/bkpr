@@ -532,6 +532,7 @@ final class AttachmentDownloads {
             if (manager == null) return false;
             Intent open = new Intent(activity, AttachmentOpenActivity.class)
                     .setAction(AttachmentOpenActivity.ACTION_OPEN)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION)
                     .setData(Uri.fromParts("bkpr-download", pending.transfer.token, null))
                     .putExtra(EXTRA_URI, pending.destination.toString())
                     .putExtra(EXTRA_MIME, pending.mime == null || pending.mime.isEmpty()

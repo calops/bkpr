@@ -125,7 +125,8 @@ ET.SubElement(app, "activity", {
 })
 ET.SubElement(app, "activity", {
     android + "name": "dev.bkpr.android.AttachmentOpenActivity", android + "exported": "false",
-    android + "excludeFromRecents": "true", android + "theme": "@android:style/Theme.NoDisplay",
+    android + "taskAffinity": "", android + "excludeFromRecents": "true",
+    android + "theme": "@android:style/Theme.NoDisplay",
 })
 tree.write(sys.argv[1], encoding="utf-8", xml_declaration=True)
 PY
