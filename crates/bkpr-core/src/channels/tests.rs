@@ -1146,19 +1146,19 @@ fn reply_does_not_wake_self_user_or_ineligible_agent_author() {
             .unwrap()
             .0
     };
-    for (actor, reply) in [
-        (&f.a, reply("self", &original.id)),
-        (&f.b, reply("user", &user_original.id)),
+    for (actor, reply, notifies_user) in [
+        (&f.a, reply("self", &original.id), false),
+        (&f.b, reply("user", &user_original.id), true),
     ] {
-        let receipt = without_target(actor, reply);
-        assert!(matches!(
-            receipt,
-            ChannelResponse::Posted {
-                wake_count: 0,
-                attention: false,
-                ..
-            }
-        ));
+        let ChannelResponse::Posted {
+            wake_count,
+            attention,
+            ..
+        } = without_target(actor, reply)
+        else {
+            panic!("post reply")
+        };
+        assert_eq!((wake_count, attention), (0, notifies_user));
     }
 
     let live = Cell::new(true);
@@ -3829,6 +3829,7 @@ fn direct_version_nine_migration_keeps_history_and_uses_the_ordered_queue() {
                         direct_peer: &|_| Ok(None),
                         fence_user_mentions: &|_, _| unreachable!("agent direct post"),
                     },
+                    None,
                     || {
                         Ok(WorkspaceParticipant {
                             actor: f.a.clone(),
@@ -3928,6 +3929,7 @@ fn first_direct_post_accepts_descending_pair_and_replays_without_resolving_targe
                         direct_peer: &|_| Ok(None),
                         fence_user_mentions: &|_, _| unreachable!("agent direct post"),
                     },
+                    None,
                     || resolve_target(&f),
                 )
             })
@@ -5086,10 +5088,7 @@ fn schema_twenty_upgrade_installs_attention_index_and_preserves_state() {
 fn attention_survives_last_workspace_closure_and_waits_for_host_ack() {
     use crate::notifications::NotificationService;
     use crate::registry::notification_capture::ChannelAttentionWorker;
-    use bkpr_protocol::{
-        ChannelAttentionKind, ChannelNotificationSource, NotificationPage, NotificationQuery,
-        NotificationRequest, NotificationSource, SessionInfo,
-    };
+    use bkpr_protocol::{ChannelAttentionKind, ChannelNotificationSource, SessionInfo};
     use std::time::Instant;
 
     let mut f = Fixture::new();
@@ -5194,27 +5193,9 @@ fn attention_survives_last_workspace_closure_and_waits_for_host_ack() {
         );
         thread::sleep(Duration::from_millis(10));
     }
-    let page: NotificationPage = serde_json::from_value(
-        host.request(
-            NotificationRequest::Inspect {
-                query: NotificationQuery {
-                    include_channel_attention: true,
-                    ..Default::default()
-                },
-                after: None,
-            },
-            None,
-            &|| true,
-        )
-        .unwrap()
-        .into_json()
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(page.notifications.len(), 1);
     assert_eq!(
-        page.notifications[0].source,
-        NotificationSource::Channel(source),
+        channel_notifications(&host),
+        [(source, committed.posted_at_ms)]
     );
     worker.stop();
     host.shutdown().unwrap();
@@ -5249,27 +5230,10 @@ fn blocked_host_rechecks_at_the_oldest_post_expiry() {
     let mut ids = [send_report("one"), send_report("two")];
     ids.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
     let [younger, older] = ids;
-    let set_timestamp = |id: &MessageId, posted_at_ms| {
-        f.engine
-            .with_store(|store| {
-                let tx = store.connection.transaction()?;
-                tx.execute(
-                    "UPDATE posts SET summary=json_set(summary,'$.posted_at_ms',?2) WHERE id=?1",
-                    rusqlite::params![id.as_ref(), posted_at_ms],
-                )?;
-                tx.execute(
-                    "UPDATE notification_work SET attention_posted_ms=?2 WHERE message_id=?1",
-                    rusqlite::params![id.as_ref(), posted_at_ms],
-                )?;
-                tx.commit()?;
-                Ok(())
-            })
-            .unwrap();
-    };
     let now = unix_time_ms().unwrap();
-    set_timestamp(&younger, now);
+    set_attention_time(&f, &younger, now);
     let nearly_expired = now - CHANNEL_ATTENTION_RETRY_MS + 60_000;
-    set_timestamp(&older, nearly_expired);
+    set_attention_time(&f, &older, nearly_expired);
 
     let service = NotificationService::open(&f.root.path().join("notifications")).unwrap();
     let next_due = || {
@@ -5287,11 +5251,237 @@ fn blocked_host_rechecks_at_the_oldest_post_expiry() {
         next_due(),
         Some(nearly_expired + CHANNEL_ATTENTION_RETRY_MS)
     );
-    set_timestamp(&older, now - CHANNEL_ATTENTION_RETRY_MS);
+    set_attention_time(&f, &older, now - CHANNEL_ATTENTION_RETRY_MS);
     assert_eq!(next_due(), Some(now + CHANNEL_ATTENTION_RETRY_MS));
     let outbox = AttentionStore::open(f.root.path()).unwrap().unwrap();
     assert_eq!(outbox.next().unwrap().unwrap().message_id, younger);
     service.shutdown().unwrap();
+}
+
+fn deliver_attention(f: &Fixture, service: &crate::notifications::NotificationService) {
+    let next = super::deliver_channel_attention(
+        f.root.path(),
+        service,
+        || {
+            Ok(bkpr_protocol::SessionInfo {
+                name: "session".into(),
+                session_id: "session".into(),
+                daemon_id: "daemon".into(),
+                session_instance_id: "instance".into(),
+            })
+        },
+        &mut 0,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(next, None, "every pending event must be settled");
+}
+
+/// Source and observation time of each retained channel notification.
+fn channel_notifications(
+    service: &crate::notifications::NotificationService,
+) -> Vec<(bkpr_protocol::ChannelNotificationSource, u64)> {
+    use bkpr_protocol::{
+        NotificationPage, NotificationQuery, NotificationRequest, NotificationSource,
+    };
+
+    let page = service
+        .request(
+            NotificationRequest::Inspect {
+                query: NotificationQuery {
+                    include_channel_attention: true,
+                    supports_channel_notes: true,
+                    ..Default::default()
+                },
+                after: None,
+            },
+            None,
+            &|| true,
+        )
+        .unwrap()
+        .into_json()
+        .unwrap();
+    serde_json::from_value::<NotificationPage>(page)
+        .unwrap()
+        .notifications
+        .into_iter()
+        .map(|record| match record.source {
+            NotificationSource::Channel(source) => (source, record.observed_at_ms),
+            source => panic!("unexpected source: {source:?}"),
+        })
+        .collect()
+}
+
+fn set_attention_time(f: &Fixture, message: &MessageId, posted_at_ms: u64) {
+    f.sql(&format!(
+        "UPDATE posts SET summary=json_set(summary,'$.posted_at_ms',{posted_at_ms}) WHERE id='{0}';
+         UPDATE notification_work SET attention_posted_ms={posted_at_ms} WHERE message_id='{0}';",
+        message.as_ref()
+    ));
+}
+
+fn age_attention(f: &Fixture, message: &MessageSummary, age_ms: u64) -> u64 {
+    let posted_at_ms = message.posted_at_ms - age_ms;
+    set_attention_time(f, &message.id, posted_at_ms);
+    posted_at_ms
+}
+
+#[test]
+fn pending_notes_reach_the_host_once_and_do_not_block_later_attention() {
+    use crate::notifications::{CHANNEL_ATTENTION_RETRY_MS, NotificationService};
+    use bkpr_protocol::ChannelAttentionKind;
+
+    let f = Fixture::new();
+    let channel = f.wide(ChannelSettings {
+        attention_notes: true,
+        attention_questions: true,
+        attention_reports: true,
+        ..quiet()
+    });
+    let send_as_agent = |key: &str, intent| {
+        let body = ChannelPost {
+            intent,
+            ..post(key)
+        };
+        posted(f.as_actor(&f.a, send(&channel, body)).unwrap())
+    };
+    let expired = send_as_agent("expired", PostIntent::Note);
+    let stuck = send_as_agent("stuck", PostIntent::Note);
+    let question = send_as_agent("question", PostIntent::Question);
+    let report = send_as_agent("report", PostIntent::Report);
+    age_attention(&f, &expired, CHANNEL_ATTENTION_RETRY_MS);
+    let stuck_at = age_attention(&f, &stuck, 24 * 60 * 60 * 1000);
+    let question_at = age_attention(&f, &question, 2_000);
+    let report_at = age_attention(&f, &report, 1_000);
+
+    let service = NotificationService::open(&f.root.path().join("notifications")).unwrap();
+    deliver_attention(&f, &service);
+    let expected = [
+        (stuck.id.clone(), ChannelAttentionKind::Note, stuck_at),
+        (question.id, ChannelAttentionKind::Question, question_at),
+        (report.id, ChannelAttentionKind::Report, report_at),
+    ];
+    let delivered = || {
+        channel_notifications(&service)
+            .into_iter()
+            .map(|(source, observed_at_ms)| (source.message_id, source.intent, observed_at_ms))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(delivered(), expected);
+
+    // The host accepted the note, but the session lost that acknowledgement.
+    f.sql(&format!(
+        "UPDATE notification_work SET pending=1 WHERE message_id='{}' AND launch_id IS NULL;",
+        stuck.id.as_ref()
+    ));
+    deliver_attention(&f, &service);
+    assert_eq!(delivered(), expected);
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn only_an_agent_note_addressed_to_the_user_overrides_quiet_channel_attention() {
+    let f = Fixture::new();
+    let channel = f.wide(quiet());
+    let user_post = posted(f.request(send(&channel, post("user"))).unwrap());
+    let agent_post = posted(f.as_actor(&f.b, send(&channel, post("agent"))).unwrap());
+    let attention = |actor: &Participant, body: ChannelPost| {
+        let request = send(&channel, body);
+        let receipt = f.as_actor(actor, request.clone()).unwrap();
+        assert_eq!(f.as_actor(actor, request).unwrap(), receipt);
+        let ChannelResponse::Posted {
+            message, attention, ..
+        } = receipt
+        else {
+            panic!("post reply")
+        };
+        let queued = f
+            .work(&message.id)
+            .iter()
+            .filter(|(_, launch, ..)| launch.is_none())
+            .count();
+        assert_eq!(queued, usize::from(attention));
+        attention
+    };
+    let mention = |key: &str, target: &Participant| ChannelPost {
+        mentions: vec![target.id.clone()],
+        ..post(key)
+    };
+    let reply = |key: &str, target: &MessageSummary| ChannelPost {
+        reply_to: Some(target.id.clone()),
+        ..post(key)
+    };
+
+    assert!(attention(&f.a, mention("mention-user", &f.user)));
+    assert!(attention(&f.a, reply("reply-to-user", &user_post)));
+
+    // Questions and reports keep following the channel's own settings.
+    for intent in [PostIntent::Question, PostIntent::Report] {
+        let body = ChannelPost {
+            intent,
+            ..mention(&format!("{intent:?}"), &f.user)
+        };
+        assert!(!attention(&f.a, body));
+    }
+    assert!(!attention(&f.a, mention("mention-agent", &f.b)));
+    assert!(!attention(&f.a, reply("reply-to-agent", &agent_post)));
+    assert!(!attention(
+        &f.a,
+        ChannelPost {
+            text: "@User please look".into(),
+            ..post("plain-text")
+        }
+    ));
+    assert!(!attention(&f.user, mention("own-mention", &f.user)));
+    assert!(!attention(&f.user, reply("own-reply", &user_post)));
+}
+
+#[test]
+fn agent_direct_messages_notify_the_user_only_when_they_mention_the_user() {
+    let f = Fixture::new();
+    let attention = |key: &str, mentions: Vec<ParticipantId>| {
+        let body = ChannelPost {
+            mentions,
+            ..post(key)
+        };
+        let (response, _) = f
+            .engine
+            .with_store(|store| {
+                store.post_direct(
+                    body,
+                    f.authority(&f.b, WORKSPACE)?,
+                    "launch-a",
+                    WORKSPACE,
+                    super::ChannelRoutes {
+                        workspace: Some(WORKSPACE),
+                        exact_mentions: Some(("launch-b", 1)),
+                        publish: &|_| {},
+                        binding_live: &|_, _| true,
+                        direct_peer: &|_| Ok(None),
+                        fence_user_mentions: &|_, _| unreachable!("agent direct post"),
+                    },
+                    None,
+                    || {
+                        Ok(WorkspaceParticipant {
+                            actor: f.a.clone(),
+                            launch_id: Some("launch-a".into()),
+                            binding_revision: 1,
+                        })
+                    },
+                )
+            })
+            .unwrap();
+        let ChannelResponse::Posted { attention, .. } = response else {
+            panic!("direct post receipt")
+        };
+        attention
+    };
+    assert!(!attention("plain", Vec::new()));
+    assert!(!attention(
+        "peer",
+        vec![ParticipantId(super::agent_mention_id("launch-a", 1))]
+    ));
+    assert!(attention("user", vec![f.user.id.clone()]));
 }
 
 #[test]

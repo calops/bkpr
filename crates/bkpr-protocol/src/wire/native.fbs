@@ -287,6 +287,7 @@ table NotificationQuery {
   limit:ushort;
   include_channel_attention:bool = false;
   include_session_aggregates:bool = false;
+  supports_channel_notes:bool = false;
 }
 table NotificationPolicy {
   scope:NotificationScope (required);

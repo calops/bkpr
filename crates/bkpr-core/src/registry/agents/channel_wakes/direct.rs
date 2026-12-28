@@ -59,10 +59,10 @@ impl Registry {
                 }),
             "channel post contains a private capability"
         );
-        let (response, changed) = self.inner.channels.with_delivery_store(
+        let response = self.inner.channels.post_direct(
             &|| !connected() || self.session_end_requested(),
             &|id| self.delivery_workspace_open(id),
-            |store| {
+            |store, attention_origin| {
                 let (workspace, authority) =
                     self.channel_direct_sender(launch, &post, connected)?;
                 store.post_direct(
@@ -83,13 +83,11 @@ impl Registry {
                             Ok(guard)
                         },
                     },
+                    attention_origin,
                     || self.channel_direct_target(launch, &launch_id, &workspace, connected),
                 )
             },
         )?;
-        if changed {
-            self.inner.channels.invalidate();
-        }
         channel_tool_reply(Payload::Channels(response))
     }
 

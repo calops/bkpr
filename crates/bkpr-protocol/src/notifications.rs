@@ -43,6 +43,8 @@ impl NotificationKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelAttentionKind {
+    /// An ordinary message that notifies the user by channel policy or direct address.
+    Note,
     /// A question for the user.
     Question,
     /// A result or finding for the user.
@@ -163,7 +165,7 @@ impl SessionNotificationSource {
     }
 }
 
-/// Body-free origin of attention from a committed shared-channel message.
+/// Body-free origin of attention from a committed channel message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelNotificationSource {
@@ -335,6 +337,11 @@ pub struct NotificationQuery {
     /// Defaults to false to preserve the pane-only response expected by older readers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_session_aggregates: bool,
+    /// Return channel notes as [`ChannelAttentionKind::Note`].
+    /// Defaults to false, which returns them as [`ChannelAttentionKind::Report`] for older readers.
+    /// It never selects records by itself; `include_channel_attention` does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_channel_notes: bool,
 }
 impl Default for NotificationQuery {
     fn default() -> Self {
@@ -344,6 +351,7 @@ impl Default for NotificationQuery {
             limit: MAX_NOTIFICATION_LIMIT,
             include_channel_attention: false,
             include_session_aggregates: false,
+            supports_channel_notes: false,
         }
     }
 }
@@ -948,6 +956,7 @@ mod tests {
     #[test]
     fn channel_sources_are_body_free_and_disjoint_from_pane_sources() {
         for (intent, json_intent) in [
+            (ChannelAttentionKind::Note, "note"),
             (ChannelAttentionKind::Question, "question"),
             (ChannelAttentionKind::Report, "report"),
         ] {
@@ -984,9 +993,9 @@ mod tests {
             incomplete["workspace_id"] = serde_json::Value::Null;
             assert!(serde_json::from_value::<NotificationSource>(incomplete).is_err());
 
-            let mut ordinary_post = value;
-            ordinary_post["intent"] = serde_json::json!("note");
-            assert!(serde_json::from_value::<NotificationSource>(ordinary_post).is_err());
+            let mut unknown = value;
+            unknown["intent"] = serde_json::json!("progress");
+            assert!(serde_json::from_value::<NotificationSource>(unknown).is_err());
         }
     }
 
@@ -1154,6 +1163,12 @@ mod tests {
         let query = serde_json::from_value::<NotificationQuery>(json.clone()).unwrap();
         assert!(query.include_channel_attention);
         assert!(query.include_session_aggregates);
+        assert!(!query.supports_channel_notes);
+        assert_eq!(serde_json::to_value(query).unwrap(), json);
+
+        json["supports_channel_notes"] = serde_json::json!(true);
+        let query = serde_json::from_value::<NotificationQuery>(json.clone()).unwrap();
+        assert!(query.supports_channel_notes);
         assert_eq!(serde_json::to_value(query).unwrap(), json);
     }
 

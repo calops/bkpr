@@ -30107,7 +30107,9 @@ pub struct NotificationQuery{
         /// The field `include_channel_attention` in the table `NotificationQuery`
         pub include_channel_attention: bool,
         /// The field `include_session_aggregates` in the table `NotificationQuery`
-        pub include_session_aggregates: bool,}
+        pub include_session_aggregates: bool,
+        /// The field `supports_channel_notes` in the table `NotificationQuery`
+        pub supports_channel_notes: bool,}
 
 
 #[allow(clippy::derivable_impls)]
@@ -30119,6 +30121,7 @@ impl ::core::default::Default for NotificationQuery {
         limit: 0,
         include_channel_attention: false,
         include_session_aggregates: false,
+        supports_channel_notes: false,
         
         }
     }
@@ -30140,14 +30143,15 @@ impl NotificationQuery {
         field_limit: impl ::planus::WriteAsDefault<u16, u16>,
         field_include_channel_attention: impl ::planus::WriteAsDefault<bool, bool>,
         field_include_session_aggregates: impl ::planus::WriteAsDefault<bool, bool>,
+        field_supports_channel_notes: impl ::planus::WriteAsDefault<bool, bool>,
         
-    ) -> ::planus::Offset<Self> {let prepared_scope = field_scope.prepare(builder);let prepared_kinds = field_kinds.prepare(builder);let prepared_limit = field_limit.prepare(builder, &0);let prepared_include_channel_attention = field_include_channel_attention.prepare(builder, &false);let prepared_include_session_aggregates = field_include_session_aggregates.prepare(builder, &false);
+    ) -> ::planus::Offset<Self> {let prepared_scope = field_scope.prepare(builder);let prepared_kinds = field_kinds.prepare(builder);let prepared_limit = field_limit.prepare(builder, &0);let prepared_include_channel_attention = field_include_channel_attention.prepare(builder, &false);let prepared_include_session_aggregates = field_include_session_aggregates.prepare(builder, &false);let prepared_supports_channel_notes = field_supports_channel_notes.prepare(builder, &false);
 
-        let mut table_writer: ::planus::table_writer::TableWriter::<14> = ::core::default::Default::default();
-        table_writer.write_entry::<::planus::Offset<self::NotificationScope>>(0);table_writer.write_entry::<::planus::Offset<[self::NotificationKind]>>(1);if prepared_limit.is_some() {table_writer.write_entry::<u16>(2);}if prepared_include_channel_attention.is_some() {table_writer.write_entry::<bool>(3);}if prepared_include_session_aggregates.is_some() {table_writer.write_entry::<bool>(4);}
+        let mut table_writer: ::planus::table_writer::TableWriter::<16> = ::core::default::Default::default();
+        table_writer.write_entry::<::planus::Offset<self::NotificationScope>>(0);table_writer.write_entry::<::planus::Offset<[self::NotificationKind]>>(1);if prepared_limit.is_some() {table_writer.write_entry::<u16>(2);}if prepared_include_channel_attention.is_some() {table_writer.write_entry::<bool>(3);}if prepared_include_session_aggregates.is_some() {table_writer.write_entry::<bool>(4);}if prepared_supports_channel_notes.is_some() {table_writer.write_entry::<bool>(5);}
 
         unsafe {
-            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_scope);object_writer.write::<_, _, 4>(&prepared_kinds);if let ::core::option::Option::Some(prepared_limit) = prepared_limit {object_writer.write::<_, _, 2>(&prepared_limit);}if let ::core::option::Option::Some(prepared_include_channel_attention) = prepared_include_channel_attention {object_writer.write::<_, _, 1>(&prepared_include_channel_attention);}if let ::core::option::Option::Some(prepared_include_session_aggregates) = prepared_include_session_aggregates {object_writer.write::<_, _, 1>(&prepared_include_session_aggregates);}
+            table_writer.finish(builder, |object_writer| {object_writer.write::<_, _, 4>(&prepared_scope);object_writer.write::<_, _, 4>(&prepared_kinds);if let ::core::option::Option::Some(prepared_limit) = prepared_limit {object_writer.write::<_, _, 2>(&prepared_limit);}if let ::core::option::Option::Some(prepared_include_channel_attention) = prepared_include_channel_attention {object_writer.write::<_, _, 1>(&prepared_include_channel_attention);}if let ::core::option::Option::Some(prepared_include_session_aggregates) = prepared_include_session_aggregates {object_writer.write::<_, _, 1>(&prepared_include_session_aggregates);}if let ::core::option::Option::Some(prepared_supports_channel_notes) = prepared_supports_channel_notes {object_writer.write::<_, _, 1>(&prepared_supports_channel_notes);}
                 
             });
         }builder.current_offset()
@@ -30196,6 +30200,10 @@ impl ::planus::WriteAsOffset<NotificationQuery> for NotificationQuery {
         
             
             self.include_session_aggregates,
+            
+        
+            
+            self.supports_channel_notes,
             
         
         )
@@ -30522,6 +30530,110 @@ impl<
     
 }
 
+impl<
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+> NotificationQueryBuilder
+<
+    (
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+    )
+>
+{
+    /// Setter for the [`supports_channel_notes` field](NotificationQuery#structfield.supports_channel_notes).
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_channel_notes<T5>(self, value: T5) -> NotificationQueryBuilder<(
+    
+        T0,
+    
+        T1,
+    
+        T2,
+    
+        T3,
+    
+        T4,
+    
+        T5,
+    
+    )>
+    where T5: ::planus::WriteAsDefault<bool, bool>
+    {
+        
+        let (
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+        ) = self.0;NotificationQueryBuilder((
+            
+                v0,
+            
+                v1,
+            
+                v2,
+            
+                v3,
+            
+                v4,
+            
+            value,
+        ))
+    }
+
+    
+    /// Sets the [`supports_channel_notes` field](NotificationQuery#structfield.supports_channel_notes) to the default value.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn supports_channel_notes_as_default(self) -> NotificationQueryBuilder<(
+        
+            T0,
+        
+            T1,
+        
+            T2,
+        
+            T3,
+        
+            T4,
+        
+        ::planus::DefaultValue,
+    )>
+    {
+        self.supports_channel_notes(::planus::DefaultValue)
+    }
+    
+
+    
+}
+
 
 
 impl<
@@ -30536,6 +30648,8 @@ impl<
     
         T4,
     
+        T5,
+    
 > NotificationQueryBuilder<(
     
         T0,
@@ -30547,6 +30661,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     /// Finish writing the builder to get an [Offset](::planus::Offset) to a serialized [NotificationQuery].
@@ -30570,6 +30686,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAs<::planus::Offset<NotificationQuery>> for NotificationQueryBuilder<(
     
         T0,
@@ -30581,6 +30699,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     type Prepared = ::planus::Offset<NotificationQuery>;
@@ -30603,6 +30723,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOptional<::planus::Offset<NotificationQuery>> for NotificationQueryBuilder<(
     
         T0,
@@ -30614,6 +30736,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     type Prepared = ::planus::Offset<NotificationQuery>;
@@ -30636,6 +30760,8 @@ impl<
     
         T4: ::planus::WriteAsDefault<bool, bool>,
     
+        T5: ::planus::WriteAsDefault<bool, bool>,
+    
 > ::planus::WriteAsOffset<NotificationQuery> for NotificationQueryBuilder<(
     
         T0,
@@ -30647,6 +30773,8 @@ impl<
         T3,
     
         T4,
+    
+        T5,
     
 )> {
     #[inline]
@@ -30664,6 +30792,8 @@ impl<
             
                 v4,
             
+                v5,
+            
         ) = &self.0;NotificationQuery::create(
             builder,
             
@@ -30676,6 +30806,8 @@ impl<
                 v3,
             
                 v4,
+            
+                v5,
             
         )
     }
@@ -30755,12 +30887,25 @@ impl<'a> NotificationQueryRef<'a> {
             
         }
     
+        /// Getter for the [`supports_channel_notes` field](NotificationQuery#structfield.supports_channel_notes).
+        #[inline]
+        pub fn supports_channel_notes(&self) -> ::planus::Result<bool> {
+             ::core::result::Result::Ok( 
+            
+              
+              self.0.access(5, "NotificationQuery", "supports_channel_notes")
+              
+            
+            ?.unwrap_or(false))
+            
+        }
+    
 }
 
 impl<'a> ::core::fmt::Debug for NotificationQueryRef<'a> {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         let mut f = f.debug_struct("NotificationQueryRef");
-        f.field("scope", &self.scope());f.field("kinds", &self.kinds());f.field("limit", &self.limit());f.field("include_channel_attention", &self.include_channel_attention());f.field("include_session_aggregates", &self.include_session_aggregates());
+        f.field("scope", &self.scope());f.field("kinds", &self.kinds());f.field("limit", &self.limit());f.field("include_channel_attention", &self.include_channel_attention());f.field("include_session_aggregates", &self.include_session_aggregates());f.field("supports_channel_notes", &self.supports_channel_notes());
         f.finish()
     }
 }
@@ -30773,7 +30918,7 @@ impl<'a> ::core::convert::TryFrom<NotificationQueryRef<'a>> for NotificationQuer
     fn try_from(value: NotificationQueryRef<'a>) -> ::planus::Result<Self> {
 
         ::core::result::Result::Ok(Self {
-            scope: ::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(value.scope()?)?),kinds: value.kinds()?.to_vec_result()?,limit: ::core::convert::TryInto::try_into(value.limit()?)?,include_channel_attention: ::core::convert::TryInto::try_into(value.include_channel_attention()?)?,include_session_aggregates: ::core::convert::TryInto::try_into(value.include_session_aggregates()?)?,
+            scope: ::planus::alloc::boxed::Box::new(::core::convert::TryInto::try_into(value.scope()?)?),kinds: value.kinds()?.to_vec_result()?,limit: ::core::convert::TryInto::try_into(value.limit()?)?,include_channel_attention: ::core::convert::TryInto::try_into(value.include_channel_attention()?)?,include_session_aggregates: ::core::convert::TryInto::try_into(value.include_session_aggregates()?)?,supports_channel_notes: ::core::convert::TryInto::try_into(value.supports_channel_notes()?)?,
         })
     }
 }
@@ -30843,7 +30988,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationQueryRef<'a> {
 /// The table `NotificationPolicy` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NotificationPolicy` in the file `native.fbs:291`
+/// * Table `NotificationPolicy` in the file `native.fbs:292`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -31232,7 +31377,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationPolicyRef<'a> {
 /// The table `NotificationRequestInspect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NotificationRequestInspect` in the file `native.fbs:295`
+/// * Table `NotificationRequestInspect` in the file `native.fbs:296`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -31642,7 +31787,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationRequestInspectRef<'a> {
 /// The table `NotificationRequestSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NotificationRequestSubscribe` in the file `native.fbs:299`
+/// * Table `NotificationRequestSubscribe` in the file `native.fbs:300`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -32161,7 +32306,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationRequestSubscribeRef<'a> {
 /// The table `NotificationRequestPolicyGet` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NotificationRequestPolicyGet` in the file `native.fbs:304`
+/// * Table `NotificationRequestPolicyGet` in the file `native.fbs:305`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -32387,7 +32532,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationRequestPolicyGetRef<'a> {
 /// The table `NotificationRequestHealth` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NotificationRequestHealth` in the file `native.fbs:305`
+/// * Table `NotificationRequestHealth` in the file `native.fbs:306`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -32613,7 +32758,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationRequestHealthRef<'a> {
 /// The table `NotificationRequestPolicySet` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NotificationRequestPolicySet` in the file `native.fbs:306`
+/// * Table `NotificationRequestPolicySet` in the file `native.fbs:307`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -32918,7 +33063,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationRequestPolicySetRef<'a> {
 /// The table `PushSubscription` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushSubscription` in the file `native.fbs:309`
+/// * Table `PushSubscription` in the file `native.fbs:310`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -33401,7 +33546,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushSubscriptionRef<'a> {
 /// The table `PushEndpointPolicy` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushEndpointPolicy` in the file `native.fbs:314`
+/// * Table `PushEndpointPolicy` in the file `native.fbs:315`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -33706,7 +33851,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushEndpointPolicyRef<'a> {
 /// The table `PushRevision` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRevision` in the file `native.fbs:315`
+/// * Table `PushRevision` in the file `native.fbs:316`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -34108,7 +34253,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRevisionRef<'a> {
 /// The table `PushRequestPublicKey` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestPublicKey` in the file `native.fbs:316`
+/// * Table `PushRequestPublicKey` in the file `native.fbs:317`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -34334,7 +34479,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestPublicKeyRef<'a> {
 /// The table `PushRequestList` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestList` in the file `native.fbs:317`
+/// * Table `PushRequestList` in the file `native.fbs:318`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -34650,7 +34795,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestListRef<'a> {
 /// The table `PushRequestEnroll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestEnroll` in the file `native.fbs:320`
+/// * Table `PushRequestEnroll` in the file `native.fbs:321`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -35665,7 +35810,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestEnrollRef<'a> {
 /// The table `PushRequestConfirm` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestConfirm` in the file `native.fbs:329`
+/// * Table `PushRequestConfirm` in the file `native.fbs:330`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -36161,7 +36306,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestConfirmRef<'a> {
 /// The table `PushRequestRevoke` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestRevoke` in the file `native.fbs:334`
+/// * Table `PushRequestRevoke` in the file `native.fbs:335`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -36563,7 +36708,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestRevokeRef<'a> {
 /// The table `PushRequestTest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestTest` in the file `native.fbs:335`
+/// * Table `PushRequestTest` in the file `native.fbs:336`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -37061,7 +37206,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestTestRef<'a> {
 /// The table `PushRequestDiagnostics` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestDiagnostics` in the file `native.fbs:340`
+/// * Table `PushRequestDiagnostics` in the file `native.fbs:341`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -37287,7 +37432,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestDiagnosticsRef<'a> {
 /// The table `PushRequestUpdate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PushRequestUpdate` in the file `native.fbs:341`
+/// * Table `PushRequestUpdate` in the file `native.fbs:342`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -38003,7 +38148,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PushRequestUpdateRef<'a> {
 /// The union `PushRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `PushRequest` in the file `native.fbs:348`
+/// * Union `PushRequest` in the file `native.fbs:349`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -38446,7 +38591,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PushRequestRef<'a> {
 /// The table `NotificationRequestPush` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NotificationRequestPush` in the file `native.fbs:358`
+/// * Table `NotificationRequestPush` in the file `native.fbs:359`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -38741,7 +38886,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NotificationRequestPushRef<'a> {
 /// The union `NotificationRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `NotificationRequest` in the file `native.fbs:359`
+/// * Union `NotificationRequest` in the file `native.fbs:360`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -39098,7 +39243,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for NotificationRequestRef<'a> {
 /// The table `OperationNotifications` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationNotifications` in the file `native.fbs:367`
+/// * Table `OperationNotifications` in the file `native.fbs:368`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -39393,7 +39538,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationNotificationsRef<'a> {
 /// The enum `MembershipMode` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `MembershipMode` in the file `native.fbs:371`
+/// * Enum `MembershipMode` in the file `native.fbs:372`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum MembershipMode {
     
         /// The variant `Explicit` in the enum `MembershipMode`
@@ -39536,7 +39681,7 @@ unsafe impl ::planus::VectorWrite<MembershipMode> for MembershipMode {
 /// The enum `WakePolicy` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `WakePolicy` in the file `native.fbs:372`
+/// * Enum `WakePolicy` in the file `native.fbs:373`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum WakePolicy {
     
         /// The variant `All` in the enum `WakePolicy`
@@ -39691,7 +39836,7 @@ unsafe impl ::planus::VectorWrite<WakePolicy> for WakePolicy {
 /// The enum `ParticipantKind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ParticipantKind` in the file `native.fbs:373`
+/// * Enum `ParticipantKind` in the file `native.fbs:374`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ParticipantKind {
     
         /// The variant `User` in the enum `ParticipantKind`
@@ -39838,7 +39983,7 @@ unsafe impl ::planus::VectorWrite<ParticipantKind> for ParticipantKind {
 /// The enum `PostIntent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `PostIntent` in the file `native.fbs:374`
+/// * Enum `PostIntent` in the file `native.fbs:375`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum PostIntent {
     
         /// The variant `Note` in the enum `PostIntent`
@@ -39985,7 +40130,7 @@ unsafe impl ::planus::VectorWrite<PostIntent> for PostIntent {
 /// The enum `AttachmentMediaType` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `AttachmentMediaType` in the file `native.fbs:375`
+/// * Enum `AttachmentMediaType` in the file `native.fbs:376`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum AttachmentMediaType {
     
         /// The variant `Png` in the enum `AttachmentMediaType`
@@ -40128,7 +40273,7 @@ unsafe impl ::planus::VectorWrite<AttachmentMediaType> for AttachmentMediaType {
 /// The enum `ChannelChangeKind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ChannelChangeKind` in the file `native.fbs:376`
+/// * Enum `ChannelChangeKind` in the file `native.fbs:377`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ChannelChangeKind {
     
         /// The variant `Post` in the enum `ChannelChangeKind`
@@ -40279,7 +40424,7 @@ unsafe impl ::planus::VectorWrite<ChannelChangeKind> for ChannelChangeKind {
 /// The enum `ChannelSubscriptionStatus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ChannelSubscriptionStatus` in the file `native.fbs:377`
+/// * Enum `ChannelSubscriptionStatus` in the file `native.fbs:378`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ChannelSubscriptionStatus {
     
         /// The variant `Unspecified` in the enum `ChannelSubscriptionStatus`
@@ -40426,7 +40571,7 @@ unsafe impl ::planus::VectorWrite<ChannelSubscriptionStatus> for ChannelSubscrip
 /// The table `ChannelSettings` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelSettings` in the file `native.fbs:378`
+/// * Table `ChannelSettings` in the file `native.fbs:379`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -41347,7 +41492,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelSettingsRef<'a> {
 /// The table `ChannelSource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelSource` in the file `native.fbs:386`
+/// * Table `ChannelSource` in the file `native.fbs:387`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -41736,7 +41881,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelSourceRef<'a> {
 /// The table `ChannelAttachmentSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelAttachmentSpan` in the file `native.fbs:390`
+/// * Table `ChannelAttachmentSpan` in the file `native.fbs:391`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -42243,7 +42388,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelAttachmentSpanRef<'a> {
 /// The table `ChannelPost` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelPost` in the file `native.fbs:395`
+/// * Table `ChannelPost` in the file `native.fbs:396`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -43830,7 +43975,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelPostRef<'a> {
 /// The table `ChannelCursor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCursor` in the file `native.fbs:407`
+/// * Table `ChannelCursor` in the file `native.fbs:408`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -44232,7 +44377,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCursorRef<'a> {
 /// The table `ChannelRequestList` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestList` in the file `native.fbs:408`
+/// * Table `ChannelRequestList` in the file `native.fbs:409`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -44747,7 +44892,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListRef<'a> {
 /// The table `ChannelRequestListMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestListMembers` in the file `native.fbs:413`
+/// * Table `ChannelRequestListMembers` in the file `native.fbs:414`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -45262,7 +45407,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListMembersRef<'a> {
 /// The table `ChannelRequestCreate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestCreate` in the file `native.fbs:418`
+/// * Table `ChannelRequestCreate` in the file `native.fbs:419`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -45978,7 +46123,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestCreateRef<'a> {
 /// The table `ChannelRequestSetSettings` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestSetSettings` in the file `native.fbs:425`
+/// * Table `ChannelRequestSetSettings` in the file `native.fbs:426`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -46367,7 +46512,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestSetSettingsRef<'a> {
 /// The table `ChannelRequestSetMembership` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestSetMembership` in the file `native.fbs:429`
+/// * Table `ChannelRequestSetMembership` in the file `native.fbs:430`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -46863,7 +47008,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestSetMembershipRef<'a> {
 /// The table `ChannelRequestPost` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestPost` in the file `native.fbs:434`
+/// * Table `ChannelRequestPost` in the file `native.fbs:435`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -47252,7 +47397,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestPostRef<'a> {
 /// The table `ChannelRequestHistory` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestHistory` in the file `native.fbs:438`
+/// * Table `ChannelRequestHistory` in the file `native.fbs:439`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -48335,7 +48480,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestHistoryRef<'a> {
 /// The table `ChannelRequestRead` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestRead` in the file `native.fbs:447`
+/// * Table `ChannelRequestRead` in the file `native.fbs:448`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -49087,7 +49232,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestReadRef<'a> {
 /// The table `ChannelRequestMarkRead` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestMarkRead` in the file `native.fbs:454`
+/// * Table `ChannelRequestMarkRead` in the file `native.fbs:455`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -49489,7 +49634,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestMarkReadRef<'a> {
 /// The table `ChannelRequestSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestSubscribe` in the file `native.fbs:455`
+/// * Table `ChannelRequestSubscribe` in the file `native.fbs:456`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -50129,7 +50274,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestSubscribeRef<'a> {
 /// The table `ChannelRequestUploadAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestUploadAttachment` in the file `native.fbs:461`
+/// * Table `ChannelRequestUploadAttachment` in the file `native.fbs:462`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -50748,7 +50893,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestUploadAttachmentRef<'a> {
 /// The table `ChannelRequestGetAttachmentThumbnail` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestGetAttachmentThumbnail` in the file `native.fbs:467`
+/// * Table `ChannelRequestGetAttachmentThumbnail` in the file `native.fbs:468`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -51137,7 +51282,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestGetAttachmentThumbnailRef<'a
 /// The table `ChannelRequestGetAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestGetAttachment` in the file `native.fbs:471`
+/// * Table `ChannelRequestGetAttachment` in the file `native.fbs:472`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -51526,7 +51671,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestGetAttachmentRef<'a> {
 /// The table `ChannelRequestResolveAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestResolveAttachment` in the file `native.fbs:475`
+/// * Table `ChannelRequestResolveAttachment` in the file `native.fbs:476`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -51915,7 +52060,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestResolveAttachmentRef<'a> {
 /// The table `ChannelRequestListArchivedWorkspaces` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestListArchivedWorkspaces` in the file `native.fbs:479`
+/// * Table `ChannelRequestListArchivedWorkspaces` in the file `native.fbs:480`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -52332,7 +52477,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListArchivedWorkspacesRef<'a
 /// The table `ChannelRequestListExplicitMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestListExplicitMembers` in the file `native.fbs:483`
+/// * Table `ChannelRequestListExplicitMembers` in the file `native.fbs:484`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -52847,7 +52992,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestListExplicitMembersRef<'a> {
 /// The table `ChannelCatalogCursor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogCursor` in the file `native.fbs:488`
+/// * Table `ChannelCatalogCursor` in the file `native.fbs:489`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -53249,7 +53394,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogCursorRef<'a> {
 /// The table `ChannelCatalogPage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogPage` in the file `native.fbs:489`
+/// * Table `ChannelCatalogPage` in the file `native.fbs:490`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -53732,7 +53877,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogPageRef<'a> {
 /// The table `ChannelRequestCatalogSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestCatalogSnapshot` in the file `native.fbs:494`
+/// * Table `ChannelRequestCatalogSnapshot` in the file `native.fbs:495`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -54153,7 +54298,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestCatalogSnapshotRef<'a> {
 /// The table `ChannelRequestCatalogSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestCatalogSubscribe` in the file `native.fbs:495`
+/// * Table `ChannelRequestCatalogSubscribe` in the file `native.fbs:496`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -54664,7 +54809,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestCatalogSubscribeRef<'a> {
 /// The table `ChannelMentionBinding` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMentionBinding` in the file `native.fbs:500`
+/// * Table `ChannelMentionBinding` in the file `native.fbs:501`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -55162,7 +55307,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMentionBindingRef<'a> {
 /// The table `ChannelRequestUserRoster` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestUserRoster` in the file `native.fbs:505`
+/// * Table `ChannelRequestUserRoster` in the file `native.fbs:506`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -55802,7 +55947,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestUserRosterRef<'a> {
 /// The table `ChannelRequestPostUser` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestPostUser` in the file `native.fbs:511`
+/// * Table `ChannelRequestPostUser` in the file `native.fbs:512`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -56285,7 +56430,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestPostUserRef<'a> {
 /// The table `ChannelRequestInviteUser` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestInviteUser` in the file `native.fbs:516`
+/// * Table `ChannelRequestInviteUser` in the file `native.fbs:517`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -56674,7 +56819,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestInviteUserRef<'a> {
 /// The table `ChannelRequestPostUserWithCoordinator` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestPostUserWithCoordinator` in the file `native.fbs:520`
+/// * Table `ChannelRequestPostUserWithCoordinator` in the file `native.fbs:521`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -57261,7 +57406,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestPostUserWithCoordinatorRef<'
 /// The table `AttachmentFileSpec` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentFileSpec` in the file `native.fbs:526`
+/// * Table `AttachmentFileSpec` in the file `native.fbs:527`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -58017,7 +58162,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentFileSpecRef<'a> {
 /// The table `ChannelRequestBeginFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestBeginFile` in the file `native.fbs:533`
+/// * Table `ChannelRequestBeginFile` in the file `native.fbs:534`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -58500,7 +58645,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestBeginFileRef<'a> {
 /// The table `ChannelRequestFileStatus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestFileStatus` in the file `native.fbs:538`
+/// * Table `ChannelRequestFileStatus` in the file `native.fbs:539`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -58889,7 +59034,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestFileStatusRef<'a> {
 /// The table `ChannelRequestReadFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRequestReadFile` in the file `native.fbs:542`
+/// * Table `ChannelRequestReadFile` in the file `native.fbs:543`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -59278,7 +59423,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRequestReadFileRef<'a> {
 /// The union `ChannelRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelRequest` in the file `native.fbs:546`
+/// * Union `ChannelRequest` in the file `native.fbs:547`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -60452,7 +60597,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelRequestRef<'a> {
 /// The table `OperationChannels` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationChannels` in the file `native.fbs:573`
+/// * Table `OperationChannels` in the file `native.fbs:574`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -60951,7 +61096,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationChannelsRef<'a> {
 /// The enum `WorkspaceRole` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `WorkspaceRole` in the file `native.fbs:578`
+/// * Enum `WorkspaceRole` in the file `native.fbs:579`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum WorkspaceRole {
     
         /// The variant `Coordinator` in the enum `WorkspaceRole`
@@ -61090,7 +61235,7 @@ unsafe impl ::planus::VectorWrite<WorkspaceRole> for WorkspaceRole {
 /// The enum `RoleOrigin` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `RoleOrigin` in the file `native.fbs:579`
+/// * Enum `RoleOrigin` in the file `native.fbs:580`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum RoleOrigin {
     
         /// The variant `Approval` in the enum `RoleOrigin`
@@ -61233,7 +61378,7 @@ unsafe impl ::planus::VectorWrite<RoleOrigin> for RoleOrigin {
 /// The table `RoleRequestActivity` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestActivity` in the file `native.fbs:580`
+/// * Table `RoleRequestActivity` in the file `native.fbs:581`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -61549,7 +61694,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestActivityRef<'a> {
 /// The table `RoleRequestSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestSnapshot` in the file `native.fbs:581`
+/// * Table `RoleRequestSnapshot` in the file `native.fbs:582`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -61775,7 +61920,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestSnapshotRef<'a> {
 /// The table `RoleRequestDecide` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestDecide` in the file `native.fbs:582`
+/// * Table `RoleRequestDecide` in the file `native.fbs:583`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -62531,7 +62676,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestDecideRef<'a> {
 /// The table `RoleRequestSet` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleRequestSet` in the file `native.fbs:589`
+/// * Table `RoleRequestSet` in the file `native.fbs:590`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -63050,7 +63195,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleRequestSetRef<'a> {
 /// The union `RoleRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RoleRequest` in the file `native.fbs:594`
+/// * Union `RoleRequest` in the file `native.fbs:595`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -63321,7 +63466,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RoleRequestRef<'a> {
 /// The table `OperationRoles` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationRoles` in the file `native.fbs:595`
+/// * Table `OperationRoles` in the file `native.fbs:596`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -63616,7 +63761,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationRolesRef<'a> {
 /// The table `GraphicalSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `GraphicalSplit` in the file `native.fbs:596`
+/// * Table `GraphicalSplit` in the file `native.fbs:597`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -64127,7 +64272,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for GraphicalSplitRef<'a> {
 /// The table `GraphicalPlacement` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `GraphicalPlacement` in the file `native.fbs:601`
+/// * Table `GraphicalPlacement` in the file `native.fbs:602`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -65017,7 +65162,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for GraphicalPlacementRef<'a> {
 /// The table `OperationGraphicalAttach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationGraphicalAttach` in the file `native.fbs:609`
+/// * Table `OperationGraphicalAttach` in the file `native.fbs:610`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -65500,7 +65645,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationGraphicalAttachRef<'a> {
 /// The table `OperationGraphicalLaunch` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationGraphicalLaunch` in the file `native.fbs:614`
+/// * Table `OperationGraphicalLaunch` in the file `native.fbs:615`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -66526,7 +66671,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationGraphicalLaunchRef<'a> {
 /// The enum `ChatPlacementKind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ChatPlacementKind` in the file `native.fbs:623`
+/// * Enum `ChatPlacementKind` in the file `native.fbs:624`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ChatPlacementKind {
     
         /// The variant `Current` in the enum `ChatPlacementKind`
@@ -66673,7 +66818,7 @@ unsafe impl ::planus::VectorWrite<ChatPlacementKind> for ChatPlacementKind {
 /// The table `OperationChatOpen` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationChatOpen` in the file `native.fbs:624`
+/// * Table `OperationChatOpen` in the file `native.fbs:625`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -67450,7 +67595,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationChatOpenRef<'a> {
 /// The enum `GuiPlacement` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `GuiPlacement` in the file `native.fbs:631`
+/// * Enum `GuiPlacement` in the file `native.fbs:632`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum GuiPlacement {
     
         /// The variant `Replace` in the enum `GuiPlacement`
@@ -67601,7 +67746,7 @@ unsafe impl ::planus::VectorWrite<GuiPlacement> for GuiPlacement {
 /// The table `OperationPaneGuiLaunch` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationPaneGuiLaunch` in the file `native.fbs:632`
+/// * Table `OperationPaneGuiLaunch` in the file `native.fbs:633`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -68095,7 +68240,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationPaneGuiLaunchRef<'a> {
 /// The table `DisplayTarget` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayTarget` in the file `native.fbs:637`
+/// * Table `DisplayTarget` in the file `native.fbs:638`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -68699,7 +68844,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayTargetRef<'a> {
 /// The table `DisplayAgent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayAgent` in the file `native.fbs:643`
+/// * Table `DisplayAgent` in the file `native.fbs:644`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -69101,7 +69246,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayAgentRef<'a> {
 /// The table `DisplayGeometry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayGeometry` in the file `native.fbs:647`
+/// * Table `DisplayGeometry` in the file `native.fbs:648`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -69623,7 +69768,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayGeometryRef<'a> {
 /// The table `DisplayKey` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayKey` in the file `native.fbs:648`
+/// * Table `DisplayKey` in the file `native.fbs:649`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -70036,7 +70181,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayKeyRef<'a> {
 /// The table `DisplayPointer` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayPointer` in the file `native.fbs:649`
+/// * Table `DisplayPointer` in the file `native.fbs:650`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -70558,7 +70703,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayPointerRef<'a> {
 /// The enum `DisplayWheelDirection` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `DisplayWheelDirection` in the file `native.fbs:650`
+/// * Enum `DisplayWheelDirection` in the file `native.fbs:651`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum DisplayWheelDirection {
     
         /// The variant `Unspecified` in the enum `DisplayWheelDirection`
@@ -70713,7 +70858,7 @@ unsafe impl ::planus::VectorWrite<DisplayWheelDirection> for DisplayWheelDirecti
 /// The table `DisplayWheel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayWheel` in the file `native.fbs:651`
+/// * Table `DisplayWheel` in the file `native.fbs:652`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -71356,7 +71501,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayWheelRef<'a> {
 /// The union `DisplayInput` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayInput` in the file `native.fbs:657`
+/// * Union `DisplayInput` in the file `native.fbs:658`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -71584,7 +71729,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayInputRef<'a> {
 /// The table `DisplayOpen` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayOpen` in the file `native.fbs:658`
+/// * Table `DisplayOpen` in the file `native.fbs:659`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -71810,7 +71955,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayOpenRef<'a> {
 /// The table `DisplayInspect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayInspect` in the file `native.fbs:659`
+/// * Table `DisplayInspect` in the file `native.fbs:660`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72036,7 +72181,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayInspectRef<'a> {
 /// The table `DisplayGrant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayGrant` in the file `native.fbs:660`
+/// * Table `DisplayGrant` in the file `native.fbs:661`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72436,7 +72581,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayGrantRef<'a> {
 /// The table `DisplayRevoke` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayRevoke` in the file `native.fbs:661`
+/// * Table `DisplayRevoke` in the file `native.fbs:662`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -72752,7 +72897,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayRevokeRef<'a> {
 /// The table `DisplayTakeover` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayTakeover` in the file `native.fbs:662`
+/// * Table `DisplayTakeover` in the file `native.fbs:663`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -73068,7 +73213,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayTakeoverRef<'a> {
 /// The table `DisplaySend` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplaySend` in the file `native.fbs:663`
+/// * Table `DisplaySend` in the file `native.fbs:664`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -73550,7 +73695,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplaySendRef<'a> {
 /// The table `DisplayRelease` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayRelease` in the file `native.fbs:668`
+/// * Table `DisplayRelease` in the file `native.fbs:669`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -73866,7 +74011,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayReleaseRef<'a> {
 /// The table `DisplayFocus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayFocus` in the file `native.fbs:669`
+/// * Table `DisplayFocus` in the file `native.fbs:670`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74295,7 +74440,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayFocusRef<'a> {
 /// The table `DisplayViewport` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayViewport` in the file `native.fbs:670`
+/// * Table `DisplayViewport` in the file `native.fbs:671`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -74521,7 +74666,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayViewportRef<'a> {
 /// The table `DisplayModifiedFocus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayModifiedFocus` in the file `native.fbs:671`
+/// * Table `DisplayModifiedFocus` in the file `native.fbs:672`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -75005,7 +75150,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayModifiedFocusRef<'a> {
 /// The union `DisplayAction` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayAction` in the file `native.fbs:676`
+/// * Union `DisplayAction` in the file `native.fbs:677`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -75534,7 +75679,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayActionRef<'a> {
 /// The table `OperationDisplay` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationDisplay` in the file `native.fbs:680`
+/// * Table `OperationDisplay` in the file `native.fbs:681`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -75912,7 +76057,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationDisplayRef<'a> {
 /// The table `UsageCursor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageCursor` in the file `native.fbs:684`
+/// * Table `UsageCursor` in the file `native.fbs:685`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76314,7 +76459,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageCursorRef<'a> {
 /// The table `UsageSelection` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageSelection` in the file `native.fbs:688`
+/// * Table `UsageSelection` in the file `native.fbs:689`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -76833,7 +76978,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageSelectionRef<'a> {
 /// The table `UsageWindow` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageWindow` in the file `native.fbs:693`
+/// * Table `UsageWindow` in the file `native.fbs:694`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -79157,7 +79302,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageWindowRef<'a> {
 /// The table `AccountUsage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AccountUsage` in the file `native.fbs:709`
+/// * Table `AccountUsage` in the file `native.fbs:710`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -80560,7 +80705,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AccountUsageRef<'a> {
 /// The table `UsageVersionRequirement` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageVersionRequirement` in the file `native.fbs:720`
+/// * Table `UsageVersionRequirement` in the file `native.fbs:721`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -80964,7 +81109,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageVersionRequirementRef<'a> {
 /// The table `UsageReport` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UsageReport` in the file `native.fbs:724`
+/// * Table `UsageReport` in the file `native.fbs:725`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -81587,7 +81732,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UsageReportRef<'a> {
 /// The table `OperationUsage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationUsage` in the file `native.fbs:730`
+/// * Table `OperationUsage` in the file `native.fbs:731`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -82117,7 +82262,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationUsageRef<'a> {
 /// The table `OperationHarnessUsage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OperationHarnessUsage` in the file `native.fbs:735`
+/// * Table `OperationHarnessUsage` in the file `native.fbs:736`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -82600,7 +82745,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OperationHarnessUsageRef<'a> {
 /// The union `Operation` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Operation` in the file `native.fbs:740`
+/// * Union `Operation` in the file `native.fbs:741`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -84591,7 +84736,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for OperationRef<'a> {
 /// The table `PaneRequestInspect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestInspect` in the file `native.fbs:786`
+/// * Table `PaneRequestInspect` in the file `native.fbs:787`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -84817,7 +84962,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestInspectRef<'a> {
 /// The table `PaneRequestAttach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestAttach` in the file `native.fbs:789`
+/// * Table `PaneRequestAttach` in the file `native.fbs:790`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -85122,7 +85267,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestAttachRef<'a> {
 /// The table `PaneRequestUpdate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestUpdate` in the file `native.fbs:792`
+/// * Table `PaneRequestUpdate` in the file `native.fbs:793`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -85511,7 +85656,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestUpdateRef<'a> {
 /// The table `PaneRequestDetach` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestDetach` in the file `native.fbs:796`
+/// * Table `PaneRequestDetach` in the file `native.fbs:797`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -85816,7 +85961,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestDetachRef<'a> {
 /// The table `PaneRequestPoll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPoll` in the file `native.fbs:799`
+/// * Table `PaneRequestPoll` in the file `native.fbs:800`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87039,7 +87184,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPollRef<'a> {
 /// The table `PaneRequestPin` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPin` in the file `native.fbs:809`
+/// * Table `PaneRequestPin` in the file `native.fbs:810`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87449,7 +87594,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPinRef<'a> {
 /// The table `PaneRequestInput` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestInput` in the file `native.fbs:813`
+/// * Table `PaneRequestInput` in the file `native.fbs:814`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -87838,7 +87983,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestInputRef<'a> {
 /// The table `PaneRequestPaste` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPaste` in the file `native.fbs:817`
+/// * Table `PaneRequestPaste` in the file `native.fbs:818`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -88227,7 +88372,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPasteRef<'a> {
 /// The table `PaneRequestPasteContents` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestPasteContents` in the file `native.fbs:821`
+/// * Table `PaneRequestPasteContents` in the file `native.fbs:822`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -88846,7 +88991,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestPasteContentsRef<'a> {
 /// The table `PaneRequestKey` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestKey` in the file `native.fbs:827`
+/// * Table `PaneRequestKey` in the file `native.fbs:828`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -89235,7 +89380,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestKeyRef<'a> {
 /// The table `PaneRequestMouse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestMouse` in the file `native.fbs:831`
+/// * Table `PaneRequestMouse` in the file `native.fbs:832`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -89624,7 +89769,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestMouseRef<'a> {
 /// The table `PaneRequestFocus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestFocus` in the file `native.fbs:835`
+/// * Table `PaneRequestFocus` in the file `native.fbs:836`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -90026,7 +90171,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestFocusRef<'a> {
 /// The table `PaneRequestScroll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestScroll` in the file `native.fbs:839`
+/// * Table `PaneRequestScroll` in the file `native.fbs:840`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -90428,7 +90573,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestScrollRef<'a> {
 /// The table `PaneRequestSelect` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestSelect` in the file `native.fbs:843`
+/// * Table `PaneRequestSelect` in the file `native.fbs:844`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -90817,7 +90962,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestSelectRef<'a> {
 /// The table `PaneRequestCopySelection` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestCopySelection` in the file `native.fbs:847`
+/// * Table `PaneRequestCopySelection` in the file `native.fbs:848`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -91122,7 +91267,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestCopySelectionRef<'a> {
 /// The table `PaneRequestSearch` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestSearch` in the file `native.fbs:850`
+/// * Table `PaneRequestSearch` in the file `native.fbs:851`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -91500,7 +91645,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestSearchRef<'a> {
 /// The table `PaneRequestClipboard` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestClipboard` in the file `native.fbs:854`
+/// * Table `PaneRequestClipboard` in the file `native.fbs:855`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -91983,7 +92128,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestClipboardRef<'a> {
 /// The table `PaneRequestColors` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestColors` in the file `native.fbs:859`
+/// * Table `PaneRequestColors` in the file `native.fbs:860`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -93086,7 +93231,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestColorsRef<'a> {
 /// The table `PaneRequestTerminate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestTerminate` in the file `native.fbs:868`
+/// * Table `PaneRequestTerminate` in the file `native.fbs:869`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -93391,7 +93536,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestTerminateRef<'a> {
 /// The table `PaneRequestShutdown` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestShutdown` in the file `native.fbs:871`
+/// * Table `PaneRequestShutdown` in the file `native.fbs:872`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -93617,7 +93762,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestShutdownRef<'a> {
 /// The table `PaneRequestImageResource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestImageResource` in the file `native.fbs:875`
+/// * Table `PaneRequestImageResource` in the file `native.fbs:876`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94006,7 +94151,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestImageResourceRef<'a> {
 /// The table `PaneRequestActivate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestActivate` in the file `native.fbs:879`
+/// * Table `PaneRequestActivate` in the file `native.fbs:880`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94395,7 +94540,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestActivateRef<'a> {
 /// The table `PaneRequestAttachDeferred` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PaneRequestAttachDeferred` in the file `native.fbs:883`
+/// * Table `PaneRequestAttachDeferred` in the file `native.fbs:884`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -94700,7 +94845,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PaneRequestAttachDeferredRef<'a> {
 /// The union `PaneRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `PaneRequest` in the file `native.fbs:886`
+/// * Union `PaneRequest` in the file `native.fbs:887`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -95788,7 +95933,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PaneRequestRef<'a> {
 /// The table `SearchActionQuery` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionQuery` in the file `native.fbs:887`
+/// * Table `SearchActionQuery` in the file `native.fbs:888`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -96093,7 +96238,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionQueryRef<'a> {
 /// The table `SearchActionNext` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionNext` in the file `native.fbs:890`
+/// * Table `SearchActionNext` in the file `native.fbs:891`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -96319,7 +96464,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionNextRef<'a> {
 /// The table `SearchActionPrevious` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionPrevious` in the file `native.fbs:893`
+/// * Table `SearchActionPrevious` in the file `native.fbs:894`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -96545,7 +96690,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionPreviousRef<'a> {
 /// The table `SearchActionClear` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SearchActionClear` in the file `native.fbs:896`
+/// * Table `SearchActionClear` in the file `native.fbs:897`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -96771,7 +96916,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SearchActionClearRef<'a> {
 /// The union `SearchAction` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `SearchAction` in the file `native.fbs:899`
+/// * Union `SearchAction` in the file `native.fbs:900`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -97042,7 +97187,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for SearchActionRef<'a> {
 /// The table `LayoutNodeLeaf` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeLeaf` in the file `native.fbs:900`
+/// * Table `LayoutNodeLeaf` in the file `native.fbs:901`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97347,7 +97492,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeLeafRef<'a> {
 /// The table `LayoutNodeSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeSplit` in the file `native.fbs:903`
+/// * Table `LayoutNodeSplit` in the file `native.fbs:904`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -97945,7 +98090,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeSplitRef<'a> {
 /// The table `LayoutNodeGraphical` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeGraphical` in the file `native.fbs:909`
+/// * Table `LayoutNodeGraphical` in the file `native.fbs:910`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -98250,7 +98395,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeGraphicalRef<'a> {
 /// The table `LayoutNodeChat` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `LayoutNodeChat` in the file `native.fbs:912`
+/// * Table `LayoutNodeChat` in the file `native.fbs:913`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -98555,7 +98700,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for LayoutNodeChatRef<'a> {
 /// The union `LayoutNode` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `LayoutNode` in the file `native.fbs:915`
+/// * Union `LayoutNode` in the file `native.fbs:916`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -98826,7 +98971,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for LayoutNodeRef<'a> {
 /// The table `SpawnLayoutNodeExisting` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeExisting` in the file `native.fbs:916`
+/// * Table `SpawnLayoutNodeExisting` in the file `native.fbs:917`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -99131,7 +99276,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeExistingRef<'a> {
 /// The table `SpawnLayoutNodeNew` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeNew` in the file `native.fbs:919`
+/// * Table `SpawnLayoutNodeNew` in the file `native.fbs:920`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -99436,7 +99581,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeNewRef<'a> {
 /// The table `SpawnLayoutNodeSplit` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SpawnLayoutNodeSplit` in the file `native.fbs:922`
+/// * Table `SpawnLayoutNodeSplit` in the file `native.fbs:923`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -100034,7 +100179,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SpawnLayoutNodeSplitRef<'a> {
 /// The union `SpawnLayoutNode` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `SpawnLayoutNode` in the file `native.fbs:928`
+/// * Union `SpawnLayoutNode` in the file `native.fbs:929`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -100262,7 +100407,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for SpawnLayoutNodeRef<'a> {
 /// The table `NativeConversation` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NativeConversation` in the file `native.fbs:929`
+/// * Table `NativeConversation` in the file `native.fbs:930`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -100773,7 +100918,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NativeConversationRef<'a> {
 /// The table `AgentBindingGuard` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentBindingGuard` in the file `native.fbs:934`
+/// * Table `AgentBindingGuard` in the file `native.fbs:935`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -101162,7 +101307,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentBindingGuardRef<'a> {
 /// The table `CaptureEventBind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventBind` in the file `native.fbs:938`
+/// * Table `CaptureEventBind` in the file `native.fbs:939`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -101794,7 +101939,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventBindRef<'a> {
 /// The table `CaptureEventError` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventError` in the file `native.fbs:944`
+/// * Table `CaptureEventError` in the file `native.fbs:945`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -102099,7 +102244,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventErrorRef<'a> {
 /// The table `CaptureEventEnd` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventEnd` in the file `native.fbs:947`
+/// * Table `CaptureEventEnd` in the file `native.fbs:948`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -102325,7 +102470,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventEndRef<'a> {
 /// The table `CaptureEventPromptSubmitted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventPromptSubmitted` in the file `native.fbs:950`
+/// * Table `CaptureEventPromptSubmitted` in the file `native.fbs:951`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -102727,7 +102872,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventPromptSubmittedRef<'a> {
 /// The table `CaptureEventStatusEnroll` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventStatusEnroll` in the file `native.fbs:954`
+/// * Table `CaptureEventStatusEnroll` in the file `native.fbs:955`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103129,7 +103274,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventStatusEnrollRef<'a> {
 /// The table `CaptureEventStatusReport` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventStatusReport` in the file `native.fbs:958`
+/// * Table `CaptureEventStatusReport` in the file `native.fbs:959`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -103894,7 +104039,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventStatusReportRef<'a> {
 /// The table `CaptureEventUnbind` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventUnbind` in the file `native.fbs:965`
+/// * Table `CaptureEventUnbind` in the file `native.fbs:966`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -104424,7 +104569,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventUnbindRef<'a> {
 /// The table `CaptureEventNativeContext` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `CaptureEventNativeContext` in the file `native.fbs:970`
+/// * Table `CaptureEventNativeContext` in the file `native.fbs:971`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -104813,7 +104958,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for CaptureEventNativeContextRef<'a> {
 /// The union `CaptureEvent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `CaptureEvent` in the file `native.fbs:974`
+/// * Union `CaptureEvent` in the file `native.fbs:975`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -105256,7 +105401,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for CaptureEventRef<'a> {
 /// The table `AgentRequestWhoami` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWhoami` in the file `native.fbs:975`
+/// * Table `AgentRequestWhoami` in the file `native.fbs:976`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -105572,7 +105717,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWhoamiRef<'a> {
 /// The table `AgentRequestControl` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestControl` in the file `native.fbs:978`
+/// * Table `AgentRequestControl` in the file `native.fbs:979`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -106071,7 +106216,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestControlRef<'a> {
 /// The table `AgentRequestSetTitle` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestSetTitle` in the file `native.fbs:983`
+/// * Table `AgentRequestSetTitle` in the file `native.fbs:984`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -106376,7 +106521,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestSetTitleRef<'a> {
 /// The table `AgentRequestDiscoverAgents` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestDiscoverAgents` in the file `native.fbs:986`
+/// * Table `AgentRequestDiscoverAgents` in the file `native.fbs:987`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107317,7 +107462,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestDiscoverAgentsRef<'a> {
 /// The table `AgentRequestSendMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestSendMessage` in the file `native.fbs:995`
+/// * Table `AgentRequestSendMessage` in the file `native.fbs:996`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107543,7 +107688,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestSendMessageRef<'a> {
 /// The table `AgentRequestReadInbox` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReadInbox` in the file `native.fbs:1002`
+/// * Table `AgentRequestReadInbox` in the file `native.fbs:1003`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107769,7 +107914,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReadInboxRef<'a> {
 /// The table `AgentRequestReadMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReadMessage` in the file `native.fbs:1009`
+/// * Table `AgentRequestReadMessage` in the file `native.fbs:1010`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -107995,7 +108140,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReadMessageRef<'a> {
 /// The table `AgentRequestAckMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestAckMessage` in the file `native.fbs:1014`
+/// * Table `AgentRequestAckMessage` in the file `native.fbs:1015`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -108221,7 +108366,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestAckMessageRef<'a> {
 /// The table `AgentRequestInspectOutbox` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestInspectOutbox` in the file `native.fbs:1017`
+/// * Table `AgentRequestInspectOutbox` in the file `native.fbs:1018`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -108447,7 +108592,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestInspectOutboxRef<'a> {
 /// The table `AgentRequestReceiverRegister` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReceiverRegister` in the file `native.fbs:1022`
+/// * Table `AgentRequestReceiverRegister` in the file `native.fbs:1023`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -108958,7 +109103,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReceiverRegisterRef<'a> {
 /// The table `AgentRequestReceiverSubscribe` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestReceiverSubscribe` in the file `native.fbs:1027`
+/// * Table `AgentRequestReceiverSubscribe` in the file `native.fbs:1028`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -109360,7 +109505,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestReceiverSubscribeRef<'a> {
 /// The table `AgentRequestWakeValidate` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWakeValidate` in the file `native.fbs:1031`
+/// * Table `AgentRequestWakeValidate` in the file `native.fbs:1032`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -109858,7 +110003,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWakeValidateRef<'a> {
 /// The table `AgentRequestWakeOutcome` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestWakeOutcome` in the file `native.fbs:1036`
+/// * Table `AgentRequestWakeOutcome` in the file `native.fbs:1037`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110447,7 +110592,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestWakeOutcomeRef<'a> {
 /// The table `AgentRequestChannels` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannels` in the file `native.fbs:1042`
+/// * Table `AgentRequestChannels` in the file `native.fbs:1043`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -110742,7 +110887,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelsRef<'a> {
 /// The table `AgentRequestChannelWake` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelWake` in the file `native.fbs:1045`
+/// * Table `AgentRequestChannelWake` in the file `native.fbs:1046`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111261,7 +111406,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelWakeRef<'a> {
 /// The table `AgentRequestChannelRead` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelRead` in the file `native.fbs:1050`
+/// * Table `AgentRequestChannelRead` in the file `native.fbs:1051`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -111896,7 +112041,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelReadRef<'a> {
 /// The table `AgentRequestChannelDirectPost` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelDirectPost` in the file `native.fbs:1056`
+/// * Table `AgentRequestChannelDirectPost` in the file `native.fbs:1057`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112285,7 +112430,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelDirectPostRef<'a> {
 /// The table `AgentRequestChannelAck` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestChannelAck` in the file `native.fbs:1060`
+/// * Table `AgentRequestChannelAck` in the file `native.fbs:1061`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112674,7 +112819,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestChannelAckRef<'a> {
 /// The table `AgentRequestRoleRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleRequest` in the file `native.fbs:1064`
+/// * Table `AgentRequestRoleRequest` in the file `native.fbs:1065`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -112990,7 +113135,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleRequestRef<'a> {
 /// The table `AgentRequestRoleRelease` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleRelease` in the file `native.fbs:1065`
+/// * Table `AgentRequestRoleRelease` in the file `native.fbs:1066`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113390,7 +113535,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleReleaseRef<'a> {
 /// The table `AgentRequestRoleStatus` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestRoleStatus` in the file `native.fbs:1066`
+/// * Table `AgentRequestRoleStatus` in the file `native.fbs:1067`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -113706,7 +113851,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestRoleStatusRef<'a> {
 /// The table `AgentRequestDisplay` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentRequestDisplay` in the file `native.fbs:1067`
+/// * Table `AgentRequestDisplay` in the file `native.fbs:1068`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -114001,7 +114146,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentRequestDisplayRef<'a> {
 /// The union `AgentRequest` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `AgentRequest` in the file `native.fbs:1068`
+/// * Union `AgentRequest` in the file `native.fbs:1069`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -115046,7 +115191,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for AgentRequestRef<'a> {
 /// The table `AgentWakeOutcomeAccepted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeAccepted` in the file `native.fbs:1069`
+/// * Table `AgentWakeOutcomeAccepted` in the file `native.fbs:1070`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115272,7 +115417,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeAcceptedRef<'a> {
 /// The table `AgentWakeOutcomeFailed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeFailed` in the file `native.fbs:1072`
+/// * Table `AgentWakeOutcomeFailed` in the file `native.fbs:1073`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115577,7 +115722,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeFailedRef<'a> {
 /// The table `AgentWakeOutcomeUnknown` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AgentWakeOutcomeUnknown` in the file `native.fbs:1075`
+/// * Table `AgentWakeOutcomeUnknown` in the file `native.fbs:1076`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -115882,7 +116027,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AgentWakeOutcomeUnknownRef<'a> {
 /// The union `AgentWakeOutcome` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `AgentWakeOutcome` in the file `native.fbs:1078`
+/// * Union `AgentWakeOutcome` in the file `native.fbs:1079`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -116110,7 +116255,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for AgentWakeOutcomeRef<'a> {
 /// The table `RequestFailureSessionClosing` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureSessionClosing` in the file `native.fbs:1079`
+/// * Table `RequestFailureSessionClosing` in the file `native.fbs:1080`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116426,7 +116571,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureSessionClosingRef<'a> {
 /// The table `RequestFailureBusy` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureBusy` in the file `native.fbs:1082`
+/// * Table `RequestFailureBusy` in the file `native.fbs:1083`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -116731,7 +116876,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureBusyRef<'a> {
 /// The table `RequestFailureAuthorityChanged` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RequestFailureAuthorityChanged` in the file `native.fbs:1085`
+/// * Table `RequestFailureAuthorityChanged` in the file `native.fbs:1086`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117047,7 +117192,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestFailureAuthorityChangedRef<'a> {
 /// The union `RequestFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RequestFailure` in the file `native.fbs:1088`
+/// * Union `RequestFailure` in the file `native.fbs:1089`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -117275,7 +117420,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RequestFailureRef<'a> {
 /// The table `OptionalU32` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalU32` in the file `native.fbs:1089`
+/// * Table `OptionalU32` in the file `native.fbs:1090`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117591,7 +117736,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalU32Ref<'a> {
 /// The table `OptionalU64` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalU64` in the file `native.fbs:1092`
+/// * Table `OptionalU64` in the file `native.fbs:1093`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -117907,7 +118052,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalU64Ref<'a> {
 /// The table `OptionalPalette` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPalette` in the file `native.fbs:1095`
+/// * Table `OptionalPalette` in the file `native.fbs:1096`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118212,7 +118357,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPaletteRef<'a> {
 /// The table `OptionalUsize` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalUsize` in the file `native.fbs:1098`
+/// * Table `OptionalUsize` in the file `native.fbs:1099`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118528,7 +118673,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalUsizeRef<'a> {
 /// The table `NullValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `NullValue` in the file `native.fbs:1103`
+/// * Table `NullValue` in the file `native.fbs:1104`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -118754,7 +118899,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for NullValueRef<'a> {
 /// The table `BoolValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `BoolValue` in the file `native.fbs:1104`
+/// * Table `BoolValue` in the file `native.fbs:1105`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119070,7 +119215,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for BoolValueRef<'a> {
 /// The table `SignedValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `SignedValue` in the file `native.fbs:1105`
+/// * Table `SignedValue` in the file `native.fbs:1106`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119386,7 +119531,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for SignedValueRef<'a> {
 /// The table `UnsignedValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `UnsignedValue` in the file `native.fbs:1106`
+/// * Table `UnsignedValue` in the file `native.fbs:1107`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -119702,7 +119847,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for UnsignedValueRef<'a> {
 /// The table `FloatValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `FloatValue` in the file `native.fbs:1107`
+/// * Table `FloatValue` in the file `native.fbs:1108`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -120018,7 +120163,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for FloatValueRef<'a> {
 /// The table `StringValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `StringValue` in the file `native.fbs:1108`
+/// * Table `StringValue` in the file `native.fbs:1109`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -120323,7 +120468,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for StringValueRef<'a> {
 /// The table `ArrayValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ArrayValue` in the file `native.fbs:1109`
+/// * Table `ArrayValue` in the file `native.fbs:1110`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -120628,7 +120773,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ArrayValueRef<'a> {
 /// The table `Entry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Entry` in the file `native.fbs:1110`
+/// * Table `Entry` in the file `native.fbs:1111`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -121006,7 +121151,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for EntryRef<'a> {
 /// The table `ObjectValue` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ObjectValue` in the file `native.fbs:1111`
+/// * Table `ObjectValue` in the file `native.fbs:1112`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -121311,7 +121456,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ObjectValueRef<'a> {
 /// The union `ValueBody` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ValueBody` in the file `native.fbs:1112`
+/// * Union `ValueBody` in the file `native.fbs:1113`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -121754,7 +121899,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ValueBodyRef<'a> {
 /// The table `Value` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Value` in the file `native.fbs:1113`
+/// * Table `Value` in the file `native.fbs:1114`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -122049,7 +122194,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ValueRef<'a> {
 /// The table `ControlPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ControlPayload` in the file `native.fbs:1114`
+/// * Table `ControlPayload` in the file `native.fbs:1115`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -122344,7 +122489,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ControlPayloadRef<'a> {
 /// The table `PanePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `PanePayload` in the file `native.fbs:1115`
+/// * Table `PanePayload` in the file `native.fbs:1116`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -122737,7 +122882,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for PanePayloadRef<'a> {
 /// The enum `ImagePixelFormat` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ImagePixelFormat` in the file `native.fbs:1119`
+/// * Enum `ImagePixelFormat` in the file `native.fbs:1120`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ImagePixelFormat {
     
         /// The variant `Rgb` in the enum `ImagePixelFormat`
@@ -122888,7 +123033,7 @@ unsafe impl ::planus::VectorWrite<ImagePixelFormat> for ImagePixelFormat {
 /// The enum `ImageEncoding` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Enum `ImageEncoding` in the file `native.fbs:1120`
+/// * Enum `ImageEncoding` in the file `native.fbs:1121`
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, ::serde::Serialize, ::serde::Deserialize)]#[repr(u8)]pub enum ImageEncoding {
     
         /// The variant `Raw` in the enum `ImageEncoding`
@@ -123031,7 +123176,7 @@ unsafe impl ::planus::VectorWrite<ImageEncoding> for ImageEncoding {
 /// The table `ImageDescriptor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageDescriptor` in the file `native.fbs:1121`
+/// * Table `ImageDescriptor` in the file `native.fbs:1122`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -123796,7 +123941,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageDescriptorRef<'a> {
 /// The table `ImagePreparing` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImagePreparing` in the file `native.fbs:1128`
+/// * Table `ImagePreparing` in the file `native.fbs:1129`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -124101,7 +124246,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImagePreparingRef<'a> {
 /// The table `ImageStart` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageStart` in the file `native.fbs:1129`
+/// * Table `ImageStart` in the file `native.fbs:1130`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -124612,7 +124757,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageStartRef<'a> {
 /// The table `ImageData` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageData` in the file `native.fbs:1134`
+/// * Table `ImageData` in the file `native.fbs:1135`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -125108,7 +125253,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageDataRef<'a> {
 /// The table `ImageEnd` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageEnd` in the file `native.fbs:1135`
+/// * Table `ImageEnd` in the file `native.fbs:1136`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -125510,7 +125655,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageEndRef<'a> {
 /// The union `ImageResource` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ImageResource` in the file `native.fbs:1136`
+/// * Union `ImageResource` in the file `native.fbs:1137`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -125781,7 +125926,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ImageResourceRef<'a> {
 /// The table `ImageResourcePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ImageResourcePayload` in the file `native.fbs:1137`
+/// * Table `ImageResourcePayload` in the file `native.fbs:1138`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -126076,7 +126221,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ImageResourcePayloadRef<'a> {
 /// The table `ChannelParticipant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelParticipant` in the file `native.fbs:1138`
+/// * Table `ChannelParticipant` in the file `native.fbs:1139`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -126572,7 +126717,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelParticipantRef<'a> {
 /// The table `ChannelSummary` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelSummary` in the file `native.fbs:1143`
+/// * Table `ChannelSummary` in the file `native.fbs:1144`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -128348,7 +128493,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelSummaryRef<'a> {
 /// The table `ChannelEvent` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelEvent` in the file `native.fbs:1156`
+/// * Table `ChannelEvent` in the file `native.fbs:1157`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -128850,7 +128995,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelEventRef<'a> {
 /// The table `ChannelMessageSummary` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMessageSummary` in the file `native.fbs:1161`
+/// * Table `ChannelMessageSummary` in the file `native.fbs:1162`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -131094,7 +131239,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageSummaryRef<'a> {
 /// The table `ChannelChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelChange` in the file `native.fbs:1176`
+/// * Table `ChannelChange` in the file `native.fbs:1177`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -131507,7 +131652,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelChangeRef<'a> {
 /// The table `AttachmentFile` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentFile` in the file `native.fbs:1177`
+/// * Table `AttachmentFile` in the file `native.fbs:1178`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -132353,7 +132498,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentFileRef<'a> {
 /// The table `AttachmentDescriptor` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `AttachmentDescriptor` in the file `native.fbs:1185`
+/// * Table `AttachmentDescriptor` in the file `native.fbs:1186`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -133130,7 +133275,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for AttachmentDescriptorRef<'a> {
 /// The table `ChannelMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMessage` in the file `native.fbs:1192`
+/// * Table `ChannelMessage` in the file `native.fbs:1193`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -134032,7 +134177,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMessageRef<'a> {
 /// The table `ChannelResponseListed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseListed` in the file `native.fbs:1200`
+/// * Table `ChannelResponseListed` in the file `native.fbs:1201`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -134438,7 +134583,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseListedRef<'a> {
 /// The table `ChannelResponseMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMembers` in the file `native.fbs:1204`
+/// * Table `ChannelResponseMembers` in the file `native.fbs:1205`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -134844,7 +134989,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMembersRef<'a> {
 /// The table `ChannelResponseChannel` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChannel` in the file `native.fbs:1208`
+/// * Table `ChannelResponseChannel` in the file `native.fbs:1209`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -135149,7 +135294,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChannelRef<'a> {
 /// The table `ChannelReplyAck` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelReplyAck` in the file `native.fbs:1209`
+/// * Table `ChannelReplyAck` in the file `native.fbs:1210`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -135551,7 +135696,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelReplyAckRef<'a> {
 /// The table `ChannelResponsePosted` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponsePosted` in the file `native.fbs:1213`
+/// * Table `ChannelResponsePosted` in the file `native.fbs:1214`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -136328,7 +136473,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponsePostedRef<'a> {
 /// The table `ChannelResponseHistory` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseHistory` in the file `native.fbs:1220`
+/// * Table `ChannelResponseHistory` in the file `native.fbs:1221`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -137092,7 +137237,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseHistoryRef<'a> {
 /// The table `ChannelResponseMessage` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseMessage` in the file `native.fbs:1227`
+/// * Table `ChannelResponseMessage` in the file `native.fbs:1228`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -137397,7 +137542,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseMessageRef<'a> {
 /// The table `ChannelResponseReadPosition` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseReadPosition` in the file `native.fbs:1230`
+/// * Table `ChannelResponseReadPosition` in the file `native.fbs:1231`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -137713,7 +137858,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseReadPositionRef<'a> {
 /// The table `ChannelResponseChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseChanges` in the file `native.fbs:1231`
+/// * Table `ChannelResponseChanges` in the file `native.fbs:1232`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -138332,7 +138477,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseChangesRef<'a> {
 /// The table `ChannelResponseAttachmentThumbnail` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentThumbnail` in the file `native.fbs:1237`
+/// * Table `ChannelResponseAttachmentThumbnail` in the file `native.fbs:1238`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -138736,7 +138881,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentThumbnailRef<'a> 
 /// The table `ChannelResponseAttachmentUploaded` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentUploaded` in the file `native.fbs:1241`
+/// * Table `ChannelResponseAttachmentUploaded` in the file `native.fbs:1242`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -139041,7 +139186,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentUploadedRef<'a> {
 /// The table `ChannelResponseAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachment` in the file `native.fbs:1242`
+/// * Table `ChannelResponseAttachment` in the file `native.fbs:1243`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -139430,7 +139575,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentRef<'a> {
 /// The table `ChannelResponseAttachmentResolved` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseAttachmentResolved` in the file `native.fbs:1246`
+/// * Table `ChannelResponseAttachmentResolved` in the file `native.fbs:1247`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -139735,7 +139880,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseAttachmentResolvedRef<'a> {
 /// The table `ChannelResponseArchivedWorkspaces` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseArchivedWorkspaces` in the file `native.fbs:1247`
+/// * Table `ChannelResponseArchivedWorkspaces` in the file `native.fbs:1248`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -140141,7 +140286,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseArchivedWorkspacesRef<'a> {
 /// The table `ChannelResponseExplicitMembers` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseExplicitMembers` in the file `native.fbs:1251`
+/// * Table `ChannelResponseExplicitMembers` in the file `native.fbs:1252`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -140547,7 +140692,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseExplicitMembersRef<'a> {
 /// The table `ChannelCatalogUpsert` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogUpsert` in the file `native.fbs:1255`
+/// * Table `ChannelCatalogUpsert` in the file `native.fbs:1256`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -140852,7 +140997,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogUpsertRef<'a> {
 /// The table `ChannelCatalogWorkspaceClosed` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogWorkspaceClosed` in the file `native.fbs:1259`
+/// * Table `ChannelCatalogWorkspaceClosed` in the file `native.fbs:1260`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -141157,7 +141302,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogWorkspaceClosedRef<'a> {
 /// The union `ChannelCatalogChangeBody` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelCatalogChangeBody` in the file `native.fbs:1260`
+/// * Union `ChannelCatalogChangeBody` in the file `native.fbs:1261`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -141342,7 +141487,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelCatalogChangeBodyRef<'a> {
 /// The table `ChannelCatalogChange` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelCatalogChange` in the file `native.fbs:1261`
+/// * Table `ChannelCatalogChange` in the file `native.fbs:1262`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -141637,7 +141782,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelCatalogChangeRef<'a> {
 /// The table `ChannelResponseCatalogSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogSnapshot` in the file `native.fbs:1262`
+/// * Table `ChannelResponseCatalogSnapshot` in the file `native.fbs:1263`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -142143,7 +142288,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogSnapshotRef<'a> {
 /// The table `ChannelResponseCatalogChanges` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogChanges` in the file `native.fbs:1267`
+/// * Table `ChannelResponseCatalogChanges` in the file `native.fbs:1268`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -142641,7 +142786,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogChangesRef<'a> {
 /// The table `ChannelResponseCatalogReset` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseCatalogReset` in the file `native.fbs:1272`
+/// * Table `ChannelResponseCatalogReset` in the file `native.fbs:1273`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -142867,7 +143012,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseCatalogResetRef<'a> {
 /// The table `ChannelRosterEntry` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelRosterEntry` in the file `native.fbs:1273`
+/// * Table `ChannelRosterEntry` in the file `native.fbs:1274`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -143394,7 +143539,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelRosterEntryRef<'a> {
 /// The table `ChannelResponseUserRoster` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResponseUserRoster` in the file `native.fbs:1278`
+/// * Table `ChannelResponseUserRoster` in the file `native.fbs:1279`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -143800,7 +143945,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelResponseUserRosterRef<'a> {
 /// The union `ChannelResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `ChannelResponse` in the file `native.fbs:1282`
+/// * Union `ChannelResponse` in the file `native.fbs:1283`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -144673,7 +144818,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for ChannelResponseRef<'a> {
 /// The table `ChannelPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelPayload` in the file `native.fbs:1302`
+/// * Table `ChannelPayload` in the file `native.fbs:1303`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -144968,7 +145113,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelPayloadRef<'a> {
 /// The table `RoleAttribution` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleAttribution` in the file `native.fbs:1303`
+/// * Table `RoleAttribution` in the file `native.fbs:1304`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -145368,7 +145513,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleAttributionRef<'a> {
 /// The table `RoleThread` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleThread` in the file `native.fbs:1304`
+/// * Table `RoleThread` in the file `native.fbs:1305`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -145781,7 +145926,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleThreadRef<'a> {
 /// The table `RoleGrant` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleGrant` in the file `native.fbs:1305`
+/// * Table `RoleGrant` in the file `native.fbs:1306`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -146939,7 +147084,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleGrantRef<'a> {
 /// The table `RoleApproval` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleApproval` in the file `native.fbs:1315`
+/// * Table `RoleApproval` in the file `native.fbs:1316`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -148290,7 +148435,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleApprovalRef<'a> {
 /// The table `RoleResponseActivity` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseActivity` in the file `native.fbs:1326`
+/// * Table `RoleResponseActivity` in the file `native.fbs:1327`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -148516,7 +148661,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseActivityRef<'a> {
 /// The table `RoleResponseSnapshot` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseSnapshot` in the file `native.fbs:1327`
+/// * Table `RoleResponseSnapshot` in the file `native.fbs:1328`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -149010,7 +149155,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseSnapshotRef<'a> {
 /// The table `RoleResponseUpdated` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RoleResponseUpdated` in the file `native.fbs:1332`
+/// * Table `RoleResponseUpdated` in the file `native.fbs:1333`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -149334,7 +149479,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RoleResponseUpdatedRef<'a> {
 /// The union `RoleResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `RoleResponse` in the file `native.fbs:1333`
+/// * Union `RoleResponse` in the file `native.fbs:1334`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -149562,7 +149707,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for RoleResponseRef<'a> {
 /// The table `RolePayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `RolePayload` in the file `native.fbs:1334`
+/// * Table `RolePayload` in the file `native.fbs:1335`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -149857,7 +150002,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RolePayloadRef<'a> {
 /// The table `DisplayAttachment` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayAttachment` in the file `native.fbs:1335`
+/// * Table `DisplayAttachment` in the file `native.fbs:1336`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -150162,7 +150307,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayAttachmentRef<'a> {
 /// The union `DisplayController` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayController` in the file `native.fbs:1336`
+/// * Union `DisplayController` in the file `native.fbs:1337`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -150347,7 +150492,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayControllerRef<'a> {
 /// The table `DisplayControl` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayControl` in the file `native.fbs:1337`
+/// * Table `DisplayControl` in the file `native.fbs:1338`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -150885,7 +151030,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayControlRef<'a> {
 /// The table `DisplayOpened` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayOpened` in the file `native.fbs:1338`
+/// * Table `DisplayOpened` in the file `native.fbs:1339`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -151306,7 +151451,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayOpenedRef<'a> {
 /// The table `DisplayApplied` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayApplied` in the file `native.fbs:1339`
+/// * Table `DisplayApplied` in the file `native.fbs:1340`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -151532,7 +151677,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayAppliedRef<'a> {
 /// The table `DisplayViewportOpened` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayViewportOpened` in the file `native.fbs:1340`
+/// * Table `DisplayViewportOpened` in the file `native.fbs:1341`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -151758,7 +151903,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayViewportOpenedRef<'a> {
 /// The union `DisplayResponse` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `DisplayResponse` in the file `native.fbs:1341`
+/// * Union `DisplayResponse` in the file `native.fbs:1342`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize)]
@@ -152029,7 +152174,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for DisplayResponseRef<'a> {
 /// The table `DisplayPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `DisplayPayload` in the file `native.fbs:1342`
+/// * Table `DisplayPayload` in the file `native.fbs:1343`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -152324,7 +152469,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for DisplayPayloadRef<'a> {
 /// The union `Payload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Union `Payload` in the file `native.fbs:1343`
+/// * Union `Payload` in the file `native.fbs:1344`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize)]
@@ -152681,7 +152826,7 @@ impl<'a> ::planus::VectorReadUnion<'a> for PayloadRef<'a> {
 /// The table `Request` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Request` in the file `native.fbs:1344`
+/// * Table `Request` in the file `native.fbs:1345`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -153430,7 +153575,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for RequestRef<'a> {
 /// The table `OptionalPayload` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalPayload` in the file `native.fbs:1351`
+/// * Table `OptionalPayload` in the file `native.fbs:1352`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -153725,7 +153870,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalPayloadRef<'a> {
 /// The table `OptionalFailure` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `OptionalFailure` in the file `native.fbs:1352`
+/// * Table `OptionalFailure` in the file `native.fbs:1353`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -154020,7 +154165,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for OptionalFailureRef<'a> {
 /// The table `Response` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `Response` in the file `native.fbs:1353`
+/// * Table `Response` in the file `native.fbs:1354`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 
 ::serde::Serialize, ::serde::Deserialize
@@ -154816,7 +154961,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ResponseRef<'a> {
 /// The table `ChannelMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelMentionSpan` in the file `native.fbs:1355`
+/// * Table `ChannelMentionSpan` in the file `native.fbs:1356`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize
@@ -155323,7 +155468,7 @@ impl<'a> ::planus::ReadAsRoot<'a> for ChannelMentionSpanRef<'a> {
 /// The table `ChannelResolvedMentionSpan` in the namespace `native_wire`
 /// 
 /// Generated from these locations:
-/// * Table `ChannelResolvedMentionSpan` in the file `native.fbs:1360`
+/// * Table `ChannelResolvedMentionSpan` in the file `native.fbs:1361`
 #[derive(Clone, Debug, PartialEq, PartialOrd,
 Eq, Ord, Hash,
 ::serde::Serialize, ::serde::Deserialize

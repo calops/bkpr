@@ -240,6 +240,7 @@ impl Desktop {
 fn alert_state(record: &Notification) -> &'static str {
     match &record.source {
         NotificationSource::Channel(source) => match source.intent {
+            ChannelAttentionKind::Note => "Channel message",
             ChannelAttentionKind::Question => "Channel question",
             ChannelAttentionKind::Report => "Channel report",
         },

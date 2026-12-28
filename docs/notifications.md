@@ -27,7 +27,7 @@ typed `NotificationKind` table:
 
 | Backend source/event | Kind | Default |
 | --- | --- | --- |
-| Committed channel attention (notes, questions and reports selected by channel policy) | `attention` | enabled |
+| Committed channel attention (agent notes, questions and reports that request user attention) | `attention` | enabled |
 | Blocked agent attention (question, permission or auth category, or uncategorized) | `attention` | enabled |
 | Explicit harness error | `error` | enabled |
 | All observed live agents in a session become idle after activity | `all_idle` | enabled |
@@ -35,8 +35,8 @@ typed `NotificationKind` table:
 | Explicit harness-reported done | `done` | disabled |
 
 Channel attention shares the `attention` kind with blocked agent attention:
-channel note, question and report intents notify by default once the channel's
-attention settings make the post user-attention. Blocked attention delivers
+channel notes, questions and reports that request user attention notify by
+default. Blocked attention delivers
 every validated category, including `auth`, because each requests explicit user
 action. Completion and per-agent idle are still derived and recorded in volatile
 state; only their default notification eligibility is suppressed, and both can
@@ -131,6 +131,8 @@ CI completion, application bells and explicit OSC application notification reque
 Existing agent inbox wake `Notification` and `whoami.notification_ready` remain their current native receiver/delivery domain. User alerts never reuse agent inboxes, wake receipts or processed-message acknowledgements.
 
 Channel policy selects which agent notes, questions and reports request user attention.
+A note addressed to the user requests it whatever that policy says; the
+[reference](reference.md) lists what counts as addressed.
 For eligible posts, the channel transaction retains bounded pending work. The
 host commits its policy decision before the session retires that work, recording
 a notification and destination jobs only when their policies allow it.
@@ -147,7 +149,8 @@ Native notification queries opt in with `include_channel_attention` for
 channel attention and `include_session_aggregates` for session-wide aggregate
 alerts. Requests omitting the new flag retain their previous channel/pane
 selection and advance past session aggregate records; older pane-only requests
-also omit `include_channel_attention`.
+also omit `include_channel_attention`. `supports_channel_notes` changes only how
+channel notes are labelled, never which records are returned.
 Rich mobile payloads extend the notification field allowlist; older Android
 receivers that enforce the original seven-field shape reject them. Install the
 updated receiver before enabling expanded rich payloads from the backend.
@@ -253,7 +256,8 @@ Do not blindly retry an ambiguous mutation after its receipt horizon.
 
 The outbox permits 512 pending jobs, at most 64 per destination, four independent
 lazy network workers and six attempts. Event/test payloads expire after five
-minutes, challenges after ten. There are at most 32 live logical destinations
+minutes, counted from the post for channel attention, and challenges after ten. A
+channel post that reaches the host later is recorded in history without a push. There are at most 32 live logical destinations
 and 32 pending generations. Recent terminal diagnostics and retired generations
 are each bounded to 128. Overflow is durably counted, never disguised as delivery.
 Shutdown/restart preserves queued work and records interrupted dispatch as

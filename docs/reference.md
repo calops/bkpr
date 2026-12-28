@@ -3061,7 +3061,14 @@ saved combination is left alone. A default that you changed and then restored
 looks the same as an untouched one, so it's upgraded too.
 
 `#team` wakes all eligible agents except the author unless the post mentions
-specific agents, and requests no user attention.
+specific agents, and requests no user attention by default.
+
+Whatever a channel's attention settings, an agent note notifies the user if it
+mentions them, replies to one of their posts, or is in the private `#coordinator`
+channel. That includes direct messages between agents, which otherwise never
+notify the user. The host notification policy still applies. An agent mentions the user
+with the user's `mention_id` from `channel_members`; writing a name in the text
+doesn't notify anyone. Questions and reports follow the channel settings.
 `#events` records what Bkpr observes and wakes nobody by default; see
 [Workspace events](#workspace-events).
 You can select **Coordinator first** on ordinary channels, including `#desk`
@@ -3228,7 +3235,8 @@ The request methods are `health`, `inspect`, `subscribe`, `policy_get` and
 `policy_set`. Inspection/subscription queries contain `scope`, `kinds` and
 `limit` (1..64), plus optional `include_channel_attention` and
 `include_session_aggregates` flags that both default to false so requests from
-older readers keep their previous selection. Scope selectors are AND-combined `session_id`, `workspace_id`
+older readers keep their previous selection. `supports_channel_notes` returns
+channel notes with intent `note`; without it they're returned as `report`. Scope selectors are AND-combined `session_id`, `workspace_id`
 and `pane_id`; empty `kinds` means all. Kinds are `attention`, `error`, `idle`,
 `done` and `all_idle`. A session endpoint always clamps reads to its own
 persistent session ID and rejects a conflicting selector. Policy writes require
@@ -3253,6 +3261,13 @@ customized, reordered and scoped rules are preserved. Version 1 had no
 provenance marker, so an explicit identical root rule is indistinguishable from
 that default. Explicitly enable any suppressed kind with `policy_set`, using the
 kind names above.
+
+An older daemon can't read a retained channel record with intent `note`. If you
+go back to a version without `supports_channel_notes`, its daemon still starts,
+but it reports notification storage as unavailable: history, policy, desktop
+alerts and push all stop on that host. Expired records don't clear this, because
+the old daemon reads them before pruning. The stored data stays in place; return
+to a version with `supports_channel_notes` to restore notifications.
 
 ```sh
 bkpr request --socket "$XDG_RUNTIME_DIR/bkpr/d" \

@@ -1472,24 +1472,19 @@ impl Store {
                     .context("channel reply target unavailable")
             })
             .transpose()?;
-        let (policy, attention) = match authority.actor.kind {
+        let policy = match authority.actor.kind {
             ParticipantKind::System => bail!("backend events are not channel posts"),
-            ParticipantKind::User => (channel.settings.user_wake, false),
-            ParticipantKind::Agent => (
-                channel.settings.agent_wake,
-                match post.intent {
-                    PostIntent::Note => channel.settings.attention_notes,
-                    PostIntent::Question => channel.settings.attention_questions,
-                    PostIntent::Report => channel.settings.attention_reports,
-                },
-            ),
+            ParticipantKind::User => channel.settings.user_wake,
+            ParticipantKind::Agent => channel.settings.agent_wake,
         };
-        let reply_author = reply_author.filter(|author| {
-            *author != authority.actor.id
-                && !authority
-                    .roster()
-                    .any(|actor| actor.kind == ParticipantKind::User && actor.id == *author)
+        let replies_to_user = reply_author.as_ref().is_some_and(|author| {
+            authority
+                .roster()
+                .any(|actor| actor.kind == ParticipantKind::User && actor.id == *author)
         });
+        let reply_author =
+            reply_author.filter(|author| *author != authority.actor.id && !replies_to_user);
+        let mut addressed_user = channel.role_thread || replies_to_user;
         let may_wake = policy != WakePolicy::None
             && (policy != WakePolicy::AddressedOnly || !post.mentions.is_empty());
         let needs_mention_roster = !channel.direct
@@ -1576,6 +1571,7 @@ impl Store {
                 "channel mention no longer names a current member; refresh the roster"
             })?;
             addressed_agent |= target.kind == ParticipantKind::Agent;
+            addressed_user |= target.kind == ParticipantKind::User;
             for (span, snapshot) in post.mention_spans.iter().zip(&mut span_targets) {
                 if span.participant_id == *mention {
                     *snapshot = Some(target);
@@ -1585,6 +1581,12 @@ impl Store {
                 mention.clone_from(&target.id);
             }
         }
+        let attention = authority.actor.kind == ParticipantKind::Agent
+            && match post.intent {
+                PostIntent::Note => channel.settings.attention_notes || addressed_user,
+                PostIntent::Question => channel.settings.attention_questions,
+                PostIntent::Report => channel.settings.attention_reports,
+            };
         let mention_spans = post
             .mention_spans
             .into_iter()
@@ -2148,6 +2150,7 @@ impl Store {
     }
 
     /// Post to an exact launch, resolving the same-workspace target only on a receipt miss.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn post_direct(
         &mut self,
         post: ChannelPost,
@@ -2155,6 +2158,7 @@ impl Store {
         launch_id: &str,
         workspace: &str,
         routes: ChannelRoutes<'_>,
+        attention_origin: Option<&str>,
         resolve_target: impl FnOnce() -> Result<WorkspaceParticipant>,
     ) -> Result<(ChannelResponse, bool)> {
         let selector = ChannelId(format!("\u{1}{launch_id}"));
@@ -2199,7 +2203,7 @@ impl Store {
             |_, _| Ok(false),
             &|_, _| unreachable!("direct channels do not use coordinator routing"),
             routes,
-            None,
+            attention_origin,
             (&id, &fingerprint, None),
             None,
             Some((target, is_new)),
@@ -3545,7 +3549,7 @@ impl AttentionStore {
         let sql = if ordered {
             format!(
                 "SELECT w.channel_id,c.workspace_id,w.message_id,p.sequence,w.attention_posted_ms,
-                        json_extract(p.summary,'$.intent'),w.attention_origin,{columns},
+                        json_quote(json_extract(p.summary,'$.intent')),w.attention_origin,{columns},
                         json_extract(p.summary,'$.author.display_name'),p.body
                  FROM notification_work w
                  JOIN posts p ON p.id=w.message_id JOIN channels c ON c.id=w.channel_id
@@ -3555,7 +3559,8 @@ impl AttentionStore {
         } else {
             format!(
                 "SELECT w.channel_id,c.workspace_id,w.message_id,p.sequence,
-                        json_extract(p.summary,'$.posted_at_ms'),json_extract(p.summary,'$.intent'),NULL,
+                        json_extract(p.summary,'$.posted_at_ms'),
+                        json_quote(json_extract(p.summary,'$.intent')),NULL,
                         {columns},json_extract(p.summary,'$.author.display_name'),p.body
                  FROM notification_work w
                  JOIN posts p ON p.id=w.message_id JOIN channels c ON c.id=w.channel_id
@@ -3571,10 +3576,10 @@ impl AttentionStore {
                     message_id: MessageId(row.get(2)?),
                     sequence: row.get(3)?,
                     posted_at_ms: row.get(4)?,
-                    intent: match row.get_ref(5)?.as_str()? {
-                        "question" => ChannelAttentionKind::Question,
-                        "report" => ChannelAttentionKind::Report,
-                        _ => return Err(rusqlite::Error::InvalidQuery),
+                    intent: match json(row, 5)? {
+                        PostIntent::Note => ChannelAttentionKind::Note,
+                        PostIntent::Question => ChannelAttentionKind::Question,
+                        PostIntent::Report => ChannelAttentionKind::Report,
                     },
                     origin: if row.get_ref(6)? == rusqlite::types::ValueRef::Null {
                         None

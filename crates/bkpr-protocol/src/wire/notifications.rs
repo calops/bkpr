@@ -191,6 +191,7 @@ fn write_query(
         value.limit,
         value.include_channel_attention,
         value.include_session_aggregates,
+        value.supports_channel_notes,
     ))
 }
 
@@ -206,6 +207,7 @@ fn read_query(
         limit: value.limit()?,
         include_channel_attention: value.include_channel_attention()?,
         include_session_aggregates: value.include_session_aggregates()?,
+        supports_channel_notes: value.supports_channel_notes()?,
     })
 }
 

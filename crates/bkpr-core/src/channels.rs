@@ -646,22 +646,41 @@ impl ChannelEngine {
                 },
             )?;
             if changed {
-                self.invalidate();
-            }
-            if changed
-                && matches!(
-                    &response,
-                    ChannelResponse::Posted {
-                        attention: true,
-                        ..
-                    }
-                )
-                && let Some(wake) = self.attention_wake.get()
-            {
-                wake.signal(&self.root);
+                self.publish_change(&response);
             }
             Ok((response, changed))
         })
+    }
+
+    /// Post directly to an exact launch, publishing a new post like an ordinary one.
+    pub(crate) fn post_direct(
+        &self,
+        cancelled: &impl Fn() -> bool,
+        workspace_open: &impl Fn(&str) -> bool,
+        post: impl FnOnce(&mut store::Store, Option<&str>) -> Result<(ChannelResponse, bool)>,
+    ) -> Result<ChannelResponse> {
+        self.with_delivery_store(cancelled, workspace_open, |store| {
+            let (response, changed) = post(store, self.attention_origin.as_deref())?;
+            if changed {
+                self.publish_change(&response);
+            }
+            Ok(response)
+        })
+    }
+
+    /// Announce a committed change, waking the host worker if it requests user attention.
+    fn publish_change(&self, response: &ChannelResponse) {
+        self.invalidate();
+        if matches!(
+            response,
+            ChannelResponse::Posted {
+                attention: true,
+                ..
+            }
+        ) && let Some(wake) = self.attention_wake.get()
+        {
+            wake.signal(&self.root);
+        }
     }
 
     /// Commit backend events and their wakes off every registry lock. Success means the

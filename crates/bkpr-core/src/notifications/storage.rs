@@ -4,9 +4,9 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
-    ChannelNotificationSource, Notification, NotificationCursor, NotificationHealth,
-    NotificationKind, NotificationPage, NotificationPolicy, NotificationQuery, NotificationScope,
-    NotificationSource, PaneNotificationSource, SessionNotificationSource,
+    ChannelAttentionKind, ChannelNotificationSource, Notification, NotificationCursor,
+    NotificationHealth, NotificationKind, NotificationPage, NotificationPolicy, NotificationQuery,
+    NotificationScope, NotificationSource, PaneNotificationSource, SessionNotificationSource,
 };
 use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, Transaction, params};
@@ -1025,7 +1025,15 @@ impl Store {
             })?;
             for row in rows {
                 let (entry_sequence, record) = row?;
-                let notification: Notification = serde_json::from_str(&record)?;
+                let mut notification: Notification = serde_json::from_str(&record)?;
+                let mut record_bytes = record.len();
+                if let NotificationSource::Channel(source) = &mut notification.source
+                    && source.intent == ChannelAttentionKind::Note
+                    && !query.supports_channel_notes
+                {
+                    source.intent = ChannelAttentionKind::Report;
+                    record_bytes += "report".len() - "note".len();
+                }
                 let source_included = match &notification.source {
                     NotificationSource::Pane(_) => true,
                     NotificationSource::Channel(_) => query.include_channel_attention,
@@ -1036,7 +1044,7 @@ impl Store {
                     && (query.kinds.is_empty() || query.kinds.contains(&notification.kind));
                 if matches
                     && (notifications.len() >= usize::from(query.limit)
-                        || bytes + record.len() > PAGE_BYTES)
+                        || bytes + record_bytes > PAGE_BYTES)
                 {
                     has_more = after.is_some();
                     break;
@@ -1045,7 +1053,7 @@ impl Store {
                     sequence = entry_sequence;
                 }
                 if matches {
-                    bytes += record.len();
+                    bytes += record_bytes;
                     notifications.push(notification);
                 }
             }
