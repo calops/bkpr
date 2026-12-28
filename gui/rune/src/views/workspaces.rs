@@ -1,13 +1,14 @@
 //! The session's workspaces: workspace cards and pane rows.
 
-use super::{Insets, catalog_status, floating, pinned_back, scene, usage};
+use super::{Insets, catalog_status, floating, offline_status, pinned_back, scene, usage};
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
 use crate::icons;
 use crate::model::{Creation, Visit};
 use crate::theme::{self, Palette};
 use crate::ui::{
-    action_surface, body, card_reveal, divider, glass_button, mono, page_header, panel, pill, sans,
+    action_surface, announced, body, card_reveal, divider, glass_button, mono, page_header, panel,
+    pill, sans,
 };
 use bkpr_foreground_transport::{PaneEntry, WorkspaceEntry};
 use rune::{Color, El, Icon, col, icon, row, text};
@@ -27,9 +28,16 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
         || visit.session.name.clone(),
         |catalog| catalog.session.name.clone(),
     );
+    let offline = s.model.remote_offline(&visit.remote);
+    let ready = s.model.visit_ready();
     let mut children = vec![page_header(&title, true, Some(host), p)];
     if visit.catalog.is_none() {
-        children.push(body("Loading workspaces…", 15.0, p.secondary).key("workspaces-message"));
+        let message = if offline {
+            "Workspaces haven't been loaded for this session."
+        } else {
+            "Loading workspaces…"
+        };
+        children.push(body(message, 15.0, p.secondary).key("workspaces-message"));
     }
     if let Some(catalog) = &visit.catalog {
         children.extend(usage::grid(s, &visit.usage, p, insets));
@@ -40,8 +48,21 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
         }
         let creating = visit.creation == Creation::Creating;
         for workspace in &catalog.workspaces {
-            children.push(workspace_card(visit, workspace, creating, insets, p));
+            children.push(workspace_card(visit, workspace, ready, creating, insets, p));
         }
+        children.extend(usage::notice(&visit.usage, p));
+    }
+    let notice = if offline {
+        visit.status.as_deref()
+    } else if visit.refreshing && visit.catalog.is_some() {
+        None
+    } else {
+        s.model.overview_status(visit)
+    };
+    if let Some(notice) = notice {
+        children.push(announced(
+            body(notice, 13.0, p.secondary).key("workspaces-notice"),
+        ));
     }
     let mut page = col()
         .w_full()
@@ -73,19 +94,30 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
                 s.act(|model| model.open_new_workspace());
             },
         )
+        .focusable(ready)
+        .disabled(!ready)
+        .opacity(if ready { 1.0 } else { 0.6 })
     });
     let status = match &visit.creation {
         Creation::Creating => Some("Creating…"),
         Creation::Failed(error) => Some(error.as_str()),
         // The New workspace page shows the cause too.
         Creation::Unknown(error) => error.lines().next(),
-        Creation::Idle => s.model.overview_status(visit),
+        Creation::Idle => None,
     };
-    page = page.child(floating(
-        create,
-        status.map(|status| catalog_status(status, p)),
-        insets,
-    ));
+    let status = status.map(|message| catalog_status(message, p));
+    let status = if offline {
+        Some(
+            col()
+                .max_w_full()
+                .gap(6.0)
+                .children(status)
+                .child(offline_status("Offline", p)),
+        )
+    } else {
+        status
+    };
+    page = page.child(floating(create, status, insets));
     page
 }
 
@@ -126,6 +158,7 @@ fn status_tint(status: &str, p: &Palette) -> Color {
 fn workspace_card(
     visit: &Visit,
     workspace: &WorkspaceEntry,
+    ready: bool,
     creating: bool,
     insets: Insets,
     p: &Palette,
@@ -166,7 +199,7 @@ fn workspace_card(
                 Some(&icons::COMMENT),
                 "Open chat",
                 true,
-                true,
+                ready,
                 p,
                 move |s: &mut AppState| s.act(|model| model.open_chat(&chat_id)),
             )
@@ -229,7 +262,7 @@ fn workspace_card(
     let mut reveal = col().w_full().child(divider(p).key("divider"));
     {
         for pane in &workspace.panes {
-            reveal = reveal.child(pane_row(pane, insets.compact, p));
+            reveal = reveal.child(pane_row(pane, insets.compact, ready, p));
         }
         if workspace.panes.is_empty() {
             reveal = reveal.child(
@@ -258,7 +291,7 @@ fn workspace_card(
                         Some(&icons::TERMINAL),
                         "New shell",
                         false,
-                        !creating,
+                        ready && !creating,
                         p,
                         move |s: &mut AppState| s.act(|model| model.new_shell(&shell_id)),
                     )
@@ -270,7 +303,7 @@ fn workspace_card(
     card
 }
 
-fn pane_row(pane: &PaneEntry, compact: bool, p: &Palette) -> El {
+fn pane_row(pane: &PaneEntry, compact: bool, ready: bool, p: &Palette) -> El {
     let tint = pane.repository.as_ref().map_or(p.secondary, |repository| {
         project_tint(&repository.common_dir, p)
     });
@@ -376,7 +409,7 @@ fn pane_row(pane: &PaneEntry, compact: bool, p: &Palette) -> El {
         content,
         &format!("pane-{}", pane.pane_id),
         &label,
-        true,
+        ready,
         p,
         move |s: &mut AppState| s.act(|model| model.open_pane(&pane_id)),
     )

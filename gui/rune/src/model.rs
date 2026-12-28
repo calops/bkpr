@@ -1068,22 +1068,6 @@ impl Usage {
         self.open = shown.and_then(|shown| self.position(&shown));
         self.projection = Some(projection);
     }
-
-    /// The notice above the tiles.
-    pub fn notice(&self) -> String {
-        match (&self.projection, &self.error) {
-            (Some(_), Some(error)) => format!("Cached observations · {error}"),
-            (None, Some(error)) => error.clone(),
-            (Some(projection), None) if self.current => if projection.accounts.is_empty() {
-                "No usage reported by native harnesses"
-            } else {
-                ""
-            }
-            .into(),
-            (Some(_), None) => "Cached observations · refreshing".into(),
-            (None, None) => "Reading usage observations…".into(),
-        }
-    }
 }
 
 fn same_runtime(a: &SessionInfo, b: &SessionInfo) -> bool {
@@ -6851,21 +6835,20 @@ mod tests {
             let shown = usage.projection.as_ref().expect("projection");
             let messages = shown.requirements.iter().map(|row| row.message.clone());
             let messages: Vec<String> = messages.collect();
-            (shown.accounts.len(), messages, usage.notice())
+            (shown.accounts.len(), messages, usage.current)
         };
         let mut model = workspaces();
         model.receive_usage(crate::fixtures::usage(crate::chat::now_ms()));
         assert_eq!(usage(&model).0, 1);
         model.receive_usage(UsageView::default());
-        let none = "No usage reported by native harnesses".to_owned();
-        assert_eq!(usage(&model), (0, Vec::new(), none.clone()));
+        assert_eq!(usage(&model), (0, Vec::new(), true));
 
         model.receive_usage(outdated("2.0.0"));
         let (accounts, messages, _) = usage(&model);
         assert_eq!((accounts, messages.len()), (0, 1));
         assert!(messages[0].contains("2.0.0"));
         model.receive_usage(UsageView::default());
-        assert_eq!(usage(&model), (0, Vec::new(), none));
+        assert_eq!(usage(&model), (0, Vec::new(), true));
 
         model.receive_usage(outdated("2.0.0"));
         let watch = model.visit().unwrap().usage.generation;
@@ -6874,9 +6857,9 @@ mod tests {
             generation: watch,
             result: Ok(outdated("3.0.0")),
         });
-        let (_, messages, _) = usage(&model);
+        let (_, messages, current) = usage(&model);
         assert!(messages[0].contains("2.0.0"));
-        assert!(!model.visit().unwrap().usage.current);
+        assert!(!current);
     }
 
     /// Two saved remotes that are connected, each with its session "s1" attached, and their IDs.

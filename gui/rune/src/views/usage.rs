@@ -153,24 +153,15 @@ fn ink(window: &UsageWindowRow, quiet: bool, p: &Palette) -> Color {
     }
 }
 
-/// The usage tiles with their notice and version requirements, or nothing to show.
-pub fn grid(s: &AppState, usage: &Usage, p: &Palette, insets: Insets) -> Option<El> {
-    let cached = !usage.current;
-    let notice = usage.notice();
-    let mut block = col().key("usage").w_full().gap(GAP);
-    if !notice.is_empty() {
-        block = block.child(body(notice.clone(), 13.0, p.secondary).key("usage-notice"));
-    }
-    let Some(projection) = &usage.projection else {
-        return (!notice.is_empty()).then_some(block);
-    };
-    if notice.is_empty() && projection.accounts.is_empty() && projection.requirements.is_empty() {
+/// The retained usage tiles and version requirements, or nothing to show.
+pub(super) fn grid(s: &AppState, usage: &Usage, p: &Palette, insets: Insets) -> Option<El> {
+    let projection = usage.projection.as_ref()?;
+    if projection.accounts.is_empty() && projection.requirements.is_empty() {
         return None;
     }
-    if projection.accounts.is_empty() {
-        // Keep the gap before the empty grid.
-        block = block.pb(GAP);
-    } else {
+    let cached = !usage.current;
+    let mut block = col().key("usage").w_full().gap(GAP);
+    if !projection.accounts.is_empty() {
         let tiles = Tiles::new(insets.column);
         let rows = projection.accounts.chunks(tiles.columns).enumerate();
         block = block.child(
@@ -198,6 +189,19 @@ pub fn grid(s: &AppState, usage: &Usage, p: &Palette, insets: Insets) -> Option<
                 .map(|(index, row)| requirement(index, row, cached, p)),
         ),
     )
+}
+
+/// Usage errors and empty results belong below the cards; a new watch doesn't move the cards.
+pub(super) fn notice(usage: &Usage, p: &Palette) -> Option<El> {
+    let message = match (&usage.projection, &usage.error) {
+        (Some(_), Some(error)) => format!("Cached observations · {error}"),
+        (None, Some(error)) => error.clone(),
+        (Some(projection), None) if projection.accounts.is_empty() => {
+            "No usage reported by native harnesses".into()
+        }
+        _ => return None,
+    };
+    Some(body(message, 13.0, p.secondary).key("usage-notice"))
 }
 
 fn tile(
