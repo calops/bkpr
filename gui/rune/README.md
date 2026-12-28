@@ -130,19 +130,24 @@ To change the modifications, edit the patches, update `rune-sdk/RUNE-MODIFICATIO
 
 Keep the last signed APK and its private preview keystore outside the checkout. The green bee alone doesn't identify the app: local builds of `dev.bkpr` have one too. Use `dev.bkpr.rune.experiment` and **never the official signing key**.
 
-For a new preview, increase the experiment version code in `variant.sh` on the branch that will ship it. Check the last distributed preview, not just `main`: all previews of this package share one sequence. Rebuilds of the same preview keep its code.
+The experiment version code in `variant.sh` must be higher than the last distributed preview's, even if it came from another branch. All green previews of this package share one sequence.
 
-From the repo root in the [Rune shell](#running-it), with `PREVIOUS`, `KEYSTORE` and `ALIAS` set to the last preview APK, its keystore path and key alias:
+From the repository root, set `PREVIOUS`, `KEYSTORE` and `ALIAS` to the last signed preview APK, its keystore path and key alias. Build both libraries in release mode. Only the two preparation steps need the network.
 
 ```sh
-gui/rune/prepare.sh                       # only step that needs the network
-gui/rune/build-apk.sh arm64-v8a release experiment local
-gui/rune/sign-preview.sh experiment "$PREVIOUS" \
+host=experiments/psychoscript-widget/android
+nix develop --impure .#mobile-widget-host -c bash "$host/prepare.sh"
+nix develop --impure .#mobile-rune -c gui/rune/prepare.sh
+nix develop --impure --offline .#mobile-widget-host -c bash "$host/build.sh" arm64-v8a release
+nix develop --impure --offline .#mobile-rune -c gui/rune/build-apk.sh arm64-v8a release experiment local
+nix develop --impure --offline .#mobile-rune -c gui/rune/sign-preview.sh "$PREVIOUS" \
   target/gui-rune/android/bkpr-rune-local-arm64-v8a-release-unsigned.apk \
   "$KEYSTORE" "$ALIAS" bkpr-green-update.apk
 ```
 
-Enter the preview password when asked (the store and key must use the same password). The signer checks the previous signature, package, increasing version code and unsigned release build before asking. It refuses a different key or an existing output. It verifies the signature, alignment and unchanged APK entries before publishing the new file and its hash. Keep the Git revision and both APK hashes with the build.
+Sign in the same checkout with the same Cargo target directory. Before asking for the password, the signer checks the previous signature, package, increasing version code and unsigned APK. It compares both packaged libraries with the ARM64 release outputs. Disabling Android debugging alone doesn't make a debug build fast.
+
+Use the same password for the store and key. The signer refuses another key or an existing output. It verifies the new signature, alignment and unchanged APK entries before writing the update and its hash. Keep the Git revision and both APK hashes with the build.
 
 Install the result **as an update**, not after uninstalling. A new debug key won't work. If the original key is missing, recover it from a private backup; uninstalling deletes the phone's SSH key and saved hosts.
 

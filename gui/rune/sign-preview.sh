@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Sign a local ARM64 update to an existing green preview, inside .#mobile-rune.
-# Usage: gui/rune/sign-preview.sh VARIANT PREVIOUS.apk UNSIGNED.apk KEYSTORE ALIAS OUT.apk
+# Usage: gui/rune/sign-preview.sh PREVIOUS.apk UNSIGNED.apk KEYSTORE ALIAS OUT.apk
 set -euo pipefail
-(( $# == 6 )) || { sed -n 's/^# Usage: /Usage: /p' "$0" >&2; exit 2; }
-variant=$1 previous=$2 unsigned=$3 keystore=$4 alias=$5 out=$6 origin=local
+(( $# == 5 )) || { sed -n 's/^# Usage: /Usage: /p' "$0" >&2; exit 2; }
+previous=$1 unsigned=$2 keystore=$3 alias=$4 out=$5 variant=experiment origin=local
 host_dir=$(cd -- "$(dirname -- "$0")" && pwd -P)
 android_dir=$host_dir/../android
 source "$host_dir/variant.sh"
@@ -30,6 +30,18 @@ old_code=$(sed -nE "s/^package: .* versionCode='([0-9]+)'.*/\1/p" <<< "$badging"
 [[ $old_package == "$package" ]] || fail "previous app is not $package"
 [[ $old_code =~ ^[0-9]+$ ]] && (( version_code > 10#$old_code )) || fail "version code must increase from $old_code"
 "$host_dir/smoke/verify-apk.sh" "$work/unsigned.apk" arm64-v8a release "$variant" local
+
+# Android's debuggable flag says nothing about Rust optimizations.
+target=$(cd -- "$host_dir" && cd -- "${CARGO_TARGET_DIR:-$repo_dir/target/gui-rune}" && pwd -P)
+ndk_bin=$(echo "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+"$ndk_bin/llvm-strip" --strip-debug -o "$work/libbkpr_mobile_rune.so" \
+    "$target/aarch64-linux-android/release/libbkpr_mobile_rune.so"
+cp -RPT -- "$repo_dir/target/widget-host-android/arm64-v8a-release" "$work/widgets"
+bash "$repo_dir/experiments/psychoscript-widget/android/check.sh" arm64-v8a release "$work/widgets"
+for library in "$work/libbkpr_mobile_rune.so" "$work/widgets/libbkpr_widget_host.so"; do
+    unzip -p "$work/unsigned.apk" "lib/arm64-v8a/${library##*/}" | cmp -s "$library" - \
+        || fail "${library##*/} differs from the ARM64 release build"
+done
 
 IFS= read -rs -p 'Preview keystore password: ' password || fail 'expected a password on stdin'
 if [[ -t 0 ]]; then echo >&2; fi
