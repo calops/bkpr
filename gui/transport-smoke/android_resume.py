@@ -23,8 +23,8 @@ from android_checks import check_result, run
 from android_fixes import DRAFTS, LINE, draft_panes, open_drafts, tap_row
 from android_keyboard import mask_dots
 from android_prompts import SMALL_SCREEN, DeviceKey, display, onboard, set_screen
-from push import (background, boot_device, editor, foreground_control, install, labelled, sign_in_with_password,
-                  tap_foreground, tap_shown)
+from push import (app_nodes, background, boot_device, editor, foreground_control, install, labelled, middle,
+                  node_labelled, sign_in_with_password, tap_foreground, tap_shown)
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
 
@@ -57,6 +57,15 @@ def catches_up(lab, host, proof):
     proof["catches_up"] = True
 
 
+def enabled_drafts_pane(nodes):
+    """The actionable pane row in the expanded Drafts list, not its title on the pane page."""
+    if not node_labelled(nodes, f"Collapse {DRAFTS}"):
+        return None
+    actionable = (node for node in nodes
+                  if node["enabled"] == "true" and node["clickable"] == "true" and node["bounds"] != "[0,0][0,0]")
+    return node_labelled(actionable, PANE)
+
+
 def early_tap(lab, out, sshd, proof):
     """A pane tapped while its remote reconnects leaves the list and that connection alone."""
     open_drafts(lab)
@@ -80,16 +89,11 @@ def early_tap(lab, out, sshd, proof):
         os.kill(sshd.pid, signal.SIGCONT)
     wait_for(lambda: accepted(out) > logins, "the remote did not come back by itself", 60)
 
-    def opened():
-        if editor(lab, LINE):
-            return True
-        # Until the sessions are read, a tap still does nothing.
-        if labelled(lab, PANE):
-            tap_row(lab, PANE, moves)
-            time.sleep(2)
-        return False
-
-    wait_for(opened, "the pane did not open once its remote was back", 60)
+    row = wait_for(lambda: enabled_drafts_pane(app_nodes(lab)),
+                   "the Drafts pane row did not become available after reconnecting", 60)
+    moves.append({"row": PANE, "tapped": row["bounds"]})
+    lab.tap({"label": PANE, "tap": middle(row)})
+    wait_for(lambda: editor(lab, LINE), "the pane did not open once its remote was back", 60)
     lab.save("opened-after-reconnect", lab.screenshot()[0])
     proof["early_tap"] = {"logins": [logins, accepted(out)]}
 
