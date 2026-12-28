@@ -1169,6 +1169,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
         Command::ListManagedHarnesses {
             generation,
             session,
+            cancel,
             ..
         } => {
             tokio::task::spawn_local(async move {
@@ -1177,9 +1178,12 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     pin,
                     identity,
                 } = &*endpoint;
-                let result = list_managed_harnesses(config, pin, identity, &session, DEADLINE)
-                    .await
-                    .map_err(|error| format!("{error:#}"));
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = list_managed_harnesses(config, pin, identity, &session, DEADLINE) =>
+                        result.map_err(|error| fault(&error)),
+                };
                 sink(Event::ManagedHarnesses { generation, result });
             });
         }
@@ -2048,7 +2052,7 @@ fn not_connected(command: Command, sink: &Sink) {
         }),
         Command::ListManagedHarnesses { generation, .. } => sink(Event::ManagedHarnesses {
             generation,
-            result: Err(fault.message),
+            result: Err(fault),
         }),
         Command::Create { generation, .. } | Command::CreateAgent { generation, .. } => {
             sink(Event::Created {

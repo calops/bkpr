@@ -92,6 +92,9 @@ pub struct PaneCatalog {
     /// Full native identity, including the runtime instance. Retain this with a
     /// selected pane ID when calling [`watch_existing_with_input`](super::watch_existing_with_input).
     pub session: SessionInfo,
+    /// Registry publication order within this exact runtime, for comparing concurrent reads and receipts.
+    #[serde(skip_serializing)]
+    pub revision: u64,
     /// Workspaces in registry order, including ones with no running panes.
     pub workspaces: Vec<WorkspaceEntry>,
 }
@@ -201,7 +204,7 @@ pub async fn list_existing_panes(
             session_instance_id: instance,
         }),
     )?;
-    let (session, workspaces) = timeout(
+    let (session, registry) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
             let payload = client
@@ -215,7 +218,8 @@ pub async fn list_existing_panes(
     .context("foreground SSH pane catalog deadline expired")??;
     Ok(PaneCatalog {
         session,
-        workspaces,
+        revision: registry.revision,
+        workspaces: registry.workspaces,
     })
 }
 
@@ -451,7 +455,7 @@ enum CreationProgress {
 }
 
 struct CreatedPane {
-    workspaces: Vec<WorkspaceEntry>,
+    registry: ProjectedRegistry,
     pane_id: String,
 }
 
@@ -475,7 +479,7 @@ fn finish_creation(
                     ManagedLaunchRejection::HarnessUnavailable =>
                         "This harness is no longer available on the host",
                     ManagedLaunchRejection::WorkspaceChanged =>
-                        "The workspace changed. Reopen it to start an agent",
+                        "The workspace is busy, changed or no longer available. Check it before trying again.",
                     ManagedLaunchRejection::NotStarted => "The host could not start this agent",
                 });
             }
@@ -502,7 +506,8 @@ async fn settle_creation(
         CreationProgress::Verified(created) => CreationOutcome::Accepted {
             catalog: PaneCatalog {
                 session: session.clone(),
-                workspaces: created.workspaces,
+                revision: created.registry.revision,
+                workspaces: created.registry.workspaces,
             },
             pane_id: created.pane_id,
         },
@@ -527,10 +532,10 @@ fn creation_receipt(value: Value, workspace: Option<&str>) -> Result<CreatedPane
     }
     let receipt: Receipt =
         serde_json::from_value(value).context("decoding the native creation receipt")?;
-    let workspaces = project_registry(receipt.registry)?;
+    let registry = project_registry(receipt.registry)?;
     ensure!(
         workspace.is_none_or(|id| id == receipt.workspace_id.as_str())
-            && workspaces.iter().any(|entry| {
+            && registry.workspaces.iter().any(|entry| {
                 entry.workspace_id == receipt.workspace_id
                     && entry.panes.iter().any(|entry| {
                         entry.window_id == receipt.window_id && entry.pane_id == receipt.pane_id
@@ -539,7 +544,7 @@ fn creation_receipt(value: Value, workspace: Option<&str>) -> Result<CreatedPane
         "Creation receipt did not confirm the requested pane owner"
     );
     Ok(CreatedPane {
-        workspaces,
+        registry,
         pane_id: receipt.pane_id,
     })
 }
@@ -721,6 +726,7 @@ struct RegistryReply {
 
 #[derive(Deserialize)]
 struct RegistryMetadata {
+    revision: u64,
     workspaces: Vec<WorkspaceMetadata>,
     panes: Vec<PaneMetadata>,
 }
@@ -775,15 +781,24 @@ struct RepositoryMetadata {
     branch: Option<String>,
 }
 
-fn project_panes(value: Value) -> Result<Vec<WorkspaceEntry>> {
+struct ProjectedRegistry {
+    revision: u64,
+    workspaces: Vec<WorkspaceEntry>,
+}
+
+fn project_panes(value: Value) -> Result<ProjectedRegistry> {
     let reply: RegistryReply =
         serde_json::from_value(value).context("decoding native pane catalog registry")?;
     project_registry(reply.registry)
 }
 
 fn project_registry(
-    RegistryMetadata { workspaces, panes }: RegistryMetadata,
-) -> Result<Vec<WorkspaceEntry>> {
+    RegistryMetadata {
+        revision,
+        workspaces,
+        panes,
+    }: RegistryMetadata,
+) -> Result<ProjectedRegistry> {
     let mut workspace_ids = HashSet::with_capacity(workspaces.len());
     for workspace in &workspaces {
         validate_identity(&workspace.id, "workspace ID")?;
@@ -844,7 +859,10 @@ fn project_registry(
             _ => bail!("running pane has incomplete registry ownership"),
         }
     }
-    Ok(result)
+    Ok(ProjectedRegistry {
+        revision,
+        workspaces: result,
+    })
 }
 
 #[cfg(test)]
@@ -1182,6 +1200,7 @@ mod tests {
             };
             assert_eq!(pane_id, "running");
             assert_eq!(catalog.session, session);
+            assert_eq!(catalog.revision, 7);
             assert_eq!(catalog.workspaces[1].panes[0].pane_id, "running");
         }
     }
@@ -1244,8 +1263,10 @@ mod tests {
 
     #[test]
     fn pane_catalog_uses_stable_ownership_and_only_running_owned_panes() {
+        let projected = project_panes(registry()).unwrap();
+        assert_eq!(projected.revision, 7);
         assert_eq!(
-            serde_json::to_value(project_panes(registry()).unwrap()).unwrap(),
+            serde_json::to_value(projected.workspaces).unwrap(),
             json!([{"workspace_id":"workspace-a","workspace_name":"Same name","panes":[]},
                 {"workspace_id":"workspace-b","workspace_name":"Same name",
                  "panes":[{"window_id":"window-b","window_name":"Terminal","pane_id":"running","title":"Tab",

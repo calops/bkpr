@@ -210,7 +210,7 @@ fn new_agent(s: &AppState, picker: &AgentPicker, surface: &str, p: &Palette) -> 
     let status = match &picker.choices {
         AgentChoices::Loading(_) => Some(("Checking the host for managed harnesses…", p.secondary)),
         AgentChoices::Ready(kinds) if kinds.is_empty() => Some((
-            "No managed harnesses are available on this host.",
+            "No managed harnesses are available to this client.",
             p.secondary,
         )),
         AgentChoices::Ready(kinds) => {
@@ -239,6 +239,7 @@ fn new_agent(s: &AppState, picker: &AgentPicker, surface: &str, p: &Palette) -> 
             None
         }
         AgentChoices::Starting => Some(("Starting agent…", p.secondary)),
+        AgentChoices::Confirmed(_) => Some(("Agent started.", p.secondary)),
         AgentChoices::Failed(error) => Some((error.as_str(), p.error)),
     };
     if let Some((message, color)) = status {

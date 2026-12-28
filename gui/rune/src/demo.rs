@@ -83,7 +83,7 @@ pub fn answer(command: Command) -> Vec<Event> {
         }],
         Command::ListManagedHarnesses { generation, .. } => vec![Event::ManagedHarnesses {
             generation,
-            result: Err("The offline demo cannot check a host for managed harnesses.".into()),
+            result: Err(Fault::other("The offline demo cannot check a host for managed harnesses.")),
         }],
         Command::CreateAgent { generation, .. } => vec![Event::Created {
             generation,

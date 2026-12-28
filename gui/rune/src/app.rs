@@ -9,7 +9,7 @@ use crate::chat::{Chat, editor_selection, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
 use crate::model::{
-    Command, Downloads, Event, Modal, Model, Occurrence, Page, SubmitFate, UsageRef,
+    Command, Downloads, Event, Fault, Modal, Model, Occurrence, Page, SubmitFate, UsageRef,
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
@@ -256,7 +256,7 @@ impl AppState {
                     if let Some(generation) = catalog {
                         self.apply(Event::ManagedHarnesses {
                             generation,
-                            result: Err(STOPPED.into()),
+                            result: Err(Fault::other(STOPPED)),
                         });
                     } else if let Some(generation) = launch {
                         self.apply(Event::Created {
@@ -299,6 +299,9 @@ impl AppState {
     /// Apply a backend result and send any follow-up it requires.
     pub fn handle(&mut self, event: Event) {
         self.apply(event);
+        if !self.gesture.owed() {
+            self.model.open_confirmed_agent();
+        }
         self.flush();
     }
 

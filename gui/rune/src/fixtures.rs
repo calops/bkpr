@@ -172,6 +172,7 @@ pub fn catalog() -> PaneCatalog {
         repository: None,
     };
     PaneCatalog {
+        revision: 1,
         session: SessionInfo {
             name: "rune-mobile".into(),
             session_id: sessions()[0].session_id.clone(),

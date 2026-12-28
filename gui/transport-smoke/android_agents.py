@@ -60,7 +60,7 @@ def check_picker(lab, host, older_host, proof):
     lab.key("BACK")
     other.unlink()
     tap_shown(lab, NEW_AGENT)
-    shown(lab, "No managed harnesses are available")
+    shown(lab, "No managed harnesses are available to this client")
     require(not choices(lab) and [p["id"] for p in panes(host)] == [host.pane],
             "A running agent leaked into discovery or a missing choice launched a substitute")
     lab.save("empty-picker", lab.screenshot()[0])

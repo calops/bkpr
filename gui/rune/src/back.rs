@@ -131,7 +131,7 @@ impl BackGesture {
     }
 
     /// Whether the end of a gesture is still to come.
-    fn owed(&self) -> bool {
+    pub(crate) fn owed(&self) -> bool {
         matches!(self.phase, Phase::Held { .. } | Phase::Lost)
     }
 
@@ -517,6 +517,9 @@ impl AppState {
                     },
                     _ => Phase::Idle,
                 };
+                if self.model.open_confirmed_agent() {
+                    self.flush();
+                }
                 true
             }
             BackGestureEvent::Committed => {
@@ -554,12 +557,15 @@ fn on_back_gesture(state: &mut AppState, event: BackGestureEvent, tx: &mut Tx) -
     let closing = matches!(event, BackGestureEvent::Committed)
         .then(|| state.back_target().filter(|target| target.dismissible))
         .flatten();
+    let page = state.model.page;
     let used = state.back_gesture(event);
     let moves = match event {
         BackGestureEvent::Committed => closing
             .as_ref()
             .is_some_and(|target| !state.presents(target)),
-        BackGestureEvent::Cancelled => matches!(state.gesture.phase, Phase::Returning { .. }),
+        BackGestureEvent::Cancelled => {
+            page != state.model.page || matches!(state.gesture.phase, Phase::Returning { .. })
+        }
         _ => false,
     };
     if moves && closing.is_some_and(|target| target.layer == BackLayer::Alert) {

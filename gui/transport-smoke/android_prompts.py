@@ -421,11 +421,17 @@ def open_manage_sessions(lab):
     wait_for(opened, "Manage sessions did not open", 60)
 
 
-def onboard(lab, host):
+def onboard(lab, host, *, slint=False):
     """Create the device key, save the fixture host and attach its session from Home."""
     lab.launch()
-    open_manage_sessions(lab)
-    tap_shown(lab, "Create device key")
+    if slint:
+        # The upgrade starts on the old app. Don't require Rune's accessibility tree there.
+        lab.tap(foreground_control(lab, MANAGE, edge="bottom", save="before-manage"), hold_ms=120)
+        foreground_control(lab, DEVICE_KEY, text_only=True, save="manage-ready")
+        tap_foreground(lab, "Create device key", below=(DEVICE_KEY, 500), save="before-create-key")
+    else:
+        open_manage_sessions(lab)
+        tap_shown(lab, "Create device key")
     public = wait_for(lab.device_key, "real Android public device key")
     config, pin = host.prepare_ssh(public)
     host.remote = config, pin
@@ -433,6 +439,13 @@ def onboard(lab, host):
     lab.command("forward owned SSH endpoint", *lab.adb, "reverse", f"tcp:{SSH_PORT}", f"tcp:{SSH_PORT}")
     config["address"] = f"localhost:{SSH_PORT}"
     lab.add_host(config, pin, label="consent-host")
+    if slint:
+        tap_foreground(lab, "Off")
+        foreground_control(lab, SESSION, save="connected-session")
+        tap_foreground(lab, SESSION)
+        lab.key("BACK")
+        foreground_control(lab, MANAGE, edge="bottom", save="home-after-back")
+        return sshd
     close_keyboard(lab)
     identity = f"{config['username']}@{config['address']}"
     tap_shown(lab, f"Connect to {identity}")
@@ -667,7 +680,7 @@ def exercise(args, root, owned, proof):
         first = args.upgrade_from or args.apk
         install(lab, first, PACKAGE)
         proof["apk_sha256"] = digest(first)
-        onboard(lab, host)
+        onboard(lab, host, slint=bool(args.upgrade_from))
         if args.upgrade_from:
             foreground_control(lab, SESSION, save="before-upgrade-home")
             choose_appearance(lab)
