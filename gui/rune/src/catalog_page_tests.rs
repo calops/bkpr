@@ -13,6 +13,21 @@ fn bounds<const N: usize>(stepper: &Stepper, keys: [&str; N]) -> [[f32; 4]; N] {
     keys.map(|key| keyed(&shown, key).rect)
 }
 
+fn center_y([_, y, _, h]: [f32; 4]) -> f32 {
+    y + h / 2.0
+}
+
+fn block_center(a: [f32; 4], b: [f32; 4]) -> f32 {
+    (a[1].min(b[1]) + (a[1] + a[3]).max(b[1] + b[3])) / 2.0
+}
+
+fn aligned(a: f32, b: f32, surface: &str) {
+    assert!(
+        (a - b).abs() <= 1.0,
+        "{surface}: center {a} differs from {b}"
+    );
+}
+
 fn capture(stepper: &mut Stepper, name: &str) {
     if let Some(directory) = std::env::var_os("BKPR_RUNE_CATALOG_PROOF") {
         let directory = PathBuf::from(directory);
@@ -206,6 +221,87 @@ fn workspaces_keep_quota_and_expanded_rows_through_refresh_and_back() {
 }
 
 #[test]
+fn the_server_glyph_stays_with_the_session_name() {
+    for name in ["home", "manage", "workspaces", "chat", "pane"] {
+        for (size, scale, format) in [(PHONE, 1.0, "portrait"), ((300.0, 620.0), 2.0, "narrow")] {
+            let mut stepper = scene(name, size, true, glass(true));
+            stepper.runtime_mut().set_system_text_scale(scale);
+            let model = &stepper.state().model;
+            let session = match name {
+                "chat" => model.chat.as_ref().unwrap().place.session_name.clone(),
+                "pane" => model.pane.as_ref().unwrap().session_name.clone(),
+                _ => fixtures::sessions().remove(0).name,
+            };
+            for offline in [false, true] {
+                if offline {
+                    stepper.update(|s: &mut AppState, _: &mut Tx| {
+                        s.backend = Backend::Recorded(Vec::new());
+                        s.act(|m| m.set_foreground(false));
+                        s.act(|m| m.set_foreground(true));
+                    });
+                }
+                stepper.step_frames(5).expect("identity layout");
+                let shown = elements(&stepper);
+                let keys = |key| {
+                    shown
+                        .iter()
+                        .filter(move |item| !item.exiting && item.key.as_deref() == Some(key))
+                };
+                let (group, label) = keys("server-identity")
+                    .find_map(|group| {
+                        shown
+                            .iter()
+                            .find(|label| {
+                                label.path.starts_with(&group.path)
+                                    && label.text.as_deref() == Some(session.as_str())
+                            })
+                            .map(|label| (group, label))
+                    })
+                    .unwrap_or_else(|| panic!("{name} has no server identity for {session}"));
+                let glyph = keys("server-icon")
+                    .find(|glyph| glyph.path.starts_with(&group.path))
+                    .expect("server glyph beside the session name");
+                assert!(glyph.rect[0] + glyph.rect[2] <= label.rect[0], "{name}");
+                assert!(glyph.visible[2] > 0.0 && label.visible[2] > 0.0, "{name}");
+                aligned(center_y(glyph.rect), center_y(label.rect), name);
+                if name == "chat" {
+                    let workspace = &stepper
+                        .state()
+                        .model
+                        .chat
+                        .as_ref()
+                        .unwrap()
+                        .place
+                        .workspace_name;
+                    let crumb = keyed(&shown, "breadcrumb");
+                    let workspace = shown
+                        .iter()
+                        .find(|item| {
+                            item.path.starts_with(&crumb.path)
+                                && item.text.as_deref() == Some(workspace.as_str())
+                        })
+                        .expect("workspace in breadcrumb");
+                    assert!(!workspace.path.starts_with(&group.path));
+                    assert!(workspace.rect[0] >= label.rect[0] + label.rect[2]);
+                    let face_y = center_y(crumb.rect);
+                    let back_y = center_y(keyed(&shown, "back").rect);
+                    let session_y = center_y(label.rect);
+                    let workspace_y = center_y(workspace.rect);
+                    aligned(face_y, back_y, "Chat glass and Back");
+                    aligned(session_y, face_y, "Chat session");
+                    aligned(workspace_y, face_y, "Chat workspace");
+                    let status = if offline { "offline" } else { "online" };
+                    eprintln!(
+                        "chat/{format}/{status}: pill={face_y}, back={back_y}, session={session_y}, workspace={workspace_y}"
+                    );
+                    capture(&mut stepper, &format!("chat-{status}-{format}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn offline_status_floats_over_scrolling_rows_and_away_from_actions() {
     for (name, control, route) in [
         ("home", "settings", Page::Home),
@@ -237,8 +333,21 @@ fn offline_status_floats_over_scrolling_rows_and_away_from_actions() {
                 });
             }
             stepper.step_frames(5).expect("catalog and text scale");
-            let fixed = ["breadcrumb", "title", control, name];
+            let fixed = ["breadcrumb", control, name];
             let connected = bounds(&stepper, fixed);
+            let pill_y = center_y(connected[0]);
+            let button_y = center_y(connected[1]);
+            aligned(pill_y, button_y, name);
+            let title = bounds(&stepper, ["title"])[0];
+            let centered_title = if route == Page::Workspaces {
+                block_center(title, bounds(&stepper, ["identity-context"])[0])
+            } else {
+                center_y(title)
+            };
+            aligned(centered_title, pill_y, name);
+            eprintln!(
+                "{name}/{format}/online: pill={pill_y}, button={button_y}, content={centered_title}"
+            );
             capture(&mut stepper, &format!("{name}-online-{format}"));
             if route == Page::Workspaces {
                 stepper.runtime_mut().wheel(180.0, 320.0, -180.0);
@@ -263,10 +372,28 @@ fn offline_status_floats_over_scrolling_rows_and_away_from_actions() {
             let [x, y, w, h] = status.rect;
             let pill = keyed(&shown, "breadcrumb");
             let [left, top, width, height] = pill.rect;
-            let [_, title_top, _, title_height] = keyed(&shown, "title").rect;
+            let offline_title = keyed(&shown, "title");
+            assert!(!offline_title.text_cut, "{name} at {format}");
             assert_eq!(status.text.as_deref(), Some("Offline"));
             assert!(!status.text_cut && status.visible[2] == w && status.visible[3] == h);
-            assert!(y >= title_top + title_height - 0.1);
+            let centered_title = if route == Page::Workspaces {
+                assert_eq!(offline_title.rect, title);
+                let context = keyed(&shown, "identity-context").rect;
+                aligned(center_y(status.rect), center_y(context), "Workspace status");
+                block_center(offline_title.rect, context)
+            } else {
+                let title_y = center_y(offline_title.rect);
+                if (title_y - center_y(status.rect)).abs() <= 1.0 {
+                    aligned(title_y, pill_y, name);
+                } else {
+                    assert!(y >= offline_title.rect[1] + offline_title.rect[3] - 0.1);
+                }
+                block_center(offline_title.rect, status.rect)
+            };
+            aligned(centered_title, pill_y, name);
+            eprintln!(
+                "{name}/{format}/offline: pill={pill_y}, button={button_y}, content={centered_title}"
+            );
             assert!(x >= left && x + w <= left + width && y >= top && y + h <= top + height);
             assert!(keyed(&shown, name).rect[1] < top);
             assert!(status.path.starts_with(&pill.path));
@@ -387,9 +514,16 @@ fn cold_workspace_read_shows_loading_not_cached_actions() {
         keyed(&shown, "workspaces-message").text.as_deref(),
         Some("Loading workspaces…")
     );
+    let header = ["breadcrumb", "title", "back", "catalog-host"];
+    let loading = bounds(&stepper, header);
+    assert_eq!(
+        keyed(&shown, "catalog-host").text.as_deref(),
+        Some("demo.invalid")
+    );
     assert!(!painted(&stepper, "new-workspace"));
     capture(&mut stepper, "workspaces-cold");
     release(&mut stepper, held);
+    assert_eq!(bounds(&stepper, header), loading);
     assert!(painted(&stepper, "new-workspace"));
     assert!(painted(&stepper, "expand-workspace-rune"));
     assert!(!painted(&stepper, "workspaces-message"));

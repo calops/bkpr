@@ -2,10 +2,9 @@
 
 use super::pane::breadcrumb;
 use crate::fonts::block_line;
-use crate::icons;
 use crate::theme::{self, Palette};
-use crate::ui::{Blur, GlassLayer, announced, glass, mono, sans};
-use rune::{El, col, icon, row, text};
+use crate::ui::{Blur, GlassLayer, announced, glass, mono, sans, server_name};
+use rune::{El, col, row, text};
 
 /// The connection or creation status of a catalog, not a navigation action.
 pub(super) enum CatalogStatus<'a> {
@@ -13,6 +12,19 @@ pub(super) enum CatalogStatus<'a> {
     Offline(&'a str),
     /// A brief status of a creation requested from the current visit.
     Creation(&'a str),
+}
+
+/// The identity shown by a catalog, with a connection glyph only for a named session.
+pub(super) enum CatalogIdentity<'a> {
+    /// An aggregate page with no single session.
+    Title(&'a str),
+    /// A named session on its own host.
+    Session {
+        /// The session's name.
+        name: &'a str,
+        /// The host name, when known.
+        host: Option<String>,
+    },
 }
 
 /// A non-interactive glass identity with a hit barrier above the scrolling content.
@@ -24,18 +36,16 @@ pub(super) struct IdentityPill {
 
 impl IdentityPill {
     /// Chat's real session and workspace breadcrumb.
-    pub(super) fn workspace(session: &str, workspace: &str, p: &Palette) -> Self {
+    pub(super) fn workspace(session: &str, workspace: &str, offline: bool, p: &Palette) -> Self {
         Self {
             height: theme::BACK_SIZE,
-            content: breadcrumb(session, workspace, None, p),
+            content: breadcrumb(session, workspace, None, offline, p),
         }
     }
 
-    /// The catalog's title and, for one session, its actual host. The status has its own line
-    /// beside the host, so the connection can change without moving the title or the list.
+    /// A catalog title with status beside it, or a session with its host and status below.
     pub(super) fn catalog(
-        name: &str,
-        host: Option<String>,
+        identity: CatalogIdentity<'_>,
         status: Option<CatalogStatus<'_>>,
         scale: f32,
         p: &Palette,
@@ -45,23 +55,18 @@ impl IdentityPill {
         let status_font = sans(12.0 * scale, 600.0);
         let context_height = block_line(&status_font).max(15.0);
         let height = theme::BACK_SIZE.max(block_line(&name_font) + context_height + 3.0);
-        let (glyph, color) = if offline {
-            (&icons::OFFLINE, p.error)
-        } else {
-            (&icons::SERVER, p.muted)
+        let title = |name: &str| {
+            text(name.to_owned())
+                .key("title")
+                .font(name_font)
+                .color(p.ink)
+                .min_w(0.0)
+                .truncate()
         };
-        let heading = row()
-            .center_y()
-            .gap(6.0)
-            .child(icon(glyph, 14.0).color(color).a11y_hidden())
-            .child(
-                text(name.to_owned())
-                    .key("title")
-                    .font(name_font)
-                    .color(p.ink)
-                    .min_w(0.0)
-                    .truncate(),
-            );
+        let (heading, host) = match identity {
+            CatalogIdentity::Title(name) => (title(name), None),
+            CatalogIdentity::Session { name, host } => (server_name(title(name), offline, p), host),
+        };
         let host = host.map(|host| {
             text(host)
                 .key("catalog-host")
@@ -87,17 +92,27 @@ impl IdentityPill {
                     .truncate(),
             )
         });
-        Self {
-            height,
-            content: col().grow(1.0).min_w(0.0).child(heading).child(
+        let content = if let Some(host) = host {
+            col().child(heading).child(
                 row()
                     .key("identity-context")
                     .h(context_height)
                     .center_y()
                     .gap(8.0)
-                    .children(host)
+                    .child(host)
                     .children(status),
-            ),
+            )
+        } else {
+            row()
+                .center_y()
+                .flex_wrap()
+                .gap(3.0)
+                .child(heading)
+                .children(status)
+        };
+        Self {
+            height,
+            content: content.grow(1.0).min_w(0.0),
         }
     }
 

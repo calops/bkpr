@@ -21,5 +21,6 @@ rune-LICENSE https://raw.githubusercontent.com/anomalyco/rune/5de132dcdcbfde5220
 rune-THIRD_PARTY_NOTICES.md https://raw.githubusercontent.com/anomalyco/rune/5de132dcdcbfde5220b676dc88312c1f6c92bc75/THIRD_PARTY_NOTICES.md
 russh-LICENSE.txt https://raw.githubusercontent.com/warp-tech/russh/4977b1afba8802137ac93f3e2c8bf916c35f437c/LICENSE.txt
 sec1_decode-MIT.txt Written for Bkpr: neither the crate nor its repository has a license file. Cargo.toml declares Apache-2.0 OR MIT; MIT is selected.
+tabler-icons-LICENSE https://raw.githubusercontent.com/tabler/tabler-icons/b40cd5acdbb2a2de801519244f4223441d65e099/LICENSE
 wezterm-LICENSE.md https://raw.githubusercontent.com/wez/wezterm/edeae72b5fc55c7fa4aa1d08bbefd08c5493f757/LICENSE.md
 yamux-LICENSE-MIT https://raw.githubusercontent.com/paritytech/yamux/cc3d0e89f615ef4f329f7a246c95a8ff1e8cc12d/LICENSE-MIT

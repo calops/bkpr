@@ -1,8 +1,8 @@
 //! Sessions home, Manage sessions, the SSH host profile editor and Settings.
 
 use super::{
-    Bars, CatalogControl, CatalogStatus, Insets, catalog_header, catalog_page, catalog_status,
-    pinned_back,
+    Bars, CatalogControl, CatalogIdentity, CatalogStatus, Insets, catalog_header, catalog_page,
+    catalog_status, pinned_back,
 };
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
@@ -12,7 +12,7 @@ use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
     form_field, form_heading, form_scroll, glass_button, host_label, mono, panel, pill, sans,
-    section_title, spinner, switch, toggle,
+    section_title, server_name, spinner, switch, toggle,
 };
 use bkpr_foreground_transport::SessionEntry;
 use rune::{El, col, row, text};
@@ -81,7 +81,7 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
     }
     let offline = remote_offline_caption(s);
     let header = catalog_header(
-        "Sessions",
+        CatalogIdentity::Title("Sessions"),
         CatalogControl::Settings(glass_button(
             "settings",
             &icons::SETTINGS,
@@ -90,7 +90,6 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
             p,
             |s: &mut AppState| s.act(|model| model.open_settings()),
         )),
-        None,
         offline.as_deref().map(CatalogStatus::Offline),
         s.type_scale.get(),
         insets,
@@ -152,12 +151,14 @@ fn session_card(remote: &Remote, session: &SessionEntry, offline: bool, p: &Pale
                         .min_w(0.0)
                         .gap(3.0)
                         .child(host_label(host.clone(), offline, p))
-                        .child(
+                        .child(server_name(
                             text(session.name.clone())
                                 .font(mono(20.0, 750.0))
                                 .color(p.ink)
                                 .truncate(),
-                        )
+                            offline,
+                            p,
+                        ))
                         .child(caps(status, p).font(mono(11.0, 700.0)).color(if offline {
                             p.error
                         } else {
@@ -266,9 +267,8 @@ pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
     children.push(key_panel(s, p));
     let offline = remote_offline_caption(s);
     let header = catalog_header(
-        "Manage sessions",
+        CatalogIdentity::Title("Manage sessions"),
         CatalogControl::back(s, p),
-        None,
         offline.as_deref().map(CatalogStatus::Offline),
         s.type_scale.get(),
         insets,
@@ -366,10 +366,21 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
     let key_ready = model.credential().is_some();
     let editable = !model.editor.saving;
     let connectable = remote.enabled || (editable && key_ready);
+    let address = host_label(remote.host.address(), offline, p);
     let mut header = col()
         .grow(1.0)
         .min_w(0.0)
-        .child(host_label(remote.host.address(), offline, p))
+        .child(
+            if remote
+                .sessions
+                .as_ref()
+                .is_some_and(|sessions| !sessions.is_empty())
+            {
+                address
+            } else {
+                server_name(address, offline, p)
+            },
+        )
         .child(
             text(remote.host.profile.username().to_owned())
                 .font(mono(12.0, 400.0))
@@ -556,12 +567,15 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text(session.name.clone())
-                                .font(sans(16.0, 650.0))
-                                .color(if running { p.ink } else { p.muted })
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
+                            server_name(
+                                text(session.name.clone())
+                                    .font(sans(16.0, 650.0))
+                                    .color(if running { p.ink } else { p.muted })
+                                    .truncate(),
+                                offline,
+                                p,
+                            )
+                            .grow(1.0),
                         )
                         .child(
                             text(if running { "Running" } else { "Stopped" })

@@ -122,7 +122,13 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
         },
         back_button(back_label, p, Blur::Plate, s.closes(back_layer)),
     );
-    IdentityPill::workspace(&chat.place.session_name, &chat.place.workspace_name, p).place(
+    IdentityPill::workspace(
+        &chat.place.session_name,
+        &chat.place.workspace_name,
+        s.model.remote_offline(&chat.place.remote),
+        p,
+    )
+    .place(
         &mut header,
         [inset + theme::BACK_SIZE + 8.0, inset, inset],
         |e| above_footer(e, first_row),

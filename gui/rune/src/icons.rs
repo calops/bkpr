@@ -1,8 +1,8 @@
 //! The mobile icon set, embedded from `gui/rune/icons` and the client assets.
 //!
 //! The Codicons glyphs are CC BY 4.0 (Microsoft VS Code Codicons; each SVG keeps its source and
-//! licence in `<metadata>`); the hive mark is Material Design Icons (Apache-2.0), as recorded with
-//! `crates/bkpr-client/assets`. All draw in their element's colour.
+//! licence in `<metadata>`). The session server pair is Tabler Icons (MIT); the hive mark is
+//! Material Design Icons (Apache-2.0). All draw in their element's colour.
 
 use bkpr_protocol::HarnessKind;
 use rune::{Color, El, Icon, icon};
@@ -35,6 +35,8 @@ icons! {
     RETRY => "../icons/retry.svg",
     SERVER => "../icons/server.svg",
     SETTINGS => "../icons/settings.svg",
+    TABLER_SERVER => "../icons/tabler-server.svg",
+    TABLER_SERVER_OFF => "../icons/tabler-server-off.svg",
     TERMINAL => "../icons/terminal.svg",
     TRASH => "../icons/trash.svg",
     WARNING => "../icons/warning.svg",
