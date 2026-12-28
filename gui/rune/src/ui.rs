@@ -625,35 +625,26 @@ pub fn host_label(address: impl Into<String>, p: &Palette) -> El {
         .child(caps(address, p).color(p.secondary).min_w(0.0))
 }
 
-/// A page title with an optional host caption. With `back`, it leaves room
-/// for the pinned back button.
-pub fn page_header(title: &str, back: bool, host: Option<String>, p: &Palette) -> El {
-    let mut header = row()
+/// A page title after the room left for a pinned back button.
+pub fn page_header(title: &str, p: &Palette) -> El {
+    row()
         .key("page-header")
         .w_full()
-        .h(if back { 44.0 } else { 53.0 })
+        .h(theme::BACK_SIZE)
         .gap(10.0)
-        .center_y();
-    if back {
-        header = header.child(rune::el().w(theme::BACK_SIZE));
-    }
-    header = header.child(
-        text(title.to_owned())
-            .key("title")
-            .font(if back {
-                sans(24.0, 650.0).tracking(-0.5)
-            } else {
-                sans(32.0, 650.0).tracking(-0.5)
-            })
-            .color(p.ink)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
-    if let Some(host) = host {
-        header = header.child(host_label(host, p).max_w_frac(0.5));
-    }
-    header
+        .center_y()
+        .child(rune::el().w(theme::BACK_SIZE))
+        .child(page_title(title, true, p).grow(1.0))
+}
+
+/// The single-line title type for a root or a nested page.
+pub(crate) fn page_title(title: &str, nested: bool, p: &Palette) -> El {
+    text(title.to_owned())
+        .key("title")
+        .font(sans(if nested { 24.0 } else { 32.0 }, 650.0).tracking(-0.5))
+        .color(p.ink)
+        .truncate()
+        .min_w(0.0)
 }
 
 /// The title of a form page, `gap` points after the room it leaves for the pinned back button.
