@@ -42,6 +42,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[path = "catalog_page_tests.rs"]
+mod catalog_page_tests;
 #[path = "chat_page_tests.rs"]
 mod chat_page_tests;
 #[path = "composer_tests.rs"]
@@ -648,6 +650,12 @@ fn navigation_grows_a_page_in_and_recedes_it_on_back() {
     );
     assert!(manage.rect[0] > 0.0, "entering page sits to the side");
     assert_eq!(manage.fill.a, 1.0, "a moving page is opaque");
+    let row = format!("attach-{}", crate::fixtures::sessions()[0].session_id);
+    assert_eq!(
+        keyed(&mid, &row).opacity,
+        manage.opacity,
+        "retained rows appear with the page, not after it"
+    );
     let home = mid
         .iter()
         .find(|element| element.key.as_deref() == Some("page-Home"))
@@ -4413,8 +4421,7 @@ fn the_device_papers_the_bars_a_page_scrolls_under() {
     }
 }
 
-/// Over a dimmed page the device's paper looks like that page, and over the image viewer there is
-/// none.
+/// Paper over a scrolling edge matches the dimmed page, and over the image viewer there is none.
 #[test]
 fn the_device_papers_the_bars_as_a_dialog_dims_them() {
     for (name, on) in [("verify", true), ("verify", false), ("consent", true)] {

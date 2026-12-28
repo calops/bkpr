@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod chat;
+mod identity;
 pub mod modals;
 pub mod pane;
 pub mod scenes;
@@ -9,10 +10,12 @@ pub mod settings;
 pub mod usage;
 pub mod workspaces;
 
+use self::identity::{CatalogStatus, IdentityPill};
 use crate::app::{AppState, ScrollPlace};
+use crate::back::BackLayer;
 use crate::motion;
 use crate::theme::{self, Palette};
-use crate::ui::{Blur, announced, back_button, glass_capsule, page_scroll, sans};
+use crate::ui::{Blur, GlassLayer, announced, back_button, glass_capsule, page_scroll, sans};
 use rune::{El, col, row, text};
 
 /// Heights of the system bars that what a page scrolls passes under, in points.
@@ -106,29 +109,19 @@ pub fn framed(page: El, insets: Insets) -> El {
     )
 }
 
-/// A scrolling page column with the shared gutter and room below for a floating pill. It opens
-/// where `place` was last scrolled to.
+/// A scrolling page column at `place`'s saved offset, with padding above and below its rows.
 pub(crate) fn scene(
     key: &'static str,
     place: ScrollPlace,
     insets: Insets,
-    back: bool,
-    floating: bool,
+    [top, bottom]: [f32; 2],
     children: Vec<El>,
     p: &Palette,
 ) -> El {
     let column = col()
         .padding(insets.gutter)
-        .pt(if back {
-            theme::BACK_INSET
-        } else {
-            insets.gutter
-        })
-        .pb(if floating {
-            theme::GLASS_HEIGHT + 30.0
-        } else {
-            insets.gutter
-        })
+        .pt(top)
+        .pb(bottom)
         .gap(13.0)
         .children(children);
     let follow = move |viewport: El| {
@@ -136,7 +129,7 @@ pub(crate) fn scene(
             s.scrolled(place, key, at, tx);
         })
     };
-    page_scroll(key, COLUMN, column, insets.bars, p, follow)
+    page_scroll(key, COLUMN, column, insets.bars, p, follow).mount_whole()
 }
 
 /// The page's back button, drawn over its content at the start of a centred column at most
@@ -160,25 +153,128 @@ pub fn pinned_back(
         )
 }
 
-/// The page's floating glass action with an optional status capsule beside it.
-pub fn floating(button: Option<El>, status: Option<El>, insets: Insets) -> El {
-    col()
-        .items_center()
-        .key("floating")
-        .pin(Some(0.0), None, Some(0.0), Some(16.0))
-        .child(
-            row()
-                .w_full()
-                .max_w(COLUMN)
-                .px(insets.gutter)
-                .gap(12.0)
-                .items_end()
-                .child(row().grow(1.0).min_w(0.0).children(status))
-                .children(button),
-        )
+/// The single control beside a catalog heading.
+pub(super) enum CatalogControl {
+    /// Back to Sessions, at the start of a nested heading.
+    Back(El),
+    /// Settings, at the end of the Sessions heading.
+    Settings(El),
 }
 
-/// A floating status sentence on glass.
+impl CatalogControl {
+    /// A Back action that only closes the page it was drawn for.
+    pub(super) fn back(s: &AppState, p: &Palette) -> Self {
+        Self::Back(back_button(
+            "Back to sessions",
+            p,
+            Blur::Plate,
+            s.closes(BackLayer::Page),
+        ))
+    }
+}
+
+/// A floating catalog heading and the space it leaves above the first row at rest.
+pub(super) struct CatalogHeader {
+    chrome: El,
+    list_top: f32,
+}
+
+/// The glass catalog identity and its adjacent navigation control.
+fn catalog_header(
+    title: &str,
+    control: CatalogControl,
+    host: Option<String>,
+    status: Option<CatalogStatus<'_>>,
+    scale: f32,
+    insets: Insets,
+    p: &Palette,
+) -> CatalogHeader {
+    let identity = IdentityPill::catalog(title, host, status, scale, p);
+    let nested = matches!(control, CatalogControl::Back(_));
+    let control_height = if nested {
+        theme::BACK_SIZE
+    } else {
+        theme::GLASS_HEIGHT
+    };
+    let height = identity.height.max(control_height);
+    let top = theme::BACK_INSET;
+    let edge = (insets.width - COLUMN).max(0.0) / 2.0 + top;
+    let control_top = top + (height - control_height) / 2.0;
+    let identity_top = top + (height - identity.height) / 2.0;
+    let offset = edge + control_height + 8.0;
+    let mut glass = GlassLayer::new(p);
+    match control {
+        CatalogControl::Back(button) => {
+            glass.surface(
+                "back",
+                control_height / 2.0,
+                |e| {
+                    e.size(control_height, control_height).pin(
+                        Some(edge),
+                        Some(control_top),
+                        None,
+                        None,
+                    )
+                },
+                button,
+            );
+            identity.place(&mut glass, [offset, identity_top, edge], |e| e, p);
+        }
+        CatalogControl::Settings(button) => {
+            identity.place(&mut glass, [edge, identity_top, offset], |e| e, p);
+            glass.plain(button.pin(None, Some(control_top), Some(edge), None));
+        }
+    }
+    CatalogHeader {
+        chrome: col()
+            .key("page-header")
+            .pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(top + height)
+            .mount_whole()
+            .children(glass.into_children()),
+        list_top: top + height + 12.0,
+    }
+}
+
+/// A catalog that scrolls under its glass heading and reserves the footer for actions.
+pub(super) fn catalog_page(
+    key: &'static str,
+    place: ScrollPlace,
+    insets: Insets,
+    header: CatalogHeader,
+    children: Vec<El>,
+    action: Option<El>,
+    p: &Palette,
+) -> El {
+    col()
+        .w_full()
+        .h_full()
+        .child(scene(
+            key,
+            place,
+            insets,
+            [header.list_top, theme::GLASS_HEIGHT + 30.0],
+            children,
+            p,
+        ))
+        .child(header.chrome)
+        .children(action.map(|action| {
+            col()
+                .items_center()
+                .key("floating")
+                .pin(Some(0.0), None, Some(0.0), Some(16.0))
+                .child(
+                    row()
+                        .w_full()
+                        .max_w(COLUMN)
+                        .px(insets.gutter)
+                        .justify_end()
+                        .child(action),
+                )
+        }))
+}
+
+/// A status sentence on glass.
 pub fn catalog_status(message: impl Into<String>, p: &Palette) -> El {
     announced(
         glass_capsule(p)

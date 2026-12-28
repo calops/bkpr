@@ -8,7 +8,7 @@ use crate::back::BackLayer;
 use crate::icons;
 use crate::model::{Downloads, Page};
 use crate::notifications::Revoking;
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 use crate::ui::{
     SliderEdit, advanced_disclosure, announced, body, card_reveal, form_field, host_label,
     icon_pill, page_header, panel, picture_pill, pill, sans, section_title, slider, spinner,
@@ -20,7 +20,7 @@ use rune::{El, TextEdit, col, row, text};
 /// The Settings page.
 pub fn settings(s: &AppState, p: &Palette, insets: Insets) -> El {
     let mut children = vec![
-        page_header("Settings", true, None, p),
+        page_header("Settings", p),
         section_title("Appearance", p),
         appearance_panel(s, p),
     ];
@@ -39,8 +39,7 @@ pub fn settings(s: &AppState, p: &Palette, insets: Insets) -> El {
             "settings",
             ScrollPlace::Page(Page::Settings),
             insets,
-            true,
-            false,
+            [theme::BACK_INSET, insets.gutter],
             children,
             p,
         ))
@@ -153,7 +152,7 @@ fn host_panel(s: &AppState, host: &PushHostRow, p: &Palette) -> El {
         .key(format!("push-{}", host.id))
         .padding(10.0)
         .gap(8.0)
-        .child(host_label(host.label.clone(), p));
+        .child(host_label(host.label.clone(), false, p));
     if !host.status.is_empty() {
         card = card.child(
             row()

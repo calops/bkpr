@@ -83,7 +83,7 @@ pub struct AppState {
     pub(crate) chat_end: f32,
     /// Top and bottom of the chat between its header and footer, in window points as presented.
     pub(crate) chat_band: Cell<[f32; 2]>,
-    /// The system's text size as presented, 1 by default. Only the card of a widget follows it.
+    /// The presented system text scale for catalog status and chat widgets.
     pub(crate) type_scale: Cell<f32>,
     /// Whether the chat's posts, as laid out, are taller than its transcript shows at once.
     pub chat_overflows: bool,
@@ -801,7 +801,7 @@ fn bar_papers(page: Page, p: &Palette) -> [Option<rune::Color>; 2] {
     }
 }
 
-/// Text sizes that a widget's card follows; Android offers up to 2.
+/// Supported scale for text that follows the system size.
 const TYPE_SCALES: (f32, f32) = (0.8, 2.0);
 
 /// The root view: the presented page, safe-area insets, modals and the toast.
