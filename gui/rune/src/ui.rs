@@ -615,14 +615,19 @@ pub fn card_reveal(key: &str, open: bool, content: El) -> El {
         .child(content)
 }
 
-/// The server glyph and host address caption.
-pub fn host_label(address: impl Into<String>, p: &Palette) -> El {
+/// The host address with the server or disconnected glyph.
+pub fn host_label(address: impl Into<String>, offline: bool, p: &Palette) -> El {
+    let (glyph, icon_ink, caption_ink) = if offline {
+        (&icons::OFFLINE, p.error, p.error)
+    } else {
+        (&icons::SERVER, p.muted, p.secondary)
+    };
     row()
         .gap(5.0)
         .center_y()
         .min_w(0.0)
-        .child(icon(&icons::SERVER, 14.0).color(p.muted))
-        .child(caps(address, p).color(p.secondary).min_w(0.0))
+        .child(icon(glyph, 14.0).color(icon_ink).a11y_hidden())
+        .child(caps(address, p).color(caption_ink).min_w(0.0))
 }
 
 /// A page title after the room left for a pinned back button.
@@ -634,17 +639,15 @@ pub fn page_header(title: &str, p: &Palette) -> El {
         .gap(10.0)
         .center_y()
         .child(rune::el().w(theme::BACK_SIZE))
-        .child(page_title(title, true, p).grow(1.0))
-}
-
-/// The single-line title type for a root or a nested page.
-pub(crate) fn page_title(title: &str, nested: bool, p: &Palette) -> El {
-    text(title.to_owned())
-        .key("title")
-        .font(sans(if nested { 24.0 } else { 32.0 }, 650.0).tracking(-0.5))
-        .color(p.ink)
-        .truncate()
-        .min_w(0.0)
+        .child(
+            text(title.to_owned())
+                .key("title")
+                .font(sans(24.0, 650.0).tracking(-0.5))
+                .color(p.ink)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
 }
 
 /// The title of a form page, `gap` points after the room it leaves for the pinned back button.

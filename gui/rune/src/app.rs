@@ -855,7 +855,7 @@ fn bar_papers(page: Page, p: &Palette) -> [Option<rune::Color>; 2] {
     let paper = Some(page_paper(page, p));
     match page {
         Page::Pane => [None, None],
-        Page::Home | Page::Manage | Page::Workspaces | Page::Profile => [None, paper],
+        Page::Profile => [None, paper],
         _ => [paper, paper],
     }
 }
@@ -979,7 +979,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         papers.map(|paper| paper.map(|paper| washed(paper, p.scrim())))
     };
     if let Some(page) = views::modals::new_workspace(s, &p, insets) {
-        papers = [Some(p.backdrop); 2];
         if let Some(held) = s.travel(BackLayer::NewWorkspace).held() {
             root = root.child(motion::shade(held));
         }

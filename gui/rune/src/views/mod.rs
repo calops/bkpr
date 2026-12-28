@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod chat;
+mod identity;
 pub mod modals;
 pub mod pane;
 pub mod scenes;
@@ -9,14 +10,12 @@ pub mod settings;
 pub mod usage;
 pub mod workspaces;
 
+use self::identity::{CatalogStatus, IdentityPill};
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
-use crate::fonts::block_line;
 use crate::motion;
 use crate::theme::{self, Palette};
-use crate::ui::{
-    Blur, announced, back_button, glass_capsule, host_label, page_scroll, page_title, sans,
-};
+use crate::ui::{Blur, GlassLayer, announced, back_button, glass_capsule, page_scroll, sans};
 use rune::{El, col, row, text};
 
 /// Heights of the system bars that what a page scrolls passes under, in points.
@@ -168,22 +167,20 @@ impl CatalogControl {
         Self::Back(back_button(
             "Back to sessions",
             p,
-            Blur::Own,
+            Blur::Plate,
             s.closes(BackLayer::Page),
         ))
     }
 }
 
-/// A status shown in the catalog heading without changing its layout.
-pub(super) enum CatalogStatus<'a> {
-    /// The retained catalog cannot reach its host or hosts.
-    Offline(&'a str),
-    /// A brief status of a creation requested from the current visit.
-    Creation(&'a str),
+/// A floating catalog heading and the space it leaves above the first row at rest.
+pub(super) struct CatalogHeader {
+    chrome: El,
+    list_top: f32,
 }
 
-/// The permanent area above the catalog viewport for the title, connection context and control.
-pub(super) fn catalog_header(
+/// The glass catalog identity and its adjacent navigation control.
+fn catalog_header(
     title: &str,
     control: CatalogControl,
     host: Option<String>,
@@ -191,101 +188,76 @@ pub(super) fn catalog_header(
     scale: f32,
     insets: Insets,
     p: &Palette,
-) -> El {
-    let (leading, trailing) = match control {
-        CatalogControl::Back(button) => (Some(button), None),
-        CatalogControl::Settings(button) => (None, Some(button)),
-    };
-    let nested = leading.is_some();
-    let font = sans(12.0 * scale, 600.0);
-    let status = status.map(|status| {
-        let (key, caption) = match status {
-            CatalogStatus::Offline(caption) => ("offline-status", caption),
-            CatalogStatus::Creation(caption) => ("creation-status", caption),
-        };
-        announced(
-            text(caption.to_owned())
-                .key(key)
-                .role("status")
-                .label(caption.to_owned())
-                .font(font)
-                .color(p.secondary)
-                .min_w(0.0)
-                .truncate(),
-        )
-    });
-    let meta = row()
-        .w_full()
-        .h(block_line(&font).max(16.0))
-        .gap(8.0)
-        .center_y();
-    let meta = if let Some(host) = host {
-        meta.child(host_label(host, p).key("catalog-host").max_w_frac(0.5))
-            .child(row().grow(1.0).min_w(0.0).children(status))
+) -> CatalogHeader {
+    let identity = IdentityPill::catalog(title, host, status, scale, p);
+    let nested = matches!(control, CatalogControl::Back(_));
+    let control_height = if nested {
+        theme::BACK_SIZE
     } else {
-        meta.children(status)
+        theme::GLASS_HEIGHT
     };
-    col()
-        .key("page-header")
-        .w_full()
-        .items_center()
-        .mount_whole()
-        .pt(if nested {
-            theme::BACK_INSET
-        } else {
-            insets.gutter
-        })
-        .shrink_by(0.0)
-        .child(
-            row()
-                .w_full()
-                .max_w(COLUMN)
-                .px(insets.gutter)
-                .min_h(theme::GLASS_HEIGHT)
-                .gap(10.0)
-                .center_y()
-                .children(leading)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(page_title(title, nested, p))
-                        .child(meta),
-                )
-                .children(trailing),
-        )
+    let height = identity.height.max(control_height);
+    let top = theme::BACK_INSET;
+    let edge = (insets.width - COLUMN).max(0.0) / 2.0 + top;
+    let control_top = top + (height - control_height) / 2.0;
+    let identity_top = top + (height - identity.height) / 2.0;
+    let offset = edge + control_height + 8.0;
+    let mut glass = GlassLayer::new(p);
+    match control {
+        CatalogControl::Back(button) => {
+            glass.surface(
+                "back",
+                control_height / 2.0,
+                |e| {
+                    e.size(control_height, control_height).pin(
+                        Some(edge),
+                        Some(control_top),
+                        None,
+                        None,
+                    )
+                },
+                button,
+            );
+            identity.place(&mut glass, [offset, identity_top, edge], |e| e, p);
+        }
+        CatalogControl::Settings(button) => {
+            identity.place(&mut glass, [edge, identity_top, offset], |e| e, p);
+            glass.plain(button.pin(None, Some(control_top), Some(edge), None));
+        }
+    }
+    CatalogHeader {
+        chrome: col()
+            .key("page-header")
+            .pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .h(top + height)
+            .mount_whole()
+            .children(glass.into_children()),
+        list_top: top + height + 12.0,
+    }
 }
 
-/// A catalog whose heading remains outside its scroll viewport and whose footer holds only actions.
+/// A catalog that scrolls under its glass heading and reserves the footer for actions.
 pub(super) fn catalog_page(
     key: &'static str,
     place: ScrollPlace,
     insets: Insets,
-    header: El,
+    header: CatalogHeader,
     children: Vec<El>,
     action: Option<El>,
     p: &Palette,
 ) -> El {
-    let list = Insets {
-        bars: Bars {
-            top: 0.0,
-            ..insets.bars
-        },
-        ..insets
-    };
     col()
         .w_full()
         .h_full()
-        .child(header)
         .child(scene(
             key,
             place,
-            list,
-            [8.0, theme::GLASS_HEIGHT + 30.0],
+            insets,
+            [header.list_top, theme::GLASS_HEIGHT + 30.0],
             children,
             p,
         ))
+        .child(header.chrome)
         .children(action.map(|action| {
             col()
                 .items_center()

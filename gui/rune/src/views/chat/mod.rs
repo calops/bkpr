@@ -6,7 +6,7 @@ pub(crate) mod table;
 pub mod viewer;
 pub mod widget;
 
-use super::pane::breadcrumb;
+use super::identity::IdentityPill;
 use super::{Bars, Insets};
 use crate::app::{AppState, page_paper};
 use crate::back::BackLayer;
@@ -122,28 +122,11 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
         },
         back_button(back_label, p, Blur::Plate, s.closes(back_layer)),
     );
-    header.surface(
-        "breadcrumb",
-        theme::BACK_SIZE / 2.0,
-        |e| {
-            let e = e.h(theme::BACK_SIZE).pin(
-                Some(inset + theme::BACK_SIZE + 8.0),
-                Some(inset),
-                Some(inset),
-                None,
-            );
-            above_footer(e, first_row)
-        },
-        glass(theme::BACK_SIZE, p, Blur::Plate)
-            .pl(13.0)
-            .pr(16.0)
-            .center_y()
-            .child(breadcrumb(
-                &chat.place.session_name,
-                &chat.place.workspace_name,
-                None,
-                p,
-            )),
+    IdentityPill::workspace(&chat.place.session_name, &chat.place.workspace_name, p).place(
+        &mut header,
+        [inset + theme::BACK_SIZE + 8.0, inset, inset],
+        |e| above_footer(e, first_row),
+        p,
     );
     let (plates, mut faces) = header.into_parts();
     // The open menu holds the back button, which closes it, so both stay live over the rest.
