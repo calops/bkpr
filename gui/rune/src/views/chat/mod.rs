@@ -78,6 +78,8 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
     let below_rail = rail_top + theme::BACK_SIZE + DROP_GAP;
     let (back_label, back_layer) = if s.channels_open {
         ("Close channels", BackLayer::ChannelMenu)
+    } else if s.model.back_page() == Some(Page::Home) {
+        ("Back to sessions", BackLayer::Page)
     } else {
         ("Back to workspaces", BackLayer::Page)
     };

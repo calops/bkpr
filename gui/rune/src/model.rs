@@ -74,6 +74,18 @@ pub enum Page {
     Chat,
 }
 
+impl Page {
+    /// Back destination unless the page was reached through a shortcut.
+    pub(crate) fn parent(self) -> Option<Self> {
+        match self {
+            Self::Home => None,
+            Self::Manage | Self::Settings | Self::Workspaces => Some(Self::Home),
+            Self::Profile => Some(Self::Manage),
+            Self::Pane | Self::Chat => Some(Self::Workspaces),
+        }
+    }
+}
+
 /// Why a remote operation failed, keeping the distinctions the flow acts on.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FaultKind {
@@ -804,8 +816,15 @@ pub enum Conn {
 /// What a Home card shows about its session's workspaces once they were read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Summary {
-    /// Workspace names with their pane counts.
-    Ready(Vec<(String, String, usize)>),
+    /// Verified runtime and its workspace summaries.
+    Ready {
+        /// Connection on which the catalog verified the runtime.
+        connection: u64,
+        /// Full session identity returned by the catalog read.
+        session: SessionInfo,
+        /// Workspace IDs, names and pane counts.
+        workspaces: Vec<(String, String, usize)>,
+    },
     /// Unavailable, with the helper's refusal if any.
     Unavailable(String),
 }
@@ -829,6 +848,8 @@ pub struct Remote {
     pub(crate) refreshing_sessions: bool,
     /// Home card summaries by session ID.
     pub summaries: BTreeMap<String, Summary>,
+    /// Generation of the discovery that admitted this endpoint, not a session list request.
+    connection: u64,
     /// Shown sessions whose summary is read again.
     stale: BTreeSet<String>,
     /// Connected with a visit-only password: no file attachments.
@@ -868,6 +889,7 @@ impl Remote {
             session_refresh_error: None,
             refreshing_sessions: false,
             summaries: BTreeMap::new(),
+            connection: 0,
             stale: BTreeSet::new(),
             password_visit: false,
             password_attempt: false,
@@ -884,6 +906,17 @@ impl Remote {
     /// Whether an authenticated endpoint is available for requests.
     pub fn connected(&self) -> bool {
         self.conn == Conn::Connected
+    }
+
+    /// Whether a Home summary can authorize opening Chat on this connection.
+    pub(crate) fn home_chat_ready(&self, listed: &SessionEntry, summary: &Summary) -> bool {
+        matches!(
+            summary,
+            Summary::Ready { connection, session, .. }
+                if *connection == self.connection
+                    && session.session_id == listed.session_id
+                    && listed.daemon_id.as_deref() == Some(session.daemon_id.as_str())
+        )
     }
 
     /// Replace the known session list with a verified successful result.
@@ -1579,6 +1612,7 @@ pub struct Model {
     pub pane: Option<PaneView>,
     /// The presented chat, kept after leaving it.
     pub chat: Option<Chat>,
+    chat_from_home: bool,
     /// Chats of other remotes, kept with their drafts.
     parked: BTreeMap<String, Chat>,
     /// Pending role approvals.
@@ -1652,6 +1686,7 @@ impl Model {
             visits: VecDeque::new(),
             pane: None,
             chat: None,
+            chat_from_home: false,
             parked: BTreeMap::new(),
             approvals: Vec::new(),
             deciding: None,
@@ -1842,6 +1877,15 @@ impl Model {
         }
     }
 
+    /// The page that Back reveals after closing any overlays.
+    pub(crate) fn back_page(&self) -> Option<Page> {
+        if self.page == Page::Chat && self.chat_from_home {
+            Some(Page::Home)
+        } else {
+            self.page.parent()
+        }
+    }
+
     /// Navigate one level up, stopping work that belongs to the page being left. Returns
     /// whether anything happened.
     pub fn back(&mut self) -> bool {
@@ -1854,14 +1898,14 @@ impl Model {
         if self.modal.take().is_some() {
             return true;
         }
-        if self.page == Page::Home {
+        let Some(parent) = self.back_page() else {
             return false;
-        }
+        };
         self.leave_page();
-        match self.page {
-            Page::Profile => self.page = Page::Manage,
-            Page::Pane | Page::Chat => self.show_overview(),
-            _ => self.arrive_home(),
+        match parent {
+            Page::Home => self.arrive_home(),
+            Page::Workspaces => self.show_overview(),
+            _ => self.page = parent,
         }
         true
     }
@@ -3089,6 +3133,53 @@ impl Model {
         self.send(Command::ConfigureDownloads { system });
     }
 
+    /// Open Chat from a displayed Home summary on a connected remote. A press for a
+    /// replaced runtime, detached session or removed workspace is ignored.
+    pub(crate) fn open_home_chat(
+        &mut self,
+        remote: &str,
+        session_id: &str,
+        instance: &str,
+        workspace: &str,
+    ) {
+        if self.page != Page::Home || !self.reaches(remote) {
+            return;
+        }
+        let Some(entry) = self.remote(remote).filter(|entry| entry.enabled) else {
+            return;
+        };
+        let Some(
+            summary @ Summary::Ready {
+                session,
+                workspaces,
+                ..
+            },
+        ) = entry.summaries.get(session_id)
+        else {
+            return;
+        };
+        let Some(listed) = entry.shown_sessions().find(|listed| {
+            listed.session_id == session_id && entry.home_chat_ready(listed, summary)
+        }) else {
+            return;
+        };
+        if session.session_instance_id != instance {
+            return;
+        }
+        let Some((_, name, _)) = workspaces.iter().find(|(id, _, _)| id == workspace) else {
+            return;
+        };
+        let place = Place {
+            remote: remote.to_owned(),
+            session: session.clone(),
+            session_name: listed.name.clone(),
+            workspace_id: workspace.to_owned(),
+            workspace_name: name.clone(),
+        };
+        self.cancel_tap();
+        self.present_chat(place, None, true);
+    }
+
     /// Open a workspace's chat once its remote is connected.
     pub fn open_chat(&mut self, workspace: &str) {
         self.open_chat_at(workspace, None);
@@ -3116,11 +3207,16 @@ impl Model {
             workspace_id: workspace.to_owned(),
             workspace_name: entry.workspace_name.clone(),
         };
-        let remote = place.remote.clone();
         if let Some(visit) = self.visit_mut() {
             visit.supersede_read(Some(SHOWING_CACHED));
             visit.retire_usage();
         }
+        self.send(Command::StopUsage);
+        self.present_chat(place, target, false);
+    }
+
+    fn present_chat(&mut self, place: Place, target: Option<ChatTarget>, from_home: bool) {
+        let remote = place.remote.clone();
         debug_assert!(
             (self.chat.as_ref()).is_none_or(|chat| chat.editor.is_none()),
             "chats open from Home and Workspaces, and the composer is lent only on Chat"
@@ -3131,11 +3227,8 @@ impl Model {
         let retained = self.chat.take().or_else(|| self.parked.remove(&remote));
         let mut chat = match retained {
             Some(mut chat)
-                if chat.place.workspace_id == workspace
-                    && chat.place.session.session_id == place.session.session_id
-                    && chat.place.session.daemon_id == place.session.daemon_id
-                    && chat.place.session.session_instance_id
-                        == place.session.session_instance_id =>
+                if chat.place.workspace_id == place.workspace_id
+                    && same_runtime(&chat.place.session, &place.session) =>
             {
                 chat.place = place;
                 chat
@@ -3150,7 +3243,7 @@ impl Model {
             .remote(&remote)
             .is_some_and(|entry| entry.password_visit);
         chat.occurrence = Occurrence::fresh();
-        self.send(Command::StopUsage);
+        self.chat_from_home = from_home;
         self.page = Page::Chat;
         let generation = self.next();
         let commands = match target {
@@ -3314,7 +3407,7 @@ impl Model {
 
     /// Continue the presented page on `remote`, which just connected after the app came back.
     fn return_to_page(&mut self, remote: &str) {
-        if !self.returning || self.visit().is_none_or(|visit| visit.remote != remote) {
+        if !self.returning || !self.presents(remote) {
             return;
         }
         self.returning = false;
@@ -3327,10 +3420,16 @@ impl Model {
     }
 
     fn reconcile_listed_visits(&mut self, remote: &str) {
-        let presented_session = self
-            .presents(remote)
-            .then(|| self.visit().map(|visit| visit.session.session_id.clone()))
-            .flatten();
+        let shortcut = self.chat.as_ref().filter(|chat| {
+            self.page == Page::Chat && self.chat_from_home && chat.place.remote == remote
+        });
+        let presented_session = if let Some(chat) = shortcut {
+            Some(chat.place.session.session_id.clone())
+        } else if self.presents(remote) {
+            self.visit().map(|visit| visit.session.session_id.clone())
+        } else {
+            None
+        };
         let sessions = self
             .remotes
             .iter()
@@ -3342,7 +3441,11 @@ impl Model {
                 .iter()
                 .find(|entry| entry.running && entry.session_id == id)
         };
-        let mut changed_runtime = false;
+        let mut changed_runtime = shortcut.is_some_and(|chat| {
+            selected(&chat.place.session.session_id).is_some_and(|session| {
+                session.daemon_id.as_deref() != Some(chat.place.session.daemon_id.as_str())
+            })
+        });
         self.visits.retain_mut(|visit| {
             if visit.remote != remote {
                 return true;
@@ -3351,7 +3454,8 @@ impl Model {
                 return false;
             };
             if session.daemon_id != visit.session.daemon_id {
-                changed_runtime |= presented_session.as_ref() == Some(&session.session_id);
+                changed_runtime |=
+                    shortcut.is_none() && presented_session.as_ref() == Some(&session.session_id);
                 *visit = Visit::new(remote, session.clone());
             } else if visit.session != *session {
                 visit.session = session.clone();
@@ -3362,6 +3466,8 @@ impl Model {
             if selected(&id).is_none() {
                 self.go_home();
                 self.session_refused(remote, &id, SESSION_GONE.into());
+            } else if changed_runtime && shortcut.is_some() {
+                self.go_home();
             } else if changed_runtime {
                 self.leave_page();
                 self.modal = None;
@@ -3539,6 +3645,7 @@ impl Model {
                     Discovery::Retrying(message) => entry.conn = Conn::Retrying(message),
                     Discovery::Connected(sessions) => {
                         entry.conn = Conn::Connected;
+                        entry.connection = generation;
                         entry.replace_sessions(sessions);
                         self.reconcile_chat_sessions(&remote);
                         self.reconcile_listed_visits(&remote);
@@ -3643,8 +3750,10 @@ impl Model {
                         entry.stale.remove(&session_id);
                         match result {
                             Ok(catalog) => {
-                                let summary = Summary::Ready(
-                                    catalog
+                                let summary = Summary::Ready {
+                                    connection: entry.connection,
+                                    session: catalog.session,
+                                    workspaces: catalog
                                         .workspaces
                                         .into_iter()
                                         .map(|workspace| {
@@ -3655,7 +3764,7 @@ impl Model {
                                             )
                                         })
                                         .collect(),
-                                );
+                                };
                                 entry.summaries.insert(session_id, summary);
                             }
                             Err(fault) if fault.kind == FaultKind::Refused => {
@@ -7254,6 +7363,105 @@ mod tests {
         )));
         model.open_pane("pane-shell");
         assert!(watches_pane(&mut model));
+    }
+
+    #[test]
+    fn home_chat_shortcut_uses_the_selected_session_runtime_and_resumes_it() {
+        let remote_id = crate::demo::HOST;
+        let mut model = crate::demo::model();
+        let first = crate::fixtures::catalog().session;
+        let second = SessionInfo {
+            name: "nested/dev".into(),
+            session_id: "nested".into(),
+            session_instance_id: "instance-2".into(),
+            ..first.clone()
+        };
+        let workspace = "workspace-rune";
+        let remote = model.remote_mut(remote_id).unwrap();
+        remote.sessions.as_mut().unwrap().push(SessionEntry {
+            name: second.name.clone(),
+            session_id: second.session_id.clone(),
+            daemon_id: Some(second.daemon_id.clone()),
+            running: true,
+        });
+        remote.picks.push(second.session_id.clone());
+        remote.summaries.insert(
+            second.session_id.clone(),
+            Summary::Ready {
+                connection: remote.connection,
+                session: second.clone(),
+                workspaces: vec![(workspace.into(), "rune".into(), 1)],
+            },
+        );
+
+        for session in [first, second.clone()] {
+            model.open_home_chat(remote_id, &session.session_id, "stale-instance", workspace);
+            assert_eq!(model.page, Page::Home);
+            assert!(model.take_commands().is_empty());
+
+            model.open_home_chat(
+                remote_id,
+                &session.session_id,
+                &session.session_instance_id,
+                workspace,
+            );
+            let commands = model.take_commands();
+            assert!(matches!(
+                commands.as_slice(),
+                [Command::ListChannels { remote, session: exact, workspace: id, .. }]
+                    if remote == remote_id && exact == &session && id == workspace
+            ));
+            for event in commands.into_iter().flat_map(crate::demo::answer) {
+                model.apply(event);
+            }
+            assert!(matches!(
+                model.take_commands().as_slice(),
+                [Command::WatchChannel { at, .. }, ..] if at.session == session
+            ));
+            if session != second {
+                assert!(model.back());
+                assert_eq!(model.page, Page::Home);
+                model.take_commands();
+            }
+        }
+
+        let reconnect = |model: &mut Model| {
+            model.set_foreground(false);
+            model.take_commands();
+            model.set_foreground(true);
+            let generation = model
+                .take_commands()
+                .into_iter()
+                .find_map(|command| match command {
+                    Command::Connect { generation, .. } => Some(generation),
+                    _ => None,
+                })
+                .expect("reconnect");
+            let sessions = model.remote(remote_id).unwrap().sessions.clone().unwrap();
+            model.apply(discovery(
+                remote_id,
+                generation,
+                Discovery::Connected(sessions),
+            ));
+        };
+        reconnect(&mut model);
+        assert!(model.take_commands().iter().any(|command| matches!(
+            command,
+            Command::WatchChannel { at, .. } if at.session == second
+        )));
+        assert!(model.back());
+        assert_eq!(model.page, Page::Home);
+
+        reconnect(&mut model);
+        model.take_commands();
+        model.open_home_chat(
+            remote_id,
+            &second.session_id,
+            &second.session_instance_id,
+            workspace,
+        );
+        assert_eq!(model.page, Page::Home);
+        assert!(model.take_commands().is_empty());
     }
 
     #[test]

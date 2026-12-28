@@ -10,7 +10,7 @@ The app keeps the pages, flow, labels, palette, glass controls and states of the
 
 | Page | What it shows |
 | --- | --- |
-| Home | Session cards from every enabled remote, each with its live workspace summaries; Settings glass button; floating **Manage sessions** pill. |
+| Home | Session cards from every enabled remote, each with its live workspace summaries and a shortcut to each workspace's Chat; Settings glass button; floating **Manage sessions** pill. |
 | Manage sessions | Device key panel (AndroidKeyStore P-256 on Android, `--identity` file on desktop: create, copy, reload, forget with confirmation); remote cards with connect switch, status, Sign in/Retry, edit, delete with confirmation and per-session attach toggles; floating **Add remote**. |
 | Remote profile | Address, SSH username, advanced binary path and optional pasted Ed25519 host key; replace confirmation. |
 | Verify / password dialogs | Unpinned remotes are probed (`discover_host_key`) and the fingerprint is shown; the pin is stored only after **Trust and connect**. A refused device key opens the password dialog. Installing the key (`enroll_ssh_key`) is off until ticked; the password is never stored. |

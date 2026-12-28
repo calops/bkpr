@@ -11,8 +11,8 @@ use crate::model::{Conn, FaultKind, Load, Page, ProfileFields, Remote, Summary};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
-    form_field, form_heading, form_scroll, glass_button, host_label, mono, page_header, panel,
-    pill, sans, section_title, server_name, spinner, switch, toggle,
+    form_field, form_heading, form_scroll, glass_button, host_label, icon_pill, mono, page_header,
+    panel, pill, sans, section_title, server_name, spinner, switch, toggle,
 };
 use bkpr_foreground_transport::SessionEntry;
 use rune::{El, col, row, text};
@@ -119,8 +119,8 @@ fn session_card(remote: &Remote, session: &SessionEntry, offline: bool, p: &Pale
         None => ("Loading workspaces…", None),
         Some(Summary::Unavailable(notice)) if notice.is_empty() => ("Workspaces unavailable", None),
         Some(Summary::Unavailable(notice)) => ("Session refused", Some(notice.clone())),
-        Some(Summary::Ready(workspaces)) if workspaces.is_empty() => ("No workspaces", None),
-        Some(Summary::Ready(_)) => ("Running", None),
+        Some(Summary::Ready { workspaces, .. }) if workspaces.is_empty() => ("No workspaces", None),
+        Some(Summary::Ready { .. }) => ("Running", None),
     };
     let status = if offline { "Offline" } else { status };
     let host = format!(
@@ -187,22 +187,31 @@ fn session_card(remote: &Remote, session: &SessionEntry, offline: bool, p: &Pale
     if let Some(notice) = notice {
         card = card.child(body(notice, 12.0, p.error).key("notice").px(12.0).pb(8.0));
     }
-    if let Some(Summary::Ready(workspaces)) = summary
+    if let Some(
+        summary @ Summary::Ready {
+            session: runtime,
+            workspaces,
+            ..
+        },
+    ) = summary
         && !workspaces.is_empty()
     {
         card = card.child(divider(p).key("divider"));
+        let chat_ready = !offline && remote.home_chat_ready(session, summary);
+        const ROW_HEIGHT: f32 = 49.0;
         for (workspace_id, name, count) in workspaces {
-            let (remote_id, session_id) = (remote_id.clone(), session_id.clone());
+            let (open_remote, open_session) = (remote_id.clone(), session_id.clone());
             let id = workspace_id.clone();
             let panes = if *count == 1 {
                 "1 running pane".to_owned()
             } else {
                 format!("{count} running panes")
             };
-            card = card.child(action_surface(
+            let open = action_surface(
                 col()
-                    .w_full()
-                    .h(49.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(ROW_HEIGHT)
                     .px(12.0)
                     .gap(2.0)
                     .justify_center()
@@ -223,9 +232,33 @@ fn session_card(remote: &Remote, session: &SessionEntry, offline: bool, p: &Pale
                 true,
                 p,
                 move |s: &mut AppState| {
-                    s.act(|model| model.open_session(&remote_id, &session_id, Some(&id)))
+                    s.act(|model| model.open_session(&open_remote, &open_session, Some(&id)))
                 },
-            ));
+            );
+            let chat_label = format!("Open chat for {name} in {} on {host}", session.name);
+            let (remote, session) = (remote_id.clone(), session_id.clone());
+            let instance = runtime.session_instance_id.clone();
+            let workspace = workspace_id.clone();
+            let chat = icon_pill(
+                &format!("home-chat-{workspace}-{instance}"),
+                &icons::COMMENT,
+                &chat_label,
+                chat_ready,
+                p,
+                move |s: &mut AppState| {
+                    s.act(|model| model.open_home_chat(&remote, &session, &instance, &workspace))
+                },
+            )
+            .h(ROW_HEIGHT)
+            .shrink_by(0.0)
+            .opacity(if chat_ready { 1.0 } else { 0.5 });
+            card = card.child(
+                row()
+                    .key(format!("workspace-row-{workspace_id}"))
+                    .w_full()
+                    .child(open)
+                    .child(chat),
+            );
         }
     }
     card

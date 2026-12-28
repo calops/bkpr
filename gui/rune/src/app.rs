@@ -603,19 +603,9 @@ struct Presence {
     closing_usage: Option<usize>,
 }
 
-/// The page Back reveals under `page`.
-fn parent(page: Page) -> Option<Page> {
-    match page {
-        Page::Home => None,
-        Page::Manage | Page::Settings | Page::Workspaces => Some(Page::Home),
-        Page::Profile => Some(Page::Manage),
-        Page::Pane | Page::Chat => Some(Page::Workspaces),
-    }
-}
-
-/// How deep `page` sits in the navigation hierarchy (Home 0).
+/// How deep `page` sits in the default navigation hierarchy (Home 0).
 pub fn depth(page: Page) -> u8 {
-    parent(page).map_or(0, |parent| 1 + depth(parent))
+    page.parent().map_or(0, |parent| 1 + depth(parent))
 }
 
 /// How long pages stay opaque after a page change: the navigation transition and a margin.
@@ -938,7 +928,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let follows = |layer| matches!(papers_travel, PaperTravel::Open(shown, _) if shown == layer);
     let mut papers = bar_papers(s.model.page, &p);
     let mut back_paper = if follows(BackLayer::Page)
-        && let Some(parent) = parent(s.model.page)
+        && let Some(parent) = s.model.back_page()
     {
         Some(BackPaper::from(
             &route,
@@ -953,7 +943,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     let mut beneath = Vec::new();
     if let Some(held) = travel.held()
-        && let Some(parent) = parent(s.model.page)
+        && let Some(parent) = s.model.back_page()
     {
         beneath.push(
             motion::navigation(
