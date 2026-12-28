@@ -15,6 +15,7 @@ mod graphical;
 mod legacy_channels;
 mod managed_launch;
 pub(crate) use managed_launch::ManagedLaunchRefused;
+pub(crate) use sessions::requires_external_user;
 pub(crate) mod notification_capture;
 mod project;
 pub(crate) mod recovery;

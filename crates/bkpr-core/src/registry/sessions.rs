@@ -37,6 +37,18 @@ fn read_session_record(root: &Path) -> Result<Option<SessionRecord>> {
     Ok(Some(record))
 }
 
+/// Operations that daemon-owned processes may not request on the user's behalf.
+/// Both the bare and the registered client route must check this.
+pub(crate) fn requires_external_user(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::GraphicalAttach { .. }
+            | Operation::GraphicalLaunch { .. }
+            | Operation::ManagedHarnesses
+            | Operation::ManagedWindowCreate { .. }
+    )
+}
+
 pub(super) fn legacy_attention_session(root: &Path, key: Option<&str>) -> Result<SessionInfo> {
     let mut stored =
         read_session_record(root)?.context("missing legacy attention session identity")?;
@@ -481,7 +493,7 @@ impl Registry {
                     client.channel_connected(|| crate::transport::lifetime_connected(stream))
                 })
             }
-            operation @ (Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }) => {
+            operation if requires_external_user(&operation) => {
                 Self::admit_user_client(&client)?;
                 self.request_for_client(
                     Request::new(operation),

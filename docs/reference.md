@@ -477,11 +477,14 @@ host rejects both operations, which is not the same as having no harnesses.
 
 The host checks the harness again at launch and never substitutes another. A
 `managed_launch_rejected` failure proves that no process started. Its `reason` is
-`harness_unavailable`, `workspace_changed` or `not_started`. Treat any other
+`harness_unavailable` (not found, or not a managed harness), `workspace_changed`
+or `not_started`. Treat any other
 failure after sending the request as unknown and don't replay it. A receipt
 confirms the pane, not that the harness is ready.
 
-Both operations require user authority; managed agents use `window.create`.
+Both operations require a user process outside the daemon's process tree, with or
+without a registered client. Processes in panes are refused; managed agents use
+`window.create`.
 
 ### Pane context
 

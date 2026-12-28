@@ -208,9 +208,9 @@ fn a_failure_after_exec_is_not_reported_as_unstarted() {
     let host = Host::new();
     host.install("omp");
     let workspace = create(&host.fixture.registry, "agents");
-    let registry = host.fixture.registry.clone();
+    let registry = Arc::downgrade(&host.fixture.registry.inner);
     *host.fixture.registry.inner.spawn_started.lock().unwrap() = Some(Arc::new(move |_| {
-        registry.inner.state.lock().unwrap().closing = true;
+        registry.upgrade().unwrap().state.lock().unwrap().closing = true;
     }));
     let error = host.launch(&workspace, 1, HarnessKind::Omp).unwrap_err();
     host.fixture.registry.inner.state.lock().unwrap().closing = false;
