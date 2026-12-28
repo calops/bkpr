@@ -1,7 +1,7 @@
 use super::{push_transport::Publisher, *};
 use bkpr_protocol::{
-    ChannelAttentionKind, HarnessKind, NotificationKind, NotificationScope, ProcessIdentity,
-    PushEndpointPolicy, PushRequest, PushRevision, PushSubscription, SessionInfo,
+    ChannelAttentionKind, HarnessKind, NotificationKind, NotificationScope, NotificationSource,
+    ProcessIdentity, PushEndpointPolicy, PushRequest, PushRevision, PushSubscription, SessionInfo,
 };
 use rusqlite::params;
 use serde_json::Value;
@@ -1082,6 +1082,106 @@ fn channel_attention_receipt_record_and_scoped_push_commit_together() {
     assert_eq!(payload["destination"], "chat");
     assert_eq!(payload["message_id"], "push-message");
     assert!(payload.get("message_text").is_none());
+}
+
+#[test]
+fn note_push_opens_its_record_for_current_and_older_readers() {
+    let (_root, mut store) = fixture();
+    let receipt = store.push_request(enrollment("phone", None), 1).unwrap();
+    confirm(&mut store, &receipt, 2);
+    let source = tests::channel_source("note", ChannelAttentionKind::Note);
+    store
+        .record_channel_attention_with_content(source.clone(), NotificationContent::default(), 3, 4)
+        .unwrap();
+    let payload: Vec<u8> = store
+        .connection
+        .query_row(
+            "SELECT payload FROM push_jobs WHERE kind='notification'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(payload["message_id"], "note");
+    assert_eq!(payload["destination"], "chat");
+
+    for (supports_channel_notes, intent) in [
+        (true, ChannelAttentionKind::Note),
+        (false, ChannelAttentionKind::Report),
+    ] {
+        let page = store
+            .page(
+                &NotificationQuery {
+                    include_channel_attention: true,
+                    supports_channel_notes,
+                    ..Default::default()
+                },
+                None,
+                false,
+                5,
+                NotificationHealth {
+                    healthy: true,
+                    error: None,
+                    dropped_observations: 0,
+                    retained: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(payload["store_id"], page.cursor.store_id);
+        let [record] = page.notifications.as_slice() else {
+            panic!("expected exactly one record");
+        };
+        assert_eq!(payload["notification_id"], record.id);
+        assert_eq!(
+            record.source,
+            NotificationSource::Channel(ChannelNotificationSource {
+                intent,
+                ..source.clone()
+            })
+        );
+    }
+}
+
+#[test]
+fn channel_push_expires_from_the_post_time_without_losing_history() {
+    const DELIVERY_MS: u64 = 5 * 60 * 1000;
+    let (_root, mut store) = fixture();
+    let receipt = store.push_request(enrollment("phone", None), 1).unwrap();
+    confirm(&mut store, &receipt, 2);
+    let now = DELIVERY_MS + 10;
+    for (message, posted_at) in [("stale", 10), ("recent", 11)] {
+        assert!(
+            store
+                .record_channel_attention_with_content(
+                    tests::channel_source(message, ChannelAttentionKind::Note),
+                    NotificationContent::default(),
+                    posted_at,
+                    now,
+                )
+                .unwrap()
+        );
+    }
+    assert_eq!(store.retained().unwrap(), 2);
+    let (payload, expires): (Vec<u8>, u64) = store
+        .connection
+        .query_row(
+            "SELECT payload,expires FROM push_jobs WHERE kind='notification'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(payload["message_id"], "recent");
+    assert_eq!(expires, now + 1);
+    let jobs: u64 = store
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM push_jobs WHERE kind='notification'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(jobs, 1);
 }
 
 #[test]

@@ -6,10 +6,10 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
-    Notification, NotificationKind, NotificationScope, PushDestinationInfo, PushDestinationPage,
-    PushDiagnostics, PushEndpointPolicy, PushEnrollmentReceipt, PushJobDiagnostic,
-    PushMutationReceipt, PushPublicKey, PushRequest, PushRevision, PushSubscription,
-    PushTestReceipt,
+    Notification, NotificationKind, NotificationScope, NotificationSource, PushDestinationInfo,
+    PushDestinationPage, PushDiagnostics, PushEndpointPolicy, PushEnrollmentReceipt,
+    PushJobDiagnostic, PushMutationReceipt, PushPublicKey, PushRequest, PushRevision,
+    PushSubscription, PushTestReceipt,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -225,6 +225,16 @@ pub(super) fn enqueue_notification(
     store_id: &str,
     now: u64,
 ) -> Result<bool> {
+    // Channel attention can wait in its session outbox, so its delivery window
+    // starts at the post. Stale posts stay in history without a push.
+    let start = match &notification.source {
+        NotificationSource::Channel(_) => notification.observed_at_ms.min(now),
+        NotificationSource::Pane(_) | NotificationSource::Session(_) => now,
+    };
+    let expires = start.saturating_add(DELIVERY_MS);
+    if expires <= now {
+        return Ok(false);
+    }
     let mut payload: Option<Vec<u8>> = None;
     let mut statement = tx.prepare(
         "SELECT id,generation,descriptor FROM push_destinations WHERE state='active' ORDER BY id",
@@ -260,7 +270,7 @@ pub(super) fn enqueue_notification(
                     .as_deref()
                     .expect("payload built for matching destination"),
                 now,
-                now.saturating_add(DELIVERY_MS),
+                expires,
             )?
             .is_some();
         }

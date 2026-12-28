@@ -854,12 +854,82 @@ fn paused_upload_survives_request_pressure_but_stops_when_channel_access_is_revo
     await_file(&spec.home.join("upload-not-published"));
 }
 
+fn channel_records(
+    service: &crate::notifications::NotificationService,
+) -> Vec<bkpr_protocol::Notification> {
+    let page = service
+        .request(
+            bkpr_protocol::NotificationRequest::Inspect {
+                query: bkpr_protocol::NotificationQuery {
+                    include_channel_attention: true,
+                    supports_channel_notes: true,
+                    ..Default::default()
+                },
+                after: None,
+            },
+            None,
+            &|| true,
+        )
+        .unwrap()
+        .into_json()
+        .unwrap();
+    serde_json::from_value::<bkpr_protocol::NotificationPage>(page)
+        .unwrap()
+        .notifications
+}
+
+/// Wait for the host to record `count` channel notifications and return their sources.
+fn await_channel_records(
+    service: &crate::notifications::NotificationService,
+    count: usize,
+) -> Vec<bkpr_protocol::ChannelNotificationSource> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let records = channel_records(service);
+        if records.len() >= count {
+            return records
+                .into_iter()
+                .map(|record| {
+                    assert_eq!(record.kind, bkpr_protocol::NotificationKind::Attention);
+                    let bkpr_protocol::NotificationSource::Channel(source) = record.source else {
+                        panic!("expected channel source");
+                    };
+                    source
+                })
+                .collect();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attention was not routed: {records:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The user's mention ID, as an agent reads it from a channel's roster.
+fn user_mention(registry: &Registry, launch: &Launch, channel: &ChannelId) -> ParticipantId {
+    let roster = agent_channel(
+        registry,
+        launch,
+        ChannelRequest::ListMembers {
+            channel_id: channel.clone(),
+            after: None,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    let user = roster["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "user")
+        .unwrap();
+    ParticipantId(user["mention_id"].as_str().unwrap().to_owned())
+}
+
 #[test]
 fn committed_channel_attention_reaches_host_once_without_post_body() {
-    use bkpr_protocol::{
-        ChannelAttentionKind, NotificationKind, NotificationPage, NotificationQuery,
-        NotificationRequest, NotificationSource,
-    };
+    use bkpr_protocol::ChannelAttentionKind;
     let root = private_root();
     let root = root.path();
     std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
@@ -894,43 +964,176 @@ fn committed_channel_attention_reaches_host_once_without_post_body() {
     let request = || post(&desk.id, body, PostIntent::Report);
     let first = agent_channel(&registry, &author, request()).unwrap();
     assert_eq!(agent_channel(&registry, &author, request()).unwrap(), first);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let value = service
-            .request(
-                NotificationRequest::Inspect {
-                    query: NotificationQuery {
-                        include_channel_attention: true,
-                        ..Default::default()
-                    },
-                    after: None,
-                },
-                None,
-                &|| true,
-            )
-            .unwrap()
-            .into_json()
-            .unwrap();
-        assert!(!value.to_string().contains(body));
-        let page: NotificationPage = serde_json::from_value(value).unwrap();
-        if let [record] = page.notifications.as_slice() {
-            assert_eq!(record.kind, NotificationKind::Attention);
-            let NotificationSource::Channel(source) = &record.source else {
-                panic!("expected channel source");
-            };
-            assert_eq!(source.workspace_id, workspace.id);
-            assert_eq!(source.channel_id, desk.id);
-            assert_eq!(source.message_id.0, first["message"]["id"]);
-            assert_eq!(source.intent, ChannelAttentionKind::Report);
-            break;
-        }
-        assert!(page.notifications.is_empty());
-        assert!(
-            std::time::Instant::now() < deadline,
-            "attention was not routed"
-        );
-        thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let sources = await_channel_records(&service, 1);
+    let [source] = sources.as_slice() else {
+        panic!("expected exactly one record: {sources:?}");
+    };
+    assert_eq!(source.workspace_id, workspace.id);
+    assert_eq!(source.channel_id, desk.id);
+    assert_eq!(source.message_id.0, first["message"]["id"]);
+    assert_eq!(source.intent, ChannelAttentionKind::Report);
+    let records = serde_json::to_string(&channel_records(&service)).unwrap();
+    assert!(!records.contains(body));
+    registry.shutdown().unwrap();
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn agent_notes_reach_the_host_from_desk_and_by_addressing_the_user() {
+    use bkpr_protocol::ChannelAttentionKind;
+    let root = private_root();
+    let root = root.path();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
+    let (registry, _server) = open(root);
+    let service =
+        crate::notifications::NotificationService::open(&root.join("notifications")).unwrap();
+    registry.configure_notifications(service.clone()).unwrap();
+    let spec = launch_spec(root, "noter", NATIVE_ID);
+    send(
+        &registry,
+        Operation::WorkspaceCreate {
+            name: None,
+            initial: Some(spec.clone()),
+        },
+    );
+    let author = live(&registry, &spec.home);
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0);
+    let ChannelResponse::Listed { channels, .. } = channel(
+        &registry,
+        None,
+        ChannelRequest::List {
+            workspace_id: workspace.id,
+            after: None,
+            limit: 8,
+        },
+    )
+    .unwrap() else {
+        panic!("expected channels");
+    };
+    let find = |name: &str| &channels.iter().find(|c| c.name == name).unwrap().id;
+    let (desk, team) = (find("#desk"), find("#team"));
+    let draft = |text| {
+        let ChannelRequest::Post { post, .. } = post(team, text, PostIntent::Note) else {
+            unreachable!();
+        };
+        post
+    };
+    let team_note = |post| ChannelRequest::Post {
+        channel_id: team.clone(),
+        post,
+    };
+    let mention = ChannelPost {
+        mentions: vec![user_mention(&registry, &author, team)],
+        ..draft("team note for the user")
+    };
+    let ChannelResponse::Posted { message, .. } =
+        channel(&registry, None, team_note(draft("from the user"))).unwrap()
+    else {
+        panic!("expected user post");
+    };
+    let reply = ChannelPost {
+        reply_to: Some(message.id),
+        ..draft("team reply to the user")
+    };
+    let send_note = |request| {
+        let receipt = agent_channel(&registry, &author, request).unwrap();
+        receipt["message"]["id"].as_str().unwrap().to_owned()
+    };
+    send_note(team_note(draft("ordinary team note")));
+    let mut expected = [
+        send_note(post(desk, "desk note", PostIntent::Note)),
+        send_note(team_note(mention)),
+        send_note(team_note(reply)),
+    ];
+    expected.sort_unstable();
+
+    let mut delivered: Vec<_> = await_channel_records(&service, expected.len())
+        .into_iter()
+        .map(|source| {
+            assert_eq!(source.intent, ChannelAttentionKind::Note);
+            source.message_id.0
+        })
+        .collect();
+    delivered.sort_unstable();
+    assert_eq!(delivered, expected);
+    registry.shutdown().unwrap();
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn direct_note_mentioning_the_user_reaches_the_host_as_an_openable_message() {
+    let root = private_root();
+    let root = root.path();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
+    let (registry, _server) = open(root);
+    let service =
+        crate::notifications::NotificationService::open(&root.join("notifications")).unwrap();
+    registry.configure_notifications(service.clone()).unwrap();
+    let (a, b) = start_channel_pair(&registry, root);
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0);
+    let ChannelResponse::Listed { channels, .. } = channel(
+        &registry,
+        None,
+        ChannelRequest::List {
+            workspace_id: workspace.id.clone(),
+            after: None,
+            limit: 8,
+        },
+    )
+    .unwrap() else {
+        panic!("expected channels");
+    };
+    let team = &channels.iter().find(|c| c.name == "#team").unwrap().id;
+    let (peer, _) =
+        mention_and_launch(&registry, &a, team, b.channel_participant.as_ref().unwrap());
+    let direct = |text: &str, mentions| {
+        let mut request = direct_post(&b.grant.launch_id, text, text);
+        let AgentRequest::ChannelDirectPost { post, .. } = &mut request else {
+            unreachable!();
+        };
+        post.mentions = mentions;
+        request
+    };
+
+    assert_eq!(
+        agent(&registry, &a, direct("@User plain", vec![]))["attention"],
+        false
+    );
+    assert_eq!(
+        agent(&registry, &a, direct("for the peer", vec![peer]))["attention"],
+        false
+    );
+    let body = "private words for the user";
+    let request = || direct(body, vec![user_mention(&registry, &a, team)]);
+    let receipt = agent(&registry, &a, request());
+    assert_eq!(receipt["attention"], true);
+
+    // Nothing else is posted, so only this post can wake the host worker.
+    let sources = await_channel_records(&service, 1);
+    assert_eq!(agent(&registry, &a, request()), receipt);
+    let [source] = sources.as_slice() else {
+        panic!("expected exactly one record: {sources:?}");
+    };
+    assert_eq!(source.session, registry.inner.session);
+    assert_eq!(source.workspace_id, workspace.id);
+    assert_eq!(source.message_id.0, receipt["message"]["id"]);
+    let ChannelResponse::Message { message } = channel(
+        &registry,
+        None,
+        ChannelRequest::Read {
+            supports_attachment_spans: false,
+            supports_events: false,
+            supports_file_attachments: true,
+            channel_id: source.channel_id.clone(),
+            message_id: source.message_id.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected the direct message");
+    };
+    assert_eq!(message.text, body);
+    let records = serde_json::to_string(&channel_records(&service)).unwrap();
+    assert!(!records.contains(body));
     registry.shutdown().unwrap();
     service.shutdown().unwrap();
 }
@@ -3242,17 +3445,22 @@ fn add_channel_peer(registry: &Registry, spec: PaneSpawnSpec) -> Launch {
 fn open_channel_pair(root: &Path) -> (Registry, ServerGuard, Launch, Launch) {
     std::os::unix::fs::symlink(std::env::current_exe().unwrap(), root.join("omp")).unwrap();
     let (registry, server) = open(root);
+    let (first, second) = start_channel_pair(&registry, root);
+    (registry, server, first, second)
+}
+
+fn start_channel_pair(registry: &Registry, root: &Path) -> (Launch, Launch) {
     let first = launch_spec(root, "first", "first");
     send(
-        &registry,
+        registry,
         Operation::WorkspaceCreate {
             name: None,
             initial: Some(first.clone()),
         },
     );
-    let first = live(&registry, &first.home);
-    let second = add_channel_peer(&registry, launch_spec(root, "second", "second"));
-    (registry, server, first, second)
+    let first = live(registry, &first.home);
+    let second = add_channel_peer(registry, launch_spec(root, "second", "second"));
+    (first, second)
 }
 
 fn channel_peer_window<'a>(workspace: &'a Workspace, launch: &Launch) -> &'a Window {

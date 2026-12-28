@@ -394,11 +394,16 @@ fn notifications_roundtrip_structural_requests_and_optional_cursors() {
             }),
         ] {
             for enabled in [Vec::new(), kinds.clone()] {
-                for (limit, include_channel_attention, include_session_aggregates) in [
-                    (1, false, false),
-                    (1, true, false),
-                    (MAX_NOTIFICATION_LIMIT, false, true),
-                    (MAX_NOTIFICATION_LIMIT, true, true),
+                for (
+                    limit,
+                    include_channel_attention,
+                    include_session_aggregates,
+                    supports_channel_notes,
+                ) in [
+                    (1, true, false, false),
+                    (MAX_NOTIFICATION_LIMIT, false, true, false),
+                    (1, false, false, true),
+                    (MAX_NOTIFICATION_LIMIT, true, true, true),
                 ] {
                     let query = NotificationQuery {
                         scope: scope.clone(),
@@ -406,6 +411,7 @@ fn notifications_roundtrip_structural_requests_and_optional_cursors() {
                         limit,
                         include_channel_attention,
                         include_session_aggregates,
+                        supports_channel_notes,
                     };
                     assert_request(Operation::Notifications {
                         request: NotificationRequest::Inspect {
@@ -470,7 +476,8 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
             None::<planus::Offset<str>>,
         );
         let kinds = builder.create_vector(kinds);
-        let query = g::NotificationQuery::create(&mut builder, scope, kinds, limit, false, false);
+        let query =
+            g::NotificationQuery::create(&mut builder, scope, kinds, limit, false, false, false);
         let store_id = builder.create_string(store_id);
         let cursor = g::NotificationCursor::create(&mut builder, store_id, 0, 0);
         let inspect = g::NotificationRequestInspect::create(&mut builder, query, Some(cursor));
@@ -497,6 +504,7 @@ fn notification_validation_applies_to_both_encoder_and_untrusted_structural_deco
     };
     assert!(!query.include_channel_attention);
     assert!(!query.include_session_aggregates);
+    assert!(!query.supports_channel_notes);
     for bytes in [
         unchecked_inspect(0, &[], "store", "session"),
         unchecked_inspect(65, &[], "store", "session"),

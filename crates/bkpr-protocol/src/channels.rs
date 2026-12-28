@@ -140,7 +140,8 @@ pub struct ChannelSettings {
     pub attention_questions: bool,
     /// Whether an agent's report requests user attention.
     pub attention_reports: bool,
-    /// Whether an agent's note requests user attention. Omitted from JSON when false.
+    /// Whether every agent note requests user attention. Notes addressed to the user do so
+    /// regardless. Omitted from JSON when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub attention_notes: bool,
     /// Whether every agent post also wakes the current eligible Coordinator in the
@@ -242,7 +243,7 @@ impl ChannelRosterEntry {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostIntent {
-    /// Ordinary conversation, without an attention signal.
+    /// Ordinary conversation; channel policy or direct address may still notify the user.
     #[default]
     Note,
     /// A question for the user.

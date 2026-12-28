@@ -27,6 +27,7 @@ async fn observe(endpoint: &Endpoint, publisher: &mut Publisher<NotificationPage
                 query: NotificationQuery {
                     include_channel_attention: true,
                     include_session_aggregates: true,
+                    supports_channel_notes: true,
                     ..NotificationQuery::default()
                 },
                 wait_ms: if after.is_none() {
@@ -168,6 +169,7 @@ mod tests {
             NotificationQuery {
                 include_channel_attention: true,
                 include_session_aggregates: true,
+                supports_channel_notes: true,
                 ..NotificationQuery::default()
             },
         );

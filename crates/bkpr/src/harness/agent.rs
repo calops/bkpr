@@ -284,7 +284,7 @@ fn channel_tools() -> [Value; 10] {
     [
         json!({
             "name":"channel_list",
-            "description":"Page accessible workspace channels and current policy; #desk, #team and #events work without discovery. New #events posts wake nobody by policy; Bkpr wakes only agents working on the exact pull request an event concerns. New #desk user policy targets mentioned eligible agents, otherwise the eligible Coordinator, otherwise all eligible agents; agent posts request user attention and wake the eligible Coordinator plus mentioned eligible agents. New #team policy targets mentioned eligible agents, otherwise all eligible peers, with no user attention. Replies additionally wake their eligible agent author, independent of policy. Inspect current settings; continue with next_after.",
+            "description":"Page accessible workspace channels and current policy; #desk, #team and #events work without discovery. New #events posts wake nobody by policy; Bkpr wakes only agents working on the exact pull request an event concerns. New #desk user policy targets mentioned eligible agents, otherwise the eligible Coordinator, otherwise all eligible agents; agent posts request user attention and wake the eligible Coordinator plus mentioned eligible agents. New #team policy targets mentioned eligible agents, otherwise all eligible peers, with no user attention by default. Replies additionally wake their eligible agent author, independent of policy. Inspect current settings; continue with next_after.",
             "inputSchema":{"type":"object","properties":{"after":id,"limit":limit},"additionalProperties":false}
         }),
         json!({
@@ -309,7 +309,7 @@ fn channel_tools() -> [Value; 10] {
         }),
         json!({
             "name":"channel_post",
-            "description":"Post your own result to #desk with intent: report, or a user-only question with intent: question. Default #desk routing needs no Coordinator mention or relay. Use #team for joint work; neither needs channel_list. For a reply, use both IDs from reply_target: channel_id and reply_to. For the final Chat answer use the verified original user target, not a peer's. Wakes follow channel policy and same-channel mentions, not text. A reply also wakes the eligible author of the post it answers. The receipt includes reply_target and proves commit, not delivery or reading. Retry only the identical request and key.",
+            "description":"Post your own result to #desk with intent: report, or a user-only question with intent: question. Default #desk routing needs no Coordinator mention or relay. Use #team for joint work; neither needs channel_list. For a reply, use both IDs from reply_target: channel_id and reply_to. For the final Chat answer use the verified original user target, not a peer's. Wakes follow channel policy and same-channel mentions, not text. A reply also wakes the eligible author of the post it answers, and a note answering the user notifies them. The receipt includes reply_target and proves commit, not delivery or reading. Retry only the identical request and key.",
             "inputSchema":{"type":"object","properties":{
                 "channel_id":channel,
                 "recipient":{"type":"object","description":"First DM: use an exact live launch_id in your workspace from channel_members or discover_agents; omit channel_id.",
@@ -317,7 +317,7 @@ fn channel_tools() -> [Value; 10] {
                 "text":{"type":"string","maxLength":MAX_POST_BYTES,"description":"Markdown, at most 16384 UTF-8 bytes; no terminal escapes. To inline a requested or directly illustrative PNG, use ![description](attachment:ATTACHMENT_ID) and include its ID in attachments. Image URLs and local paths aren't fetched. May be empty only with an attachment."},
                 "idempotency_key":id,
                 "intent":{"type":"string","enum":["note","report","question"],"default":"note"},
-                "mentions":{"type":"array","items":id,"maxItems":MAX_MENTIONS,"default":[],"description":"Same-channel live IDs from channel_members.mention_id or the selected wake post's author_mention_id."},
+                "mentions":{"type":"array","items":id,"maxItems":MAX_MENTIONS,"default":[],"description":"Same-channel live IDs from channel_members.mention_id or the selected wake post's author_mention_id. A note that mentions the user notifies them in any channel."},
                 "mention_spans":{"type":"array","maxItems":MAX_MENTIONS,"default":[],
                     "description":"Optional display-only ranges for explicit mentions. Sorted, nonoverlapping UTF-8 byte ranges, start inclusive/end exclusive. Each mention_id must already appear in mentions.",
                     "items":{"type":"object","properties":{

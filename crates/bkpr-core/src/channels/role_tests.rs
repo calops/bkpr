@@ -839,6 +839,26 @@ fn default_desk_agent_posts_notify_the_user_and_add_only_the_coordinator() {
 }
 
 #[test]
+fn coordinator_notes_in_the_private_user_thread_notify_the_user() {
+    let f = Fixture::new();
+    f.engine.set_launch_liveness(|id| id == "launch-a");
+    let a = grant(&f.a, "launch-a", "one");
+    install(&f, &a).unwrap();
+
+    let note = posted(f.as_actor(&f.a, send(&a.channel_id, post("note"))).unwrap());
+    let attention = f.work(&note.id);
+    assert_eq!(attention.len(), 1);
+    assert_eq!(attention[0].1, None);
+
+    let own = posted(f.request(send(&a.channel_id, post("from-user"))).unwrap());
+    assert!(
+        f.work(&own.id)
+            .iter()
+            .all(|(_, launch, ..)| launch.is_some())
+    );
+}
+
+#[test]
 fn default_desk_adds_the_coordinator_to_explicit_targets_without_scanning_the_roster() {
     use super::super::{ChannelRoutes, RosterScope};
 

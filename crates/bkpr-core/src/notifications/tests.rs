@@ -1522,6 +1522,7 @@ fn default_policy_notifies_every_attention_category_and_channel_intent_but_not_d
     store.observe(observation(Some("done")), now_ms()).unwrap();
     let now = now_ms();
     for (message, intent) in [
+        ("channel-note", ChannelAttentionKind::Note),
         ("channel-question", ChannelAttentionKind::Question),
         ("channel-report", ChannelAttentionKind::Report),
     ] {
@@ -1546,6 +1547,7 @@ fn default_policy_notifies_every_attention_category_and_channel_intent_but_not_d
             (NotificationKind::Attention, Some("auth")),
             (NotificationKind::Error, None),
             (NotificationKind::AllIdle, None),
+            (NotificationKind::Attention, None),
             (NotificationKind::Attention, None),
             (NotificationKind::Attention, None),
         ]
