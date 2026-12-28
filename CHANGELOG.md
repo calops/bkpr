@@ -1,3 +1,10 @@
+## [0.25.0](https://github.com/calops/bkpr/compare/v0.24.1...v0.25.0) (2026-12-28)
+
+### Features
+
+* **rune:** run chat widgets in the Android app ([#382](https://github.com/calops/bkpr/issues/382)) ([01517fc](https://github.com/calops/bkpr/commit/01517fc3831262671489fc559441cf3b6da5a70a)), closes [#371](https://github.com/calops/bkpr/issues/371)
+* **rune:** run chat widgets in their card ([#381](https://github.com/calops/bkpr/issues/381)) ([f765b4e](https://github.com/calops/bkpr/commit/f765b4e5c38ecd7e513019fe05c24a20b767fc61))
+
 ## [0.24.1](https://github.com/calops/bkpr/compare/v0.24.0...v0.24.1) (2026-12-27)
 
 ### Bug Fixes
