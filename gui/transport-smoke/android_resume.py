@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
@@ -23,8 +24,8 @@ from android_checks import check_result, run
 from android_fixes import DRAFTS, LINE, draft_panes, open_drafts, tap_row
 from android_keyboard import mask_dots
 from android_prompts import SMALL_SCREEN, DeviceKey, display, onboard, set_screen
-from push import (background, boot_device, editor, foreground_control, install, labelled, sign_in_with_password,
-                  tap_foreground, tap_shown)
+from push import (app_nodes, background, boot_device, editor, foreground_control, install, labelled, middle,
+                  node_labelled, sign_in_with_password, tap_foreground, tap_shown)
 from push_host import Host, SESSION, WORKSPACE
 from runtime import digest, native
 
@@ -35,6 +36,7 @@ CHAT = f"Open chat for {WORKSPACE}"
 ASKED = "SSH password"
 CATCHES_UP, EARLY_TAP, LATE_FAILURE, ASKED_AGAIN = "catches up", "early tap", "late failure", "asked again"
 READ_LIMIT = 30  # seconds until the app gives up on one workspace read
+GPU_DEVICES = {"lavapipe": "llvmpipe", "swiftshader": "SwiftShader Device"}
 
 
 def listed(lab, workspace):
@@ -55,6 +57,15 @@ def catches_up(lab, host, proof):
     require(listed(lab, DRAFTS), "The open list lost a workspace")
     lab.save("list-caught-up", lab.screenshot()[0])
     proof["catches_up"] = True
+
+
+def enabled_drafts_pane(nodes):
+    """The actionable pane row in the expanded Drafts list, not its title on the pane page."""
+    if not node_labelled(nodes, f"Collapse {DRAFTS}"):
+        return None
+    actionable = (node for node in nodes
+                  if node["enabled"] == "true" and node["clickable"] == "true" and node["bounds"] != "[0,0][0,0]")
+    return node_labelled(actionable, PANE)
 
 
 def early_tap(lab, out, sshd, proof):
@@ -80,16 +91,11 @@ def early_tap(lab, out, sshd, proof):
         os.kill(sshd.pid, signal.SIGCONT)
     wait_for(lambda: accepted(out) > logins, "the remote did not come back by itself", 60)
 
-    def opened():
-        if editor(lab, LINE):
-            return True
-        # Until the sessions are read, a tap still does nothing.
-        if labelled(lab, PANE):
-            tap_row(lab, PANE, moves)
-            time.sleep(2)
-        return False
-
-    wait_for(opened, "the pane did not open once its remote was back", 60)
+    row = wait_for(lambda: enabled_drafts_pane(app_nodes(lab)),
+                   "the Drafts pane row did not become available after reconnecting", 60)
+    moves.append({"row": PANE, "tapped": row["bounds"]})
+    lab.tap({"label": PANE, "tap": middle(row)})
+    wait_for(lambda: editor(lab, LINE), "the pane did not open once its remote was back", 60)
     lab.save("opened-after-reconnect", lab.screenshot()[0])
     proof["early_tap"] = {"logins": [logins, accepted(out)]}
 
@@ -185,6 +191,17 @@ def asked_again(lab, out, keys, proof):
     require(accepted(out) > logins and keys.passwords(out) == left, "The return did not sign in with the device key")
 
 
+def verify_gpu(requested, log, receipt):
+    """Record the emulator's selected renderer and reject a silent fallback."""
+    output = log.read_text(errors="replace")
+    modes = re.search(r"vulkan_mode_selected:(\S+) gles_mode_selected:(\S+)", output)
+    device = re.search(r"Selecting Vulkan device: ([^\r\n]+)", output)
+    receipt["gpu"] = {"requested": requested, "vulkan": modes[1] if modes else None,
+                      "gles": modes[2] if modes else None, "device": device[1] if device else None}
+    require(modes and modes[1] == requested and device and device[1].startswith(GPU_DEVICES[requested]),
+            f"Emulator did not confirm {requested}: {receipt['gpu']}")
+
+
 def exercise(args, root, owned, proof):
     host_root = root / "h"
     ca = host_root / "ca.pem"
@@ -192,9 +209,10 @@ def exercise(args, root, owned, proof):
                    "-subj", "/CN=Bkpr private resume fixture", "-keyout", host_root / "ca.key", "-out", ca])
     host = Host(args.pair, owned, host_root, ca, proof)
     keys = DeviceKey(host, PASSWORD)
-    lab = boot_device(args, root, owned, args.out, hardware_keyboard=False)
+    lab = boot_device(args, root, owned, args.out, hardware_keyboard=False, gpu=args.gpu)
     proof["emulator"], proof["stages"], failures = lab.receipt, {}, []
     try:
+        verify_gpu(args.gpu, args.out / "emulator.log", lab.receipt)
         if args.small_screen:
             set_screen(lab, SMALL_SCREEN)
         proof["display"] = display(lab)
@@ -229,6 +247,8 @@ def exercise(args, root, owned, proof):
 
 def main():
     options = argparse.ArgumentParser(add_help=False)
+    options.add_argument("--gpu", choices=GPU_DEVICES, default="lavapipe",
+                         help="emulator renderer (default: lavapipe; use swiftshader to reproduce its presentation issue)")
     options.add_argument("--small-screen", action="store_true",
                          help="run all checks at 720 × 1440 and 280 dpi instead of the usual emulator resolution")
     run(exercise, __doc__, options,
