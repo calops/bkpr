@@ -1,14 +1,19 @@
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
-    DaemonInfo, Operation, PROTOCOL_VERSION, PaneStatus, RegistrySnapshot, SessionInfo,
+    DaemonInfo, Operation, PROTOCOL_VERSION, PaneStatus, RegistrySnapshot, Response,
+    SessionEndpoint, SessionInfo,
     remote_wire::{self, Codec, Control, Hello},
+    wire::{self, Kind},
 };
 use std::{
     fs,
     io::{Read, Write},
     os::{
-        fd::OwnedFd,
-        unix::{fs::DirBuilderExt, net::UnixStream},
+        fd::{AsRawFd, OwnedFd},
+        unix::{
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -193,6 +198,253 @@ fn requested_forwarding_without_a_socket_does_not_bootstrap() -> Result<()> {
 #[test]
 fn existing_only_helper_does_not_open_an_absent_session() -> Result<()> {
     assert_rejected_before_bootstrap(false, false, false, "session runtime directory is absent")
+}
+
+const PROBE_SESSION: &str = "startup probe";
+
+fn probe_session() -> SessionInfo {
+    SessionInfo {
+        name: PROBE_SESSION.into(),
+        session_id: "probe-session-id".into(),
+        daemon_id: "probe-host-id".into(),
+        session_instance_id: "probe-runtime-id".into(),
+    }
+}
+
+fn probe_state(root: &Path) -> PathBuf {
+    root.join("state/bkpr/sessions")
+        .join(bkpr_protocol::session_key(PROBE_SESSION).unwrap())
+}
+
+fn probe_socket(root: &Path) -> PathBuf {
+    root.join("run/bkpr")
+        .join(bkpr_protocol::session_key(PROBE_SESSION).unwrap())
+        .join("s")
+}
+
+fn bind_probe(socket: &Path) -> Result<UnixListener> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(socket.parent().unwrap())?;
+    let listener = UnixListener::bind(socket)?;
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+fn accept_probe(listener: &UnixListener) -> Result<(UnixStream, Operation)> {
+    let mut ready = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    ensure!(
+        unsafe { libc::poll(&mut ready, 1, 3000) } == 1,
+        "helper did not connect to the expected native endpoint"
+    );
+    let (mut peer, _) = listener.accept()?;
+    peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let bytes = wire::read_frame(&mut peer, Kind::Request, wire::MAX_REQUEST)?;
+    Ok((peer, wire::decode_request(&bytes)?.operation))
+}
+
+fn reply_to_probe(
+    peer: &mut UnixStream,
+    result: std::result::Result<serde_json::Value, &str>,
+) -> Result<()> {
+    let mut codec = wire::Codec::new();
+    let response = match result {
+        Ok(value) => Response {
+            version: PROTOCOL_VERSION,
+            ok: true,
+            result: Some(value.into()),
+            error: None,
+            failure: None,
+        },
+        Err(message) => Response {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some(message.into()),
+            failure: None,
+        },
+    };
+    wire::write_frame(peer, Kind::Response, codec.encode_response(&response)?)
+}
+
+fn incompatible_reply(peer: &mut UnixStream) -> Result<()> {
+    let mut frame = wire::encode_frame(Kind::Response, b"")?;
+    frame[4..8].copy_from_slice(&(PROTOCOL_VERSION - 1).to_le_bytes());
+    peer.write_all(&frame)?;
+    Ok(())
+}
+
+fn incompatible_diagnostic() -> String {
+    format!(
+        "unsupported Bkpr wire family {}; expected {PROTOCOL_VERSION}",
+        PROTOCOL_VERSION - 1
+    )
+}
+
+fn assert_session_refusal(client: &mut UnixStream, diagnostic: &str) -> Result<()> {
+    let Control::Failure(failure) = receive_control(client)? else {
+        anyhow::bail!("expected a session refusal before Welcome");
+    };
+    assert!(failure.message.contains(diagnostic), "{}", failure.message);
+    assert!(!failure.message.contains("request outcome unknown"));
+    // The SSH helper agreed with the client's family. This is a downstream refusal.
+    assert!(failure.incompatible_native_family.is_none());
+    Ok(())
+}
+
+#[test]
+fn incompatible_daemon_identity_is_a_framed_session_refusal() -> Result<()> {
+    for (open_session, has_session, rejects_host_probe) in [
+        (false, true, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+        (true, false, true),
+    ] {
+        let temp = tempfile::tempdir_in("/tmp")?;
+        let root = temp.path().canonicalize()?;
+        private_directories(&root)?;
+        let session = probe_session();
+        let data = if has_session {
+            let state = probe_state(&root);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&state)?;
+            let manifest = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(state.join("session.json"))?;
+            serde_json::to_writer(
+                manifest,
+                &serde_json::json!({
+                    "version": 1,
+                    "name": session.name,
+                    "session_id": session.session_id,
+                }),
+            )?;
+            Some(bind_probe(&probe_socket(&root))?)
+        } else {
+            None
+        };
+        let host = rejects_host_probe
+            .then(|| bind_probe(&root.join("run/bkpr/d")))
+            .transpose()?;
+        let command = private_command(Path::new(env!("CARGO_BIN_EXE_bkpr")), &root);
+        let (mut helper, mut client) = spawn_helper(command, open_session)?;
+        send_hello(&mut client, PROBE_SESSION, false, false)?;
+
+        if let Some(data) = data {
+            let (mut peer, operation) = accept_probe(&data)?;
+            assert!(matches!(operation, Operation::SessionInfo));
+            if rejects_host_probe {
+                reply_to_probe(&mut peer, Ok(serde_json::json!({ "session": session })))?;
+            } else {
+                incompatible_reply(&mut peer)?;
+            }
+        }
+        if let Some(host) = host {
+            let (mut peer, operation) = accept_probe(&host)?;
+            assert!(matches!(operation, Operation::DaemonInfo));
+            incompatible_reply(&mut peer)?;
+        }
+        assert_session_refusal(&mut client, &incompatible_diagnostic())?;
+        drop(client);
+        assert!(!helper.0.wait()?.success());
+    }
+    Ok(())
+}
+
+#[test]
+fn session_open_reports_rejection_but_not_an_unverified_outcome() -> Result<()> {
+    enum OpenReply {
+        Rejected,
+        Lost,
+        Opened,
+    }
+    for reply in [OpenReply::Rejected, OpenReply::Lost, OpenReply::Opened] {
+        let temp = tempfile::tempdir_in("/tmp")?;
+        let root = temp.path().canonicalize()?;
+        private_directories(&root)?;
+        let host = bind_probe(&root.join("run/bkpr/d"))?;
+        let command = private_command(Path::new(env!("CARGO_BIN_EXE_bkpr")), &root);
+        let (mut helper, mut client) = spawn_helper(command, true)?;
+        send_hello(&mut client, PROBE_SESSION, false, false)?;
+
+        let session = probe_session();
+        let daemon = DaemonInfo {
+            daemon_id: session.daemon_id.clone(),
+            pid: std::process::id(),
+        };
+        let mut peer = loop {
+            let (mut peer, operation) = accept_probe(&host)?;
+            match operation {
+                Operation::DaemonInfo => {
+                    reply_to_probe(&mut peer, Ok(serde_json::json!({ "daemon": daemon })))?;
+                }
+                Operation::SessionOpen { name, .. } if name == PROBE_SESSION => break peer,
+                _ => anyhow::bail!("unexpected native startup operation: {operation:?}"),
+            }
+        };
+        let diagnostic = match reply {
+            OpenReply::Rejected => {
+                let reason = "host refused to open the requested session";
+                reply_to_probe(&mut peer, Err(reason))?;
+                assert_session_refusal(&mut client, reason)?;
+                drop(client);
+                assert!(!helper.0.wait()?.success());
+                continue;
+            }
+            OpenReply::Lost => {
+                drop(peer);
+                None
+            }
+            OpenReply::Opened => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(probe_state(&root))?;
+                let socket = probe_socket(&root);
+                let data = bind_probe(&socket)?;
+                let endpoint = SessionEndpoint { session, socket };
+                reply_to_probe(&mut peer, Ok(serde_json::to_value(endpoint)?))?;
+                let (mut peer, operation) = accept_probe(&data)?;
+                assert!(matches!(operation, Operation::SessionInfo));
+                incompatible_reply(&mut peer)?;
+                Some(incompatible_diagnostic())
+            }
+        };
+        let error = receive_control(&mut client).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::UnexpectedEof),
+            "{error:#}"
+        );
+        let mut stderr = String::new();
+        helper
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)?;
+        assert!(!helper.0.wait()?.success());
+        assert!(
+            stderr.contains("request outcome unknown; do not replay"),
+            "{stderr}"
+        );
+        if let Some(diagnostic) = diagnostic {
+            assert!(stderr.contains(&diagnostic), "{stderr}");
+        }
+    }
+    Ok(())
 }
 
 struct ColdHost {
