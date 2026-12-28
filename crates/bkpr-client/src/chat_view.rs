@@ -4634,6 +4634,7 @@ mod tests {
                 text: String::new(),
                 attachments,
                 current_delegation: None,
+                author_harness: None,
             },
         )
     }
@@ -5839,6 +5840,7 @@ mod tests {
                     text: text.into(),
                     attachments: Vec::new(),
                     current_delegation: None,
+                    author_harness: None,
                 },
             )
         };
@@ -6945,6 +6947,7 @@ mod tests {
                     text: text.into(),
                     attachments: Vec::new(),
                     current_delegation: None,
+                    author_harness: None,
                 },
             )
         })
@@ -7286,7 +7289,13 @@ mod tests {
             ),
             (mime, 65_537, true, false, "Widget: too large"),
             (mime, 901, true, false, "can't run on this computer"),
-            (mime, 902, true, false, "Widget off (BKPR_WIDGETS=1) · card"),
+            (
+                mime,
+                902,
+                true,
+                false,
+                "Widget off (set BKPR_WIDGETS=1) · card",
+            ),
             ("text/javascript", 900, true, false, "[image: card]"),
         ] {
             let mut message = attachment_post(1, &["card.psychoscript"]).message;

@@ -6,18 +6,84 @@ use crate::fixtures;
 use crate::model::{Command, Event, Fault, FaultKind, UploadSource};
 use bkpr_foreground_transport::{
     AttachmentDescriptor, AuthorityChanged, ChannelEntry, ChannelId, ChannelPage, ChannelUpdate,
-    HistoryBound, HistoryPage, PostOutcome,
+    HistoryBound, HistoryPage, MessageRecipient, PostOutcome,
 };
 use bkpr_mobile_core::chat_draft::{Composer, Phase, Selection, Target};
 use bkpr_mobile_core::chat_images::{Key, LoadError};
 use bkpr_mobile_core::chat_reader::{ChatTarget, LookupState};
+use bkpr_mobile_core::chat_widgets::{self, ScriptRequest};
 use bkpr_protocol::channels::{
-    AttachmentFile, AttachmentId, AttachmentMediaType, ChannelCursor, MessageId,
+    AttachmentFile, AttachmentId, AttachmentMediaType, ChannelCursor, MessageId, ParticipantId,
 };
+use bkpr_widget_client::{Programs, Support, WIDGET_MIME};
 use rune::FileHandle;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 const GONE: &str = "Channel is no longer available.";
+
+#[test]
+fn recipient_names_are_scoped_to_the_current_membership_and_watch() {
+    let addressed = |sequence| {
+        let mut page = history(sequence..=sequence, None);
+        page.messages[0].presentation.recipients = vec![MessageRecipient {
+            id: ParticipantId("target-id".into()),
+            name_at_commit: None,
+            coordinator: false,
+        }];
+        page
+    };
+    let lookup = |commands: Vec<Command>| {
+        commands.into_iter().find_map(|command| match command {
+            Command::ChannelMembers {
+                request,
+                cancel,
+                at,
+            } if at.channel.id.as_ref() == "desk" => Some((request, cancel)),
+            _ => None,
+        })
+    };
+    let result = |request, name: &str| {
+        Event::ChannelMembers(
+            request,
+            Some([(ParticipantId("target-id".into()), name.into())].into()),
+        )
+    };
+    let id = ParticipantId("target-id".into());
+    let mut reading = Reading::opening();
+    assert!(lookup(reading.update(ChannelUpdate::Snapshot(addressed(1)))).is_none());
+    assert!(lookup(reading.update(ChannelUpdate::Current)).is_none());
+    assert!(
+        reading.chat.live(),
+        "a host without a roster feed still reaches live chat"
+    );
+    let watch = reading.chat.watching();
+    assert!(lookup(reading.apply(Event::ChannelRoster(watch + 1))).is_none());
+    let (first, retired) = lookup(reading.apply(Event::ChannelRoster(watch))).unwrap();
+    let follow_up = reading.update(ChannelUpdate::Appended(addressed(2)));
+    assert!(lookup(follow_up).is_none());
+    let (current, _) = lookup(reading.apply(Event::ChannelRoster(watch))).unwrap();
+    assert!(retired.is_cancelled());
+    reading.apply(result(first, "Stale"));
+    assert_eq!(reading.chat.member_name(&id), None);
+    reading.apply(result(current, "Current"));
+    assert_eq!(reading.chat.member_name(&id), Some("Current"));
+    assert!(lookup(reading.update(ChannelUpdate::Appended(addressed(3)))).is_none());
+
+    let (closing, cancelled) = lookup(reading.apply(Event::ChannelRoster(watch))).unwrap();
+    reading.chat.pause();
+    assert!(cancelled.is_cancelled());
+    reading.act(Chat::resume);
+    reading.update(ChannelUpdate::Snapshot(addressed(3)));
+    let new_watch = reading.chat.watching();
+    assert!(lookup(reading.apply(Event::ChannelRoster(watch))).is_none());
+    assert!(lookup(reading.apply(Event::ChannelRoster(new_watch))).is_none());
+    let (returning, _) = lookup(reading.update(ChannelUpdate::Current)).unwrap();
+    reading.apply(result(closing, "Old visit"));
+    assert_eq!(reading.chat.member_name(&id), None);
+    reading.apply(result(returning, "Returning"));
+    assert_eq!(reading.chat.member_name(&id), Some("Returning"));
+}
 
 fn channel(name: &str) -> ChannelEntry {
     ChannelEntry {
@@ -619,7 +685,7 @@ fn a_post_accepted_after_leaving_or_pausing_clears_its_draft() {
             panic!("expected one post");
         };
         end(&mut reading.chat);
-        let accepted = PostOutcome::Accepted(fixtures::messages().remove(0));
+        let accepted = PostOutcome::Accepted(Box::new(fixtures::messages().remove(0)));
         reading.chat.posted(*request, accepted);
         let target = Target::new(&at.session, &at.channel);
         let draft = reading.chat.composer.draft(target).expect("draft");
@@ -757,4 +823,101 @@ fn only_the_current_load_of_an_image_can_report_lost_authority() {
     assert!(reading.chat.image(&key).busy);
     reading.apply(lost(current));
     assert!(reading.chat.authority_lost);
+}
+
+/// A live chat whose only post shows the widget `card`, and where.
+fn with_widget() -> (Reading, chat_widgets::Key) {
+    let mut page = history(1..=1, None);
+    page.messages[0].text = "![Pick one](attachment:card)".into();
+    page.messages[0].attachments = vec![fixtures::attachment(
+        "card",
+        "card.psychoscript",
+        WIDGET_MIME,
+        9,
+    )];
+    page.messages[0].attachment_spans.clear();
+    let key = chat_widgets::Key {
+        post: "message-1".into(),
+        slot: 0,
+    };
+    (Reading::live(page), key)
+}
+
+fn programs() -> Support {
+    Support::Ready(Arc::new(Programs::new("/host".into(), None, None)))
+}
+
+/// Press Run at `key`, and return the read it asks for.
+fn run_widget(reading: &mut Reading, key: &chat_widgets::Key) -> ScriptRequest {
+    let commands = reading.act(|chat, _| chat.run_widget(key.clone(), &programs()));
+    match commands.as_slice() {
+        [Command::Script { at, request }] => {
+            assert_eq!(at.channel.id.as_ref(), "desk");
+            request.clone()
+        }
+        _ => panic!("expected to read one script"),
+    }
+}
+
+#[test]
+fn only_run_reads_a_widget_and_only_the_posted_file() {
+    let (mut reading, key) = with_widget();
+    let missing = reading.act(|chat, _| chat.run_widget(key.clone(), &Support::Missing));
+    assert!(missing.is_empty());
+    let elsewhere = chat_widgets::Key {
+        slot: 1,
+        ..key.clone()
+    };
+    let elsewhere = reading.act(|chat, _| chat.run_widget(elsewhere, &programs()));
+    assert!(elsewhere.is_empty());
+
+    let posted = (reading.chat.rows().next().unwrap().attachments[0].posted).clone();
+    let request = run_widget(&mut reading, &key);
+    assert_eq!(request.posted, posted);
+    assert!(
+        reading
+            .apply(Event::Script(request.run, Ok("x".into())))
+            .is_empty()
+    );
+    let loaded = reading.chat.widgets.take_loaded();
+    assert_eq!(loaded, Some((request.run, "x".into())));
+}
+
+#[test]
+fn a_widget_ends_with_what_the_reader_leaves() {
+    type End = fn(&mut Reading);
+    let ends: [(&str, End); 5] = [
+        ("leave", |reading| reading.chat.leave()),
+        ("background", |reading| reading.chat.pause()),
+        ("closed", |reading| {
+            reading.update(ChannelUpdate::Closed);
+        }),
+        ("notification", |reading| {
+            let target = target("desk", "message-9", 9);
+            reading.act(|chat, generation| chat.enter_at(generation, target));
+        }),
+        ("gone", |reading| {
+            reading.update(ChannelUpdate::Snapshot(history(8..=9, None)));
+        }),
+    ];
+    for (name, end) in ends {
+        let (mut reading, key) = with_widget();
+        let request = run_widget(&mut reading, &key);
+        end(&mut reading);
+        assert!(!reading.chat.widgets.has(request.run), "{name}");
+        assert!(request.cancel.is_cancelled(), "{name}");
+        reading.apply(Event::Script(request.run, Err(authority())));
+        assert!(!reading.chat.authority_lost, "{name}");
+    }
+}
+
+#[test]
+fn a_running_widget_outlives_a_reconnect_and_reports_lost_authority() {
+    let (mut reading, key) = with_widget();
+    let request = run_widget(&mut reading, &key);
+    reading.update(ChannelUpdate::Retrying);
+    assert!(reading.chat.widgets.has(request.run));
+    reading.apply(Event::Script(request.run, Err(authority())));
+    assert!(reading.chat.authority_lost);
+    assert!(!reading.chat.widgets.has(request.run));
 }

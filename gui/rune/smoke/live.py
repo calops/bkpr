@@ -22,6 +22,7 @@ from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import socket
@@ -56,6 +57,7 @@ from run import (  # noqa: E402
     spawn_sshd,
     start_daemon,
     unprivileged_native,
+    wait_for,
 )
 from runtime import digest, write_json  # noqa: E402
 from usage_agent import UsageAgent, report  # noqa: E402
@@ -242,6 +244,113 @@ class Usage(Steps):
         require(client["withdrawn"], "the ended agent's usage is still shown")
 
 
+def post_widget(owned, seeder, endpoint, workspace, source, text):
+    seeded = json.loads(owned.command(
+        [seeder, endpoint, SESSION, workspace, source, source.name, "text/x-psychoscript",
+         text, "--inline-image"], timeout=60).stdout)
+    require(seeded["file"]["sha256"] == digest(source), "the posted widget differs from the fixture")
+
+
+class Still(Steps):
+    """Post a widget that the client runs and captures on a screen of the given size."""
+
+    def __init__(self, owned, seeder, endpoint, workspace, source):
+        post_widget(owned, seeder, endpoint, workspace, source, "Still widget below")
+        super().__init__({})
+
+    def verify(self, client, session, logs):
+        require(client["session"]["session_id"] == session["session_id"], "client opened a different session")
+        require(client["inline"], "the widget drew nothing")
+
+
+class Widgets(Steps):
+    """Post one widget, and look at its program whenever the client changed something.
+
+    The program is the checked one, run through its open file. It is known by its process ID and
+    birth, so a restarted one is never taken for the first.
+    """
+
+    # It draws all the time, over an area large enough to show in the CPU time.
+    SCRIPT = """
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    return ui.col({ w: "full", pad: 12, gap: 8, fill: ui.hex("#0f172a") }, [
+      ui.text("Smoke widget", { size: 15, color: ui.hex("#f8fafc") }),
+      ui.box({ key: "busy", w: "full", h: 160, fill: ui.hex("#60a5fa"), loop: "blink:1.2:0.25" }),
+    ]);
+  },
+};
+"""
+    TEXT = "\n\n".join(f"Line {line} below the widget" for line in range(60))
+    PROGRAM = re.compile(rb"/proc/self/fd/\d+")
+    SAMPLE = 3.0
+    # CPU seconds in one sample: at least while it draws, and at most while it rests.
+    WORKS, RESTS = 0.05, 0.02
+    # Each step, whether a program runs then, whether it draws, and whether it is a new one.
+    STEPS = {"offered": (False, False, False), "still-offered": (False, False, False),
+             "running": (True, True, True), "scrolled-away": (True, False, False),
+             "scrolled-back": (True, True, False), "full-screen": (True, True, False),
+             "restored": (True, True, False), "stopped": (False, False, False),
+             "running-again": (True, True, True), "left": (False, False, False),
+             "reopened": (False, False, False), "running-last": (True, True, True),
+             "background": (False, False, False), "resumed": (False, False, False)}
+
+    def __init__(self, owned, admission, seeder, endpoint, workspace, root, errors):
+        self.admission, self.client, self.seen, self.known = admission, None, {}, []
+        self.errors = errors
+        source = root / "smoke.psychoscript"
+        source.write_text(self.SCRIPT)
+        post_widget(owned, seeder, endpoint, workspace, source, "Smoke widget below")
+        super().__init__({step: lambda step=step: self.look(step) for step in self.STEPS})
+
+    def programs(self):
+        """The widget programs of the client: process ID and birth, and CPU ticks so far."""
+        found = {}
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+                state, parent, *fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if int(parent) == self.client.pid and state not in "ZX" and self.PROGRAM.fullmatch(argv[0]):
+                found[int(entry.name), int(fields[17])] = int(fields[9]) + int(fields[10])
+        return found
+
+    def look(self, step):
+        runs, draws, new = self.STEPS[step]
+        if not runs:
+            wait_for(lambda: not self.programs(), f"every widget program to end: {step}")
+        before = self.programs()
+        time.sleep(self.SAMPLE if runs else 0)
+        after = self.programs()
+        used = {key: (after[key] - before[key]) / os.sysconf("SC_CLK_TCK") for key in after if key in before}
+        self.seen[step] = {"programs": [{"pid": pid, "birth": birth, "cpu_seconds": used.get((pid, birth))}
+                                        for pid, birth in after],
+                           "connections": len(self.admission.connections)}
+        require(before.keys() == after.keys() and len(after) == runs, f"{step}: programs were {before}, then {after}")
+        if not runs:
+            return
+        (program, cpu), = used.items()
+        if new:
+            require(program not in self.known, f"{step}: an ended program is back")
+            self.known.append(program)
+        require(program == self.known[-1], f"{step}: the program was replaced")
+        require(cpu >= self.WORKS if draws else cpu <= self.RESTS, f"{step}: it used {cpu} CPU seconds")
+
+    def verify(self, client, session, logs):
+        require(client["session"]["session_id"] == session["session_id"], "client opened a different session")
+        require(self.seen.keys() == self.STEPS.keys(), f"steps are missing: {sorted(self.seen)}")
+        connections = {step: seen["connections"] for step, seen in self.seen.items()}
+        require(connections["offered"] == connections["still-offered"], "something was read before Run")
+        require(connections["running"] > connections["still-offered"], "Run read nothing")
+        require(client["full"] != client["inline"], "the widget did not fill the screen")
+        require("unkeyed sibling shift" not in self.errors.read_text(errors="replace"),
+                "the app confused the elements of a post")
+
+
 class Lifecycle(Steps):
     """Restart and stop the fixture session and change the SSH host key when the client asks to."""
 
@@ -291,7 +400,7 @@ class Lifecycle(Steps):
 
 
 def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False, lifecycle=False,
-        usage=False):
+        usage=False, widgets=None, still=None):
     cwd = Path(owned.env["HOME"])
     receipt["versions"] = pair_versions(owned, bkpr, bkprd, cwd)
     receipt["binaries"] = {exe.name: {"sha256": digest(exe)} for exe in (bkpr, bkprd, client)}
@@ -353,12 +462,29 @@ def run(owned, tools, bkpr, bkprd, client, root, out, receipt, setup_flow=False,
                 argv.append("--usage")
                 changes = Usage(UsageAgent(owned, tools, bkpr, family, endpoint, created["workspace_id"],
                                            defaults, root / "usage"))
+            elif widgets:
+                client_env["BKPR_WIDGETS"] = "1"
+                for exe in (widgets, client.with_name("bkpr-widget-host")):
+                    receipt["binaries"][exe.name] = {"sha256": digest(exe)}
+                if still:
+                    source, width, scale = still
+                    argv += ["--widget-still", "--drive-width", width, "--drive-scale", scale]
+                    receipt["still"] = {"script": digest(source), "width": width, "scale": scale}
+                    changes = Still(owned, widgets, endpoint, created["workspace_id"], source)
+                else:
+                    argv[argv.index(POST)] = Widgets.TEXT
+                    argv.append("--widgets")
+                    changes = Widgets(owned, admission, widgets, endpoint, created["workspace_id"], root,
+                                      out / "client.err")
+                    receipt["widget_programs"] = changes.seen
             pipe = subprocess.PIPE if changes else None
             started = time.monotonic()
             with (out / "client.out").open("wb") as stdout, (out / "client.err").open("wb") as stderr:
                 process = subprocess.Popen(list(map(str, argv)), cwd=client_env["HOME"], env=client_env,
                                            start_new_session=True, stdin=pipe, stdout=pipe or stdout, stderr=stderr)
                 owned.children.append(("rune-client", process))
+                if widgets and not still:
+                    changes.client = process
                 try:
                     if changes:
                         deadline = threading.Timer(CLIENT_TIMEOUT, process.kill)
@@ -452,7 +578,20 @@ def main() -> None:
                        help="follow the session through a restart, a stop and a changed SSH host key instead")
     flows.add_argument("--usage", action="store_true",
                        help="show the made-up usage of a made-up agent, a change to it and its end instead")
+    flows.add_argument("--widgets", action="store_true",
+                       help="run, hide and end a posted widget and look at its program each time instead")
+    flows.add_argument("--widget-still", type=Path, metavar="SCRIPT",
+                       help="run this widget and capture it instead, on a screen of --width points at --scale")
+    parser.add_argument("--width", type=float, default=390.0, help="with --widget-still: width of the screen in points")
+    parser.add_argument("--scale", type=float, default=2.0, help="with --widget-still: pixels per point")
+    parser.add_argument("--widget-host", type=Path, help="for both widget flows: built bkpr-widget-host executable")
+    parser.add_argument("--seeder", type=Path,
+                        help="for both widget flows: built channel_file_fixture example of bkpr-client")
     args = parser.parse_args()
+    shows_widget = args.widgets or args.widget_still is not None
+    if shows_widget != bool(args.widget_host and args.seeder):
+        parser.error("--widgets and --widget-still need --widget-host and --seeder, and they need one of them")
+    still = args.widget_still and (args.widget_still.resolve(strict=True), args.width, args.scale)
     if sys.platform != "linux" or not os.getuid() or os.getuid() != os.geteuid():
         parser.error("requires the current unprivileged Linux user")
     os.umask(0o077)
@@ -470,10 +609,15 @@ def main() -> None:
             bkpr = freeze(args.pair / "bkpr", bin_dir / "bkpr")
             bkprd = freeze(args.pair / "bkprd", bin_dir / "bkprd")
             client = freeze(args.client, bin_dir / "bkpr-rune")
+            seeder = None
+            if shows_widget:
+                # The client finds its widget program next to itself.
+                freeze(args.widget_host, bin_dir / "bkpr-widget-host")
+                seeder = freeze(args.seeder, bin_dir / "channel_file_fixture")
             owned = OwnedProcesses(private_env(root / "s"), root)
             try:
                 run(owned, tools, bkpr, bkprd, client, root, out, receipt, args.setup_flow, args.lifecycle,
-                    args.usage)
+                    args.usage, seeder, still)
             finally:
                 previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
                 try:

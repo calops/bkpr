@@ -16,7 +16,7 @@ The app keeps the pages, flow, labels, palette, glass controls and states of the
 | Verify / password dialogs | Unpinned remotes are probed (`discover_host_key`) and the fingerprint is shown; the pin is stored only after **Trust and connect**. A refused device key opens the password dialog. Installing the key (`enroll_ssh_key`) is off until ticked; the password is never stored. |
 | Workspaces | Usage card (`WatchUsage`), workspace cards with project tint, status, harness icons, expandable pane rows, **Open chat**, **New shell**; floating **New workspace** page. |
 | Pane | Breadcrumb, live terminal well (canonical scene projected to a Rune grid; viewport reported from layout), hardware keys, line composer, explicit input state. |
-| Chat | Channel rail, markdown (headings, emphasis, strike, code, quotes, rules, lists, tables, links, inline images), intents/tags, reply sources, attachments with thumbnails, preview viewer and save, upload with draft chips, older-history paging, jump to latest, post receipts. |
+| Chat | Channel rail, tinted user posts, colored agent names and known harness icons, Coordinator badges, addressed recipients, Markdown, intents/tags, reply sources, attachments with thumbnail preview and save, [chat widgets](../../docs/reference.md) (on Linux with a `bkpr-widget-host` beside the program), upload with draft chips, older-history paging, jump to latest, post receipts. |
 | Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination and notifications status; workspace Coordinator consent dialog. |
 
 Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
@@ -27,8 +27,14 @@ Notifications, clipboard consent and downloads use the shared Android host code 
 
 Deliberate:
 
+- What a page scrolls passes under the status bar and a navigation bar at the bottom, and fades into the page's colour there. Slint cuts it off at the bars. Buttons, the composer and content scrolled to either end stay clear of them.
+  - Beside a navigation bar on the left or right, as in landscape with three buttons, the page keeps to the room next to it.
+  - The remote profile's heading stays below the status bar, and its form scrolls under the heading's edge instead.
+  - With less than 160 points between the bars, or above the keyboard, the page ends at the bars, so that the focused field is never under one.
 - The device key wraps, and text uses real monospace and italic faces.
 - The chat and pane headers show the session name before the workspace.
+- Chat messages follow the system text size. Older hosts still show messages, but may not have a harness mark for the sender.
+- `Addressed:` lists the recipients recorded on a post, including on backend events. It uses a name recorded with the post when available; otherwise it uses the exact channel member's name or their ID.
 - Status pills wrap instead of running off the screen.
 - A page scrolls from anywhere across its width, not only over its column.
 - Open quota details close when their exact accounts change. Slint moves them to a tile with the same label.
@@ -62,7 +68,8 @@ cargo clippy -j8 --all-targets -- -D warnings
 cargo run -j8 --bin bkpr-rune                         # windowed offline demo
 cargo run -j8 --bin bkpr-rune -- --snap ../../target/smoke/rune/scenes/chat.png --scene chat
 #   scenes (`--list-scenes`): home manage profile settings verify password workspaces
-#   new-workspace pane chat chat-attachments chat-channels settings-solid chat-solid; add `--theme light`
+#   new-workspace pane chat chat-editorial chat-recipients chat-attachments chat-channels
+#   chat-widgets settings-solid chat-solid; add `--theme light` for light mode
 cargo run -j8 --release --bin bkpr-rune -- --perf ../../target/smoke/rune/perf.json
 #   headless GPU frame times at default (4 pt) and minimum (1 pt) blur and with glass off
 cargo test -j8 --lib blur_diagnostics -- --ignored --nocapture
@@ -78,9 +85,15 @@ python3 -I gui/rune/smoke/live.py --pair target/debug \
   --client target/gui-rune/debug/bkpr-rune --sshd "$(command -v sshd)" --out target/smoke/rune/live
 ```
 
-It reuses `gui/transport-smoke`'s fixture (private bkprd/HOME/XDG, real OpenSSH in a user namespace with a forced-command allowlist, owned-process cleanup) and runs the client headlessly with `--drive`, tapping the same controls a user would: Manage sessions, connect the remote, attach the session, back to Home, open the session card, expand the workspace, open the pane until its marker appears, submit a line until the PTY echoes it, back, Open chat, post. `--setup-flow` first adds the remote through the profile form and the Verify dialog. `--usage` instead has a made-up agent report made-up quotas through the real capture commands, and checks that the quota details show them, then a changed report, and nothing once the agent ends. `--lifecycle` instead checks what the app does when the attached session restarts (usage follows the new runtime), when it is stopped (its card says why) and when the server's host key changes (the remote is retired and stays disconnected). Captures, the client receipt and `acceptance.json` land in `--out`.
+It reuses `gui/transport-smoke`'s fixture (private bkprd/HOME/XDG, real OpenSSH in a user namespace with a forced-command allowlist, owned-process cleanup) and runs the client headlessly with `--drive`, tapping the same controls a user would: Manage sessions, connect the remote, attach the session, back to Home, open the session card, expand the workspace, open the pane until its marker appears, submit a line until the PTY echoes it, back, Open chat, post. `--setup-flow` first adds the remote through the profile form and the Verify dialog. `--usage` instead has a made-up agent report made-up quotas through the real capture commands, and checks that the quota details show them, then a changed report, and nothing once the agent ends. `--lifecycle` instead checks what the app does when the attached session restarts (usage follows the new runtime), when it is stopped (its card says why) and when the server's host key changes (the remote is retired and stays disconnected). `--widgets` instead posts a chat widget, then runs it, hides it, fills the screen with it and ends it in every way, and checks its program each time by process ID, start time and CPU time; it also needs `--widget-host` (a built `bkpr-widget-host`) and `--seeder` (the `channel_file_fixture` example of `bkpr-client`). `--widget-still SCRIPT` takes the same two and only runs and captures that widget, on a screen of `--width` points at `--scale`. Captures, the client receipt and `acceptance.json` land in `--out`.
 
-Android:
+Android, where the library that runs chat widgets comes first. It has a shell of its own, so run its commands outside `.#mobile-rune`, with the same variables:
+
+```sh
+host=experiments/psychoscript-widget/android
+nix develop --impure .#mobile-widget-host -c $host/prepare.sh             # once, and after a lock changes; needs network
+nix develop --impure .#mobile-widget-host -c $host/build.sh x86_64 debug  # the APK's ABI and profile
+```
 
 ```sh
 gui/rune/build-apk.sh x86_64 debug official   # or arm64-v8a; `release` is optimized and unsigned
@@ -89,7 +102,7 @@ gui/rune/smoke/verify-apk.sh target/gui-rune/android/bkpr-mobile-local-x86_64-de
 
 ### Reproducing a build
 
-`prepare.sh` is the only step that needs the network. It fetches Rune's pinned commit, applies the patches in `rune-sdk/`, and downloads the locked crates and Android archives. The result goes to `target/rune-sdk/source`, which `Cargo.toml` uses in place of the upstream repository. `build-apk.sh` then works offline and stops if the Rune source, an Android archive, or the SDK or NDK version differs from its pin.
+`prepare.sh` is the only step that needs the network, besides the widget library's own. It fetches Rune's pinned commit, applies the patches in `rune-sdk/`, and downloads the locked crates and Android archives. The result goes to `target/rune-sdk/source`, which `Cargo.toml` uses in place of the upstream repository. `build-apk.sh` then works offline and stops if the Rune source, an Android archive, or the SDK or NDK version differs from its pin.
 
 **Limit:** Cargo checks a crate's hash when it downloads it, not when it builds. Edits to crates already unpacked in `~/.cargo` aren't noticed.
 
@@ -106,6 +119,8 @@ The **Android APKs** workflow builds the debug app for pull requests, `main` and
 The official app's version comes from the root `Cargo.toml`: Bkpr 1.23.4 has version code 1023004, and so do its prereleases. A release tag must name that version. The Slint releases all had code 1. Android refuses a lower code, so an installed Rune release can't go back to one of them, or to an older Rune release, without being uninstalled, which deletes its SSH key and saved hosts. Undo a bad release with a newer one.
 
 The `experiment` variant, `dev.bkpr.rune.experiment`, installs beside the official app. CI doesn't build it.
+
+Every APK contains the library that runs chat widgets, each in an isolated service process. It has its own Rust version and lock file, so [build it first](#running-it), for the same ABI and profile. `build-apk.sh` refuses one that doesn't match the checkout. Nothing limits the native memory of those processes yet ([#371](https://github.com/calops/bkpr/issues/371)).
 
 Any checkout builds from the same pinned inputs. For a byte-for-byte comparison, use the same unsigned build mode, pinned tools and absolute checkout, target and toolchain paths: Cargo can derive symbol hashes from dependency paths outside the workspace, even with path remapping. A local and a CI build always differ, at least in the launcher bee.
 

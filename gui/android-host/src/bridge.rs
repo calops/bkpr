@@ -1,7 +1,8 @@
 use jni::{
-    Env,
+    Env, JValue,
     errors::{Error, Result},
-    objects::JObject,
+    jni_sig, jni_str,
+    objects::{JClass, JObject},
     refs::Global,
     vm::JavaVM,
 };
@@ -61,9 +62,60 @@ impl Bridge {
             .and_then(|current| current.clone())
     }
 
+    /// The app's class `name`, which only its own loader finds, and its application context.
+    pub(crate) fn class<'local>(
+        env: &mut Env<'local>,
+        bridge: &JObject<'_>,
+        name: &str,
+    ) -> Result<(JClass<'local>, JObject<'local>)> {
+        let owner = env.get_object_class(bridge)?;
+        let loader = env
+            .call_method(
+                &owner,
+                jni_str!("getClassLoader"),
+                jni_sig!("()Ljava/lang/ClassLoader;"),
+                &[],
+            )?
+            .l()?;
+        let name = env.new_string(name)?;
+        let class = env
+            .call_method(
+                &loader,
+                jni_str!("loadClass"),
+                jni_sig!("(Ljava/lang/String;)Ljava/lang/Class;"),
+                &[JValue::Object(&name)],
+            )?
+            .l()?;
+        let context = env
+            .call_method(
+                bridge,
+                jni_str!("context"),
+                jni_sig!("()Landroid/content/Context;"),
+                &[],
+            )?
+            .l()?;
+        Ok((env.cast_local::<JClass>(class)?, context))
+    }
+
     /// The process's Java VM.
     pub fn vm(&self) -> &JavaVM {
         &self.0.vm
+    }
+
+    /// Lay paper over the status bar and the navigation bar, each a bar's height in pixels, or 0
+    /// for none, the paper's own height and an ARGB colour. This only posts to the main thread, so
+    /// the UI thread may call it too.
+    pub fn paper_bars(&self, papers: [[i32; 3]; 2]) -> Result<()> {
+        self.with(|env, bridge| {
+            let papers: Vec<_> = papers.into_iter().flatten().map(JValue::Int).collect();
+            env.call_method(
+                bridge,
+                jni_str!("paperBars"),
+                jni_sig!("(IIIIII)V"),
+                &papers,
+            )?
+            .v()
+        })
     }
 
     pub(crate) fn with<T>(

@@ -45,6 +45,7 @@ pkgs.mkShell (
       pkgs.unzip
       pkgs.curl
       pkgs.git
+      pkgs.flock
       pkgs.python3
     ];
     CARGO_BUILD_JOBS = "8";

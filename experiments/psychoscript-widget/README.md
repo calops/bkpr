@@ -1,7 +1,9 @@
 # PsychoScript chat widgets
 
-Start the viewing client with `BKPR_WIDGETS=1` to offer **Run** on supported Linux
-terminals. `bkpr-widget-host` is required. `bkpr-widget-gpu` is optional and handles
+The viewing TUI offers **Run** by default on Linux when the terminal, kernel and
+`bkpr-widget-host` support it. Set `BKPR_WIDGETS=0` to turn it off or `BKPR_WIDGETS=1`
+to enable it explicitly. Other values turn it off, and no setting enables Run on
+macOS or other unsupported platforms. `bkpr-widget-gpu` is optional and handles
 effects the CPU painter can't draw.
 
 ## Format
@@ -21,20 +23,20 @@ fence. The viewer reports its capability to the daemon.
 ## How it works
 
 The TUI (`crates/bkpr-client/src/inline_widget.rs`) reads the posted file through the
-normal channel access check, starts `bkpr-widget-host` and sends it the script. The host
-lays the widget out and paints RGBA pixels on the CPU, which the TUI shows as ordinary
-Kitty image tiles.
+normal channel access check. `crates/bkpr-widget-client` then starts `bkpr-widget-host` and
+sends it the script. The host lays the widget out and paints RGBA pixels on the CPU, which
+the TUI shows as ordinary Kitty image tiles.
 
 A widget moves to the GPU when the CPU painter can't draw it (free rotation, blur) or took
-over 8.3 ms for 8 frames in a row. The TUI then starts `bkpr-widget-gpu` for that widget.
-The host sends a list of shapes and the glyph images it uses instead of pixels, the TUI
-passes them on, and the GPU process returns the changed pixels. The move is for good:
-what a frame costs hardly varies within one widget, and switching repaints everything. If
-the GPU process fails, it is started once more, then the CPU takes over or the widget
-stops with a message.
+over 8.3 ms for 8 frames in a row. `bkpr-widget-client` then starts `bkpr-widget-gpu` for
+that widget. The host sends a list of shapes and the glyph images it uses instead of pixels,
+`bkpr-widget-client` passes them on, and the GPU process returns the changed pixels. The move
+is for good: what a frame costs hardly varies within one widget, and switching repaints
+everything. If the GPU process fails, it is started once more, then the CPU takes over or
+the widget stops with a message.
 
-Building the drawing programs takes most of the GPU's start. When that was slow, the TUI
-runs `bkpr-widget-gpu` a second time, without any widget data, to store the result in
+Building the drawing programs takes most of the GPU's start. When that was slow,
+`bkpr-widget-client` runs it a second time, without any widget data, to store the result in
 `$XDG_CACHE_HOME/bkpr/widget-gpu`. Later starts only read it. On the test machine, a start
 fell from 580 to 140 ms on an NVIDIA card and from 390 to 16 ms on an Intel one. A new
 driver version builds and stores again. The directory can be deleted at any time.
@@ -86,8 +88,8 @@ has to read, about 1,000 tokens, and only when it writes a widget: Bkpr serves i
 words. That pointer and the guide itself appear only when the daemon knows of an attached
 client that can run widgets (`widgets` in `whoami`).
 
-Each terminal client reports that about itself, once its terminal has confirmed Kitty
-graphics, its kernel has the sandbox and it finds a `bkpr-widget-host` next to `bkpr` that
+Each terminal client reports that about itself when widgets are enabled, its terminal has
+confirmed Kitty graphics, its kernel supports the sandbox and it finds a `bkpr-widget-host`
 it can run and trusts. Run appears under the same conditions. A client that shows several
 sessions tells each of them, also those in the background. The daemon forgets it when that
 client leaves. A client over SSH reports it the same
@@ -210,7 +212,7 @@ Remaining risks:
 
 ```sh
 nix develop -c just build          # also builds the widget programs
-BKPR_WIDGETS=1 BKPR_SANDBOX_PRIVATE=1 nix develop -c just sandbox widget
+BKPR_SANDBOX_PRIVATE=1 nix develop -c just sandbox widget
 experiments/psychoscript-widget/cargo.sh test
 experiments/psychoscript-widget/cargo.sh test --test sandbox -- --ignored   # needs a GPU
 # The same against an installed package: BKPR_WIDGET_BIN=/path/to/bin

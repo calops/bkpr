@@ -7,17 +7,21 @@
 use crate::markdown::Rich;
 use crate::model::{ChannelRef, Command, Event, Fault, FaultKind, Occurrence, UploadSource};
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelUpdate, HistoryBound, PostOutcome,
-    SessionInfo,
+    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelMemberNames, ChannelUpdate, HistoryBound,
+    MessageEntry, PostOutcome, SessionInfo,
 };
 use bkpr_mobile_core::chat_draft::{Composer, Draft, Phase, Selection, Target, UploadCompletion};
 use bkpr_mobile_core::chat_history::{LiveChange, Post, PostAttachment};
 use bkpr_mobile_core::chat_images::{
     Cancellation, ImageState, Key, LoadError, StartRequest, Store, source_limit_status,
 };
+use bkpr_mobile_core::chat_markdown::ChatBlockKind;
 use bkpr_mobile_core::chat_reader::{
     self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, WatchState,
 };
+use bkpr_mobile_core::chat_widgets::{self, Widgets};
+use bkpr_protocol::channels::ParticipantId;
+use bkpr_widget_client::Support;
 use rune::{FileHandle, Pixels, TextEdit};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
@@ -45,6 +49,91 @@ pub struct Position {
     pub offset: f32,
     /// At the latest post, and staying there as posts arrive.
     pub follows: bool,
+}
+
+/// A widget to bring into view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arriving {
+    /// The widget.
+    pub key: chat_widgets::Key,
+    /// Height of its card's header as laid out, once it drew.
+    pub header: Option<f32>,
+    /// The height that header goes to: it can still be shrinking since Run.
+    pub settled: Option<f32>,
+    /// The scroll that began with the opening of its card.
+    pub fit: Option<Fit>,
+}
+
+impl Arriving {
+    fn new(key: chat_widgets::Key) -> Self {
+        Self {
+            key,
+            header: None,
+            settled: None,
+            fit: None,
+        }
+    }
+}
+
+/// One scroll of a fixed distance that goes along with a card's height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    /// Points to scroll in all.
+    pub distance: f32,
+    /// How much of it is done, from 0 to 1.
+    pub progress: f32,
+    /// Heights of the card's body where it begins and ends.
+    pub heights: [f32; 2],
+    /// Where the top of the card was on screen as it began.
+    pub top: f32,
+    /// Where the last scroll put it.
+    pub card: f32,
+}
+
+impl Fit {
+    /// Scroll `distance` points, with the top of the card at `card` on screen, while the body goes
+    /// from the first of `heights` to the second.
+    pub fn new(distance: f32, heights: [f32; 2], card: f32) -> Self {
+        Self {
+            distance,
+            progress: 0.0,
+            heights,
+            top: card,
+            card,
+        }
+    }
+
+    /// The body's opening is `progress` done, the top of the card at `card`, and the transcript at
+    /// `offset` of `end`. Returns where to put it, which `end` can hold back for a while.
+    pub fn go(&mut self, progress: f32, card: f32, [offset, end]: [f32; 2]) -> f32 {
+        let missing = card - (self.top - self.distance * progress);
+        let put = (offset + missing).min(end).max(0.0);
+        self.progress = progress;
+        self.card = card - (put - offset);
+        put
+    }
+
+    /// The body now goes to another size, for which `needed` points are missing from where the
+    /// card is. Go on from there, never back and never further than planned, which includes what
+    /// the end held back so far.
+    pub fn resized(
+        &self,
+        needed: f32,
+        heights: [f32; 2],
+        card: f32,
+        [offset, end]: [f32; 2],
+    ) -> Self {
+        // Only the end of the transcript takes back what was scrolled.
+        let from = if offset >= end - 0.5 { card } else { self.card };
+        let needed = needed - (card - from);
+        let left = from - (self.top - self.distance);
+        let distance = if self.distance < 0.0 {
+            needed.clamp(left.min(0.0), 0.0)
+        } else {
+            needed.clamp(0.0, left.max(0.0))
+        };
+        Self::new(distance, heights, from)
+    }
 }
 
 impl Default for Position {
@@ -181,6 +270,25 @@ struct Refusal {
     shown: Cell<Option<Instant>>,
 }
 
+#[derive(Default)]
+enum Members {
+    #[default]
+    NoObserver,
+    Unread,
+    Reading {
+        request: Occurrence,
+        _cancel: CancelOnDrop,
+    },
+    Read(ChannelMemberNames),
+}
+
+fn needs_member_names(post: &MessageEntry) -> bool {
+    post.presentation
+        .recipients
+        .iter()
+        .any(|recipient| recipient.name_at_commit.is_none())
+}
+
 /// One workspace's chat, with the drafts of every channel of its remote.
 pub struct Chat {
     /// Its workspace.
@@ -203,6 +311,14 @@ pub struct Chat {
     pub card: Option<Card>,
     /// The image viewer.
     pub viewer: Option<Viewer>,
+    /// The widgets the reader started. The app runs exactly these.
+    pub widgets: Widgets,
+    /// The widget the reader just ran, to be brought into view as its card opens. The app forgets
+    /// it as soon as the reader does anything else.
+    pub arriving: Option<Arriving>,
+    /// The chat was at its end when a widget was run or stopped there, and hasn't left it since:
+    /// it doesn't follow later posts, but there is nothing to jump to either.
+    pub rests_at_end: bool,
     /// A notice for the app toast.
     pub toast: Option<String>,
     /// Draft text and selection the editor must take over.
@@ -230,6 +346,7 @@ pub struct Chat {
     catalog_generation: u64,
     watch_generation: u64,
     history_request: u64,
+    members: Members,
 }
 
 impl Chat {
@@ -246,6 +363,9 @@ impl Chat {
             expanded: BTreeSet::new(),
             card: None,
             viewer: None,
+            widgets: Widgets::default(),
+            arriving: None,
+            rests_at_end: false,
             toast: None,
             restore: None,
             selection: Selection::default(),
@@ -263,6 +383,7 @@ impl Chat {
             catalog_generation: 0,
             watch_generation: 0,
             history_request: 0,
+            members: Members::default(),
         }
     }
 
@@ -271,6 +392,46 @@ impl Chat {
     /// Shown posts, oldest first.
     pub fn rows(&self) -> impl Iterator<Item = &Row> {
         self.reader.history.pages.iter().flat_map(|page| &page.rows)
+    }
+
+    /// Whether the widget at `key` is still to come into view.
+    pub fn awaits(&self, key: &chat_widgets::Key) -> bool {
+        (self.arriving.as_ref()).is_some_and(|arriving| arriving.key == *key)
+    }
+
+    /// The current channel member name for this exact ID, if observed.
+    pub(crate) fn member_name(&self, id: &ParticipantId) -> Option<&str> {
+        match &self.members {
+            Members::Read(members) => members.get(id).map(String::as_str),
+            _ => None,
+        }
+    }
+
+    fn read_member_names(&mut self, needed: bool) -> Option<Command> {
+        if !needed || !self.live() || !matches!(self.members, Members::Unread) {
+            return None;
+        }
+        let at = self.channel_ref().filter(|at| !at.channel.direct)?;
+        let request = Occurrence::fresh();
+        let cancel = Cancellation::new();
+        self.members = Members::Reading {
+            request,
+            _cancel: CancelOnDrop(cancel.clone()),
+        };
+        Some(Command::ChannelMembers {
+            at,
+            request,
+            cancel,
+        })
+    }
+
+    fn retained_need_member_names(&self) -> bool {
+        matches!(self.members, Members::Unread)
+            && self.rows().any(|post| {
+                post.recipients
+                    .iter()
+                    .any(|recipient| recipient.name_at_commit.is_none())
+            })
     }
 
     /// The selected channel's name, or empty.
@@ -500,8 +661,10 @@ impl Chat {
         self.listing = None;
         self.watch_generation = 0;
         self.history_request = 0;
+        self.members = Members::default();
         self.catalog_generation = 0;
         self.close_card();
+        self.widgets.clear();
     }
 
     fn saved_scroll(&self) -> Scroll {
@@ -615,6 +778,7 @@ impl Chat {
         };
         self.reader.watch = WatchState::Opening;
         self.watch_generation = generation;
+        self.members = Members::default();
         vec![Command::WatchChannel { at, generation }]
     }
 
@@ -628,12 +792,10 @@ impl Chat {
         self.rows().next().map(|row| row.sequence)
     }
 
-    /// The oldest shown post if `read` is the awaited read of older ones and the reader is at the
-    /// very top, the one place where the view's scroll anchor does not hold.
-    pub(crate) fn oldest_at_top(&self, read: u64) -> Option<u64> {
+    /// The oldest shown post before the reader's exact pending older page arrives.
+    pub(crate) fn oldest_before(&self, read: u64) -> Option<u64> {
         let older = matches!(self.reading, Some((HistoryBound::Before(_), _)));
-        let at_top = !self.position.follows && self.position.offset <= 0.5;
-        (older && read == self.history_request && at_top).then(|| self.oldest())?
+        (older && read == self.history_request && !self.position.follows).then(|| self.oldest())?
     }
 
     /// The history read in flight, or zero while there is none.
@@ -727,6 +889,7 @@ impl Chat {
         }
         let present: HashSet<String> = self.rows().map(|row| row.id.clone()).collect();
         let (preview, viewer) = self.reader.images.retain_posts(&present);
+        self.widgets.retain_posts(&present);
         let gone = (self.card.as_ref()).is_some_and(|card| !present.contains(&card.post));
         // Scrolling a post out of the window is no reason to give up the file it is saving.
         if (preview || gone) && !self.saving() {
@@ -1209,6 +1372,36 @@ impl Chat {
         self.load_images(requests)
     }
 
+    /// Run the widget at `key`, for the reader's own press of Run.
+    pub fn run_widget(&mut self, key: chat_widgets::Key, support: &Support) -> Vec<Command> {
+        if !self.live() {
+            return Vec::new();
+        }
+        let Some(at) = self.channel_ref() else {
+            return Vec::new();
+        };
+        let posted = self.rows().find(|row| row.id == key.post).and_then(|row| {
+            let block = row.body.iter().find(|block| {
+                block.kind == ChatBlockKind::Widget && block.image_slot == key.slot
+            })?;
+            let mut files = row.attachments.iter();
+            Some(
+                files
+                    .find(|file| file.id == block.attachment)?
+                    .posted
+                    .clone(),
+            )
+        });
+        let request = posted.and_then(|posted| self.widgets.start(key.clone(), &posted, support));
+        self.arriving = request.is_some().then(|| Arriving::new(key));
+        (request.into_iter())
+            .map(|request| Command::Script {
+                at: at.clone(),
+                request,
+            })
+            .collect()
+    }
+
     fn saving(&self) -> bool {
         self.card
             .as_ref()
@@ -1456,7 +1649,14 @@ impl Chat {
                 }
             }
             Event::Channel(watch, update) if watch == self.watch_generation => self.updated(update),
+            Event::ChannelRoster(watch) if watch == self.watch_generation => {
+                self.members = Members::Unread;
+                self.read_member_names(self.retained_need_member_names())
+                    .into_iter()
+                    .collect()
+            }
             Event::ChannelEnded(watch, result) if watch == self.watch_generation => {
+                self.members = Members::default();
                 if let Err(fault) = result
                     && !self.retires(&fault)
                     && self.reader.watch.active()
@@ -1465,6 +1665,11 @@ impl Chat {
                         WatchState::Failed(format!("Live updates stopped: {}", fault.message));
                     self.reader.images.pause_loading();
                 }
+                Vec::new()
+            }
+            Event::ChannelMembers(request, result) if matches!(&self.members, Members::Reading { request: pending, .. } if *pending == request) =>
+            {
+                self.members = Members::Read(result.unwrap_or_default());
                 Vec::new()
             }
             Event::History(read, result) if read == self.history_request => {
@@ -1477,10 +1682,15 @@ impl Chat {
                     return Vec::new();
                 }
                 let result = result.map_err(|fault| fault.message);
-                if let Some(inserted) = self.reader.history_read(result, bound, tail) {
+                let needed = if let Some(inserted) = self.reader.history_read(result, bound, tail) {
                     self.window_changed(inserted);
-                }
-                self.advance_target()
+                    self.retained_need_member_names()
+                } else {
+                    false
+                };
+                let mut commands = self.advance_target();
+                commands.extend(self.read_member_names(needed));
+                commands
             }
             Event::Image(key, attempt, result) => {
                 if !self.reader.images.is_live_attempt(&key, attempt) {
@@ -1489,6 +1699,17 @@ impl Chat {
                 self.authority_lost |= result.as_ref().is_err_and(LoadError::is_authority);
                 let (_, next) = self.reader.images.finish(&key, attempt, result);
                 self.load_images(next)
+            }
+            Event::Script(run, result) => {
+                // The script of a widget that ended meanwhile says nothing about this chat.
+                if self.widgets.has(run) {
+                    if let Err(fault) = &result {
+                        self.retires(fault);
+                    }
+                    let script = result.map_err(|fault| fault.message);
+                    self.widgets.loaded(run, script);
+                }
+                Vec::new()
             }
             Event::AttachmentPicked { request, file } => self.picked(request, file),
             Event::Saved(request, result) => {
@@ -1525,6 +1746,7 @@ impl Chat {
                 let wanted = self.reader.images.start_wanted();
                 let mut commands = self.load_images(wanted);
                 commands.extend(self.start_waiting());
+                commands.extend(self.read_member_names(self.retained_need_member_names()));
                 return commands;
             }
             ChannelUpdate::Closed => {
@@ -1532,16 +1754,21 @@ impl Chat {
                 return Vec::new();
             }
         };
+        let need_members =
+            matches!(self.members, Members::Unread) && page.messages.iter().any(needs_member_names);
         let change = self.reader.live_page(page, snapshot, self.position.follows);
         if change == LiveChange::Replace {
             self.window_changed(false);
         }
         self.reader.clear_obsolete_history_failure();
-        self.advance_target()
+        let mut commands = self.advance_target();
+        commands.extend(self.read_member_names(need_members));
+        commands
     }
 
     fn closed(&mut self) {
         self.cancel_uploads();
+        self.members = Members::default();
         let Some(closed) = self.reader.close() else {
             return;
         };
@@ -1556,6 +1783,7 @@ impl Chat {
         self.pick = None;
         self.reading = None;
         self.close_card();
+        self.widgets.clear();
         self.viewer = None;
         self.expanded.clear();
         self.dismiss();

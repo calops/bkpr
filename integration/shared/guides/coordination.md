@@ -20,6 +20,12 @@ A Coordinator can't act as the user, grant roles or bypass harness consent. A so
 
 When the authenticated user explicitly assigns you workspace Coordinator (not just lead for one task), call `role_status` with `role: coordinator`. If `grant` is null and `request.state` isn't `pending`, call `role_request` in the same turn, even if another agent holds the role. Pending isn't approval. Verify your user-approved current grant with `role_status` before acting, and don't automatically retry a denial or expiry. On a `role_wake`, call `role_status` with its role; the pointer isn't approval. Denial and expiry don't wake. Release your own grant with its exact `grant.id` from `role_status`.
 
+## Assign work on a branch
+
+As Coordinator, **choose or create the worktree before launching the agent**. Set `spec.cwd` to its absolute path on the owning host. Bkpr tracks the checkout in the pane's foreground directory. Asking an agent on `main` to run `git -C` elsewhere won't move its PR or CI tracking there.
+
+Before relying on `#events`, check the agent's branch and PR with [the launch checks](bkpr://control/reference). Do the same when reassigning an existing agent.
+
 ## Report to the user or coordinate with peers
 
 - **Standalone work:** post your own result, data or screenshot to `#desk` with `intent: report`, or a question only the user can answer with `intent: question`. Reply to the verified original user target when there is one. Default `#desk` routing already notifies the user and wakes the eligible Coordinator, so don't mention the Coordinator to wake it, wait for a lead or approval, or echo the result in `#team` or a DM. Keep ordinary progress out of `#desk`; a Coordinator coordinates when needed, but doesn't restate the result.

@@ -1,0 +1,25 @@
+// Shapes, text, a chart in the theme's colors, and eight buttons that stay lit once pressed.
+// Nothing moves, so a frame depends only on the presses before it. `matched.rs` knows the layout.
+const ui = require("@rune/ui");
+const lit = new Set();
+
+const button = (index) => ui.col({ key: `cell-${index}`, w: 10, grow: 1, h: 108, px: 18, py: 18 }, [
+  ui.box({ key: "button", w: "full", h: 72, fill: ui.hex(lit.has(index) ? "#22c55e" : "#334155"),
+    role: "button", label: `Button ${index}`, onPress() { lit.add(index); } }),
+]);
+
+module.exports = { render() { return ui.col({ w: "full", h: 432, fill: ui.hex("#0b1120") }, [
+  ui.row({ w: "full", h: 216, pad: 12, gap: 12 }, [
+    ui.col({ w: 10, grow: 1, gap: 6 }, [
+      ui.text("Matched frames", { size: 15, color: ui.hex("#f8fafc") }),
+      ui.chart({ key: "chart", type: "area", h: 120, labels: ["a", "b", "c"], series: [{ values: [-4, 3, 5] }, { values: [6, 2, 7] }] }),
+    ]),
+    ui.draw({ w: 150, h: 110, clip: 6, items: [
+      { d: "M10 50 C60 -40 100 0 140 100", stroke: "#fbbf24", width: 3, dash: [8, 6] },
+      { d: "M60 10 H130 V50 H60 Z M75 20 V40 H115 V20 Z", rule: "evenodd", fill: { from: "#22d3ee", to: "#a78bfa", angle: 90 } },
+      { d: "M30 80 a20 20 0 1 1 40 0 a20 20 0 1 1 -40 0Z", fill: "#22c55e80", stroke: "#ffffff", width: 1.5 },
+    ] }),
+  ]),
+  ui.row({ key: "first", w: "full", h: 108 }, [0, 1, 2, 3].map(button)),
+  ui.row({ key: "second", w: "full", h: 108 }, [4, 5, 6, 7].map(button)),
+]); } };

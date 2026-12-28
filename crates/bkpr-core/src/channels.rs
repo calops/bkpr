@@ -55,6 +55,8 @@ pub struct ChannelAuthority {
     pub actor: Participant,
     /// Exact authenticated agent launch; absent for the session user.
     pub launch_id: Option<String>,
+    /// Harness attested by that same launch, never supplied by a channel request.
+    pub author_harness: Option<bkpr_protocol::HarnessKind>,
     /// Whether this caller may mutate state through the current attachment.
     pub writable: bool,
     /// Whether this exact workspace is still active; only the user can inspect an archive.

@@ -35,7 +35,7 @@ pub struct Palette {
     pub pressed: Color,
     /// Links, focus rims and the primary accent.
     pub accent: Color,
-    /// Secondary accent (coordinator tags, primary buttons in light mode).
+    /// Secondary accent (primary buttons in light mode).
     pub info: Color,
     /// Success and running states.
     pub green: Color,
@@ -52,6 +52,7 @@ pub struct Palette {
     /// Opaque modal scrim when glass is off.
     solid_scrim: Color,
     table_heading: Color,
+    widget: [Rgb; 13],
 }
 
 type Rgb = [u8; 3];
@@ -89,6 +90,10 @@ impl Palette {
         let card_face = if dark { mix(ink, inset, 0.045) } else { canvas };
         let accent = pick(0x5fafd7, 0x0087af);
         let backdrop = if dark { canvas } else { inset };
+        let info = pick(0xd7875f, 0x005f87);
+        let green = pick(0x5faf00, 0x008700);
+        let amber = pick(0xd7af5f, 0x5f8700);
+        let error = pick(0xff8787, 0xaf0000);
         Self {
             dark,
             ink: color(ink),
@@ -103,16 +108,59 @@ impl Palette {
             hover: color(mix(ink, inset, if dark { 0.18 } else { 0.06 })),
             pressed: color(mix(ink, inset, if dark { 0.25 } else { 0.12 })),
             accent: color(accent),
-            info: color(pick(0xd7875f, 0x005f87)),
-            green: color(pick(0x5faf00, 0x008700)),
-            amber: color(pick(0xd7af5f, 0x5f8700)),
-            error: color(pick(0xff8787, 0xaf0000)),
+            info: color(info),
+            green: color(green),
+            amber: color(amber),
+            error: color(error),
             segment: color(if dark { mix(ink, canvas, 0.32) } else { canvas }),
             appearance: appearance.clamped(&RANGES),
             rims: (ink, accent, canvas),
             table_heading: color(mix(ink, card_face, if dark { 0.12 } else { 0.06 })),
+            widget: [
+                card_face,
+                // The pill tint of attachment cards, over the page.
+                mix(ink, card_face, if dark { 0.075 } else { 0.06 }),
+                ink,
+                mix(ink, canvas, 0.88),
+                mix(ink, canvas, 0.16),
+                mix(ink, inset, if dark { 0.18 } else { 0.06 }),
+                mix(ink, inset, if dark { 0.25 } else { 0.12 }),
+                accent,
+                green,
+                amber,
+                error,
+                info,
+                if dark { accent } else { info },
+            ],
             solid_scrim: color(mix([0, 0, 0], backdrop, if dark { 0.62 } else { 0.36 })),
         }
+    }
+
+    /// The opaque colours a chat widget starts from, in the order of
+    /// `bkpr_widget_client::encode_colors`.
+    pub fn widget_colors(&self) -> [[u8; 3]; 13] {
+        self.widget
+    }
+
+    /// Chat username ink, stable across nicknames and independent of role and harness.
+    pub(crate) fn chat_agent(&self, id: &str) -> Color {
+        const LIGHT: [u32; 6] = [0x93482e, 0x24634d, 0x694491, 0x805718, 0x34579a, 0x8c3d66];
+        const DARK: [u32; 6] = [0xffae8b, 0x9adabf, 0xdcbafb, 0xeec47d, 0xaac6ff, 0xf3a9d2];
+        let hash = id.bytes().fold(2_166_136_261_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+        });
+        let colors = if self.dark { DARK } else { LIGHT };
+        Color::srgb(colors[hash as usize % colors.len()])
+    }
+
+    /// The human post's name, backing and outline.
+    pub(crate) fn chat_user(&self) -> (Color, Color, Color) {
+        let [ink, face, rim] = if self.dark {
+            [0xa2d9f7, 0x273a47, 0x537287]
+        } else {
+            [0x155b82, 0xe9f3f9, 0xa5c1d3]
+        };
+        (Color::srgb(ink), Color::srgb(face), Color::srgb(rim))
     }
 
     /// Whether floating surfaces are blurred translucent glass rather than solid.
@@ -284,7 +332,8 @@ pub const CURVE: Easing = Easing::cubic(
 pub const CURVE_POINTS: [[f32; 2]; 2] = [[0.22, 0.80], [0.18, 1.0]];
 /// 240 ms: controls, presence and reveals inside a page.
 pub const FEEDBACK: Curve = Curve::tween(0.24, CURVE);
-/// 300 ms: pages, dialogs, menus and card reveals.
+/// 300 ms: pages, dialogs, menus and card reveals. `BarPaper.java` changes with them, so keep its
+/// duration and curve the same.
 pub const NAVIGATION: Curve = Curve::tween(NAVIGATION_SECONDS, CURVE);
 /// Length of [`NAVIGATION`].
 pub const NAVIGATION_SECONDS: f32 = 0.30;

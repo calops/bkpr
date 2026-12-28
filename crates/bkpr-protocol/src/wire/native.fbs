@@ -1195,6 +1195,7 @@ table ChannelMessage {
   attachments:[AttachmentDescriptor] (required);
   current_delegation:string;
   attachment_spans:[ChannelAttachmentSpan];
+  author_harness:HarnessKind = null;
 }
 table ChannelResponseListed {
   channels:[ChannelSummary] (required);

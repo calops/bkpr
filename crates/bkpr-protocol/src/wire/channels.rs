@@ -1,5 +1,7 @@
 use super::paths::{path_bytes, path_ref};
-use super::types::{read_text, write_optional_text, write_text};
+use super::types::{
+    read_harness_kind, read_text, write_harness_kind, write_optional_text, write_text,
+};
 use super::{Budget, generated::native_wire as g, retain_binary};
 use crate::channels::*;
 use anyhow::{Result, ensure};
@@ -1386,7 +1388,7 @@ fn write_renderable_message(
     let attachments = write_vector(b, &value.attachments, budget, |b, value, budget| {
         write_descriptor(b, value, budget, depth + 1)
     })?;
-    validate_delegation(value)?;
+    validate_renderable_attribution(value)?;
     let delegation = value
         .current_delegation
         .as_ref()
@@ -1400,6 +1402,7 @@ fn write_renderable_message(
         attachments,
         delegation,
         spans,
+        value.author_harness.map(write_harness_kind),
     ))
 }
 
@@ -1422,13 +1425,18 @@ fn read_renderable_message(
             .current_delegation()?
             .map(|id| read_id(id, budget).map(crate::roles::RoleGrantId))
             .transpose()?,
+        author_harness: v.author_harness()?.map(read_harness_kind),
     };
     message.validate_attachments()?;
-    validate_delegation(&message)?;
+    validate_renderable_attribution(&message)?;
     Ok(message)
 }
 
-fn validate_delegation(value: &ChannelMessage) -> Result<()> {
+fn validate_renderable_attribution(value: &ChannelMessage) -> Result<()> {
+    ensure!(
+        value.author_harness.is_none() || value.message.author.kind == ParticipantKind::Agent,
+        "only agent posts can carry harness attribution"
+    );
     ensure!(
         value.current_delegation.as_ref().is_none_or(|id| {
             value

@@ -3715,6 +3715,7 @@ mod tests {
                             text: "Ready for review?".into(),
                             attachments: Vec::new(),
                             current_delegation: None,
+                            author_harness: None,
                         }),
                     }),
                 );

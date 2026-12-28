@@ -1,22 +1,25 @@
 use super::{
     AuthorityChanged, Config, HostPin, MAX_ACK, MAX_METADATA, NativeClient, NativeRejection,
     PreparedNative, SessionFence, UserIdentity, control_payload, exchange, native_payload,
-    observer::{native_detached, watch_registered_with_events},
-    prepare, read_native_response, validate_identity,
+    observer::{native_detached, native_lifetime, watch_registered_with_events},
+    prepare,
+    prompts::role_activity,
+    read_native_response, validate_identity,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
+    HarnessKind, Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
     channels::{
         AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
         ChannelChangeKind, ChannelCursor, ChannelId, ChannelMessage, ChannelPost, ChannelRequest,
         ChannelResponse, ChannelSubscriptionStatus, ChannelSummary, MAX_ATTACHMENTS,
         MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS, MessageId,
-        ParticipantKind, PostIntent,
+        MessageSummary, Participant, ParticipantId, ParticipantKind, PostIntent,
     },
 };
 use futures::FutureExt as _;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::{
     fs::File,
     future::Future,
@@ -90,6 +93,28 @@ pub struct MessageEntry {
     pub attachment_spans: Vec<ChannelAttachmentSpan>,
 }
 
+/// Server-established identity of a message's author, independent of the display name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthorIdentity {
+    /// Stable channel participant identity.
+    pub id: ParticipantId,
+    /// Server-established participant category.
+    pub kind: ParticipantKind,
+    /// Authenticated agent harness at commit, when the server retained it.
+    pub harness: Option<HarnessKind>,
+}
+
+/// One participant addressed at commit time, never an assertion about notification delivery.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct MessageRecipient {
+    /// Exact participant ID from the committed message.
+    pub id: ParticipantId,
+    /// Name retained by the daemon for this exact recipient, if available.
+    pub name_at_commit: Option<String>,
+    /// This exact recipient was addressed as the Coordinator at commit time.
+    pub coordinator: bool,
+}
+
 /// Independent message attributes: a report or question may also be a reply.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MessagePresentation {
@@ -105,8 +130,10 @@ pub struct MessagePresentation {
     pub has_source: bool,
     /// Whether the daemon attributed the post to a Coordinator tenure.
     pub coordinator: bool,
-    /// Whether the daemon itself recorded the post as an event. A display name proves nothing.
-    pub backend: bool,
+    /// Committed author identity, when available.
+    pub author_identity: Option<AuthorIdentity>,
+    /// Committed recipients in the daemon's order, including for backend events.
+    pub recipients: Vec<MessageRecipient>,
 }
 
 /// An immutable attachment in the displayed post's channel.
@@ -124,6 +151,35 @@ pub struct MessageAttachment {
     pub byte_len: u32,
     /// Whether Bkpr supports a bounded thumbnail for this attachment.
     pub previewable: bool,
+    /// The posted descriptor without its host path, to compare a later read with.
+    pub posted: AttachmentDescriptor,
+}
+
+impl From<AttachmentDescriptor> for MessageAttachment {
+    fn from(descriptor: AttachmentDescriptor) -> Self {
+        let posted = without_path(descriptor);
+        let (name, mime_type) = posted.file.as_ref().map_or_else(
+            || ("PNG image".to_owned(), "image/png".to_owned()),
+            |file| (file.display_name.clone(), file.mime_type.clone()),
+        );
+        Self {
+            id: posted.id.clone(),
+            name,
+            description: posted.alt_text.clone(),
+            mime_type,
+            byte_len: posted.byte_len,
+            previewable: posted.may_have_thumbnail(),
+            posted,
+        }
+    }
+}
+
+/// A path on the owning host is of no use here.
+fn without_path(mut descriptor: AttachmentDescriptor) -> AttachmentDescriptor {
+    if let Some(file) = &mut descriptor.file {
+        file.host_path.clear();
+    }
+    descriptor
 }
 
 /// One bounded history snapshot; obtaining it does not mark the channel read.
@@ -154,13 +210,22 @@ pub enum ChannelUpdate {
     Closed,
 }
 
+/// Independent output lanes for transcript delivery and read-only member-name invalidation.
+pub struct ChannelWatchUpdates {
+    /// Capacity-one transcript queue. Its receiver owns the watch lifetime.
+    pub transcript: mpsc::Sender<ChannelUpdate>,
+    /// First notification enables current member-name lookup. Later ones invalidate that cache.
+    /// Coalesces without occupying the transcript's reserved receive slot.
+    pub roster: watch::Sender<()>,
+}
+
 /// Observe one exact channel over pinned SSH without opening a pane or marking it read.
 ///
 /// Pass the catalog's exact runtime identity, a channel selected in that session,
 /// and a dedicated `mpsc::channel(1)`. The first data update is a snapshot;
 /// a retry notice can precede it. Catch-up appends only unseen posts, or
 /// replaces the history window after a gap. Only `ChannelUpdate::Current`
-/// marks the transcript live.
+/// marks the transcript live. Passive roster registration doesn't delay the snapshot or `Current`.
 /// A true stop signal, a dropped stop sender or a closed update receiver
 /// requests bounded detach. Dropping the future immediately closes its socket.
 /// A typed Busy read retries at most twice in the same attachment with the
@@ -172,13 +237,14 @@ pub async fn watch_channel(
     session: &SessionInfo,
     selected: &ChannelEntry,
     stop: watch::Receiver<bool>,
-    updates: mpsc::Sender<ChannelUpdate>,
+    updates: ChannelWatchUpdates,
 ) -> Result<()> {
+    let ChannelWatchUpdates { transcript, roster } = updates;
     ensure!(
-        updates.max_capacity() == 1,
+        transcript.max_capacity() == 1,
         "channel update queue capacity must be one"
     );
-    if *stop.borrow() || stop.has_changed().is_err() || updates.is_closed() {
+    if *stop.borrow() || stop.has_changed().is_err() || transcript.is_closed() {
         return Ok(());
     }
     let prepared = prepare_channel_session(config, pin, session)?;
@@ -187,20 +253,48 @@ pub async fn watch_channel(
         identity,
         prepared,
         stop,
-        &updates,
+        &transcript,
         async |client, lifetime| {
-            let end = pin!(native_detached(lifetime));
-            observe_channel(client, &selected.id, &updates, end).await
+            if selected.direct {
+                let end = pin!(native_detached(lifetime));
+                return observe_channel(client, &selected.id, &transcript, end).await;
+            }
+            let mut observer = client.fork();
+            let end = pin!(native_lifetime(lifetime, |event| observe_roster_event(
+                event, &roster
+            )));
+            let mut watching = pin!(observe_channel(client, &selected.id, &transcript, end));
+            tokio::select! {
+                biased;
+                result = &mut watching => result,
+                Ok(()) = role_activity(&mut observer, false) => {
+                    roster.send_replace(());
+                    watching.await
+                }
+            }
         },
     )
     .await
+}
+
+fn observe_roster_event(
+    event: &bkpr_protocol::ClientEvent,
+    roster: &watch::Sender<()>,
+) -> Result<bool> {
+    let Some(event) = event.role_event()? else {
+        return Ok(false);
+    };
+    if event.kind == bkpr_protocol::roles::RoleEventKind::Roster {
+        roster.send_replace(());
+    }
+    Ok(true)
 }
 
 /// The durable outcome of one post attempt. Never automatically replay `Unknown`.
 #[derive(Debug)]
 pub enum PostOutcome {
     /// A matching daemon receipt supplies the canonical sequence and author.
-    Accepted(MessageEntry),
+    Accepted(Box<MessageEntry>),
     /// The attempt is known not to have posted.
     Rejected(String),
     /// The selected authority is no longer available and this attempt did not post.
@@ -620,7 +714,8 @@ fn post_outcome(
         && message.reply_to.is_none()
         && message.source.is_none()
     {
-        return PostOutcome::Accepted(MessageEntry {
+        let recipients = project_recipients(&message);
+        return PostOutcome::Accepted(Box::new(MessageEntry {
             author: message.author.display_name,
             text,
             attachment_spans,
@@ -628,26 +723,16 @@ fn post_outcome(
             presentation: MessagePresentation {
                 id: Some(message.id),
                 posted_at_ms: Some(message.posted_at_ms),
+                author_identity: Some(AuthorIdentity {
+                    id: message.author.id,
+                    kind: message.author.kind,
+                    harness: None,
+                }),
+                recipients,
                 ..MessagePresentation::default()
             },
-            attachments: attachments
-                .iter()
-                .map(|attachment| MessageAttachment {
-                    id: attachment.id.clone(),
-                    name: attachment
-                        .file
-                        .as_ref()
-                        .map_or_else(|| "PNG image".to_owned(), |file| file.display_name.clone()),
-                    description: attachment.alt_text.clone(),
-                    mime_type: attachment
-                        .file
-                        .as_ref()
-                        .map_or_else(|| "image/png".to_owned(), |file| file.mime_type.clone()),
-                    byte_len: attachment.byte_len,
-                    previewable: attachment.may_have_thumbnail(),
-                })
-                .collect(),
-        });
+            attachments: attachments.iter().cloned().map(Into::into).collect(),
+        }));
     }
     PostOutcome::Unknown("unconfirmed native post receipt".to_owned())
 }
@@ -784,6 +869,70 @@ pub async fn find_workspace_channel(
     })
     .await
     .context("foreground SSH channel lookup deadline expired")?
+}
+
+/// Names in a current snapshot of one channel's members, keyed by exact participant identity.
+pub type ChannelMemberNames = BTreeMap<ParticipantId, String>;
+
+/// Read the selected channel's current member names over a separate pinned read connection.
+///
+/// Uses the exact live session, bounds the complete lookup by `deadline` and the metadata budget,
+/// and grants no input, posting or mention-selection authority.
+pub async fn read_channel_member_names(
+    config: &Config,
+    pin: &HostPin,
+    identity: &UserIdentity,
+    session: &SessionInfo,
+    selected: &ChannelEntry,
+    deadline: Duration,
+) -> Result<ChannelMemberNames> {
+    let prepared = prepare_channel_session(config, pin, session)?;
+    let (_, names) = timeout(
+        deadline,
+        exchange(config, identity, prepared, None, async |client, _| {
+            member_names(client, &selected.id, deadline).await
+        }),
+    )
+    .await
+    .context("foreground SSH channel member lookup deadline expired")??;
+    Ok(names)
+}
+
+fn list_members(channel_id: &ChannelId, after: Option<ParticipantId>) -> Operation {
+    Operation::Channels {
+        request: ChannelRequest::ListMembers {
+            channel_id: channel_id.clone(),
+            after,
+            limit: MAX_PAGE_LIMIT,
+        },
+    }
+}
+
+async fn member_names(
+    client: &mut NativeClient<'_>,
+    channel_id: &ChannelId,
+    deadline: Duration,
+) -> Result<ChannelMemberNames> {
+    let mut names = ChannelMemberNames::new();
+    let mut after = None;
+    let mut bytes = 0;
+    loop {
+        let operation = list_members(channel_id, after.clone());
+        let response = read_channel_operation(client, &operation, deadline, None).await?;
+        let (participants, next) = checked_members(response, after.as_ref())?;
+        for participant in participants {
+            bytes += participant.id.as_ref().len() + participant.display_name.len();
+            ensure!(
+                bytes <= MAX_METADATA,
+                "native channel roster exceeded the metadata budget"
+            );
+            names.insert(participant.id, participant.display_name);
+        }
+        let Some(next) = next else {
+            return Ok(names);
+        };
+        after = Some(next);
+    }
 }
 
 /// Read one page for a channel selected from this exact live session over pinned SSH.
@@ -924,6 +1073,9 @@ pub struct AttachmentBytes {
     pub name: String,
     /// Declared media type, not a safety guarantee.
     pub mime_type: String,
+    /// The descriptor the bytes were verified against, without its host path. The ID can lead
+    /// to another file than the one in a post, so compare it with the posted one.
+    pub found: AttachmentDescriptor,
 }
 
 /// Largest attachment file the native bulk transfer admits, inclusive.
@@ -994,8 +1146,11 @@ pub async fn download_attachment_with_progress(
         deadline,
         max_bytes,
         progress,
-        |mut destination, name, mime_type| {
+        |mut destination, found| {
             destination.rewind()?;
+            let MessageAttachment {
+                name, mime_type, ..
+            } = found;
             Ok(DownloadedAttachment {
                 file: destination,
                 name,
@@ -1031,11 +1186,12 @@ pub async fn read_attachment(
         deadline,
         max_bytes,
         |_, _| {},
-        |bytes, name, mime_type| {
+        |bytes, found| {
             Ok(AttachmentBytes {
                 bytes,
-                name,
-                mime_type,
+                name: found.name,
+                mime_type: found.mime_type,
+                found: found.posted,
             })
         },
     )
@@ -1054,7 +1210,7 @@ async fn receive_attachment<D, T>(
     deadline: Duration,
     max_bytes: u64,
     progress: impl FnMut(u64, u64) + Send + 'static,
-    finish: impl FnOnce(D, String, String) -> Result<T> + Send + 'static,
+    finish: impl FnOnce(D, MessageAttachment) -> Result<T> + Send + 'static,
 ) -> Result<T>
 where
     D: std::io::Write + Send + 'static,
@@ -1085,11 +1241,12 @@ where
                 attachment.id == attachment_id,
                 "unexpected download identity"
             );
-            let file = attachment.file.context("download omitted file metadata")?;
+            let file = (attachment.file.as_ref()).context("download omitted file metadata")?;
             ensure!(
                 file.session_id == session.session_id,
                 "attachment belongs to a different session"
             );
+            let sha256 = file.sha256.clone();
             let total = u64::from(attachment.byte_len);
             ensure!(total <= max_bytes, "attachment exceeds the download limit");
             let mut bridge = SyncIoBridge::new(stream);
@@ -1101,8 +1258,8 @@ where
                     bkpr_protocol::bulk::receive(&mut bridge, &mut output, total)?
                 };
                 ensure!(bridge.read(&mut [0])? == 0, "bytes after attachment FIN");
-                verify_attachment_digest(&file.sha256, &digest)?;
-                finish(destination, file.display_name, file.mime_type)
+                verify_attachment_digest(&sha256, &digest)?;
+                finish(destination, attachment.into())
             })
             .await?
         }),
@@ -1499,6 +1656,38 @@ fn user_can_post(channel: &ChannelSummary) -> bool {
     !channel.direct && channel.role_thread.is_none_or(|thread| !thread.archived)
 }
 
+fn checked_members(
+    response: ChannelResponse,
+    after: Option<&ParticipantId>,
+) -> Result<(Vec<Participant>, Option<ParticipantId>)> {
+    let ChannelResponse::Members {
+        participants,
+        next_after,
+    } = response
+    else {
+        bail!("native channel member lookup returned an unexpected response");
+    };
+    ensure!(
+        participants.len() <= usize::from(MAX_PAGE_LIMIT),
+        "native channel member list exceeded the requested page size"
+    );
+    let mut previous = after;
+    for participant in &participants {
+        ensure!(
+            previous.is_none_or(|id| id < &participant.id),
+            "native channel member list did not advance in ID order"
+        );
+        previous = Some(&participant.id);
+    }
+    ensure!(
+        next_after
+            .as_ref()
+            .is_none_or(|id| { participants.last().is_some_and(|last| &last.id == id) }),
+        "native channel member list continuation did not match the page boundary"
+    );
+    Ok((participants, next_after))
+}
+
 fn checked_channel_list(
     response: ChannelResponse,
     workspace: &str,
@@ -1614,6 +1803,31 @@ fn check_history(
     })
 }
 
+fn project_recipients(message: &MessageSummary) -> Vec<MessageRecipient> {
+    message
+        .mentions
+        .iter()
+        .map(|id| {
+            let coordinator = message
+                .coordinator_addressee
+                .as_ref()
+                .filter(|holder| holder.kind == ParticipantKind::Agent && &holder.id == id);
+            let named = coordinator.or_else(|| {
+                message
+                    .mention_spans
+                    .iter()
+                    .map(|span| &span.participant)
+                    .find(|participant| &participant.id == id)
+            });
+            MessageRecipient {
+                id: id.clone(),
+                name_at_commit: named.map(|participant| participant.display_name.clone()),
+                coordinator: coordinator.is_some(),
+            }
+        })
+        .collect()
+}
+
 fn project_history(
     response: ChannelResponse,
     channel: &ChannelId,
@@ -1630,40 +1844,31 @@ fn project_history(
     Ok(HistoryPage {
         messages: messages
             .into_iter()
-            .map(|entry| MessageEntry {
-                author: entry.message.author.display_name,
-                text: entry.text,
-                attachment_spans: entry.attachment_spans,
-                sequence: entry.message.sequence,
-                presentation: MessagePresentation {
-                    id: Some(entry.message.id),
-                    posted_at_ms: Some(entry.message.posted_at_ms),
-                    intent: entry.message.intent,
-                    reply_to: entry.message.reply_to,
-                    has_source: entry.message.source.is_some(),
-                    coordinator: entry.message.role.is_some(),
-                    backend: entry.message.author.kind
-                        == bkpr_protocol::channels::ParticipantKind::System,
-                },
-                attachments: entry
-                    .attachments
-                    .into_iter()
-                    .map(|attachment| {
-                        let previewable = attachment.may_have_thumbnail();
-                        let (name, mime_type) = attachment.file.map_or_else(
-                            || ("PNG image".to_owned(), "image/png".to_owned()),
-                            |file| (file.display_name, file.mime_type),
-                        );
-                        MessageAttachment {
-                            id: attachment.id,
-                            byte_len: attachment.byte_len,
-                            description: attachment.alt_text,
-                            previewable,
-                            name,
-                            mime_type,
-                        }
-                    })
-                    .collect(),
+            .map(|entry| {
+                let recipients = project_recipients(&entry.message);
+                MessageEntry {
+                    author: entry.message.author.display_name,
+                    text: entry.text,
+                    attachment_spans: entry.attachment_spans,
+                    sequence: entry.message.sequence,
+                    presentation: MessagePresentation {
+                        id: Some(entry.message.id),
+                        posted_at_ms: Some(entry.message.posted_at_ms),
+                        intent: entry.message.intent,
+                        reply_to: entry.message.reply_to,
+                        has_source: entry.message.source.is_some(),
+                        coordinator: entry.message.role.as_ref().is_some_and(|role| {
+                            role.role == bkpr_protocol::roles::WorkspaceRole::Coordinator
+                        }),
+                        author_identity: Some(AuthorIdentity {
+                            id: entry.message.author.id,
+                            kind: entry.message.author.kind,
+                            harness: entry.author_harness,
+                        }),
+                        recipients,
+                    },
+                    attachments: entry.attachments.into_iter().map(Into::into).collect(),
+                }
             })
             .collect(),
         next_before,
@@ -1676,8 +1881,7 @@ fn project_history(
 mod tests {
     use super::*;
     use bkpr_protocol::channels::{
-        ChannelChange, ChannelEvent, ChannelSummary, MembershipMode, MessageId, MessageSummary,
-        Participant, ParticipantId, ParticipantKind,
+        ChannelChange, ChannelSummary, MembershipMode, MessageId, ParticipantId, ParticipantKind,
     };
 
     #[test]
@@ -1898,11 +2102,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                let (Operation::Channels { request: expected }, response) =
-                    script.next().expect("unexpected channel request")
-                else {
-                    panic!("fixture expected a channel request");
-                };
+                let (expected, response) = script.next().expect("unexpected native request");
                 let mut stream = stream.compat();
                 let mut header = [0; wire::HEADER_LEN];
                 stream.read_exact(&mut header).await.unwrap();
@@ -1915,10 +2115,20 @@ mod tests {
                 else {
                     panic!("expected an authenticated request");
                 };
-                let Operation::Channels { request } = *request else {
-                    panic!("expected a channel operation");
-                };
-                assert_eq!(request, expected);
+                match (*request, expected) {
+                    (
+                        Operation::Channels { request },
+                        Operation::Channels { request: expected },
+                    ) => {
+                        assert_eq!(request, expected);
+                    }
+                    (Operation::Roles { request }, Operation::Roles { request: expected }) => {
+                        assert_eq!(request, expected);
+                    }
+                    (actual, expected) => {
+                        panic!("unexpected native operation {actual:?}; expected {expected:?}")
+                    }
+                }
                 frame.clear();
                 wire::write_frame(
                     &mut frame,
@@ -2423,7 +2633,7 @@ mod tests {
             attachment_spans: Vec::new(),
         };
         assert!(matches!(
-            PostProgress::Resolved(PostOutcome::Accepted(accepted))
+            PostProgress::Resolved(PostOutcome::Accepted(Box::new(accepted)))
                 .finish(Err(anyhow::anyhow!("could not detach"))),
             PostOutcome::Accepted(message) if message.sequence == 4
         ));
@@ -2433,14 +2643,14 @@ mod tests {
     async fn cancelling_post_cleanup_keeps_the_verified_receipt() {
         let (stop, cancelled) = tokio::sync::oneshot::channel();
         let outcome = settle_post(async { cancelled.await.unwrap() }, async |progress| {
-            *progress = PostProgress::Resolved(PostOutcome::Accepted(MessageEntry {
+            *progress = PostProgress::Resolved(PostOutcome::Accepted(Box::new(MessageEntry {
                 author: "Author".into(),
                 text: "exact text".into(),
                 sequence: 4,
                 presentation: MessagePresentation::default(),
                 attachments: Vec::new(),
                 attachment_spans: Vec::new(),
-            }));
+            })));
             stop.send(()).unwrap();
             std::future::pending().await
         })
@@ -2488,7 +2698,12 @@ mod tests {
         message.coordinator_addressee = Some(coordinator.clone());
         assert!(
             matches!(outcome(message.clone()), PostOutcome::Accepted(post)
-            if post.text == "plain body" && post.sequence == 7)
+            if post.text == "plain body" && post.sequence == 7
+                && post.presentation.recipients == [MessageRecipient {
+                    id: coordinator.id.clone(),
+                    name_at_commit: Some(coordinator.display_name.clone()),
+                    coordinator: true,
+                }])
         );
         message.mentions.clear();
         assert!(matches!(outcome(message.clone()), PostOutcome::Unknown(_)));
@@ -2552,6 +2767,20 @@ mod tests {
                 download_only: false,
             }),
         }
+    }
+
+    #[test]
+    fn an_attachment_keeps_its_posted_identity_but_no_host_path() {
+        let posted = descriptor("card.psychoscript");
+        let shown = MessageAttachment::from(posted.clone());
+        assert_eq!(shown.name, "card.psychoscript");
+        assert_eq!(shown.mime_type, "text/plain");
+        let (kept, file) = (shown.posted.file.unwrap(), posted.file.unwrap());
+        assert_eq!(kept.host_path, std::path::Path::new(""));
+        assert_eq!(
+            (kept.session_id, kept.sha256, kept.download_only),
+            (file.session_id, file.sha256, file.download_only)
+        );
     }
 
     #[test]
@@ -2708,6 +2937,7 @@ mod tests {
                     text: "Original text".into(),
                     attachments: Vec::new(),
                     current_delegation: None,
+                    author_harness: None,
                 })
                 .collect(),
             next_before,
@@ -2720,29 +2950,187 @@ mod tests {
     }
 
     #[test]
-    fn only_daemon_authored_posts_are_marked_as_events() {
+    fn history_keeps_same_named_agents_role_and_harness_independent() {
+        use bkpr_protocol::roles::{RoleAttribution, RoleGrantId, WorkspaceRole};
+
         let channel = ChannelId("selected".into());
         let mut response = history(channel.as_ref(), &[7, 8], None, None);
         let ChannelResponse::History { messages, .. } = &mut response else {
             unreachable!();
         };
-        for post in messages.iter_mut() {
-            post.message.author.kind = ParticipantKind::Agent;
-            post.message.author.display_name = "Bkpr".into();
+        for (post, id) in messages.iter_mut().zip(["older-agent", "codex-agent"]) {
+            post.message.author = Participant {
+                id: ParticipantId(id.into()),
+                kind: ParticipantKind::Agent,
+                display_name: "Coordinator".into(),
+            };
         }
-        messages[1].message.author.kind = ParticipantKind::System;
-        messages[1].message.event = Some(Box::new(ChannelEvent {
-            kind: "ci.job_failed".into(),
-            id: "ci.job_failed:github.com:1".into(),
-            url: None,
-        }));
-        let marked: Vec<_> = project_history(response, &channel, HistoryBound::Latest, 2)
-            .unwrap()
-            .messages
-            .into_iter()
-            .map(|post| (post.author, post.presentation.backend))
-            .collect();
-        assert_eq!(marked, [("Bkpr".into(), false), ("Bkpr".into(), true)]);
+        messages[0].message.role = Some(RoleAttribution {
+            role: WorkspaceRole::Coordinator,
+            grant_id: RoleGrantId("recorded-tenure".into()),
+        });
+        messages[1].author_harness = Some(HarnessKind::Codex);
+
+        let page = project_history(response, &channel, HistoryBound::Latest, 2).unwrap();
+        let [older, codex] = page.messages.as_slice() else {
+            panic!("expected both posts");
+        };
+        let older_author = older.presentation.author_identity.as_ref().unwrap();
+        let codex_author = codex.presentation.author_identity.as_ref().unwrap();
+        assert_eq!(older_author.id.as_ref(), "older-agent");
+        assert_eq!(codex_author.id.as_ref(), "codex-agent");
+        assert!(older.presentation.coordinator);
+        assert!(older_author.harness.is_none());
+        assert!(!codex.presentation.coordinator);
+        assert_eq!(codex_author.harness, Some(HarnessKind::Codex));
+    }
+
+    #[tokio::test]
+    async fn lookup_keys_same_named_members_by_id_and_refuses_a_stalled_boundary() {
+        let channel = ChannelId(WATCH_CHANNEL.into());
+        let named = |id: &str| Participant {
+            id: ParticipantId(id.into()),
+            kind: ParticipantKind::Agent,
+            display_name: "Mira".into(),
+        };
+        let (first, last) = (named("agent-1"), named("agent-2"));
+        let page = |participant, next_after| {
+            read_success(ChannelResponse::Members {
+                participants: vec![participant],
+                next_after,
+            })
+        };
+        let start = || {
+            (
+                list_members(&channel, None),
+                page(first.clone(), Some(first.id.clone())),
+            )
+        };
+        let continuation = || list_members(&channel, Some(first.id.clone()));
+        let names = channel_script(
+            [start(), (continuation(), page(last.clone(), None))],
+            async |client| member_names(client, &channel, CHANNEL_WATCH_IO_TIMEOUT).await,
+        )
+        .await
+        .unwrap();
+        assert_eq!(names.get(&first.id), Some(&first.display_name));
+        assert_eq!(names.get(&last.id), Some(&last.display_name));
+        let result = channel_script(
+            [start(), (continuation(), page(first.clone(), None))],
+            async |client| member_names(client, &channel, CHANNEL_WATCH_IO_TIMEOUT).await,
+        )
+        .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("did not advance in ID order")
+        );
+    }
+
+    #[test]
+    fn history_projects_exact_recipients_even_without_body_spans() {
+        let channel = ChannelId("selected".into());
+        let mut response = history(channel.as_ref(), &[7, 8, 9], None, None);
+        let ChannelResponse::History { messages, .. } = &mut response else {
+            unreachable!();
+        };
+        let agent = |id: &str, name: &str| Participant {
+            id: ParticipantId(id.into()),
+            kind: ParticipantKind::Agent,
+            display_name: name.into(),
+        };
+        let holder = agent("holder", "Sam at commit");
+        let teammate = agent("teammate", "Mira at commit");
+        let retired = ParticipantId("retired".into());
+        for i in [0, 2] {
+            messages[i].message.author.kind = ParticipantKind::System;
+            messages[i].message.event = Some(Box::new(bkpr_protocol::channels::ChannelEvent {
+                kind: "ci.job_failed".into(),
+                id: format!("ci.job_failed:{}", i),
+                url: None,
+            }));
+        }
+        messages[0].message.mentions = vec![retired.clone(), holder.id.clone()];
+        messages[0].message.coordinator_addressee = Some(holder.clone());
+        messages[1].message.mentions = vec![teammate.id.clone()];
+        messages[1].text = "@Mira check the logs".into();
+        messages[1].message.mention_spans =
+            vec![bkpr_protocol::channels::ChannelResolvedMentionSpan {
+                start: 0,
+                end: 5,
+                participant: teammate.clone(),
+            }];
+        messages[2].text = "No committed recipients even if it says @Mira.".into();
+        let page = project_history(response, &channel, HistoryBound::Latest, 3).unwrap();
+        let addressed = |i: usize| &page.messages[i].presentation.recipients;
+        assert_eq!(
+            addressed(0),
+            &[
+                MessageRecipient {
+                    id: retired,
+                    name_at_commit: None,
+                    coordinator: false
+                },
+                MessageRecipient {
+                    id: holder.id,
+                    name_at_commit: Some(holder.display_name),
+                    coordinator: true,
+                },
+            ]
+        );
+        assert_eq!(
+            addressed(1),
+            &[MessageRecipient {
+                id: teammate.id,
+                name_at_commit: Some(teammate.display_name),
+                coordinator: false,
+            },]
+        );
+        assert!(addressed(2).is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_roster_registration_is_passive_and_ignores_approval_notices() {
+        use bkpr_protocol::roles::{RoleEvent, RoleEventKind, RoleRequest, RoleResponse};
+
+        let response = Response {
+            version: bkpr_protocol::PROTOCOL_VERSION,
+            ok: true,
+            result: Some(Payload::Roles(RoleResponse::Activity {})),
+            error: None,
+            failure: None,
+        };
+        channel_script(
+            [(
+                Operation::Roles {
+                    request: RoleRequest::Activity { eligible: false },
+                },
+                response,
+            )],
+            async |client| role_activity(client, false).await.unwrap(),
+        )
+        .await;
+
+        let (roster, mut names) = watch::channel(());
+        let event = |kind, revision| {
+            bkpr_protocol::ClientEvent::roles_changed(RoleEvent { kind, revision })
+        };
+        assert!(observe_roster_event(&event(RoleEventKind::Approvals, 1), &roster).unwrap());
+        assert!(
+            !names.has_changed().unwrap(),
+            "approval traffic invalidated names"
+        );
+        for revision in 2..10 {
+            assert!(
+                observe_roster_event(&event(RoleEventKind::Roster, revision), &roster).unwrap()
+            );
+        }
+        names.changed().await.unwrap();
+        assert!(
+            !names.has_changed().unwrap(),
+            "one roster burst produced multiple pending updates"
+        );
     }
 
     #[test]

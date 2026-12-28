@@ -20,6 +20,8 @@ pub enum BackLayer {
     Consent,
     /// The chat's full-screen image.
     Viewer,
+    /// The chat's full-screen widget.
+    Widget,
     /// A dialog of the remote pages.
     Modal,
     /// The quota details.
@@ -45,6 +47,7 @@ struct BackTarget {
 enum Subject {
     Prompt(PromptId),
     Image(Place, Key),
+    Widget(Place, u64),
     Dialog(Place, Modal),
     Usage(UsageRef),
     Place(Place),
@@ -139,6 +142,8 @@ impl AppState {
             Some(BackLayer::Consent)
         } else if chat.is_some_and(|chat| chat.viewer.is_some()) {
             Some(BackLayer::Viewer)
+        } else if chat.is_some_and(|chat| chat.widgets.maximized().is_some()) {
+            Some(BackLayer::Widget)
         } else if model.modal.is_some() && !creation {
             Some(BackLayer::Modal)
         } else if model.page == Page::Workspaces
@@ -175,7 +180,9 @@ impl AppState {
             BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => {
                 !self.model.creating() && !self.model.saving_profile()
             }
-            BackLayer::Viewer | BackLayer::Usage | BackLayer::ChannelMenu => true,
+            BackLayer::Viewer | BackLayer::Widget | BackLayer::Usage | BackLayer::ChannelMenu => {
+                true
+            }
         }
     }
 
@@ -187,6 +194,10 @@ impl AppState {
             BackLayer::Viewer => {
                 let viewer = model.chat.as_ref()?.viewer.as_ref()?;
                 Subject::Image(self.place(), viewer.key.clone())
+            }
+            BackLayer::Widget => {
+                let (run, _) = model.chat.as_ref()?.widgets.maximized()?;
+                Subject::Widget(self.place(), run)
             }
             BackLayer::Modal | BackLayer::NewWorkspace => {
                 Subject::Dialog(self.place(), model.modal.clone()?)
@@ -214,6 +225,12 @@ impl AppState {
                             .and_then(|chat| chat.viewer.as_ref())
                             .is_some_and(|viewer| viewer.key == *key)
                 }
+                Subject::Widget(place, run) => {
+                    self.place() == *place
+                        && (model.chat.as_ref())
+                            .and_then(|chat| chat.widgets.maximized())
+                            .is_some_and(|(shown, _)| shown == *run)
+                }
                 Subject::Dialog(place, modal) => {
                     self.place() == *place
                         && (model.modal.as_ref()).is_some_and(|shown| shown.same_form(modal))
@@ -235,6 +252,10 @@ impl AppState {
             // A consent is refused, never skipped, so nothing underneath moves.
             BackLayer::Consent => self.act(|model| model.answer_prompt(false)),
             BackLayer::Viewer => self.chat(|chat, _| chat.close_image()),
+            BackLayer::Widget => self.chat(|chat, _| {
+                chat.widgets.restore();
+                Vec::new()
+            }),
             BackLayer::Usage => self.act(|model| {
                 model.open_usage(None);
             }),
@@ -313,8 +334,10 @@ impl AppState {
         started.is_some_and(|at| self.shown_since().is_some_and(|since| at > since))
     }
 
-    /// `rt` has just handed a frame to the screen.
+    /// Note what the frame `rt` just handed to the screen shows for the first time.
     pub(crate) fn drew(&self, rt: &Runtime<Self>) {
+        // Only a built view knows how much room its widgets have.
+        self.present_widgets();
         if self.model.foreground
             && self.asks()
             && self.shown_since().is_none()

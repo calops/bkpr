@@ -3,7 +3,12 @@
 use crate::chat_markdown::{
     AttachmentCaption, ChatAttachment, ChatBlock, InlineText, chat_markdown_with_attachments,
 };
-use bkpr_foreground_transport::{ChannelEntry, HistoryBound, MessageEntry, PostIntent};
+use bkpr_foreground_transport::{
+    AuthorIdentity, ChannelEntry, HistoryBound, MessageEntry, MessageRecipient, PostIntent,
+};
+use bkpr_protocol::channels::{AttachmentDescriptor, ParticipantId};
+use bkpr_widget_client::is_widget;
+use chrono::{DateTime, Local};
 use std::collections::VecDeque;
 
 /// Pages a window holds before it drops the far end.
@@ -29,6 +34,8 @@ pub struct PostAttachment {
     pub glyph: String,
     /// Whether a thumbnail and preview exist.
     pub previewable: bool,
+    /// The posted descriptor, for a widget to be compared with.
+    pub posted: AttachmentDescriptor,
     /// Link key of the attachment's caption in the body, or empty without one.
     pub inline_action: String,
 }
@@ -40,10 +47,12 @@ pub struct Post<T> {
     pub sequence: u64,
     /// Message ID, or empty from an older server.
     pub id: String,
-    /// Author.
+    /// Author's display name at commit.
     pub author: String,
-    /// Local `%b %-d · %H:%M`, or empty.
-    pub timestamp: String,
+    /// Authenticated participant and optional historical harness, independent of the name.
+    pub author_identity: Option<AuthorIdentity>,
+    /// Commit timestamp in the viewer's time zone.
+    pub timestamp: Option<DateTime<Local>>,
     /// Intent tag.
     pub intent: PostIntent,
     /// Whether it replies to another post.
@@ -52,12 +61,43 @@ pub struct Post<T> {
     pub source: bool,
     /// Whether the workspace Coordinator posted it.
     pub coordinator: bool,
-    /// Whether Bkpr itself posted it.
-    pub backend: bool,
+    /// Committed targets of the message, independent of body, intent and delivery.
+    pub recipients: Vec<MessageRecipient>,
     /// Markdown blocks.
     pub body: Vec<ChatBlock<T>>,
     /// Attachments in post order.
     pub attachments: Vec<PostAttachment>,
+}
+
+impl<T> Post<T> {
+    /// The addressed line, using a stamped name before any exact live member name or the ID.
+    pub fn recipient_line<'a>(
+        &self,
+        mut name_of: impl FnMut(&ParticipantId) -> Option<&'a str>,
+    ) -> Option<String> {
+        if self.recipients.is_empty() {
+            return None;
+        }
+        let mut line = String::from("Addressed: ");
+        for (index, recipient) in self.recipients.iter().enumerate() {
+            if index != 0 {
+                line.push_str(", ");
+            }
+            if recipient.coordinator {
+                line.push_str("@coordinator (");
+            }
+            let name = recipient
+                .name_at_commit
+                .as_deref()
+                .or_else(|| name_of(&recipient.id))
+                .unwrap_or(recipient.id.as_ref());
+            line.extend(name.chars().filter(|character| !character.is_control()));
+            if recipient.coordinator {
+                line.push(')');
+            }
+        }
+        Some(line)
+    }
 }
 
 impl<T: InlineText> From<MessageEntry> for Post<T> {
@@ -91,6 +131,7 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                     size: attachment_size(attachment.byte_len),
                     previewable: attachment.previewable,
                     byte_len: attachment.byte_len,
+                    posted: attachment.posted,
                 }
             })
             .collect();
@@ -101,6 +142,7 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                 name: attachment.name.clone(),
                 description: attachment.description.clone(),
                 previewable: attachment.previewable,
+                widget: is_widget(&attachment.posted),
             })
             .collect();
         let body = chat_markdown_with_attachments(
@@ -121,21 +163,17 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
             sequence: message.sequence,
             id,
             author: message.author,
+            author_identity: message.presentation.author_identity,
             timestamp: message
                 .presentation
                 .posted_at_ms
-                .and_then(|ms| chrono::DateTime::from_timestamp_millis(i64::try_from(ms).ok()?))
-                .map(|time| {
-                    time.with_timezone(&chrono::Local)
-                        .format("%b %-d · %H:%M")
-                        .to_string()
-                })
-                .unwrap_or_default(),
+                .and_then(|ms| DateTime::from_timestamp_millis(i64::try_from(ms).ok()?))
+                .map(|time| time.with_timezone(&Local)),
             intent: message.presentation.intent,
             reply: message.presentation.reply_to.is_some(),
             source: message.presentation.has_source,
             coordinator: message.presentation.coordinator,
-            backend: message.presentation.backend,
+            recipients: message.presentation.recipients,
             body,
             attachments,
         }
@@ -246,6 +284,20 @@ impl<R: PostRows> Page<R> {
 
 fn message_bytes(message: &MessageEntry) -> usize {
     message.author.len()
+        + message
+            .presentation
+            .author_identity
+            .as_ref()
+            .map_or(0, |author| author.id.as_ref().len())
+        + message
+            .presentation
+            .recipients
+            .iter()
+            .map(|recipient| {
+                recipient.id.as_ref().len()
+                    + recipient.name_at_commit.as_ref().map_or(0, String::len)
+            })
+            .sum::<usize>()
         + message.text.len()
         + message
             .attachments

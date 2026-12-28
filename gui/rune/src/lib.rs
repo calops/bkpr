@@ -33,6 +33,7 @@ pub mod terminal;
 pub mod theme;
 pub mod ui;
 pub mod views;
+pub mod widgets;
 pub mod worker;
 
 #[cfg(target_os = "android")]

@@ -1071,10 +1071,15 @@ permissions; an SSH client must not interpret a remote path as local.
 sending the file. For an old PNG this operation creates a read-only snapshot
 on demand; reading history does not.
 
-Chat widgets are off by default. Start the viewing client with `BKPR_WIDGETS=1 bkpr`
-to opt in on Linux. Run requires confirmed terminal graphics, the packaged widget
-host and kernel sandbox support. Other clients, including macOS, keep the file and
-description. Nothing runs when you open Chat.
+Chat widgets are on by default in the Linux TUI. **Run** requires confirmed Kitty
+graphics, a trusted widget host and kernel sandbox support on the viewing machine,
+even when the session is remote. Start the client with `BKPR_WIDGETS=0 bkpr` to
+turn widgets off or `BKPR_WIDGETS=1 bkpr` to enable them explicitly. Other values
+(including an empty value) disable widgets. The Rune app's Linux development build
+follows the same rules. The Android app runs each widget in an isolated process of its
+own, without a setting. macOS and other unsupported platforms keep the file and
+description without **Run**, even with `BKPR_WIDGETS=1`.
+Opening Chat doesn't fetch or run the script.
 
 To share a widget, attach a UTF-8 `.psychoscript` file (1 byte through 64 KiB)
 and reference it in the same post with `![description](attachment:ID)`. Press
