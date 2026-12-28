@@ -3316,6 +3316,13 @@ impl Model {
             Page::Pane => self.pane.as_ref().is_some_and(|pane| pane.resumes),
             _ => false,
         };
+        let refused = self.presented_attachment()
+            .and_then(|id| self.remote(id))
+            .filter(|remote| matches!(&remote.conn, Conn::Failed(fault) if fault.kind == FaultKind::SessionList))
+            .map(|remote| remote.id().to_owned());
+        if let Some(remote) = refused {
+            self.show_failure(&remote);
+        }
         self.reconcile();
         self.push_changed();
         self.advance_alert();
@@ -3619,7 +3626,7 @@ impl Model {
                     Err(fault) if fault.kind == FaultKind::SessionList => {
                         entry.session_refresh_error = Some(fault.message);
                     }
-                    Err(fault) if fault.kind != FaultKind::Offline => {
+                    Err(fault) if !self.metadata_failure_is_local(&remote, &fault.kind) => {
                         let message = format!("Could not refresh sessions: {}", fault.message);
                         self.host_failed(&remote, message, fault.kind, true);
                     }
@@ -3696,6 +3703,9 @@ impl Model {
                     return;
                 };
                 let presented = position == 0 && self.page == Page::Workspaces;
+                let local_failure = result.as_ref().is_err_and(|fault| {
+                    self.metadata_failure_is_local(&self.visits[position].remote, &fault.kind)
+                });
                 let visit = &mut self.visits[position];
                 visit.supersede_read(None);
                 match result {
@@ -3721,7 +3731,7 @@ impl Model {
                             self.start_usage();
                         }
                     }
-                    Err(fault) if fault.kind == FaultKind::Offline => {
+                    Err(fault) if local_failure => {
                         visit.status = Some(fault.message);
                     }
                     Err(fault) => {
@@ -4070,15 +4080,28 @@ impl Model {
         }
     }
 
-    /// Whether the page on screen shows something of `remote`.
-    fn presents(&self, remote: &str) -> bool {
+    fn metadata_failure_is_local(&self, remote: &str, kind: &FaultKind) -> bool {
+        *kind == FaultKind::Offline
+            || (*kind == FaultKind::Other && self.presented_attachment() == Some(remote))
+    }
+
+    /// The pane or chat route currently on screen, whether live or paused.
+    fn presented_attachment(&self) -> Option<&str> {
         match self.page {
-            Page::Workspaces => self.visit().map(|visit| &visit.remote),
-            Page::Pane => self.pane.as_ref().map(|pane| &pane.remote),
-            Page::Chat => self.chat.as_ref().map(|chat| &chat.place.remote),
+            Page::Pane => self.pane.as_ref().map(|pane| pane.remote.as_str()),
+            Page::Chat => self.chat.as_ref().map(|chat| chat.place.remote.as_str()),
             _ => None,
         }
-        .is_some_and(|shown| shown == remote)
+    }
+
+    /// Whether the page on screen shows something of `remote`.
+    fn presents(&self, remote: &str) -> bool {
+        let presented = if self.page == Page::Workspaces {
+            self.visit().map(|visit| visit.remote.as_str())
+        } else {
+            self.presented_attachment()
+        };
+        presented == Some(remote)
     }
 
     /// Leave the page on screen for Manage, where the remote's card says why it did not connect
@@ -5231,6 +5254,117 @@ mod tests {
                 ),
                 reconnects
             );
+        }
+    }
+
+    #[test]
+    fn a_delayed_list_timeout_does_not_close_or_grant_input_to_the_pane() {
+        let mut model = workspaces();
+        model.back();
+        model.open_manage();
+        let listing = model.remote("cli").unwrap().generation;
+        model.back();
+        model.open_session("cli", "s1", None);
+        model.open_pane("pane-shell");
+        let watch = model.pane.as_ref().unwrap().generation;
+        model.apply(Event::Running(watch, true));
+        model.take_commands();
+
+        model.apply(Event::Sessions {
+            remote: "cli".into(),
+            generation: listing,
+            result: Err(Fault::other("list deadline expired")),
+        });
+        assert_eq!(model.page, Page::Pane);
+        assert!(model.remote("cli").unwrap().connected());
+        assert!(!model.pane_input(PaneInput::Text("before grant".into())));
+        assert!(model.take_commands().is_empty());
+        model.apply(Event::Input(watch, PaneInputOutcome::Enabled, None));
+        assert!(model.pane_input(PaneInput::Text("after grant".into())));
+    }
+
+    #[test]
+    fn a_delayed_catalog_timeout_does_not_interrupt_another_sessions_chat_or_post() {
+        let mut model = workspaces();
+        model.back();
+        model.open_session("cli", "s2", None);
+        let abandoned = model.visit().unwrap().generation;
+        model.back();
+        model.open_session("cli", "s1", None);
+        model.open_chat("workspace-rune");
+        make_chat_live(&mut model);
+        let (_, cancel) = start_post(&mut model, "one dispatch");
+
+        model.apply(Event::Catalog {
+            generation: abandoned,
+            result: Err(Fault::other("inspection deadline expired")),
+        });
+        assert_eq!(model.page, Page::Chat);
+        let chat = model.chat.as_ref().unwrap();
+        assert!(chat.live());
+        assert_eq!(chat.draft().unwrap().text, "one dispatch");
+        assert!(!cancel.is_cancelled());
+        assert!(model.take_commands().is_empty());
+    }
+
+    #[test]
+    fn paused_pane_and_chat_return_to_the_list_refusal_and_wait_for_retry() {
+        for page in [Page::Pane, Page::Chat] {
+            let mut model = workspaces();
+            model.back();
+            model.open_manage();
+            model.apply(Event::Sessions {
+                remote: "cli".into(),
+                generation: model.remote("cli").unwrap().generation,
+                result: Err(list_refusal()),
+            });
+            model.back();
+            model.open_session("cli", "s1", None);
+            if page == Page::Pane {
+                model.open_pane("pane-shell");
+            } else {
+                model.open_chat("workspace-rune");
+                make_chat_live(&mut model);
+                model.with_chat(|chat, _| {
+                    chat.edit("unsent".into(), Selection::default());
+                    Vec::new()
+                });
+            }
+            assert_eq!(model.page, page);
+            model.set_foreground(false);
+            model.take_commands();
+
+            model.set_foreground(true);
+            assert_eq!(model.page, Page::Manage);
+            assert_eq!(failure(&model, "cli"), list_refusal().message);
+            assert!(model.remote_offline("cli"));
+            assert!(model.visit().unwrap().catalog.is_some());
+            assert!(model.pane.is_none());
+            if page == Page::Chat {
+                let chat = model.chat.as_ref().unwrap();
+                assert!(!chat.live());
+                assert_eq!(chat.draft().unwrap().text, "unsent");
+            }
+            assert!(!model.take_commands().iter().any(|command| matches!(
+                command,
+                Command::Connect { .. }
+                    | Command::ListSessions { .. }
+                    | Command::WatchPane { .. }
+                    | Command::WatchChannel { .. }
+                    | Command::PaneInput { .. }
+                    | Command::Post { .. }
+            )));
+
+            model.retry("cli");
+            discovered(&mut model);
+            assert_eq!(model.page, Page::Manage);
+            assert!(!model.take_commands().iter().any(|command| matches!(
+                command,
+                Command::WatchPane { .. }
+                    | Command::WatchChannel { .. }
+                    | Command::PaneInput { .. }
+                    | Command::Post { .. }
+            )));
         }
     }
 
