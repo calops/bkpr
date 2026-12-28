@@ -643,9 +643,12 @@ pub fn ensure_server(
         Err(error) if unavailable(&error) => {}
         Err(error) => return Err(error),
     }
-    if inspect_host(host, Some(cancellation)).is_err_and(|error| unavailable(&error))
-        && private_directory(&paths.state_root, false)?
-    {
+    let host_absent = match inspect_host(host, Some(cancellation)) {
+        Ok(_) => false,
+        Err(error) if unavailable(&error) => true,
+        Err(error) => return Err(error),
+    };
+    if host_absent && private_directory(&paths.state_root, false)? {
         match private_file(&paths.state_root.join("owner.lock"), false) {
             Ok(file) => match file.try_lock_exclusive() {
                 Ok(()) => FileExt::unlock(&file)?,
@@ -710,17 +713,21 @@ fn open_on_host(
         },
         cancellation,
     )?;
-    let endpoint: SessionEndpoint = serde_json::from_value(value)?;
-    ensure!(
-        endpoint.socket == paths.socket && endpoint.session.daemon_id == owner.daemon_id,
-        "host opened a session outside the selected namespace or incarnation"
-    );
-    let observed = inspect_cancellable(paths, Some(cancellation))?;
-    ensure!(
-        observed == endpoint.session,
-        "session changed during preparation"
-    );
-    Ok(observed)
+    // A successful open may have changed native state even if verification fails.
+    let verify = || {
+        let endpoint: SessionEndpoint = serde_json::from_value(value)?;
+        ensure!(
+            endpoint.socket == paths.socket && endpoint.session.daemon_id == owner.daemon_id,
+            "host opened a session outside the selected namespace or incarnation"
+        );
+        let observed = inspect_cancellable(paths, Some(cancellation))?;
+        ensure!(
+            observed == endpoint.session,
+            "session changed during preparation"
+        );
+        Ok(observed)
+    };
+    verify().map_err(transport::mark_outcome_unknown)
 }
 
 fn startup_runtime() -> Result<tokio::runtime::Runtime> {
