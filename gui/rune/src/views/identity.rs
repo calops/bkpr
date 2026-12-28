@@ -4,7 +4,7 @@ use super::pane::breadcrumb;
 use crate::fonts::block_line;
 use crate::theme::{self, Palette};
 use crate::ui::{Blur, GlassLayer, announced, glass, mono, sans, server_name};
-use rune::{El, col, row, text};
+use rune::{El, TextStyle, col, row, text};
 
 /// The connection or creation status of a catalog, not a navigation action.
 pub(super) enum CatalogStatus<'a> {
@@ -12,6 +12,30 @@ pub(super) enum CatalogStatus<'a> {
     Offline(&'a str),
     /// A brief status of a creation requested from the current visit.
     Creation(&'a str),
+}
+
+impl CatalogStatus<'_> {
+    fn font(scale: f32) -> TextStyle {
+        sans(12.0 * scale, 600.0)
+    }
+
+    /// The announced status label, independent of the surface behind it.
+    pub(super) fn label(self, scale: f32, p: &Palette) -> El {
+        let (key, caption, ink) = match self {
+            Self::Offline(caption) => ("offline-status", caption, p.error),
+            Self::Creation(caption) => ("creation-status", caption, p.secondary),
+        };
+        announced(
+            text(caption.to_owned())
+                .key(key)
+                .role("status")
+                .label(caption.to_owned())
+                .font(Self::font(scale))
+                .color(ink)
+                .min_w(0.0)
+                .truncate(),
+        )
+    }
 }
 
 /// The identity shown by a catalog, with a connection glyph only for a named session.
@@ -52,8 +76,7 @@ impl IdentityPill {
     ) -> Self {
         let offline = matches!(status, Some(CatalogStatus::Offline(_)));
         let name_font = mono(15.0, 700.0);
-        let status_font = sans(12.0 * scale, 600.0);
-        let context_height = block_line(&status_font).max(15.0);
+        let context_height = block_line(&CatalogStatus::font(scale)).max(15.0);
         let height = theme::BACK_SIZE.max(block_line(&name_font) + context_height + 3.0);
         let title = |name: &str| {
             text(name.to_owned())
@@ -76,22 +99,7 @@ impl IdentityPill {
                 .min_w(0.0)
                 .truncate()
         });
-        let status = status.map(|status| {
-            let (key, caption, ink) = match status {
-                CatalogStatus::Offline(caption) => ("offline-status", caption, p.error),
-                CatalogStatus::Creation(caption) => ("creation-status", caption, p.secondary),
-            };
-            announced(
-                text(caption.to_owned())
-                    .key(key)
-                    .role("status")
-                    .label(caption.to_owned())
-                    .font(status_font)
-                    .color(ink)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-        });
+        let status = status.map(|status| status.label(scale, p));
         let content = if let Some(host) = host {
             col().child(heading).child(
                 row()

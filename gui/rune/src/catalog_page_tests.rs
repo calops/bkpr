@@ -5,7 +5,7 @@ use super::{
     glass, keyed, offset, painted, scene, scroll_part_way, tap,
 };
 use crate::fixtures;
-use crate::model::{Conn, Creation};
+use crate::model::{Conn, Creation, Summary};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 fn bounds<const N: usize>(stepper: &Stepper, keys: [&str; N]) -> [[f32; 4]; N] {
@@ -302,12 +302,91 @@ fn the_server_glyph_stays_with_the_session_name() {
 }
 
 #[test]
-fn offline_status_floats_over_scrolling_rows_and_away_from_actions() {
-    for (name, control, route) in [
-        ("home", "settings", Page::Home),
-        ("manage", "back", Page::Manage),
-        ("workspaces", "back", Page::Workspaces),
-    ] {
+fn sessions_heading_scrolls_with_its_settings_button() {
+    for (size, scale, format) in [(PHONE, 1.0, "portrait"), ((300.0, 620.0), 2.0, "narrow")] {
+        let mut stepper = scene("home", size, true, glass(true));
+        stepper.runtime_mut().set_system_text_scale(scale);
+        stepper.update(|s: &mut AppState, _: &mut Tx| {
+            let session = fixtures::sessions().remove(0);
+            let Some(Summary::Ready(workspaces)) =
+                s.model.remotes[0].summaries.get_mut(&session.session_id)
+            else {
+                panic!("session has no workspace summary");
+            };
+            workspaces.extend((0..20).map(|i| (format!("test-{i}"), format!("Project {i}"), 1)));
+            s.backend = Backend::Recorded(Vec::new());
+        });
+        stepper.step_frames(5).expect("catalog and text scale");
+        let shown = elements(&stepper);
+        let title = keyed(&shown, "title");
+        let settings = keyed(&shown, "settings");
+        assert_eq!(title.text.as_deref(), Some("Sessions"));
+        assert!(!title.text_cut);
+        assert!(title.rect[0] + title.rect[2] <= settings.rect[0]);
+        aligned(
+            center_y(title.rect),
+            center_y(settings.rect),
+            "Sessions title",
+        );
+        let footer = bounds(&stepper, ["manage-sessions"]);
+        capture(&mut stepper, &format!("home-online-{format}"));
+
+        tap(&mut stepper, "settings");
+        stepper.step_frames(25).expect("open Settings");
+        assert_eq!(stepper.state().model.page, Page::Settings);
+        tap(&mut stepper, "back");
+        stepper.step_frames(25).expect("return from Settings");
+        assert_eq!(stepper.state().model.page, Page::Home);
+
+        stepper.runtime_mut().wheel(180.0, 320.0, -180.0);
+        stepper.step_frames(60).expect("scroll Sessions");
+        let rest = offset(&stepper, "home");
+        assert!(rest > 60.0);
+        for key in ["title", "settings"] {
+            assert_eq!(keyed(&elements(&stepper), key).visible[3], 0.0, "{key}");
+        }
+        assert_eq!(bounds(&stepper, ["manage-sessions"]), footer);
+        capture(&mut stepper, &format!("home-online-{format}-scrolled"));
+
+        tap(&mut stepper, "manage-sessions");
+        stepper.step_frames(25).expect("open Manage sessions");
+        assert_eq!(stepper.state().model.page, Page::Manage);
+        tap(&mut stepper, "back");
+        stepper
+            .step_frames(25)
+            .expect("return from Manage sessions");
+        assert_eq!(stepper.state().model.page, Page::Home);
+        assert_offset(&stepper, "home", rest, "back to scrolled Sessions");
+
+        stepper.runtime_mut().wheel(180.0, 320.0, 180.0);
+        stepper.step_frames(60).expect("scroll back to the heading");
+        stepper.update(|s: &mut AppState, _: &mut Tx| {
+            let session = fixtures::sessions().remove(0);
+            let Some(Summary::Ready(workspaces)) =
+                s.model.remotes[0].summaries.get_mut(&session.session_id)
+            else {
+                panic!("session has no workspace summary");
+            };
+            workspaces.truncate(2);
+            s.act(|m| m.set_foreground(false));
+            s.act(|m| m.set_foreground(true));
+        });
+        stepper.step_frame().expect("offline layout");
+        let shown = elements(&stepper);
+        let status = keyed(&shown, "offline-status");
+        assert!(!keyed(&shown, "title").text_cut, "{format}: title clipped");
+        assert!(
+            !status.text_cut && status.visible[2..] == status.rect[2..],
+            "{format}: offline status clipped"
+        );
+        assert_eq!(bounds(&stepper, ["manage-sessions"]), footer);
+        capture(&mut stepper, &format!("home-offline-{format}"));
+    }
+}
+
+#[test]
+fn offline_status_floats_over_scrolling_rows_and_away_from_back() {
+    for (name, route) in [("manage", Page::Manage), ("workspaces", Page::Workspaces)] {
         for (size, scale, format) in [(PHONE, 1.0, "portrait"), ((300.0, 620.0), 2.0, "narrow")] {
             let mut stepper = scene(name, size, true, glass(true));
             stepper.runtime_mut().set_system_text_scale(scale);
@@ -333,7 +412,7 @@ fn offline_status_floats_over_scrolling_rows_and_away_from_actions() {
                 });
             }
             stepper.step_frames(5).expect("catalog and text scale");
-            let fixed = ["breadcrumb", control, name];
+            let fixed = ["breadcrumb", "back", name];
             let connected = bounds(&stepper, fixed);
             let pill_y = center_y(connected[0]);
             let button_y = center_y(connected[1]);
@@ -433,16 +512,9 @@ fn offline_status_floats_over_scrolling_rows_and_away_from_actions() {
                         .contains("workspace-rune")
                 );
             }
-            tap(&mut stepper, control);
-            stepper.step_frame().expect("adjacent control");
-            assert_eq!(
-                stepper.state().model.page,
-                if route == Page::Home {
-                    Page::Settings
-                } else {
-                    Page::Home
-                },
-            );
+            tap(&mut stepper, "back");
+            stepper.step_frame().expect("adjacent Back");
+            assert_eq!(stepper.state().model.page, Page::Home);
         }
     }
 }

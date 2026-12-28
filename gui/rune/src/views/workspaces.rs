@@ -1,8 +1,6 @@
 //! The session's workspaces: workspace cards and pane rows.
 
-use super::{
-    CatalogControl, CatalogIdentity, CatalogStatus, Insets, catalog_header, catalog_page, usage,
-};
+use super::{CatalogIdentity, CatalogStatus, Insets, catalog_header, catalog_page, usage};
 use crate::app::{AppState, ScrollPlace};
 use crate::icons;
 use crate::model::{Creation, Visit};
@@ -81,10 +79,9 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
         creation.map(CatalogStatus::Creation)
     };
     let header = catalog_header(
+        s,
         CatalogIdentity::Session { name: title, host },
-        CatalogControl::back(s, p),
         status,
-        s.type_scale.get(),
         insets,
         p,
     );
@@ -110,7 +107,7 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
         "workspaces",
         ScrollPlace::Visit(visit.occurrence),
         insets,
-        header,
+        Some(header),
         children,
         create,
         p,

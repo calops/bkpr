@@ -153,48 +153,22 @@ pub fn pinned_back(
         )
 }
 
-/// The single control beside a catalog heading.
-pub(super) enum CatalogControl {
-    /// Back to Sessions, at the start of a nested heading.
-    Back(El),
-    /// Settings, at the end of the Sessions heading.
-    Settings(El),
-}
-
-impl CatalogControl {
-    /// A Back action that only closes the page it was drawn for.
-    pub(super) fn back(s: &AppState, p: &Palette) -> Self {
-        Self::Back(back_button(
-            "Back to sessions",
-            p,
-            Blur::Plate,
-            s.closes(BackLayer::Page),
-        ))
-    }
-}
-
 /// A floating catalog heading and the space it leaves above the first row at rest.
 pub(super) struct CatalogHeader {
     chrome: El,
     list_top: f32,
 }
 
-/// The glass catalog identity and its adjacent navigation control.
+/// The glass catalog identity and Back button of a nested catalog.
 fn catalog_header(
+    s: &AppState,
     identity: CatalogIdentity<'_>,
-    control: CatalogControl,
     status: Option<CatalogStatus<'_>>,
-    scale: f32,
     insets: Insets,
     p: &Palette,
 ) -> CatalogHeader {
-    let identity = IdentityPill::catalog(identity, status, scale, p);
-    let nested = matches!(control, CatalogControl::Back(_));
-    let control_height = if nested {
-        theme::BACK_SIZE
-    } else {
-        theme::GLASS_HEIGHT
-    };
+    let identity = IdentityPill::catalog(identity, status, s.type_scale.get(), p);
+    let control_height = theme::BACK_SIZE;
     let height = identity.height.max(control_height);
     let top = theme::BACK_INSET;
     let edge = (insets.width - COLUMN).max(0.0) / 2.0 + top;
@@ -202,28 +176,21 @@ fn catalog_header(
     let identity_top = top + (height - identity.height) / 2.0;
     let offset = edge + control_height + 8.0;
     let mut glass = GlassLayer::new(p);
-    match control {
-        CatalogControl::Back(button) => {
-            glass.surface(
-                "back",
-                control_height / 2.0,
-                |e| {
-                    e.size(control_height, control_height).pin(
-                        Some(edge),
-                        Some(control_top),
-                        None,
-                        None,
-                    )
-                },
-                button,
-            );
-            identity.place(&mut glass, [offset, identity_top, edge], |e| e, p);
-        }
-        CatalogControl::Settings(button) => {
-            identity.place(&mut glass, [edge, identity_top, offset], |e| e, p);
-            glass.plain(button.pin(None, Some(control_top), Some(edge), None));
-        }
-    }
+    glass.surface(
+        "back",
+        control_height / 2.0,
+        |e| {
+            e.size(control_height, control_height)
+                .pin(Some(edge), Some(control_top), None, None)
+        },
+        back_button(
+            "Back to sessions",
+            p,
+            Blur::Plate,
+            s.closes(BackLayer::Page),
+        ),
+    );
+    identity.place(&mut glass, [offset, identity_top, edge], |e| e, p);
     CatalogHeader {
         chrome: col()
             .key("page-header")
@@ -235,16 +202,17 @@ fn catalog_header(
     }
 }
 
-/// A catalog that scrolls under its glass heading and reserves the footer for actions.
+/// A scrolling catalog with optional floating heading and footer action.
 pub(super) fn catalog_page(
     key: &'static str,
     place: ScrollPlace,
     insets: Insets,
-    header: CatalogHeader,
+    header: Option<CatalogHeader>,
     children: Vec<El>,
     action: Option<El>,
     p: &Palette,
 ) -> El {
+    let top = header.as_ref().map_or(theme::BACK_INSET, |h| h.list_top);
     col()
         .w_full()
         .h_full()
@@ -252,11 +220,11 @@ pub(super) fn catalog_page(
             key,
             place,
             insets,
-            [header.list_top, theme::GLASS_HEIGHT + 30.0],
+            [top, theme::GLASS_HEIGHT + 30.0],
             children,
             p,
         ))
-        .child(header.chrome)
+        .children(header.map(|h| h.chrome))
         .children(action.map(|action| {
             col()
                 .items_center()

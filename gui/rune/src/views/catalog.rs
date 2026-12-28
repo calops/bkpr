@@ -1,8 +1,8 @@
 //! Sessions home, Manage sessions, the SSH host profile editor and Settings.
 
 use super::{
-    Bars, CatalogControl, CatalogIdentity, CatalogStatus, Insets, catalog_header, catalog_page,
-    catalog_status, pinned_back,
+    Bars, CatalogIdentity, CatalogStatus, Insets, catalog_header, catalog_page, catalog_status,
+    pinned_back,
 };
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
@@ -11,8 +11,8 @@ use crate::model::{Conn, FaultKind, Load, Page, ProfileFields, Remote, Summary};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
-    form_field, form_heading, form_scroll, glass_button, host_label, mono, panel, pill, sans,
-    section_title, server_name, spinner, switch, toggle,
+    form_field, form_heading, form_scroll, glass_button, host_label, mono, page_header, panel,
+    pill, sans, section_title, server_name, spinner, switch, toggle,
 };
 use bkpr_foreground_transport::SessionEntry;
 use rune::{El, col, row, text};
@@ -50,7 +50,16 @@ fn connection_notice(s: &AppState) -> Vec<String> {
 
 /// Sessions home.
 pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
-    let mut children = Vec::new();
+    let settings = glass_button(
+        "settings",
+        &icons::SETTINGS,
+        None,
+        "Settings",
+        p,
+        |s: &mut AppState| s.act(|model| model.open_settings()),
+    )
+    .shrink_by(0.0);
+    let mut children = vec![page_header("Sessions", false, Some(settings), p)];
     if !s.model.hosts_loaded {
         children.push(catalog_status("Opening saved remotes…", p).key("loading"));
     }
@@ -76,30 +85,17 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
             .key("empty"),
         );
     }
+    if let Some(offline) = remote_offline_caption(s) {
+        children.push(CatalogStatus::Offline(&offline).label(s.type_scale.get(), p));
+    }
     if !notices.is_empty() {
         children.push(catalog_status(notices, p));
     }
-    let offline = remote_offline_caption(s);
-    let header = catalog_header(
-        CatalogIdentity::Title("Sessions"),
-        CatalogControl::Settings(glass_button(
-            "settings",
-            &icons::SETTINGS,
-            None,
-            "Settings",
-            p,
-            |s: &mut AppState| s.act(|model| model.open_settings()),
-        )),
-        offline.as_deref().map(CatalogStatus::Offline),
-        s.type_scale.get(),
-        insets,
-        p,
-    );
     catalog_page(
         "home",
         ScrollPlace::Page(Page::Home),
         insets,
-        header,
+        None,
         children,
         Some(glass_button(
             "manage-sessions",
@@ -267,10 +263,9 @@ pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
     children.push(key_panel(s, p));
     let offline = remote_offline_caption(s);
     let header = catalog_header(
+        s,
         CatalogIdentity::Title("Manage sessions"),
-        CatalogControl::back(s, p),
         offline.as_deref().map(CatalogStatus::Offline),
-        s.type_scale.get(),
         insets,
         p,
     );
@@ -291,7 +286,7 @@ pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
         "manage",
         ScrollPlace::Page(Page::Manage),
         insets,
-        header,
+        Some(header),
         children,
         add,
         p,
