@@ -792,12 +792,10 @@ impl Chat {
         self.rows().next().map(|row| row.sequence)
     }
 
-    /// The oldest shown post if `read` is the awaited read of older ones and the reader is at the
-    /// very top, the one place where the view's scroll anchor does not hold.
-    pub(crate) fn oldest_at_top(&self, read: u64) -> Option<u64> {
+    /// The oldest shown post before the reader's exact pending older page arrives.
+    pub(crate) fn oldest_before(&self, read: u64) -> Option<u64> {
         let older = matches!(self.reading, Some((HistoryBound::Before(_), _)));
-        let at_top = !self.position.follows && self.position.offset <= 0.5;
-        (older && read == self.history_request && at_top).then(|| self.oldest())?
+        (older && read == self.history_request && !self.position.follows).then(|| self.oldest())?
     }
 
     /// The history read in flight, or zero while there is none.

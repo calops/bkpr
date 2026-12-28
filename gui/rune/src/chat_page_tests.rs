@@ -3,6 +3,7 @@
 use super::*;
 use crate::chat::{Status, card_key};
 use crate::consent::ClipboardAnswer;
+use bkpr_foreground_transport::{AuthorIdentity, PostIntent};
 use bkpr_mobile_core::chat_widgets;
 use bkpr_protocol::channels::AttachmentId;
 use bkpr_widget_client::{Input, Programs, Support, WIDGET_MIME, encode_colors};
@@ -646,6 +647,99 @@ fn older_posts_keep_the_one_shown_in_place_under_the_system_bars() {
         (stepper.runtime_mut()).set_safe_area([40.0, 0.0, 24.0, 0.0]);
         stepper.step_frames(30).expect("bars");
         older_posts_arrive(&mut stepper, from_top);
+    }
+}
+
+#[test]
+fn older_pages_preserve_the_visible_body_across_editorial_boundaries() {
+    fn archive_page(
+        sequences: RangeInclusive<u64>,
+        older: Option<u64>,
+        kind: ParticipantKind,
+        intent: PostIntent,
+    ) -> HistoryPage {
+        let mut page = numbered(sequences, older);
+        for message in &mut page.messages {
+            message.author = "Archive author".to_owned();
+            message.text = format!("Archive {}", message.sequence);
+            message.attachments.clear();
+            message.attachment_spans.clear();
+            message.presentation.author_identity = Some(AuthorIdentity {
+                id: ParticipantId("archive-author".into()),
+                kind,
+                harness: None,
+            });
+            message.presentation.intent = intent;
+            message.presentation.posted_at_ms = Some(1_766_160_000_000 + message.sequence * 1_000);
+        }
+        page
+    }
+
+    fn body_y(stepper: &Stepper) -> f32 {
+        elements(stepper)
+            .into_iter()
+            .find(|element| {
+                !element.exiting
+                    && element.text.as_deref() == Some("Archive 20")
+                    && element.visible[3] > 0.0
+            })
+            .expect("visible retained message body")
+            .rect[1]
+    }
+
+    for (kind, intent, from_top) in [
+        (ParticipantKind::Agent, PostIntent::Report, 0.0),
+        (ParticipantKind::Agent, PostIntent::Report, 10.0),
+        (ParticipantKind::User, PostIntent::Note, 0.0),
+        (ParticipantKind::Agent, PostIntent::Note, 0.0),
+        (ParticipantKind::Agent, PostIntent::Note, 10.0),
+    ] {
+        let mut stepper = scene("chat", PHONE, false, glass(false));
+        stepper.runtime_mut().set_safe_area([40.0, 0.0, 24.0, 0.0]);
+        record(&mut stepper);
+        stepper.update(|s: &mut AppState, _| {
+            s.model.chat.as_mut().expect("chat").reader.history = Default::default();
+        });
+        receive(
+            &mut stepper,
+            ChannelUpdate::Snapshot(archive_page(20..=40, Some(20), kind, intent)),
+        );
+        receive(&mut stepper, ChannelUpdate::Current);
+        let travel = offset(&stepper, "transcript") - from_top;
+        wheel(&mut stepper, travel as f32);
+        stepper.step_frames(60).expect("near the top");
+        assert!((offset(&stepper, "transcript") - from_top).abs() < 1.0);
+        let read = stepper
+            .state()
+            .model
+            .chat
+            .as_ref()
+            .unwrap()
+            .history_reading();
+        assert_ne!(read, 0, "asked for no older posts");
+        let before = body_y(&stepper);
+        stepper.update(move |s: &mut AppState, tx: &mut Tx| {
+            s.receive(
+                Event::History(read, Ok(archive_page(10..=19, None, kind, intent))),
+                tx,
+            );
+        });
+        stepper.step_frames(60).expect("older posts");
+        let after = body_y(&stepper);
+        assert!(
+            (before - after).abs() < 1.0,
+            "{kind:?} {intent:?} at {from_top}: {before} -> {after}"
+        );
+        let shown = elements(&stepper);
+        let post = keyed(&shown, "message-20");
+        let path = format!("{}/", post.path);
+        let has_author = shown
+            .iter()
+            .any(|e| !e.exiting && e.path.starts_with(&path) && e.key.as_deref() == Some("author"));
+        assert_eq!(
+            has_author,
+            kind != ParticipantKind::Agent || intent != PostIntent::Note
+        );
     }
 }
 

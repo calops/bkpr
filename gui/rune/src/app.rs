@@ -5,7 +5,7 @@
 
 use crate::appearance::{self, GlassPreference, RANGES};
 use crate::back::{BackGesture, BackLayer, Shown};
-use crate::chat::{Chat, editor_selection, post_key, retire_editor};
+use crate::chat::{Chat, editor_selection, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
 use crate::model::{
@@ -275,7 +275,7 @@ impl AppState {
         let (before, jump) = (self.presence(), views::chat::jump_offer(self));
         let older = match &event {
             Event::History(read, Ok(_)) => {
-                (self.model.chat.as_ref()).and_then(|chat| chat.oldest_at_top(*read))
+                (self.model.chat.as_ref()).and_then(|chat| chat.oldest_before(*read))
             }
             _ => None,
         };
@@ -286,7 +286,7 @@ impl AppState {
             && chat.scroll.is_none()
             && chat.oldest().is_some_and(|oldest| oldest < first)
         {
-            tx.keep_on_screen(post_key(first));
+            views::chat::keep_reading(self, chat, first, tx);
         }
         // Backend results apply instantly unless asked otherwise; pages, dialogs and toasts they
         // open or close still move as they do after a tap.

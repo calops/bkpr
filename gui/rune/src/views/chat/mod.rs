@@ -261,6 +261,32 @@ fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets, text_scale
         .child(content)
 }
 
+/// On a prepend, hold the old first post's body, which can gain or lose an author header.
+/// If the reader has passed it, Rune already anchors the visible content.
+pub(crate) fn keep_reading(s: &AppState, chat: &Chat, first: u64, tx: &mut Tx) {
+    let post = crate::chat::post_key(first);
+    let body = post::body_path(&post);
+    let at_top = chat.position.offset <= 0.5;
+    let [top, bottom] = s.chat_band.get();
+    let watch = chat.watching();
+    tx.read_presented(body.clone(), move |s: &mut AppState, shown, tx| {
+        if s.model.page != Page::Chat
+            || s.model.chat.as_ref().is_none_or(|chat| {
+                chat.watching() != watch || chat.position.follows || chat.scroll.is_some()
+            })
+        {
+            return;
+        }
+        match shown {
+            Some(([_, y, _, h], _)) if at_top || y < bottom && y + h > top => {
+                tx.keep_on_screen(body);
+            }
+            None if at_top => tx.keep_on_screen(post),
+            _ => {}
+        }
+    });
+}
+
 /// The transcript moved.
 fn scrolled(s: &mut AppState, at: ScrollPos, bars: Bars, tx: &mut Tx) {
     s.chat_viewport = at.viewport[1] - bars.top - bars.bottom;

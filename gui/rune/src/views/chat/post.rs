@@ -41,6 +41,13 @@ const IMAGE_HEIGHT: f32 = 260.0;
 const THUMBNAIL: f32 = 56.0;
 /// Image occurrences of attachment cards start here, after those of the post's body.
 const CARD_OCCURRENCE: i32 = 100_000;
+const CONTENT: &str = "post-content";
+const BLOCKS: &str = "blocks";
+
+/// The post's prose and inline content, independent of the author header and dividers.
+pub(super) fn body_path(post: &str) -> String {
+    format!("{post}/{CONTENT}/{BLOCKS}")
+}
 
 /// What a post reads from the chat besides its own content.
 struct Context<'a> {
@@ -49,7 +56,7 @@ struct Context<'a> {
     row: &'a Row,
     width: f32,
     p: &'a Palette,
-    placement: Placement,
+    follow_up: bool,
     text_scale: f32,
 }
 
@@ -111,16 +118,36 @@ pub(super) fn transcript<'a>(
             row: message,
             width,
             p,
-            placement,
+            follow_up: placement == Placement::FollowUp,
             text_scale,
         };
         let version = context.version();
-        day.into_iter().chain(std::iter::once(memo(
-            post_key(message.sequence),
-            version,
-            || context.view(),
-        )))
+        day.into_iter()
+            .chain(leading(message.sequence, placement, p))
+            .chain(std::iter::once(memo(
+                post_key(message.sequence),
+                version,
+                || context.view(),
+            )))
     })
+}
+
+fn leading(sequence: u64, placement: Placement, p: &Palette) -> Option<El> {
+    let (space, divided) = match placement {
+        Placement::AfterDay => return None,
+        Placement::Turn => (8.0, false),
+        Placement::Divided => (8.0, true),
+        Placement::FollowUp => (0.0, true),
+    };
+    Some(
+        col()
+            .key(format!("post-leading-{sequence}"))
+            .no_scroll_anchor()
+            .w_full()
+            .px(POST_INSET)
+            .pt(space)
+            .children(divided.then(|| rune::el().w_full().h(1.0).fill(p.rule))),
+    )
 }
 
 fn human(message: &Row) -> bool {
@@ -179,7 +206,7 @@ impl Context<'_> {
             (
                 self.width.to_bits(),
                 self.text_scale.to_bits(),
-                self.placement,
+                self.follow_up,
             ),
             self.chat.live(),
             self.chat.may_transfer(),
@@ -255,26 +282,9 @@ impl Context<'_> {
 
     fn view(&self) -> El {
         let p = self.p;
-        let mut post = col().w_full();
-        if matches!(self.placement, Placement::Divided | Placement::FollowUp) {
-            post = post.child(
-                col()
-                    .key("separator")
-                    .w_full()
-                    .px(POST_INSET)
-                    .pt(if self.placement == Placement::Divided {
-                        8.0
-                    } else {
-                        0.0
-                    })
-                    .child(rune::el().w_full().h(1.0).fill(p.rule)),
-            );
-        } else if self.placement == Placement::Turn {
-            post = post.pt(8.0);
-        }
-
-        let mut content = col().key("post-content").w_full().px(POST_INSET);
-        if self.placement == Placement::FollowUp {
+        let post = col().w_full();
+        let mut content = col().key(CONTENT).w_full().px(POST_INSET);
+        if self.follow_up {
             let block = self.block(0, &self.row.body[0]);
             let time = timestamp(self.row, p, self.text_scale);
             let line = if self.width < 120.0 * self.text_scale {
@@ -296,7 +306,7 @@ impl Context<'_> {
                     .py(7.0)
                     .gap(3.0)
                     .children(self.recipients())
-                    .child(line),
+                    .child(line.key(BLOCKS)),
             );
         }
         content = content.py(11.0).gap(5.0);
@@ -332,7 +342,7 @@ impl Context<'_> {
         post = post.children(self.recipients());
         if !row.body.is_empty() {
             post = post.child(
-                col().key("blocks").w_full().children(
+                col().key(BLOCKS).w_full().children(
                     row.body
                         .iter()
                         .enumerate()
