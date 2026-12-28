@@ -340,7 +340,7 @@ impl Model {
         if adopted {
             remote.adopt(generation);
         }
-        remote.sessions = Some(sessions);
+        remote.replace_sessions(sessions);
         if adopted {
             self.end_connection(&host);
             self.send(Command::Adopt {

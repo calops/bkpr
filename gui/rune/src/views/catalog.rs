@@ -4,7 +4,7 @@ use super::{Bars, Insets, catalog_status, floating, pinned_back, scene};
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
 use crate::icons;
-use crate::model::{Conn, Load, Page, ProfileFields, Remote, Summary};
+use crate::model::{Conn, FaultKind, Load, Page, ProfileFields, Remote, Summary};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
@@ -13,6 +13,8 @@ use crate::ui::{
 };
 use bkpr_foreground_transport::SessionEntry;
 use rune::{El, col, row, text};
+
+const CACHED_SESSIONS: &str = "Showing the last successful session list.";
 
 /// What the connected remotes are doing, one line per remote.
 fn connection_notice(s: &AppState) -> Vec<String> {
@@ -28,7 +30,11 @@ fn connection_notice(s: &AppState) -> Vec<String> {
                     Some(format!("{label}: {status}"))
                 }
                 Conn::Failed(fault) => Some(format!("{label}: {}", fault.message)),
-                Conn::Off | Conn::Connected => None,
+                Conn::Connected => remote
+                    .session_refresh_error
+                    .as_ref()
+                    .map(|message| format!("{label}: {CACHED_SESSIONS}\n{message}")),
+                Conn::Off => None,
             }
         })
         .collect()
@@ -320,9 +326,14 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
     let id = remote.id().to_owned();
     let identity = remote.host.label();
     let connected = remote.connected();
-    let failed = matches!(remote.conn, Conn::Failed(_));
+    let refresh_error = remote.session_refresh_error.as_deref();
+    let refreshing = model.refreshing_sessions(&id);
+    let failed = matches!(remote.conn, Conn::Failed(_)) || refresh_error.is_some();
     let status = match &remote.conn {
+        Conn::Connected if refreshing => "Refreshing sessions…",
+        Conn::Connected if refresh_error.is_some() => "Session list refresh failed",
         Conn::Connected => "Connected",
+        Conn::Failed(fault) if fault.kind == FaultKind::SessionList => "Session list failed",
         Conn::Failed(_) => "Connection failed",
         Conn::Retrying(_) => "Retrying…",
         Conn::Connecting(_) | Conn::Probing => "Connecting…",
@@ -333,6 +344,8 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
         Conn::Probing => (true, "Reading SSH host fingerprint…".to_owned()),
         Conn::Connecting(message) | Conn::Retrying(message) => (true, message.clone()),
         Conn::Failed(fault) => (false, fault.message.clone()),
+        Conn::Connected if refreshing => (true, "Waiting for the remote session list…".into()),
+        Conn::Connected => (false, refresh_error.unwrap_or_default().to_owned()),
         _ => (false, String::new()),
     };
     let key_ready = model.credential().is_some();
@@ -353,10 +366,10 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
             text(status)
                 .key(format!("status-{id}"))
                 .font(sans(13.0, 400.0))
-                .color(if connected {
-                    p.green
-                } else if failed {
+                .color(if failed && !refreshing {
                     p.error
+                } else if connected && !refreshing {
+                    p.green
                 } else {
                     p.secondary
                 })
@@ -403,7 +416,7 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
     }
     let confirming = model.confirm_delete.as_deref() == Some(id.as_str());
     let mut buttons = Vec::new();
-    if failed {
+    if failed && !refreshing {
         let retry_id = id.clone();
         buttons.push(
             pill(
@@ -501,12 +514,25 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
                 ),
         );
     }
-    if connected {
+    if let Some(sessions) = &remote.sessions {
+        let stale = !connected || refreshing || refresh_error.is_some();
         card = card.child(divider(p).key("sessions-divider"));
-        let sessions = remote.sessions.as_deref().unwrap_or_default();
-        if sessions.is_empty() {
+        if stale {
             card = card.child(
-                body("No sessions on this host.", 13.0, p.muted)
+                body(CACHED_SESSIONS, 13.0, p.muted)
+                    .key("cached-sessions")
+                    .px(12.0)
+                    .pt(8.0),
+            );
+        }
+        if sessions.is_empty() {
+            let empty = if stale {
+                "No sessions in the last successful list."
+            } else {
+                "No sessions on this host."
+            };
+            card = card.child(
+                body(empty, 13.0, p.muted)
                     .key("no-sessions")
                     .px(12.0)
                     .py(10.0),
@@ -543,7 +569,7 @@ fn host_card(s: &AppState, remote: &Remote, p: &Palette) -> El {
                                 .color(p.muted),
                         ),
                     attached,
-                    running,
+                    running && !stale,
                     p,
                     move |s: &mut AppState| {
                         s.act(|model| model.toggle_session(&remote_id, &session_id, !attached))
