@@ -797,7 +797,10 @@ pub fn drive(app: App<AppState>, script: Script) -> Result<Value> {
         move |s| {
             s.model.page == Page::Home
                 && s.model.remote(&summarized.0).is_some_and(|remote| {
-                    matches!(remote.summaries.get(&summarized.1), Some(Summary::Ready(_)))
+                    matches!(
+                        remote.summaries.get(&summarized.1),
+                        Some(Summary::Ready { .. })
+                    )
                 })
         },
         |s| remote_failure(s, &host),

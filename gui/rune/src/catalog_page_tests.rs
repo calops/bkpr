@@ -1,11 +1,12 @@
 //! Catalog presentation under delayed results, reconnect and real pointer input.
 
 use super::{
-    AppState, Backend, Command, PHONE, Page, SHORT, Stepper, Tx, assert_offset, demo, elements,
-    glass, keyed, offset, painted, scene, scroll_part_way, tap,
+    AppState, Backend, Command, PHONE, Page, SHORT, Stepper, Tx, assert_offset, back, demo,
+    elements, glass, hold_back, keyed, offset, painted, scene, scroll_part_way, tap,
 };
 use crate::fixtures;
 use crate::model::{Conn, Creation, Summary};
+use rune::BackGestureEvent;
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 fn bounds<const N: usize>(stepper: &Stepper, keys: [&str; N]) -> [[f32; 4]; N] {
@@ -308,7 +309,7 @@ fn sessions_heading_scrolls_with_its_settings_button() {
         stepper.runtime_mut().set_system_text_scale(scale);
         stepper.update(|s: &mut AppState, _: &mut Tx| {
             let session = fixtures::sessions().remove(0);
-            let Some(Summary::Ready(workspaces)) =
+            let Some(Summary::Ready { workspaces, .. }) =
                 s.model.remotes[0].summaries.get_mut(&session.session_id)
             else {
                 panic!("session has no workspace summary");
@@ -362,7 +363,7 @@ fn sessions_heading_scrolls_with_its_settings_button() {
         stepper.step_frames(60).expect("scroll back to the heading");
         stepper.update(|s: &mut AppState, _: &mut Tx| {
             let session = fixtures::sessions().remove(0);
-            let Some(Summary::Ready(workspaces)) =
+            let Some(Summary::Ready { workspaces, .. }) =
                 s.model.remotes[0].summaries.get_mut(&session.session_id)
             else {
                 panic!("session has no workspace summary");
@@ -382,6 +383,102 @@ fn sessions_heading_scrolls_with_its_settings_button() {
         assert_eq!(bounds(&stepper, ["manage-sessions"]), footer);
         capture(&mut stepper, &format!("home-offline-{format}"));
     }
+}
+
+#[test]
+fn workspace_chat_shortcut_goes_straight_to_chat_and_back_to_scrolled_sessions() {
+    const OPEN: &str = "open-workspace-workspace-rune";
+    const CHAT: &str = "home-chat-workspace-rune-instance-1";
+    let mut stepper = scene("home", (300.0, 620.0), true, glass(true));
+    stepper.runtime_mut().set_system_text_scale(2.0);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        let first = fixtures::catalog().session;
+        let Some(Summary::Ready { workspaces, .. }) =
+            s.model.remotes[0].summaries.get_mut(&first.session_id)
+        else {
+            panic!("session has no workspace summary");
+        };
+        workspaces[0].1 = "Long workspace name ".repeat(5);
+        workspaces.extend((0..12).map(|i| (format!("test-{i}"), format!("Project {i}"), 1)));
+    });
+    stepper.step_frames(5).expect("narrow catalog");
+    capture(&mut stepper, "shortcut-home");
+    stepper.runtime_mut().wheel(160.0, 145.0, -55.0);
+    stepper.step_frames(60).expect("scroll Sessions");
+    let rest = offset(&stepper, "home");
+    assert!(rest > 10.0);
+    let [open, chat] = bounds(&stepper, [OPEN, CHAT]);
+    let shown = elements(&stepper);
+    assert_eq!(open[0] + open[2], chat[0]);
+    assert_eq!(open[1], chat[1]);
+    assert_eq!(open[3], chat[3]);
+    assert_eq!(keyed(&shown, CHAT).visible, chat);
+    assert!(!keyed(&shown, CHAT).disabled);
+    assert!(
+        keyed(&shown, CHAT)
+            .label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("Open workspace chat for Long workspace name"))
+    );
+    capture(&mut stepper, "shortcut-sessions");
+
+    tap(&mut stepper, CHAT);
+    stepper.step_frame().expect("direct shortcut frame");
+    assert_eq!(stepper.state().model.page, Page::Chat);
+    assert!(stepper.state().model.visit().is_none());
+    assert!(!painted(&stepper, "page-Workspaces"));
+    stepper.step_frames(25).expect("chat settles");
+    let shown = elements(&stepper);
+    assert_eq!(
+        keyed(&shown, "back").label.as_deref(),
+        Some("Back to sessions")
+    );
+    for channel in ["channel-channel-desk", "channel-channel-team"] {
+        assert!(
+            keyed(&shown, channel).visible[2] > 0.0,
+            "{channel} is hidden"
+        );
+    }
+    capture(&mut stepper, "shortcut-chat");
+
+    let shown = hold_back(&mut stepper, 0.6);
+    assert!(!keyed(&shown, "page-Home").exiting);
+    assert!(!painted(&stepper, "page-Workspaces"));
+    capture(&mut stepper, "shortcut-back-preview");
+    back(&mut stepper, BackGestureEvent::Cancelled);
+    stepper.step_frames(25).expect("cancelled Back settles");
+    assert_eq!(stepper.state().model.page, Page::Chat);
+
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        // Hold the summary refresh so it can't replace the long, scrolled fixture list.
+        s.backend = Backend::Recorded(Vec::new());
+    });
+    stepper.step_frame().expect("hold refresh");
+    tap(&mut stepper, "back");
+    stepper.step_frames(25).expect("return to Sessions");
+    assert_eq!(stepper.state().model.page, Page::Home);
+    assert_offset(&stepper, "home", rest, "back from shortcut");
+    assert_eq!(bounds(&stepper, [OPEN, CHAT]), [open, chat]);
+    eprintln!(
+        "shortcut Sessions scroll: {rest:.1} before Chat, {:.1} after Back",
+        offset(&stepper, "home")
+    );
+    capture(&mut stepper, "shortcut-back");
+
+    stepper.update(|s: &mut AppState, _: &mut Tx| s.act(|m| m.set_foreground(false)));
+    stepper.step_frame().expect("offline Sessions");
+    assert_eq!(bounds(&stepper, [OPEN, CHAT]), [open, chat]);
+    assert!(keyed(&elements(&stepper), CHAT).disabled);
+    tap(&mut stepper, CHAT);
+    stepper.step_frame().expect("tap unavailable Chat");
+    assert_eq!(stepper.state().model.page, Page::Home);
+    capture(&mut stepper, "shortcut-offline");
+
+    tap(&mut stepper, OPEN);
+    stepper.step_frame().expect("ordinary workspace row");
+    let model = &stepper.state().model;
+    assert_eq!(model.page, Page::Workspaces);
+    assert!(model.visit().unwrap().expanded.contains("workspace-rune"));
 }
 
 #[test]
