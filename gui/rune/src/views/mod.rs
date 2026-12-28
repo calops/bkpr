@@ -10,10 +10,14 @@ pub mod usage;
 pub mod workspaces;
 
 use crate::app::{AppState, ScrollPlace};
+use crate::back::BackLayer;
+use crate::fonts::block_line;
+use crate::motion;
 use crate::theme::{self, Palette};
-use crate::ui::{Blur, announced, back_button, glass, glass_capsule, page_scroll, sans};
-use crate::{icons, motion};
-use rune::{El, col, icon, row, text};
+use crate::ui::{
+    Blur, announced, back_button, glass_capsule, host_label, page_scroll, page_title, sans,
+};
+use rune::{El, col, row, text};
 
 /// Heights of the system bars that what a page scrolls passes under, in points.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -106,29 +110,19 @@ pub fn framed(page: El, insets: Insets) -> El {
     )
 }
 
-/// A scrolling page column with the shared gutter and room below for a floating pill. It opens
-/// where `place` was last scrolled to.
+/// A scrolling page column at `place`'s saved offset, with padding above and below its rows.
 pub(crate) fn scene(
     key: &'static str,
     place: ScrollPlace,
     insets: Insets,
-    back: bool,
-    floating: bool,
+    [top, bottom]: [f32; 2],
     children: Vec<El>,
     p: &Palette,
 ) -> El {
     let column = col()
         .padding(insets.gutter)
-        .pt(if back {
-            theme::BACK_INSET
-        } else {
-            insets.gutter
-        })
-        .pb(if floating {
-            theme::GLASS_HEIGHT + 30.0
-        } else {
-            insets.gutter
-        })
+        .pt(top)
+        .pb(bottom)
         .gap(13.0)
         .children(children);
     let follow = move |viewport: El| {
@@ -160,48 +154,155 @@ pub fn pinned_back(
         )
 }
 
-/// The page's floating glass action with an optional status capsule beside it.
-pub fn floating(button: Option<El>, status: Option<El>, insets: Insets) -> El {
+/// The single control beside a catalog heading.
+pub(super) enum CatalogControl {
+    /// Back to Sessions, at the start of a nested heading.
+    Back(El),
+    /// Settings, at the end of the Sessions heading.
+    Settings(El),
+}
+
+impl CatalogControl {
+    /// A Back action that only closes the page it was drawn for.
+    pub(super) fn back(s: &AppState, p: &Palette) -> Self {
+        Self::Back(back_button(
+            "Back to sessions",
+            p,
+            Blur::Own,
+            s.closes(BackLayer::Page),
+        ))
+    }
+}
+
+/// A status shown in the catalog heading without changing its layout.
+pub(super) enum CatalogStatus<'a> {
+    /// The retained catalog cannot reach its host or hosts.
+    Offline(&'a str),
+    /// A brief status of a creation requested from the current visit.
+    Creation(&'a str),
+}
+
+/// The permanent area above the catalog viewport for the title, connection context and control.
+pub(super) fn catalog_header(
+    title: &str,
+    control: CatalogControl,
+    host: Option<String>,
+    status: Option<CatalogStatus<'_>>,
+    scale: f32,
+    insets: Insets,
+    p: &Palette,
+) -> El {
+    let (leading, trailing) = match control {
+        CatalogControl::Back(button) => (Some(button), None),
+        CatalogControl::Settings(button) => (None, Some(button)),
+    };
+    let nested = leading.is_some();
+    let font = sans(12.0 * scale, 600.0);
+    let status = status.map(|status| {
+        let (key, caption) = match status {
+            CatalogStatus::Offline(caption) => ("offline-status", caption),
+            CatalogStatus::Creation(caption) => ("creation-status", caption),
+        };
+        announced(
+            text(caption.to_owned())
+                .key(key)
+                .role("status")
+                .label(caption.to_owned())
+                .font(font)
+                .color(p.secondary)
+                .min_w(0.0)
+                .truncate(),
+        )
+    });
+    let meta = row()
+        .w_full()
+        .h(block_line(&font).max(16.0))
+        .gap(8.0)
+        .center_y();
+    let meta = if let Some(host) = host {
+        meta.child(host_label(host, p).key("catalog-host").max_w_frac(0.5))
+            .child(row().grow(1.0).min_w(0.0).children(status))
+    } else {
+        meta.children(status)
+    };
     col()
+        .key("page-header")
+        .w_full()
         .items_center()
-        .key("floating")
-        .pin(Some(0.0), None, Some(0.0), Some(16.0))
+        .mount_whole()
+        .pt(if nested {
+            theme::BACK_INSET
+        } else {
+            insets.gutter
+        })
+        .shrink_by(0.0)
         .child(
             row()
                 .w_full()
                 .max_w(COLUMN)
                 .px(insets.gutter)
-                .gap(12.0)
-                .items_end()
-                .child(row().grow(1.0).min_w(0.0).children(status))
-                .children(button),
+                .min_h(theme::GLASS_HEIGHT)
+                .gap(10.0)
+                .center_y()
+                .children(leading)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(page_title(title, nested, p))
+                        .child(meta),
+                )
+                .children(trailing),
         )
 }
 
-/// A compact status for a retained catalog that cannot reach its host.
-pub(super) fn offline_status(caption: impl Into<String>, p: &Palette) -> El {
-    let caption = caption.into();
-    announced(
-        glass(32.0, p, Blur::Own)
-            .key("offline-status")
-            .role("status")
-            .label(caption.clone())
-            .max_w_full()
-            .px(10.0)
-            .gap(6.0)
-            .center_y()
-            .child(icon(&icons::OFFLINE, 15.0).color(p.muted).a11y_hidden())
-            .child(
-                text(caption)
-                    .font(sans(13.0, 600.0))
-                    .color(p.ink)
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-    )
+/// A catalog whose heading remains outside its scroll viewport and whose footer holds only actions.
+pub(super) fn catalog_page(
+    key: &'static str,
+    place: ScrollPlace,
+    insets: Insets,
+    header: El,
+    children: Vec<El>,
+    action: Option<El>,
+    p: &Palette,
+) -> El {
+    let list = Insets {
+        bars: Bars {
+            top: 0.0,
+            ..insets.bars
+        },
+        ..insets
+    };
+    col()
+        .w_full()
+        .h_full()
+        .child(header)
+        .child(scene(
+            key,
+            place,
+            list,
+            [8.0, theme::GLASS_HEIGHT + 30.0],
+            children,
+            p,
+        ))
+        .children(action.map(|action| {
+            col()
+                .items_center()
+                .key("floating")
+                .pin(Some(0.0), None, Some(0.0), Some(16.0))
+                .child(
+                    row()
+                        .w_full()
+                        .max_w(COLUMN)
+                        .px(insets.gutter)
+                        .justify_end()
+                        .child(action),
+                )
+        }))
 }
 
-/// A floating status sentence on glass.
+/// A status sentence on glass.
 pub fn catalog_status(message: impl Into<String>, p: &Palette) -> El {
     announced(
         glass_capsule(p)

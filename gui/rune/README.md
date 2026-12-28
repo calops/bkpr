@@ -21,7 +21,7 @@ The app keeps the pages, flow, labels, palette, glass controls and states of the
 
 Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
 
-Sessions and Workspaces keep the last successful lists in place while they refresh. During a reconnect, an offline badge marks the retained lists. You can still browse them, but opening panes or chats and creating workspaces or shells need a verified connection.
+Sessions and Workspaces keep the last successful lists in place while they refresh. During a reconnect, the header marks the retained lists as offline, even while you scroll. You can still browse them, but opening panes or chats and creating workspaces or shells need a verified connection.
 
 Notifications, clipboard consent and downloads use the shared Android host code (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications. Tapped alerts show a centered progress indicator until the destination is ready. They open directly on the workspace or message, and Back follows that destination's normal hierarchy.
 
@@ -31,7 +31,7 @@ Deliberate:
 
 - What a page scrolls passes under the status bar and a navigation bar at the bottom, and fades into the page's colour there. Slint cuts it off at the bars. Buttons, the composer and content scrolled to either end stay clear of them.
   - Beside a navigation bar on the left or right, as in landscape with three buttons, the page keeps to the room next to it.
-  - The remote profile's heading stays below the status bar, and its form scrolls under the heading's edge instead.
+  - The Sessions, Manage sessions, Workspaces and remote profile headings stay below the status bar. Their lists and form scroll below the heading instead.
   - With less than 160 points between the bars, or above the keyboard, the page ends at the bars, so that the focused field is never under one.
 - The device key wraps, and text uses real monospace and italic faces.
 - The chat and pane headers show the session name before the workspace.
