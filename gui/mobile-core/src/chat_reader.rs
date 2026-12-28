@@ -589,24 +589,20 @@ impl<R: PostRows, A, I> Reader<R, A, I> {
                 .take()
                 .map_or(TargetStep::Wait, TargetStep::Found);
         }
-        let (Some(first), Some(last)) = (pages.front(), pages.back()) else {
-            return TargetStep::Wait;
-        };
-        if target.sequence < first.first {
-            if self.history.older.is_none() {
-                self.message_gone();
-                return TargetStep::Gone;
-            }
-            if !matches!(self.history_lookup, LookupState::Idle) {
-                return TargetStep::Wait;
-            }
-            return TargetStep::Read(HistoryBound::After(target.sequence.saturating_sub(1)));
-        }
-        if target.sequence > last.last {
+        if !self.history.loaded {
             return TargetStep::Wait;
         }
-        self.message_gone();
-        TargetStep::Gone
+        if let (Some(first), Some(last)) = (pages.front(), pages.back())
+            && (target.sequence >= first.first && target.sequence <= last.last
+                || target.sequence < first.first && self.history.older.is_none())
+        {
+            self.message_gone();
+            return TargetStep::Gone;
+        }
+        if !matches!(self.history_lookup, LookupState::Idle) {
+            return TargetStep::Wait;
+        }
+        TargetStep::Read(HistoryBound::After(target.sequence.saturating_sub(1)))
     }
 
     fn message_gone(&mut self) {

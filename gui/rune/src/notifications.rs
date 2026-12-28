@@ -1,16 +1,12 @@
-//! Push pairing in Settings and navigation from tapped alerts.
-//!
-//! The pairing rules live in [`bkpr_mobile_core::push`]. This module gives them the client's
-//! hosts and foreground state, sends their jobs to the backend and turns a verified alert into
-//! a session visit.
+//! Push pairing in Settings and direct navigation from explicit alert activations.
 
-use crate::model::{Command, Model, Page, Visit};
-use bkpr_foreground_transport::NotificationDestination;
+use crate::model::{Command, Load, Model, Occurrence, Page, Visit};
+use bkpr_foreground_transport::{HostProfile, NotificationDestination};
+use bkpr_mobile_core::chat_images::Cancellation;
 use bkpr_mobile_core::chat_reader::ChatTarget;
 use bkpr_mobile_core::push::{
-    self, Completion, DISTRIBUTOR_ICON, Job, LoadEndpoint, Next, Notifications, PushPlatform,
-    PushTap, PushView, TAP_OPENING, TAP_UNAVAILABLE, TAP_WHILE_EDITING, TAP_WORKSPACE_UNAVAILABLE,
-    Target,
+    self, Completion, DISTRIBUTOR_ICON, Job, LoadEndpoint, Notifications, PushPlatform, PushTap,
+    PushView, TAP_UNAVAILABLE, TAP_WHILE_EDITING, TAP_WORKSPACE_UNAVAILABLE, Target,
 };
 use rune::Pixels;
 use std::sync::Arc;
@@ -53,9 +49,29 @@ pub struct Push {
     pub advanced: bool,
     /// The open revocation confirmation.
     pub revoking: Option<Revoking>,
-    /// Notice on Home about a tapped alert, or empty.
+    /// Notice on Home if a session opened solely for an alert later retires.
     pub notice: String,
+    alert: Option<Alert>,
+    reveal_workspace: Option<(Occurrence, String)>,
     poll: u64,
+}
+
+struct Alert {
+    id: Occurrence,
+    stage: Stage,
+}
+
+enum Stage {
+    Pending(PushTap),
+    Verify {
+        host: String,
+        profile: HostProfile,
+        cancel: Cancellation,
+    },
+    Chat {
+        host: String,
+        chat: Occurrence,
+    },
 }
 
 impl Push {
@@ -181,13 +197,41 @@ impl Model {
 
     /// A saved remote is being replaced or removed.
     pub(crate) fn push_host_invalid(&mut self, host: &str) {
+        self.alert_host_invalid(host);
         self.with_push(|push| push.invalidate_host(host));
         self.send(Command::StopPush);
         self.push.publish();
     }
 
+    /// Withdraw an activation of a removed or no longer authorized endpoint.
+    pub(crate) fn alert_host_invalid(&mut self, host: &str) {
+        if self
+            .push
+            .alert
+            .as_ref()
+            .is_some_and(|alert| match &alert.stage {
+                Stage::Verify { host: current, .. } | Stage::Chat { host: current, .. } => {
+                    current == host
+                }
+                Stage::Pending(_) => false,
+            })
+        {
+            self.cancel_tap();
+            self.show_toast(TAP_UNAVAILABLE);
+        }
+    }
+
     /// The device key changed; `retired` were paired under the previous one.
     pub(crate) fn push_identity_changed(&mut self, retired: Vec<Target>) {
+        if self
+            .push
+            .alert
+            .as_ref()
+            .is_some_and(|alert| !matches!(alert.stage, Stage::Pending(_)))
+        {
+            self.cancel_tap();
+            self.show_toast(TAP_UNAVAILABLE);
+        }
         if self.push.state.supported() {
             self.push.state.invalidate_identity(retired);
             self.send(Command::StopPush);
@@ -196,47 +240,26 @@ impl Model {
 
     /// Stop pairing work because the client leaves the foreground.
     pub(crate) fn pause_push(&mut self) {
+        self.cancel_tap();
         if !self.push.state.supported() {
             return;
         }
         self.push.poll = 0;
-        if self.push.state.pause() {
-            self.push.notice = TAP_UNAVAILABLE.into();
-        }
+        self.push.state.pause();
         self.send(Command::StopPush);
         self.push.publish();
     }
 
-    /// Forget an alert being opened because the user goes elsewhere.
-    pub(crate) fn cancel_tap(&mut self) {
-        if self.push.state.opening_tap() {
-            self.pause_push();
-        }
-        self.push.notice.clear();
-    }
-
-    /// Apply a finished job; `None` when it could not be performed at all.
+    /// Apply a finished pairing job; `None` when it could not be performed at all.
     pub(crate) fn push_finished(&mut self, completion: Option<Completion>) {
-        let next = self.with_push(|push| match completion {
+        let job = self.with_push(|push| match completion {
             Some(completion) => push.complete(completion),
             None => {
                 push.abandon();
-                Next::default()
+                None
             }
         });
-        if let Some(visit) = next.visit
-            && self.page == Page::Home
-            && self.foreground
-        {
-            match visit {
-                Ok(visit) => self.open_alert(visit),
-                Err(notice) => self.push.notice = notice,
-            }
-        }
-        match next.tap {
-            Some(tap) => self.open_tap(tap),
-            None => self.run_push(next.job),
-        }
+        self.run_push(job);
     }
 
     pub(crate) fn pairing_due(&mut self, host: &str, generation: u64) {
@@ -301,25 +324,169 @@ impl Model {
         }
     }
 
-    fn open_tap(&mut self, tap: PushTap) {
+    /// The activation covering the ordinary route while its target is resolved.
+    pub(crate) fn alert_opening(&self) -> Option<Occurrence> {
+        self.push.alert.as_ref().map(|alert| alert.id)
+    }
+
+    /// Take the workspace to reveal, only in the visit the alert installed.
+    pub(crate) fn take_alert_workspace(&mut self) -> Option<String> {
+        let (id, workspace) = self.push.reveal_workspace.take()?;
+        (self.page == Page::Workspaces && self.visit().is_some_and(|visit| visit.occurrence == id))
+            .then_some(workspace)
+    }
+
+    /// Start or replace an explicit activation without navigating to a provisional page.
+    pub(crate) fn open_tap(&mut self, tap: PushTap) {
+        self.cancel_tap();
         if self.page == Page::Profile {
-            self.push.notice = TAP_WHILE_EDITING.into();
-            self.push_changed();
+            self.show_toast(TAP_WHILE_EDITING);
             return;
         }
-        self.go_home();
-        let job = self.with_push(|push| push.open_tap(tap));
-        self.push.notice = if job.is_some() {
-            TAP_OPENING
-        } else {
-            TAP_UNAVAILABLE
+        if self.creating() || self.answering_prompt() {
+            self.show_toast("Finish the current request and tap the notification again.");
+            return;
         }
-        .into();
-        self.run_push(job);
+        if self.page == Page::Chat
+            && let Some(chat) = &mut self.chat
+        {
+            chat.finish_word();
+        }
+        self.push.alert = Some(Alert {
+            id: Occurrence::fresh(),
+            stage: Stage::Pending(tap),
+        });
+        self.advance_alert();
+    }
+
+    /// Stop the exact activation, leaving its old route or the verified chat's parent.
+    pub(crate) fn cancel_tap(&mut self) -> bool {
+        let Some(alert) = self.push.alert.take() else {
+            return false;
+        };
+        match alert.stage {
+            Stage::Verify { cancel, .. } => cancel.cancel(),
+            Stage::Chat { chat, .. } if self.shows_alert_chat(chat) => {
+                self.leave_page();
+                if self.foreground {
+                    self.show_overview();
+                } else {
+                    self.page = Page::Workspaces;
+                }
+            }
+            Stage::Pending(_) | Stage::Chat { .. } => {}
+        }
+        true
+    }
+
+    fn shows_alert_chat(&self, chat: Occurrence) -> bool {
+        self.page == Page::Chat
+            && self
+                .chat
+                .as_ref()
+                .is_some_and(|shown| shown.occurrence == chat)
+    }
+
+    /// Run pending verification once setup is ready, or reveal the exact chat after positioning.
+    pub(crate) fn advance_alert(&mut self) {
+        let Some(alert) = &self.push.alert else {
+            return;
+        };
+        match &alert.stage {
+            Stage::Pending(_) => {
+                if !self.foreground
+                    || !self.hosts_loaded
+                    || matches!(self.key, Load::Idle | Load::Loading)
+                {
+                    return;
+                }
+                let Some(Alert {
+                    id,
+                    stage: Stage::Pending(tap),
+                }) = self.push.alert.take()
+                else {
+                    unreachable!("pending tap")
+                };
+                if let Some(job) = self.with_push(|push| push.verify_tap(tap)) {
+                    let cancel = self.watch_alert_verification(id, job.host());
+                    self.send(Command::VerifyAlert { id, job, cancel });
+                } else {
+                    self.show_toast(TAP_UNAVAILABLE);
+                }
+            }
+            Stage::Verify { .. } => {}
+            Stage::Chat { chat, .. } => {
+                let Some(chat) = self.chat.as_ref().filter(|_| self.shows_alert_chat(*chat)) else {
+                    self.push.alert = None;
+                    self.show_toast(TAP_UNAVAILABLE);
+                    return;
+                };
+                if let Some((failure, _)) = chat.reader.failure() {
+                    if !chat.reader.history.loaded {
+                        let failure = failure.to_owned();
+                        self.cancel_tap();
+                        self.show_toast(failure);
+                    } else {
+                        // This is the exact channel. Its existing status shows the lookup failure.
+                        self.push.alert = None;
+                    }
+                } else if chat.live()
+                    && chat.reader.history.loaded
+                    && chat.reader.target.is_none()
+                    && chat.reader.message_target.is_none()
+                {
+                    self.push.alert = None;
+                }
+            }
+        }
+    }
+
+    fn watch_alert_verification(&mut self, id: Occurrence, host: &str) -> Cancellation {
+        let profile = self
+            .remote(host)
+            .expect("known alert host")
+            .host
+            .profile
+            .clone();
+        let cancel = Cancellation::new();
+        self.push.alert = Some(Alert {
+            id,
+            stage: Stage::Verify {
+                host: host.to_owned(),
+                profile,
+                cancel: cancel.clone(),
+            },
+        });
+        cancel
+    }
+
+    /// Ignore an activation result unless it still belongs to the current foreground request.
+    pub(crate) fn alert_verified(&mut self, id: Occurrence, result: Result<push::Visit, String>) {
+        let Some(Alert {
+            stage: Stage::Verify { host, profile, .. },
+            ..
+        }) = self
+            .push
+            .alert
+            .as_ref()
+            .filter(|alert| self.foreground && alert.id == id)
+        else {
+            return;
+        };
+        let same_endpoint = self
+            .remote(host)
+            .is_some_and(|remote| remote.host.profile == *profile);
+        let same_host = result.as_ref().is_ok_and(|visit| visit.host == *host);
+        self.push.alert = None;
+        match result {
+            Ok(visit) if same_host && same_endpoint => self.open_alert(id, visit),
+            Ok(_) => self.show_toast(TAP_UNAVAILABLE),
+            Err(notice) => self.show_toast(notice),
+        }
     }
 
     /// Visit the verified session of an alert, on its message or workspace.
-    fn open_alert(&mut self, visit: push::Visit) {
+    fn open_alert(&mut self, id: Occurrence, visit: push::Visit) {
         let push::Visit {
             host,
             endpoint,
@@ -332,10 +499,12 @@ impl Model {
             .iter()
             .find(|session| session.session_id == panes.session.session_id)
             .cloned();
-        let (Some(remote), Some(session)) = (self.remote_mut(&host), session) else {
-            self.push.notice = TAP_UNAVAILABLE.into();
+        let Some(session) = session.filter(|_| self.remote(&host).is_some()) else {
+            self.show_toast(TAP_UNAVAILABLE);
             return;
         };
+        self.leave_for_alert(&host);
+        let remote = self.remote_mut(&host).expect("alert host still saved");
         let adopted = !remote.connected();
         if adopted {
             remote.adopt(generation);
@@ -350,12 +519,12 @@ impl Model {
         }
         self.refresh_approvals(&host);
         self.push.notice.clear();
-        let workspace = destination.workspace_id().map(str::to_owned);
-        let exists = workspace.as_ref().is_none_or(|id| {
+        let workspace = destination.workspace_id();
+        let exists = workspace.is_none_or(|id| {
             panes
                 .workspaces
                 .iter()
-                .any(|workspace| workspace.workspace_id == *id)
+                .any(|workspace| workspace.workspace_id == id)
         });
         let mut entry = self
             .take_visit(&host, &session.session_id)
@@ -363,7 +532,9 @@ impl Model {
         entry.session = session;
         entry.show_catalog(panes);
         entry.status = (!exists).then(|| TAP_WORKSPACE_UNAVAILABLE.to_owned());
-        entry.expanded.extend(workspace.filter(|_| exists));
+        entry
+            .expanded
+            .extend(workspace.filter(|_| exists).map(str::to_owned));
         self.show_visit(entry);
         self.reconcile_chats(&host);
         match destination {
@@ -372,29 +543,46 @@ impl Model {
                 channel_id,
                 message_id,
                 sequence,
-            } if exists => self.open_chat_at(
-                &workspace_id,
-                Some(ChatTarget {
-                    channel_id: channel_id.0,
-                    message_id: message_id.0,
-                    sequence,
-                }),
-            ),
-            NotificationDestination::Chat { .. } => {
-                self.push.notice = TAP_WORKSPACE_UNAVAILABLE.into();
+            } if exists => {
+                self.open_chat_at(
+                    &workspace_id,
+                    Some(ChatTarget {
+                        channel_id: channel_id.0,
+                        message_id: message_id.0,
+                        sequence,
+                    }),
+                );
+                if let Some(chat) = self.chat.as_ref().filter(|_| self.page == Page::Chat) {
+                    self.push.alert = Some(Alert {
+                        id,
+                        stage: Stage::Chat {
+                            host,
+                            chat: chat.occurrence,
+                        },
+                    });
+                }
+            }
+            NotificationDestination::Workspace { workspace_id } => {
+                self.push.reveal_workspace = workspace_id
+                    .filter(|_| exists)
+                    .zip(self.visit().map(|visit| visit.occurrence))
+                    .map(|(workspace, id)| (id, workspace));
                 self.start_usage();
             }
-            NotificationDestination::Workspace { .. } => self.start_usage(),
+            NotificationDestination::Chat { .. } => self.start_usage(),
         }
     }
 
     /// Close the connection a visited alert opened to a remote that is switched off.
-    pub(crate) fn end_alert_visits(&mut self) {
+    pub(crate) fn end_alert_visits(&mut self, keep: Option<&str>) {
         let visited: Vec<String> = self
             .remotes
             .iter_mut()
             .filter_map(|remote| {
-                if !std::mem::take(&mut remote.visiting) || remote.enabled {
+                if keep == Some(remote.id())
+                    || !std::mem::take(&mut remote.visiting)
+                    || remote.enabled
+                {
                     return None;
                 }
                 Some(remote.id().to_owned())
@@ -412,7 +600,7 @@ impl Model {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{Conn, Event, Fault, FaultKind};
     use crate::{demo, fixtures};
@@ -420,7 +608,7 @@ mod tests {
     use bkpr_protocol::channels::MessageId;
 
     /// A demo model on Home whose remote is switched off, and a verified visit of it.
-    fn alert(workspace: &str) -> (Model, push::Visit) {
+    pub(crate) fn alert(workspace: &str) -> (Model, push::Visit) {
         let mut model = demo::model();
         for event in model.take_commands().into_iter().flat_map(demo::answer) {
             model.apply(event);
@@ -450,6 +638,13 @@ mod tests {
         (model, visit)
     }
 
+    pub(crate) fn verifying(model: &mut Model) -> (Occurrence, Cancellation) {
+        model.cancel_tap();
+        let id = Occurrence::fresh();
+        let cancel = model.watch_alert_verification(id, demo::HOST);
+        (id, cancel)
+    }
+
     fn names(model: &mut Model) -> Vec<String> {
         model.take_commands().iter().map(Command::summary).collect()
     }
@@ -457,7 +652,7 @@ mod tests {
     #[test]
     fn an_alert_visits_a_switched_off_host_and_closes_it_again() {
         let (mut model, visit) = alert("workspace-rune");
-        model.open_alert(visit);
+        model.open_alert(Occurrence::fresh(), visit);
         assert_eq!(model.page, Page::Chat);
         let adopt = format!("adopt verified endpoint of {}", demo::HOST);
         assert_eq!(names(&mut model).first(), Some(&adopt));
@@ -480,7 +675,7 @@ mod tests {
     #[test]
     fn an_alert_catalog_supersedes_a_pending_manage_refresh() {
         let (mut model, visit) = alert("workspace-rune");
-        model.open_alert(visit);
+        model.open_alert(Occurrence::fresh(), visit);
         model.remote_mut(demo::HOST).unwrap().enabled = true;
         model.go_home();
         model.open_manage();
@@ -493,7 +688,7 @@ mod tests {
             })
             .expect("Manage refresh");
         let (_, new_visit) = alert("workspace-rune");
-        model.open_alert(new_visit);
+        model.open_alert(Occurrence::fresh(), new_visit);
         assert!(
             !model
                 .take_commands()
@@ -522,7 +717,7 @@ mod tests {
     #[test]
     fn an_alert_of_a_closed_workspace_opens_the_session_and_says_so() {
         let (mut model, visit) = alert("gone");
-        model.open_alert(visit);
+        model.open_alert(Occurrence::fresh(), visit);
         assert_eq!(model.page, Page::Workspaces);
         assert_eq!(
             model.visit().and_then(|visit| visit.status.as_deref()),
@@ -544,7 +739,7 @@ mod tests {
             model.take_commands();
             visit.panes.session.session_instance_id = instance.into();
             let verified = visit.panes.session.clone();
-            model.open_alert(visit);
+            model.open_alert(Occurrence::fresh(), visit);
             let watched = (model.take_commands().into_iter()).find_map(|command| match command {
                 Command::WatchUsage { session, .. } => Some(session),
                 _ => None,
@@ -558,7 +753,7 @@ mod tests {
     #[test]
     fn a_refusal_after_an_alert_shows_on_home_and_leaves_no_connection() {
         let (mut model, visit) = alert("gone");
-        model.open_alert(visit);
+        model.open_alert(Occurrence::fresh(), visit);
         // Coming back to the app reads the session again.
         model.set_foreground(false);
         model.set_foreground(true);
@@ -595,7 +790,7 @@ mod tests {
         let (_, second) = alert("workspace-rune");
         for visit in [first, second] {
             model.take_commands();
-            model.open_alert(visit);
+            model.open_alert(Occurrence::fresh(), visit);
             let commands = model.take_commands();
             let position = |wanted: fn(&Command) -> bool| commands.iter().position(wanted);
             let adopted = position(|command| matches!(command, Command::Adopt { .. }));
@@ -614,7 +809,7 @@ mod tests {
     }
 
     /// A tapped alert of a connector this installation does not know.
-    fn unknown_tap() -> PushTap {
+    pub(crate) fn unknown_tap() -> PushTap {
         PushTap {
             instance: "unknown".into(),
             store_id: "store".into(),
@@ -633,12 +828,91 @@ mod tests {
         let (mut model, _) = alert("workspace-rune");
         model.open_tap(unknown_tap());
         assert_eq!(model.page, Page::Home);
-        assert_eq!(model.push.notice, TAP_UNAVAILABLE);
+        assert_eq!(model.toast().map(|(_, text)| text), Some(TAP_UNAVAILABLE));
 
         model.page = Page::Profile;
         model.open_tap(unknown_tap());
         assert_eq!(model.page, Page::Profile, "the unsaved form was left");
-        assert_eq!(model.push.notice, TAP_WHILE_EDITING);
+        assert_eq!(model.toast().map(|(_, text)| text), Some(TAP_WHILE_EDITING));
+    }
+
+    #[test]
+    fn alert_verification_failure_keeps_the_current_route() {
+        let (mut model, _) = alert("workspace-rune");
+        model.open_settings();
+        let (id, _) = verifying(&mut model);
+        model.apply(Event::AlertVerified(id, Err(TAP_UNAVAILABLE.into())));
+        assert_eq!(model.page, Page::Settings);
+        assert!(model.alert_opening().is_none());
+        assert_eq!(model.toast().map(|(_, text)| text), Some(TAP_UNAVAILABLE));
+    }
+
+    #[test]
+    fn an_alert_waits_for_foreground_and_setup() {
+        let mut model = Model::new();
+        model.load_setup();
+        let setup = model.take_commands();
+        model.set_foreground(false);
+        model.apply(Event::NotificationTapped(unknown_tap()));
+        let loading = model
+            .alert_opening()
+            .expect("activation retained during setup");
+        for event in setup.into_iter().flat_map(demo::answer) {
+            model.apply(event);
+        }
+        assert_eq!(model.alert_opening(), Some(loading));
+        model.set_foreground(true);
+        assert!(model.alert_opening().is_none());
+        assert_eq!(model.toast().map(|(_, text)| text), Some(TAP_UNAVAILABLE));
+    }
+
+    #[test]
+    fn an_alert_cannot_arrive_after_back_background_or_endpoint_replacement() {
+        let retire: [fn(&mut Model); 3] = [
+            |model| {
+                assert!(model.back());
+            },
+            |model| model.set_foreground(false),
+            |model| model.push_host_invalid(demo::HOST),
+        ];
+        for retire in retire {
+            let (mut model, visit) = alert("workspace-rune");
+            let (id, cancel) = verifying(&mut model);
+            retire(&mut model);
+            assert!(cancel.is_cancelled());
+            model.apply(Event::AlertVerified(id, Ok(visit)));
+            assert!(model.alert_opening().is_none());
+            assert_eq!(model.page, Page::Home);
+            assert!(!model.remote(demo::HOST).unwrap().connected());
+        }
+    }
+
+    #[test]
+    fn a_verified_alert_replaces_a_password_visit_without_reusing_its_catalog() {
+        let (mut model, visit) = alert("workspace-rune");
+        let remote = model.remote_mut(demo::HOST).unwrap();
+        remote.conn = Conn::Connected;
+        remote.password_visit = true;
+        remote.sessions = Some(fixtures::sessions());
+        let mut previous = Visit::new(demo::HOST, visit.sessions[0].clone());
+        previous.show_catalog(fixtures::catalog());
+        previous.expanded.insert("workspace-docs".into());
+        model.show_visit(previous);
+        let (id, _) = verifying(&mut model);
+        model.apply(Event::AlertVerified(id, Ok(visit)));
+        let commands = model.take_commands();
+        let disconnect = commands
+            .iter()
+            .position(|c| matches!(c, Command::Disconnect(_)))
+            .unwrap();
+        let adopt = commands
+            .iter()
+            .position(|c| matches!(c, Command::Adopt { .. }))
+            .unwrap();
+        assert!(disconnect < adopt);
+        assert!(!model.remote(demo::HOST).unwrap().password_visit);
+        assert!(!model.visit().unwrap().expanded.contains("workspace-docs"));
+        assert!(!model.chat.as_ref().unwrap().password_visit);
     }
 
     #[test]
@@ -651,7 +925,7 @@ mod tests {
             visit.destination = NotificationDestination::Workspace {
                 workspace_id: Some(workspace.into()),
             };
-            model.open_alert(visit);
+            model.open_alert(Occurrence::fresh(), visit);
             assert_eq!(model.page, Page::Workspaces);
             let visit = model.visit().expect("visit");
             assert_eq!(visit.status.as_deref(), status);

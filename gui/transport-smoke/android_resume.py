@@ -66,10 +66,13 @@ def early_tap(lab, out, sshd, proof):
     try:
         logins = accepted(out)
         lab.launch()
+        wait_for(lambda: labelled(lab, "Offline"), "the retained view did not show an offline marker", 15)
         tap_row(lab, PANE, moves)
         time.sleep(3)
         lab.save("tapped-early", lab.screenshot()[0])
-        require(labelled(lab, PANE) and listed(lab, DRAFTS), "Tapping a pane early left the workspace list")
+        offline_pane = labelled(lab, PANE)
+        require(offline_pane and listed(lab, DRAFTS), "Tapping a pane early left the workspace list")
+        require(offline_pane["enabled"] == "false", "A pane offered a live action while its remote was offline")
         require(editor(lab, LINE) is None, "A pane opened without a connection")
         require(accepted(out) == logins, "Inconclusive: the frozen server accepted a login")
     finally:
@@ -94,7 +97,8 @@ def late_failure(lab, host, proof):
     """A workspace read that fails after the chat was opened closes nothing and loses no draft."""
     text = "late rowan post"
     tap_foreground(lab, SESSION)
-    wait_for(lambda: labelled(lab, CHAT), "the session does not list its workspaces", 40)
+    foreground_control(lab, "Open chat", save="list-before-read")
+    before_chat = wait_for(lambda: labelled(lab, CHAT), "the session does not list its workspaces", 40)
     lab.key("BACK")
     foreground_control(lab, "Manage sessions", edge="bottom")
     time.sleep(3)  # Home reads its own summaries first.
@@ -108,7 +112,10 @@ def late_failure(lab, host, proof):
         time.sleep(3)
     finally:
         (host.root / "withhold").unlink()
-    foreground_control(lab, "Refreshing workspaces…", save="read-held", text_only=True, timeout=10)
+    held_chat = wait_for(lambda: labelled(lab, CHAT), "the held workspace read hid the cached rows", 10)
+    lab.save("read-held", lab.screenshot()[0])
+    require(held_chat["bounds"] == before_chat["bounds"],
+            f"The held read moved the cached chat action from {before_chat['bounds']} to {held_chat['bounds']}")
     tap_shown(lab, CHAT)
     foreground_control(lab, COMPOSER, text_only=True)
     opened = time.monotonic() - started
@@ -123,7 +130,9 @@ def late_failure(lab, host, proof):
     wait_for(lambda: stored(host, text), "the chat could not post after the late failure")
     time.sleep(3)
     require(stored(host, text) == 1, "The post was stored more than once")
-    proof["late_failure"] = {"chat_opened_after_s": round(opened, 1)}
+    proof["late_failure"] = {"chat_opened_after_s": round(opened, 1),
+                             "withheld_dispatches": host.dispatches() - before,
+                             "chat_action_bounds": held_chat["bounds"]}
 
 
 def asked_again(lab, out, keys, proof):

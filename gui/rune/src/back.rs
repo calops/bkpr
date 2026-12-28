@@ -16,6 +16,8 @@ use std::time::Instant;
 /// A surface Back can close, topmost first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackLayer {
+    /// The exact notification activation being resolved.
+    Alert,
     /// The consent dialog.
     Consent,
     /// The chat's full-screen image.
@@ -45,6 +47,7 @@ struct BackTarget {
 
 #[derive(Clone)]
 enum Subject {
+    Alert(Occurrence),
     Prompt(PromptId),
     Image(Place, Key),
     Widget(Place, u64),
@@ -138,7 +141,9 @@ impl AppState {
         let model = &self.model;
         let chat = model.chat.as_ref().filter(|_| model.page == Page::Chat);
         let creation = matches!(model.modal, Some(Modal::NewWorkspace { .. }));
-        if model.prompting() {
+        if model.alert_opening().is_some() {
+            Some(BackLayer::Alert)
+        } else if model.prompting() {
             Some(BackLayer::Consent)
         } else if chat.is_some_and(|chat| chat.viewer.is_some()) {
             Some(BackLayer::Viewer)
@@ -180,9 +185,11 @@ impl AppState {
             BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => {
                 !self.model.creating() && !self.model.saving_profile()
             }
-            BackLayer::Viewer | BackLayer::Widget | BackLayer::Usage | BackLayer::ChannelMenu => {
-                true
-            }
+            BackLayer::Alert
+            | BackLayer::Viewer
+            | BackLayer::Widget
+            | BackLayer::Usage
+            | BackLayer::ChannelMenu => true,
         }
     }
 
@@ -190,6 +197,7 @@ impl AppState {
         let model = &self.model;
         let layer = self.back_layer()?;
         let subject = match layer {
+            BackLayer::Alert => Subject::Alert(model.alert_opening()?),
             BackLayer::Consent => Subject::Prompt(model.prompt_id()?),
             BackLayer::Viewer => {
                 let viewer = model.chat.as_ref()?.viewer.as_ref()?;
@@ -218,6 +226,7 @@ impl AppState {
         self.back_layer() == Some(target.layer)
             && self.dismissible(target.layer) == target.dismissible
             && match &target.subject {
+                Subject::Alert(id) => model.alert_opening() == Some(*id),
                 Subject::Prompt(prompt) => model.shows_prompt(prompt),
                 Subject::Image(place, key) => {
                     self.place() == *place
@@ -260,9 +269,10 @@ impl AppState {
                 model.open_usage(None);
             }),
             BackLayer::ChannelMenu => self.show_channels(false),
-            BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => self.act(|model| {
-                model.back();
-            }),
+            BackLayer::Alert | BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => self
+                .act(|model| {
+                    model.back();
+                }),
         }
         true
     }
@@ -457,11 +467,15 @@ fn on_back_gesture(state: &mut AppState, event: BackGestureEvent, tx: &mut Tx) -
         .flatten();
     let used = state.back_gesture(event);
     let moves = match event {
-        BackGestureEvent::Committed => closing.is_some_and(|target| !state.presents(&target)),
+        BackGestureEvent::Committed => closing
+            .as_ref()
+            .is_some_and(|target| !state.presents(target)),
         BackGestureEvent::Cancelled => matches!(state.gesture.phase, Phase::Returning { .. }),
         _ => false,
     };
-    if moves {
+    if moves && closing.is_some_and(|target| target.layer == BackLayer::Alert) {
+        tx.instant();
+    } else if moves {
         // Rune does not count the gesture as input, and drops what closes without a cause at once.
         tx.animated();
     }
@@ -474,6 +488,7 @@ mod tests {
     use crate::app::Backend;
     use crate::chat::Viewer;
     use crate::fixtures;
+    use crate::model::{Command, Discovery, Event};
     use crate::views::scenes::SCENES;
     use bkpr_foreground_transport::UsageView;
     use bkpr_protocol::usage::UsageReportRef;
@@ -629,6 +644,25 @@ mod tests {
     }
 
     #[test]
+    fn back_held_on_an_old_alert_cannot_cancel_its_replacement() {
+        let mut state = scene("home");
+        let start = |state: &mut AppState| {
+            state.act(|model| {
+                crate::notifications::tests::verifying(model);
+            });
+            state.model.alert_opening().expect("activation")
+        };
+        let old = start(&mut state);
+        hold(&mut state, BackSwipeEdge::Left, 0.5);
+        let current = start(&mut state);
+        assert_ne!(old, current);
+        assert!(commit(&mut state));
+        assert_eq!(state.model.alert_opening(), Some(current));
+        assert!(commit(&mut state));
+        assert!(state.model.alert_opening().is_none());
+    }
+
+    #[test]
     fn a_gesture_never_closes_another_image() {
         let mut state = scene("chat");
         let show = |state: &mut AppState, name: &str| {
@@ -715,6 +749,93 @@ mod tests {
         assert_eq!(state.travel(BackLayer::Usage), Travel::Rest);
         assert!(commit(&mut state));
         assert_eq!(state.model.page, Page::Workspaces);
+    }
+
+    #[test]
+    fn refreshing_the_same_usage_keeps_its_held_back() {
+        let mut state = scene("workspaces");
+        state.act(|model| {
+            assert!(model.open_usage(Some(0)));
+            model.set_foreground(false);
+        });
+        hold(&mut state, BackSwipeEdge::Left, 0.5);
+
+        state.act(|model| model.set_foreground(true));
+        assert!(state.model.visit_ready());
+        assert_eq!(state.travel(BackLayer::Usage), Travel::Held(0.5));
+        assert!(commit(&mut state));
+        assert_eq!(state.model.page, Page::Workspaces);
+        assert_eq!(state.back_layer(), Some(BackLayer::Page));
+    }
+
+    #[test]
+    fn refreshing_the_same_session_keeps_back_unless_its_runtime_is_replaced() {
+        for (daemon, instance) in [
+            (None, None),
+            (Some("new daemon"), None),
+            (None, Some("new instance")),
+        ] {
+            let replaced = daemon.is_some() || instance.is_some();
+            let mut state = scene("workspaces");
+            state.act(|model| model.set_foreground(false));
+            hold(&mut state, BackSwipeEdge::Left, 0.5);
+
+            state.act(|model| {
+                model.set_foreground(true);
+                let mut sessions = fixtures::sessions();
+                let mut catalog = fixtures::catalog();
+                if let Some(daemon) = daemon {
+                    sessions[0].daemon_id = Some(daemon.into());
+                    catalog.session.daemon_id = daemon.into();
+                }
+                if let Some(instance) = instance {
+                    catalog.session.session_instance_id = instance.into();
+                }
+                let connect = model
+                    .take_commands()
+                    .into_iter()
+                    .find_map(|command| match command {
+                        Command::Connect { generation, .. } => Some(generation),
+                        _ => None,
+                    })
+                    .expect("reconnect");
+                model.apply(Event::Discovery {
+                    remote: crate::demo::HOST.into(),
+                    generation: connect,
+                    status: Discovery::Connected(sessions),
+                });
+                let catalog_read = model
+                    .take_commands()
+                    .into_iter()
+                    .find_map(|command| match command {
+                        Command::OpenSession { generation, .. } => Some(generation),
+                        _ => None,
+                    })
+                    .expect("refresh catalog");
+                model.apply(Event::Catalog {
+                    generation: catalog_read,
+                    result: Ok(catalog),
+                });
+            });
+            assert!(state.model.visit_ready());
+            assert_eq!(
+                state.travel(BackLayer::Page),
+                if replaced {
+                    Travel::Rest
+                } else {
+                    Travel::Held(0.5)
+                }
+            );
+            assert!(commit(&mut state));
+            assert_eq!(
+                state.model.page,
+                if replaced {
+                    Page::Workspaces
+                } else {
+                    Page::Home
+                }
+            );
+        }
     }
 
     #[test]

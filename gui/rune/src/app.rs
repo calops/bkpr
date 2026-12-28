@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
-use crate::ui::{COMPOSER_HEIGHT, bar_paper, washed};
+use crate::ui::{COMPOSER_HEIGHT, announced, bar_paper, body, spinner, washed};
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::chat::{Arrivals, JumpHold};
@@ -24,8 +24,10 @@ use crate::worker::{BarPaper, Device, PushService, Services, Sink, Worker, endpo
 use crate::{demo, fonts, motion, views};
 use bkpr_foreground_transport::{ChannelUpdate, PostOutcome};
 use bkpr_mobile_core::chat_widgets::Sight;
+use bkpr_mobile_core::push::TAP_OPENING;
 use rune::{
-    App, AppSpec, Cx, El, Key, KeyEvent, Runtime, ScrollPos, ScrollSource, TextEdit, Tx, col,
+    App, AppSpec, Cx, El, Key, KeyEvent, Runtime, ScrollPos, ScrollSource, TextEdit, Transition,
+    Tx, col,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -101,6 +103,10 @@ pub struct AppState {
     page_scroll: HashMap<Page, f32>,
     /// The page last presented, to tell forward from back navigation.
     shown_page: Page,
+    /// Which activation was shown by the root instead of a page.
+    shown_alert: Option<Occurrence>,
+    /// The latest route change left or entered the activation surface without motion.
+    alert_cut: bool,
     /// Whether the latest page change walked up the hierarchy.
     pub navigated_back: bool,
     /// A page change is moving: pages are opaque until it lands, so the page underneath never
@@ -164,6 +170,8 @@ impl AppState {
             viewer: ViewerPose::default(),
             page_scroll: HashMap::new(),
             shown_page: Page::Home,
+            shown_alert: None,
+            alert_cut: false,
             navigated_back: false,
             route_moving: false,
             route_since: None,
@@ -239,6 +247,7 @@ impl AppState {
                     if let Some(line) = line {
                         self.lines.settle(line, SubmitFate::NotSent);
                     }
+                    self.model.cancel_tap();
                     self.model
                         .show_toast("The transport stopped. Restart the app.");
                 }
@@ -280,6 +289,7 @@ impl AppState {
     /// Apply a backend result as [`Self::handle`] does, animating only what it opens or closes.
     pub(crate) fn receive(&mut self, event: Event, tx: &mut Tx) {
         let (before, jump) = (self.presence(), views::chat::jump_offer(self));
+        let alert = self.model.alert_opening();
         let tail = views::chat::before_arrival(self, &event);
         if matches!(
             event,
@@ -295,6 +305,15 @@ impl AppState {
             _ => None,
         };
         self.handle(event);
+        if alert != self.model.alert_opening() {
+            self.chat_arrivals = Arrivals::default();
+            tx.instant();
+            self.place_chat_scroll(true, tx);
+            if let Some(workspace) = self.model.take_alert_workspace() {
+                views::workspaces::reveal_alert(&workspace, tx);
+            }
+            return;
+        }
         self.stay(tx);
         if let Some(tail) = tail {
             views::chat::arrive(self, tail, tx);
@@ -313,6 +332,16 @@ impl AppState {
         }
         let offer = views::chat::jump_offer(self);
         self.jump_hold.keep(jump, offer);
+    }
+
+    fn place_chat_scroll(&mut self, instant: bool, tx: &mut Tx) {
+        if self.model.alert_opening().is_none()
+            && self.model.page == Page::Chat
+            && let Some(chat) = &mut self.model.chat
+            && let Some(scroll) = chat.scroll.take()
+        {
+            views::chat::perform(scroll, instant, tx);
+        }
     }
 
     /// Keep where the viewport `key` of `place` is scrolled to, and return it there once it is
@@ -344,12 +373,16 @@ impl AppState {
     /// Keep view-local drafts and the navigation direction in step with the model after any
     /// change.
     fn settle(&mut self) {
-        if self.model.page != self.shown_page {
-            self.navigated_back = depth(self.model.page) < depth(self.shown_page);
+        let alert = self.model.alert_opening();
+        let cut = alert != self.shown_alert;
+        self.shown_alert = alert;
+        if self.model.page != self.shown_page || cut {
+            self.alert_cut = cut;
+            self.navigated_back = !cut && depth(self.model.page) < depth(self.shown_page);
             self.shown_page = self.model.page;
-            self.route_moving = true;
+            self.route_moving = !cut && alert.is_none();
             self.route_since = None;
-            self.route_carried = self.gesture.committed();
+            self.route_carried = if cut { 0.0 } else { self.gesture.committed() };
             self.channels_open = false;
             // The composer outlives its page, and the page's last frame still takes input after
             // the change. Reopening the chat must find neither focus nor a word from it.
@@ -611,8 +644,17 @@ pub fn spec() -> AppSpec<AppState> {
 fn on_key(state: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
     match key.key {
         // A held key walks up once.
-        Key::Escape | Key::BrowserBack => tx.key_repeat() || state.back(),
-        _ => state.model.page == Page::Chat && views::chat::scroll_key(state, key, tx),
+        Key::Escape | Key::BrowserBack => {
+            if state.model.alert_opening().is_some() {
+                tx.instant();
+            }
+            tx.key_repeat() || state.back()
+        }
+        _ => {
+            state.model.alert_opening().is_none()
+                && state.model.page == Page::Chat
+                && views::chat::scroll_key(state, key, tx)
+        }
     }
 }
 
@@ -634,12 +676,7 @@ fn hooked() -> App<AppState> {
 /// Expire toasts, move the chat transcript and refresh usage clocks.
 fn poll(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = views::chat::settle_jump(state, tx);
-    if state.model.page == Page::Chat
-        && let Some(chat) = &mut state.model.chat
-        && let Some(scroll) = chat.scroll.take()
-    {
-        views::chat::perform(scroll, tx);
-    }
+    state.place_chat_scroll(false, tx);
     let (retired, wait) = (state.usage_card).poll(clock, state.gesture.reduced_motion.get());
     changed |= retired;
     if let Some(wait) = wait {
@@ -753,12 +790,16 @@ pub fn live_app(
         }
     }
     let device = services.device.clone();
+    let initial_alert = services.initial_alert.take();
     let worker = Worker::spawn(services, sink)?;
     Ok(app.init(move || {
         let mut state = AppState {
             device,
             ..AppState::started(model, Backend::Live(worker))
         };
+        if let Some(tap) = initial_alert {
+            state.handle(Event::NotificationTapped(tap));
+        }
         (state.widgets).wake_with(move || {
             widgets.update(|state: &mut AppState, tx| state.widgets_ready(tx));
         });
@@ -832,6 +873,28 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .set(cx.system_text_scale().clamp(TYPE_SCALES.0, TYPE_SCALES.1));
     let scale = cx.env().scale;
     let insets = views::Insets::new(cx.safe_area(), cx.keyboard_inset(), cx.window_size());
+    if let Some(id) = s.model.alert_opening() {
+        let paper = Some(p.backdrop);
+        s.bar_papers.set([
+            bar_paper(insets.bars.top, paper, scale),
+            bar_paper(insets.bars.bottom, paper, scale),
+        ]);
+        let loading = col()
+            .center()
+            .gap(12.0)
+            .child(spinner(26.0, &p).key("notification-progress"))
+            .child(announced(body(TAP_OPENING, 14.0, p.muted)));
+        return s.takes_back(
+            views::framed(loading, insets)
+                .key(format!("notification-opening-{id}"))
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .fill(p.backdrop)
+                .transition(Transition::none())
+                .mount_whole(),
+        );
+    }
     // Each page is a card over the one it came from: a deeper page grows in
     // over its parent, and Back recedes it to reveal the parent underneath. Deeper pages paint
     // above shallower ones, including while one of them is leaving.
@@ -861,7 +924,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }),
         travel,
     );
-    if back {
+    if s.alert_cut && matches!(travel, Travel::Rest) {
+        route = route.transition(Transition::none()).mount_whole();
+    } else if back {
         route = route.transition(motion::route_underneath()).mount_whole();
     }
     let mut beneath = Vec::new();
@@ -905,6 +970,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .fill(paper)
+        .transition(Transition::none())
+        .mount_whole()
         .child(routes);
     let mut papers = bar_papers(s.model.page, &p);
     // The device lays the paper over a dialog's scrim, so it takes the scrim's shade itself.

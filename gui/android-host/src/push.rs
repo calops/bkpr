@@ -1,8 +1,6 @@
 use crate::Bridge;
 use anyhow::{Context, Result, anyhow, bail};
-use bkpr_mobile_core::push::{
-    DISTRIBUTOR_ICON, PushChallenge, PushDistributor, PushPlatform, PushTap,
-};
+use bkpr_mobile_core::push::{DISTRIBUTOR_ICON, PushChallenge, PushDistributor, PushPlatform};
 use bkpr_protocol::{PushRevision, PushSubscription};
 use jni::{
     Env, EnvUnowned, JValue, NativeMethod, jni_sig, jni_str,
@@ -272,15 +270,6 @@ impl PushPlatform for Push {
             jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;J)Ljava/lang/String;"),
             [instance, &proof.destination_id, nonce],
             Some(proof.generation.try_into().context("Invalid challenge generation")?),
-        )?)
-    }
-
-    fn take_tap(&self) -> Result<Option<PushTap>> {
-        decode(self.text(
-            jni_str!("takeTap"),
-            jni_sig!("(Landroid/content/Context;)Ljava/lang/String;"),
-            [],
-            None,
         )?)
     }
 

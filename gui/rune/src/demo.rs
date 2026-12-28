@@ -190,6 +190,7 @@ pub fn answer(command: Command) -> Vec<Event> {
         | Command::Clipboard { .. }
         | Command::Push(_)
         | Command::StopPush
+        | Command::VerifyAlert { .. }
         | Command::PollPairing { .. }
         | Command::OpenDistributorListing
         | Command::Adopt { .. } => Vec::new(),

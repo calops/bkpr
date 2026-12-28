@@ -190,8 +190,6 @@ pub trait PushPlatform: Send + Sync {
     fn confirmed_destination(&self, instance: &str) -> Result<Option<PushRevision>>;
     /// Persist the exact proof after host verification; nonce must still match this connector's challenge.
     fn mark_confirmed(&self, instance: &str, proof: &PushRevision, nonce: &str) -> Result<()>;
-    /// Take one pending explicit tap, not a notification arrival.
-    fn take_tap(&self) -> Result<Option<PushTap>>;
 }
 
 /// Resolves a saved profile to its endpoint while the device credential is unchanged. Blocks.
@@ -323,7 +321,6 @@ enum Activity {
     Enroll,
     Confirm,
     Revoke,
-    Tap,
 }
 
 impl Activity {
@@ -345,7 +342,6 @@ struct Snapshot {
     allowed: bool,
     registrations: Vec<LocalRegistration>,
     action: Option<LocalAction>,
-    tap: Option<PushTap>,
     cleanup_failed: bool,
 }
 
@@ -591,7 +587,6 @@ fn now_ms() -> u64 {
 fn local_snapshot(
     platform: &dyn PushPlatform,
     hosts: Vec<LocalHost>,
-    take_tap: bool,
     retired: Vec<String>,
 ) -> Result<Snapshot> {
     let mut cleanup_failed = false;
@@ -641,23 +636,16 @@ fn local_snapshot(
             revoke_pending,
         });
     }
-    // Do not dequeue an activation while an enrollment continuation owns the worker.
-    let tap = if take_tap && action.is_none() {
-        platform.take_tap()?
-    } else {
-        None
-    };
     Ok(Snapshot {
         distributors,
         allowed,
         registrations,
         action,
-        tap,
         cleanup_failed,
     })
 }
 
-type Apply = Box<dyn FnOnce(&mut Notifications, &mut Next) + Send>;
+type Apply = Box<dyn FnOnce(&mut Notifications, &mut Option<Job>) + Send>;
 type Work = Pin<Box<dyn Future<Output = Apply>>>;
 
 /// Host or connector work to run off the UI thread, at most one at a time.
@@ -682,15 +670,65 @@ pub struct Completion {
     apply: Apply,
 }
 
-/// What the front end must do after a completed job.
-#[derive(Default)]
-pub struct Next {
-    /// Follow-up work to start now.
-    pub job: Option<Job>,
-    /// An alert the user tapped. Leave the current page, then call [`Notifications::open_tap`].
-    pub tap: Option<PushTap>,
-    /// The outcome of [`Notifications::open_tap`]: a verified visit, or why there is none.
-    pub visit: Option<Result<Visit, String>>,
+/// Verify one explicit activation independently of Settings' pairing work.
+pub struct TapJob {
+    target: Target,
+    platform: Arc<dyn PushPlatform>,
+    tap: PushTap,
+}
+
+impl TapJob {
+    /// The saved host this activation is bound to.
+    pub fn host(&self) -> &str {
+        self.target.id()
+    }
+
+    /// Check the exact notification and current subscription over the pinned endpoint.
+    /// Calls the blocking connector, so run off the UI thread.
+    pub async fn run(self) -> Result<Visit, String> {
+        let Self {
+            target,
+            platform,
+            tap,
+        } = self;
+        let result = async {
+            ensure!(
+                platform.registration_status(&tap.instance)?.as_deref() == Some("ready"),
+                "notification device registration is unavailable"
+            );
+            let confirmed = platform
+                .confirmed_destination(&tap.instance)?
+                .ok_or_else(|| anyhow::anyhow!("notification pairing is not confirmed"))?;
+            let endpoint = target.endpoint().await?;
+            let (sessions, panes, destination) = notification_catalog(
+                host_push(&endpoint),
+                &target.device_label(),
+                &confirmed,
+                &tap.store_id,
+                &tap.session_id,
+                &tap.notification_id,
+            )
+            .await?;
+            ensure!(
+                platform.confirmed_destination(&tap.instance)?.as_ref() == Some(&confirmed),
+                "notification pairing changed"
+            );
+            Ok((endpoint, sessions, panes, destination))
+        }
+        .await;
+        let (endpoint, sessions, panes, destination) =
+            result.map_err(|error| tap_notice(&error))?;
+        if !tap_matches_destination(&tap, &destination) {
+            return Err(TAP_DESTINATION_MISMATCH.into());
+        }
+        Ok(Visit {
+            host: target.profile.id().to_owned(),
+            endpoint,
+            sessions,
+            panes,
+            destination,
+        })
+    }
 }
 
 /// The verified session a tapped alert belongs to.
@@ -823,7 +861,7 @@ impl Notifications {
         activity: Activity,
         host: Option<String>,
         work: impl FnOnce() -> F + Send + 'static,
-        complete: impl FnOnce(&mut Self, Result<T>, &mut Next) + Send + 'static,
+        complete: impl FnOnce(&mut Self, Result<T>, &mut Option<Job>) + Send + 'static,
     ) -> Option<Job> {
         if !self.available || self.active.is_some() {
             return None;
@@ -841,25 +879,23 @@ impl Notifications {
                 let work = work();
                 Box::pin(async move {
                     let result = work.await;
-                    Box::new(move |owner: &mut Self, next: &mut Next| complete(owner, result, next))
-                        as Apply
+                    Box::new(move |owner: &mut Self, next: &mut Option<Job>| {
+                        complete(owner, result, next);
+                    }) as Apply
                 })
             }),
         })
     }
 
-    /// Apply a finished job. A completion whose job was paused or superseded changes nothing.
-    pub fn complete(&mut self, completion: Completion) -> Next {
-        let mut next = Next::default();
+    /// Apply a finished job and return any continuation. Ignore paused or superseded jobs.
+    pub fn complete(&mut self, completion: Completion) -> Option<Job> {
         if completion.id != self.serial || self.active.is_none() {
-            return next;
+            return None;
         }
         self.active = None;
+        let mut next = None;
         (completion.apply)(self, &mut next);
-        if next.job.is_none() && next.tap.is_none() {
-            next.job = self.advance();
-        }
-        next
+        next.or_else(|| self.advance())
     }
 
     /// The running job could not be performed at all.
@@ -892,16 +928,15 @@ impl Notifications {
             });
         }
         let retired = std::mem::take(&mut self.retired);
-        let take_tap = self.targets.is_some();
         self.start(
             Activity::Snapshot,
             None,
-            move || async move { local_snapshot(platform.as_ref(), local, take_tap, retired) },
+            move || async move { local_snapshot(platform.as_ref(), local, retired) },
             Self::apply_snapshot,
         )
     }
 
-    fn apply_snapshot(&mut self, result: Result<Snapshot>, next: &mut Next) {
+    fn apply_snapshot(&mut self, result: Result<Snapshot>, next: &mut Option<Job>) {
         let Ok(snapshot) = result else {
             self.platform_error = true;
             return;
@@ -927,13 +962,11 @@ impl Notifications {
             }
             state.registration = entry.status;
         }
-        match snapshot.action {
-            Some(LocalAction::Enroll(id, endpoint)) => next.job = self.enroll(&id, endpoint),
-            Some(LocalAction::Confirm(id, revision, nonce)) => {
-                next.job = self.confirm(&id, revision, nonce);
-            }
-            None => next.tap = snapshot.tap,
-        }
+        *next = match snapshot.action {
+            Some(LocalAction::Enroll(id, endpoint)) => self.enroll(&id, endpoint),
+            Some(LocalAction::Confirm(id, revision, nonce)) => self.confirm(&id, revision, nonce),
+            None => None,
+        };
     }
 
     /// Ask Android for notification permission.
@@ -1251,68 +1284,19 @@ impl Notifications {
         )
     }
 
-    /// Verify a tapped alert against its paired host. `None` means it cannot be verified; the
-    /// notice is then [`TAP_UNAVAILABLE`].
-    pub fn open_tap(&mut self, tap: PushTap) -> Option<Job> {
+    /// Prepare an explicit activation for its current saved host, if it is still known.
+    pub fn verify_tap(&self, tap: PushTap) -> Option<TapJob> {
         let target = self
             .targets
             .iter()
             .flatten()
             .find(|target| target.instance == tap.instance)?
             .clone();
-        let platform = self.platform.clone()?;
-        let host = target.id().to_owned();
-        let lookup = tap.clone();
-        self.start(
-            Activity::Tap,
-            Some(host.clone()),
-            move || async move {
-                ensure!(
-                    platform.registration_status(&lookup.instance)?.as_deref() == Some("ready"),
-                    "notification device registration is unavailable"
-                );
-                let confirmed = platform
-                    .confirmed_destination(&lookup.instance)?
-                    .ok_or_else(|| anyhow::anyhow!("notification pairing is not confirmed"))?;
-                let endpoint = target.endpoint().await?;
-                let (sessions, panes, destination) = notification_catalog(
-                    host_push(&endpoint),
-                    &target.device_label(),
-                    &confirmed,
-                    &lookup.store_id,
-                    &lookup.session_id,
-                    &lookup.notification_id,
-                )
-                .await?;
-                ensure!(
-                    platform.confirmed_destination(&lookup.instance)?.as_ref() == Some(&confirmed),
-                    "notification pairing changed"
-                );
-                Ok((endpoint, sessions, panes, destination))
-            },
-            move |_, result, next| {
-                next.visit = Some(match result {
-                    Ok((endpoint, sessions, panes, destination))
-                        if tap_matches_destination(&tap, &destination) =>
-                    {
-                        Ok(Visit {
-                            host,
-                            endpoint,
-                            sessions,
-                            panes,
-                            destination,
-                        })
-                    }
-                    Ok(_) => Err(TAP_DESTINATION_MISMATCH.into()),
-                    Err(error) => Err(tap_notice(&error)),
-                });
-            },
-        )
-    }
-
-    /// Whether a tapped alert is being verified.
-    pub fn opening_tap(&self) -> bool {
-        matches!(self.active, Some((Activity::Tap, _)))
+        Some(TapJob {
+            target,
+            platform: self.platform.clone()?,
+            tap,
+        })
     }
 
     /// The host whose pairing should be checked again after [`PAIRING_POLL`], if any.
@@ -1347,13 +1331,10 @@ impl Notifications {
         self.list(id)
     }
 
-    /// Stop waiting for the running job, such as when the app leaves the foreground. An admitted
-    /// host change is then unconfirmed. Returns whether a tapped alert was being verified.
-    pub fn pause(&mut self) -> bool {
-        let tapped = self.opening_tap();
+    /// Stop waiting for the pairing job. An admitted host change is then unconfirmed.
+    pub fn pause(&mut self) {
         self.interrupt(None);
         self.dirty = true;
-        tapped
     }
 
     /// Withdraw the running job; `forgotten` names a host whose state is about to be dropped.

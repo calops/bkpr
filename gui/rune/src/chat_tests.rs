@@ -565,6 +565,27 @@ fn a_notification_reveals_its_message_or_says_it_is_gone() {
 }
 
 #[test]
+fn a_notification_missing_from_an_empty_or_earlier_snapshot_checks_exact_history() {
+    let mut empty = history(1..=1, None);
+    empty.messages.clear();
+    for messages in [empty.clone(), history(1..=3, None)] {
+        let mut reading = Reading::pointed_at_post("message-7", 7);
+        let commands = reading.update(ChannelUpdate::Snapshot(messages));
+        let request = read(&commands, HistoryBound::After(6));
+        assert!(
+            reading
+                .apply(Event::History(request, Ok(empty.clone())))
+                .is_empty()
+        );
+        assert_eq!(
+            reading.chat.status(),
+            warning("Notification message is no longer available.", false)
+        );
+        assert!(reading.chat.reader.message_target.is_none());
+    }
+}
+
+#[test]
 fn a_notification_of_an_old_message_reads_straight_to_it() {
     let mut reading = Reading::pointed_at_post("message-2", 2);
     let commands = reading.update(ChannelUpdate::Snapshot(history(5..=6, Some(5))));

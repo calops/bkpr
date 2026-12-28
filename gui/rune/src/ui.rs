@@ -289,6 +289,18 @@ pub fn action_surface<M>(
     }
 }
 
+/// Disable a button without interactive descendants. Keep its hit area from activating an
+/// enclosing or covered control, while announcing that the button is unavailable.
+pub(crate) fn disabled_button(surface: El) -> El {
+    surface
+        .disabled(false)
+        .aria_disabled(true)
+        .aria_disabled_pressable(true)
+        .on_background_press(rune::TxHandler::any(rune::Tx::live_only))
+        .preserve_focus_on_press(true)
+        .wheel_passes_below()
+}
+
 /// A pressable glass pill with an icon and optional caption. Icon-only
 /// buttons are circles of `GLASS_HEIGHT`.
 pub fn glass_button<M>(
@@ -339,8 +351,8 @@ pub fn back_button<M>(
     interactive_glass(button, p)
 }
 
-/// A tinted pill: a 38-point face in a 44-point target. Primary pills use the
-/// accent ink.
+/// A tinted pill: a 38-point face in a 44-point target. Enabled primary pills use
+/// accent ink; disabled pills use muted ink and a neutral face.
 pub fn pill<M>(
     key: &str,
     glyph: Option<&'static Icon>,
@@ -350,7 +362,7 @@ pub fn pill<M>(
     p: &Palette,
     action: impl IntoPressHandler<M>,
 ) -> El {
-    let look = PillLook::flat(primary, p);
+    let look = PillLook::flat(primary, enabled, p);
     let leading = glyph.map(|glyph| icon(glyph, 15.0).color(look.ink));
     pill_with(key, leading, caption, look, enabled, p, action)
 }
@@ -368,8 +380,8 @@ pub fn raised_pill<M>(
 ) -> El {
     let look = PillLook {
         type_scale,
-        rim: Some(p.primary().alpha(if p.dark { 0.34 } else { 0.24 })),
-        ..PillLook::flat(true, p)
+        rim: enabled.then(|| p.primary().alpha(if p.dark { 0.34 } else { 0.24 })),
+        ..PillLook::flat(true, enabled, p)
     };
     let leading = icon(glyph, 15.0 * type_scale).color(look.ink);
     pill_with(key, Some(leading), caption, look, enabled, p, action)
@@ -418,12 +430,13 @@ pub fn picture_pill<M>(
         rune::el()
             .size(22.0, 22.0)
             .pixels_fit(picture, SurfaceFit::Fit)
+            .opacity(if enabled { 1.0 } else { 0.6 })
     });
     pill_with(
         key,
         leading,
         caption,
-        PillLook::flat(false, p),
+        PillLook::flat(false, enabled, p),
         enabled,
         p,
         action,
@@ -440,9 +453,16 @@ struct PillLook {
 }
 
 impl PillLook {
-    fn flat(primary: bool, p: &Palette) -> Self {
+    fn flat(primary: bool, enabled: bool, p: &Palette) -> Self {
+        let primary = primary && enabled;
         Self {
-            ink: if primary { p.primary() } else { p.secondary },
+            ink: if !enabled {
+                p.muted
+            } else if primary {
+                p.primary()
+            } else {
+                p.secondary
+            },
             fill: pill_tint(primary, p),
             rim: None,
             type_scale: 1.0,
@@ -479,14 +499,19 @@ fn pill_with<M>(
     if let Some(rim) = look.rim {
         face = face.border(1.0, rim);
     }
-    action_surface(
+    let button = action_surface(
         row().h(target).radius(target / 2.0).center_y().child(face),
         key,
         caption,
         enabled,
         p,
         action,
-    )
+    );
+    if enabled {
+        button
+    } else {
+        disabled_button(button)
+    }
 }
 
 /// Height of a [`pill`]'s target.

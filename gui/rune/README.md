@@ -21,7 +21,9 @@ The app keeps the pages, flow, labels, palette, glass controls and states of the
 
 Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
 
-Notifications, clipboard consent and downloads use the shared Android host code (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications.
+Sessions and Workspaces keep the last successful lists in place while they refresh. During a reconnect, an offline badge marks the retained lists. You can still browse them, but opening panes or chats and creating workspaces or shells need a verified connection.
+
+Notifications, clipboard consent and downloads use the shared Android host code (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications. Tapped alerts show a centered progress indicator until the destination is ready. They open directly on the workspace or message, and Back follows that destination's normal hierarchy.
 
 ### Differences from the Slint app
 
