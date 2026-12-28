@@ -645,6 +645,11 @@ pub fn host_label(address: impl Into<String>, offline: bool, p: &Palette) -> El 
 
 /// A page title with trailing content. A nested page leaves room for its pinned back button.
 pub fn page_header(title: &str, back: bool, trailing: Option<El>, p: &Palette) -> El {
+    let font = if back {
+        sans(24.0, 650.0)
+    } else {
+        mono(32.0, 700.0)
+    };
     row()
         .key("page-header")
         .w_full()
@@ -655,7 +660,7 @@ pub fn page_header(title: &str, back: bool, trailing: Option<El>, p: &Palette) -
         .child(
             text(title.to_owned())
                 .key("title")
-                .font(sans(if back { 24.0 } else { 32.0 }, 650.0).tracking(-0.5))
+                .font(font.tracking(-0.5))
                 .color(p.ink)
                 .truncate()
                 .grow(1.0)
