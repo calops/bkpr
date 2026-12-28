@@ -12,7 +12,8 @@ use crate::worker::{BarPaper, Device, PushService, Services, Sink};
 use anyhow::{Context, Result};
 use bkpr_android_host::{Bridge, DeviceKeys, FileEvent, Files, Push};
 use bkpr_foreground_transport::UserIdentity;
-use jni::objects::{JClass, JObject};
+use bkpr_mobile_core::push::PushTap;
+use jni::objects::{JClass, JObject, JString};
 use jni::sys::jboolean;
 use jni::{EnvUnowned, errors::LogErrorAndDefault, vm::JavaVM};
 use std::path::PathBuf;
@@ -28,12 +29,20 @@ use std::{
 const HOSTS: &str = "host-profile.json";
 
 static BRIDGE: OnceLock<Bridge> = OnceLock::new();
-/// The running Rune app, preserved across Activity reattachment but not app teardown.
-static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+/// Activity events go to the running app, or are handed to its initial view if launching cold.
+static ACTIVITY: Mutex<Activity> = Mutex::new(Activity {
+    active: None,
+    pending_alert: None,
+});
 /// The latest keyboard state, read once at start.
 static HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
 /// The latest paper over the system bars, for an Activity attached later.
 static BAR_PAPERS: Mutex<Option<[BarPaper; 2]>> = Mutex::new(None);
+
+struct Activity {
+    active: Option<Active>,
+    pending_alert: Option<PushTap>,
+}
 
 struct Active {
     sink: Sink,
@@ -41,16 +50,17 @@ struct Active {
 }
 
 fn current_files() -> Option<Files> {
-    ACTIVE
+    ACTIVITY
         .lock()
         .unwrap()
+        .active
         .as_ref()
         .and_then(|app| app.files.clone())
 }
 
 fn retire() {
     *BAR_PAPERS.lock().unwrap() = None;
-    let old = ACTIVE.lock().unwrap().take();
+    let old = ACTIVITY.lock().unwrap().active.take();
     if let Some(files) = old.and_then(|app| app.files) {
         files.close();
     }
@@ -58,7 +68,12 @@ fn retire() {
 
 fn hardware_keyboard(present: bool) {
     if HARDWARE_KEYBOARD.swap(present, Ordering::Relaxed) != present {
-        let sink = ACTIVE.lock().unwrap().as_ref().map(|app| app.sink.clone());
+        let sink = ACTIVITY
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|app| app.sink.clone());
         if let Some(sink) = sink {
             sink(Event::HardwareKeyboard(present));
         }
@@ -142,11 +157,16 @@ fn services(bridge: &Bridge, private: PathBuf, sink: Sink) -> Result<Services> {
     // A failure here surfaces later as an honest staging or download error.
     let _ = std::fs::create_dir_all(&cache);
     let owner = Arc::downgrade(&sink);
-    *ACTIVE.lock().unwrap() = Some(Active { sink, files: None });
+    let initial_alert = {
+        let mut activity = ACTIVITY.lock().unwrap();
+        activity.active = Some(Active { sink, files: None });
+        activity.pending_alert.take()
+    };
     let dispatch = move |event| {
-        let sink = ACTIVE
+        let sink = ACTIVITY
             .lock()
             .unwrap()
+            .active
             .as_ref()
             .filter(|app| std::ptr::addr_eq(Arc::as_ptr(&app.sink), owner.as_ptr()))
             .map(|app| app.sink.clone());
@@ -164,7 +184,7 @@ fn services(bridge: &Bridge, private: PathBuf, sink: Sink) -> Result<Services> {
             },
         });
     })?;
-    ACTIVE.lock().unwrap().as_mut().unwrap().files = Some(files.clone());
+    ACTIVITY.lock().unwrap().active.as_mut().unwrap().files = Some(files.clone());
     let push = Push::new(bridge, move || dispatch(Event::PushChanged)).ok();
     let widgets = bkpr_android_host::Widgets::new(bridge)
         .inspect_err(|error| eprintln!("Android: widgets can't run: {error:#}"));
@@ -175,6 +195,7 @@ fn services(bridge: &Bridge, private: PathBuf, sink: Sink) -> Result<Services> {
         system_downloads: files.system_downloads(),
         clipboard: Some(Arc::new(bridge.clone())),
         hardware_keyboard: HARDWARE_KEYBOARD.load(Ordering::Relaxed),
+        initial_alert,
         push: match &push {
             Some(push) => PushService::Ready(Arc::new(push.clone())),
             None => PushService::Unavailable("Android UnifiedPush connector unavailable."),
@@ -234,6 +255,31 @@ extern "system" fn Java_dev_bkpr_android_BkprActivity_attach<'local>(
         }
         if let Some(files) = files {
             files.resume()?;
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
+}
+
+/// `BkprActivity.notificationTapped`: an exact activation admitted by the private tap Activity.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_bkpr_android_BkprActivity_notificationTapped<'local>(
+    mut env: EnvUnowned<'local>,
+    _: JClass<'local>,
+    destination: JString<'local>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let text = destination.try_to_string(env)?;
+        if let Ok(tap) = serde_json::from_str::<PushTap>(&text) {
+            let sink = {
+                let mut activity = ACTIVITY.lock().unwrap();
+                let Some(active) = &activity.active else {
+                    activity.pending_alert = Some(tap);
+                    return Ok(());
+                };
+                active.sink.clone()
+            };
+            sink(Event::NotificationTapped(tap));
         }
         Ok(())
     })

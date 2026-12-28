@@ -44,7 +44,8 @@ final class PushBridge {
     private static final String REGISTRATION = "registration:";
     private static final String PROOF = "proof:";
     private static final String ALERT = "alert:";
-    private static final String TAP = "tap";
+    private static Uri tappedAlert;
+    private static String tappedDestination;
     private static final String LEGACY_STORE = "unifiedpush";
     private static Store database;
     private static final Set<String> invalidEndpoints = new HashSet<>();
@@ -274,17 +275,13 @@ final class PushBridge {
                 && generation == revision.optLong("generation");
     }
 
-    static synchronized String takeTap(Context context) {
-        Store store = store(context);
-        JSONObject tap = store.get(TAP);
-        if (tap == null) return null;
-        store.put(TAP, null);
-        if (tap.optLong("valid_until") <= System.currentTimeMillis()) return null;
-        try {
-            return PushPayload.tap(tap).toString();
-        } catch (JSONException malformed) {
-            return null;
-        }
+    /** Match the private handoff; the exported BkprActivity's Intent alone conveys no authority. */
+    static synchronized String takeTap(Uri alert) {
+        if (tappedAlert == null || !tappedAlert.equals(alert)) return null;
+        String destination = tappedDestination;
+        tappedAlert = null;
+        tappedDestination = null;
+        return destination;
     }
 
     static synchronized void newEndpoint(Context context, String connector, PushEndpoint endpoint) {
@@ -504,8 +501,12 @@ final class PushBridge {
         if (alert == null || alert.optLong("valid_until") <= System.currentTimeMillis()) return false;
         JSONObject row = registration(store, alert.optString("connector"));
         if (row == null || !row.has("confirmed") || !"ready".equals(availableStatus(context, row))) return false;
-        store.put(TAP, alert);
-        changed();
+        try {
+            tappedDestination = PushPayload.tap(alert).toString();
+        } catch (JSONException malformed) {
+            return false;
+        }
+        tappedAlert = data;
         return true;
     }
 
@@ -514,8 +515,6 @@ final class PushBridge {
         for (Map.Entry<String, JSONObject> entry : store.records(ALERT).entrySet()) {
             if (connector.equals(entry.getValue().optString("connector"))) edit.put(entry.getKey(), null);
         }
-        JSONObject tap = store.get(TAP);
-        if (tap != null && connector.equals(tap.optString("connector"))) edit.put(TAP, null);
     }
 
     private static Store store(Context context) {
@@ -523,6 +522,8 @@ final class PushBridge {
             Context app = context.getApplicationContext();
             Store opened = new Store(app);
             opened.getWritableDatabase();
+            // The old worker handoff isn't replayable after an update or restart.
+            if (opened.get("tap") != null) opened.put("tap", null);
             // Only retire the legacy file and alerts after the migration transaction committed.
             SharedPreferences legacy = app.getSharedPreferences(LEGACY_STORE, Context.MODE_PRIVATE);
             NotificationManager manager = app.getSystemService(NotificationManager.class);

@@ -17,8 +17,8 @@ The default modules must not need a file system, Tokio or the transport.
 
 ## Invariants
 
-- `push::Notifications` runs one job at a time. Jobs block on the platform connector; a front end gives each its own thread and drops a job to withdraw it. A completion of a withdrawn job is ignored.
-- A tapped alert is only navigated to after its host, session and destination were verified over SSH.
+- `push::Notifications` runs one pairing job at a time. Explicit notification activations have a separate, read-only verification job. Both call the blocking platform connector off the UI thread.
+- An activation is only navigated to after its host, session and destination were verified over SSH. The front end fences completion by the activation and current profile.
 - `ExportTransfer` reports its end unless the platform took the file over with `hand_off`.
 - `terminal_images::Textures::validate` runs before a scene is applied, so a refused scene leaves the shown one intact.
 - `Store::finish` only bounds its own store. The app keeps the stores of several chats, so it calls `chat_images::make_room` over all of them first.

@@ -36,7 +36,7 @@ use bkpr_mobile_core::platform::{
     AttachmentExport, CLIPBOARD_TIMED_OUT, ClipboardPlatform, ExportTransfer, clipboard_outcome,
     clipboard_unconfirmed,
 };
-use bkpr_mobile_core::push::{Job, PAIRING_POLL, PushPlatform};
+use bkpr_mobile_core::push::{Job, PAIRING_POLL, PushPlatform, PushTap, TAP_UNAVAILABLE};
 use bkpr_widget_client::{Launcher, Programs, Support};
 use rune::{FileHandle, Pixels};
 use std::{
@@ -128,6 +128,8 @@ pub struct Services {
     pub hardware_keyboard: bool,
     /// Push notifications.
     pub push: PushService,
+    /// A trusted platform activation that started this process.
+    pub initial_alert: Option<PushTap>,
     /// Other device features.
     pub device: Option<Arc<dyn Device>>,
     /// Runs chat widgets, on a device where the app can't start programs for them.
@@ -148,6 +150,7 @@ impl Services {
             clipboard: None,
             hardware_keyboard: false,
             push: PushService::None,
+            initial_alert: None,
             device: None,
             widgets: None,
         }
@@ -609,6 +612,29 @@ async fn run(services: Arc<Services>, sink: Sink, mut queue: mpsc::UnboundedRece
                 tokio::task::spawn_local(run_job(job, withdrawn, sink));
             }
             Command::StopPush => state.push = None,
+            Command::VerifyAlert { id, job, cancel } => {
+                if cancel.is_cancelled() {
+                    continue;
+                }
+                let runtime = tokio::runtime::Handle::current();
+                tokio::task::spawn_local(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        runtime.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => None,
+                                result = job.run() => Some(result),
+                            }
+                        })
+                    })
+                    .await;
+                    if let Some(result) =
+                        result.unwrap_or_else(|_| Some(Err(TAP_UNAVAILABLE.into())))
+                    {
+                        sink(Event::AlertVerified(id, result));
+                    }
+                });
+            }
             Command::PollPairing { host, generation } => {
                 tokio::task::spawn_local(async move {
                     tokio::time::sleep(PAIRING_POLL).await;

@@ -42,6 +42,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+#[path = "alert_frame_tests.rs"]
+mod alert_frame_tests;
 #[path = "chat_page_tests.rs"]
 mod chat_page_tests;
 #[path = "composer_tests.rs"]
@@ -98,9 +100,15 @@ impl DerefMut for Stepper {
 }
 
 fn stepper(size: (f32, f32), dark: bool) -> Stepper {
+    let mut stepper = stepper_for(app::demo_app(), size, dark);
+    stepper.step_frames(5).expect("first frames");
+    stepper
+}
+
+fn stepper_for(app: rune::App<AppState>, size: (f32, f32), dark: bool) -> Stepper {
     let drew = Rc::new(Cell::new(false));
     let drawn = drew.clone();
-    let app = app::demo_app()
+    let app = app
         .on_frame_encoded(move |frame| {
             if frame.outcome() == FrameOutcome::Drawn {
                 drawn.set(true);
@@ -113,9 +121,7 @@ fn stepper(size: (f32, f32), dark: bool) -> Stepper {
             ..HeadlessStepperConfig::default()
         })
         .expect("headless stepper");
-    let mut stepper = Stepper { app, drew };
-    stepper.step_frames(5).expect("first frames");
-    stepper
+    Stepper { app, drew }
 }
 
 fn setup(name: &str) -> fn(&mut AppState) {

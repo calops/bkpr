@@ -23,7 +23,7 @@ use bkpr_mobile_core::chat_draft::{Composer, POST_UNKNOWN, PostRequest};
 use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster, make_room};
 use bkpr_mobile_core::chat_reader::ChatTarget;
 use bkpr_mobile_core::chat_widgets::ScriptRequest;
-use bkpr_mobile_core::push::{Completion, Job};
+use bkpr_mobile_core::push::{Completion, Job, PushTap, TapJob, Visit as AlertVisit};
 use bkpr_mobile_core::usage::{UsageProjection, usage_projection};
 use bkpr_widget_client::Support;
 use rune::{FileHandle, PhysicalKeyCode, Pixels};
@@ -441,10 +441,19 @@ pub enum Command {
         /// Revoked as soon as the pane or the foreground is lost.
         access: ConsentAccess,
     },
-    /// Run one pairing or notification job, replacing any earlier one.
+    /// Run one pairing job, replacing any earlier one.
     Push(Job),
-    /// Withdraw the running notification job.
+    /// Withdraw the running pairing job.
     StopPush,
+    /// Verify the latest explicit notification activation without blocking pairing.
+    VerifyAlert {
+        /// Exact activation.
+        id: Occurrence,
+        /// Verification on the saved endpoint.
+        job: TapJob,
+        /// Withdrawn on supersession, Back or loss of authority.
+        cancel: Cancellation,
+    },
     /// Report back after the pairing poll interval.
     PollPairing {
         /// Remote ID.
@@ -550,8 +559,9 @@ impl Command {
             Self::Clipboard {
                 pending, approve, ..
             } => format!("answer clipboard request {} {approve}", pending.request_id),
-            Self::Push(_) => "notification job".into(),
-            Self::StopPush => "stop notification job".into(),
+            Self::Push(_) => "notification pairing job".into(),
+            Self::StopPush => "stop notification pairing job".into(),
+            Self::VerifyAlert { job, .. } => format!("verify alert on {}", job.host()),
             Self::PollPairing { host, .. } => format!("poll pairing of {host}"),
             Self::OpenDistributorListing => "open distributor listing".into(),
             Self::Adopt { remote, .. } => format!("adopt verified endpoint of {remote}"),
@@ -755,10 +765,14 @@ pub enum Event {
     ClipboardAnswered(u64, ClipboardAnswer),
     /// The folder downloads go to; empty for the system Downloads.
     DownloadFolder(String),
-    /// A notification job finished, or `None` when it could not be performed.
+    /// A pairing job finished, or `None` when it could not be performed.
     Push(Option<Completion>),
     /// The device's push connector changed.
     PushChanged,
+    /// The platform admitted an explicit notification activation.
+    NotificationTapped(PushTap),
+    /// Verification of an exact activation completed.
+    AlertVerified(Occurrence, Result<AlertVisit, String>),
     /// A usable hardware keyboard was attached or removed.
     HardwareKeyboard(bool),
     /// The pairing poll interval of a remote passed.
@@ -1844,6 +1858,9 @@ impl Model {
     /// Navigate one level up, stopping work that belongs to the page being left. Returns
     /// whether anything happened.
     pub fn back(&mut self) -> bool {
+        if self.cancel_tap() {
+            return true;
+        }
         if self.creating() || self.saving_profile() {
             return true;
         }
@@ -1863,7 +1880,7 @@ impl Model {
     }
 
     /// Show the current visit immediately, then refresh it on the live endpoint.
-    fn show_overview(&mut self) {
+    pub(crate) fn show_overview(&mut self) {
         self.page = Page::Workspaces;
         self.returning = self
             .visit()
@@ -1883,13 +1900,32 @@ impl Model {
     fn arrive_home(&mut self) {
         self.page = Page::Home;
         self.returning = false;
-        self.end_alert_visits();
+        self.end_alert_visits(None);
         self.reset_summaries();
         self.pump();
     }
 
+    /// Retire the presented route before committing a verified alert's own Back hierarchy.
+    pub(crate) fn leave_for_alert(&mut self, host: &str) {
+        self.leave_page();
+        if let Some(chat) = &mut self.chat {
+            chat.editor = None;
+        }
+        self.modal = None;
+        self.returning = false;
+        self.end_alert_visits(Some(host));
+        if self
+            .remote(host)
+            .is_some_and(|remote| remote.password_visit)
+        {
+            self.forget_remote_data(host);
+            self.close_connection(host);
+            self.reconcile_approvals();
+        }
+    }
+
     /// Stop the work that belongs to the presented page.
-    fn leave_page(&mut self) {
+    pub(crate) fn leave_page(&mut self) {
         match self.page {
             Page::Home => {}
             Page::Settings => self.push.close(),
@@ -3282,6 +3318,7 @@ impl Model {
         };
         self.reconcile();
         self.push_changed();
+        self.advance_alert();
     }
 
     /// Continue the presented page on `remote`, which just connected after the app came back.
@@ -3359,8 +3396,13 @@ impl Model {
 
     // ---- events ---------------------------------------------------------------------------
 
-    /// Apply a host result.
+    /// Apply a host or platform result and advance an activation waiting on it.
     pub fn apply(&mut self, event: Event) {
+        self.apply_event(event);
+        self.advance_alert();
+    }
+
+    fn apply_event(&mut self, event: Event) {
         match event {
             Event::Key(result) => {
                 self.key_busy = false;
@@ -3925,6 +3967,8 @@ impl Model {
             }
             Event::Push(completion) => self.push_finished(completion),
             Event::PushChanged => self.push_changed(),
+            Event::NotificationTapped(tap) => self.open_tap(tap),
+            Event::AlertVerified(id, result) => self.alert_verified(id, result),
             Event::HardwareKeyboard(present) => self.hardware_keyboard = present,
             Event::PairingDue { host, generation } => self.pairing_due(&host, generation),
             Event::Uploaded {
@@ -4126,6 +4170,9 @@ impl Model {
         }
         if self.page == Page::Manage {
             self.report_failure(message, input, post);
+        }
+        if terminal {
+            self.alert_host_invalid(id);
         }
         self.reconcile();
         if kind == FaultKind::Password {

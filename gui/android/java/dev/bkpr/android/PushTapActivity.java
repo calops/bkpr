@@ -18,6 +18,7 @@ public final class PushTapActivity extends Activity {
         if (recorded) {
             Intent open = new Intent(this, BkprActivity.class)
                     .setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setData(getIntent().getData())
                     .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             startActivity(open);
         }

@@ -446,7 +446,7 @@ fn follow(s: &mut AppState, at: ScrollPos) -> bool {
 }
 
 /// Perform a transcript movement the chat asked for.
-pub fn perform(scroll: Scroll, tx: &mut Tx) {
+pub fn perform(scroll: Scroll, instant: bool, tx: &mut Tx) {
     match scroll {
         Scroll::Latest => tx.scroll_to_bottom_instant(TRANSCRIPT),
         Scroll::To(offset) => {
@@ -455,7 +455,11 @@ pub fn perform(scroll: Scroll, tx: &mut Tx) {
         }
         Scroll::Reveal(key) => {
             tx.release_stick_bottom(TRANSCRIPT);
-            tx.scroll_into_view(key);
+            if instant {
+                tx.scroll_center_unless_visible_in_instant(TRANSCRIPT, key);
+            } else {
+                tx.scroll_into_view(key);
+            }
         }
     }
 }
