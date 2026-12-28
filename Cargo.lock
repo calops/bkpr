@@ -353,6 +353,7 @@ dependencies = [
  "bkpr-protocol",
  "bkpr-rfb",
  "bkpr-tui-framework",
+ "bkpr-widget-client",
  "devicons",
  "dirs",
  "flate2",
@@ -513,6 +514,20 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "bkpr-widget-client"
+version = "0.24.1"
+dependencies = [
+ "anyhow",
+ "bkpr-protocol",
+ "futures",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

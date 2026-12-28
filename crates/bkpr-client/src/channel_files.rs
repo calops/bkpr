@@ -35,8 +35,8 @@ impl OpenTarget {
     }
 }
 
-/// Media type of a PsychoScript widget source file, given to `.psychoscript` names.
-pub const WIDGET_MIME: &str = "text/x-psychoscript";
+/// Given to `.psychoscript` names.
+pub use bkpr_widget_client::WIDGET_MIME;
 
 /// Guess an advisory MIME type from the display basename, never from file contents.
 /// Unknown extensions use `application/octet-stream`.

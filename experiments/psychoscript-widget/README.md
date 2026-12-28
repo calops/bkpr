@@ -23,20 +23,20 @@ fence. The viewer reports its capability to the daemon.
 ## How it works
 
 The TUI (`crates/bkpr-client/src/inline_widget.rs`) reads the posted file through the
-normal channel access check, starts `bkpr-widget-host` and sends it the script. The host
-lays the widget out and paints RGBA pixels on the CPU, which the TUI shows as ordinary
-Kitty image tiles.
+normal channel access check. `crates/bkpr-widget-client` then starts `bkpr-widget-host` and
+sends it the script. The host lays the widget out and paints RGBA pixels on the CPU, which
+the TUI shows as ordinary Kitty image tiles.
 
 A widget moves to the GPU when the CPU painter can't draw it (free rotation, blur) or took
-over 8.3 ms for 8 frames in a row. The TUI then starts `bkpr-widget-gpu` for that widget.
-The host sends a list of shapes and the glyph images it uses instead of pixels, the TUI
-passes them on, and the GPU process returns the changed pixels. The move is for good:
-what a frame costs hardly varies within one widget, and switching repaints everything. If
-the GPU process fails, it is started once more, then the CPU takes over or the widget
-stops with a message.
+over 8.3 ms for 8 frames in a row. `bkpr-widget-client` then starts `bkpr-widget-gpu` for
+that widget. The host sends a list of shapes and the glyph images it uses instead of pixels,
+`bkpr-widget-client` passes them on, and the GPU process returns the changed pixels. The move
+is for good: what a frame costs hardly varies within one widget, and switching repaints
+everything. If the GPU process fails, it is started once more, then the CPU takes over or
+the widget stops with a message.
 
-Building the drawing programs takes most of the GPU's start. When that was slow, the TUI
-runs `bkpr-widget-gpu` a second time, without any widget data, to store the result in
+Building the drawing programs takes most of the GPU's start. When that was slow,
+`bkpr-widget-client` runs it a second time, without any widget data, to store the result in
 `$XDG_CACHE_HOME/bkpr/widget-gpu`. Later starts only read it. On the test machine, a start
 fell from 580 to 140 ms on an NVIDIA card and from 390 to 16 ms on an Intel one. A new
 driver version builds and stores again. The directory can be deleted at any time.

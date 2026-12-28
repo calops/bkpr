@@ -24,6 +24,7 @@ The workspace uses these packages, without compatibility aliases or empty placeh
 | `bkpr-protocol` | Library | — | Shared identities, requests/responses, events, capabilities, errors and terminal scene types. No frontend or backend implementation dependencies. |
 | `bkpr-terminal-engine` | Library | — | Backend terminal-emulation adapter: ingest application output, extract canonical state, encode input and expose terminal effects. Adopt compatible upstream Ghostty Rust bindings; do not maintain a parallel generic SDK. |
 | `bkpr-rfb` | Library | — | Decode lossless RFB into a bounded framebuffer over a connected stream. Publish completed updates and send typed input. See [crate guidance](../../crates/bkpr-rfb/AGENTS.md) for dependency evidence and verification. |
+| `bkpr-widget-client` | Library | — | Client side of chat widgets, for any frontend: start the sandboxed programs, ask for frames, check replies and pace them. |
 
 Separate crates do not imply separate processes. `bkpr` calls the terminal client library in-process; `bkprd` runs separately. Bare `bkpr` connects to or starts the local daemon and opens the TUI. Management commands remain usable without initializing terminal drawing or requiring a TTY. Closing the client does not terminate backend-owned panes. Remote hosts will run their own server after the endpoint transport and trust contracts are implemented.
 

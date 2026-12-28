@@ -5,47 +5,32 @@
 //! pixels. A worker thread per widget asks it for each frame, so a hidden widget gets no
 //! requests and uses no CPU. Run is offered only once `probe` found that it can work.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use bkpr_protocol::{
     Frame, Operation, PixelFormat, Size,
-    channels::{AttachmentDescriptor, AttachmentMediaType, ChannelId},
+    channels::{AttachmentDescriptor, ChannelId},
 };
 use bkpr_tui_framework::{
-    PreparedTransport, Rect, graphics_frame,
+    PreparedTransport, Rect, Theme, graphics_frame,
     pixel_view::{Fit, PixelUpdate, TileDamage, View},
     safe_text,
 };
-use std::{
-    collections::VecDeque,
-    ffi::{CString, OsStr},
-    fs::File,
-    io::{BufReader, ErrorKind, Read, Write},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::{
-            fs::{DirBuilderExt, MetadataExt},
-            net::UnixStream,
-        },
-    },
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    time::{Duration, Instant},
+#[cfg(test)]
+use bkpr_widget_client::Programs;
+use bkpr_widget_client::{
+    Encoded, Encoder, Input, Limits, MAX_SOURCE_BYTES, OUTSIDE, PixelBudget, Presentation, SCALES,
+    Surface, Update, Worker, encode_colors, runnable, source,
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
-use tokio_util::sync::{CancellationToken, DropGuard};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{os::fd::RawFd, sync::Arc};
+use tokio_util::sync::CancellationToken;
 
-use bkpr_tui_framework::Theme;
+pub(super) use bkpr_widget_client::{Support, is_widget};
 
 use super::{App, Background};
 use crate::{
-    appearance::widget_colors,
-    attachment_desktop::cache_root,
-    channel_files::{TransferClient, WIDGET_MIME},
+    appearance::widget_colors, attachment_desktop::cache_root, channel_files::TransferClient,
     transport::Endpoint,
 };
 
@@ -68,137 +53,19 @@ pub(super) const IDLE: &str = "can't use files, the network or Bkpr";
 const MIN_ROWS: u16 = 3;
 /// Most rows a widget gets in the chat. Taller content is scaled down.
 const MAX_ROWS: u16 = 24;
-/// Largest script fetched or run. The host refuses more.
-const MAX_SOURCE_BYTES: u32 = 64 << 10;
 /// References whose buttons are offered at once; each painted button needs its own slot.
 pub(super) const CONTROLS: usize = 16;
 const MAX_COLUMNS: u16 = 72;
-/// Shortest time between two frames of one widget: leaves room above 60 a second.
-const FRAME_INTERVAL: Duration = Duration::from_micros(8333);
-/// Shortest time between two sizes a script picks, as each one moves the chat around it.
-const RESIZE_INTERVAL: Duration = Duration::from_millis(100);
-/// Pixel bytes a second that all visible widgets share equally.
-const PIXEL_BUDGET: u64 = 400 << 20;
-/// The same for widgets drawn on the GPU, whose pixels cost the CPU far less.
-const GPU_PIXEL_BUDGET: u64 = 1200 << 20;
 /// Updates with at least this many bytes of pixels wait until the terminal has processed
 /// the one before. Smaller ones don't, as a slow connection takes long to answer.
 const LARGE_UPDATE: usize = 1 << 20;
-/// Pixels per layout point the host accepts, in millionths.
-const SCALES: (f64, f64) = (0.02, 8.0);
-/// Longest surface side the host accepts, in pixels.
-const MAX_SIDE: u32 = 4096;
-/// Longest wait for a frame before the host is killed. Rune's own script budget can't
-/// interrupt a regular expression, layout or painting.
-const REPLY_DEADLINE: Duration = Duration::from_millis(500);
-/// The first reply also covers process and font startup.
-const START_DEADLINE: Duration = Duration::from_secs(3);
-/// Longest wait for the GPU process to load its driver, which a busy computer slows down.
-const GPU_DEADLINE: Duration = Duration::from_secs(10);
-/// Most queued inputs. The last two places are kept for the release of an admitted press
-/// and for the pointer leaving.
-const MAX_INPUTS: usize = 32;
-/// The program that runs scripts, and the variable that names another one. It is installed
-/// next to `bkpr`. Without it, widgets can't run.
-const HOST: (&str, &str) = ("bkpr-widget-host", "BKPR_WIDGET_HOST");
-/// The same for the program that draws on the GPU. Without it, the CPU draws everything.
-const GPU: (&str, &str) = ("bkpr-widget-gpu", "BKPR_WIDGET_GPU");
-/// CPU frames that take longer than this can't come 60 times a second. After this many in
-/// a row, the widget moves to the GPU and stays there.
-const SLOW_FRAMES: (Duration, u32) = (FRAME_INTERVAL, 8);
-/// Bytes that a pipe to or from a process holds, if the system allows that many.
-const PIPE_BYTES: usize = 1 << 20;
-/// Largest scene passed on to the GPU process, in bytes. That process checks its content.
-const MAX_SCENE: usize = 20 << 20;
-/// What all widgets of this client share, across its sessions. Both queues are fair.
-struct Limits {
-    /// Host processes that exist, counted until they are reaped.
-    running: Semaphore,
-    /// Hosts working on a frame, so many widgets can't take every core.
-    drawing: Semaphore,
-}
+const PIXELS: PixelBudget = PixelBudget {
+    cpu: 400 << 20,
+    gpu: 1200 << 20,
+};
+static LIMITS: Limits = Limits::new(MAX_RUNNING, 2, PIXELS);
 
-impl Limits {
-    const fn new(running: usize, drawing: usize) -> Self {
-        Self {
-            running: Semaphore::const_new(running),
-            drawing: Semaphore::const_new(drawing),
-        }
-    }
-}
-
-static LIMITS: Limits = Limits::new(MAX_RUNNING, 2);
-/// Off-card position whose release cancels a press.
-const OUTSIDE: (i32, i32) = (i32::MIN / 2, i32::MIN / 2);
-const MAX_ERROR_BYTES: usize = 4096;
-const MAX_RECTS: u32 = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Input {
-    Move(i32, i32),
-    Down(i32, i32),
-    Up(i32, i32),
-    Leave,
-}
-
-type InputTarget = (u64, Fit);
-
-#[derive(Default)]
-struct HostPointer {
-    pressed: bool,
-    hovered: bool,
-}
-
-impl HostPointer {
-    fn deliver(
-        &mut self,
-        current: InputTarget,
-        inputs: impl IntoIterator<Item = (InputTarget, Input)>,
-        request: &mut String,
-    ) {
-        for (target, input) in inputs {
-            if target == current {
-                self.write(input, request);
-            }
-        }
-    }
-
-    fn cancel(&mut self, request: &mut String) {
-        if self.pressed {
-            self.write(Input::Up(OUTSIDE.0, OUTSIDE.1), request);
-        }
-        if self.hovered {
-            self.write(Input::Leave, request);
-        }
-    }
-
-    fn write(&mut self, input: Input, request: &mut String) {
-        use std::fmt::Write as _;
-        match input {
-            Input::Move(x, y) => {
-                self.hovered = true;
-                writeln!(request, "m {x} {y}")
-            }
-            Input::Down(x, y) if !self.pressed => {
-                self.pressed = true;
-                self.hovered = true;
-                writeln!(request, "d {x} {y}")
-            }
-            Input::Up(x, y) if self.pressed => {
-                self.pressed = false;
-                writeln!(request, "u {x} {y}")
-            }
-            Input::Leave if self.hovered => {
-                self.hovered = false;
-                writeln!(request, "l")
-            }
-            _ => return,
-        }
-        .expect("write to string");
-    }
-}
-
-/// Where a widget may draw. Its content picks the height.
+/// `bkpr_widget_client::Area` in cells of the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Area {
     /// Width the script lays out for, in pixels.
@@ -209,171 +76,89 @@ struct Area {
     enlarge: bool,
 }
 
-/// One surface of the host: its cells and pixels, and the script's layout in it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Surface {
-    cells: Size,
-    pixels: (u32, u32),
-    /// Pixels per layout point.
-    scale: f64,
-    /// Layout width in points.
-    width: f64,
-}
-
 impl Area {
-    /// The surface for content of this height in layout points, keeping its aspect.
-    fn surface(self, height: f64) -> Option<Surface> {
+    /// The same place in pixels.
+    fn pixels(self) -> bkpr_widget_client::Area {
         let (cell_width, cell_height) = (self.limit.cell_width, self.limit.cell_height);
-        let (max_width, max_height) = self.limit.pixel_extent()?;
-        // Fit rounds the host pixels out to whole cells before tiling.
-        let max_width = max_width.min(MAX_SIDE.checked_div(cell_width)? * cell_width);
-        let max_height = max_height.min(MAX_SIDE.checked_div(cell_height)? * cell_height);
-        if max_width == 0 || max_height == 0 {
-            return None;
+        bkpr_widget_client::Area {
+            width: self.width,
+            // Nothing fits in a limit that can't be measured.
+            limit: self.limit.pixel_extent().unwrap_or((0, 0)),
+            cell: (cell_width, cell_height),
+            // One layout point per 1/18 of a row keeps text near the terminal's size.
+            base: (f64::from(cell_height) / 18.0).clamp(0.25, SCALES.1),
+            measure: f64::from(self.limit.rows) * 18.0,
+            enlarge: self.enlarge,
         }
-        // One layout point per 1/18 of a row keeps text near the terminal's size.
-        let base = (f64::from(cell_height) / 18.0).clamp(0.25, SCALES.1);
-        let (width, height) = (f64::from(self.width.max(1)), (height * base).max(1.0));
-        let mut fit = (f64::from(max_width) / width).min(f64::from(max_height) / height);
-        if !self.enlarge {
-            fit = fit.min(1.0);
-        }
-        let scale = (base * fit).clamp(SCALES.0, SCALES.1);
-        let fit = scale / base;
-        let pixels = (
-            ((width * fit).round() as u32).clamp(1, max_width),
-            ((height * fit).ceil() as u32).clamp(1, max_height),
-        );
-        Some(Surface {
-            cells: Size {
-                cols: pixels.0.div_ceil(cell_width) as u16,
-                rows: pixels.1.div_ceil(cell_height) as u16,
-                ..self.limit
-            },
-            pixels,
-            scale,
-            width: width / base,
-        })
     }
 }
 
-struct Update {
+/// Changed tiles of one widget, on their way to the terminal.
+struct Tiles {
     /// A new view to apply the pixels to, after a size change.
     fit: Option<Fit>,
-    revision: u64,
     pixels: PixelUpdate,
     /// Whether the terminal needs a moment for it.
     large: bool,
 }
 
+/// Cuts a widget's surface into the terminal's tiles.
 #[derive(Default)]
-struct Shared {
-    /// Wanted area, numbered so that returning to an old one still restarts the pixels.
-    area: Option<(u64, Area)>,
-    visible: bool,
-    /// Time that the script wasn't told about yet.
-    untold: Untold,
-    /// Up to when `untold` counts. `None` until the script runs.
-    counted: Option<Instant>,
-    /// Visible widgets, this one included, that share the pixel budget.
-    sharing: u32,
-    stopped: bool,
-    /// Theme colors as the host reads them, if they are known.
-    colors: Option<Arc<str>>,
-    inputs: VecDeque<(InputTarget, Input)>,
-    ready: Option<Result<Update>>,
+struct Tiler {
+    damage: Option<TileDamage>,
+    /// Fit of a surface that has no tiles yet.
+    fresh: Option<Fit>,
 }
 
-/// Passed time, in the order it passed. Going out of sight again before the script is told
-/// adds to the same `hidden`.
-#[derive(Debug, Default, PartialEq)]
-struct Untold {
-    /// In sight, before `hidden`.
-    before: Duration,
-    hidden: Duration,
-    /// In sight, since `hidden`.
-    since: Duration,
-}
+impl Encoder for Tiler {
+    type Output = Tiles;
 
-impl Shared {
-    fn count(&mut self, now: Instant) {
-        let Some(counted) = &mut self.counted else {
-            return;
-        };
-        let passed = now.saturating_duration_since(*counted);
-        *counted = now.max(*counted);
-        if self.visible {
-            self.untold.since += passed;
-        } else {
-            self.untold.hidden += passed;
+    fn resize(&mut self, area: bkpr_widget_client::Area, surface: Surface) -> Result<()> {
+        let fit = fit(area.cell, surface).context("widget size")?;
+        let mut damage = TileDamage::new(fit);
+        damage.set_fixed(true);
+        self.damage = Some(damage);
+        self.fresh = Some(fit);
+        Ok(())
+    }
+
+    fn changed(&mut self, [x0, y0, x1, y1]: [u32; 4]) {
+        if let Some(damage) = &mut self.damage {
+            damage.damage(x0..x1, y0..y1);
         }
     }
 
-    fn show(&mut self, visible: bool, now: Instant) {
-        self.count(now);
-        if self.visible && !visible {
-            self.untold.before += std::mem::take(&mut self.untold.since);
-        }
-        self.visible = visible;
-    }
-
-    fn take_time(&mut self, now: Instant) -> Untold {
-        self.count(now);
-        std::mem::take(&mut self.untold)
-    }
-}
-
-struct Worker {
-    shared: Arc<(Mutex<Shared>, Condvar)>,
-    /// Closing it interrupts the worker's reads and writes.
-    wake: UnixStream,
-    _cancel: DropGuard,
-}
-
-impl Worker {
-    /// Prepare the script and run it, both on a new thread that ends with this value.
-    /// `prepare` runs once fewer than the allowed number of hosts are left.
-    fn start(
-        limits: &'static Limits,
-        prepare: impl FnOnce(&CancellationToken) -> Result<Script> + Send + 'static,
-    ) -> Result<Self> {
-        let (wake, notify) = UnixStream::pair()?;
-        wake.set_nonblocking(true)?;
-        notify.set_nonblocking(true)?;
-        let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
-        let state = Arc::clone(&shared);
-        let cancel = CancellationToken::new();
-        let canceled = cancel.clone();
-        std::thread::Builder::new()
-            .name("inline-widget".into())
-            .spawn(move || {
-                let admitted = futures::executor::block_on(
-                    canceled.run_until_cancelled(limits.running.acquire()),
-                );
-                let Some(Ok(permit)) = admitted else { return };
-                let result = prepare(&canceled).and_then(|script| {
-                    let drawing = (&limits.drawing, &canceled);
-                    run(script, permit, drawing, &state, &notify)
-                });
-                if let Err(error) = result {
-                    state.0.lock().unwrap().ready = Some(Err(error));
-                    let _ = (&notify).write_all(&[1]);
-                }
-            })?;
-        Ok(Self {
-            shared,
-            wake,
-            _cancel: cancel.drop_guard(),
-        })
+    fn encode(&mut self, pixels: &[u8]) -> Result<Option<Encoded<Tiles>>> {
+        let damage = self.damage.as_mut().context("widget size")?;
+        let fit = self.fresh.take();
+        let generation = crate::graphical_view::next_generation()?;
+        let tiles = damage.rasterize(pixels, PixelFormat::Rgba, generation)?;
+        Ok(tiles.map(|pixels| {
+            let bytes = pixels.tile_bytes();
+            Encoded {
+                output: Tiles {
+                    fit,
+                    pixels,
+                    large: bytes >= LARGE_UPDATE,
+                },
+                bytes,
+            }
+        }))
     }
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.shared.0.lock().unwrap().stopped = true;
-        // Both the thread that asks for frames and the one that encodes them wait.
-        self.shared.1.notify_all();
-    }
+/// The surface in the fewest whole cells that hold it.
+///
+/// Never `None` for a surface of `Area`: both sides are at most `MAX_SIDE` in whole cells,
+/// which is no more than the tiles and bytes that `Fit` accepts.
+fn fit((cell_width, cell_height): (u32, u32), surface: Surface) -> Option<Fit> {
+    let cells = Size {
+        cols: surface.pixels.0.div_ceil(cell_width) as u16,
+        rows: surface.pixels.1.div_ceil(cell_height) as u16,
+        cell_width,
+        cell_height,
+    };
+    Fit::new(surface.pixels, cells)
 }
 
 /// Read one posted script with current channel access, checking it is the posted file.
@@ -386,22 +171,7 @@ fn fetch(
     let (found, bytes) = transfer
         .read_file_bytes(channel, &posted.id, MAX_SOURCE_BYTES as usize, cancel)?
         .context("the script is too large")?;
-    ensure!(
-        found.id == posted.id
-            && found.byte_len == posted.byte_len
-            && runnable(posted)
-            && runnable(&found)
-            && posted
-                .file
-                .as_ref()
-                .zip(found.file.as_ref())
-                .is_some_and(|(posted, found)| {
-                    posted.session_id == found.session_id
-                        && posted.sha256.eq_ignore_ascii_case(&found.sha256)
-                }),
-        "the script isn't the posted file"
-    );
-    String::from_utf8(bytes).context("the script isn't UTF-8 text")
+    source(posted, &found, bytes)
 }
 
 /// Whether a history of `height` rows can show any widget below its control line.
@@ -409,163 +179,25 @@ pub(super) fn has_room(height: u16) -> bool {
     height > MIN_ROWS
 }
 
-/// Whether a reference to this attachment shows a widget slot instead of plain alt text.
-pub(super) fn is_widget(file: &AttachmentDescriptor) -> bool {
-    file.media_type == AttachmentMediaType::File
-        && file.file.as_ref().is_some_and(|file| {
-            !file.download_only && file.mime_type.eq_ignore_ascii_case(WIDGET_MIME)
-        })
-}
-
-fn runnable(file: &AttachmentDescriptor) -> bool {
-    is_widget(file) && (1..=MAX_SOURCE_BYTES).contains(&file.byte_len)
-}
-
-/// A command to start, with the open file it runs, if that is how it is named.
-type Program = (Command, Option<File>);
-
-/// A script, and the programs that run it and draw it.
-struct Script {
-    source: String,
-    host: Program,
-    /// Draws what the CPU can't, or not fast enough.
-    gpu: Option<Program>,
-}
-
-/// Open a widget program and check that it can run and nobody else could have written it.
-///
-/// It must be an absolute path to a read-only file owned by root or this user. It is run
-/// through the checked descriptor, so replacing the path afterwards has no effect.
-fn trusted(path: &Path) -> Result<Program> {
-    ensure!(
-        path.is_absolute(),
-        "a widget program isn't an absolute path"
-    );
-    let file = File::open(path).context("opening a widget program")?;
-    let found = file.metadata()?;
-    // SAFETY: has no preconditions.
-    let user = unsafe { libc::geteuid() };
-    ensure!(
-        found.is_file() && [0, user].contains(&found.uid()) && found.mode() & 0o222 == 0,
-        "a widget program must be a read-only file owned by you or root"
-    );
-    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let checked = CString::new(path.as_str())?;
-    // SAFETY: a terminated string that outlives the call. Unlike the mode, this also covers
-    // a file system that lets nothing run.
-    ensure!(
-        unsafe { libc::access(checked.as_ptr(), libc::X_OK) } == 0,
-        "a widget program can't be run"
-    );
-    Ok((Command::new(path), Some(file)))
-}
-
-/// Find a program next to this one, or where its variable says.
-fn program((name, variable): (&str, &str)) -> Option<PathBuf> {
-    let path = match std::env::var_os(variable) {
-        Some(path) => path.into(),
-        None => std::env::current_exe()
-            .ok()?
-            .canonicalize()
-            .ok()?
-            .with_file_name(name),
-    };
-    path.is_file().then_some(path)
-}
-
 /// The client's job that looks for the programs.
 pub(super) const PROBE: &str = "widgets:probe";
 /// A session's job that tells its daemon whether this client shows widgets.
 pub(super) const REPORT: &str = "widgets:report";
 
-/// The widget programs that can run on this computer. Each start checks them again.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Programs {
-    host: PathBuf,
-    /// Draws on the GPU, if one is set up.
-    gpu: Option<PathBuf>,
+/// Whether this client can show widgets now, which also takes a terminal with confirmed graphics.
+fn available(support: &Support, graphics: bool) -> bool {
+    graphics && matches!(support, Support::Ready(_))
 }
 
-/// What this client knows about its widget programs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) enum Support {
-    /// Nobody has looked yet.
-    #[default]
-    Unknown,
-    /// An explicit setting disabled widgets.
-    Off,
-    /// Something needed is missing.
-    Missing,
-    Ready(Arc<Programs>),
-}
-
-impl Support {
-    fn available(&self, graphics: bool) -> bool {
-        graphics && matches!(self, Self::Ready(_))
-    }
-}
-
-fn probe_support(
-    linux: bool,
-    value: Option<&OsStr>,
-    programs: impl FnOnce() -> Option<Programs>,
-) -> Support {
-    if !linux {
-        return Support::Missing;
-    }
-    if value.is_some_and(|value| value != "1") {
-        return Support::Off;
-    }
-    match programs() {
-        Some(programs) => Support::Ready(Arc::new(programs)),
-        None => Support::Missing,
-    }
-}
-
-/// Look for a host program that `trusted` accepts and a kernel with the filter it locks
-/// itself into. It opens files, so keep it off the interface's thread.
+/// Look for the widget programs. It opens files, so keep it off the interface's thread.
 pub(super) fn probe() -> Support {
-    probe_support(
-        cfg!(target_os = "linux"),
-        std::env::var_os("BKPR_WIDGETS").as_deref(),
-        || {
-            let find = |name| program(name).filter(|path| trusted(path).is_ok());
-            let host = find(HOST).filter(|_| kernel_filters())?;
-            Some(Programs {
-                host,
-                gpu: find(GPU),
-            })
-        },
-    )
+    bkpr_widget_client::probe(cache_root().map(|path| path.join("widget-gpu")))
 }
 
 /// As if `probe` had found only this host.
 #[cfg(test)]
 pub(super) fn ready(host: impl Into<PathBuf>) -> Support {
-    Support::Ready(Arc::new(Programs {
-        host: host.into(),
-        gpu: None,
-    }))
-}
-
-#[cfg(target_os = "linux")]
-fn kernel_filters() -> bool {
-    let kill = libc::SECCOMP_RET_KILL_PROCESS;
-    // SAFETY: the first call only reads `kill`, and the second closes an empty range.
-    unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            libc::SECCOMP_GET_ACTION_AVAIL,
-            0,
-            &raw const kill,
-        ) == 0
-            && libc::syscall(libc::SYS_close_range, u32::MAX, u32::MAX, 0) == 0
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn kernel_filters() -> bool {
-    false
+    Support::Ready(Arc::new(Programs::new(host.into(), None, None)))
 }
 
 impl App {
@@ -576,7 +208,7 @@ impl App {
     /// don't hear of widgets, which still run.
     pub(super) fn offer_widgets(&mut self, graphics: bool, support: &Support) {
         self.chat.offer_widgets(support);
-        let widgets = support.available(graphics);
+        let widgets = available(support, graphics);
         if widgets == self.widgets_reported || self.jobs.is_full() || self.jobs.contains(REPORT) {
             return;
         }
@@ -595,771 +227,6 @@ impl App {
     }
 }
 
-/// The program that draws on the GPU, with a private directory for its driver's cache.
-fn gpu_program(path: &Path) -> Result<Program> {
-    let (mut command, file) = trusted(path)?;
-    if let Some(cache) = cache_root().map(|path| path.join("widget-gpu")) {
-        let made = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&cache);
-        // It only starts slower without one.
-        if made.is_ok() {
-            command.arg(cache);
-        }
-    }
-    Ok((command, file))
-}
-
-/// One host process, killed and reaped on every exit path.
-struct Host<'a> {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-    /// Becomes readable when the widget is dropped.
-    cancel: HostCancel<'a>,
-    startup_cancel: Option<UnixStream>,
-    // Declared last: released only after `drop` has reaped the process.
-    _permit: Option<SemaphorePermit<'static>>,
-}
-
-enum HostCancel<'a> {
-    Borrowed(&'a UnixStream),
-    Owned(UnixStream),
-}
-
-impl HostCancel<'_> {
-    fn fd(&self) -> RawFd {
-        match self {
-            Self::Borrowed(stream) => stream.as_raw_fd(),
-            Self::Owned(stream) => stream.as_raw_fd(),
-        }
-    }
-}
-
-impl<'a> Host<'a> {
-    fn start(
-        program: &mut Program,
-        permit: Option<SemaphorePermit<'static>>,
-        cancel: &'a UnixStream,
-    ) -> Result<Self> {
-        Self::spawn(program, permit, HostCancel::Borrowed(cancel))
-    }
-
-    fn spawn(
-        (command, _file): &mut Program,
-        permit: Option<SemaphorePermit<'static>>,
-        cancel: HostCancel<'a>,
-    ) -> Result<Self> {
-        let mut child = command
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("starting the widget host")?;
-        let host = Self {
-            input: child.stdin.take().expect("piped"),
-            output: BufReader::with_capacity(PIPE_BYTES, child.stdout.take().expect("piped")),
-            child,
-            cancel,
-            startup_cancel: None,
-            _permit: permit,
-        };
-        for fd in [host.input.as_raw_fd(), host.output.get_ref().as_raw_fd()] {
-            // SAFETY: `host` owns both descriptors, and only this side's flags change.
-            let set = unsafe {
-                // Only saves switches between the processes, so it may be refused.
-                #[cfg(target_os = "linux")]
-                libc::fcntl(fd, libc::F_SETPIPE_SZ, PIPE_BYTES as libc::c_int);
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-            };
-            ensure!(set, "preparing the widget host's pipes");
-        }
-        Ok(host)
-    }
-
-    /// Wait until the descriptor is ready. Fails at the deadline or once canceled.
-    fn wait(&self, fd: RawFd, events: libc::c_short, deadline: Instant) -> Result<()> {
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            ensure!(!left.is_zero(), "it took too long to draw");
-            let mut polls = [
-                libc::pollfd {
-                    fd,
-                    events,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.cancel.fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.startup_cancel.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let descriptors = if self.startup_cancel.is_some() { 3 } else { 2 };
-            // SAFETY: initialized entries whose descriptors outlive the call.
-            let count =
-                unsafe { libc::poll(polls.as_mut_ptr(), descriptors, left.as_millis() as i32 + 1) };
-            ensure!(
-                polls[1].revents == 0 && polls[2].revents == 0,
-                "it was stopped"
-            );
-            if count > 0 {
-                ensure!(Instant::now() < deadline, "it took too long to draw");
-                return Ok(());
-            }
-        }
-    }
-
-    fn write(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<()> {
-        while !bytes.is_empty() {
-            self.wait(self.input.as_raw_fd(), libc::POLLOUT, deadline)?;
-            match self.input.write(bytes) {
-                Ok(count) => bytes = &bytes[count..],
-                Err(error) if retry(&error) => {}
-                Err(_) => bail!("its process ended early"),
-            }
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, bytes: &mut [u8], deadline: Instant) -> Result<()> {
-        let mut done = 0;
-        while done < bytes.len() {
-            if self.output.buffer().is_empty() {
-                self.wait(self.output.get_ref().as_raw_fd(), libc::POLLIN, deadline)?;
-            }
-            match self.output.read(&mut bytes[done..]) {
-                Ok(0) => bail!("its process ended early"),
-                Ok(count) => done += count,
-                Err(error) if retry(&error) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
-    }
-
-    fn number(&mut self, deadline: Instant) -> Result<u32> {
-        let mut bytes = [0; 4];
-        self.read(&mut bytes, deadline)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-}
-
-fn retry(error: &std::io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
-}
-
-impl Drop for Host<'_> {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// How often a widget may start its GPU process. Graphics drivers do crash now and then,
-/// but a widget that keeps causing it stays on the CPU.
-const GPU_STARTS: u8 = 2;
-
-/// The process that draws one widget on the GPU. It gets scenes, never the script.
-struct Gpu {
-    program: Option<Program>,
-    starts_left: u8,
-    state: GpuState,
-    /// Why it isn't there.
-    why: String,
-}
-
-enum GpuState {
-    Off,
-    Starting {
-        ready: mpsc::Receiver<Option<GpuReady>>,
-        _cancel: UnixStream,
-    },
-    Drawing(Host<'static>),
-}
-
-struct GpuReady {
-    host: Host<'static>,
-    fill_cache: bool,
-}
-
-impl Gpu {
-    fn new(program: Option<Program>) -> Self {
-        Self {
-            starts_left: if program.is_some() { GPU_STARTS } else { 0 },
-            program,
-            state: GpuState::Off,
-            why: "none is set up".into(),
-        }
-    }
-
-    /// Start the process, unless it runs or was started often enough.
-    fn start(&mut self, cancel: &UnixStream, deadline: Instant) {
-        if let (GpuState::Off, Some(program), 1..) =
-            (&self.state, &mut self.program, self.starts_left)
-        {
-            self.starts_left -= 1;
-            match Self::startup(program, cancel, deadline) {
-                Ok(state) => self.state = state,
-                Err(error) => self.stop(format!("{error:#}")),
-            }
-        }
-    }
-
-    fn startup(program: &mut Program, cancel: &UnixStream, deadline: Instant) -> Result<GpuState> {
-        let (stop, starting) = UnixStream::pair()?;
-        let mut host = Host::spawn(program, None, HostCancel::Owned(cancel.try_clone()?))?;
-        host.startup_cancel = Some(starting);
-        let (send, ready) = mpsc::channel();
-        // Startup must expire even when there are no frames or the frame pipeline is full.
-        std::thread::Builder::new()
-            .name("widget-gpu-start".into())
-            .spawn(move || {
-                let mut status = [1];
-                let reply = if host.read(&mut status, deadline).is_ok() && matches!(status, [0 | 2])
-                {
-                    host.startup_cancel = None;
-                    Some(GpuReady {
-                        host,
-                        fill_cache: status == [2],
-                    })
-                } else {
-                    drop(host);
-                    None
-                };
-                let _ = send.send(reply);
-            })?;
-        Ok(GpuState::Starting {
-            ready,
-            _cancel: stop,
-        })
-    }
-
-    /// Let the next start be quick: a second run, which gets no widget data, stores what
-    /// the driver compiled. It ends by itself.
-    fn fill_cache(&self) {
-        static DONE: AtomicBool = AtomicBool::new(false);
-        let Some((program, _file)) = &self.program else {
-            return;
-        };
-        if DONE.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let filling = Command::new(program.get_program())
-            .args(program.get_args())
-            .arg("fill")
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if let Ok(mut child) = filling {
-            // Only reaps it. Without a thread, it stays a zombie until this client exits.
-            let _ = std::thread::Builder::new()
-                .name("widget-cache".into())
-                .spawn(move || child.wait());
-        }
-    }
-
-    /// End the process.
-    fn stop(&mut self, why: String) {
-        self.state = GpuState::Off;
-        self.why = why;
-    }
-
-    /// Finish starting. Returns whether it can draw from now on.
-    fn finish(&mut self, wait: bool) -> bool {
-        if let GpuState::Starting { ready, .. } = &self.state {
-            let reply = if wait {
-                ready.recv().ok().flatten()
-            } else {
-                match ready.try_recv() {
-                    Ok(reply) => reply,
-                    Err(mpsc::TryRecvError::Empty) => return false,
-                    Err(mpsc::TryRecvError::Disconnected) => None,
-                }
-            };
-            match reply {
-                Some(GpuReady { host, fill_cache }) => {
-                    self.state = GpuState::Drawing(host);
-                    if fill_cache {
-                        self.fill_cache();
-                    }
-                }
-                None => self.stop("no usable graphics driver".into()),
-            }
-        }
-        matches!(self.state, GpuState::Drawing(_))
-    }
-}
-
-/// The changed parts of one frame, on their way to be encoded.
-#[derive(Default)]
-struct Picture {
-    on_gpu: bool,
-    /// The cells and pixels of a new surface, which starts empty.
-    surface: Option<(Fit, (u32, u32))>,
-    revision: u64,
-    rects: Vec<[u32; 4]>,
-    /// RGBA pixels of all rectangles, one after the other.
-    pixels: Vec<u8>,
-}
-
-/// Encode pictures in order until the other end is gone or the widget stops.
-///
-/// Runs beside `run`, so the next frame can be drawn meanwhile. The channel has no room of
-/// its own: at most one picture is encoded or waits for the client, and one waits here.
-fn encode(
-    pictures: mpsc::Receiver<Picture>,
-    emptied: mpsc::Sender<Picture>,
-    (lock, changed): &(Mutex<Shared>, Condvar),
-    mut notify: &UnixStream,
-) -> Result<()> {
-    let mut target: Option<(TileDamage, u32, Vec<u8>)> = None;
-    let mut publish_at = Instant::now();
-    for mut picture in pictures {
-        let budget = if picture.on_gpu {
-            GPU_PIXEL_BUDGET
-        } else {
-            PIXEL_BUDGET
-        };
-        let revision = picture.revision;
-        {
-            let shared = lock.lock().unwrap();
-            if shared.stopped {
-                return Ok(());
-            }
-            if shared.area.is_some_and(|(wanted, _)| wanted != revision) {
-                let _ = emptied.send(picture);
-                continue;
-            }
-        }
-        let surface = picture.surface.take();
-        if let Some((fit, (width, height))) = surface {
-            let mut damage = TileDamage::new(fit);
-            damage.set_fixed(true);
-            let pixels = vec![0; width as usize * height as usize * 4];
-            target = Some((damage, width, pixels));
-        }
-        let (damage, width, pixels) = target.as_mut().context("widget size")?;
-        let mut rest = &picture.pixels[..];
-        for &[x0, y0, x1, y1] in &picture.rects {
-            for y in y0..y1 {
-                let row = y as usize * *width as usize;
-                let row = (row + x0 as usize) * 4..(row + x1 as usize) * 4;
-                let (new, left) = rest.split_at(row.len());
-                pixels[row].copy_from_slice(new);
-                rest = left;
-            }
-            damage.damage(x0..x1, y0..y1);
-        }
-        // Its memory is used again, if anyone still wants it.
-        let _ = emptied.send(picture);
-        let generation = crate::graphical_view::next_generation()?;
-        let Some(pixels) = damage.rasterize(pixels, PixelFormat::Rgba, generation)? else {
-            continue;
-        };
-        let bytes = pixels.tile_bytes();
-        let mut shared = lock.lock().unwrap();
-        while !shared.stopped && shared.area.is_none_or(|(wanted, _)| wanted == revision) {
-            if shared.ready.is_some() {
-                shared = changed.wait(shared).unwrap();
-            } else if let Some(left) = publish_at.checked_duration_since(Instant::now()) {
-                shared = changed.wait_timeout(shared, left).unwrap().0;
-            } else {
-                break;
-            }
-        }
-        if shared.stopped {
-            return Ok(());
-        }
-        if shared.area.is_some_and(|(wanted, _)| wanted != revision) {
-            continue;
-        }
-        let share = bytes as u64 * u64::from(shared.sharing.max(1)) * 1_000_000 / budget;
-        publish_at = Instant::now() + Duration::from_micros(share);
-        let large = bytes >= LARGE_UPDATE;
-        shared.ready = Some(Ok(Update {
-            fit: surface.map(|surface| surface.0),
-            revision,
-            pixels,
-            large,
-        }));
-        drop(shared);
-        let _ = notify.write_all(&[1]);
-    }
-    Ok(())
-}
-
-fn run(
-    script: Script,
-    permit: SemaphorePermit<'static>,
-    drawing: (&Semaphore, &CancellationToken),
-    state: &(Mutex<Shared>, Condvar),
-    notify: &UnixStream,
-) -> Result<()> {
-    std::thread::scope(|scope| {
-        let (send, pictures) = mpsc::sync_channel(0);
-        let (emptied, reuse) = mpsc::channel();
-        let encoder = std::thread::Builder::new()
-            .name("inline-encoder".into())
-            .spawn_scoped(scope, move || encode(pictures, emptied, state, notify))?;
-        // Ends the encoder by dropping its channel.
-        let result = produce(script, permit, drawing, (send, reuse), state, notify);
-        if result.is_err() {
-            // A failed producer has no more deltas to preserve behind a terminal fence.
-            state.0.lock().unwrap().stopped = true;
-            state.1.notify_all();
-        }
-        encoder.join().expect("encoder panicked").and(result)
-    })
-}
-
-/// Ask for frames and pass them on, until the widget stops.
-fn produce(
-    Script {
-        source,
-        host: program,
-        gpu,
-    }: Script,
-    permit: SemaphorePermit<'static>,
-    (drawing, canceled): (&Semaphore, &CancellationToken),
-    (encoder, reuse): (mpsc::SyncSender<Picture>, mpsc::Receiver<Picture>),
-    state: &(Mutex<Shared>, Condvar),
-    notify: &UnixStream,
-) -> Result<()> {
-    let (lock, changed) = state;
-    let mut start = Some((program, permit));
-    let mut gpu = Gpu::new(gpu);
-    let mut scene = Vec::new();
-    let mut slow = 0;
-    // The next frame must hold the whole picture: another process draws it.
-    let mut whole = false;
-    // The surface is new and no frame of it was published yet.
-    let mut unseen = false;
-    let mut host = None;
-    let mut area: Option<(u64, Area)> = None;
-    let mut target: Option<(Surface, Fit)> = None;
-    let mut inputs = VecDeque::new();
-    let mut pointer = HostPointer::default();
-    let mut picture = Picture::default();
-    // The content's height in layout points, once it has been laid out.
-    let mut height = None;
-    // No frame starts before `ready`, whatever asks for it. `due` is when the widget
-    // itself wants the next one.
-    let mut ready = Instant::now();
-    let mut due = Some(ready);
-    // The content may pick another size from `resizable` on, or at once while `settling`:
-    // the first frame in a new area only measures it.
-    let mut resizable = ready;
-    let mut settling = true;
-    let mut request = String::new();
-    let mut colors: Option<Arc<str>> = None;
-    loop {
-        request.clear();
-        let mut moved = false;
-        {
-            let mut shared = lock.lock().unwrap();
-            loop {
-                if shared.stopped {
-                    return Ok(());
-                }
-                let work = shared.visible && shared.area.is_some();
-                let asked =
-                    shared.area != area || !shared.inputs.is_empty() || shared.colors != colors;
-                let at = if asked { Some(ready) } else { due };
-                shared = match at.filter(|_| work) {
-                    Some(at) => {
-                        let left = at.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            break;
-                        }
-                        changed.wait_timeout(shared, left).unwrap().0
-                    }
-                    None => changed.wait(shared).unwrap(),
-                };
-            }
-        }
-        let turn = futures::executor::block_on(canceled.run_until_cancelled(drawing.acquire()));
-        let Some(Ok(turn)) = turn else { return Ok(()) };
-        let (now, sharing, time, recolor);
-        {
-            let mut shared = lock.lock().unwrap();
-            if !shared.visible || shared.area.is_none() {
-                // It went out of sight while others drew.
-                continue;
-            }
-            now = Instant::now();
-            time = shared.take_time(now);
-            if shared.area != area {
-                area = shared.area;
-                moved = true;
-                settling = true;
-            }
-            sharing = shared.sharing.max(1);
-            recolor = shared.colors != colors;
-            if recolor {
-                colors.clone_from(&shared.colors);
-            }
-            std::mem::swap(&mut inputs, &mut shared.inputs);
-        }
-        let (revision, wanted) = area.expect("sized");
-        // Before the first layout, any height does: that frame only measures.
-        let guess = f64::from(wanted.limit.rows) * 18.0;
-        let surface = wanted
-            .surface(height.unwrap_or(guess))
-            .context("widget size")?;
-        let starting = start.is_some();
-        if let Some((mut program, permit)) = start.take() {
-            host = Some(Host::start(&mut program, Some(permit), notify)?);
-            // Its clock starts now, not when it was asked for.
-            lock.lock().unwrap().counted = Some(Instant::now());
-        }
-        let host = host.as_mut().expect("started");
-        let resized = target.as_ref().is_none_or(|target| target.0 != surface);
-        let promoting = matches!(&gpu.state, GpuState::Starting { .. });
-        let on_gpu = gpu.finish(false);
-        whole |= promoting && on_gpu;
-        let fresh = moved || resized && now >= resizable || whole && !on_gpu;
-        unseen |= fresh;
-        if fresh {
-            resizable = now + RESIZE_INTERVAL;
-            let (width, height) = surface.pixels;
-            let fit = Fit::new(surface.pixels, surface.cells).context("widget size")?;
-            if moved || resized {
-                // A gesture belongs to the old layout, even if its release is still queued.
-                pointer.cancel(&mut request);
-            }
-            target = Some((surface, fit));
-            let micros = |value: f64| (value * 1e6).round() as u64;
-            let (scale, layout) = (micros(surface.scale), micros(surface.width));
-            use std::fmt::Write as _;
-            writeln!(request, "s {width} {height} {scale} {layout}").expect("write to string");
-        }
-        if recolor && let Some(colors) = &colors {
-            use std::fmt::Write as _;
-            writeln!(request, "c {colors}").expect("write to string");
-        }
-        if starting {
-            request.insert_str(0, &format!("w {}\n{source}", source.len()));
-        }
-        let (surface, fit) = target.expect("sized");
-        pointer.deliver((revision, fit), inputs.drain(..), &mut request);
-        let mut elapsed = time.since;
-        if !request.is_empty() && !starting {
-            // That time passed before the inputs.
-            request.insert_str(0, &format!("t {}\n", elapsed.as_micros()));
-            elapsed = Duration::ZERO;
-        }
-        // A slow frame isn't a pause: only time out of sight stops the script's timers.
-        if !time.hidden.is_zero() {
-            let (before, hidden) = (time.before.as_micros(), time.hidden.as_micros());
-            request.insert_str(0, &format!("t {before}\np {hidden}\n"));
-        }
-        let kind = if on_gpu { 'v' } else { 'f' };
-        request.push_str(&format!("{kind} {}\n", elapsed.as_micros()));
-        let patience = |first| {
-            if first {
-                START_DEADLINE
-            } else {
-                REPLY_DEADLINE
-            }
-        };
-        let deadline = now + patience(starting);
-        host.write(request.as_bytes(), deadline)?;
-        let whole_now = std::mem::take(&mut whole);
-        let mut reply = match reply(host, &mut scene, deadline)? {
-            Some(reply) => reply,
-            None if on_gpu => {
-                gpu.stop("it uses an unsupported effect".into());
-                gpu.starts_left = 0;
-                (whole, ready, due) = (true, now, Some(now));
-                continue;
-            }
-            None => {
-                // Others may draw while the driver loads.
-                drop(turn);
-                while !gpu.finish(true) {
-                    ensure!(gpu.starts_left > 0, "it needs a GPU: {}", gpu.why);
-                    gpu.start(notify, Instant::now() + GPU_DEADLINE);
-                }
-                (whole, ready, due) = (true, now, Some(now));
-                continue;
-            }
-        };
-        // What this frame used of a core here, as the rest is mostly the GPU's work.
-        let scripted = on_gpu.then(|| now.elapsed());
-        let drawn = match &mut gpu.state {
-            GpuState::Drawing(gpu) => {
-                let deadline = Instant::now() + patience(whole_now);
-                let whole = fresh || whole_now;
-                draw(gpu, &scene, whole, surface.pixels, &mut picture, deadline)
-            }
-            _ => Ok(rectangles(host, surface.pixels, &mut picture, deadline)?),
-        };
-        match drawn {
-            Ok(()) => reply.bytes = picture.pixels.len() as u64,
-            Err(error) => {
-                // The CPU takes over, or says that it can't.
-                gpu.stop(format!("{error:#}"));
-                (whole, ready, due) = (true, now, Some(now));
-                continue;
-            }
-        }
-        drop(turn);
-        slow = match now.elapsed() > SLOW_FRAMES.0 && !on_gpu && !starting {
-            true => slow + 1,
-            false => 0,
-        };
-        if slow >= SLOW_FRAMES.1 {
-            gpu.start(notify, Instant::now() + GPU_DEADLINE);
-        }
-        // Rest at least as long as this frame kept a core busy, and as its pixels are worth
-        // in this widget's share, so a busy one can't fill a core or the terminal.
-        let budget = if on_gpu {
-            GPU_PIXEL_BUDGET
-        } else {
-            PIXEL_BUDGET
-        };
-        let share = Duration::from_micros(reply.bytes * u64::from(sharing) * 1_000_000 / budget);
-        let busy = scripted.unwrap_or_else(|| now.elapsed());
-        ready = now + FRAME_INTERVAL.max(busy * 2).max(share);
-        due = reply.next.map(|next| ready.max(now + next));
-        height = Some(reply.height);
-        if wanted.surface(reply.height) != Some(surface) {
-            if std::mem::take(&mut settling) {
-                (ready, due, resizable) = (now, Some(now), now);
-                continue;
-            }
-            let at = ready.max(resizable);
-            due = Some(due.map_or(at, |due| due.min(at)));
-        }
-        settling = false;
-        if reply.bytes == 0 && !unseen {
-            continue;
-        }
-        if lock.lock().unwrap().area != area {
-            continue;
-        }
-        picture.surface = std::mem::take(&mut unseen).then_some((fit, surface.pixels));
-        picture.revision = revision;
-        picture.on_gpu = on_gpu;
-        if encoder.send(picture).is_err() {
-            // It stopped, or failed and says so itself.
-            return Ok(());
-        }
-        picture = reuse.try_recv().unwrap_or_default();
-    }
-}
-
-/// What one frame said, besides its pixels.
-struct Reply {
-    /// Wanted delay before the next frame, unless the widget is at rest.
-    next: Option<Duration>,
-    /// Content height in layout points.
-    height: f64,
-    /// Pixel bytes received.
-    bytes: u64,
-}
-
-/// Fail with the text a process sent after its failure status.
-fn failure(host: &mut Host<'_>, deadline: Instant) -> Result<()> {
-    let length = host.number(deadline)? as usize;
-    ensure!(length <= MAX_ERROR_BYTES, "malformed widget reply");
-    let mut error = vec![0; length];
-    host.read(&mut error, deadline)?;
-    bail!("{}", String::from_utf8_lossy(&error))
-}
-
-/// Read what comes before one frame's pixels, or instead of them its scene. `None` means
-/// this way of drawing can't show the frame.
-fn reply(host: &mut Host<'_>, scene: &mut Vec<u8>, deadline: Instant) -> Result<Option<Reply>> {
-    let mut status = [0];
-    host.read(&mut status, deadline)?;
-    match status {
-        [0 | 2] => {}
-        [3] => return Ok(None),
-        _ => failure(host, deadline)?,
-    }
-    let next = host.number(deadline)?;
-    let height = f64::from(host.number(deadline)?) / 1000.0;
-    if status == [2] {
-        let length = host.number(deadline)? as usize;
-        ensure!(length <= MAX_SCENE, "malformed widget reply");
-        scene.resize(length, 0);
-        host.read(scene, deadline)?;
-    }
-    Ok(Some(Reply {
-        next: (next != u32::MAX).then(|| Duration::from_micros(next.into())),
-        height,
-        bytes: 0,
-    }))
-}
-
-/// Draw a scene on the GPU and read what changed.
-fn draw(
-    gpu: &mut Host<'_>,
-    scene: &[u8],
-    whole: bool,
-    size: (u32, u32),
-    picture: &mut Picture,
-    deadline: Instant,
-) -> Result<()> {
-    let header = [size.0, size.1, u32::from(whole), scene.len() as u32];
-    gpu.write(header.map(u32::to_le_bytes).as_flattened(), deadline)?;
-    gpu.write(scene, deadline)?;
-    let mut status = [0];
-    gpu.read(&mut status, deadline)?;
-    if status != [0] {
-        failure(gpu, deadline)?;
-    }
-    rectangles(gpu, size, picture, deadline)
-}
-
-/// Read the changed parts of one frame, replacing the ones in `picture`.
-fn rectangles(
-    host: &mut Host<'_>,
-    (width, height): (u32, u32),
-    picture: &mut Picture,
-    deadline: Instant,
-) -> Result<()> {
-    picture.rects.clear();
-    picture.pixels.clear();
-    let count = host.number(deadline)?;
-    ensure!(count <= MAX_RECTS, "malformed widget reply");
-    // All rectangles of a frame together carry at most one full surface.
-    let mut bytes_left = u64::from(width) * u64::from(height) * 4;
-    for _ in 0..count {
-        let mut rect = [0; 4];
-        for side in &mut rect {
-            *side = host.number(deadline)?;
-        }
-        let [x0, y0, x1, y1] = rect;
-        ensure!(
-            x0 < x1 && x1 <= width && y0 < y1 && y1 <= height,
-            "malformed widget reply"
-        );
-        let bytes = u64::from(x1 - x0) * u64::from(y1 - y0) * 4;
-        bytes_left = bytes_left
-            .checked_sub(bytes)
-            .context("malformed widget reply")?;
-        let start = picture.pixels.len();
-        picture.pixels.resize(start + bytes as usize, 0);
-        host.read(&mut picture.pixels[start..], deadline)?;
-        picture.rects.push(rect);
-    }
-    Ok(())
-}
-
 /// One reference to a widget: the post and the position among its image references.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Key {
@@ -1369,7 +236,8 @@ pub(super) struct Key {
 
 #[derive(Clone, Copy)]
 struct Displayed {
-    target: InputTarget,
+    /// The number of its area, and its tiles.
+    target: (u64, Fit),
     origin: (i32, i32),
     enlarged: bool,
 }
@@ -1379,7 +247,7 @@ struct Item {
     key: Key,
     surface: &'static str,
     /// Gone after a failure.
-    worker: Option<Worker>,
+    worker: Option<Worker<Tiles>>,
     failure: Option<String>,
     view: Option<View>,
     view_revision: u64,
@@ -1427,14 +295,7 @@ pub(super) struct InlineWidgets {
 }
 
 fn encode_theme(theme: &Theme) -> Option<Arc<str>> {
-    use std::fmt::Write as _;
-
-    let colors = widget_colors(theme)?;
-    let mut encoded = String::with_capacity(colors.len() * 6);
-    for [r, g, b] in colors {
-        write!(encoded, "{r:02x}{g:02x}{b:02x}").expect("writing to a String");
-    }
-    Some(encoded.into())
+    widget_colors(theme).map(encode_colors)
 }
 
 impl InlineWidgets {
@@ -1505,19 +366,9 @@ impl InlineWidgets {
         };
         let (channel, file) = (channel.clone(), file.clone());
         let prepare = move |cancel: &CancellationToken| {
-            // First, so nothing is downloaded for a host that can't run it.
-            let host = trusted(&programs.host)?;
-            Ok(Script {
-                source: fetch(TransferClient::User(&endpoint), &channel, &file, cancel)?,
-                host,
-                // Optional: without it, the CPU draws.
-                gpu: programs
-                    .gpu
-                    .as_deref()
-                    .and_then(|path| gpu_program(path).ok()),
-            })
+            programs.script(|| fetch(TransferClient::User(&endpoint), &channel, &file, cancel))
         };
-        let (worker, failure) = match Worker::start(&LIMITS, prepare) {
+        let (worker, failure) = match Worker::start(&LIMITS, Tiler::default(), prepare) {
             Ok(worker) => (Some(worker), None),
             Err(error) => (None, Some(safe_text(&format!("{error:#}")))),
         };
@@ -1565,7 +416,7 @@ impl InlineWidgets {
         limit: u16,
     ) -> bool {
         self.running(key)
-            || self.support.available(graphics)
+            || available(&self.support, graphics)
                 && limit >= MIN_ROWS
                 && runnable(file)
                 && self.has_room()
@@ -1787,7 +638,7 @@ impl InlineWidgets {
     pub(super) fn wake_fds(&self) -> impl Iterator<Item = RawFd> {
         self.items
             .iter()
-            .filter_map(|item| Some(item.worker.as_ref()?.wake.as_raw_fd()))
+            .filter_map(|item| Some(item.worker.as_ref()?.wake_fd()))
     }
 
     /// Apply available frames, leaving large updates queued behind a terminal fence.
@@ -1869,7 +720,7 @@ impl Item {
     fn new(
         key: Key,
         surface: &'static str,
-        worker: Option<Worker>,
+        worker: Option<Worker<Tiles>>,
         failure: Option<String>,
     ) -> Self {
         Self {
@@ -1929,20 +780,12 @@ impl Item {
             self.pointer(None);
         }
         if let Some(worker) = &self.worker {
-            let area = self.area.map(|area| (self.revision, area));
-            let mut shared = worker.shared.0.lock().unwrap();
-            let recolor = colors.is_some() && shared.colors != *colors;
-            let wake = shared.visible != shown || shared.area != area || shown && recolor;
-            shared.area = area;
-            shared.sharing = sharing;
-            if recolor {
-                shared.colors.clone_from(colors);
-            }
-            if wake {
-                shared.show(shown, Instant::now());
-                drop(shared);
-                worker.shared.1.notify_all();
-            }
+            worker.present(Presentation {
+                area: self.area.map(|area| (self.revision, area.pixels())),
+                visible: shown,
+                sharing,
+                colors: colors.as_ref(),
+            });
         }
     }
 
@@ -1966,19 +809,12 @@ impl Item {
         let Some(worker) = &mut self.worker else {
             return false;
         };
-        let mut bytes = [0; 64];
-        while matches!(worker.wake.read(&mut bytes), Ok(count) if count > 0) {}
-        let mut shared = worker.shared.0.lock().unwrap();
-        if fenced
-            && matches!(&shared.ready, Some(Ok(update)) if update.large && update.revision == self.revision)
-        {
-            return false;
-        }
-        let Some(ready) = shared.ready.take() else {
+        let revision = self.revision;
+        let hold =
+            |update: &Update<Tiles>| fenced && update.output.large && update.revision == revision;
+        let Some(ready) = worker.take(hold) else {
             return false;
         };
-        drop(shared);
-        worker.shared.1.notify_all();
         match ready {
             Err(error) => {
                 self.failure = Some(safe_text(&format!("{error:#}")));
@@ -1988,15 +824,15 @@ impl Item {
                 self.remount();
                 true
             }
-            Ok(update) => {
-                if update.revision != self.revision {
+            Ok(Update { revision, output }) => {
+                if revision != self.revision {
                     return false;
                 }
                 let mut repaint = false;
-                if let Some(fit) = update.fit {
+                if let Some(fit) = output.fit {
                     let maximized = self.area.is_some_and(|area| area.enlarge);
                     let rows = Some(fit.viewport().rows);
-                    self.view_revision = update.revision;
+                    self.view_revision = revision;
                     repaint = self.view.as_ref().is_none_or(|view| {
                         !maximized
                             && (self.rows != rows
@@ -2010,8 +846,8 @@ impl Item {
                     }
                 }
                 if let Some(view) = &mut self.view {
-                    view.apply(update.pixels, transports);
-                    *large |= update.large;
+                    view.apply(output.pixels, transports);
+                    *large |= output.large;
                     self.remount();
                 }
                 repaint
@@ -2087,31 +923,13 @@ impl Item {
         Some((x as i32, y as i32))
     }
 
-    /// Queue an input, or refuse it. Never refuses a release or a leave.
+    /// Queue an input for the surface on screen. Refuses it without one, or as `Worker::send`.
     fn send(&self, input: Input) -> bool {
         let (Some(worker), Some(displayed)) = (&self.worker, self.displayed) else {
             return false;
         };
-        let (lock, changed) = &*worker.shared;
-        let mut shared = lock.lock().unwrap();
-        let inputs = &mut shared.inputs;
-        // Only the latest of successive hover positions for this target matters.
-        let replaces = matches!(input, Input::Move(..) | Input::Leave)
-            && matches!(
-                inputs.back(),
-                Some((target, Input::Move(..) | Input::Leave)) if *target == displayed.target
-            );
-        let length = inputs.len() - usize::from(replaces);
-        if length >= MAX_INPUTS - 2 && !matches!(input, Input::Up(..) | Input::Leave) {
-            return false;
-        }
-        if replaces {
-            inputs.pop_back();
-        }
-        inputs.push_back((displayed.target, input));
-        drop(shared);
-        changed.notify_all();
-        true
+        let (revision, fit) = displayed.target;
+        worker.send((revision, fit.source()), input)
     }
 }
 
@@ -2130,45 +948,21 @@ fn visible(origin: (i32, i32), (columns, rows): (u16, u16), history: Rect) -> Op
 }
 
 #[cfg(test)]
+// `bkpr-widget-client` checks the limits in it.
+#[allow(dead_code)]
 #[path = "../../../experiments/psychoscript-widget/src/wire.rs"]
 mod host_wire;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn widget_defaults_and_overrides_respect_platform_and_support() {
-        use std::os::unix::ffi::OsStrExt;
-
-        for (value, enabled) in [
-            (None, true),
-            (Some(b"1".as_slice()), true),
-            (Some(b"0".as_slice()), false),
-            (Some(b"".as_slice()), false),
-            (Some(b"true".as_slice()), false),
-            (Some(b"01".as_slice()), false),
-            (Some(b"1 ".as_slice()), false),
-            (Some(b"1\xff".as_slice()), false),
-        ] {
-            let value = value.map(OsStr::from_bytes);
-            let skip = || panic!("disabled widgets shouldn't probe programs");
-            assert_eq!(probe_support(false, value, skip), Support::Missing);
-
-            if enabled {
-                let found = || {
-                    Some(Programs {
-                        host: "/widget-host".into(),
-                        gpu: None,
-                    })
-                };
-                assert!(probe_support(true, value, found).available(true));
-                assert_eq!(probe_support(true, value, || None), Support::Missing);
-            } else {
-                assert_eq!(probe_support(true, value, skip), Support::Off);
-            }
-        }
-    }
+    use crate::channel_files::WIDGET_MIME;
+    use bkpr_protocol::channels::AttachmentMediaType;
+    use bkpr_widget_client::{MAX_SIDE, State};
+    use std::{
+        os::unix::net::UnixStream,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn widget_fetch_accepts_only_the_verified_posted_file() {
@@ -2274,7 +1068,7 @@ mod tests {
     }
 
     #[test]
-    fn the_host_can_decode_each_client_palette_role_and_admit_its_limits() {
+    fn the_host_can_decode_each_client_palette_role() {
         use bkpr_protocol::ColorSource::Rgb;
         use bkpr_tui_framework::{ColorProbe, Role, ThemeStyles, default_style};
 
@@ -2324,15 +1118,6 @@ mod tests {
         ] {
             assert_eq!(received[name], style_rgb(role, ink), "{name}");
         }
-
-        assert_eq!(MAX_SIDE, host_wire::MAX_SIDE);
-        assert_eq!(MAX_SOURCE_BYTES as usize, host_wire::MAX_SOURCE);
-        assert_eq!(MAX_RECTS as usize, host_wire::MAX_RECTS);
-        assert_eq!(MAX_SCENE, host_wire::MAX_SCENE);
-        const { assert!(MAX_ERROR_BYTES >= host_wire::MAX_ERROR) };
-        for scale in [SCALES.0, SCALES.1] {
-            assert!(host_wire::SCALES.contains(&(scale as f32)));
-        }
     }
 
     const HISTORY: Size = Size {
@@ -2353,7 +1138,7 @@ mod tests {
         height: 20,
     };
 
-    fn with_worker(worker: Worker) -> InlineWidgets {
+    fn with_worker(worker: Worker<Tiles>) -> InlineWidgets {
         InlineWidgets {
             items: vec![Item::new(KEY, SURFACES[0], Some(worker), None)],
             ..InlineWidgets::default()
@@ -2363,44 +1148,20 @@ mod tests {
     impl InlineWidgets {
         /// A running widget of `rows` rows whose host never answers.
         pub(in crate::app) fn unanswered(key: Key, rows: Option<u16>) -> Self {
-            let mut widgets = with_worker(Worker {
-                shared: Arc::default(),
-                wake: UnixStream::pair().unwrap().0,
-                _cancel: CancellationToken::new().drop_guard(),
-            });
+            let mut widgets = with_worker(Worker::unanswered());
             widgets.items[0].key = key;
             widgets.items[0].rows = rows;
             widgets.revision = 1;
             widgets
         }
 
-        fn shared(&self) -> std::sync::MutexGuard<'_, Shared> {
-            let worker = self.items[0].worker.as_ref().unwrap();
-            worker.shared.0.lock().unwrap()
+        fn worker(&self) -> &Worker<Tiles> {
+            self.items[0].worker.as_ref().unwrap()
         }
-    }
 
-    // The check goes through `/proc`, and only Linux runs these programs.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_program_that_can_run_and_nobody_can_change_is_trusted() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("host");
-        assert!(trusted(&path).is_err(), "absent");
-        std::fs::write(&path, "").unwrap();
-        for (mode, usable) in [
-            (0o555, true),
-            (0o500, true),
-            (0o444, false),
-            (0o755, false),
-            (0o575, false),
-        ] {
-            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
-            assert_eq!(trusted(&path).is_ok(), usable, "{mode:o}");
+        fn shared(&self) -> State {
+            self.worker().state()
         }
-        assert!(trusted(directory.path()).is_err(), "a directory");
-        assert!(trusted(Path::new("host")).is_err(), "relative");
     }
 
     #[cfg(target_os = "linux")]
@@ -2485,12 +1246,8 @@ mod tests {
     }
 
     fn inputs(widgets: &InlineWidgets) -> Vec<Input> {
-        widgets
-            .shared()
-            .inputs
-            .drain(..)
-            .map(|(_, input)| input)
-            .collect()
+        let inputs = widgets.worker().take_inputs();
+        inputs.into_iter().map(|(_, input)| input).collect()
     }
 
     #[test]
@@ -2600,13 +1357,13 @@ mod tests {
             enlarge: true,
         };
         for height in [4096.0 * 18.0 / 19.0, 10000.0, 1.0] {
-            let surface = area.surface(height).unwrap();
-            let (width, height) = surface.cells.pixel_extent().unwrap();
+            let surface = area.pixels().surface(height).unwrap();
+            let fit = fit(area.pixels().cell, surface).unwrap();
+            let (width, height) = fit.viewport().pixel_extent().unwrap();
             assert!(width <= MAX_SIDE && height <= MAX_SIDE);
-            assert!(Fit::new(surface.pixels, surface.cells).is_some());
         }
         area.limit.cell_width = MAX_SIDE + 1;
-        assert!(area.surface(100.0).is_none());
+        assert!(area.pixels().surface(100.0).is_none());
     }
 
     #[test]
@@ -2616,7 +1373,7 @@ mod tests {
         assert!(paint(&mut widgets, (0, 0), 40).is_none());
         assert!(!widgets.shared().visible);
         let counted = Instant::now();
-        widgets.shared().counted = Some(counted);
+        widgets.worker().count_from(counted);
         widgets.poll_with_fence(&mut Vec::new(), false);
         widgets.commit();
         assert_eq!(widgets.shared().counted, Some(counted));
@@ -2630,6 +1387,85 @@ mod tests {
         assert!(shared.visible && shared.area.unwrap().1.enlarge);
     }
 
+    /// The first tiles of an all white surface.
+    fn tiles(area: Area, surface: Surface) -> Tiles {
+        let (width, height) = surface.pixels;
+        let mut tiler = Tiler::default();
+        tiler.resize(area.pixels(), surface).unwrap();
+        tiler.changed([0, 0, 1, 1]);
+        let pixels = vec![255; width as usize * height as usize * 4];
+        tiler.encode(&pixels).unwrap().unwrap().output
+    }
+
+    #[test]
+    fn a_later_change_sends_only_its_tile_into_the_view_it_has() {
+        let mut widgets = InlineWidgets::unanswered(KEY, None);
+        paint(&mut widgets, (0, 0), 40);
+        let area = widgets.items[0].area.unwrap();
+        let surface = area.pixels().surface(90.0).unwrap();
+        assert_eq!(surface.pixels, (400, 100), "four tiles of up to 128 pixels");
+        let mut tiler = Tiler::default();
+        tiler.resize(area.pixels(), surface).unwrap();
+        let mut pixels = vec![0; 400 * 100 * 4];
+        let first = tiler.encode(&pixels).unwrap().unwrap();
+        assert!(first.output.fit.is_some());
+        assert!(tiler.encode(&pixels).unwrap().is_none(), "nothing changed");
+        let changed = (5 * 400 + 300) * 4;
+        pixels[changed..changed + 4].fill(255);
+        tiler.changed([300, 5, 301, 6]);
+        let second = tiler.encode(&pixels).unwrap().unwrap();
+        assert!(second.output.fit.is_none());
+        assert_eq!((first.bytes, second.bytes), (pixels.len(), 128 * 100 * 4));
+        let mut show = |output| {
+            let update = Update {
+                revision: 1,
+                output,
+            };
+            widgets.worker().answer(Ok(update));
+            widgets.poll_with_fence(&mut Vec::new(), false);
+            widgets.items[0].frame.images.clone()
+        };
+        let (before, after) = (show(first.output), show(second.output));
+        assert_eq!((before.len(), after.len()), (4, 4));
+        let old = |image: &&Arc<_>| before.iter().any(|old| Arc::ptr_eq(old, image));
+        assert_eq!(after.iter().filter(old).count(), 3);
+    }
+
+    #[test]
+    fn input_names_the_surface_on_screen_in_its_own_pixels() {
+        let mut widgets = InlineWidgets::unanswered(KEY, None);
+        for (revision, columns) in [(1, 40), (2, 30)] {
+            paint(&mut widgets, (0, 0), columns);
+            let area = widgets.items[0].area.unwrap();
+            let surface = area.pixels().surface(85.0).unwrap();
+            assert_ne!(surface.pixels.1 % HISTORY.cell_height, 0);
+            let output = tiles(area, surface);
+            widgets.worker().answer(Ok(Update { revision, output }));
+            widgets.poll_with_fence(&mut Vec::new(), false);
+            paint(&mut widgets, (0, 0), columns);
+            let at = (KEY, (1, 1));
+            widgets.pointer(Some(at));
+            widgets.press(at);
+            widgets.release(Some(at));
+            widgets.pointer(None);
+            let (targets, sent): (Vec<_>, Vec<_>) =
+                widgets.worker().take_inputs().into_iter().unzip();
+            assert_eq!(targets, [(revision, surface.pixels); 4]);
+            assert!(
+                matches!(
+                    sent[..],
+                    [
+                        Input::Move(..),
+                        Input::Down(..),
+                        Input::Up(..),
+                        Input::Leave
+                    ]
+                ),
+                "{sent:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_fence_holds_expanded_tiles_but_not_small_frames_or_errors() {
         let mut widgets = placed((0, 0));
@@ -2641,291 +1477,56 @@ mod tests {
                 cell_height: 1,
             };
             let source = (u32::from(side), u32::from(side));
-            let fit = Fit::new(source, size).unwrap();
-            let picture = Picture {
-                on_gpu: false,
-                revision: widgets.items[0].revision,
-                surface: Some((fit, source)),
-                rects: vec![[0, 0, 1, 1]],
-                pixels: vec![255; 4],
+            let area = Area {
+                width: source.0,
+                limit: size,
+                enlarge: true,
             };
-            let (send, receive) = mpsc::channel();
-            send.send(picture).unwrap();
-            drop(send);
-            let worker = widgets.items[0].worker.as_ref().unwrap();
-            let (_read, notify) = UnixStream::pair().unwrap();
-            encode(receive, mpsc::channel().0, &worker.shared, &notify).unwrap();
+            let surface = Surface {
+                pixels: source,
+                scale: 1.0,
+                width: f64::from(side),
+            };
+            let output = tiles(area, surface);
+            let revision = widgets.items[0].revision;
+            widgets.worker().answer(Ok(Update { revision, output }));
             widgets.poll_with_fence(&mut Vec::new(), true);
-            widgets.shared().ready.is_some()
+            widgets.worker().answered()
         };
         assert!(!queue(32));
         assert!(queue(512));
         assert!(!widgets.take_large());
         widgets.poll_with_fence(&mut Vec::new(), false);
         assert!(widgets.take_large());
-        widgets.shared().ready = Some(Err(anyhow::anyhow!("host quit")));
+        widgets.worker().answer(Err(anyhow::anyhow!("host quit")));
         assert!(widgets.poll_with_fence(&mut Vec::new(), true));
         assert_eq!(widgets.items[0].failure.as_deref(), Some("host quit"));
     }
 
-    fn shell(script: &str) -> Program {
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", script, "widget-fixture"])
-            .arg(std::env::var_os("PATH").unwrap_or_default());
-        (command, None)
-    }
-
-    fn script(host: &str, gpu: Option<&str>) -> Script {
-        Script {
-            source: "x\n".into(),
-            host: shell(host),
-            gpu: gpu.map(shell),
-        }
-    }
-
-    fn recording_host(log: &Path, kinds: &str) -> Script {
-        let mut fixture = script(
-            r#"while read -r line; do case $line in [$3]*) printf '%s\n' "$line" >> "$2";; esac
-                case $line in f*) printf '\0\377\377\377\377\220\137\1\0\0\0\0\0';; esac; done"#,
-            None,
-        );
-        fixture.host.0.arg(log).arg(kinds);
-        fixture
-    }
-
-    fn limits() -> &'static Limits {
-        Box::leak(Box::new(Limits::new(1, 1)))
-    }
-
-    fn host<'a>(script: &str, cancel: &'a UnixStream) -> Host<'a> {
-        Host::start(
-            &mut shell(script),
-            limits().running.try_acquire().ok(),
-            cancel,
-        )
-        .unwrap()
-    }
-
-    // Hosts get no PATH. Only the exact-length binary reader restores the fixture PATH.
-    /// Answers every frame request with "at rest, 90 points high, nothing changed".
-    const STILL: &str = r"while read -r line; do case $line in f*)
-        printf '\0\377\377\377\377\220\137\1\0\0\0\0\0';; esac; done";
-
-    fn settle(widgets: &mut InlineWidgets, done: impl Fn(&InlineWidgets) -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !done(widgets) {
-            assert!(Instant::now() < end, "{:?}", widgets.items[0].failure);
-            let mut wake = libc::pollfd {
-                fd: widgets.wake_fds().next().expect("running"),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one initialized descriptor owned by `widgets`.
-            unsafe { libc::poll(&mut wake, 1, 1000) };
-            widgets.poll_with_fence(&mut Vec::new(), false);
-        }
-    }
-
     #[test]
-    fn a_host_that_ignores_its_input_ends_at_the_deadline_or_when_dropped() {
-        let (wake, cancel) = UnixStream::pair().unwrap();
-        // More than a pipe holds, so the write has to wait.
-        let bytes = vec![b'x'; 2 * PIPE_BYTES];
-        let mut stalled = host("kill -STOP $$", &cancel);
-        let error = stalled.write(&bytes, Instant::now() + Duration::from_millis(50));
-        assert_eq!(error.unwrap_err().to_string(), "it took too long to draw");
-        let far = Instant::now() + Duration::from_secs(60);
-        std::thread::scope(|scope| {
-            let write = scope.spawn(|| {
-                let mut stalled = host("kill -STOP $$", &cancel);
-                let write = stalled.write(&bytes, far).unwrap_err();
-                let read = stalled.read(&mut [0], far).unwrap_err();
-                let id = stalled.child.id();
-                drop(stalled);
-                (write.to_string(), read.to_string(), id)
-            });
-            drop(wake);
-            let (write, read, id) = write.join().unwrap();
-            assert_eq!([write, read], ["it was stopped", "it was stopped"]);
-            assert!(!Path::new(&format!("/proc/{id}")).exists(), "not reaped");
-        });
-    }
-
-    #[test]
-    fn the_next_host_starts_only_after_the_previous_one_is_reaped() {
-        let limits = limits();
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("pid");
-        let mut script = script(r#"echo $$ > "$2"; kill -STOP $$"#, None);
-        script.host.0.arg(&file);
-        let prepare = move |_: &CancellationToken| Ok(script);
-        let mut first = with_worker(Worker::start(limits, prepare).unwrap());
-        paint(&mut first, (0, 0), 40);
-        let end = Instant::now() + Duration::from_secs(2);
-        let first_id = loop {
-            assert!(Instant::now() < end);
-            match std::fs::read_to_string(&file) {
-                Ok(id) if id.ends_with('\n') => break id,
-                _ => std::thread::sleep(Duration::from_millis(5)),
-            }
-        };
-        // Widgets stopped while they wait never prepare anything.
-        for _ in 0..20 {
-            drop(Worker::start(limits, |_| panic!("admitted after Stop")).unwrap());
-        }
-        let (send, receive) = std::sync::mpsc::channel();
-        let _second = Worker::start(limits, move |_| {
-            let alive = Path::new(&format!("/proc/{}", first_id.trim())).exists();
-            send.send(alive).unwrap();
-            bail!("enough")
-        })
-        .unwrap();
-        assert!(receive.recv_timeout(Duration::from_millis(100)).is_err());
-        first.retire(KEY);
-        assert!(!receive.recv_timeout(Duration::from_secs(5)).unwrap());
-    }
-
-    #[test]
-    fn the_content_picks_the_rows_and_an_old_width_still_draws() {
-        let prepare = |_: &CancellationToken| Ok(script(STILL, None));
-        let mut widgets = with_worker(Worker::start(limits(), prepare).unwrap());
+    fn the_content_picks_the_rows_and_only_the_current_area_is_shown() {
+        let mut widgets = InlineWidgets::unanswered(KEY, None);
         assert_eq!(paint(&mut widgets, (0, 0), 40), None);
         assert_eq!(widgets.rows(KEY, 20), 0, "nothing is reserved yet");
-        let columns = |widgets: &InlineWidgets| {
+        let answer = |widgets: &mut InlineWidgets, revision| {
+            let area = widgets.items[0].area.unwrap();
+            let output = tiles(area, area.pixels().surface(90.0).unwrap());
+            widgets.worker().answer(Ok(Update { revision, output }));
+            widgets.poll_with_fence(&mut Vec::new(), false);
             let view = widgets.items[0].view.as_ref()?;
             Some(view.fit().viewport().cols)
         };
-        settle(&mut widgets, |widgets| columns(widgets) == Some(40));
+        assert_eq!(answer(&mut widgets, 1), Some(40));
         assert_eq!(widgets.rows(KEY, 20), 5, "90 points at 18 a row");
         paint(&mut widgets, (0, 0), 30);
         paint(&mut widgets, (0, 0), 40);
         widgets.items[0].view = None;
-        settle(&mut widgets, |widgets| columns(widgets) == Some(40));
+        assert_eq!(answer(&mut widgets, 1), None, "drawn for the first area");
+        assert_eq!(answer(&mut widgets, 3), Some(40));
     }
 
     #[test]
-    fn a_widgets_clock_starts_with_its_process_and_counts_a_whole_pause() {
-        let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("requests");
-        let script = recording_host(&log, "ptf");
-        let mut widgets = with_worker(Worker::start(limits(), move |_| Ok(script)).unwrap());
-        let pause = Duration::from_millis(300);
-        // Nothing runs until the widget is in sight.
-        std::thread::sleep(pause);
-        paint(&mut widgets, (0, 0), 40);
-        settle(&mut widgets, |widgets| widgets.items[0].view.is_some());
-        submit_card(&mut widgets);
-        let read = || std::fs::read_to_string(&log).unwrap();
-        assert_eq!(read().lines().next(), Some("f 0"));
-        std::thread::sleep(pause);
-        let before = read().lines().count();
-        assert!(widgets.items[0].send(Input::Move(1, 1)));
-        let end = Instant::now() + Duration::from_secs(10);
-        while read().lines().count() < before + 2 {
-            assert!(Instant::now() < end, "{}", read());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let requests = read();
-        let mut later = requests.lines().skip(before);
-        let passed = later.next().and_then(|line| line.strip_prefix("t "));
-        let passed: u128 = passed.expect("time passes first").parse().unwrap();
-        assert!(passed >= pause.as_micros(), "{passed}");
-        assert_eq!(later.next(), Some("f 0"));
-        // Out of sight, time is told apart from the rest.
-        let before = read().lines().count();
-        paint(&mut widgets, (0, 100), 40);
-        std::thread::sleep(pause);
-        paint(&mut widgets, (0, 0), 40);
-        assert!(widgets.items[0].send(Input::Move(2, 2)));
-        while read().lines().count() < before + 4 {
-            assert!(Instant::now() < end, "{}", read());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let requests = read();
-        let mut later = requests.lines().skip(before);
-        assert!(later.next().is_some_and(|line| line.starts_with("t ")));
-        let away = later.next().and_then(|line| line.strip_prefix("p "));
-        let away: u128 = away.expect("then the pause").parse().unwrap();
-        assert!(away >= pause.as_micros(), "{away}");
-        assert!(later.next().is_some_and(|line| line.starts_with("t ")));
-    }
-
-    #[test]
-    fn time_is_told_in_the_order_it_passed() {
-        let start = Instant::now();
-        let at = |millis| start + Duration::from_millis(millis);
-        let time = |before, hidden, since| Untold {
-            before: Duration::from_millis(before),
-            hidden: Duration::from_millis(hidden),
-            since: Duration::from_millis(since),
-        };
-        let mut shared = Shared::default();
-        // Nothing counts before the script runs.
-        shared.show(true, at(0));
-        assert_eq!(shared.take_time(at(50)), time(0, 0, 0));
-        shared.counted = Some(at(100));
-        // Hidden and shown again within one turn, once and twice.
-        shared.show(false, at(1000));
-        shared.show(true, at(6000));
-        assert_eq!(shared.take_time(at(6200)), time(900, 5000, 200));
-        shared.show(false, at(6300));
-        shared.show(true, at(6400));
-        shared.show(false, at(6600));
-        shared.show(true, at(7000));
-        assert_eq!(shared.take_time(at(7050)), time(300, 500, 50));
-        // Drawing again without a change doesn't start anything over.
-        shared.show(true, at(7060));
-        assert_eq!(shared.take_time(at(7100)), time(0, 0, 50));
-    }
-
-    #[test]
-    fn a_widget_hidden_while_others_draw_waits_until_it_is_back() {
-        let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("requests");
-        let script = recording_host(&log, "ptmf");
-        let limits = limits();
-        let mut widgets = with_worker(Worker::start(limits, move |_| Ok(script)).unwrap());
-        paint(&mut widgets, (0, 0), 40);
-        settle(&mut widgets, |widgets| widgets.items[0].view.is_some());
-        submit_card(&mut widgets);
-        let read = || std::fs::read_to_string(&log).unwrap();
-        // Another widget draws, and this one wants to.
-        let busy = futures::executor::block_on(limits.drawing.acquire()).unwrap();
-        let before = read().lines().count();
-        assert!(widgets.items[0].send(Input::Move(1, 1)));
-        std::thread::sleep(Duration::from_millis(50));
-        paint(&mut widgets, (0, 100), 40);
-        let hidden = Instant::now();
-        drop(busy);
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(read().lines().count(), before, "{}", read());
-        let away = hidden.elapsed();
-        paint(&mut widgets, (0, 0), 40);
-        let end = Instant::now() + Duration::from_secs(10);
-        while read().lines().count() < before + 5 {
-            assert!(Instant::now() < end, "{}", read());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let requests = read();
-        let later: Vec<_> = requests.lines().skip(before).take(5).collect();
-        let [seen, paused, since, input, "f 0"] = later[..] else {
-            panic!("{later:?}")
-        };
-        let micros = |line: &str, kind| -> u128 {
-            let time = line.strip_prefix(kind).expect("in order");
-            time.parse().unwrap()
-        };
-        assert!(micros(seen, "t ") >= 50_000, "{seen}");
-        assert!(micros(paused, "p ") >= away.as_micros(), "{paused}");
-        micros(since, "t ");
-        assert_eq!(input, "m 1 1");
-    }
-
-    #[test]
-    fn a_running_widget_gets_a_new_theme_once_and_starts_with_the_current_one() {
-        let directory = tempfile::tempdir().unwrap();
-        let log = directory.path().join("requests");
+    fn a_widget_follows_the_chats_theme_and_keeps_it_when_colors_are_unknown() {
         let themed = |foreground: [u8; 3], background: [u8; 3]| {
             let probe = bkpr_tui_framework::ColorProbe {
                 truecolor: true,
@@ -2938,106 +1539,17 @@ mod tests {
             crate::appearance::update_chat_theme(&mut theme, &probe, Some(background));
             theme
         };
-        let script = recording_host(&log, "cf");
-        let mut widgets = with_worker(Worker::start(limits(), move |_| Ok(script)).unwrap());
-        let read = || std::fs::read_to_string(&log).unwrap_or_default();
-        let themes = || -> Vec<String> {
-            let requests = read();
-            let colors = requests.lines().filter_map(|line| line.strip_prefix("c "));
-            colors.map(str::to_owned).collect()
+        let mut widgets = InlineWidgets::unanswered(KEY, None);
+        let mut show = |theme: &Theme| {
+            widgets.set_theme(theme);
+            paint(&mut widgets, (0, 0), 40);
+            widgets.shared().colors.unwrap()
         };
-        let end = Instant::now() + Duration::from_secs(10);
-        let mut show = |theme: &Theme, count: usize| {
-            for _ in 0..3 {
-                widgets.set_theme(theme);
-                paint(&mut widgets, (0, 0), 40);
-            }
-            while themes().len() < count {
-                assert!(Instant::now() < end, "{}", read());
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        show(&themed([230; 3], [20; 3]), 1);
-        assert!(read().starts_with("c 141414"), "before the first frame");
-        show(&themed([20; 3], [240; 3]), 2);
+        assert!(show(&themed([230; 3], [20; 3])).starts_with("141414"));
+        let light = show(&themed([20; 3], [240; 3]));
+        assert!(light.starts_with("f0f0f0") && light.len() == 13 * 6);
         // A terminal that stops telling its colors changes nothing.
-        show(&Theme::default(), 2);
-        std::thread::sleep(Duration::from_millis(100));
-        let themes = themes();
-        assert_eq!(themes.len(), 2, "{themes:?}");
-        assert!(themes[1].starts_with("f0f0f0") && themes[1].len() == 13 * 6);
-    }
-
-    /// Can't draw anything on the CPU. Its scenes are empty and 90 points high.
-    const GPU_ONLY: &str = r"while read -r line; do case $line in f*) printf '\3';;
-        v*) printf '\2\377\377\377\377\220\137\1\0\0\0\0\0';; esac; done";
-
-    fn finished(script: Script) -> InlineWidgets {
-        let prepare = move |_: &CancellationToken| Ok(script);
-        let mut widgets = with_worker(Worker::start(limits(), prepare).unwrap());
-        paint(&mut widgets, (0, 0), 40);
-        settle(&mut widgets, |widgets| {
-            widgets.items[0].view.is_some() || widgets.items[0].failure.is_some()
-        });
-        widgets
-    }
-
-    #[test]
-    fn an_unanswered_gpu_start_exits_without_another_frame() {
-        let (_wake, cancel) = UnixStream::pair().unwrap();
-        let mut gpu = Gpu::new(Some(shell("kill -STOP $$")));
-        gpu.start(&cancel, Instant::now() + Duration::from_millis(50));
-        let GpuState::Starting { ready, .. } = &gpu.state else {
-            panic!("GPU did not start");
-        };
-        // The failure is published only after the stopped child has been reaped.
-        assert!(
-            ready
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .is_none()
-        );
-        assert!(matches!(
-            ready.recv_timeout(Duration::from_secs(2)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        ));
-        assert!(!gpu.finish(false));
-        assert!(matches!(gpu.state, GpuState::Off));
-    }
-
-    #[test]
-    fn a_widget_the_cpu_cannot_draw_moves_to_the_gpu_or_says_why_not() {
-        let failure = |widgets: &InlineWidgets| widgets.items[0].failure.clone();
-        let directory = tempfile::tempdir().unwrap();
-        // Crashes the first time. Then it answers each scene, whose 16-byte request has no
-        // line end, with "nothing changed".
-        let gpu = r#"PATH=$1; [ -e "$2" ] || { : > "$2"; exit 1; }; printf '\0';
-                while [ $(dd bs=1 count=16 2>/dev/null | wc -c) -eq 16 ]; do
-                    printf '\0\0\0\0\0'; done"#;
-        let mut fixture = script(GPU_ONLY, Some(gpu));
-        fixture
-            .gpu
-            .as_mut()
-            .unwrap()
-            .0
-            .arg(directory.path().join("crashed"));
-        let drawn = finished(fixture);
-        assert_eq!(failure(&drawn), None);
-        assert_eq!(drawn.rows(KEY, 20), 5);
-        for (gpu, why) in [
-            (None, "it needs a GPU: none is set up"),
-            (Some("exit 1"), "it needs a GPU: no usable graphics driver"),
-            (
-                // Refuses the first scene with an 8-byte text.
-                Some(r"printf '\0\1\10\0\0\0too much'; kill -STOP $$"),
-                "it needs a GPU: too much",
-            ),
-        ] {
-            assert_eq!(
-                failure(&finished(script(GPU_ONLY, gpu))).as_deref(),
-                Some(why)
-            );
-        }
+        assert_eq!(show(&Theme::default()), light);
     }
 
     #[test]
@@ -3052,19 +1564,20 @@ mod tests {
             limit,
             enlarge: false,
         };
+        let cells = |surface| fit(area.pixels().cell, surface).unwrap().viewport();
         // One point is 20/18 pixels here, so 360 points are 400 pixels.
-        let short = area.surface(90.0).unwrap();
-        assert_eq!((short.pixels, short.cells.rows), ((400, 100), 5));
-        let tall = area.surface(360.0).unwrap();
-        assert_eq!((tall.pixels, tall.cells.cols), ((200, 200), 20));
+        let short = area.pixels().surface(90.0).unwrap();
+        assert_eq!((short.pixels, cells(short).rows), ((400, 100), 5));
+        let tall = area.pixels().surface(360.0).unwrap();
+        assert_eq!((tall.pixels, cells(tall).cols), ((200, 200), 20));
         assert_eq!(tall.width, short.width, "the layout stays the same");
         area.enlarge = true;
         area.limit.cols = 200;
         area.limit.rows = 50;
-        let large = area.surface(90.0).unwrap();
+        let large = area.pixels().surface(90.0).unwrap();
         assert_eq!(large.pixels, (2000, 500));
         for height in [0.0, 1e6] {
-            let any = area.surface(height).unwrap();
+            let any = area.pixels().surface(height).unwrap();
             assert!(any.pixels.1 <= 1000 && any.scale >= SCALES.0);
         }
     }
@@ -3097,17 +1610,16 @@ mod tests {
             widgets.items.extend(more);
         }
         assert!(!widgets.has_room());
-        let worker = Worker::start(limits(), |_| bail!("broken")).unwrap();
-        widgets.items[1].worker = Some(worker);
-        let end = Instant::now() + Duration::from_secs(10);
-        while widgets.items[1].failure.is_none() {
-            assert!(Instant::now() < end);
-            widgets.poll_with_fence(&mut Vec::new(), false);
-            std::thread::yield_now();
-        }
+        let worker = widgets.items[1].worker.as_ref().unwrap();
+        worker.answer(Err(anyhow::anyhow!("broken")));
+        assert!(widgets.poll_with_fence(&mut Vec::new(), false));
+        assert_eq!(widgets.items[1].failure.as_deref(), Some("broken"));
         assert!(widgets.has_room());
         let running = widgets.items.iter().filter(|item| item.worker.is_some());
         assert_eq!(running.count(), MAX_RUNNING - 1);
+        let wakes = |item: &Item| Some(item.worker.as_ref()?.wake_fd());
+        let running: Vec<_> = widgets.items.iter().filter_map(wakes).collect();
+        assert_eq!(widgets.wake_fds().collect::<Vec<_>>(), running);
     }
 
     #[test]
@@ -3190,50 +1702,6 @@ mod tests {
     }
 
     #[test]
-    fn a_host_resize_never_retargets_queued_pointer_events() {
-        let fit = Fit::new((20, 20), HISTORY).unwrap();
-        let old = (1, fit);
-        let current = (2, fit);
-        let mut request = String::new();
-        let mut pointer = HostPointer::default();
-        pointer.deliver(old, [(old, Input::Down(3, 4))], &mut request);
-        pointer.cancel(&mut request);
-        pointer.deliver(
-            current,
-            [
-                (old, Input::Up(3, 4)),
-                (old, Input::Down(5, 6)),
-                (old, Input::Up(5, 6)),
-                (current, Input::Down(7, 8)),
-                (current, Input::Up(7, 8)),
-            ],
-            &mut request,
-        );
-        assert_eq!(
-            request,
-            format!("d 3 4\nu {} {}\nl\nd 7 8\nu 7 8\n", OUTSIDE.0, OUTSIDE.1)
-        );
-    }
-
-    #[test]
-    fn a_frame_larger_than_its_surface_is_refused() {
-        let (_wake, cancel) = UnixStream::pair().unwrap();
-        // Two full 2x1 rectangles: 16 bytes for an 8-byte surface.
-        let rect = r"\0\0\0\0\0\0\0\0\2\0\0\0\1\0\0\0AAAABBBB";
-        let mut host = host(
-            &format!(r"printf '\2\0\0\0{rect}{rect}'; kill -STOP $$"),
-            &cancel,
-        );
-        let mut picture = Picture::default();
-        let far = Instant::now() + Duration::from_secs(5);
-        let error = rectangles(&mut host, (2, 1), &mut picture, far)
-            .err()
-            .unwrap();
-        assert_eq!(error.to_string(), "malformed widget reply");
-        assert_eq!(picture.pixels, b"AAAABBBB", "the first rectangle was valid");
-    }
-
-    #[test]
     fn a_card_with_no_visible_row_pauses_and_keeps_its_pending_release() {
         let mut widget = placed((0, 0));
         widget.press((KEY, (1, 1)));
@@ -3295,7 +1763,7 @@ mod tests {
             widget.pointer(None);
         }
         let sent = inputs(&widget);
-        assert!(sent.len() <= MAX_INPUTS);
+        assert!(sent.len() <= 32);
         let mut held = false;
         for input in &sent {
             match input {
