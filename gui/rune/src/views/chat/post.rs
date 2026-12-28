@@ -17,6 +17,7 @@ use bkpr_mobile_core::chat_images::{ImageState, Key};
 use bkpr_mobile_core::chat_markdown::ChatBlockKind;
 use bkpr_mobile_core::chat_widgets;
 use bkpr_mobile_core::links::external_link_url;
+use bkpr_protocol::channels::ParticipantKind;
 use rune::{
     Align, Color, El, IntersectionEntry, IntersectionSpec, Link, Pixels, Span, SurfaceFit, Tx, col,
     icon, memo, rich, row, text,
@@ -26,12 +27,27 @@ use std::ops::Range;
 
 /// Side margin of the transcript's text.
 pub const GUTTER: f32 = 18.0;
+/// Inset shared by post content and tables that can scroll to the screen edge.
+pub(super) const POST_INSET: f32 = 12.0;
+
+/// The width inside the transcript margins, before a post's text inset.
+pub(crate) fn column_width(viewport: f32) -> f32 {
+    viewport - 2.0 * GUTTER
+}
+
 /// Tallest image inside a post.
 const IMAGE_HEIGHT: f32 = 260.0;
 /// Side of an attachment thumbnail.
 const THUMBNAIL: f32 = 56.0;
 /// Image occurrences of attachment cards start here, after those of the post's body.
 const CARD_OCCURRENCE: i32 = 100_000;
+const CONTENT: &str = "post-content";
+const BLOCKS: &str = "blocks";
+
+/// The post's prose and inline content, independent of the author header and dividers.
+pub(super) fn body_path(post: &str) -> String {
+    format!("{post}/{CONTENT}/{BLOCKS}")
+}
 
 /// What a post reads from the chat besides its own content.
 struct Context<'a> {
@@ -40,19 +56,141 @@ struct Context<'a> {
     row: &'a Row,
     width: f32,
     p: &'a Palette,
+    follow_up: bool,
+    text_scale: f32,
 }
 
-/// One post in a text column `width` wide, built again only when something it shows changes.
-pub fn post(s: &AppState, chat: &Chat, row: &Row, width: f32, p: &Palette) -> El {
-    let context = Context {
-        s,
-        chat,
-        row,
-        width,
-        p,
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum Placement {
+    AfterDay,
+    Turn,
+    Divided,
+    FollowUp,
+}
+
+/// Lay out the visible history in order, preserving a separate keyed root for every message.
+pub(super) fn transcript<'a>(
+    s: &'a AppState,
+    chat: &'a Chat,
+    viewport_width: f32,
+    p: &'a Palette,
+    text_scale: f32,
+) -> impl Iterator<Item = El> + 'a {
+    let width = column_width(viewport_width) - 2.0 * POST_INSET;
+    let mut previous: Option<&Row> = None;
+    chat.rows().flat_map(move |message| {
+        let earlier = previous.replace(message);
+        let date = message.timestamp.as_ref().map(|time| time.date_naive());
+        let day = date.filter(|&date| {
+            earlier.is_none_or(|earlier| {
+                earlier
+                    .timestamp
+                    .as_ref()
+                    .is_none_or(|time| time.date_naive() != date)
+            })
+        });
+        let placement = match earlier {
+            _ if day.is_some() => Placement::AfterDay,
+            Some(earlier) if follows(message, earlier) => Placement::FollowUp,
+            Some(earlier) if !human(earlier) && !human(message) => Placement::Divided,
+            _ => Placement::Turn,
+        };
+        let day = day.map(|date| {
+            row()
+                .key(format!("day-{}", message.sequence))
+                .no_scroll_anchor()
+                .w_full()
+                .pt(if earlier.is_some() { 14.0 } else { 0.0 })
+                .pb(7.0)
+                .gap(11.0)
+                .center_y()
+                .child(rune::el().h(1.0).grow(1.0).fill(p.rule))
+                .child(
+                    text(date.format("%b %-d").to_string())
+                        .font(sans(11.5 * text_scale, 700.0))
+                        .color(p.muted),
+                )
+                .child(rune::el().h(1.0).grow(1.0).fill(p.rule))
+        });
+        let context = Context {
+            s,
+            chat,
+            row: message,
+            width,
+            p,
+            follow_up: placement == Placement::FollowUp,
+            text_scale,
+        };
+        let version = context.version();
+        day.into_iter()
+            .chain(leading(message.sequence, placement, p))
+            .chain(std::iter::once(memo(
+                post_key(message.sequence),
+                version,
+                || context.view(),
+            )))
+    })
+}
+
+fn leading(sequence: u64, placement: Placement, p: &Palette) -> Option<El> {
+    let (space, divided) = match placement {
+        Placement::AfterDay => return None,
+        Placement::Turn => (8.0, false),
+        Placement::Divided => (8.0, true),
+        Placement::FollowUp => (0.0, true),
     };
-    let version = context.version();
-    memo(post_key(row.sequence), version, || context.view())
+    Some(
+        col()
+            .key(format!("post-leading-{sequence}"))
+            .no_scroll_anchor()
+            .w_full()
+            .px(POST_INSET)
+            .pt(space)
+            .children(divided.then(|| rune::el().w_full().h(1.0).fill(p.rule))),
+    )
+}
+
+fn human(message: &Row) -> bool {
+    message
+        .author_identity
+        .as_ref()
+        .is_some_and(|author| author.kind == ParticipantKind::User)
+}
+
+fn follows(message: &Row, previous: &Row) -> bool {
+    let (Some(author), Some(last_author)) = (&message.author_identity, &previous.author_identity)
+    else {
+        return false;
+    };
+    author.kind == ParticipantKind::Agent
+        && author == last_author
+        && message.author == previous.author
+        && previous.sequence.checked_add(1) == Some(message.sequence)
+        && message.coordinator == previous.coordinator
+        && message.intent == PostIntent::Note
+        && !message.reply
+        && !message.source
+        && message.attachments.is_empty()
+        && matches!(message.body.as_slice(), [block] if block.kind == ChatBlockKind::Prose && block.blank_lines == 0)
+        && message
+            .timestamp
+            .as_ref()
+            .zip(previous.timestamp.as_ref())
+            .is_some_and(|(now, then)| {
+                now.date_naive() == then.date_naive()
+                    && (0..=300_000).contains(&(now.timestamp_millis() - then.timestamp_millis()))
+            })
+}
+
+fn timestamp(message: &Row, p: &Palette, text_scale: f32) -> Option<El> {
+    let time = message.timestamp.as_ref()?;
+    Some(
+        text(time.format("%H:%M").to_string())
+            .key("time")
+            .label(time.format("%b %-d · %H:%M").to_string())
+            .font(sans(12.0 * text_scale, 400.0))
+            .color(p.muted),
+    )
 }
 
 impl Context<'_> {
@@ -65,7 +203,11 @@ impl Context<'_> {
             glass.glass,
             glass.blur.to_bits(),
             glass.tint_percent.to_bits(),
-            self.width.to_bits(),
+            (
+                self.width.to_bits(),
+                self.text_scale.to_bits(),
+                self.follow_up,
+            ),
             self.chat.live(),
             self.chat.may_transfer(),
             self.chat.expanded.contains(&self.row.sequence),
@@ -74,6 +216,24 @@ impl Context<'_> {
             self.row.body.len(),
         )
             .hash(&mut hash);
+        self.row
+            .author_identity
+            .as_ref()
+            .map(|author| {
+                (
+                    author.id.as_ref(),
+                    author.kind as u8,
+                    author.harness.map(|kind| kind.as_str()),
+                )
+            })
+            .hash(&mut hash);
+        self.row.coordinator.hash(&mut hash);
+        for recipient in &self.row.recipients {
+            recipient.hash(&mut hash);
+            if recipient.name_at_commit.is_none() {
+                self.chat.member_name(&recipient.id).hash(&mut hash);
+            }
+        }
         for (index, block) in self.row.body.iter().enumerate() {
             if block.kind == ChatBlockKind::Table {
                 self.s.tables.geometry(self.row, index).hash(&mut hash);
@@ -121,15 +281,68 @@ impl Context<'_> {
     }
 
     fn view(&self) -> El {
+        let p = self.p;
+        let post = col().w_full();
+        let mut content = col().key(CONTENT).w_full().px(POST_INSET);
+        if self.follow_up {
+            let block = self.block(0, &self.row.body[0]);
+            let time = timestamp(self.row, p, self.text_scale);
+            let line = if self.width < 120.0 * self.text_scale {
+                col()
+                    .w_full()
+                    .gap(3.0)
+                    .child(block)
+                    .child(row().w_full().justify_end().children(time))
+            } else {
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_start()
+                    .child(block.grow(1.0).min_w(0.0).shrink())
+                    .children(time)
+            };
+            return post.child(
+                content
+                    .py(7.0)
+                    .gap(3.0)
+                    .children(self.recipients())
+                    .child(line.key(BLOCKS)),
+            );
+        }
+        content = content.py(11.0).gap(5.0);
+        if human(self.row) {
+            let (_, face, rim) = p.chat_user();
+            content = content.child(
+                rune::el()
+                    .key("user-backing")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(14.0)
+                    .fill(face)
+                    .border(1.0, rim)
+                    .a11y_hidden(),
+            );
+        }
+        post.child(self.message(content))
+    }
+
+    fn message(&self, mut post: El) -> El {
         let (row, p) = (self.row, self.p);
-        let mut post = col().w_full().gap(5.0).child(self.header());
+        post = post.child(self.header());
         let tags = self.tags();
         if !tags.is_empty() {
-            post = post.child(rune::row().key("tags").gap(5.0).children(tags));
+            post = post.child(
+                rune::row()
+                    .key("tags")
+                    .w_full()
+                    .gap(5.0)
+                    .flex_wrap()
+                    .children(tags),
+            );
         }
+        post = post.children(self.recipients());
         if !row.body.is_empty() {
             post = post.child(
-                col().key("blocks").w_full().children(
+                col().key(BLOCKS).w_full().children(
                     row.body
                         .iter()
                         .enumerate()
@@ -147,6 +360,7 @@ impl Context<'_> {
             open,
             self.width,
             p,
+            self.text_scale,
         ))
         .child(
             card_reveal(
@@ -164,24 +378,91 @@ impl Context<'_> {
     }
 
     fn header(&self) -> El {
-        let (row, p) = (self.row, self.p);
-        let font = mono(13.0, 700.0);
-        let header = rune::row().w_full().gap(8.0).center_y().child(
-            text(row.author.clone())
-                .min_h(block_line(&font))
-                .font(font)
-                .color(p.ink)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-        if row.timestamp.is_empty() {
-            return header;
+        let (message, p) = (self.row, self.p);
+        let author = message.author_identity.as_ref();
+        let (ink, mark) = match author.map(|author| (author.kind, author)) {
+            Some((ParticipantKind::User, _)) => {
+                let ink = p.chat_user().0;
+                (
+                    ink,
+                    Some(icon(&icons::PERSON, 17.0).color(ink).a11y_hidden()),
+                )
+            }
+            Some((ParticipantKind::Agent, author)) => {
+                let ink = p.chat_agent(author.id.as_ref());
+                (
+                    ink,
+                    author.harness.map(|harness| {
+                        icons::harness(harness, 17.0, ink, p.dark).label(harness.display_name())
+                    }),
+                )
+            }
+            _ => (p.ink, None),
+        };
+        let font = mono(13.5 * self.text_scale, 700.0);
+        let identity = row()
+            .key("identity")
+            .gap(8.0)
+            .center_y()
+            .grow(1.0)
+            .min_w(0.0)
+            .children(mark.map(|mark| mark.key("author-mark")))
+            .child(
+                text(message.author.clone())
+                    .key("author")
+                    .min_h(block_line(&font))
+                    .font(font)
+                    .color(ink)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        let badge = message.coordinator.then(|| {
+            let font = sans(11.0 * self.text_scale, 700.0);
+            row()
+                .key("coordinator")
+                .min_h(block_line(&font) + 2.0)
+                .px(6.0)
+                .center()
+                .radius(5.0)
+                .fill(p.pill_tint)
+                .border(1.0, p.rule)
+                .child(text("Coordinator").font(font).color(p.ink))
+        });
+        let clock = timestamp(message, p, self.text_scale);
+        let header = row().w_full().gap(8.0).center_y();
+        let one_line = (if badge.is_some() { 165.0 } else { 107.0 }) * self.text_scale;
+        if self.width < one_line && (badge.is_some() || clock.is_some()) {
+            col()
+                .key("header")
+                .w_full()
+                .gap(3.0)
+                .child(header.child(identity))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .justify_end()
+                        .flex_wrap()
+                        .children(badge)
+                        .child(rune::el().grow(1.0))
+                        .children(clock),
+                )
+        } else {
+            header
+                .key("header")
+                .child(identity.children(badge))
+                .children(clock)
         }
-        header.child(
-            text(row.timestamp.clone())
-                .font(sans(12.0, 400.0))
-                .color(p.muted),
+    }
+
+    fn recipients(&self) -> Option<El> {
+        let line = self.row.recipient_line(|id| self.chat.member_name(id))?;
+        Some(
+            body(line, 12.0 * self.text_scale, self.p.secondary)
+                .key("recipients")
+                .w_full(),
         )
     }
 
@@ -196,18 +477,22 @@ impl Context<'_> {
             .into_iter()
             .chain(row.reply.then_some(("Reply", p.secondary)))
             .chain(row.source.then_some(("Linked context", p.accent)))
-            .chain(row.backend.then_some(("Bkpr event", p.secondary)))
-            .chain(row.coordinator.then_some(("Coordinator", p.info)))
-            .map(|(label, tint)| tag(label, tint, p))
+            .chain(
+                row.author_identity
+                    .as_ref()
+                    .is_some_and(|author| author.kind == ParticipantKind::System)
+                    .then_some(("Bkpr event", p.secondary)),
+            )
+            .map(|(label, tint)| tag(label, tint, p, self.text_scale))
             .collect()
     }
 
     fn block(&self, index: usize, block: &ChatBlock) -> El {
         let p = self.p;
-        let prose = |size, color| rich_text(&block.text, size, false, color, p);
+        let prose = |size, color| rich_text(&block.text, size * self.text_scale, false, color, p);
         let element = match block.kind {
             ChatBlockKind::Rule => rune::el().w_full().h(1.0).fill(p.rule),
-            ChatBlockKind::Table => table(self.s, self.row, index, self.width, p),
+            ChatBlockKind::Table => table(self.s, self.row, index, self.width, p, self.text_scale),
             ChatBlockKind::Image => self.image(block),
             ChatBlockKind::Widget => self.widget(block),
             ChatBlockKind::Code => col()
@@ -216,7 +501,13 @@ impl Context<'_> {
                 .fill(p.inset)
                 .px(9.0)
                 .py(8.0)
-                .child(rich_text(&block.text, 13.0, true, p.ink, p)),
+                .child(rich_text(
+                    &block.text,
+                    13.0 * self.text_scale,
+                    true,
+                    p.ink,
+                    p,
+                )),
             ChatBlockKind::Quote => col()
                 .w_full()
                 .pl(9.0)
@@ -251,7 +542,14 @@ impl Context<'_> {
             return body(block.label.clone(), 14.0, self.p.ink);
         };
         let key = self.widget_key(block);
-        widget::inline(self.s, key, &block.label, attachment, self.width, self.p)
+        widget::inline(
+            self.s,
+            key,
+            &block.label,
+            attachment,
+            self.width + 2.0 * POST_INSET,
+            self.p,
+        )
     }
 
     /// An attachment image shown in the body where the author placed it.
@@ -269,8 +567,9 @@ impl Context<'_> {
         let slot = match &state.image {
             Some(image) => slot.pixels_fit(image, SurfaceFit::Fit),
             None => {
-                let line =
-                    |label: &str| body(label.to_owned(), 13.0, p.secondary).align(Align::Center);
+                let line = |label: &str| {
+                    body(label.to_owned(), 13.0 * self.text_scale, p.secondary).align(Align::Center)
+                };
                 let mut slot = slot.gap(2.0).px(10.0).clip_y();
                 if !block.label.is_empty() {
                     slot = slot.child(line(&block.label));
@@ -330,7 +629,7 @@ impl Context<'_> {
         if !attachment.glyph.is_empty() {
             name = name.child(
                 text(attachment.glyph.clone())
-                    .font(mono(14.0, 400.0))
+                    .font(mono(14.0 * self.text_scale, 400.0))
                     .color(p.secondary),
             );
         }
@@ -341,7 +640,7 @@ impl Context<'_> {
             .child(
                 name.child(
                     text(attachment.name.clone())
-                        .font(sans(14.0, 700.0))
+                        .font(sans(14.0 * self.text_scale, 700.0))
                         .color(p.ink)
                         .wrap_anywhere()
                         .grow(1.0)
@@ -350,12 +649,18 @@ impl Context<'_> {
             )
             .child(
                 text(attachment.size.clone())
-                    .font(sans(12.0, 400.0))
+                    .font(sans(12.0 * self.text_scale, 400.0))
                     .color(p.secondary),
             );
         if !attachment.description.is_empty() {
-            details = details
-                .child(body(attachment.description.clone(), 13.0, p.secondary).key("description"));
+            details = details.child(
+                body(
+                    attachment.description.clone(),
+                    13.0 * self.text_scale,
+                    p.secondary,
+                )
+                .key("description"),
+            );
         }
         details = details.child(self.attachment_actions(attachment, card));
         let id = card_key(&self.row.id, &attachment.id);
@@ -408,7 +713,7 @@ impl Context<'_> {
         let p = self.p;
         let enabled = self.chat.may_transfer();
         let key = Key::full(&self.row.id, &attachment.id);
-        let mut actions = row().gap(5.0);
+        let mut actions = row().w_full().gap(5.0).flex_wrap();
         if attachment.previewable {
             let key = key.clone();
             // A failed save shows in the card too, and its button then hides it.
@@ -443,10 +748,12 @@ impl Context<'_> {
         let content = col().w_full();
         match card.map(|card| &card.shows) {
             None => content,
-            Some(CardContent::Saving) => content.child(busy("Downloading…", p)),
-            Some(CardContent::SaveFailed(error)) => {
-                content.child(announced(body(error.clone(), 13.0, p.secondary)))
-            }
+            Some(CardContent::Saving) => content.child(busy("Downloading…", p, self.text_scale)),
+            Some(CardContent::SaveFailed(error)) => content.child(announced(body(
+                error.clone(),
+                13.0 * self.text_scale,
+                p.secondary,
+            ))),
             Some(CardContent::Preview) => {
                 let key = Key::full(&self.row.id, &attachment.id);
                 match self.chat.image(&key) {
@@ -455,13 +762,17 @@ impl Context<'_> {
                         aspect,
                         ..
                     } => content.child(self.preview(key, &image, aspect, described(attachment))),
-                    state if state.busy => content.child(busy("Loading preview…", p)),
-                    state if !state.status.is_empty() => {
-                        content.child(announced(body(state.status, 13.0, p.secondary)))
+                    state if state.busy => {
+                        content.child(busy("Loading preview…", p, self.text_scale))
                     }
+                    state if !state.status.is_empty() => content.child(announced(body(
+                        state.status,
+                        13.0 * self.text_scale,
+                        p.secondary,
+                    ))),
                     _ => content.child(announced(body(
                         "No image preview is available.",
-                        13.0,
+                        13.0 * self.text_scale,
                         p.secondary,
                     ))),
                 }
@@ -496,26 +807,35 @@ fn described(attachment: &PostAttachment) -> &str {
     }
 }
 
-fn busy(label: &str, p: &Palette) -> El {
+fn busy(label: &str, p: &Palette, text_scale: f32) -> El {
     row()
-        .h(24.0)
+        .min_h(24.0)
         .gap(8.0)
         .center_y()
         .child(spinner(18.0, p))
-        .child(body(label, 13.0, p.secondary))
+        .child(body(label, 13.0 * text_scale, p.secondary))
 }
 
-fn tag(label: &str, tint: Color, p: &Palette) -> El {
+fn tag(label: &str, tint: Color, p: &Palette, text_scale: f32) -> El {
+    let font = sans(11.0 * text_scale, 700.0);
     row()
-        .h(19.0)
+        .min_h(19.0)
+        .py(2.0)
         .px(6.0)
         .radius(9.5)
         .fill(tint.alpha(if p.dark { 0.13 } else { 0.09 }))
         .center()
-        .child(text(label.to_owned()).font(sans(11.0, 700.0)).color(tint))
+        .child(text(label.to_owned()).font(font).color(tint))
 }
 
-fn attachments_toggle(sequence: u64, count: usize, open: bool, width: f32, p: &Palette) -> El {
+fn attachments_toggle(
+    sequence: u64,
+    count: usize,
+    open: bool,
+    width: f32,
+    p: &Palette,
+    text_scale: f32,
+) -> El {
     let badge = match count {
         0..=9 => 22.0,
         10..=99 => 28.0,
@@ -523,11 +843,13 @@ fn attachments_toggle(sequence: u64, count: usize, open: bool, width: f32, p: &P
     };
     let state = if open { "expanded" } else { "collapsed" };
     let boxed = |glyph: El, side: f32| row().size(side, side).center().child(glyph);
+    let font = sans(13.0 * text_scale, 400.0);
+    let height = 32.0_f32.max(block_line(&font) + 8.0);
     action_surface(
         row()
-            .w(width.min(190.0))
-            .h(32.0)
-            .radius(16.0)
+            .w(width.min(190.0 * text_scale))
+            .h(height)
+            .radius(height / 2.0)
             .px(9.0)
             .gap(6.0)
             .center_y()
@@ -537,7 +859,7 @@ fn attachments_toggle(sequence: u64, count: usize, open: bool, width: f32, p: &P
             ))
             .child(
                 text("Attachments")
-                    .font(sans(13.0, 400.0))
+                    .font(font)
                     .color(p.secondary)
                     .truncate()
                     .min_w(0.0)
@@ -545,13 +867,13 @@ fn attachments_toggle(sequence: u64, count: usize, open: bool, width: f32, p: &P
             )
             .child(
                 row()
-                    .size(badge, 20.0)
-                    .radius(10.0)
+                    .size(badge * text_scale, 20.0 * text_scale)
+                    .radius(10.0 * text_scale)
                     .fill(p.pill_tint)
                     .center()
                     .child(
                         text(count.to_string())
-                            .font(sans(12.0, 700.0))
+                            .font(sans(12.0 * text_scale, 700.0))
                             .color(p.secondary),
                     ),
             )

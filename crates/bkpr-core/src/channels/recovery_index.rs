@@ -242,6 +242,7 @@ mod tests {
             admit: &|workspace| {
                 assert_eq!(workspace, "legacy-workspace");
                 Ok(ChannelAuthority {
+                    author_harness: None,
                     actor: Participant {
                         id: ParticipantId("reader".into()),
                         kind: ParticipantKind::User,

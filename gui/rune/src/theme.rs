@@ -35,7 +35,7 @@ pub struct Palette {
     pub pressed: Color,
     /// Links, focus rims and the primary accent.
     pub accent: Color,
-    /// Secondary accent (coordinator tags, primary buttons in light mode).
+    /// Secondary accent (primary buttons in light mode).
     pub info: Color,
     /// Success and running states.
     pub green: Color,
@@ -140,6 +140,27 @@ impl Palette {
     /// `bkpr_widget_client::encode_colors`.
     pub fn widget_colors(&self) -> [[u8; 3]; 13] {
         self.widget
+    }
+
+    /// Chat username ink, stable across nicknames and independent of role and harness.
+    pub(crate) fn chat_agent(&self, id: &str) -> Color {
+        const LIGHT: [u32; 6] = [0x93482e, 0x24634d, 0x694491, 0x805718, 0x34579a, 0x8c3d66];
+        const DARK: [u32; 6] = [0xffae8b, 0x9adabf, 0xdcbafb, 0xeec47d, 0xaac6ff, 0xf3a9d2];
+        let hash = id.bytes().fold(2_166_136_261_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+        });
+        let colors = if self.dark { DARK } else { LIGHT };
+        Color::srgb(colors[hash as usize % colors.len()])
+    }
+
+    /// The human post's name, backing and outline.
+    pub(crate) fn chat_user(&self) -> (Color, Color, Color) {
+        let [ink, face, rim] = if self.dark {
+            [0xa2d9f7, 0x273a47, 0x537287]
+        } else {
+            [0x155b82, 0xe9f3f9, 0xa5c1d3]
+        };
+        (Color::srgb(ink), Color::srgb(face), Color::srgb(rim))
     }
 
     /// Whether floating surfaces are blurred translucent glass rather than solid.

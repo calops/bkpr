@@ -125,14 +125,7 @@ async fn observe(
     mut decisions: mpsc::Receiver<RoleDecision>,
     mut widgets: watch::Receiver<bool>,
 ) -> Result<()> {
-    let activity = RoleRequest::Activity { eligible: true };
-    ensure!(
-        matches!(
-            request(client, activity, || Ok(())).await?,
-            RoleResponse::Activity {}
-        ),
-        "missing role activity receipt"
-    );
+    role_activity(client, true).await?;
     publish(client, updates).await?;
     // Activation said no.
     if *widgets.borrow_and_update() {
@@ -178,6 +171,18 @@ async fn report_widgets(client: &mut NativeClient<'_>, widgets: bool) -> Result<
         .await
         .context("widget report deadline expired")?
         .context("reporting widget support")?;
+    Ok(())
+}
+
+/// Enable native role notifications, reporting whether this client can present approvals.
+pub(super) async fn role_activity(client: &mut NativeClient<'_>, eligible: bool) -> Result<()> {
+    ensure!(
+        matches!(
+            request(client, RoleRequest::Activity { eligible }, || Ok(())).await?,
+            RoleResponse::Activity {}
+        ),
+        "missing role activity receipt"
+    );
     Ok(())
 }
 

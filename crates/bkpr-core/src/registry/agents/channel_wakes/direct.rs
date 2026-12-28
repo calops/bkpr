@@ -129,6 +129,7 @@ impl Registry {
             workspace.to_owned(),
             ChannelAuthority {
                 actor: channel_agent(current, agent, &state, pane),
+                author_harness: Some(current.grant.kind),
                 writable: true,
                 workspace_open: true,
                 workspace_name: state

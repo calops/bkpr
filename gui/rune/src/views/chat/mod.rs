@@ -68,8 +68,8 @@ pub fn footer_top(s: &AppState, insets: Insets) -> f32 {
     footer_margin(insets.height) + s.chat_footer
 }
 
-/// The chat page.
-pub fn page(s: &AppState, p: &Palette, insets: Insets) -> El {
+/// The chat page, with the system's text scale applied to transcript content.
+pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
     let Some(chat) = &s.model.chat else {
         return col();
     };
@@ -153,7 +153,7 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets) -> El {
         .w_full()
         .h_full()
         .child(under_bars(
-            transcript(s, chat, p, insets),
+            transcript(s, chat, p, insets, text_scale),
             insets.bars,
             page_paper(Page::Chat, p),
         ))
@@ -222,25 +222,23 @@ const JUMP_ROOM: f32 = JUMP + JUMP_GAP;
 // ---- transcript -------------------------------------------------------------------------------
 
 /// The posts, laid out for a viewport that reaches under the system bars.
-fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
+fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets, text_scale: f32) -> El {
     let bars = insets.bars;
     let bottom = insets.height - footer_top(s, insets);
     s.chat_band
         .set([HEADER, bottom.max(HEADER)].map(|y| insets.top + y));
-    let width = insets.width - 2.0 * post::GUTTER;
     let mut content = col()
         .key("transcript-content")
         .w_full()
         .px(post::GUTTER)
         .pt(bars.top + HEADER + post::GUTTER)
         .pb(bars.bottom + footer_top(s, insets) + FOOTER_GAP)
-        .gap(19.0)
-        .children(chat.rows().map(|row| post::post(s, chat, row, width, p)));
+        .children(post::transcript(s, chat, insets.width, p, text_scale));
     if chat.reader.history.older.is_some() {
         content = content.min_h(bars.top + insets.height + bars.bottom + OLDER_TRAVEL);
     }
     if let Some(empty) = chat.empty() {
-        content = content.child(body(empty, 14.0, p.muted));
+        content = content.child(body(empty, 14.0 * text_scale, p.muted));
     }
     col()
         .key(TRANSCRIPT)
@@ -261,6 +259,32 @@ fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
             tx.live_only();
         })
         .child(content)
+}
+
+/// On a prepend, hold the old first post's body, which can gain or lose an author header.
+/// If the reader has passed it, Rune already anchors the visible content.
+pub(crate) fn keep_reading(s: &AppState, chat: &Chat, first: u64, tx: &mut Tx) {
+    let post = crate::chat::post_key(first);
+    let body = post::body_path(&post);
+    let at_top = chat.position.offset <= 0.5;
+    let [top, bottom] = s.chat_band.get();
+    let watch = chat.watching();
+    tx.read_presented(body.clone(), move |s: &mut AppState, shown, tx| {
+        if s.model.page != Page::Chat
+            || s.model.chat.as_ref().is_none_or(|chat| {
+                chat.watching() != watch || chat.position.follows || chat.scroll.is_some()
+            })
+        {
+            return;
+        }
+        match shown {
+            Some(([_, y, _, h], _)) if at_top || y < bottom && y + h > top => {
+                tx.keep_on_screen(body);
+            }
+            None if at_top => tx.keep_on_screen(post),
+            _ => {}
+        }
+    });
 }
 
 /// The transcript moved.

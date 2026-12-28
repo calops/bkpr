@@ -189,6 +189,7 @@ fn renderable_message() -> ChannelMessage {
         text: "private body\nwith Unicode \u{1f9ea}".into(),
         attachments: vec![descriptor()],
         current_delegation: None,
+        author_harness: None,
     }
 }
 
@@ -1992,6 +1993,7 @@ fn native_history_budgets_each_expanded_file_descriptor() {
         attachments,
         None::<Offset<str>>,
         None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+        None::<g::HarnessKind>,
     );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let channel = b.create_string("channel");
@@ -2063,6 +2065,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         text: String::new(),
         attachments: vec![],
         current_delegation: None,
+        author_harness: None,
     };
     message.text = "x".repeat(MAX_HISTORY_BYTES / count - message.content_bytes());
     let history = |message: &ChannelMessage| {
@@ -2120,6 +2123,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         attachments,
         None::<Offset<str>>,
         None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+        None::<g::HarnessKind>,
     );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let cursor = g::ChannelCursor::create(&mut b, id, count as u64);
@@ -2311,6 +2315,42 @@ fn empty_mention_spans_preserve_legacy_json_and_retry_bytes() {
     assert_eq!(
         serde_json::from_value::<MessageSummary>(legacy).unwrap(),
         message()
+    );
+}
+
+#[test]
+fn channel_harness_attribution_distinguishes_claude_from_absence_and_refuses_user_claims() {
+    let mut message = renderable_message();
+    message.message.author.kind = ParticipantKind::Agent;
+    let mut codec = Codec::new();
+    for harness in [
+        None,
+        Some(crate::HarnessKind::Claude),
+        Some(crate::HarnessKind::Omp),
+    ] {
+        message.author_harness = harness;
+        let response = reply(ChannelResponse::Message {
+            message: Box::new(message.clone()),
+        });
+        let encoded = codec.encode_response(&response).unwrap();
+        let decoded = decode_response(encoded).unwrap();
+        assert_eq!(decoded.version, PROTOCOL_VERSION);
+        assert!(
+            matches!(decoded.result, Some(Payload::Channels(ChannelResponse::Message {
+                message: actual
+            })) if *actual == message)
+        );
+    }
+
+    message.message.author.kind = ParticipantKind::User;
+    let response = reply(ChannelResponse::Message {
+        message: Box::new(message),
+    });
+    let error = codec.encode_response(&response).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("only agent posts can carry harness attribution")
     );
 }
 
@@ -2526,6 +2566,7 @@ fn native_summary_checks_spans_against_body_only_when_present() {
                 attachments,
                 None::<Offset<str>>,
                 None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
+                None::<g::HarnessKind>,
             );
             let response = g::ChannelResponseMessage::create(&mut b, message);
             g::ChannelResponse::create_channel_response_message(&mut b, response)

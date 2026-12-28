@@ -94,6 +94,7 @@ fn count(store: &Store, table: &str) -> i64 {
 
 fn authority(actor: &str, kind: ParticipantKind) -> ChannelAuthority {
     ChannelAuthority {
+        author_harness: None,
         actor: Participant {
             id: ParticipantId(actor.into()),
             kind,

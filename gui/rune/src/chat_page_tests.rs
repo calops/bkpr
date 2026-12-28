@@ -3,6 +3,7 @@
 use super::*;
 use crate::chat::{Status, card_key};
 use crate::consent::ClipboardAnswer;
+use bkpr_foreground_transport::{AuthorIdentity, PostIntent};
 use bkpr_mobile_core::chat_widgets;
 use bkpr_protocol::channels::AttachmentId;
 use bkpr_widget_client::{Input, Programs, Support, WIDGET_MIME, encode_colors};
@@ -406,7 +407,15 @@ fn only_an_event_of_bkpr_is_marked_as_one() {
     let mut page = numbered(20..=21, None);
     for message in &mut page.messages {
         message.author = "Bkpr".into();
-        message.presentation.backend = message.sequence == 20;
+        message.presentation.author_identity = Some(bkpr_foreground_transport::AuthorIdentity {
+            id: ParticipantId(format!("author-{}", message.sequence)),
+            kind: if message.sequence == 20 {
+                ParticipantKind::System
+            } else {
+                ParticipantKind::Agent
+            },
+            harness: None,
+        });
     }
     receive(&mut stepper, ChannelUpdate::Snapshot(page));
     let shown = elements(&stepper);
@@ -421,6 +430,145 @@ fn only_an_event_of_bkpr_is_marked_as_one() {
         assert_eq!(count(post, "Bkpr"), 1, "author of {post}");
         assert_eq!(count(post, "Bkpr event"), marks, "{post}");
     }
+}
+
+#[test]
+fn editorial_chat_groups_only_the_same_author_and_shows_verified_badges() {
+    let mut stepper = scene("chat-editorial", PHONE, false, glass(false));
+    let shown = elements(&stepper);
+    let per_post = |sequence: u64| {
+        let path = format!("{}/", keyed(&shown, &format!("message-{sequence}")).path);
+        shown
+            .iter()
+            .filter(move |element| !element.exiting && element.path.starts_with(&path))
+    };
+    let with_key = |sequence, key| {
+        per_post(sequence)
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let (mark, body) = (with_key(2, "author-mark"), with_key(2, "block-0"));
+    assert_eq!(mark.label.as_deref(), Some("Claude"));
+    assert!((mark.rect[0] - body.rect[0]).abs() < 0.5);
+    assert!((with_key(3, "block-0").rect[0] - body.rect[0]).abs() < 0.5);
+    assert!(per_post(3).all(|e| e.key.as_deref() != Some("author")));
+    assert_eq!(with_key(4, "author-mark").label.as_deref(), Some("Codex"));
+    assert_eq!(with_key(5, "author-mark").label.as_deref(), Some("Omp"));
+    assert!(per_post(5).any(|e| e.text.as_deref() == Some("Coordinator")));
+    assert!(with_key(1, "user-backing").fill.a > 0.0);
+    assert!(per_post(2).all(|e| e.key.as_deref() != Some("user-backing")));
+
+    // An older host can attest the participant but not its harness. The nickname neither grants
+    // a role nor makes this post a continuation of the adjacent agent with the same label.
+    let mut messages = crate::fixtures::editorial_messages();
+    let previous_id = messages[1]
+        .presentation
+        .author_identity
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    messages[2].presentation.author_identity = Some(bkpr_foreground_transport::AuthorIdentity {
+        id: ParticipantId("different-mira".into()),
+        kind: ParticipantKind::Agent,
+        harness: None,
+    });
+    messages[4].author = "Mira (renamed)".into();
+    messages[4]
+        .presentation
+        .author_identity
+        .as_mut()
+        .unwrap()
+        .id = previous_id;
+    messages[4].presentation.coordinator = false;
+    messages[4].presentation.id = Some(MessageId("renamed-message".into()));
+    messages[2].presentation.id = Some(MessageId("different-message".into()));
+    stepper.update(|s: &mut AppState, _tx: &mut Tx| {
+        s.model.chat.as_mut().expect("chat").reader.history = Default::default();
+    });
+    receive(
+        &mut stepper,
+        ChannelUpdate::Snapshot(HistoryPage {
+            messages,
+            next_before: None,
+            next_after: None,
+            cursor: ChannelCursor {
+                channel_id: ChannelId("channel-desk".into()),
+                sequence: 6,
+            },
+        }),
+    );
+    let shown = elements(&stepper);
+    let under = |sequence: u64| {
+        let path = format!("{}/", keyed(&shown, &format!("message-{sequence}")).path);
+        shown
+            .iter()
+            .filter(move |element| !element.exiting && element.path.starts_with(&path))
+    };
+    assert!(under(3).any(|e| e.text.as_deref() == Some("Mira")));
+    assert!(!under(3).any(|e| e.key.as_deref() == Some("author-mark")));
+    assert!(!under(5).any(|e| e.text.as_deref() == Some("Coordinator")));
+    let name_ink = |sequence| {
+        under(sequence)
+            .find(|e| e.key.as_deref() == Some("author"))
+            .unwrap()
+            .text_color
+    };
+    assert_eq!(name_ink(2), name_ink(5));
+}
+
+#[test]
+fn editorial_chat_keeps_the_badge_and_clock_inside_a_narrow_large_text_post() {
+    let mut stepper = scene("chat-editorial", (300.0, 900.0), true, glass(false));
+    stepper.runtime_mut().set_system_text_scale(2.0);
+    stepper.step_frames(30).expect("large text settles");
+    let shown = elements(&stepper);
+    let post = keyed(&shown, "message-5");
+    let path = format!("{}/", post.path);
+    let inside = |key| {
+        shown
+            .iter()
+            .find(|e| !e.exiting && e.path.starts_with(&path) && e.key.as_deref() == Some(key))
+            .unwrap()
+    };
+    let [x, _, w, _] = post.rect;
+    for key in ["author", "coordinator", "time"] {
+        let [left, _, width, _] = inside(key).rect;
+        assert!(
+            width > 0.0 && left >= x && left + width <= x + w + 0.5,
+            "{key}: {left} + {width} outside [{x}, {}]",
+            x + w
+        );
+    }
+    let time_style = inside("time").text_style.as_ref().unwrap();
+    assert!(time_style.size >= 20.0);
+}
+
+#[test]
+fn recipient_lines_render_with_exact_names_and_wrap_at_large_text() {
+    let mut stepper = scene("chat-recipients", (300.0, 900.0), true, glass(false));
+    stepper.runtime_mut().set_system_text_scale(2.0);
+    stepper.step_frames(30).expect("large text settles");
+    let shown = elements(&stepper);
+    let recipients = |sequence: u64| {
+        let path = format!("{}/", keyed(&shown, &format!("message-{sequence}")).path);
+        shown.iter().find(|e| {
+            !e.exiting && e.path.starts_with(&path) && e.key.as_deref() == Some("recipients")
+        })
+    };
+    let addressed = recipients(1).expect("addressed event");
+    assert_eq!(
+        addressed.text.as_deref(),
+        Some("Addressed: Mira (Build and Release), retired-5fd968f3")
+    );
+    let style = addressed.text_style.as_ref().unwrap();
+    assert!(style.size >= 24.0 && addressed.rect[3] > style.size * 2.0);
+    assert!((addressed.visible[3] - addressed.rect[3]).abs() < 1.0);
+    assert_eq!(
+        recipients(2).and_then(|e| e.text.as_deref()),
+        Some("Addressed: @coordinator (Sam)")
+    );
+    assert!(recipients(3).is_none());
 }
 
 #[test]
@@ -454,6 +602,26 @@ fn older_posts_arrive(stepper: &mut Stepper, from_top: f64) {
         .expect("chat")
         .history_reading();
     assert_ne!(request, 0, "asked for no older posts");
+    let date = stepper
+        .state()
+        .model
+        .chat
+        .as_ref()
+        .unwrap()
+        .rows()
+        .next()
+        .unwrap()
+        .timestamp
+        .as_ref()
+        .unwrap()
+        .format("%b %-d")
+        .to_string();
+    assert!(
+        elements(stepper).iter().any(|e| {
+            !e.exiting && e.text.as_deref() == Some(date.as_str()) && e.visible[3] > 0.0
+        }),
+        "the oldest loaded day is undated while earlier posts are still available"
+    );
     let top = |stepper: &Stepper| keyed(&elements(stepper), "message-20").rect[1];
     let before = top(stepper);
     stepper.update(move |s: &mut AppState, tx: &mut Tx| {
@@ -479,6 +647,99 @@ fn older_posts_keep_the_one_shown_in_place_under_the_system_bars() {
         (stepper.runtime_mut()).set_safe_area([40.0, 0.0, 24.0, 0.0]);
         stepper.step_frames(30).expect("bars");
         older_posts_arrive(&mut stepper, from_top);
+    }
+}
+
+#[test]
+fn older_pages_preserve_the_visible_body_across_editorial_boundaries() {
+    fn archive_page(
+        sequences: RangeInclusive<u64>,
+        older: Option<u64>,
+        kind: ParticipantKind,
+        intent: PostIntent,
+    ) -> HistoryPage {
+        let mut page = numbered(sequences, older);
+        for message in &mut page.messages {
+            message.author = "Archive author".to_owned();
+            message.text = format!("Archive {}", message.sequence);
+            message.attachments.clear();
+            message.attachment_spans.clear();
+            message.presentation.author_identity = Some(AuthorIdentity {
+                id: ParticipantId("archive-author".into()),
+                kind,
+                harness: None,
+            });
+            message.presentation.intent = intent;
+            message.presentation.posted_at_ms = Some(1_766_160_000_000 + message.sequence * 1_000);
+        }
+        page
+    }
+
+    fn body_y(stepper: &Stepper) -> f32 {
+        elements(stepper)
+            .into_iter()
+            .find(|element| {
+                !element.exiting
+                    && element.text.as_deref() == Some("Archive 20")
+                    && element.visible[3] > 0.0
+            })
+            .expect("visible retained message body")
+            .rect[1]
+    }
+
+    for (kind, intent, from_top) in [
+        (ParticipantKind::Agent, PostIntent::Report, 0.0),
+        (ParticipantKind::Agent, PostIntent::Report, 10.0),
+        (ParticipantKind::User, PostIntent::Note, 0.0),
+        (ParticipantKind::Agent, PostIntent::Note, 0.0),
+        (ParticipantKind::Agent, PostIntent::Note, 10.0),
+    ] {
+        let mut stepper = scene("chat", PHONE, false, glass(false));
+        stepper.runtime_mut().set_safe_area([40.0, 0.0, 24.0, 0.0]);
+        record(&mut stepper);
+        stepper.update(|s: &mut AppState, _| {
+            s.model.chat.as_mut().expect("chat").reader.history = Default::default();
+        });
+        receive(
+            &mut stepper,
+            ChannelUpdate::Snapshot(archive_page(20..=40, Some(20), kind, intent)),
+        );
+        receive(&mut stepper, ChannelUpdate::Current);
+        let travel = offset(&stepper, "transcript") - from_top;
+        wheel(&mut stepper, travel as f32);
+        stepper.step_frames(60).expect("near the top");
+        assert!((offset(&stepper, "transcript") - from_top).abs() < 1.0);
+        let read = stepper
+            .state()
+            .model
+            .chat
+            .as_ref()
+            .unwrap()
+            .history_reading();
+        assert_ne!(read, 0, "asked for no older posts");
+        let before = body_y(&stepper);
+        stepper.update(move |s: &mut AppState, tx: &mut Tx| {
+            s.receive(
+                Event::History(read, Ok(archive_page(10..=19, None, kind, intent))),
+                tx,
+            );
+        });
+        stepper.step_frames(60).expect("older posts");
+        let after = body_y(&stepper);
+        assert!(
+            (before - after).abs() < 1.0,
+            "{kind:?} {intent:?} at {from_top}: {before} -> {after}"
+        );
+        let shown = elements(&stepper);
+        let post = keyed(&shown, "message-20");
+        let path = format!("{}/", post.path);
+        let has_author = shown
+            .iter()
+            .any(|e| !e.exiting && e.path.starts_with(&path) && e.key.as_deref() == Some("author"));
+        assert_eq!(
+            has_author,
+            kind != ParticipantKind::Agent || intent != PostIntent::Note
+        );
     }
 }
 

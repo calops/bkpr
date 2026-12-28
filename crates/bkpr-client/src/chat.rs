@@ -4033,6 +4033,7 @@ pub(super) mod tests {
                 text: "original message".into(),
                 attachments: vec![file],
                 current_delegation: None,
+                author_harness: None,
             },
         ));
         id
@@ -4106,6 +4107,7 @@ pub(super) mod tests {
                             text: "different message".into(),
                             attachments: Vec::new(),
                             current_delegation: None,
+                            author_harness: None,
                         },
                     ));
                 let mouse = MouseEvent {
@@ -4160,6 +4162,7 @@ pub(super) mod tests {
                                 file: None,
                             }],
                             current_delegation: None,
+                            author_harness: None,
                         }
                     )],
                     older: false,
@@ -4260,6 +4263,7 @@ pub(super) mod tests {
             }],
             attachment_spans: Vec::new(),
             current_delegation: None,
+            author_harness: None,
         };
         let history = &mut chat.active.as_mut().unwrap().history;
         history
@@ -4587,6 +4591,7 @@ pub(super) mod tests {
                 text: "older".into(),
                 attachments: Vec::new(),
                 current_delegation: None,
+                author_harness: None,
             },
         );
         let page = Completion::History {

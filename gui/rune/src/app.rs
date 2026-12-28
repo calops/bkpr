@@ -5,7 +5,7 @@
 
 use crate::appearance::{self, GlassPreference, RANGES};
 use crate::back::{BackGesture, BackLayer, Shown};
-use crate::chat::{Chat, editor_selection, post_key, retire_editor};
+use crate::chat::{Chat, editor_selection, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
 use crate::model::{
@@ -22,6 +22,7 @@ use crate::views::usage::UsageCard;
 use crate::widgets::{Room, Widgets};
 use crate::worker::{BarPaper, Device, PushService, Services, Sink, Worker, endpoint};
 use crate::{demo, fonts, motion, views};
+use bkpr_foreground_transport::ChannelUpdate;
 use bkpr_mobile_core::chat_widgets::Sight;
 use rune::{
     App, AppSpec, Cx, El, Key, KeyEvent, Runtime, ScrollPos, ScrollSource, TextEdit, Tx, col,
@@ -250,7 +251,13 @@ impl AppState {
 
     fn apply(&mut self, event: Event) {
         // Only these change which posts are retained.
-        let history = matches!(event, Event::Channel(..) | Event::History(..));
+        let history = matches!(
+            event,
+            Event::Channel(
+                _,
+                ChannelUpdate::Snapshot(_) | ChannelUpdate::Appended(_) | ChannelUpdate::Closed
+            ) | Event::History(..)
+        );
         self.change(|model| model.apply(event));
         if history && let Some(chat) = &self.model.chat {
             self.tables.prune(chat);
@@ -268,7 +275,7 @@ impl AppState {
         let (before, jump) = (self.presence(), views::chat::jump_offer(self));
         let older = match &event {
             Event::History(read, Ok(_)) => {
-                (self.model.chat.as_ref()).and_then(|chat| chat.oldest_at_top(*read))
+                (self.model.chat.as_ref()).and_then(|chat| chat.oldest_before(*read))
             }
             _ => None,
         };
@@ -279,7 +286,7 @@ impl AppState {
             && chat.scroll.is_none()
             && chat.oldest().is_some_and(|oldest| oldest < first)
         {
-            tx.keep_on_screen(post_key(first));
+            views::chat::keep_reading(self, chat, first, tx);
         }
         // Backend results apply instantly unless asked otherwise; pages, dialogs and toasts they
         // open or close still move as they do after a tap.
@@ -755,15 +762,21 @@ pub fn demo_app() -> App<AppState> {
     hooked().init(|| AppState::new(demo::model(), Backend::Demo))
 }
 
-fn view_page(s: &AppState, page: Page, p: &Palette, insets: views::Insets, scale: f32) -> El {
+fn view_page(
+    s: &AppState,
+    page: Page,
+    p: &Palette,
+    insets: views::Insets,
+    cx: &Cx<AppState>,
+) -> El {
     let content = match page {
         Page::Home => views::catalog::home(s, p, insets),
         Page::Manage => views::catalog::manage(s, p, insets),
         Page::Profile => views::catalog::profile(s, p, insets),
         Page::Settings => views::settings::settings(s, p, insets),
         Page::Workspaces => views::workspaces::workspaces(s, p, insets),
-        Page::Pane => views::pane::pane(s, p, insets, CellMetrics::new(scale)),
-        Page::Chat => views::chat::page(s, p, insets),
+        Page::Pane => views::pane::pane(s, p, insets, CellMetrics::new(cx.env().scale)),
+        Page::Chat => views::chat::page(s, p, insets, cx.system_text_scale()),
     };
     views::framed(content, insets)
 }
@@ -808,12 +821,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let paper = page_paper(s.model.page, &p);
     let room = Room {
         scale,
-        column: views::chat::widget::inside(insets.width - 2.0 * views::chat::post::GUTTER),
+        column: views::chat::widget::inside(views::chat::post::column_width(insets.width)),
         screen: views::chat::widget::screen(insets),
     };
     s.widgets.frame(room, &p);
     let page = |page: Page| {
-        view_page(s, page, &p, insets, scale)
+        view_page(s, page, &p, insets, cx)
             .key(format!("page-{page:?}"))
             .w_full()
             .h_full()

@@ -5,7 +5,7 @@ use crate::demo;
 use crate::fixtures;
 use crate::model::{Downloads, Event, HostKey, Modal, Occurrence};
 use crate::notifications::Distributor;
-use bkpr_foreground_transport::{ChannelUpdate, HistoryPage};
+use bkpr_foreground_transport::{ChannelUpdate, HistoryPage, MessageEntry};
 use bkpr_mobile_core::chat_widgets::Key;
 use bkpr_mobile_core::push::{PushDestinationRow, PushHostRow, PushView};
 use bkpr_protocol::channels::{ChannelCursor, MessageId};
@@ -83,6 +83,34 @@ fn widgets(s: &mut AppState) {
             chat.widgets.failed(request.run, "it ran out of time");
         }
     }
+}
+
+fn transcript(s: &mut AppState, messages: Vec<MessageEntry>) {
+    chat(s);
+    let chat = s.model.chat.as_mut().expect("demo chat");
+    chat.reader.history = Default::default();
+    let channel_id = chat
+        .reader
+        .selected
+        .as_ref()
+        .expect("demo channel")
+        .id
+        .clone();
+    let watch = chat.watching();
+    let sequence = messages.last().expect("demo messages").sequence;
+    s.handle(Event::Channel(
+        watch,
+        ChannelUpdate::Snapshot(HistoryPage {
+            messages,
+            next_before: None,
+            next_after: None,
+            cursor: ChannelCursor {
+                channel_id,
+                sequence,
+            },
+        }),
+    ));
+    s.handle(Event::Channel(watch, ChannelUpdate::Current));
 }
 
 /// Scenes registered with Rune's snapshot runner.
@@ -174,6 +202,12 @@ pub const SCENES: &[(&str, Setup)] = &[
         s.act(|model| model.open_pane("pane-shell"));
     }),
     ("chat", chat),
+    ("chat-editorial", |s| {
+        transcript(s, fixtures::editorial_messages())
+    }),
+    ("chat-recipients", |s| {
+        transcript(s, fixtures::recipient_messages())
+    }),
     ("chat-attachments", |s| {
         chat(s);
         s.chat(|chat, _| chat.toggle_attachments(2));

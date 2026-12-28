@@ -169,13 +169,28 @@ async fn watch_stopped<T>(stop: &mut watch::Receiver<bool>, updates: &mpsc::Send
 
 /// Wait for positive native attachment revocation or a lifetime transport error.
 pub(super) async fn native_detached(lifetime: &mut NativeStream) -> anyhow::Error {
-    match read_client_event(lifetime).await {
-        Ok(event) if event.event == "client_detached" => {
-            anyhow::anyhow!("native watch detached: {}", event.reason)
-                .context(AuthorityChanged("native attachment was revoked"))
+    native_lifetime(lifetime, |_| Ok(false)).await
+}
+
+/// Drain accepted events until the lifetime stream closes, is revoked or violates its contract.
+pub(super) async fn native_lifetime(
+    lifetime: &mut NativeStream,
+    mut handle: impl FnMut(&bkpr_protocol::ClientEvent) -> Result<bool>,
+) -> anyhow::Error {
+    loop {
+        let event = match read_client_event(lifetime).await {
+            Ok(event) => event,
+            Err(error) => return error,
+        };
+        if event.event == "client_detached" {
+            return anyhow::anyhow!("native watch detached: {}", event.reason)
+                .context(AuthorityChanged("native attachment was revoked"));
         }
-        Ok(_) => anyhow::anyhow!("unexpected native watch lifetime event"),
-        Err(error) => error,
+        match handle(&event) {
+            Ok(true) => {}
+            Ok(false) => return anyhow::anyhow!("unexpected native watch lifetime event"),
+            Err(error) => return error,
+        }
     }
 }
 

@@ -64,8 +64,10 @@ const FIRST_FILE_VERSION: i64 = 19;
 const STORE_NAME: &str = "channels.sqlite3";
 const MAX_PENDING: usize = 4096;
 const READ_POST: &str = "SELECT summary,body,
-    CASE WHEN ?3 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
-    FROM posts WHERE channel_id=?1 AND id=?2";
+    CASE WHEN ?3 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END,
+    h.kind
+    FROM posts LEFT JOIN post_author_harnesses h ON h.message_id=posts.id
+    WHERE channel_id=?1 AND id=?2";
 pub(super) const CURRENT_UNREAD_ATTENTION_COUNT_SQL: &str = "(SELECT count(*) FROM posts a WHERE a.channel_id=c.id AND a.attention=1 AND a.sequence>COALESCE(p.through,0))";
 static LIST_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -430,6 +432,14 @@ impl Store {
         if version < STORE_VERSION {
             tx.pragma_update(None, "user_version", STORE_VERSION)?;
         }
+        // Optional projection data: old daemons can ignore the table and still read and append
+        // base records. Don't bump user_version or modify the strict stored summary.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS post_author_harnesses (
+                message_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL
+             ) WITHOUT ROWID, STRICT;",
+        )?;
         if version != 0 {
             // Recovery cannot restore a live grant. Report remaining archives
             // through the same catalog journal as an in-process revocation.
@@ -1943,6 +1953,12 @@ impl Store {
                 reply_ack.as_ref().map(|ack| ack.acknowledged),
             ),
         )?;
+        if let Some(kind) = authority.author_harness {
+            tx.execute(
+                "INSERT INTO post_author_harnesses(message_id,kind) VALUES(?1,?2)",
+                params![message.id.as_ref(), serde_json::to_string(&kind)?],
+            )?;
+        }
         if !post.attachment_spans.is_empty() {
             tx.execute(
                 "INSERT INTO post_attachment_spans(message_id,spans) VALUES(?1,?2)",
@@ -2419,13 +2435,17 @@ impl Store {
     ) -> Result<ChannelResponse> {
         let sql = if after.is_some() {
             "SELECT summary,body,
-                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
-             FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
+                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END,
+                h.kind
+             FROM posts LEFT JOIN post_author_harnesses h ON h.message_id=posts.id
+             WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence LIMIT ?4"
         } else {
             "SELECT summary,body,
-                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END
-             FROM posts WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
+                CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END,
+                h.kind
+             FROM posts LEFT JOIN post_author_harnesses h ON h.message_id=posts.id
+             WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence DESC LIMIT ?4"
         };
         let (lower, upper) = history_bounds(channel, before, after);
@@ -2621,6 +2641,11 @@ impl Store {
             text: row.get(1)?,
             attachments,
             current_delegation,
+            author_harness: if row.get_ref(3)? == rusqlite::types::ValueRef::Null {
+                None
+            } else {
+                Some(json(row, 3)?)
+            },
             attachment_spans: if supports_attachment_spans {
                 read_attachment_spans(row)?
             } else {
