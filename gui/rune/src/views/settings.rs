@@ -20,7 +20,7 @@ use rune::{El, TextEdit, col, row, text};
 /// The Settings page.
 pub fn settings(s: &AppState, p: &Palette, insets: Insets) -> El {
     let mut children = vec![
-        page_header("Settings", true, None, p),
+        page_header("Settings", true, p),
         section_title("Appearance", p),
         appearance_panel(s, p),
     ];

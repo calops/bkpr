@@ -212,7 +212,7 @@ pub(super) fn catalog_page(
     action: Option<El>,
     p: &Palette,
 ) -> El {
-    let top = header.as_ref().map_or(theme::BACK_INSET, |h| h.list_top);
+    let top = header.as_ref().map_or(insets.gutter, |h| h.list_top);
     col()
         .w_full()
         .h_full()

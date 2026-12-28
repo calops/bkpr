@@ -50,16 +50,20 @@ fn connection_notice(s: &AppState) -> Vec<String> {
 
 /// Sessions home.
 pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
-    let settings = glass_button(
-        "settings",
-        &icons::SETTINGS,
-        None,
-        "Settings",
-        p,
-        |s: &mut AppState| s.act(|model| model.open_settings()),
-    )
-    .shrink_by(0.0);
-    let mut children = vec![page_header("Sessions", false, Some(settings), p)];
+    let mut children = vec![
+        row()
+            .w_full()
+            .center_y()
+            .child(page_header("Sessions", false, p).grow(1.0).min_w(0.0))
+            .child(glass_button(
+                "settings",
+                &icons::SETTINGS,
+                None,
+                "Settings",
+                p,
+                |s: &mut AppState| s.act(|model| model.open_settings()),
+            )),
+    ];
     if !s.model.hosts_loaded {
         children.push(catalog_status("Opening saved remotes…", p).key("loading"));
     }
