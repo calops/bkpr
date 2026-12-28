@@ -26,8 +26,8 @@ use crate::ui::{
 use bkpr_foreground_transport::ChannelEntry;
 use bkpr_mobile_core::chat_images::{Cancellation, Key as ImageKey};
 use rune::{
-    Color, El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, Runtime, ScrollPos,
-    ScrollSource, ScrollSpec, Transition, Tx, col, icon, row, text,
+    Color, El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, Runtime, ScrollGlide,
+    ScrollPos, ScrollSource, ScrollSpec, Transition, Tx, col, icon, row, text,
 };
 use std::cell::Cell;
 use std::time::Duration;
@@ -219,6 +219,95 @@ const JUMP_GAP: f32 = 8.0;
 /// What the circle covers of the chat above the composer.
 const JUMP_ROOM: f32 = JUMP + JUMP_GAP;
 
+/// The identity and last sequence of a transcript eligible for live motion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tail {
+    visit: Occurrence,
+    watch: u64,
+    sequence: u64,
+}
+
+impl Tail {
+    fn shown(s: &AppState) -> Option<Self> {
+        let chat = s.model.chat.as_ref()?;
+        (s.model.page == Page::Chat && chat.takes_arrivals()).then(|| Self {
+            visit: chat.occurrence,
+            watch: chat.watching(),
+            sequence: chat.reader.history.last(),
+        })
+    }
+
+    fn same_watch(self, other: Self) -> bool {
+        self.visit == other.visit && self.watch == other.watch
+    }
+}
+
+/// The range of posts added by live events in one frame.
+#[derive(Default)]
+pub(crate) struct Arrivals {
+    batch: Option<(u64, Tail, Tail)>,
+}
+
+impl Arrivals {
+    fn add(&mut self, frame: u64, before: Tail, after: Tail) {
+        let start = self
+            .batch
+            .filter(|(at, _, end)| *at == frame && *end == before)
+            .map_or(before, |(_, start, _)| start);
+        self.batch = Some((frame, start, after));
+    }
+
+    fn sequences(&self, chat: &Chat) -> Option<(u64, u64)> {
+        let (_, start, end) = self.batch?;
+        (chat.occurrence == end.visit && chat.watching() == end.watch)
+            .then_some((start.sequence, end.sequence))
+    }
+}
+
+/// Sample the tail only for live posts, not watch catch-up or reads for a notification.
+pub(crate) fn before_arrival(s: &AppState, event: &crate::model::Event) -> Option<Tail> {
+    use crate::model::Event;
+    use bkpr_foreground_transport::{ChannelUpdate, PostOutcome};
+
+    let tail = Tail::shown(s)?;
+    match event {
+        Event::Channel(watch, ChannelUpdate::Appended(_)) if *watch == tail.watch => Some(tail),
+        Event::Posted {
+            outcome: PostOutcome::Accepted(_),
+            ..
+        } => Some(tail),
+        _ => None,
+    }
+}
+
+/// Fade only the rows inserted by this event. A pinned viewport starts one glide; further
+/// appends change its bottom target without restarting it, and wheel/touch can take over.
+pub(crate) fn arrive(s: &mut AppState, before: Tail, tx: &mut Tx) {
+    let Some(after) = Tail::shown(s)
+        .filter(|after| before.same_watch(*after) && before.sequence < after.sequence)
+    else {
+        return;
+    };
+    let chat = s.model.chat.as_ref().expect("shown transcript");
+    if !chat.position.follows || chat.scroll.is_some() || s.gesture.reduced_motion.get() {
+        return;
+    }
+
+    s.chat_arrivals.add(tx.frame_id(), before, after);
+    tx.animated();
+    if chat.position.offset >= s.chat_end - 0.5 {
+        // Detach before layout. A finite target beyond the content tracks the changing
+        // bottom and re-pins there, without the pre-jump of scroll_to_bottom on large bursts.
+        tx.release_stick_bottom(TRANSCRIPT);
+        tx.scroll_to_glide(
+            TRANSCRIPT,
+            0.0,
+            f32::MAX,
+            ScrollGlide::new().pre_jump(false),
+        );
+    }
+}
+
 // ---- transcript -------------------------------------------------------------------------------
 
 /// The posts, laid out for a viewport that reaches under the system bars.
@@ -227,8 +316,15 @@ fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets, text_scale
     let bottom = insets.height - footer_top(s, insets);
     s.chat_band
         .set([HEADER, bottom.max(HEADER)].map(|y| insets.top + y));
+    let channel = chat
+        .reader
+        .selected
+        .as_ref()
+        .map_or("", |ch| ch.id.as_ref());
     let mut content = col()
-        .key("transcript-content")
+        .key(format!("transcript-content-{}-{channel}", chat.occurrence))
+        .mount_whole()
+        .transition(Transition::none())
         .w_full()
         .px(post::GUTTER)
         .pt(bars.top + HEADER + post::GUTTER)

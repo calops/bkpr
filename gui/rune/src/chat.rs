@@ -11,7 +11,7 @@ use bkpr_foreground_transport::{
     MessageEntry, PostOutcome, SessionInfo,
 };
 use bkpr_mobile_core::chat_draft::{Composer, Draft, Phase, Selection, Target, UploadCompletion};
-use bkpr_mobile_core::chat_history::{LiveChange, Post, PostAttachment};
+use bkpr_mobile_core::chat_history::{LiveBatch, LiveChange, Post, PostAttachment};
 use bkpr_mobile_core::chat_images::{
     Cancellation, ImageState, Key, LoadError, StartRequest, Store, source_limit_status,
 };
@@ -445,6 +445,11 @@ impl Chat {
     /// Whether the watch is caught up; actions on the channel need it.
     pub fn live(&self) -> bool {
         matches!(self.reader.watch, WatchState::Current)
+    }
+
+    /// A caught-up transcript can receive new tail posts, not a notification's history lookup.
+    pub(crate) fn takes_arrivals(&self) -> bool {
+        self.live() && self.reader.target.is_none() && self.reader.message_target.is_none()
     }
 
     /// Whether the selected channel accepts posts.
@@ -1083,8 +1088,12 @@ impl Chat {
         };
         let selected = self.target() == Some(sent.target());
         let phase = match outcome {
-            // The live watch alone adds new posts to the timeline.
-            PostOutcome::Accepted(_) => Phase::Accepted,
+            PostOutcome::Accepted(message) => {
+                if selected {
+                    self.append_receipt(*message);
+                }
+                Phase::Accepted
+            }
             PostOutcome::Rejected(error) => Phase::Rejected(error),
             PostOutcome::Unknown(_) => Phase::Unknown,
             PostOutcome::AuthorityChanged(error) => {
@@ -1102,6 +1111,28 @@ impl Chat {
             self.dismiss();
             self.restore_text(None);
             self.toast = Some("Message sent".into());
+        }
+    }
+
+    fn append_receipt(&mut self, message: MessageEntry) {
+        let history = &self.reader.history;
+        if !history.loaded
+            || history.newer
+            || message.sequence.checked_sub(1) != Some(history.last())
+            || !self.takes_arrivals()
+        {
+            // The watch owns backfill. Never bridge a gap or move a notification target
+            // just to show a confirmed send sooner.
+            return;
+        }
+        let follows = self.position.follows && !self.reader.history_lookup.pending();
+        let change = self.reader.history.apply_live(
+            vec![message],
+            LiveBatch::Delta { more: false },
+            follows,
+        );
+        if change == LiveChange::Replace {
+            self.window_changed(true);
         }
     }
 
@@ -1756,9 +1787,10 @@ impl Chat {
         };
         let need_members =
             matches!(self.members, Members::Unread) && page.messages.iter().any(needs_member_names);
+        let arrival = !snapshot && self.takes_arrivals();
         let change = self.reader.live_page(page, snapshot, self.position.follows);
         if change == LiveChange::Replace {
-            self.window_changed(false);
+            self.window_changed(arrival);
         }
         self.reader.clear_obsolete_history_failure();
         let mut commands = self.advance_target();

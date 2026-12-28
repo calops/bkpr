@@ -14,15 +14,15 @@ use crate::model::{
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
 use crate::ui::{COMPOSER_HEIGHT, bar_paper, washed};
-use crate::views::chat::JumpHold;
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
+use crate::views::chat::{Arrivals, JumpHold};
 use crate::views::pane::PaneLines;
 use crate::views::usage::UsageCard;
 use crate::widgets::{Room, Widgets};
 use crate::worker::{BarPaper, Device, PushService, Services, Sink, Worker, endpoint};
 use crate::{demo, fonts, motion, views};
-use bkpr_foreground_transport::ChannelUpdate;
+use bkpr_foreground_transport::{ChannelUpdate, PostOutcome};
 use bkpr_mobile_core::chat_widgets::Sight;
 use rune::{
     App, AppSpec, Cx, El, Key, KeyEvent, Runtime, ScrollPos, ScrollSource, TextEdit, Tx, col,
@@ -89,6 +89,8 @@ pub struct AppState {
     pub chat_overflows: bool,
     /// The jump circle as painted until the posts that change it are in place.
     pub jump_hold: JumpHold,
+    /// The live posts eligible for an entrance in the active transcript.
+    pub(crate) chat_arrivals: Arrivals,
     /// Horizontal scroll state of the tables in the active transcript.
     pub(crate) tables: Tables,
     /// The processes and pictures of the widgets the chat has running.
@@ -156,6 +158,7 @@ impl AppState {
             type_scale: Cell::new(1.0),
             chat_overflows: false,
             jump_hold: JumpHold::default(),
+            chat_arrivals: Arrivals::default(),
             tables: Tables::default(),
             widgets: Widgets::default(),
             viewer: ViewerPose::default(),
@@ -257,6 +260,10 @@ impl AppState {
                 _,
                 ChannelUpdate::Snapshot(_) | ChannelUpdate::Appended(_) | ChannelUpdate::Closed
             ) | Event::History(..)
+                | Event::Posted {
+                    outcome: PostOutcome::Accepted(_),
+                    ..
+                }
         );
         self.change(|model| model.apply(event));
         if history && let Some(chat) = &self.model.chat {
@@ -273,6 +280,14 @@ impl AppState {
     /// Apply a backend result as [`Self::handle`] does, animating only what it opens or closes.
     pub(crate) fn receive(&mut self, event: Event, tx: &mut Tx) {
         let (before, jump) = (self.presence(), views::chat::jump_offer(self));
+        let tail = views::chat::before_arrival(self, &event);
+        if matches!(
+            event,
+            Event::Channel(_, ChannelUpdate::Snapshot(_) | ChannelUpdate::Retrying)
+                | Event::History(..)
+        ) {
+            self.chat_arrivals = Arrivals::default();
+        }
         let older = match &event {
             Event::History(read, Ok(_)) => {
                 (self.model.chat.as_ref()).and_then(|chat| chat.oldest_before(*read))
@@ -281,6 +296,9 @@ impl AppState {
         };
         self.handle(event);
         self.stay(tx);
+        if let Some(tail) = tail {
+            views::chat::arrive(self, tail, tx);
+        }
         if let Some(first) = older
             && let Some(chat) = &self.model.chat
             && chat.scroll.is_none()

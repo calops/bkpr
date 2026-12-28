@@ -694,6 +694,43 @@ fn a_post_accepted_after_leaving_or_pausing_clears_its_draft() {
     }
 }
 
+#[test]
+fn an_accepted_post_clears_the_draft_without_bridging_a_history_gap() {
+    let mut reading = Reading::live(history(1..=1, None));
+    reading.write("one post");
+    let commands = reading.chat.send();
+    let [Command::Post { at, request, .. }] = commands.as_slice() else {
+        panic!("expected one post");
+    };
+    let accepted = history(3..=3, None).messages.remove(0);
+    reading
+        .chat
+        .posted(*request, PostOutcome::Accepted(Box::new(accepted)));
+    let draft = reading
+        .chat
+        .composer
+        .draft(Target::new(&at.session, &at.channel))
+        .expect("draft");
+    assert!(matches!(draft.phase, Phase::Accepted) && draft.text.is_empty());
+    assert_eq!(
+        reading
+            .chat
+            .rows()
+            .map(|row| row.sequence)
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    reading.update(ChannelUpdate::Appended(history(2..=3, None)));
+    assert_eq!(
+        reading
+            .chat
+            .rows()
+            .map(|row| row.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+}
+
 fn pick_text_file(reading: &mut Reading, request: i64) -> Vec<Command> {
     let file = FileHandle::from_bytes("notes.txt", b"notes".to_vec()).with_mime("text/plain");
     let file = Ok(Some(UploadSource::File(file)));

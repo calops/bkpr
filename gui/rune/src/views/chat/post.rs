@@ -7,6 +7,7 @@ use crate::chat::{Card, CardContent, Chat, Row, card_key, post_key};
 use crate::fonts::block_line;
 use crate::icons;
 use crate::markdown::{ChatBlock, Inline, Rich};
+use crate::motion;
 use crate::theme::{self, Palette};
 use crate::ui::{
     BLOCK_ROUNDING, action_surface, announced, body, card_reveal, mono, pill, sans, spinner,
@@ -78,6 +79,7 @@ pub(super) fn transcript<'a>(
 ) -> impl Iterator<Item = El> + 'a {
     let width = column_width(viewport_width) - 2.0 * POST_INSET;
     let mut previous: Option<&Row> = None;
+    let arriving = s.chat_arrivals.sequences(chat);
     chat.rows().flat_map(move |message| {
         let earlier = previous.replace(message);
         let date = message.timestamp.as_ref().map(|time| time.date_naive());
@@ -99,6 +101,8 @@ pub(super) fn transcript<'a>(
             row()
                 .key(format!("day-{}", message.sequence))
                 .no_scroll_anchor()
+                .mount_whole()
+                .transition(rune::Transition::none())
                 .w_full()
                 .pt(if earlier.is_some() { 14.0 } else { 0.0 })
                 .pb(7.0)
@@ -121,14 +125,20 @@ pub(super) fn transcript<'a>(
             follow_up: placement == Placement::FollowUp,
             text_scale,
         };
-        let version = context.version();
+        let enters = arriving
+            .is_some_and(|(first, end)| first < message.sequence && message.sequence <= end);
+        let version = (context.version(), enters);
+        let post = memo(post_key(message.sequence), version, || {
+            let post = context.view();
+            if enters {
+                motion::message(post)
+            } else {
+                post.mount_whole().transition(rune::Transition::none())
+            }
+        });
         day.into_iter()
             .chain(leading(message.sequence, placement, p))
-            .chain(std::iter::once(memo(
-                post_key(message.sequence),
-                version,
-                || context.view(),
-            )))
+            .chain(std::iter::once(post))
     })
 }
 
@@ -143,6 +153,8 @@ fn leading(sequence: u64, placement: Placement, p: &Palette) -> Option<El> {
         col()
             .key(format!("post-leading-{sequence}"))
             .no_scroll_anchor()
+            .mount_whole()
+            .transition(rune::Transition::none())
             .w_full()
             .px(POST_INSET)
             .pt(space)
@@ -283,7 +295,7 @@ impl Context<'_> {
     fn view(&self) -> El {
         let p = self.p;
         let post = col().w_full();
-        let mut content = col().key(CONTENT).w_full().px(POST_INSET);
+        let mut content = col().key(CONTENT).mount_whole().w_full().px(POST_INSET);
         if self.follow_up {
             let block = self.block(0, &self.row.body[0]);
             let time = timestamp(self.row, p, self.text_scale);
