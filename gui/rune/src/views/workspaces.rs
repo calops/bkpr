@@ -1,14 +1,13 @@
 //! The session's workspaces: workspace cards and pane rows.
 
-use super::{Insets, catalog_status, floating, offline_status, pinned_back, scene, usage};
+use super::{CatalogControl, CatalogStatus, Insets, catalog_header, catalog_page, usage};
 use crate::app::{AppState, ScrollPlace};
-use crate::back::BackLayer;
 use crate::icons;
 use crate::model::{Creation, Visit};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, announced, body, card_reveal, disabled_button, divider, glass_button, mono,
-    page_header, panel, pill, sans,
+    panel, pill, sans,
 };
 use bkpr_foreground_transport::{PaneEntry, WorkspaceEntry};
 use rune::{Color, El, Icon, Tx, col, icon, row, text};
@@ -22,15 +21,16 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
     let host = s
         .model
         .remote(&visit.remote)
-        .map(|remote| remote.host.host_name())
-        .unwrap_or_default();
-    let title = visit.catalog.as_ref().map_or_else(
-        || visit.session.name.clone(),
-        |catalog| catalog.session.name.clone(),
-    );
+        .map(|remote| remote.host.host_name());
+    let title = visit
+        .catalog
+        .as_ref()
+        .map_or(visit.session.name.as_str(), |catalog| {
+            catalog.session.name.as_str()
+        });
     let offline = s.model.remote_offline(&visit.remote);
     let ready = s.model.visit_ready();
-    let mut children = vec![page_header(&title, true, Some(host), p)];
+    let mut children = Vec::new();
     if visit.catalog.is_none() {
         let message = if offline {
             "Workspaces haven't been loaded for this session."
@@ -64,24 +64,29 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
             body(notice, 13.0, p.secondary).key("workspaces-notice"),
         ));
     }
-    let mut page = col()
-        .w_full()
-        .h_full()
-        .child(scene(
-            "workspaces",
-            ScrollPlace::Visit(visit.occurrence),
-            insets,
-            true,
-            true,
-            children,
-            p,
-        ))
-        .child(pinned_back(
-            "Back to sessions",
-            super::COLUMN,
-            p,
-            s.closes(BackLayer::Page),
-        ));
+    let (creation, diagnostic) = match &visit.creation {
+        Creation::Creating => (Some("Creating…"), None),
+        Creation::Failed(error) => (Some("Creation failed"), Some(error.as_str())),
+        Creation::Unknown(error) => (Some("Creation unconfirmed"), Some(error.as_str())),
+        Creation::Idle => (None, None),
+    };
+    if let Some(error) = diagnostic {
+        children.push(announced(body(error, 13.0, p.error).key("creation-error")));
+    }
+    let status = if offline {
+        Some(CatalogStatus::Offline("Offline"))
+    } else {
+        creation.map(CatalogStatus::Creation)
+    };
+    let header = catalog_header(
+        title,
+        CatalogControl::back(s, p),
+        host,
+        status,
+        s.type_scale.get(),
+        insets,
+        p,
+    );
     let create = visit.catalog.is_some().then(|| {
         let button = glass_button(
             "new-workspace",
@@ -100,27 +105,15 @@ pub fn workspaces(s: &AppState, p: &Palette, insets: Insets) -> El {
             disabled_button(button).opacity(0.6)
         }
     });
-    let status = match &visit.creation {
-        Creation::Creating => Some("Creating…"),
-        Creation::Failed(error) => Some(error.as_str()),
-        // The New workspace page shows the cause too.
-        Creation::Unknown(error) => error.lines().next(),
-        Creation::Idle => None,
-    };
-    let status = status.map(|message| catalog_status(message, p));
-    let status = if offline {
-        Some(
-            col()
-                .max_w_full()
-                .gap(6.0)
-                .children(status)
-                .child(offline_status("Offline", p)),
-        )
-    } else {
-        status
-    };
-    page = page.child(floating(create, status, insets));
-    page
+    catalog_page(
+        "workspaces",
+        ScrollPlace::Visit(visit.occurrence),
+        insets,
+        header,
+        children,
+        create,
+        p,
+    )
 }
 
 /// The accent of a project, always the same one: the hash of the common Git directory.

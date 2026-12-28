@@ -5,6 +5,7 @@ use super::{
     glass, keyed, offset, painted, scene, scroll_part_way, tap,
 };
 use crate::fixtures;
+use crate::model::{Conn, Creation};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 fn bounds<const N: usize>(stepper: &Stepper, keys: [&str; N]) -> [[f32; 4]; N] {
@@ -54,13 +55,8 @@ fn sessions_and_manage_keep_rows_while_reconnecting() {
         assert_eq!(bounds(&stepper, anchors), baseline);
         let shown = elements(&stepper);
         let badge = keyed(&shown, "offline-status");
-        let caption_path = format!("{}/", badge.path);
         assert_eq!(badge.label.as_deref(), Some("Offline"));
-        assert!(shown.iter().any(|item| {
-            item.path.starts_with(&caption_path)
-                && item.text.as_deref() == Some("Offline")
-                && !item.text_cut
-        }));
+        assert!(!badge.text_cut);
         assert_eq!(keyed(&shown, &row_key).disabled, name == "manage");
         capture(&mut stepper, &format!("{name}-offline"));
 
@@ -207,6 +203,134 @@ fn workspaces_keep_quota_and_expanded_rows_through_refresh_and_back() {
     assert_eq!(bounds(&stepper, anchors), baseline);
     assert!(!keyed(&elements(&stepper), pane).disabled);
     capture(&mut stepper, "workspaces-reconnected");
+}
+
+#[test]
+fn offline_status_stays_in_the_heading_above_scrolling_rows_and_away_from_actions() {
+    for (name, control, route) in [
+        ("home", "settings", Page::Home),
+        ("manage", "back", Page::Manage),
+        ("workspaces", "back", Page::Workspaces),
+    ] {
+        for (size, scale, format) in [(PHONE, 1.0, "portrait"), ((300.0, 620.0), 2.0, "narrow")] {
+            let mut stepper = scene(name, size, true, glass(true));
+            stepper.runtime_mut().set_system_text_scale(scale);
+            if route == Page::Workspaces {
+                stepper.update(|s: &mut AppState, _: &mut Tx| {
+                    let catalog = s.model.visits[0].catalog.as_mut().unwrap();
+                    let template = catalog.workspaces[1].clone();
+                    for project in [
+                        "Research",
+                        "Operations",
+                        "Releases",
+                        "Sandbox",
+                        "Notes",
+                        "Examples",
+                        "Tests",
+                        "Prototype",
+                    ] {
+                        let mut workspace = template.clone();
+                        workspace.workspace_id = format!("fixture-{project}");
+                        workspace.workspace_name = project.to_owned();
+                        catalog.workspaces.push(workspace);
+                    }
+                });
+            }
+            stepper.step_frames(5).expect("catalog and text scale");
+            let fixed = ["page-header", "title", control, name];
+            let connected = bounds(&stepper, fixed);
+            let host = (route == Page::Workspaces).then(|| bounds(&stepper, ["catalog-host"]));
+            stepper.update(|s: &mut AppState, _: &mut Tx| s.act(|m| m.set_foreground(false)));
+            stepper.step_frame().expect("offline layout");
+            assert_eq!(bounds(&stepper, fixed), connected);
+            let shown = elements(&stepper);
+            let status = keyed(&shown, "offline-status");
+            let [x, y, w, h] = status.rect;
+            let [left, top, width, height] = keyed(&shown, "page-header").rect;
+            let [_, title_top, _, title_height] = keyed(&shown, "title").rect;
+            assert_eq!(status.text.as_deref(), Some("Offline"));
+            assert!(!status.text_cut && status.visible[2] == w && status.visible[3] == h);
+            assert!(y >= title_top + title_height - 0.1);
+            assert!(x >= left && x + w <= left + width && y >= top && y + h <= top + height);
+            assert!(top + height <= keyed(&shown, name).rect[1]);
+            assert!(status.path.starts_with(&keyed(&shown, "page-header").path));
+            if let Some(host) = host {
+                let host_rect = keyed(&shown, "catalog-host").rect;
+                assert_eq!([host_rect], host);
+                let [host_left, _, host_width, _] = host_rect;
+                assert!(x >= host_left + host_width);
+            }
+            capture(&mut stepper, &format!("{name}-offline-{format}"));
+            if route == Page::Workspaces {
+                stepper.runtime_mut().wheel(180.0, 320.0, -180.0);
+                stepper.step_frames(60).expect("scroll under the heading");
+                assert!(offset(&stepper, name) > 40.0);
+                assert_eq!(bounds(&stepper, fixed), connected);
+                assert_eq!(bounds(&stepper, ["offline-status"]), [status.rect]);
+                capture(&mut stepper, &format!("{name}-offline-{format}-scrolled"));
+            }
+            tap(&mut stepper, "offline-status");
+            stepper.step_frame().expect("tap the status");
+            assert_eq!(stepper.state().model.page, route);
+        }
+    }
+}
+
+#[test]
+fn manage_distinguishes_one_offline_host_from_an_online_host() {
+    let mut stepper = scene("manage", PHONE, false, glass(false));
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        let mut offline = s.model.remotes[0].clone();
+        offline.host.id = "offline-demo".to_owned();
+        offline.conn = Conn::Off;
+        s.model.remotes.push(offline);
+    });
+    stepper.step_frame().expect("one remote with a cache");
+    let shown = elements(&stepper);
+    assert_eq!(
+        keyed(&shown, "offline-status").text.as_deref(),
+        Some("1 offline")
+    );
+    assert_eq!(
+        keyed(&shown, "status-demo").text.as_deref(),
+        Some("Connected")
+    );
+    assert_eq!(
+        keyed(&shown, "status-offline-demo").text.as_deref(),
+        Some("Offline")
+    );
+}
+
+#[test]
+fn creation_status_and_its_diagnostic_leave_the_action_row_clear() {
+    let mut stepper = scene("workspaces", PHONE, false, glass(false));
+    let fixed = ["page-header", "expand-workspace-rune", "new-workspace"];
+    let connected = bounds(&stepper, fixed);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.model.visits[0].creation = Creation::Creating;
+    });
+    stepper.step_frame().expect("pending creation");
+    assert_eq!(bounds(&stepper, fixed), connected);
+    let shown = elements(&stepper);
+    let status = keyed(&shown, "creation-status");
+    assert!(status.path.starts_with(&keyed(&shown, "page-header").path));
+    assert_eq!(status.text.as_deref(), Some("Creating…"));
+
+    let diagnostic = "The remote refused the shell. Check the workspace permissions.";
+    stepper.update(move |s: &mut AppState, _: &mut Tx| {
+        s.model.visits[0].creation = Creation::Failed(diagnostic.to_owned());
+    });
+    stepper.step_frame().expect("failed creation");
+    assert_eq!(bounds(&stepper, fixed), connected);
+    let shown = elements(&stepper);
+    assert_eq!(
+        keyed(&shown, "creation-status").text.as_deref(),
+        Some("Creation failed")
+    );
+    assert_eq!(
+        keyed(&shown, "creation-error").text.as_deref(),
+        Some(diagnostic)
+    );
 }
 
 #[test]

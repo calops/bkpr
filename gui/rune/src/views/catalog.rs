@@ -1,6 +1,9 @@
 //! Sessions home, Manage sessions, the SSH host profile editor and Settings.
 
-use super::{Bars, Insets, catalog_status, floating, offline_status, pinned_back, scene};
+use super::{
+    Bars, CatalogControl, CatalogStatus, Insets, catalog_header, catalog_page, catalog_status,
+    pinned_back,
+};
 use crate::app::{AppState, ScrollPlace};
 use crate::back::BackLayer;
 use crate::icons;
@@ -8,8 +11,8 @@ use crate::model::{Conn, FaultKind, Load, Page, ProfileFields, Remote, Summary};
 use crate::theme::{self, Palette};
 use crate::ui::{
     action_surface, advanced_disclosure, announced, body, caps, card_reveal, divider, focus_next,
-    form_field, form_heading, form_scroll, glass_button, host_label, mono, page_header, panel,
-    pill, sans, section_title, spinner, switch, toggle,
+    form_field, form_heading, form_scroll, glass_button, host_label, mono, panel, pill, sans,
+    section_title, spinner, switch, toggle,
 };
 use bkpr_foreground_transport::SessionEntry;
 use rune::{El, col, row, text};
@@ -47,20 +50,7 @@ fn connection_notice(s: &AppState) -> Vec<String> {
 
 /// Sessions home.
 pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
-    let mut children = vec![
-        row()
-            .w_full()
-            .center_y()
-            .child(page_header("Sessions", false, None, p).grow(1.0).min_w(0.0))
-            .child(glass_button(
-                "settings",
-                &icons::SETTINGS,
-                None,
-                "Settings",
-                p,
-                |s: &mut AppState| s.act(|model| model.open_settings()),
-            )),
-    ];
+    let mut children = Vec::new();
     if !s.model.hosts_loaded {
         children.push(catalog_status("Opening saved remotes…", p).key("loading"));
     }
@@ -88,30 +78,39 @@ pub fn home(s: &AppState, p: &Palette, insets: Insets) -> El {
     if !notices.is_empty() {
         children.push(catalog_status(notices, p));
     }
-    col()
-        .w_full()
-        .h_full()
-        .child(scene(
-            "home",
-            ScrollPlace::Page(Page::Home),
-            insets,
-            false,
-            true,
-            children,
+    let offline = remote_offline_caption(s);
+    let header = catalog_header(
+        "Sessions",
+        CatalogControl::Settings(glass_button(
+            "settings",
+            &icons::SETTINGS,
+            None,
+            "Settings",
             p,
-        ))
-        .child(floating(
-            Some(glass_button(
-                "manage-sessions",
-                &icons::SERVER,
-                Some("Manage sessions"),
-                "Manage sessions",
-                p,
-                |s: &mut AppState| s.act(|model| model.open_manage()),
-            )),
-            remote_status(s, p),
-            insets,
-        ))
+            |s: &mut AppState| s.act(|model| model.open_settings()),
+        )),
+        None,
+        offline.as_deref().map(CatalogStatus::Offline),
+        s.type_scale.get(),
+        insets,
+        p,
+    );
+    catalog_page(
+        "home",
+        ScrollPlace::Page(Page::Home),
+        insets,
+        header,
+        children,
+        Some(glass_button(
+            "manage-sessions",
+            &icons::SERVER,
+            Some("Manage sessions"),
+            "Manage sessions",
+            p,
+            |s: &mut AppState| s.act(|model| model.open_manage()),
+        )),
+        p,
+    )
 }
 
 fn session_card(remote: &Remote, session: &SessionEntry, p: &Palette) -> El {
@@ -237,14 +236,11 @@ fn caption_line(label: El, height: f32) -> El {
 /// Manage sessions.
 pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
     let model = &s.model;
-    let mut children = vec![
-        page_header("Manage sessions", true, None, p),
-        body(
-            "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running.",
-            14.0,
-            p.secondary,
-        ),
-    ];
+    let mut children = vec![body(
+        "Connect to saved remotes, then choose which sessions appear on Home. Detaching leaves them running.",
+        14.0,
+        p.secondary,
+    )];
     if model.hosts_loaded && model.remotes.is_empty() {
         children.push(
             body(
@@ -262,24 +258,16 @@ pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
         children.push(body(message.clone(), 14.0, p.secondary).key("manage-message"));
     }
     children.push(key_panel(s, p));
-    let mut page = col()
-        .w_full()
-        .h_full()
-        .child(scene(
-            "manage",
-            ScrollPlace::Page(Page::Manage),
-            insets,
-            true,
-            true,
-            children,
-            p,
-        ))
-        .child(pinned_back(
-            "Back to sessions",
-            super::COLUMN,
-            p,
-            s.closes(BackLayer::Page),
-        ));
+    let offline = remote_offline_caption(s);
+    let header = catalog_header(
+        "Manage sessions",
+        CatalogControl::back(s, p),
+        None,
+        offline.as_deref().map(CatalogStatus::Offline),
+        s.type_scale.get(),
+        insets,
+        p,
+    );
     let add = model.can_save.then(|| {
         glass_button(
             "add-remote",
@@ -293,23 +281,29 @@ pub fn manage(s: &AppState, p: &Palette, insets: Insets) -> El {
             },
         )
     });
-    page = page.child(floating(add, remote_status(s, p), insets));
-    page
+    catalog_page(
+        "manage",
+        ScrollPlace::Page(Page::Manage),
+        insets,
+        header,
+        children,
+        add,
+        p,
+    )
 }
 
-fn remote_status(s: &AppState, p: &Palette) -> Option<El> {
+fn remote_offline_caption(s: &AppState) -> Option<String> {
     let count = s
         .model
         .remotes
         .iter()
         .filter(|remote| s.model.remote_offline(remote.id()))
         .count();
-    let caption = match count {
-        0 => return None,
-        1 if s.model.remotes.len() == 1 => "Offline".to_owned(),
-        count => format!("{count} offline"),
-    };
-    Some(offline_status(caption, p))
+    match count {
+        0 => None,
+        1 if s.model.remotes.len() == 1 => Some("Offline".to_owned()),
+        count => Some(format!("{count} offline")),
+    }
 }
 
 /// Fill the profile form from `entry` and put the cursor in its first field.
