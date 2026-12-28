@@ -124,6 +124,35 @@ pub struct MessageAttachment {
     pub byte_len: u32,
     /// Whether Bkpr supports a bounded thumbnail for this attachment.
     pub previewable: bool,
+    /// The posted descriptor without its host path, to compare a later read with.
+    pub posted: AttachmentDescriptor,
+}
+
+impl From<AttachmentDescriptor> for MessageAttachment {
+    fn from(descriptor: AttachmentDescriptor) -> Self {
+        let posted = without_path(descriptor);
+        let (name, mime_type) = posted.file.as_ref().map_or_else(
+            || ("PNG image".to_owned(), "image/png".to_owned()),
+            |file| (file.display_name.clone(), file.mime_type.clone()),
+        );
+        Self {
+            id: posted.id.clone(),
+            name,
+            description: posted.alt_text.clone(),
+            mime_type,
+            byte_len: posted.byte_len,
+            previewable: posted.may_have_thumbnail(),
+            posted,
+        }
+    }
+}
+
+/// A path on the owning host is of no use here.
+fn without_path(mut descriptor: AttachmentDescriptor) -> AttachmentDescriptor {
+    if let Some(file) = &mut descriptor.file {
+        file.host_path.clear();
+    }
+    descriptor
 }
 
 /// One bounded history snapshot; obtaining it does not mark the channel read.
@@ -630,23 +659,7 @@ fn post_outcome(
                 posted_at_ms: Some(message.posted_at_ms),
                 ..MessagePresentation::default()
             },
-            attachments: attachments
-                .iter()
-                .map(|attachment| MessageAttachment {
-                    id: attachment.id.clone(),
-                    name: attachment
-                        .file
-                        .as_ref()
-                        .map_or_else(|| "PNG image".to_owned(), |file| file.display_name.clone()),
-                    description: attachment.alt_text.clone(),
-                    mime_type: attachment
-                        .file
-                        .as_ref()
-                        .map_or_else(|| "image/png".to_owned(), |file| file.mime_type.clone()),
-                    byte_len: attachment.byte_len,
-                    previewable: attachment.may_have_thumbnail(),
-                })
-                .collect(),
+            attachments: attachments.iter().cloned().map(Into::into).collect(),
         });
     }
     PostOutcome::Unknown("unconfirmed native post receipt".to_owned())
@@ -924,6 +937,9 @@ pub struct AttachmentBytes {
     pub name: String,
     /// Declared media type, not a safety guarantee.
     pub mime_type: String,
+    /// The descriptor the bytes were verified against, without its host path. The ID can lead
+    /// to another file than the one in a post, so compare it with the posted one.
+    pub found: AttachmentDescriptor,
 }
 
 /// Largest attachment file the native bulk transfer admits, inclusive.
@@ -994,8 +1010,11 @@ pub async fn download_attachment_with_progress(
         deadline,
         max_bytes,
         progress,
-        |mut destination, name, mime_type| {
+        |mut destination, found| {
             destination.rewind()?;
+            let MessageAttachment {
+                name, mime_type, ..
+            } = found;
             Ok(DownloadedAttachment {
                 file: destination,
                 name,
@@ -1031,11 +1050,12 @@ pub async fn read_attachment(
         deadline,
         max_bytes,
         |_, _| {},
-        |bytes, name, mime_type| {
+        |bytes, found| {
             Ok(AttachmentBytes {
                 bytes,
-                name,
-                mime_type,
+                name: found.name,
+                mime_type: found.mime_type,
+                found: found.posted,
             })
         },
     )
@@ -1054,7 +1074,7 @@ async fn receive_attachment<D, T>(
     deadline: Duration,
     max_bytes: u64,
     progress: impl FnMut(u64, u64) + Send + 'static,
-    finish: impl FnOnce(D, String, String) -> Result<T> + Send + 'static,
+    finish: impl FnOnce(D, MessageAttachment) -> Result<T> + Send + 'static,
 ) -> Result<T>
 where
     D: std::io::Write + Send + 'static,
@@ -1085,11 +1105,12 @@ where
                 attachment.id == attachment_id,
                 "unexpected download identity"
             );
-            let file = attachment.file.context("download omitted file metadata")?;
+            let file = (attachment.file.as_ref()).context("download omitted file metadata")?;
             ensure!(
                 file.session_id == session.session_id,
                 "attachment belongs to a different session"
             );
+            let sha256 = file.sha256.clone();
             let total = u64::from(attachment.byte_len);
             ensure!(total <= max_bytes, "attachment exceeds the download limit");
             let mut bridge = SyncIoBridge::new(stream);
@@ -1101,8 +1122,8 @@ where
                     bkpr_protocol::bulk::receive(&mut bridge, &mut output, total)?
                 };
                 ensure!(bridge.read(&mut [0])? == 0, "bytes after attachment FIN");
-                verify_attachment_digest(&file.sha256, &digest)?;
-                finish(destination, file.display_name, file.mime_type)
+                verify_attachment_digest(&sha256, &digest)?;
+                finish(destination, attachment.into())
             })
             .await?
         }),
@@ -1645,25 +1666,7 @@ fn project_history(
                     backend: entry.message.author.kind
                         == bkpr_protocol::channels::ParticipantKind::System,
                 },
-                attachments: entry
-                    .attachments
-                    .into_iter()
-                    .map(|attachment| {
-                        let previewable = attachment.may_have_thumbnail();
-                        let (name, mime_type) = attachment.file.map_or_else(
-                            || ("PNG image".to_owned(), "image/png".to_owned()),
-                            |file| (file.display_name, file.mime_type),
-                        );
-                        MessageAttachment {
-                            id: attachment.id,
-                            byte_len: attachment.byte_len,
-                            description: attachment.alt_text,
-                            previewable,
-                            name,
-                            mime_type,
-                        }
-                    })
-                    .collect(),
+                attachments: entry.attachments.into_iter().map(Into::into).collect(),
             })
             .collect(),
         next_before,
@@ -2552,6 +2555,20 @@ mod tests {
                 download_only: false,
             }),
         }
+    }
+
+    #[test]
+    fn an_attachment_keeps_its_posted_identity_but_no_host_path() {
+        let posted = descriptor("card.psychoscript");
+        let shown = MessageAttachment::from(posted.clone());
+        assert_eq!(shown.name, "card.psychoscript");
+        assert_eq!(shown.mime_type, "text/plain");
+        let (kept, file) = (shown.posted.file.unwrap(), posted.file.unwrap());
+        assert_eq!(kept.host_path, std::path::Path::new(""));
+        assert_eq!(
+            (kept.session_id, kept.sha256, kept.download_only),
+            (file.session_id, file.sha256, file.download_only)
+        );
     }
 
     #[test]

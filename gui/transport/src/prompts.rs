@@ -1,6 +1,6 @@
 use super::{
-    AuthorityChanged, Config, ConsentAccess, HostPin, MAX_METADATA, NativeClient, SessionEntry,
-    SessionFence, UserIdentity, native_payload,
+    AuthorityChanged, Config, ConsentAccess, HostPin, MAX_ACK, MAX_METADATA, NativeClient,
+    NativeStream, SessionEntry, SessionFence, UserIdentity, native_payload,
     observer::{read_client_event, watch_registered_with_events},
     prepare,
 };
@@ -78,7 +78,10 @@ impl RoleDecision {
 
 /// Watch role approvals for one existing session while the foreground user can answer them.
 /// No pane is attached and no input, sizing or clipboard grant is acquired.
+/// `widgets` says whether the app can run chat widgets now, which the session's agents hear while
+/// this watch lasts. It is only a hint and may change at any time.
 /// Dropping the future closes its registered attachment; decisions are never replayed.
+#[allow(clippy::too_many_arguments)]
 pub async fn watch_role_approvals(
     config: &Config,
     pin: &HostPin,
@@ -86,7 +89,8 @@ pub async fn watch_role_approvals(
     session: &SessionEntry,
     stop: watch::Receiver<bool>,
     updates: mpsc::Sender<Vec<RoleApproval>>,
-    mut decisions: mpsc::Receiver<RoleDecision>,
+    decisions: mpsc::Receiver<RoleDecision>,
+    widgets: watch::Receiver<bool>,
 ) -> Result<()> {
     ensure!(session.running, "selected role session is not running");
     let daemon_id = session
@@ -103,33 +107,78 @@ pub async fn watch_role_approvals(
             session_instance_id: None,
         }),
     )?;
-    watch_registered_with_events(config, identity, prepared, stop, &updates, async |client, lifetime| {
-        ensure!(matches!(request(client, RoleRequest::Activity { eligible: true }, || Ok(())).await?, RoleResponse::Activity {}), "missing role activity receipt");
-        publish(client, &updates).await?;
+    watch_registered_with_events(
+        config,
+        identity,
+        prepared,
+        stop,
+        &updates,
+        async |client, lifetime| observe(client, lifetime, &updates, decisions, widgets).await,
+    )
+    .await
+}
+
+async fn observe(
+    client: &mut NativeClient<'_>,
+    lifetime: &mut NativeStream,
+    updates: &mpsc::Sender<Vec<RoleApproval>>,
+    mut decisions: mpsc::Receiver<RoleDecision>,
+    mut widgets: watch::Receiver<bool>,
+) -> Result<()> {
+    let activity = RoleRequest::Activity { eligible: true };
+    ensure!(
+        matches!(
+            request(client, activity, || Ok(())).await?,
+            RoleResponse::Activity {}
+        ),
+        "missing role activity receipt"
+    );
+    publish(client, updates).await?;
+    // Activation said no.
+    if *widgets.borrow_and_update() {
+        report_widgets(client, true).await?;
+    }
+    loop {
+        let mut event = std::pin::pin!(read_client_event(lifetime));
         loop {
-            let mut event = std::pin::pin!(read_client_event(lifetime));
-            loop {
-                tokio::select! {
-                    biased;
-                    decision = decisions.recv() => {
-                        let Some(decision) = decision else { return Ok(()) };
-                        decision.dispatch(client).await?;
-                        publish(client, &updates).await?;
+            tokio::select! {
+                biased;
+                decision = decisions.recv() => {
+                    let Some(decision) = decision else { return Ok(()) };
+                    decision.dispatch(client).await?;
+                    publish(client, updates).await?;
+                }
+                event = &mut event => {
+                    let event = event?;
+                    if event.event == "client_detached" {
+                        return Err(AuthorityChanged("role approval attachment retired").into());
                     }
-                    event = &mut event => {
-                        let event = event?;
-                        if event.event == "client_detached" {
-                            return Err(AuthorityChanged("role approval attachment retired").into());
-                        }
-                        if event.role_event()?.is_some() {
-                            publish(client, &updates).await?;
-                        }
-                        break;
+                    if event.role_event()?.is_some() {
+                        publish(client, updates).await?;
                     }
+                    break;
+                }
+                Ok(()) = widgets.changed() => {
+                    let widgets = *widgets.borrow_and_update();
+                    report_widgets(client, widgets).await?;
                 }
             }
         }
-    }).await
+    }
+}
+
+/// Activating an active attachment again changes only what it says about widgets.
+async fn report_widgets(client: &mut NativeClient<'_>, widgets: bool) -> Result<()> {
+    let operation = Operation::ClientActivate {
+        detach_others: false,
+        agent_socket: None,
+        widgets,
+    };
+    timeout(IO_TIMEOUT, client.request(&operation, MAX_ACK))
+        .await
+        .context("widget report deadline expired")?
+        .context("reporting widget support")?;
+    Ok(())
 }
 
 async fn request(

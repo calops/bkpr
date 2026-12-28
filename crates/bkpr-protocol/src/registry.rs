@@ -66,9 +66,9 @@ pub enum Operation {
         /// Launch-local SSH agent offer. Omit it to leave other sources eligible.
         #[serde(with = "crate::path_wire::optional")]
         agent_socket: Option<PathBuf>,
-        /// Whether this frontend can show chat widgets now: confirmed Kitty graphics, a kernel
-        /// sandbox and an installed host program. Only a hint for agents. It permits nothing
-        /// and ends with the attachment.
+        /// Whether this frontend can show chat widgets now: it can draw them, and has a sandboxed
+        /// host to run them in. Only a hint for agents. It permits nothing and ends with the
+        /// attachment.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         widgets: bool,
     },

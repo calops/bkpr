@@ -11,6 +11,7 @@ anyhow = { version = "1", optional = true }
 bkpr-file-icons = { path = "../../crates/bkpr-file-icons", optional = true }
 bkpr-foreground-transport = { path = "../transport", optional = true }
 bkpr-protocol = { path = "../../crates/bkpr-protocol" }
+bkpr-widget-client = { path = "../../crates/bkpr-widget-client", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 serde = { version = "1", features = ["derive"], optional = true }
@@ -25,6 +26,7 @@ history = [
     "dep:anyhow",
     "dep:bkpr-file-icons",
     "dep:bkpr-foreground-transport",
+    "dep:bkpr-widget-client",
     "dep:chrono",
     "dep:tokio",
 ]

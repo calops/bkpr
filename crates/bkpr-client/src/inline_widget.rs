@@ -1164,6 +1164,97 @@ mod tests {
         }
     }
 
+    /// Draws and presses the widget that every client is compared with.
+    #[test]
+    #[ignore = "needs BKPR_WIDGET_HOST and BKPR_MATCHED_FRAMES"]
+    fn matched_frames() {
+        use bkpr_widget_client::matched;
+
+        const CELL: (u32, u32) = (9, 18);
+        const CARD: Size = Size {
+            cols: (matched::SIZE.0 / CELL.0) as u16,
+            rows: MAX_ROWS,
+            cell_width: CELL.0,
+            cell_height: CELL.1,
+        };
+        const SCREEN: Rect = Rect {
+            x: 0,
+            y: 0,
+            width: CARD.cols,
+            height: CARD.rows,
+        };
+
+        /// The pixels the terminal shows for the card.
+        fn shown(widgets: &InlineWidgets) -> Option<Vec<u8>> {
+            let item = &widgets.items[0];
+            let fit = item.displayed?.target.1;
+            assert_eq!((fit.source(), fit.viewport()), (matched::SIZE, CARD));
+            let width = matched::SIZE.0 as usize;
+            let mut pixels = vec![0; width * matched::SIZE.1 as usize * 4];
+            for tile in &item.frame.placements {
+                let mut images = item.frame.images.iter();
+                let image = images
+                    .find(|image| (image.id, image.generation) == (tile.image_id, tile.generation))
+                    .unwrap();
+                assert_eq!(image.format, PixelFormat::Rgba);
+                let extent = (tile.width, tile.height);
+                assert_eq!(extent, (tile.source_width, tile.source_height));
+                let left = tile.col as usize * CELL.0 as usize + tile.offset_x as usize;
+                let top = tile.row as usize * CELL.1 as usize + tile.offset_y as usize;
+                let row = tile.width as usize * 4;
+                for y in 0..tile.height as usize {
+                    let from = (tile.source_y as usize + y) * image.width as usize;
+                    let from = (from + tile.source_x as usize) * 4;
+                    let to = ((top + y) * width + left) * 4;
+                    pixels[to..to + row].copy_from_slice(&image.pixels[from..from + row]);
+                }
+            }
+            Some(pixels)
+        }
+
+        /// Paint like the chat until the terminal shows exactly these buttons lit.
+        fn until(widgets: &mut InlineWidgets, lit: &[usize]) -> Vec<u8> {
+            let deadline = Instant::now() + matched::PATIENCE;
+            loop {
+                widgets.poll_with_fence(&mut Vec::new(), false);
+                assert_eq!(widgets.items[0].failure, None);
+                widgets.begin();
+                widgets.place(KEY, (0, 0), (CARD.cols, CARD.rows), SCREEN, CARD);
+                widgets.commit();
+                submit_card(widgets);
+                let pixels = shown(widgets);
+                let now = pixels
+                    .as_ref()
+                    .and_then(|pixels| matched::lit(pixels, matched::SIZE, matched::SIZE.0 as f32));
+                if now.as_deref() == Some(lit) {
+                    return pixels.unwrap();
+                }
+                assert!(Instant::now() < deadline, "{now:?} instead of {lit:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let programs = matched::programs();
+        let prepare = move |_: &CancellationToken| programs.script(|| Ok(matched::SCRIPT.into()));
+        let mut widgets = with_worker(Worker::start(&LIMITS, Tiler::default(), prepare).unwrap());
+        widgets.theme.1 = Some(matched::colors());
+        let start = until(&mut widgets, &[]);
+        matched::save("terminal", "start", matched::SIZE, &start);
+        let cell = CELL.0 as f32;
+        let mut last = Vec::new();
+        for (presses, lit) in matched::presses([cell, CELL.1 as f32], matched::SIZE.0 as f32) {
+            for [x, y] in presses {
+                let at = (KEY, ((x / cell) as u16, (y / CELL.1 as f32) as u16));
+                widgets.pointer(Some(at));
+                widgets.press(at);
+                widgets.release(Some(at));
+                widgets.pointer(None);
+            }
+            last = until(&mut widgets, &lit);
+        }
+        matched::save("terminal", "pressed", matched::SIZE, &last);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn nothing_is_downloaded_for_a_host_that_stopped_being_usable() {

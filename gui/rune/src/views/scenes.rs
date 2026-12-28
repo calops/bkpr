@@ -3,10 +3,15 @@
 use crate::app::AppState;
 use crate::demo;
 use crate::fixtures;
-use crate::model::{Downloads, HostKey, Modal, Occurrence};
+use crate::model::{Downloads, Event, HostKey, Modal, Occurrence};
 use crate::notifications::Distributor;
+use bkpr_foreground_transport::{ChannelUpdate, HistoryPage};
+use bkpr_mobile_core::chat_widgets::Key;
 use bkpr_mobile_core::push::{PushDestinationRow, PushHostRow, PushView};
+use bkpr_protocol::channels::{ChannelCursor, MessageId};
+use bkpr_widget_client::{Programs, Support, WIDGET_MIME};
 use rune::TextEdit;
+use std::sync::Arc;
 
 type Setup = fn(&mut AppState);
 
@@ -27,6 +32,57 @@ fn session(s: &mut AppState) {
 fn chat(s: &mut AppState) {
     session(s);
     s.act(|model| model.open_chat("workspace-rune"));
+}
+
+/// One post whose widgets can run, take a long label, start, or have failed. None has a process.
+fn widgets(s: &mut AppState) {
+    chat(s);
+    let support = Support::Ready(Arc::new(Programs::new("/host".into(), None, None)));
+    s.model.widget_support = support.clone();
+    let labels = [
+        "Pick a plan",
+        "Weekly inverter availability by block, with outages and curtailment",
+        "Starting",
+        "Failed",
+    ];
+    let mut post = fixtures::messages().remove(0);
+    post.sequence = 4;
+    post.presentation.id = Some(MessageId("message-4".into()));
+    post.text = labels
+        .map(|label| format!("![{label}](attachment:card)"))
+        .join("\n\n");
+    let file = fixtures::attachment("card", "card.psychoscript", WIDGET_MIME, 9);
+    post.attachments = vec![file.clone()];
+    let Some(chat) = &s.model.chat else {
+        return;
+    };
+    let Some(channel) = &chat.reader.selected else {
+        return;
+    };
+    let page = HistoryPage {
+        cursor: ChannelCursor {
+            channel_id: channel.id.clone(),
+            sequence: post.sequence,
+        },
+        messages: vec![post],
+        next_before: None,
+        next_after: None,
+    };
+    let watch = chat.watching();
+    s.handle(Event::Channel(watch, ChannelUpdate::Appended(page)));
+    let Some(chat) = &mut s.model.chat else {
+        return;
+    };
+    for (slot, fails) in [(2, false), (3, true)] {
+        let key = Key {
+            post: "message-4".into(),
+            slot,
+        };
+        let request = chat.widgets.start(key, &file.posted, &support);
+        if let Some(request) = request.filter(|_| fails) {
+            chat.widgets.failed(request.run, "it ran out of time");
+        }
+    }
 }
 
 /// Scenes registered with Rune's snapshot runner.
@@ -127,6 +183,7 @@ pub const SCENES: &[(&str, Setup)] = &[
         chat(s);
         s.channels_open = true;
     }),
+    ("chat-widgets", widgets),
     ("settings-solid", |s| {
         s.model.appearance.glass = false;
         s.act(|model| model.open_settings());
@@ -155,6 +212,7 @@ mod tests {
             ("workspaces", Page::Workspaces),
             ("pane", Page::Pane),
             ("chat", Page::Chat),
+            ("chat-widgets", Page::Chat),
         ];
         for (name, page) in expected {
             let (_, setup) = SCENES

@@ -1075,7 +1075,8 @@ Chat widgets are on by default in the Linux TUI. **Run** requires confirmed Kitt
 graphics, a trusted widget host and kernel sandbox support on the viewing machine,
 even when the session is remote. Start the client with `BKPR_WIDGETS=0 bkpr` to
 turn widgets off or `BKPR_WIDGETS=1 bkpr` to enable them explicitly. Other values
-(including an empty value) disable widgets. macOS and other unsupported platforms
+(including an empty value) disable widgets. The Rune app's Linux development build
+follows the same rules. Android, macOS and other unsupported platforms
 keep the file and description without **Run**, even with `BKPR_WIDGETS=1`.
 Opening Chat doesn't fetch or run the script.
 
