@@ -117,7 +117,7 @@ log-level: ERROR
     return {"version": "v2.38.3", "archive_sha256": digest(args.server), "https_health": health}
 
 
-def boot_device(args, root, owned, log, *, api="35", hardware_keyboard=True, machine=None):
+def boot_device(args, root, owned, log, *, api="35", hardware_keyboard=True, machine=None, gpu="swiftshader"):
     """Boot the owned emulator. `machine` is a new socket path on which to control its virtual hardware."""
     avd_root = root / "avd"
     avd = avd_root / f"{AVD}.avd"
@@ -148,7 +148,7 @@ PlayStore.enabled=false
             return listen(ADB_PORT)
         wait_for(ready, "owned loopback ADB readiness")
         emulator = owned.start("emulator", [args.sdk / "emulator/emulator", "-avd", AVD, "-port", "5556",
-                                             "-accel", "on", "-gpu", "swiftshader", "-no-window", "-noaudio",
+                                             "-accel", "on", "-gpu", gpu, "-no-window", "-noaudio",
                                              "-no-boot-anim", "-no-snapshot", "-cores", "2", "-memory", "2048",
                                              *(["-qemu", "-qmp", f"unix:{machine},server,nowait"] if machine else [])])
     finally:

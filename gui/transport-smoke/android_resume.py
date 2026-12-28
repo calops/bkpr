@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import os
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import subprocess
@@ -35,6 +36,7 @@ CHAT = f"Open chat for {WORKSPACE}"
 ASKED = "SSH password"
 CATCHES_UP, EARLY_TAP, LATE_FAILURE, ASKED_AGAIN = "catches up", "early tap", "late failure", "asked again"
 READ_LIMIT = 30  # seconds until the app gives up on one workspace read
+GPU_DEVICES = {"lavapipe": "llvmpipe", "swiftshader": "SwiftShader Device"}
 
 
 def listed(lab, workspace):
@@ -189,6 +191,17 @@ def asked_again(lab, out, keys, proof):
     require(accepted(out) > logins and keys.passwords(out) == left, "The return did not sign in with the device key")
 
 
+def verify_gpu(requested, log, receipt):
+    """Record the emulator's selected renderer and reject a silent fallback."""
+    output = log.read_text(errors="replace")
+    modes = re.search(r"vulkan_mode_selected:(\S+) gles_mode_selected:(\S+)", output)
+    device = re.search(r"Selecting Vulkan device: ([^\r\n]+)", output)
+    receipt["gpu"] = {"requested": requested, "vulkan": modes[1] if modes else None,
+                      "gles": modes[2] if modes else None, "device": device[1] if device else None}
+    require(modes and modes[1] == requested and device and device[1].startswith(GPU_DEVICES[requested]),
+            f"Emulator did not confirm {requested}: {receipt['gpu']}")
+
+
 def exercise(args, root, owned, proof):
     host_root = root / "h"
     ca = host_root / "ca.pem"
@@ -196,9 +209,10 @@ def exercise(args, root, owned, proof):
                    "-subj", "/CN=Bkpr private resume fixture", "-keyout", host_root / "ca.key", "-out", ca])
     host = Host(args.pair, owned, host_root, ca, proof)
     keys = DeviceKey(host, PASSWORD)
-    lab = boot_device(args, root, owned, args.out, hardware_keyboard=False)
+    lab = boot_device(args, root, owned, args.out, hardware_keyboard=False, gpu=args.gpu)
     proof["emulator"], proof["stages"], failures = lab.receipt, {}, []
     try:
+        verify_gpu(args.gpu, args.out / "emulator.log", lab.receipt)
         if args.small_screen:
             set_screen(lab, SMALL_SCREEN)
         proof["display"] = display(lab)
@@ -233,6 +247,8 @@ def exercise(args, root, owned, proof):
 
 def main():
     options = argparse.ArgumentParser(add_help=False)
+    options.add_argument("--gpu", choices=GPU_DEVICES, default="lavapipe",
+                         help="emulator renderer (default: lavapipe; use swiftshader to reproduce its presentation issue)")
     options.add_argument("--small-screen", action="store_true",
                          help="run all checks at 720 × 1440 and 280 dpi instead of the usual emulator resolution")
     run(exercise, __doc__, options,
