@@ -49,6 +49,7 @@ fn fixture_root() -> Result<std::path::PathBuf> {
     clippy::zombie_processes,
     reason = "The native fixture deliberately leaves a live child for the production utility owner."
 )]
+#[expect(unsafe_code, reason = "it closes its own stdin")]
 fn native_utility_fixture() -> Result<()> {
     let root = fixture_root()?;
     let mut descendant = fixture("native_descendant_fixture", &root)?;

@@ -20,6 +20,7 @@ extern "C" fn register() {
 
 // SAFETY: ELF `.init_array` holds C-ABI function pointers called when the test binary loads. Rune
 // registers the same tables from there in its own binaries.
+#[expect(unsafe_code, reason = "runs before the test harness")]
 #[used]
 #[unsafe(link_section = ".init_array")]
 static REGISTER: extern "C" fn() = register;

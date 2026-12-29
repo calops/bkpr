@@ -86,6 +86,10 @@ impl Painter {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "sets up the process before it does anything else"
+)]
 fn main() -> std::io::Result<()> {
     let cache = std::env::args_os().nth(1).map(PathBuf::from);
     let fill = std::env::args_os()

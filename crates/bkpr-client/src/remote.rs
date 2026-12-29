@@ -1431,6 +1431,7 @@ fn socket_bounds(socket: &impl std::os::fd::AsFd) -> Result<()> {
 /// nonblocking pipe descriptors so parent EOF/deadline can always terminate it.
 struct Pipe(tokio::io::unix::AsyncFd<std::fs::File>);
 impl Pipe {
+    #[expect(unsafe_code, reason = "the pipe vouches for its own file")]
     fn new(file: std::fs::File) -> Result<Self> {
         bkpr_unix::set_nonblocking(&file).context("setting helper pipe nonblocking")?;
         // SAFETY: File owns this descriptor. Pipe never exposes, replaces or

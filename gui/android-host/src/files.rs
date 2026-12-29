@@ -400,8 +400,10 @@ fn cancel_picker(bridge: &Bridge, owner: jlong, request: jlong) {
     }
 }
 
+#[expect(unsafe_code, reason = "the Java class must declare these methods")]
 fn register(env: &mut Env<'_>, bridge: &JObject<'_>) -> jni::errors::Result<()> {
     let class = env.get_object_class(bridge)?;
+    #[expect(deprecated, reason = "`native_method!` uses `fetch_update`")]
     const METHODS: &[NativeMethod] = &[
         native_method! {
             fn download_folder_changed(owner: jlong, label: JString) -> void,

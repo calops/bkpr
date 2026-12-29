@@ -42,12 +42,14 @@ impl Push {
         let (class, context) = bridge
             .with(|env, object| -> jni::errors::Result<_> {
                 let (class, context) = Bridge::class(env, object, "dev.bkpr.android.PushBridge")?;
+                #[expect(deprecated, reason = "`native_method!` uses `fetch_update`")]
                 const METHODS: &[NativeMethod] = &[native_method! {
                     static fn dispatch_change() -> void,
                     error_policy = LogErrorAndDefault,
                 }];
                 // SAFETY: `native_method!` checks the function against its signature, and it
                 // takes a class, as PushBridge.dispatchChange is static.
+                #[expect(unsafe_code, reason = "the Java class must declare this method")]
                 unsafe { env.register_native_methods(&class, METHODS) }?;
                 env.call_static_method(&class, jni_str!("enableChanges"), jni_sig!("()V"), &[])?
                     .v()?;

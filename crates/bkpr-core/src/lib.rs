@@ -1782,6 +1782,7 @@ fn run_pane(
         .as_raw_fd()
         .context("pane runtime requires a native PTY descriptor")?;
     // SAFETY: `master` owns the descriptor and stays open for this call.
+    #[expect(unsafe_code, reason = "the PTY only lends its descriptor as a number")]
     let reader_ready = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
     // The duplicate shares its open file with the reader and the writer.
     bkpr_unix::set_nonblocking(&reader_ready)?;

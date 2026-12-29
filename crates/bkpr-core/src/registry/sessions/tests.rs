@@ -1373,6 +1373,7 @@ fn copied_client_token_from_another_process_is_not_authority() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "subprocess-only client owner exit fixture"]
+#[expect(unsafe_code, reason = "a forked child may only make raw calls")]
 fn inherited_lifetime_fixture() {
     assert_eq!(std::env::var("BKPR_CLIENT_FIXTURE").unwrap(), "owner");
     let socket = PathBuf::from(std::env::var_os("BKPR_CLIENT_FIXTURE_SOCKET").unwrap());

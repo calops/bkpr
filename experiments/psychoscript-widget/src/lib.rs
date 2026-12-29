@@ -9,9 +9,14 @@ use std::{
 };
 
 #[cfg(target_os = "android")]
+#[expect(
+    unsafe_code,
+    reason = "JNI entry points of a process that owns what it is given"
+)]
 mod android;
 mod chart;
 mod draw;
+#[expect(unsafe_code, reason = "closes descriptors that it does not own")]
 pub mod sandbox;
 pub mod scene;
 pub mod serve;

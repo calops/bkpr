@@ -52,6 +52,7 @@ fn spawn(home: PathBuf, argv: Vec<String>) -> StopPane {
 // The parent regression invokes it explicitly; the default test pass does not fork here.
 #[test]
 #[ignore = "subprocess fixture exercised by quick_root_exit_reaps_stopped_other_pgrp_without_touching_parallel_pane"]
+#[expect(unsafe_code, reason = "a forked child may only make raw calls")]
 fn quick_exit_fork_fixture() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -224,6 +225,7 @@ fn quick_root_exit_reaps_stopped_other_pgrp_without_touching_parallel_pane() {
 
 #[test]
 #[ignore = "subprocess fixture exercised by living_pane_reaps_adopted_zombies_without_stealing_wait_owners"]
+#[expect(unsafe_code, reason = "a forked child may only make raw calls")]
 fn orphan_burst_fixture() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);

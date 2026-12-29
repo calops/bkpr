@@ -9,6 +9,13 @@ description = "Draws one PsychoScript widget for the Bkpr TUI in a sandbox."
 # Needs rustc 1.99.1 and Rune's lockfile, so it stays outside the Bkpr workspace.
 [workspace]
 
+# As in the root workspace.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [dependencies]
 bytemuck = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "5de132dcdcbfde5220b676dc88312c1f6c92bc75", default-features = false, features = ["cpu-boot", "css-grid", "embedded-fonts", "layer-effects", "uber-shaders", "virtual-list"] }

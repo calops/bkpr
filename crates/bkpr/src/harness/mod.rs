@@ -12,6 +12,7 @@ pub(crate) mod install;
 mod omp;
 mod opencode;
 mod pi;
+#[expect(unsafe_code, reason = "signal handlers have no safe form")]
 mod signals;
 mod status;
 

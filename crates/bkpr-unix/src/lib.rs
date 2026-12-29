@@ -1,16 +1,15 @@
 //! Typed Unix process, peer and descriptor contracts shared by Bkpr's programs.
-#![deny(unsafe_code)]
 
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "`pre_exec` has no safe form")]
 mod child;
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "no maintained crate wraps these queries")]
 mod darwin;
 mod flags;
 mod peer;
 mod poll;
 mod process_group;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "`signal` has no safe form")]
 mod signal;
 
 pub use child::ChildSetup;

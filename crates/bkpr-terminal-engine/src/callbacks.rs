@@ -366,6 +366,7 @@ impl sdk::kitty::graphics::DecodePng for BoundedPng {
         .flatten()
     }
 }
+#[expect(unsafe_code, reason = "the SDK sets this hook for the whole process")]
 pub(super) fn initialize_sys() -> Result<()> {
     static INITIALIZED: LazyLock<std::result::Result<(), String>> = LazyLock::new(|| {
         // SAFETY: no thread is inside a native call. Each needs a `Terminal` or the factory

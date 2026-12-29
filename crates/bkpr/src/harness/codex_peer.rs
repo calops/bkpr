@@ -199,6 +199,7 @@ mod tests {
             let _ = waitpid(pid, WaitOptions::empty());
         }
     }
+    #[expect(unsafe_code, reason = "a forked child may only make raw calls")]
     fn child_connect(path: &std::path::Path) -> Child {
         let mut address = libc::sockaddr_un {
             sun_family: libc::AF_UNIX as libc::sa_family_t,

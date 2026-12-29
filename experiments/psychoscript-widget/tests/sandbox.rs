@@ -324,6 +324,7 @@ fn a_tilted_box_is_drawn_in_perspective_and_only_by_the_gpu() {
 
 #[test]
 #[ignore = "helper for system_access_kills_the_process"]
+#[expect(unsafe_code, reason = "makes the raw calls that the sandbox must stop")]
 fn attempt() {
     let Ok(name) = std::env::var("ATTEMPT") else {
         return;
@@ -363,21 +364,25 @@ fn attempt() {
             // missing object or file would be the error.
             const KEY: libc::key_t = 0x626b_7072;
             let missing = c"/proc/self/bkpr-missing".as_ptr();
-            // SAFETY (each): plain numbers, or strings that live as long as the program.
-            let calls: [&dyn Fn() -> i32; 7] = [
-                &|| unsafe { libc::shmget(KEY, 0, 0) },
-                &|| unsafe { libc::msgget(KEY, 0) },
-                &|| unsafe { libc::semget(KEY, 0, 0) },
-                &|| unsafe { libc::chmod(missing, 0o600) },
-                &|| unsafe { libc::chown(missing, u32::MAX, u32::MAX) },
-                &|| unsafe { libc::utimensat(libc::AT_FDCWD, missing, std::ptr::null(), 0) },
-                &|| unsafe { libc::removexattr(missing, c"user.bkpr".as_ptr()) },
-            ];
-            for (index, call) in calls.iter().enumerate() {
-                assert_eq!(call(), -1, "{index}");
-                let error = std::io::Error::last_os_error().raw_os_error();
-                assert_eq!(error, Some(libc::EPERM), "{index}");
-            }
+            let answer = |result: i32| (result, std::io::Error::last_os_error().raw_os_error());
+            // SAFETY: plain numbers, or strings that live as long as the program.
+            let answers = unsafe {
+                [
+                    answer(libc::shmget(KEY, 0, 0)),
+                    answer(libc::msgget(KEY, 0)),
+                    answer(libc::semget(KEY, 0, 0)),
+                    answer(libc::chmod(missing, 0o600)),
+                    answer(libc::chown(missing, u32::MAX, u32::MAX)),
+                    answer(libc::utimensat(
+                        libc::AT_FDCWD,
+                        missing,
+                        std::ptr::null(),
+                        0,
+                    )),
+                    answer(libc::removexattr(missing, c"user.bkpr".as_ptr())),
+                ]
+            };
+            assert_eq!(answers, [(-1, Some(libc::EPERM)); 7]);
         }
         "nothing" => std::thread::spawn(|| ()).join().unwrap(),
         "socket" => drop(std::net::TcpStream::connect("127.0.0.1:9")),

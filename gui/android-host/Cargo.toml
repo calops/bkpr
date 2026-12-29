@@ -6,6 +6,9 @@ license = "MIT"
 publish = false
 description = "Android services of the mobile app: JNI bridges to the Java host classes."
 
+[lints]
+workspace = true
+
 [target.'cfg(target_os = "android")'.dependencies]
 anyhow = "1"
 bkpr-foreground-transport = { path = "../transport" }

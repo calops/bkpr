@@ -185,6 +185,7 @@ fn program((name, variable): (&str, &str)) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+#[expect(unsafe_code, reason = "no crate asks the kernel this")]
 #[cfg(target_os = "linux")]
 fn kernel_filters() -> bool {
     let kill = libc::SECCOMP_RET_KILL_PROCESS;

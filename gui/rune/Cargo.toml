@@ -17,6 +17,13 @@ crate-type = ["cdylib", "rlib"]
 name = "bkpr-rune"
 path = "src/bin/bkpr-rune.rs"
 
+# As in the root workspace.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [dependencies]
 anyhow = "1"
 bkpr-foreground-transport = { path = "../transport" }

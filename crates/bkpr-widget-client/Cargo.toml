@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # Lets the tests of a client look inside a widget that has no process, and answer for it.
 testing = []

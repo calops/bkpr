@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["event", "fs", "process"] }
