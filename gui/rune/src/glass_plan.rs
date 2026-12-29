@@ -31,8 +31,6 @@ pub struct Plan {
     pub groups: Vec<usize>,
     /// What Android blurs, in paint order.
     pub regions: Vec<Region>,
-    /// Glass beneath the topmost one. It is on the page, tinted but not blurred.
-    pub beneath: usize,
 }
 
 impl Plan {
@@ -81,15 +79,11 @@ pub fn plan(records: &[Instance]) -> Option<Plan> {
                     Some(plan) if !painted_under(&records[plan.split..at], region.bounds) => {
                         plan.regions.push(region);
                     }
-                    earlier => {
-                        let beneath = earlier
-                            .as_ref()
-                            .map_or(0, |plan| plan.beneath + plan.regions.len());
-                        *earlier = Some(Plan {
+                    plan => {
+                        *plan = Some(Plan {
                             split: at,
                             groups: open.clone(),
                             regions: vec![region],
-                            beneath,
                         });
                     }
                 }

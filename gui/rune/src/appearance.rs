@@ -34,7 +34,8 @@ pub enum GlassBlur {
     System,
     /// Android could, but has blur turned off for now, for example to save power.
     Paused,
-    /// Nothing: this Android is too old. Glass is solid whatever the preference says.
+    /// Nothing: this Android is too old, or its graphics failed to draw the glass. Glass is
+    /// solid whatever the preference says.
     Unavailable,
 }
 

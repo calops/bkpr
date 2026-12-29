@@ -375,6 +375,81 @@
  unsafe fn jni_delete_local_ref(env: *mut JNIEnv, obj: jobject) {
      if obj.is_null() || env.is_null() {
          return;
+--- a/crates/rune/src/platform/android/config_change_tests.rs
++++ b/crates/rune/src/platform/android/config_change_tests.rs
+@@ -54,6 +54,7 @@
+             Effect::SetSafeArea(insets) => stack.set_safe_area(*insets),
+             Effect::SetKeyboardInset(points) => stack.set_keyboard_inset(*points),
+             Effect::SetDark(dark) => stack.set_dark(*dark),
++            Effect::SetReducedTransparency(reduced) => stack.set_reduced_transparency(*reduced),
+             Effect::SetTextScale(scale) => stack.set_text_scale(*scale),
+             Effect::SetLanguages(langs) => stack.set_languages(langs.clone()),
+             Effect::SetHourCycle(cycle) => stack.set_hour_cycle(*cycle),
+@@ -789,4 +790,62 @@
+             && presence_src.contains("fun restorePendingCredentialId(requestId: Long?)"),
+         "RuneUserPresence must support config-change detach and pending credential ID transfer",
+     );
+-}
+\ No newline at end of file
++}
++/// A lost foreground is no system setting: the new view gets its blur back unless Android itself
++/// has blur turned off, and the app's view is built again each time.
++#[test]
++fn a_new_view_restores_blur_without_overriding_the_system() {
++    #[derive(Default)]
++    struct Seen {
++        builds: Cell<u32>,
++        reduced: Cell<bool>,
++    }
++    for reduced in [false, true] {
++        let seen = Rc::new(Seen::default());
++        let state = Rc::clone(&seen);
++        let app = App::new(AppSpec::new(
++            "Main",
++            (360.0, 800.0),
++            Rc::<Seen>::default,
++            |seen: &Rc<Seen>, cx: &mut Cx<Rc<Seen>>| -> El {
++                seen.builds.set(seen.builds.get() + 1);
++                seen.reduced.set(cx.system_reduced_transparency());
++                el().w_full().h_full()
++            },
++        ))
++        .init(move || state);
++        let mut machine = State::default();
++        let mut stack = PageStack::new(Arc::new(|| {}));
++        assert!(stack.set_blur_regions(true));
++        stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
++        let show = |machine: &mut State, stack: &mut PageStack| {
++            drive(machine, stack, Event::ReducedTransparencyChanged(reduced));
++            drive(machine, stack, Event::Started);
++            drive(machine, stack, Event::Resumed);
++            drive(machine, stack, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true });
++            drive(machine, stack, Event::Frame);
++            stack.step_top_frame(0.0);
++            drive(machine, stack, frame_done(false, None));
++        };
++        show(&mut machine, &mut stack);
++        assert_eq!(seen.reduced.get(), reduced);
++
++        let built = seen.builds.get();
++        assert!(!stack.set_blur_regions(true));
++        stack.step_top_frame(1.0 / 60.0);
++        assert_eq!(seen.builds.get(), built, "nothing changed");
++        assert!(stack.set_blur_regions(false));
++        stack.step_top_frame(1.0 / 60.0);
++        assert!(seen.builds.get() > built, "the app never heard of the loss");
++        assert_eq!(seen.reduced.get(), reduced, "a loss is not Android's setting");
++
++        for event in [Event::Paused, Event::SurfaceDestroyed, Event::Stopped, Event::DetachForConfigChange, Event::ReattachActivity] {
++            drive(&mut machine, &mut stack, event);
++        }
++        let built = seen.builds.get();
++        assert!(stack.set_blur_regions(true));
++        show(&mut machine, &mut stack);
++        assert!(seen.builds.get() > built, "the app never heard of the new view");
++        assert_eq!(seen.reduced.get(), reduced);
++    }
++}
 --- a/crates/rune/src/platform/android/host/emit.rs
 +++ b/crates/rune/src/platform/android/host/emit.rs
 @@ -185,6 +185,8 @@
@@ -390,7 +465,7 @@
              pending_pointer_icon = host.take_pointer_icon_sync(env);
              pending_back_intercept = host.take_back_gesture_intercept_sync(env);
              pending_color_scheme = host.take_color_scheme_sync(env);
-+            if host.lost_foreground() {
++            if host.sync_blur_support() {
 +                for next in machine::step(&mut host.state, Event::Wake) {
 +                    apply_schedule(env, host, next);
 +                }
@@ -411,7 +486,7 @@
      #[cfg(feature = "accessibility")]
 --- a/crates/rune/src/platform/android/host/foreground.rs
 +++ b/crates/rune/src/platform/android/host/foreground.rs
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,84 @@
 +//! The view above the page: its window, and what it and the page are told after a frame.
 +
 +#![allow(unsafe_code)]
@@ -425,14 +500,10 @@
 +use super::Host;
 +
 +impl Host {
-+    /// Whether this turn found that the GPU can't draw the foreground. The app is then told that
-+    /// there is no blur to be had, as when Android turns it off.
-+    pub(super) fn lost_foreground(&mut self) -> bool {
-+        let lost = foreground::take_lost();
-+        if lost {
-+            self.stack.set_reduced_transparency(true);
-+        }
-+        lost
++    /// Has the app built again when its foreground was lost, or when a new view brought it back.
++    /// Returns whether it was. Android's own setting stays what Android last said.
++    pub(super) fn sync_blur_support(&mut self) -> bool {
++        self.stack.set_blur_regions(foreground::supports_blur_regions())
 +    }
 +
 +    /// Returns a pending `RuneView.setForegroundWanted(boolean)` call when the app started or
@@ -518,7 +589,15 @@
              jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
              jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
              jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
-@@ -334,6 +336,30 @@
+@@ -230,6 +232,7 @@
+         crate::open_url::incoming::prepare();
+         HOST.with(|slot| {
+             let mut host = Host::new(bridge);
++            host.sync_blur_support();
+             host.state.languages = Some(langs.clone());
+             host.stack.set_languages(langs);
+             host.state.reduced_motion = reduced_motion;
+@@ -334,6 +337,30 @@
      jni_guard((), || { let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut()); })
  }
  
@@ -549,6 +628,14 @@
  unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
      jni_guard((), || {
          let target = crate::platform::android::surface::frame_target_from_lag_nanos(
+@@ -617,6 +644,7 @@
+                 return false;
+             };
+             host.reset_view_state_for_reattach();
++            host.sync_blur_support();
+             {
+                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                 stale_bridge = guard.replace(bound);
 --- a/crates/rune/src/platform/android/host/mod.rs
 +++ b/crates/rune/src/platform/android/host/mod.rs
 @@ -28,12 +28,14 @@
@@ -657,6 +744,81 @@
                          self.surface = Some(surface);
                          (size, applied_scale)
                      });
+--- a/crates/rune/src/platform/android/page/entry/lifecycle.rs
++++ b/crates/rune/src/platform/android/page/entry/lifecycle.rs
+@@ -120,6 +120,7 @@
+         core.transparent = self.transparent;
+         core.host.set_color_scheme(self.color_scheme);
+         self.env_touch_controls = env.touch_controls;
++        self.env_blur_regions = env.blur_regions;
+         core.set_touch_controls(env.touch_controls);
+         core.set_os_drag(false);
+         core.set_pointer_lock_supported(false);
+@@ -182,6 +183,10 @@
+                 self.env_touch_controls = env.touch_controls;
+                 core.set_touch_controls(env.touch_controls);
+             }
++            if self.env_blur_regions != env.blur_regions {
++                self.env_blur_regions = env.blur_regions;
++                core.invalidate();
++            }
+             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
+             core.set_system_accent(env.accent);
+             core.set_system_reduced_transparency(env.reduced_transparency);
+--- a/crates/rune/src/platform/android/page/entry.rs
++++ b/crates/rune/src/platform/android/page/entry.rs
+@@ -40,6 +40,8 @@
+     pub(crate) touch_long_press: Option<f64>,
+     pub(crate) accent: crate::SystemAccent,
+     pub(crate) reduced_transparency: bool,
++    /// Whether Android can blur regions of the page, which an app reads outside its `Cx`.
++    pub(crate) blur_regions: bool,
+     pub(crate) reduced_motion: bool,
+     pub(crate) increased_contrast: bool,
+     pub(crate) text_scale: f32,
+@@ -62,6 +64,7 @@
+             touch_long_press: None,
+             accent: crate::SystemAccent::DEFAULT,
+             reduced_transparency: false,
++            blur_regions: false,
+             reduced_motion: false,
+             increased_contrast: false,
+             text_scale: crate::platform::text_scale::DEFAULT,
+@@ -137,6 +140,7 @@
+             #[cfg(target_os = "android")]
+             renderer_gpu_generation: 0,
+             env_touch_controls: true,
++            env_blur_regions: false,
+             focused: false,
+             _incoming: incoming,
+             ready_notified: false,
+@@ -224,6 +228,7 @@
+     #[cfg(target_os = "android")]
+     pub(super) renderer_gpu_generation: u64,
+     env_touch_controls: bool,
++    env_blur_regions: bool,
+     focused: bool,
+     _incoming: crate::open_url::incoming::Listeners,
+     ready_notified: bool,
+--- a/crates/rune/src/platform/android/stack.rs
++++ b/crates/rune/src/platform/android/stack.rs
+@@ -176,6 +176,16 @@
+         self.sync_top_env();
+     }
+ 
++    /// Rebuilds the view when `supported` changed, and returns whether it did.
++    pub(crate) fn set_blur_regions(&mut self, supported: bool) -> bool {
++        let changed = self.env.blur_regions != supported;
++        if changed {
++            self.env.blur_regions = supported;
++            self.sync_top_env();
++        }
++        changed
++    }
++
+     pub(crate) fn set_reduced_motion(&mut self, reduced: bool) {
+         self.env.reduced_motion = reduced;
+         self.sync_top_env();
 --- a/crates/rune/src/platform/android/surface/draw/divided.rs
 +++ b/crates/rune/src/platform/android/surface/draw/divided.rs
 @@ -0,0 +1,68 @@
@@ -1111,7 +1273,7 @@
              let mut prepared = prepared;
 --- a/crates/rune/src/platform/android/surface/foreground.rs
 +++ b/crates/rune/src/platform/android/surface/foreground.rs
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,488 @@
 +//! The second surface that lets Android blur the page itself.
 +//!
 +//! Android 17 blurs regions of a `SurfaceView` behind whatever lies above that view. So the
@@ -1173,10 +1335,8 @@
 +
 +/// Android's blur radius for one standard deviation, as its Gaussian blur converts them.
 +const RADIUS_PER_SIGMA: f32 = 1.0 / 0.57735;
-+/// Whether the bound view can blur regions of the page.
++/// Whether the bound view can blur regions of the page and its foreground can be drawn.
 +static SUPPORTED: AtomicBool = AtomicBool::new(false);
-+/// Whether [`SUPPORTED`] turned false because the foreground can't be drawn.
-+static LOST: AtomicBool = AtomicBool::new(false);
 +
 +rune_core::tls::thread_local! {
 +    static PLANNER: Cell<Option<ForegroundPlanner>> = const { Cell::new(None) };
@@ -1192,19 +1352,17 @@
 +    PLANNER.with(|slot| slot.set(planner));
 +}
 +
-+/// Whether this device can blur regions of the page (Android 17), as far as is known yet. It
-+/// stays true while Android has blur turned off for a time, which
-+/// `Cx::system_reduced_transparency` tells.
++/// Whether this device can blur regions of the page (Android 17), as far as is known yet.
++///
++/// It turns false when the foreground can't be drawn, until another view is bound, and Rune
++/// builds the app's view again on each change. It stays true while Android has blur turned off
++/// for a time, which `Cx::system_reduced_transparency` tells.
 +pub fn supports_blur_regions() -> bool {
 +    SUPPORTED.load(Ordering::Relaxed)
 +}
 +
 +pub(crate) fn set_supported(supported: bool) {
 +    SUPPORTED.store(supported, Ordering::Relaxed);
-+}
-+
-+pub(crate) fn take_lost() -> bool {
-+    LOST.swap(false, Ordering::Relaxed)
 +}
 +
 +/// The planner in charge, if this device can follow it.
@@ -1433,7 +1591,6 @@
 +    fn lose(&mut self, reason: &str) {
 +        eprintln!("rune: no foreground surface for native blur: {reason}");
 +        set_supported(false);
-+        LOST.store(true, Ordering::Relaxed);
 +        self.attached = None;
 +        self.set_emptied();
 +    }

@@ -383,8 +383,8 @@ fn appearance_panel(s: &AppState, p: &Palette) -> El {
     if p.blur == GlassBlur::Unavailable {
         return panel(p).key("appearance").padding(4.0).child(
             note(
-                "Glass effects need Android 17 or later and graphics that support them. Floating \
-                 controls, dialogs and notices are solid on this device."
+                "Glass effects need Android 17 or later and graphics that can draw them. Without \
+                 that, floating controls, dialogs and notices are solid."
                     .into(),
                 p.secondary,
             )

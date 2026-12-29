@@ -10,7 +10,7 @@ rune_patches=(rune-android-composing-region-v4.patch rune-android-keyboard-v15.p
     rune-android-pre-view-hook-1.patch rune-android-ime-action-1.patch
     rune-wrapping-line-1.patch rune-android-system-blur-1.patch)
 # Git tree of the modified source. `rune_tree DIRECTORY` prints it for a new set of patches.
-rune_expected_tree=1728951f20425c439d21f210106945d08be4f61d
+rune_expected_tree=b7cab6014d5f1b772e8c54f369fba202edef34e0
 # gui/rune/Cargo.toml patches Rune to this directory, whatever CARGO_TARGET_DIR says.
 rune_cache=$(cd -- "$rune_host/../.." && pwd -P)/target/rune-sdk
 rune_source=$rune_cache/source

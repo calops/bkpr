@@ -30,7 +30,7 @@ Patches, applied in this order:
   rune-wrapping-line-1.patch
     SHA-256 7a5d7cf7d5e9a98c7df7298e214b7640b5f1b86a3f9370e3d01d48584e8adeb3
   rune-android-system-blur-1.patch
-    SHA-256 ef0ece9abfddca470ff6afaf7c8c778feec62b037761b3b7ecc2c80fc38dbbaa
+    SHA-256 ddcbb95a1a7955f2cb223a5cfded8485d22ffe077a39d8cbeeda077dad93b533
 
 What changed, on Android:
 - Rune tracks marked text across edits and rejects replacements it can no longer place
