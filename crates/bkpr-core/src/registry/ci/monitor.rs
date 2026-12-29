@@ -148,11 +148,11 @@ pub(super) use portable::{Monitor, Schedule};
 
 mod portable {
     use super::*;
+    use bkpr_unix::ChildSetup;
     use bkpr_unix::ProcessGroup;
     use std::collections::{BTreeSet, BinaryHeap};
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1070,21 +1070,7 @@ mod portable {
             .stdin(Stdio::from(stdin))
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?);
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let limit = libc::rlimit {
-                    rlim_cur: 4 * 1024 * 1024,
-                    rlim_max: 4 * 1024 * 1024,
-                };
-                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.new_session().file_size_limit(4 * 1024 * 1024);
         let group = ProcessGroup::adopt(command.spawn()?);
         Ok(Pending {
             group,
@@ -1463,14 +1449,7 @@ mod portable {
         fn pending_fixture(sources: &[CiSource]) -> Pending {
             let mut command = Command::new("sleep");
             command.arg("60");
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
+            command.new_session();
             let group = ProcessGroup::adopt(command.spawn().unwrap());
             Pending {
                 group,

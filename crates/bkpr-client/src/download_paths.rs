@@ -73,10 +73,6 @@ fn system_directory() -> Option<Directory> {
 fn system_directory() -> Option<Directory> {
     use objc2::rc::autoreleasepool;
     use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask};
-    use std::{
-        ffi::{CStr, OsStr},
-        os::unix::ffi::OsStrExt,
-    };
 
     autoreleasepool(|_| {
         let url = NSFileManager::defaultManager()
@@ -88,10 +84,7 @@ fn system_directory() -> Option<Directory> {
         if !url.isFileURL() {
             return None;
         }
-        let repr = url.fileSystemRepresentation();
-        // Foundation keeps this NUL-terminated file URL representation alive in the pool.
-        let bytes = unsafe { CStr::from_ptr(repr.as_ptr()) }.to_bytes();
-        Directory::new(Path::new(OsStr::from_bytes(bytes)).to_owned(), true)
+        Directory::new(url.to_file_path()?, true)
     })
 }
 

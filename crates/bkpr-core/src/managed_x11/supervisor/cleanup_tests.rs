@@ -1,5 +1,6 @@
 use super::*;
 use std::io::{BufRead, BufReader};
+use std::os::fd::OwnedFd;
 
 const FIXTURE: &str = "managed_x11::supervisor::cleanup_tests::adoption_fixture";
 const DEADLINE: Duration = Duration::from_secs(5);

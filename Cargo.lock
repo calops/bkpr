@@ -365,6 +365,7 @@ dependencies = [
  "globset",
  "libc",
  "mime_guess",
+ "nix 0.31.3",
  "nucleo-matcher",
  "objc2",
  "objc2-foundation",
@@ -409,6 +410,7 @@ dependencies = [
  "jwt-simple",
  "libc",
  "mio",
+ "nix 0.31.3",
  "notify",
  "png",
  "portable-pty",
@@ -507,7 +509,6 @@ dependencies = [
  "hashlink",
  "hmac",
  "image",
- "libc",
  "nucleo-matcher",
  "palette",
  "png",
@@ -534,6 +535,7 @@ dependencies = [
  "rustix",
  "signal-hook",
  "smallvec",
+ "tempfile",
 ]
 
 [[package]]

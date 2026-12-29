@@ -3,20 +3,20 @@
 //! The handlers are fixed functions over static atomics, so no caller can run code
 //! that isn't async-signal-safe inside one.
 use anyhow::{Context, Result, bail};
+use bkpr_unix::{ChildSetup, SignalAction, set_signal_action};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use std::{
     ffi::c_int,
     io,
-    os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus},
     ptr,
     sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst},
 };
 
 /// Terminal interrupts, which the foreground child receives by itself.
-const INTERRUPTS: [c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+const INTERRUPTS: [Signal; 2] = [Signal::INT, Signal::QUIT];
 /// Requests to stop, which only the launcher may receive.
-const STOPS: [c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
+const STOPS: [Signal; 2] = [Signal::TERM, Signal::HUP];
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Where a stop signal goes. Positive: the unreaped child's PID. Otherwise there is no
@@ -61,7 +61,7 @@ extern "C" fn forward(signal: c_int) {
 fn waiting_bit(signal: c_int) -> i32 {
     STOPS
         .iter()
-        .position(|&stop| stop == signal)
+        .position(|stop| stop.as_raw() == signal)
         .map_or(0, |index| 1 << index)
 }
 
@@ -90,7 +90,7 @@ impl Launcher {
         TARGET.store(0, SeqCst);
         let mut launcher = Self(Vec::with_capacity(4));
         for (signals, action) in [(INTERRUPTS, Action::Absorb), (STOPS, Action::Forward)] {
-            for signal in signals {
+            for signal in signals.map(Signal::as_raw) {
                 let previous = replace_handler(signal, action)
                     .with_context(|| format!("handle signal {signal}"))?;
                 launcher.0.push((signal, previous));
@@ -124,9 +124,7 @@ fn activate(child: Pid) -> i32 {
 
 fn deliver(child: Pid, waiting: i32) {
     for signal in STOPS {
-        if waiting & waiting_bit(signal) != 0
-            && let Some(signal) = Signal::from_named_raw(signal)
-        {
+        if waiting & waiting_bit(signal.as_raw()) != 0 {
             let _ = kill_process(child, signal);
         }
     }
@@ -166,34 +164,18 @@ fn replace_handler(signal: c_int, action: Action) -> io::Result<libc::sigaction>
 /// unless they are started with [`restore_interrupts_in_child`].
 pub(super) fn ignore_interrupts() {
     for signal in INTERRUPTS {
-        // SAFETY: ignoring a signal installs no handler.
-        unsafe { libc::signal(signal, libc::SIG_IGN) };
+        let _ = set_signal_action(signal, SignalAction::Ignore);
     }
 }
 
 /// Start `command` with the default actions for terminal interrupts.
 pub(super) fn restore_interrupts_in_child(command: &mut Command) {
-    restore(command, &INTERRUPTS);
+    command.default_signals(&INTERRUPTS);
 }
 
 /// Start `command` with the default actions for terminal interrupts and stop signals.
 pub(super) fn restore_in_child(command: &mut Command) {
-    restore(command, &INTERRUPTS);
-    restore(command, &STOPS);
-}
-
-fn restore(command: &mut Command, signals: &'static [c_int]) {
-    // SAFETY: the closure only calls `signal`, which is async-signal-safe.
-    unsafe {
-        command.pre_exec(move || {
-            for &signal in signals {
-                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    command.default_signals(&INTERRUPTS).default_signals(&STOPS);
 }
 
 /// End this process with a signal's default action, as its child ended.

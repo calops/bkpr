@@ -2,15 +2,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_client::{SpawnDefaults, transport};
 use bkpr_protocol::{DaemonInfo, Operation, PaneSpawnSpec, SessionEndpoint, SessionInfo, Size};
+use bkpr_unix::ChildSetup;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -895,14 +893,7 @@ fn start_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log.try_clone()?));
     if !managed {
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.new_session();
     }
     check_cancelled(cancellation)?;
     let mut child = {

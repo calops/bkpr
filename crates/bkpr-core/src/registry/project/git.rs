@@ -805,19 +805,7 @@ fn run_input(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(target_os = "linux")]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        let parent = libc::getpid();
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
+    bkpr_unix::ChildSetup::die_with_parent(command);
     let mut group = ProcessGroup::spawn(command).context("starting local Git metadata command")?;
     let result = (|| {
         let mut stdout = group.take_stdout().unwrap();

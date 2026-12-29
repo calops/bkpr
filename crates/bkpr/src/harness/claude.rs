@@ -117,11 +117,11 @@ const LAUNCH_CWD: &str = "BKPR_CLAUDE_LAUNCH_CWD";
 /// Opaque local config directory key for native subscription quota observations.
 pub(super) fn usage_profile() -> Option<String> {
     let alternate_auth = [
-        c"CLAUDE_CODE_OAUTH_TOKEN",
-        c"CLAUDE_CODE_CUSTOM_OAUTH_URL",
-        c"ANTHROPIC_AUTH_TOKEN",
-        c"ANTHROPIC_API_KEY",
-        c"ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
     ];
     let routing_flags = [
         "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
@@ -130,11 +130,9 @@ pub(super) fn usage_profile() -> Option<String> {
         "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_USE_ANTHROPIC_AWS",
     ];
-    // SAFETY: Names are C strings, the returned pointers aren't dereferenced,
-    // and this short-lived callback does not mutate its environment.
     if alternate_auth
         .iter()
-        .any(|name| unsafe { !libc::getenv(name.as_ptr()).is_null() })
+        .any(|name| std::env::var_os(name).is_some())
         || routing_flags.iter().any(|name| {
             std::env::var_os(name).is_some_and(|value| {
                 let value = value.as_encoded_bytes().trim_ascii();

@@ -1410,11 +1410,13 @@ fn inherited_lifetime_fixture() {
         )["ok"],
         true
     );
+    // SAFETY: the child only makes the async-signal-safe calls below.
     let holder = unsafe { libc::fork() };
     assert!(holder >= 0);
     if holder == 0 {
-        // Only async-signal-safe syscalls in this forked test child. Its inherited
-        // socket must not keep its exited original owner's attachment alive.
+        // Its inherited socket must not keep its exited original owner's attachment alive.
+        // SAFETY: only async-signal-safe calls. The child closes its own copies and ends in
+        // `_exit`, so it never drops what the parent owns.
         unsafe {
             libc::close(libc::STDOUT_FILENO);
             libc::close(libc::STDERR_FILENO);

@@ -951,31 +951,6 @@ mod platform {
 
     const PROC_FLAG_INEXIT: u32 = 4;
 
-    #[repr(C)]
-    struct VnodePath {
-        vnode: [u64; 19],
-        path: [u8; 1024],
-    }
-    #[repr(C)]
-    struct VnodePaths {
-        cwd: VnodePath,
-        root: VnodePath,
-    }
-    #[link(name = "proc")]
-    unsafe extern "C" {
-        fn proc_listpids(kind: u32, value: u32, buffer: *mut libc::c_void, bytes: i32) -> i32;
-        fn proc_pidinfo(
-            pid: i32,
-            flavor: i32,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            bytes: i32,
-        ) -> i32;
-        fn proc_pidpath(pid: i32, buffer: *mut libc::c_void, bytes: u32) -> i32;
-    }
-    fn check_error() -> Result<()> {
-        absent(std::io::Error::last_os_error())
-    }
     /// Accept an error that means there is no such process, or none that we may see.
     fn absent(error: std::io::Error) -> Result<()> {
         if matches!(
@@ -1017,23 +992,12 @@ mod platform {
     }
 
     pub(super) fn parent_pid(pid: i32) -> Result<Option<i32>> {
-        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of_val(&info);
-        // Unlike PROC_PIDTBSDINFO, XNU permits this flavor across UIDs.
-        let count = unsafe {
-            proc_pidinfo(
-                pid,
-                libc::PROC_PIDT_SHORTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdshortinfo).cast(),
-                size as i32,
-            )
+        // Unlike the full information, XNU permits this across UIDs.
+        let info = match bkpr_unix::short_process_info(pid) {
+            Ok(info) => info,
+            Err(error) => return absent(error).map(|()| None),
         };
-        if count <= 0 {
-            check_error()?;
-            return Ok(None);
-        }
-        if count as usize != size || info.pbsi_pid != pid as u32 {
+        if info.pbsi_pid != pid as u32 {
             bail!("invalid Darwin process topology");
         }
         if info.pbsi_status == libc::SZOMB || info.pbsi_flags & PROC_FLAG_INEXIT != 0 {
@@ -1043,27 +1007,13 @@ mod platform {
     }
     pub fn snapshot() -> Result<HashMap<i32, Process>> {
         let mut pids = vec![0_i32; MAX_PROCESSES];
-        let capacity = pids.len() * std::mem::size_of::<i32>();
-        let bytes = unsafe {
-            proc_listpids(
-                4,
-                rustix::process::geteuid().as_raw(),
-                pids.as_mut_ptr().cast(),
-                capacity as i32,
-            )
-        };
-        if bytes <= 0 {
-            return Err(std::io::Error::last_os_error()).context("list Darwin processes");
-        }
-        if bytes as usize >= capacity {
+        let count = bkpr_unix::user_pids(rustix::process::geteuid().as_raw(), &mut pids)
+            .context("list Darwin processes")?;
+        if count >= pids.len() {
             bail!("process inspection bound exceeded");
         }
         let mut table = HashMap::new();
-        for pid in pids
-            .into_iter()
-            .take(bytes as usize / std::mem::size_of::<i32>())
-            .filter(|pid| *pid > 0)
-        {
+        for pid in pids.into_iter().take(count).filter(|pid| *pid > 0) {
             if let Some(p) = process(pid)? {
                 table.insert(pid, p);
             }
@@ -1071,37 +1021,21 @@ mod platform {
         Ok(table)
     }
     pub fn executable(pid: i32) -> Result<PathBuf> {
-        let mut bytes = [0_u8; 4096];
-        let count = unsafe { proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
-        if count <= 0 {
-            check_error()?;
-            return Ok(PathBuf::new());
+        match bkpr_unix::executable_path(pid) {
+            Ok(path) => Ok(path),
+            Err(error) => absent(error).map(|()| PathBuf::new()),
         }
-        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-        Ok(PathBuf::from(OsString::from_vec(bytes[..end].to_vec())))
     }
     pub fn environment(_pid: i32) -> Result<Option<BTreeMap<OsString, OsString>>> {
         // Darwin KERN_PROCARGS2 environment parsing is not implemented; Omp scope stays unknown.
         Ok(None)
     }
     pub fn arguments(pid: i32) -> Result<Vec<OsString>> {
-        let mut mib = [libc::CTL_KERN, 49, pid];
         let mut bytes = vec![0_u8; MAX_ARGUMENT_BYTES];
-        let mut size = bytes.len();
-        if unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                bytes.as_mut_ptr().cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        } != 0
-        {
-            check_error()?;
-            return Ok(Vec::new());
-        }
+        let size = match bkpr_unix::raw_arguments(pid, &mut bytes) {
+            Ok(size) => size,
+            Err(error) => return absent(error).map(|()| Vec::new()),
+        };
         if size >= bytes.len() {
             bail!("Darwin arguments exceed inspection bound");
         }
@@ -1135,33 +1069,10 @@ mod platform {
         Ok(args)
     }
     pub fn cwd(pid: i32) -> Result<Option<PathBuf>> {
-        let mut paths: VnodePaths = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<VnodePaths>();
-        let count = unsafe {
-            proc_pidinfo(
-                pid,
-                9,
-                0,
-                (&mut paths as *mut VnodePaths).cast(),
-                size as i32,
-            )
-        };
-        if count <= 0 {
-            check_error()?;
-            return Ok(None);
+        match bkpr_unix::working_directory(pid) {
+            Ok(path) => Ok(path.is_dir().then_some(path)),
+            Err(error) => absent(error).map(|()| None),
         }
-        if count as usize != size {
-            bail!("incomplete Darwin working directory");
-        }
-        let end = paths
-            .cwd
-            .path
-            .iter()
-            .position(|b| *b == 0)
-            .unwrap_or(paths.cwd.path.len());
-        let path =
-            (end > 0).then(|| PathBuf::from(OsString::from_vec(paths.cwd.path[..end].to_vec())));
-        Ok(path.filter(|path| path.is_dir()))
     }
 }
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

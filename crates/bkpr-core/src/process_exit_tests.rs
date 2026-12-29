@@ -1,4 +1,5 @@
 use super::*;
+use bkpr_unix::ChildSetup;
 use rustix::process::{Pid, WaitOptions, waitpid};
 use std::{io::Read, os::fd::AsRawFd};
 
@@ -63,10 +64,13 @@ fn quick_exit_fork_fixture() {
     }
     let (mut reader, writer) = std::io::pipe().unwrap();
     let pipe = [reader.as_raw_fd(), writer.as_raw_fd()];
+    // SAFETY: the child only makes the async-signal-safe calls below.
     let child = unsafe { libc::fork() };
     assert!(child >= 0);
     if child == 0 {
-        // Only async-signal-safe operations between fork and permanent stop/exit.
+        // SAFETY: only async-signal-safe calls until the permanent stop or exit. The child
+        // closes its own copies by number and never returns, so it doesn't drop the pipe's
+        // owners, which close the parent's.
         unsafe {
             libc::close(pipe[0]);
             if libc::setpgid(0, 0) != 0
@@ -102,9 +106,8 @@ fn quick_exit_fork_fixture() {
     .unwrap();
     std::fs::rename(home.join("owned-child.tmp"), home.join("owned-child")).unwrap();
     // No sleep or periodic-observation window: leave the stopped job behind immediately.
-    unsafe {
-        libc::_exit(0);
-    }
+    // SAFETY: ending the process has no preconditions, and nothing here needs a destructor.
+    unsafe { libc::_exit(0) }
 }
 
 #[test]
@@ -125,7 +128,6 @@ fn quick_root_exit_reaps_stopped_other_pgrp_without_touching_parallel_pane() {
     let parallel_birth = birth(parallel_pid).unwrap();
     let home = root.path().join("quick-exit");
     prepare_home(&home).unwrap();
-    use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -141,14 +143,7 @@ fn quick_root_exit_reaps_stopped_other_pgrp_without_touching_parallel_pane() {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    command.new_session();
     let raw = command.spawn().unwrap();
     let root_pid = raw.id();
     let mut exiting = OwnedChild {
@@ -242,9 +237,12 @@ fn orphan_burst_fixture() {
     let report = [report_reader.as_raw_fd(), report_writer.as_raw_fd()];
     let mut children = Vec::new();
     for _ in 0..96 {
+        // SAFETY: the children only make the async-signal-safe calls below.
         let middle = unsafe { libc::fork() };
         assert!(middle >= 0);
         if middle == 0 {
+            // SAFETY: as in `quick_exit_fork_fixture`: both children end in `_exit`, and
+            // close only their own copies of the pipes that the parent owns.
             unsafe {
                 libc::close(gate[1]);
                 libc::close(report[0]);
@@ -323,17 +321,9 @@ fn living_pane_reaps_adopted_zombies_without_stealing_wait_owners() {
         exit_observed: false,
     };
     let home = root.path().join("orphans");
-    use std::os::unix::process::CommandExt;
     let mut root_command = std::process::Command::new("/bin/sh");
     root_command.args(["-c", "exit 19"]);
-    unsafe {
-        root_command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    root_command.new_session();
     let raw_root = root_command.spawn().unwrap();
     let reserved_pid = raw_root.id();
     let reserved_birth = birth(reserved_pid as i32).unwrap();
@@ -426,7 +416,6 @@ fn living_pane_reaps_adopted_zombies_without_stealing_wait_owners() {
 
 #[test]
 fn finished_fault_retries_retained_cleanup_and_preserves_diagnostic() {
-    use std::os::unix::process::CommandExt;
     let root = tempfile::tempdir().unwrap();
     let pane = spawn(
         root.path().join("pane"),
@@ -435,14 +424,7 @@ fn finished_fault_retries_retained_cleanup_and_preserves_diagnostic() {
     pane.0.request(Request::Shutdown).unwrap();
     let mut command = std::process::Command::new("/bin/sh");
     command.args(["-c", "exec sleep 60"]);
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    command.new_session();
     let child = command.spawn().unwrap();
     let pid = child.id();
     let born = birth(pid as i32).unwrap();

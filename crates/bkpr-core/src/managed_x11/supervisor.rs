@@ -1,6 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bkpr_unix::{PollFd, PollFlags, PollSet, poll_until};
+use bkpr_unix::{
+    ChildSetup, PollFd, PollFlags, PollSet, SignalAction, poll_until, set_signal_action,
+};
+use nix::sys::{
+    signal::Signal as NixSignal,
+    signalfd::{SfdFlags, SigSet, SignalFd},
+};
 use rustix::{
     io::Errno,
     process::{Pid, Signal, WaitOptions, kill_process, wait},
@@ -10,11 +16,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        fd::{AsFd, BorrowedFd},
         unix::{
             fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
             net::UnixStream,
-            process::{CommandExt, ExitStatusExt},
+            process::ExitStatusExt,
         },
     },
     path::Path,
@@ -288,7 +294,7 @@ fn read_display(
     bail!("invalid Xvnc display number")
 }
 
-struct Processes(OwnedFd);
+struct Processes(SignalFd);
 
 enum Event {
     Ready,
@@ -314,41 +320,28 @@ impl Processes {
         File::open("/proc/thread-self/children").context("opening the supervisor's child list")?;
         rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
             .context("owning X11 subprocesses")?;
-        unsafe {
-            libc::umask(0o077);
-            if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
-                return Err(io::Error::last_os_error())
-                    .context("claiming supervisor wait ownership");
-            }
-            let mut signals = std::mem::zeroed();
-            libc::sigemptyset(&mut signals);
-            for signal in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-                libc::sigaddset(&mut signals, signal);
-            }
-            if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) < 0 {
-                return Err(io::Error::last_os_error()).context("blocking supervisor signals");
-            }
-            let fd = libc::signalfd(-1, &signals, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
-            if fd < 0 {
-                return Err(io::Error::last_os_error())
-                    .context("opening supervisor signal descriptor");
-            }
-            Ok(Self(OwnedFd::from_raw_fd(fd)))
-        }
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+        set_signal_action(Signal::CHILD, SignalAction::Default)
+            .context("claiming supervisor wait ownership")?;
+        let signals = SigSet::from_iter([
+            NixSignal::SIGCHLD,
+            NixSignal::SIGTERM,
+            NixSignal::SIGINT,
+            NixSignal::SIGHUP,
+        ]);
+        signals
+            .thread_block()
+            .map_err(io::Error::from)
+            .context("blocking supervisor signals")?;
+        SignalFd::with_flags(&signals, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)
+            .map(Self)
+            .map_err(io::Error::from)
+            .context("opening supervisor signal descriptor")
     }
 
     fn spawn(&self, command: &mut Command) -> Result<Child> {
-        unsafe {
-            command.pre_exec(|| {
-                let mut mask = std::mem::zeroed();
-                libc::sigemptyset(&mut mask);
-                if libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut()) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         command
+            .unblocked_signals()
             .spawn()
             .with_context(|| format!("executing {:?}", command.get_program()))
     }
@@ -409,27 +402,12 @@ impl Processes {
     fn stop_signal(&self) -> Result<bool> {
         let mut stop = false;
         loop {
-            let mut info = std::mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
-            let len = unsafe {
-                libc::read(
-                    self.0.as_raw_fd(),
-                    info.as_mut_ptr().cast(),
-                    size_of::<libc::signalfd_siginfo>(),
-                )
-            };
-            if len < 0 {
-                let error = io::Error::last_os_error();
-                match error.kind() {
-                    io::ErrorKind::Interrupted => continue,
-                    io::ErrorKind::WouldBlock => return Ok(stop),
-                    _ => return Err(error.into()),
-                }
+            match self.0.read_signal() {
+                Ok(Some(info)) => stop |= info.ssi_signo != libc::SIGCHLD as u32,
+                Ok(None) => return Ok(stop),
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(error) => return Err(io::Error::from(error).into()),
             }
-            ensure!(
-                len as usize == size_of::<libc::signalfd_siginfo>(),
-                "short supervisor signal read"
-            );
-            stop |= unsafe { info.assume_init() }.ssi_signo != libc::SIGCHLD as u32;
         }
     }
 

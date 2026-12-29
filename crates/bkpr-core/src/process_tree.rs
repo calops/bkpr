@@ -277,9 +277,10 @@ impl Tracked {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bkpr_unix::ChildSetup;
+    use std::os::unix::process::CommandExt;
     use std::{
         io::Write,
-        os::unix::process::CommandExt,
         process::{Child, Command, Stdio},
     };
 
@@ -298,14 +299,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.new_session();
         command.spawn().unwrap()
     }
 

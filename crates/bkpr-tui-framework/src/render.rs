@@ -568,20 +568,18 @@ pub(crate) fn validate_text(text: &str) -> Result<()> {
 /// Read host grid/pixel geometry, using positive fallback cell dimensions when unavailable.
 pub fn dimensions() -> Result<Size> {
     let (cols, rows) = crossterm::terminal::size()?;
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws);
-    }
+    let (width, height) = rustix::termios::tcgetwinsize(std::io::stdout())
+        .map_or((0, 0), |size| (size.ws_xpixel, size.ws_ypixel));
     Ok(Size {
         cols: cols.max(1),
         rows: rows.max(1),
-        cell_width: if ws.ws_xpixel > 0 {
-            (ws.ws_xpixel / cols.max(1)).max(1) as u32
+        cell_width: if width > 0 {
+            (width / cols.max(1)).max(1) as u32
         } else {
             8
         },
-        cell_height: if ws.ws_ypixel > 0 {
-            (ws.ws_ypixel / rows.max(1)).max(1) as u32
+        cell_height: if height > 0 {
+            (height / rows.max(1)).max(1) as u32
         } else {
             16
         },

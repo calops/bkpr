@@ -882,16 +882,14 @@ fn physical_terminal_local() -> bool {
 
 #[cfg(target_os = "linux")]
 fn direct_local_kitty() -> Option<()> {
+    use nix::{sys::termios::tcgetsid, unistd::getsid};
     let advertised: libc::pid_t = std::env::var("KITTY_PID").ok()?.parse().ok()?;
-    // SAFETY: These native queries take only a file descriptor or a PID.
-    let (input, output, session) = unsafe {
-        (
-            libc::tcgetsid(libc::STDIN_FILENO),
-            libc::tcgetsid(libc::STDOUT_FILENO),
-            libc::getsid(0),
-        )
-    };
-    if advertised <= 0 || session <= 0 || input != session || output != session {
+    // Not rustix: a session leader outside this PID namespace has ID 0, which its type can't
+    // hold.
+    let session = getsid(None).ok()?;
+    let input = tcgetsid(std::io::stdin()).ok()?;
+    let output = tcgetsid(std::io::stdout()).ok()?;
+    if advertised <= 0 || session.as_raw() <= 0 || input != session || output != session {
         return None;
     }
     let leader = std::fs::read_to_string(format!("/proc/{session}/stat")).ok()?;
