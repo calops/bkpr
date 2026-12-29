@@ -3,7 +3,7 @@
 //! Derived tokens are mixed in gamma-encoded sRGB (`f·a + (1 − f)·b`), not with Rune's
 //! linear-light `Color::mix`.
 
-use crate::appearance::{self, GlassPreference, RANGES, TINT_CAP};
+use crate::appearance::{self, GlassBlur, GlassPreference, RANGES, TINT_CAP};
 use rune::{BackdropBlur, Color, Curve, Easing, Shadow, Spring};
 
 /// Every colour token of one appearance.
@@ -47,6 +47,8 @@ pub struct Palette {
     pub segment: Color,
     /// The user's glass preference: blurred translucent glass, or solid opaque surfaces.
     pub appearance: GlassPreference,
+    /// What blurs the page behind glass.
+    pub blur: GlassBlur,
     /// Ink, accent and canvas, for rims mixed in gamma-encoded sRGB.
     rims: (Rgb, Rgb, Rgb),
     /// Opaque modal scrim when glass is off.
@@ -83,6 +85,11 @@ impl Palette {
 
     /// The palette for the system appearance and the user's glass preference.
     pub fn with(dark: bool, appearance: GlassPreference) -> Self {
+        Self::drawn(dark, appearance, GlassBlur::Rune)
+    }
+
+    /// The same, with what this device blurs glass with.
+    pub fn drawn(dark: bool, appearance: GlassPreference, blur: GlassBlur) -> Self {
         let pick = |dark_hex, light_hex| rgb(if dark { dark_hex } else { light_hex });
         let ink = pick(0xd0d0d0, 0x444444);
         let inset = pick(0x1c1c1c, 0xeeeeee);
@@ -114,6 +121,7 @@ impl Palette {
             error: color(error),
             segment: color(if dark { mix(ink, canvas, 0.32) } else { canvas }),
             appearance: appearance.clamped(&RANGES),
+            blur,
             rims: (ink, accent, canvas),
             table_heading: color(mix(ink, card_face, if dark { 0.12 } else { 0.06 })),
             widget: [
@@ -165,7 +173,7 @@ impl Palette {
 
     /// Whether floating surfaces are blurred translucent glass rather than solid.
     pub fn glass_on(&self) -> bool {
-        self.appearance.glass
+        self.appearance.glass && self.blur.works()
     }
 
     /// The backdrop filter glass draws, or `None` when glass is solid (no blur pass at all).

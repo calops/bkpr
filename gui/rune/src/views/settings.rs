@@ -3,7 +3,7 @@
 
 use super::{Insets, pinned_back, scene};
 use crate::app::{AppState, ScrollPlace};
-use crate::appearance::{self, GlassPreference, RANGES, TINT_CAP};
+use crate::appearance::{self, GlassBlur, GlassPreference, RANGES, TINT_CAP};
 use crate::back::BackLayer;
 use crate::icons;
 use crate::model::{Downloads, Page};
@@ -380,6 +380,17 @@ fn appearance_panel(s: &AppState, p: &Palette) -> El {
     let current = s.model.appearance;
     let on = current.glass;
     let note = |label: String, color| body(label, 13.0, color).px(8.0);
+    if p.blur == GlassBlur::Unavailable {
+        return panel(p).key("appearance").padding(4.0).child(
+            note(
+                "Glass effects need Android 17 or later and graphics that support them. Floating \
+                 controls, dialogs and notices are solid on this device."
+                    .into(),
+                p.secondary,
+            )
+            .py(8.0),
+        );
+    }
     panel(p)
         .key("appearance")
         .padding(4.0)
@@ -402,7 +413,9 @@ fn appearance_panel(s: &AppState, p: &Palette) -> El {
             .pl(12.0),
         )
         .child(announced(note(
-            if on {
+            if on && p.blur == GlassBlur::Paused {
+                "Android has blur turned off for now, for example to save power. Until it is back, floating controls, dialogs and notices are solid."
+            } else if on {
                 "Floating controls blur what is behind them; dialogs and notices let it show through."
             } else {
                 "Floating controls, dialogs and notices are solid, without blur or transparency."

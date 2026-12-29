@@ -18,6 +18,9 @@ pub mod demo;
 pub mod drive;
 pub mod fixtures;
 pub mod fonts;
+pub mod glass_plan;
+#[cfg(test)]
+mod glass_plan_tests;
 pub mod hosts;
 pub mod icons;
 pub mod identity;

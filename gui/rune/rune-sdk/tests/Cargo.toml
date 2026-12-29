@@ -15,6 +15,7 @@ unsafe_code = "deny"
 undocumented_unsafe_blocks = "deny"
 
 [dependencies]
+bytemuck = "1"
 # The features Rune builds its own tests with.
 rune = { path = "../../../../target/rune-sdk/source/crates/rune" }
 rune-devtools = { path = "../../../../target/rune-sdk/source/crates/rune-devtools", features = ["test-hooks"] }

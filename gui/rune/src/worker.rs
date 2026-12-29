@@ -8,6 +8,7 @@
 //! losing the foreground doesn't wait for a queued command. Dropping the [`Worker`] closes its
 //! queue; the thread then stops every watch and exits without the UI thread joining it.
 
+use crate::appearance::GlassBlur;
 use crate::consent::ClipboardAnswer;
 use crate::hosts::{self, Change, HostEntry};
 use crate::identity::{Identities, KeyError};
@@ -139,6 +140,13 @@ pub trait Device: Send + Sync {
     /// Lay this paper above the whole app. With `exact`, use the drawn frame's colour and opacity
     /// without starting a fade. Called from the render thread, so it must not wait for Android.
     fn paper_bars(&self, frame: BarFrame, exact: bool);
+    /// What blurs the page behind glass, while the system allows blur.
+    fn glass_blur(&self) -> GlassBlur {
+        GlassBlur::Rune
+    }
+    /// Start or stop drawing glass for [`GlassBlur::System`]. Called on the UI thread, before
+    /// the first frame and with every view.
+    fn system_glass(&self, _on: bool) {}
 }
 
 /// Platform services the worker needs besides the network.

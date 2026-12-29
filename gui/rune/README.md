@@ -17,7 +17,7 @@ The app keeps the pages, flow, labels, palette, glass controls and states of the
 | Workspaces | Usage card (`WatchUsage`), workspace cards with project tint, status, harness icons, expandable pane rows, **Open chat**, **New shell** and **New agent**; floating **New workspace** page. |
 | Pane | Breadcrumb, live terminal well (canonical scene projected to a Rune grid; viewport reported from layout), hardware keys, line composer, explicit input state. |
 | Chat | Channel rail, tinted user posts, colored agent names and known harness icons, Coordinator badges, addressed recipients, Markdown, intents/tags, reply sources, attachments with thumbnail preview and save, [chat widgets](../../docs/reference.md) (on Linux with a `bkpr-widget-host` beside the program), upload with draft chips, older-history paging, jump to latest, post receipts. |
-| Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination and notifications status; workspace Coordinator consent dialog. |
+| Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination and notifications status; workspace Coordinator consent dialog. On Android, glass needs Android 17: before it every glass surface is solid and Settings says so instead of offering the controls, and the stored preference is kept. |
 
 Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
 
@@ -53,7 +53,8 @@ Defects of the Slint app that are not copied: overline drawn as strikethrough, t
 Known limits:
 
 - Kitty graphics aren't drawn in panes. The Slint app didn't request them either, so this isn't a regression.
-- Glass is within 2 of 255 levels of the Slint app where it was measured on the emulator. Dark glass over bright content was compared by eye only.
+- Android 17 and later use Android's blur, not Rune's shader. When you open usage details, Android blurs the whole workspace page once, including its floating controls. Those controls keep their tint and rim without a second blur underneath.
+- While Android has blur turned off, for example to save power, glass is solid and Settings says why.
 - No physical phone has been tested. Emulator frame times say nothing about a phone's GPU.
 
 ## Running it
@@ -246,6 +247,7 @@ Debug APKs are signed with this checkout's throwaway key (`target/gui-android/de
 - `src/worker.rs` — transport thread (current-thread Tokio + `LocalSet`), one task per command; uploads and downloads staged in the private cache directory.
 - `src/app.rs`, `src/views/` — Rune views per page (`catalog`, `workspaces`, `pane`, `chat`, `modals`) and the named `--scene` fixtures (`scenes.rs`).
 - `src/ui.rs`, `src/theme.rs`, `src/icons.rs`, `src/fonts.rs` — shared controls (glass pills, panels, switches, sliders, fields, composer), the palette and metrics, icon glyphs, fonts.
+- `src/glass_plan.rs` — where a painted frame divides between the page, which Android 17 blurs, and the sharp foreground above it.
 - `src/appearance.rs`, `src/motion.rs` — the persisted glass preference and its bounds; the motion vocabulary as Rune transitions.
 - `src/presentation_tests.rs` — headless checks on the laid-out tree: solid surfaces and their shadows with glass off, live sliders, saves, page/dialog/toast/reveal motion, touch and wheel scrolling, glass plates under their faces and blur batching.
 - `src/blur_batch_tests.rs` — ignored diagnostics of Rune's backdrop-blur batches and encoded pyramid passes.

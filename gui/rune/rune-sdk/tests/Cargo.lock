@@ -371,21 +371,6 @@ name = "rune-justify"
 version = "0.1.0"
 
 [[package]]
-name = "rune-sdk-tests"
-version = "0.0.0"
-dependencies = [
- "rune",
- "rune-devtools",
- "rune-el",
- "rune-host",
- "rune-runtime",
- "rune-runtime-a11y",
- "rune-runtime-paint",
- "rune-shell",
- "rune-window",
-]
-
-[[package]]
 name = "rune-layout"
 version = "0.0.1"
 
@@ -560,6 +545,22 @@ dependencies = [
  "rune-runtime",
  "rune-spell",
  "rune-text",
+]
+
+[[package]]
+name = "rune-sdk-tests"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "rune",
+ "rune-devtools",
+ "rune-el",
+ "rune-host",
+ "rune-runtime",
+ "rune-runtime-a11y",
+ "rune-runtime-paint",
+ "rune-shell",
+ "rune-window",
 ]
 
 [[package]]

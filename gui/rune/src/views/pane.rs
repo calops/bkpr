@@ -1,6 +1,7 @@
 //! One live pane: terminal header, terminal well, input status and composer.
 
 use crate::app::AppState;
+use crate::appearance::GlassBlur;
 use crate::back::BackLayer;
 use crate::fonts::CellMetrics;
 use crate::icons;
@@ -455,6 +456,10 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
         p.terminal_paper(),
         p.terminal_ink(),
     ));
+    // The terminal overlaps no glass. Rune's own blur batches the back button's with the
+    // composer's if nothing is painted between them; Android's takes what is painted before both
+    // for the page, and redraws only that.
+    let beside_glass = if p.blur == GlassBlur::Rune { 1 } else { -1 };
     let header = row()
         .key("terminal-header")
         .w_full()
@@ -527,9 +532,7 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
         .pb(WELL_EDGE)
         .radius(theme::CARD_RADIUS)
         .fill(p.ink.alpha(if p.dark { 0.13 } else { 0.30 }))
-        // Painted after the composer below it (they never overlap), so nothing drawn between
-        // the back button's blur and the composer's splits Rune's blur batch.
-        .paint_order(1)
+        .paint_order(beside_glass)
         .on_press(|s: &mut AppState| s.act(|model| model.activate_pane()))
         .on_key(|s: &mut AppState, event: &KeyEvent, tx: &mut Tx| {
             let (key, repeat) = (tx.physical_key(), tx.key_repeat());
@@ -574,7 +577,7 @@ pub fn pane(s: &AppState, p: &Palette, insets: Insets, cell: CellMetrics) -> El 
         page = page.child(
             row()
                 .key("input-status")
-                .paint_order(1)
+                .paint_order(beside_glass)
                 .w_full()
                 .h(height)
                 .px(12.0)
