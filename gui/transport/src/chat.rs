@@ -1,8 +1,8 @@
 use super::{
     AuthorityChanged, Config, HostPin, MAX_ACK, MAX_METADATA, NativeClient, NativeRejection,
-    PreparedNative, SessionFence, UserIdentity, control_payload, exchange, native_payload,
+    UserIdentity, control_payload, exchange, native_payload,
     observer::{native_detached, native_lifetime, watch_registered_with_events},
-    prepare,
+    prepare_exact_session,
     prompts::role_activity,
     read_native_response, validate_identity,
 };
@@ -247,7 +247,7 @@ pub async fn watch_channel(
     if *stop.borrow() || stop.has_changed().is_err() || transcript.is_closed() {
         return Ok(());
     }
-    let prepared = prepare_channel_session(config, pin, session)?;
+    let prepared = prepare_exact_session(config, pin, session)?;
     watch_registered_with_events(
         config,
         identity,
@@ -366,7 +366,7 @@ pub async fn post_channel(
             bindings: Vec::new(),
         };
         request.validate()?;
-        let prepared = prepare_channel_session(config, pin, session)?;
+        let prepared = prepare_exact_session(config, pin, session)?;
         timeout(
             deadline,
             exchange(config, identity, prepared, None, async |client, _| {
@@ -450,7 +450,7 @@ pub async fn upload_channel_file(
         alt_text: None,
     };
     spec.validate()?;
-    let prepared = prepare_channel_session(config, pin, session)?;
+    let prepared = prepare_exact_session(config, pin, session)?;
     let mut verified = None;
     let outcome = {
         let verified = &mut verified;
@@ -846,7 +846,7 @@ pub async fn find_workspace_channel(
     after: Option<ChannelId>,
     deadline: Duration,
 ) -> Result<Option<ChannelEntry>> {
-    let prepared = prepare_channel_session(config, pin, session)?;
+    let prepared = prepare_exact_session(config, pin, session)?;
     timeout(deadline, async move {
         let (_, found) = exchange(config, identity, prepared, None, async |client, _| {
             let mut after = after;
@@ -886,7 +886,7 @@ pub async fn read_channel_member_names(
     selected: &ChannelEntry,
     deadline: Duration,
 ) -> Result<ChannelMemberNames> {
-    let prepared = prepare_channel_session(config, pin, session)?;
+    let prepared = prepare_exact_session(config, pin, session)?;
     let (_, names) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
@@ -1224,7 +1224,7 @@ where
         attachment_id: attachment_id.clone(),
     };
     request.validate()?;
-    let prepared = prepare_channel_session(config, pin, session)?;
+    let prepared = prepare_exact_session(config, pin, session)?;
     let (_, received) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
@@ -1295,7 +1295,7 @@ async fn read_channels(
         unreachable!();
     };
     request.validate()?;
-    let prepared = prepare_channel_session(config, pin, session)?;
+    let prepared = prepare_exact_session(config, pin, session)?;
     let (_, response) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
@@ -1305,23 +1305,6 @@ async fn read_channels(
     .await
     .context("foreground SSH channel read deadline expired")??;
     Ok(response)
-}
-
-fn prepare_channel_session<'a>(
-    config: &Config,
-    pin: &HostPin,
-    session: &'a SessionInfo,
-) -> Result<PreparedNative<'a>> {
-    prepare(
-        config,
-        pin,
-        session.name.clone(),
-        Some(SessionFence {
-            session_id: &session.session_id,
-            daemon_id: &session.daemon_id,
-            session_instance_id: Some(&session.session_instance_id),
-        }),
-    )
 }
 
 fn channel_payload(payload: Payload) -> Result<ChannelResponse> {

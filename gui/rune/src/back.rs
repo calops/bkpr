@@ -24,7 +24,7 @@ pub enum BackLayer {
     Viewer,
     /// The chat's full-screen widget.
     Widget,
-    /// A dialog of the remote pages.
+    /// A dialog for host setup or choosing a managed agent.
     Modal,
     /// The quota details.
     Usage,
@@ -51,7 +51,7 @@ enum Subject {
     Prompt(PromptId),
     Image(Place, Key),
     Widget(Place, u64),
-    Dialog(Place, Modal),
+    Dialog(Place, Occurrence),
     Usage(UsageRef),
     Place(Place),
 }
@@ -131,7 +131,7 @@ impl BackGesture {
     }
 
     /// Whether the end of a gesture is still to come.
-    fn owed(&self) -> bool {
+    pub(crate) fn owed(&self) -> bool {
         matches!(self.phase, Phase::Held { .. } | Phase::Lost)
     }
 
@@ -237,7 +237,7 @@ impl AppState {
                 Subject::Widget(self.place(), run)
             }
             BackLayer::Modal | BackLayer::NewWorkspace => {
-                Subject::Dialog(self.place(), model.modal.clone()?)
+                Subject::Dialog(self.place(), model.modal.as_ref()?.form())
             }
             BackLayer::Usage => Subject::Usage(model.visit()?.shown_usage()?),
             BackLayer::ChannelMenu | BackLayer::Page => Subject::Place(self.place()),
@@ -272,9 +272,8 @@ impl AppState {
                             .and_then(|chat| chat.widgets.maximized())
                             .is_some_and(|(shown, _)| shown == *run)
                 }
-                Subject::Dialog(place, modal) => {
-                    self.place() == *place
-                        && (model.modal.as_ref()).is_some_and(|shown| shown.same_form(modal))
+                Subject::Dialog(place, form) => {
+                    self.place() == *place && model.modal.as_ref().map(Modal::form) == Some(*form)
                 }
                 Subject::Usage(shown) => {
                     model.visit().is_some_and(|visit| visit.shows_usage(shown))
@@ -518,6 +517,9 @@ impl AppState {
                     },
                     _ => Phase::Idle,
                 };
+                if self.model.open_confirmed_agent() {
+                    self.flush();
+                }
                 true
             }
             BackGestureEvent::Committed => {
@@ -555,12 +557,15 @@ fn on_back_gesture(state: &mut AppState, event: BackGestureEvent, tx: &mut Tx) -
     let closing = matches!(event, BackGestureEvent::Committed)
         .then(|| state.back_target().filter(|target| target.dismissible))
         .flatten();
+    let page = state.model.page;
     let used = state.back_gesture(event);
     let moves = match event {
         BackGestureEvent::Committed => closing
             .as_ref()
             .is_some_and(|target| !state.presents(target)),
-        BackGestureEvent::Cancelled => matches!(state.gesture.phase, Phase::Returning { .. }),
+        BackGestureEvent::Cancelled => {
+            page != state.model.page || matches!(state.gesture.phase, Phase::Returning { .. })
+        }
         _ => false,
     };
     if moves && closing.is_some_and(|target| target.layer == BackLayer::Alert) {

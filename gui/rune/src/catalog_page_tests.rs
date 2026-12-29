@@ -5,7 +5,9 @@ use super::{
     elements, glass, hold_back, keyed, offset, painted, scene, scroll_part_way, tap,
 };
 use crate::fixtures;
-use crate::model::{Conn, Creation, Summary};
+use crate::model::{AgentChoices, Conn, Creation, Event, Fault, Modal, Summary};
+use bkpr_foreground_transport::CreationOutcome;
+use bkpr_protocol::HarnessKind;
 use rune::BackGestureEvent;
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
@@ -671,6 +673,239 @@ fn creation_status_and_its_diagnostic_leave_the_action_row_clear() {
         keyed(&shown, "creation-error").text.as_deref(),
         Some(diagnostic)
     );
+}
+
+const NEW_AGENT: &str = "new-agent-workspace-rune";
+const NEW_SHELL: &str = "new-shell-workspace-rune";
+const HARNESS_STATUS: &str = "managed-harness-status";
+
+fn agent_picker(stepper: &mut Stepper) -> u64 {
+    tap(stepper, NEW_AGENT);
+    stepper.step_frames(30).expect("open picker");
+    let Some(Modal::NewAgent { picker, .. }) = &stepper.state().model.modal else {
+        panic!("no managed agent picker");
+    };
+    let AgentChoices::Loading(read) = &picker.choices else {
+        panic!("picker should wait for the host");
+    };
+    read.generation
+}
+
+fn show_agent_choices(
+    stepper: &mut Stepper,
+    generation: u64,
+    result: Result<Vec<HarnessKind>, Fault>,
+) {
+    stepper.update(move |s: &mut AppState, _: &mut Tx| {
+        s.handle(Event::ManagedHarnesses { generation, result });
+    });
+    stepper.step_frames(30).expect("show picker result");
+}
+
+#[test]
+fn managed_agent_picker_distinguishes_loading_empty_and_older_host() {
+    let mut stepper = scene("workspaces", PHONE, false, glass(false));
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.backend = Backend::Recorded(Vec::new());
+    });
+    stepper.step_frame().expect("recorded backend");
+    for (result, message) in [
+        (
+            Ok(Vec::new()),
+            "No managed harnesses are available to this client.",
+        ),
+        (
+            Err(Fault::other("Update Bkpr on this host to start agents")),
+            "Update Bkpr on this host to start agents",
+        ),
+    ] {
+        let generation = agent_picker(&mut stepper);
+        let shown = elements(&stepper);
+        assert_eq!(
+            keyed(&shown, HARNESS_STATUS).text.as_deref(),
+            Some("Checking the host for managed harnesses…")
+        );
+        assert!(keyed(&shown, "close-agent-picker").focused);
+        assert!(!keyed(&shown, NEW_AGENT).focused);
+        show_agent_choices(&mut stepper, generation, result);
+        assert_eq!(
+            keyed(&elements(&stepper), HARNESS_STATUS).text.as_deref(),
+            Some(message)
+        );
+        assert!(!painted(&stepper, "start-agent-claude"));
+        hold_back(&mut stepper, 0.6);
+        back(&mut stepper, BackGestureEvent::Committed);
+        stepper.step_frames(30).expect("Back to workspace");
+        assert_eq!(stepper.state().model.page, Page::Workspaces);
+        assert!(stepper.state().model.modal.is_none());
+    }
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.act(|model| model.set_foreground(false));
+        s.act(|model| model.set_foreground(true));
+        s.backend = Backend::Recorded(Vec::new());
+    });
+    stepper.step_frames(30).expect("retained offline catalog");
+    tap(&mut stepper, NEW_AGENT);
+    stepper
+        .step_frames(30)
+        .expect("press unavailable agent picker");
+    assert!(stepper.state().model.modal.is_none());
+    let Backend::Recorded(commands) = &stepper.state().backend else {
+        panic!("expected recorded commands");
+    };
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command == "list managed harnesses")
+    );
+}
+
+#[test]
+fn managed_agent_actions_fit_narrow_scaled_text_and_dispatch_the_selected_harness() {
+    let mut stepper = scene("workspaces", (280.0, PHONE.1), false, glass(false));
+    stepper.runtime_mut().set_system_text_scale(2.0);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.model.visits[0].usage = Default::default();
+        s.backend = Backend::Recorded(Vec::new());
+    });
+    stepper.step_frames(30).expect("narrow scaled workspace");
+    let shown = elements(&stepper);
+    let agent = keyed(&shown, NEW_AGENT);
+    let shell = keyed(&shown, NEW_SHELL);
+    let [x, y, w, h] = agent.rect;
+    assert!(x > 0.0 && x + w < 280.0 && h >= 44.0);
+    assert!(y >= shell.rect[1] + shell.rect[3]);
+    for (button, label) in [(shell, "New shell"), (agent, "New agent")] {
+        assert!(shown.iter().any(|child| {
+            child.path.starts_with(&button.path)
+                && child.text.as_deref() == Some(label)
+                && !child.text_cut
+        }));
+    }
+    let generation = agent_picker(&mut stepper);
+    show_agent_choices(
+        &mut stepper,
+        generation,
+        Ok(vec![HarnessKind::Claude, HarnessKind::Opencode]),
+    );
+    let shown = elements(&stepper);
+    let choice = keyed(&shown, "start-agent-opencode");
+    assert_eq!(choice.label.as_deref(), Some("Start OpenCode"));
+    assert!(choice.visible[2] >= choice.rect[2] - 1.0 && choice.visible[3] >= 44.0);
+    assert!(!painted(&stepper, "start-agent-codex"));
+    tap(&mut stepper, "start-agent-opencode");
+    stepper.step_frames(30).expect("selected harness pending");
+    assert_eq!(
+        keyed(&elements(&stepper), HARNESS_STATUS).text.as_deref(),
+        Some("Starting agent…")
+    );
+    assert!(!painted(&stepper, "start-agent-opencode"));
+    let Backend::Recorded(commands) = &stepper.state().backend else {
+        panic!("expected recorded commands");
+    };
+    assert_eq!(
+        commands
+            .iter()
+            .map(String::as_str)
+            .filter(|command| command.starts_with("create "))
+            .collect::<Vec<_>>(),
+        ["create opencode in workspace-rune"]
+    );
+}
+
+#[test]
+fn managed_agent_receipt_waits_for_predictive_back_to_commit_or_cancel() {
+    for cancel in [false, true] {
+        let mut stepper = scene("workspaces", PHONE, false, glass(false));
+        stepper.update(|s: &mut AppState, _: &mut Tx| {
+            s.backend = Backend::Recorded(Vec::new());
+        });
+        stepper.step_frame().expect("recorded backend");
+        let list = agent_picker(&mut stepper);
+        show_agent_choices(&mut stepper, list, Ok(vec![HarnessKind::Claude]));
+
+        let launch = Rc::new(RefCell::new(None));
+        let out = launch.clone();
+        stepper.update(move |s: &mut AppState, _: &mut Tx| {
+            s.model.start_agent(HarnessKind::Claude);
+            let commands = s.model.take_commands();
+            let [Command::CreateAgent { generation, .. }] = commands.as_slice() else {
+                panic!("expected one launch");
+            };
+            *out.borrow_mut() = Some(*generation);
+        });
+        stepper.step_frames(30).expect("launch pending");
+        let generation = launch.borrow().expect("launch generation");
+        let mut catalog = fixtures::catalog();
+        catalog.revision += 1;
+        let mut pane = catalog.workspaces[0].panes[1].clone();
+        pane.pane_id = "pane-new-claude".into();
+        catalog.workspaces[0].panes.push(pane);
+        hold_back(&mut stepper, 0.6);
+        stepper.update(move |s: &mut AppState, tx: &mut Tx| {
+            s.receive(
+                Event::Created {
+                    generation,
+                    outcome: CreationOutcome::Accepted {
+                        catalog,
+                        pane_id: "pane-new-claude".into(),
+                    },
+                },
+                tx,
+            );
+        });
+        stepper
+            .step_frames(30)
+            .expect("accepted receipt while Back is held");
+        assert_eq!(stepper.state().model.page, Page::Workspaces);
+        assert_eq!(
+            keyed(&elements(&stepper), HARNESS_STATUS).text.as_deref(),
+            Some("Agent started.")
+        );
+        let Backend::Recorded(commands) = &stepper.state().backend else {
+            panic!("expected recorded commands");
+        };
+        assert!(
+            !commands
+                .iter()
+                .any(|command| command.starts_with("watch pane "))
+        );
+
+        back(
+            &mut stepper,
+            if cancel {
+                BackGestureEvent::Cancelled
+            } else {
+                BackGestureEvent::Committed
+            },
+        );
+        stepper.step_frames(30).expect("resolve Back");
+        let state = stepper.state();
+        assert!(state.model.modal.is_none());
+        let Backend::Recorded(commands) = &state.backend else {
+            panic!("expected recorded commands");
+        };
+        if cancel {
+            assert_eq!(state.model.page, Page::Pane);
+            assert_eq!(
+                state.model.pane.as_ref().unwrap().pane_id,
+                "pane-new-claude"
+            );
+            assert!(
+                commands
+                    .iter()
+                    .any(|command| command == "watch pane pane-new-claude")
+            );
+        } else {
+            assert_eq!(state.model.page, Page::Workspaces);
+            assert!(state.model.pane.is_none());
+            assert!(
+                !commands
+                    .iter()
+                    .any(|command| command.starts_with("watch pane "))
+            );
+        }
+    }
 }
 
 #[test]

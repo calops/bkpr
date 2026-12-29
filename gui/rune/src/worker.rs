@@ -21,11 +21,12 @@ use bkpr_foreground_transport::{
     CreationOutcome, DownloadedAttachment, Endpoint, HostProfile, MAX_ATTACHMENT_BYTES,
     PaneInputOutcome, PaneInputSender, PaneScene, PostOutcome, RoleApproval, RoleDecision,
     SessionListFailed, SessionRefused, Size, SshPasswordAvailable, UsageView, UserIdentity,
-    clipboard_channel, create_shell, discover_host_key, download_attachment_with_progress,
-    enroll_ssh_key, find_workspace_channel, list_existing_panes, list_existing_sessions,
-    list_workspace_channels, new_post_key, pane_input_channel, post_channel, read_attachment,
-    read_attachment_preview, read_channel_history, read_channel_member_names, upload_channel_file,
-    watch_channel, watch_existing_with_input, watch_role_approvals, watch_usage,
+    clipboard_channel, create_agent, create_shell, discover_host_key,
+    download_attachment_with_progress, enroll_ssh_key, find_workspace_channel, list_existing_panes,
+    list_existing_sessions, list_managed_harnesses, list_workspace_channels, new_post_key,
+    pane_input_channel, post_channel, read_attachment, read_attachment_preview,
+    read_channel_history, read_channel_member_names, upload_channel_file, watch_channel,
+    watch_existing_with_input, watch_role_approvals, watch_usage,
 };
 use bkpr_mobile_core::chat_draft::PostRequest;
 use bkpr_mobile_core::chat_images::{
@@ -57,6 +58,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// Bound for each discovery, history, post or creation exchange.
 const DEADLINE: Duration = Duration::from_secs(30);
+
+const CREATION_SIZE: Size = Size {
+    cols: 80,
+    rows: 24,
+    cell_width: 8,
+    cell_height: 16,
+};
 /// Outer bound for key installation, above the transport's own timeouts.
 const ENROLL_DEADLINE: Duration = Duration::from_secs(60);
 /// Bound for uploads and saves.
@@ -990,6 +998,8 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
         Command::ListSessions { remote, .. }
         | Command::Summary { remote, .. }
         | Command::OpenSession { remote, .. }
+        | Command::ListManagedHarnesses { remote, .. }
+        | Command::CreateAgent { remote, .. }
         | Command::Create { remote, .. }
         | Command::WatchUsage { remote, .. }
         | Command::WatchPane { remote, .. }
@@ -1156,6 +1166,59 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                 });
             });
         }
+        Command::ListManagedHarnesses {
+            generation,
+            session,
+            cancel,
+            ..
+        } => {
+            tokio::task::spawn_local(async move {
+                let Endpoint {
+                    config,
+                    pin,
+                    identity,
+                } = &*endpoint;
+                let result = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    result = list_managed_harnesses(config, pin, identity, &session, DEADLINE) =>
+                        result.map_err(|error| fault(&error)),
+                };
+                sink(Event::ManagedHarnesses { generation, result });
+            });
+        }
+        Command::CreateAgent {
+            generation,
+            session,
+            workspace,
+            kind,
+            cancel,
+            ..
+        } => {
+            tokio::task::spawn_local(async move {
+                let Endpoint {
+                    config,
+                    pin,
+                    identity,
+                } = &*endpoint;
+                let outcome = create_agent(
+                    config,
+                    pin,
+                    identity,
+                    &session,
+                    &workspace,
+                    kind,
+                    CREATION_SIZE,
+                    DEADLINE,
+                    cancel.cancelled(),
+                )
+                .await;
+                sink(Event::Created {
+                    generation,
+                    outcome,
+                });
+            });
+        }
         Command::Create {
             generation,
             session,
@@ -1176,12 +1239,7 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     &session,
                     workspace.as_deref(),
                     name,
-                    Size {
-                        cols: 80,
-                        rows: 24,
-                        cell_width: 8,
-                        cell_height: 16,
-                    },
+                    CREATION_SIZE,
                     DEADLINE,
                     std::future::pending(),
                 )
@@ -1992,10 +2050,16 @@ fn not_connected(command: Command, sink: &Sink) {
             generation,
             result: Err(fault),
         }),
-        Command::Create { generation, .. } => sink(Event::Created {
+        Command::ListManagedHarnesses { generation, .. } => sink(Event::ManagedHarnesses {
             generation,
-            outcome: CreationOutcome::Rejected(fault.message),
+            result: Err(fault),
         }),
+        Command::Create { generation, .. } | Command::CreateAgent { generation, .. } => {
+            sink(Event::Created {
+                generation,
+                outcome: CreationOutcome::Rejected(fault.message),
+            })
+        }
         Command::WatchUsage { generation, .. } => sink(Event::Usage {
             generation,
             result: Err(fault.message),

@@ -9,7 +9,7 @@ use crate::chat::{Chat, editor_selection, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
 use crate::model::{
-    Command, Downloads, Event, Modal, Model, Occurrence, Page, SubmitFate, UsageRef,
+    Command, Downloads, Event, Fault, Modal, Model, Occurrence, Page, SubmitFate, UsageRef,
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
@@ -22,7 +22,7 @@ use crate::views::usage::UsageCard;
 use crate::widgets::{Room, Widgets};
 use crate::worker::{Device, PushService, Services, Sink, Worker, endpoint};
 use crate::{demo, fonts, motion, views};
-use bkpr_foreground_transport::{ChannelUpdate, PostOutcome};
+use bkpr_foreground_transport::{ChannelUpdate, CreationOutcome, PostOutcome};
 use bkpr_mobile_core::chat_widgets::Sight;
 use bkpr_mobile_core::push::TAP_OPENING;
 use rune::{
@@ -238,19 +238,34 @@ impl AppState {
     }
 
     fn execute(&mut self, command: Command) {
-        let line = match &command {
-            Command::PaneInput { submit, .. } => *submit,
-            _ => None,
-        };
         match &mut self.backend {
             Backend::Live(worker) => {
+                let (line, catalog, launch) = match &command {
+                    Command::PaneInput { submit, .. } => (*submit, None, None),
+                    Command::ListManagedHarnesses { generation, .. } => {
+                        (None, Some(*generation), None)
+                    }
+                    Command::CreateAgent { generation, .. } => (None, None, Some(*generation)),
+                    _ => (None, None, None),
+                };
                 if !worker.send(command) {
+                    const STOPPED: &str = "The transport stopped. Restart the app.";
                     if let Some(line) = line {
                         self.lines.settle(line, SubmitFate::NotSent);
                     }
+                    if let Some(generation) = catalog {
+                        self.apply(Event::ManagedHarnesses {
+                            generation,
+                            result: Err(Fault::other(STOPPED)),
+                        });
+                    } else if let Some(generation) = launch {
+                        self.apply(Event::Created {
+                            generation,
+                            outcome: CreationOutcome::Rejected(STOPPED.into()),
+                        });
+                    }
                     self.model.cancel_tap();
-                    self.model
-                        .show_toast("The transport stopped. Restart the app.");
+                    self.model.show_toast(STOPPED);
                 }
             }
             Backend::Demo => {
@@ -284,6 +299,9 @@ impl AppState {
     /// Apply a backend result and send any follow-up it requires.
     pub fn handle(&mut self, event: Event) {
         self.apply(event);
+        if !self.gesture.owed() {
+            self.model.open_confirmed_agent();
+        }
         self.flush();
     }
 

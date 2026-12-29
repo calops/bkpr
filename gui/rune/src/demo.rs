@@ -81,6 +81,14 @@ pub fn answer(command: Command) -> Vec<Event> {
             generation,
             result: Ok(fixtures::catalog()),
         }],
+        Command::ListManagedHarnesses { generation, .. } => vec![Event::ManagedHarnesses {
+            generation,
+            result: Err(Fault::other("The offline demo cannot check a host for managed harnesses.")),
+        }],
+        Command::CreateAgent { generation, .. } => vec![Event::Created {
+            generation,
+            outcome: CreationOutcome::Rejected("The offline demo does not start agents.".into()),
+        }],
         Command::Create { generation, .. } => vec![Event::Created {
             generation,
             outcome: CreationOutcome::Rejected(
