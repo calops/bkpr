@@ -618,21 +618,16 @@ mod tests {
                 bail!("upload canceled")
             })
             .unwrap();
-        let mut fd = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(&ui.wake),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
+        assert!(bkpr_unix::readable(&ui.wake, Duration::from_secs(2)).unwrap());
         assert!(observing.latest().unwrap().is_empty());
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        assert!(bkpr_unix::readable(&ui.wake, Duration::ZERO).unwrap());
         cancel.send(()).unwrap();
         let mut completed: Vec<Completion<()>> = retiring.finish().unwrap();
         assert_eq!(
             completed.pop().unwrap().result.unwrap_err().to_string(),
             "upload canceled"
         );
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 0) }, 1);
+        assert!(bkpr_unix::readable(&ui.wake, Duration::ZERO).unwrap());
         assert!(ui.latest().unwrap().is_empty());
     }
 

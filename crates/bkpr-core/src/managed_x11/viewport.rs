@@ -18,7 +18,7 @@ use x11rb::{
     rust_connection::{DefaultStream, RustConnection},
 };
 
-use super::supervisor::{poll, pollfd};
+use bkpr_unix::{PollFd, PollFlags, poll_until};
 
 pub(super) fn serve(control: &UnixStream, display: u16, pid: u32, cookie: &[u8]) -> Result<()> {
     let socket = UnixStream::connect(format!("/tmp/.X11-unix/X{display}"))?;
@@ -92,12 +92,9 @@ impl Viewport {
     }
 
     fn serve(mut self, mut control: &UnixStream) -> Result<()> {
-        let mut fds = [
-            pollfd(control.as_raw_fd()),
-            pollfd(self.x.stream().as_raw_fd()),
-        ];
+        let mut control_ready = false;
         loop {
-            if fds[0].revents != 0 {
+            if control_ready {
                 let mut bytes = [0; 4];
                 let count = control.read(&mut bytes)?;
                 if count == 0 {
@@ -131,7 +128,12 @@ impl Viewport {
                     _ => {}
                 }
             }
-            poll(&mut fds, exhausts_budget.then(std::time::Instant::now))?;
+            let mut fds = [
+                PollFd::new(control, PollFlags::IN),
+                PollFd::new(self.x.stream(), PollFlags::IN),
+            ];
+            poll_until(&mut fds, exhausts_budget.then(std::time::Instant::now))?;
+            control_ready = !fds[0].revents().is_empty();
         }
     }
 

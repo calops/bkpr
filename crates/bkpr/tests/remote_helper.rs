@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::OwnedFd,
         unix::{
             fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -233,13 +233,8 @@ fn bind_probe(socket: &Path) -> Result<UnixListener> {
 }
 
 fn accept_probe(listener: &UnixListener) -> Result<(UnixStream, Operation)> {
-    let mut ready = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
     ensure!(
-        unsafe { libc::poll(&mut ready, 1, 3000) } == 1,
+        bkpr_unix::readable(listener, Duration::from_secs(3))?,
         "helper did not connect to the expected native endpoint"
     );
     let (mut peer, _) = listener.accept()?;

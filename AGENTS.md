@@ -51,7 +51,7 @@ The workspace uses these packages. Keep implementation boundaries real, without 
 | `bkpr-terminal-engine` | Library | Backend terminal-emulation adapter: ingest application output, extract canonical state, encode input and expose terminal effects. Not a frontend renderer or PTY manager. |
 | `bkpr-rfb` | Library | Headless RFB viewer: decode a connected stream into a bounded framebuffer, report completed updates and send typed input. No workspace policy or rendering. |
 | `bkpr-widget-client` | Library | Client side of chat widgets: find and start the sandboxed programs, ask for frames, check replies and pace them. No UI framework or placement. |
-| `bkpr-unix` | Library | Typed Unix process ownership shared by the backend and command-line programs. No product policy. |
+| `bkpr-unix` | Library | Typed Unix process ownership and descriptor waits shared by the backend, clients and command-line programs. No product policy. |
 
 - Separate crates don't require separate processes. `bkpr` calls its client library in-process; `bkprd` runs separately. Utility commands don't initialize drawing or require a TTY. Starting the local daemon on demand doesn't make the client its lifetime owner.
 - Clients consume the protocol, not backend implementation internals. Keep workspace, harness, broker and metadata services in the backend. Focus, viewport, terminal capabilities and consent presentation are client-local concerns. Frontend annotations can't overwrite backend facts.

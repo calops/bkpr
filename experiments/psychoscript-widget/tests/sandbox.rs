@@ -411,16 +411,16 @@ fn attempt() {
 fn a_runaway_regular_expression_never_answers_and_dies_when_killed() {
     let mut host =
         Host::start("module.exports={render(){/^(a+)+$/.test('a'.repeat(40)+'b');return null}}");
-    std::thread::sleep(Duration::from_secs(1));
-    let mut ready = libc::pollfd {
-        fd: std::os::fd::AsRawFd::as_raw_fd(&host.2),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one initialized descriptor that outlives the call.
-    assert_eq!(unsafe { libc::poll(&mut ready, 1, 0) }, 0);
-    host.0.kill().unwrap();
-    assert_eq!(host.0.wait().unwrap().signal(), Some(libc::SIGKILL));
+    let (sender, answer) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let Host(child, _, output) = &mut host;
+        scope.spawn(move || sender.send(output.read(&mut [0]).unwrap()));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(answer.try_recv().is_err());
+        child.kill().unwrap();
+        assert_eq!(answer.recv().unwrap(), 0);
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    });
 }
 
 /// Only a run without input may change the cache, and the next start uses it.

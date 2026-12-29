@@ -418,10 +418,7 @@ mod tests {
         assert!(read_request("-", br#"{"version":12,"op":"notifications","request":{"method":"push","request":{"method":"public_key","unexpected":"secret"}}}"#.as_slice()).is_err());
     }
 
-    use std::os::{
-        fd::AsRawFd,
-        unix::{fs::PermissionsExt, net::UnixListener},
-    };
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
     use std::time::Duration;
 
     #[test]
@@ -432,12 +429,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         let server = std::thread::spawn(move || {
-            let mut ready = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(unsafe { libc::poll(&mut ready, 1, 3000) }, 1);
+            assert!(bkpr_unix::readable(&listener, Duration::from_secs(3)).unwrap());
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))

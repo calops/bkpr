@@ -8,9 +8,9 @@ use crate::tree::Owner;
 use anyhow::Result;
 use bkpr_tui_framework::dnd::{Device, Event, MachineId};
 use bkpr_tui_framework::{HitMap, Rect};
+use bkpr_unix::{PollFd, PollFlags};
 use std::{
     io::Write,
-    os::fd::AsRawFd,
     time::{Duration, Instant},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -73,13 +73,9 @@ impl ComposerDrop {
         self.destination.map(|destination| destination.owner)
     }
 
-    pub(super) fn poll(&self) -> Option<libc::pollfd> {
+    pub(super) fn poll(&self) -> Option<PollFd<'_>> {
         let worker = self.worker.as_ref().filter(|worker| worker.is_full())?;
-        Some(libc::pollfd {
-            fd: worker.wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        })
+        Some(PollFd::new(&worker.wake, PollFlags::IN))
     }
 
     pub(super) fn timeout(&self, timeout: i32, now: Instant) -> i32 {

@@ -5,17 +5,12 @@ const FIXTURE: &str = "managed_x11::supervisor::cleanup_tests::adoption_fixture"
 const DEADLINE: Duration = Duration::from_secs(5);
 
 fn pidfd(pid: u32) -> OwnedFd {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
-    assert!(fd >= 0, "pidfd_open: {}", io::Error::last_os_error());
-    unsafe { OwnedFd::from_raw_fd(fd) }
+    let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+    rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap()
 }
 
 fn exited(fd: &OwnedFd, timeout: Duration) -> bool {
-    poll(
-        &mut [pollfd(fd.as_raw_fd())],
-        Some(Instant::now() + timeout),
-    )
-    .unwrap()
+    bkpr_unix::readable(fd, timeout).unwrap()
 }
 
 #[test]

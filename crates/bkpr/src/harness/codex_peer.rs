@@ -1,4 +1,5 @@
 //! Narrow provenance port of core transport.rs/harness_process.rs; keep kernel birth checks aligned.
+use bkpr_unix::{PollFd, PollFlags, poll_until};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
@@ -85,38 +86,21 @@ impl Peer {
         self.pinned()?;
         handoff()?;
         let mut descriptors = [
-            libc::pollfd {
-                fd: relay.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: exit.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            PollFd::new(relay, PollFlags::IN),
+            PollFd::new(&exit, PollFlags::IN),
         ];
-        loop {
-            // EOF, relay shutdown and unsolicited control traffic all end the lease.
-            if unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) } >= 0 {
-                return Ok(());
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
+        // EOF, relay shutdown and unsolicited control traffic all end the lease.
+        poll_until(&mut descriptors, None)?;
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
     fn pinned(&self) -> Result<()> {
-        let mut poll = libc::pollfd {
-            fd: self.pidfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
         ensure!(
-            unsafe { libc::poll(&mut poll, 1, 0) } == 0 && poll.revents == 0,
+            matches!(
+                bkpr_unix::readable(&self.pidfd, std::time::Duration::ZERO),
+                Ok(false)
+            ),
             "Codex relay original socket peer exited"
         );
         Ok(())

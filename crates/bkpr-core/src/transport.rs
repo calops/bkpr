@@ -3,6 +3,7 @@
 //! One framing, admission and response-drain implementation serves both roles.
 
 use crate::registry::{Registry, RegistryBusy, SessionClosing, sessions::NativeAuthorityFailure};
+use bkpr_unix::{PollFd, PollFlags, poll_one};
 mod administration;
 mod bulk_files;
 mod capacity;
@@ -1146,26 +1147,15 @@ impl Write for ResponseWriter<'_> {
             match error.kind() {
                 std::io::ErrorKind::Interrupted => continue,
                 std::io::ErrorKind::WouldBlock => {
-                    let mut descriptor = libc::pollfd {
-                        fd: self.stream.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
                     let wait = if self.active.is_some() {
                         timeout.min(Duration::from_millis(100))
                     } else {
                         timeout
                     };
-                    let millis = wait.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
-                    let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
-                    if ready == 0 {
-                        continue;
-                    }
-                    if ready < 0 {
-                        let error = std::io::Error::last_os_error();
-                        if error.kind() != std::io::ErrorKind::Interrupted {
-                            return Err(error);
-                        }
+                    if let Err(error) = poll_one(self.stream, PollFlags::OUT, Some(wait))
+                        && error.kind() != std::io::ErrorKind::Interrupted
+                    {
+                        return Err(error);
                     }
                 }
                 _ => return Err(error),
@@ -1220,19 +1210,14 @@ impl ResponseWriter<'_> {
 }
 
 fn peer_connected(stream: &UnixStream) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
+    let events = match poll_one(stream, PollFlags::IN, Some(Duration::ZERO)) {
+        Ok(events) => events,
+        Err(error) => return error.kind() == std::io::ErrorKind::Interrupted,
     };
-    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-    if result < 0 {
-        return std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
-    }
-    if descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+    if events.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
         return false;
     }
-    if descriptor.revents & libc::POLLIN != 0 {
+    if events.contains(PollFlags::IN) {
         let mut byte = 0_u8;
         let count = unsafe {
             libc::recv(
@@ -1297,14 +1282,8 @@ fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
     );
     let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
     let process = crate::harness_process::process(credential.pid)?.context("Unix peer exited")?;
-    let mut poll = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let result = unsafe { libc::poll(&mut poll, 1, 0) };
     anyhow::ensure!(
-        result == 0 && poll.revents == 0,
+        matches!(bkpr_unix::readable(&pidfd, Duration::ZERO), Ok(false)),
         "Unix socket peer exited or changed birth"
     );
     Ok(crate::harness::Peer {
@@ -1390,38 +1369,29 @@ fn wait_for_accept(
     shutdown: &AtomicBool,
 ) -> Result<bool> {
     let mut descriptors = [
-        libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
+        PollFd::new(listener, PollFlags::IN),
+        PollFd::new(wake, PollFlags::IN),
     ];
     loop {
         if shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let result = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, -1) };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
+        match bkpr_unix::poll(&mut descriptors, None) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         }
         if shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
         if descriptors.iter().any(|descriptor| {
-            descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+            descriptor
+                .revents()
+                .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
         }) {
             bail!("pane listener or shutdown wake descriptor closed");
         }
-        if descriptors[0].revents & libc::POLLIN != 0 {
+        if descriptors[0].revents().contains(PollFlags::IN) {
             return Ok(true);
         }
     }

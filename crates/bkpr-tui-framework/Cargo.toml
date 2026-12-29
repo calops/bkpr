@@ -12,6 +12,7 @@ crossterm = { version = "=0.29.0", default-features = false }
 termwiz = { version = "=0.23.3", default-features = false }
 hashlink = "0.12.2"
 hmac = "0.12"
+bkpr-unix = { path = "../bkpr-unix" }
 libc = "0.2"
 nucleo-matcher = "0.3"
 palette = { version = "=0.7.7", default-features = false, features = ["std"] }

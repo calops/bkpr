@@ -1,4 +1,5 @@
 use super::*;
+use bkpr_unix::{PollFd, PollFlags};
 use std::os::fd::{FromRawFd, OwnedFd};
 
 /// The owner's kernel lifetime is retained independently of inherited sockets.
@@ -88,13 +89,7 @@ impl ClientOwner {
         }
     }
     pub(crate) fn is_alive(&self) -> bool {
-        let mut descriptor = libc::pollfd {
-            fd: self.exit.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-        result == 0 && descriptor.revents == 0
+        matches!(bkpr_unix::readable(&self.exit, Duration::ZERO), Ok(false))
     }
     pub(crate) fn validate(&self, stream: &UnixStream) -> Result<()> {
         let (pid, uid, version) = kernel_peer(stream)?;
@@ -231,14 +226,9 @@ pub(crate) fn send_lifetime_event(stream: &UnixStream, bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn lifetime_connected(stream: &UnixStream) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
     // A lifetime stream accepts no traffic after registration; readiness means
     // either EOF or a protocol violation, neither can authorize takeover.
-    unsafe { libc::poll(&mut descriptor, 1, 0) == 0 && descriptor.revents == 0 }
+    matches!(bkpr_unix::readable(stream, Duration::ZERO), Ok(false))
 }
 
 pub(super) fn watch_client(
@@ -251,34 +241,18 @@ pub(super) fn watch_client(
             return;
         }
         let mut descriptors = [
-            libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: client.owner().exit.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(&client.owner().exit, PollFlags::IN),
         ];
-        let result = unsafe {
-            libc::poll(
-                descriptors.as_mut_ptr(),
-                descriptors.len() as libc::nfds_t,
-                -1,
-            )
-        };
-        if result < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break "disconnected";
+        match bkpr_unix::poll(&mut descriptors, None) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break "disconnected",
         }
-        if descriptors[1].revents != 0 {
+        if !descriptors[1].revents().is_empty() {
             break "owner_exited";
         }
-        if descriptors[0].revents != 0 {
+        if !descriptors[0].revents().is_empty() {
             // This is a watch-only stream: EOF or unsolicited bytes end its lease.
             break "disconnected";
         }

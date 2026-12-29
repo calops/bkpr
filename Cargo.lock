@@ -354,6 +354,7 @@ dependencies = [
  "bkpr-protocol",
  "bkpr-rfb",
  "bkpr-tui-framework",
+ "bkpr-unix",
  "bkpr-widget-client",
  "devicons",
  "dirs",
@@ -499,6 +500,7 @@ dependencies = [
  "base64 0.22.1",
  "bkpr-protocol",
  "bkpr-terminal-engine",
+ "bkpr-unix",
  "crossterm",
  "devicons",
  "flate2",
@@ -527,7 +529,10 @@ dependencies = [
 name = "bkpr-unix"
 version = "0.26.0"
 dependencies = [
+ "nix 0.31.3",
  "rustix",
+ "signal-hook",
+ "smallvec",
 ]
 
 [[package]]
@@ -536,6 +541,7 @@ version = "0.26.0"
 dependencies = [
  "anyhow",
  "bkpr-protocol",
+ "bkpr-unix",
  "futures",
  "libc",
  "rustix",

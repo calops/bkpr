@@ -665,8 +665,8 @@ impl RemoteSession {
         self.supervisor.stop();
         result
     }
-    /// Pollable lifetime descriptor, or `-1` after local retirement.
-    pub fn lifetime_fd(&self) -> std::os::fd::RawFd {
+    /// Pollable lifetime descriptor, or `None` after local retirement.
+    pub fn lifetime_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.client.lifetime_fd()
     }
 

@@ -5,12 +5,13 @@ use bkpr_client::{
     transport::Lifecycle,
 };
 use bkpr_protocol::{Operation, SessionInfo, Size, remote_wire::Hello};
+use bkpr_unix::{PollFd, PollFlags, PollSet, poll};
 use clap::ArgMatches;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsFd, BorrowedFd},
         unix::fs::{FileTypeExt, MetadataExt},
     },
     path::PathBuf,
@@ -158,8 +159,7 @@ pub fn execute(matches: &ArgMatches) -> Result<()> {
                 &mut stdin.lock(),
                 &mut output,
                 &info,
-                session.lifetime_fd(),
-                || session.poll_lifecycle(),
+                &mut session,
                 |operation| endpoint.checked(operation),
             )
         }
@@ -252,48 +252,58 @@ fn dispatch_line(
     emit(output, &value)
 }
 
+/// The attachment behind a console, which ends it.
+trait Lifetime {
+    fn poll_lifecycle(&mut self) -> Result<Lifecycle>;
+    /// Becomes readable when the lifecycle changes.
+    fn lifetime_fd(&self) -> Option<BorrowedFd<'_>>;
+}
+
+impl Lifetime for RemoteSession {
+    fn poll_lifecycle(&mut self) -> Result<Lifecycle> {
+        self.poll_lifecycle()
+    }
+
+    fn lifetime_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.lifetime_fd()
+    }
+}
+
 fn run_console(
-    input: &mut (impl Read + AsRawFd),
+    input: &mut (impl Read + AsFd),
     output: &mut impl Write,
     info: &SessionInfo,
-    lifetime_fd: RawFd,
-    mut lifecycle: impl FnMut() -> Result<Lifecycle>,
+    lifetime: &mut impl Lifetime,
     mut dispatch: impl FnMut(Operation) -> Result<Value>,
 ) -> Result<()> {
     emit(output, &json!({"event":"connected", "session":info}))?;
     let mut line = Vec::new();
     let mut chunk = [0_u8; INPUT_CHUNK_BYTES];
     loop {
-        if report_retirement(output, lifecycle()?)? {
+        if report_retirement(output, lifetime.poll_lifecycle()?)? {
             return Ok(());
         }
-        let mut descriptors = [
-            libc::pollfd {
-                fd: input.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: lifetime_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, -1) };
-        if ready < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error).context("waiting for remote console input");
+        let mut descriptors = PollSet::new();
+        descriptors.push(PollFd::new(input, PollFlags::IN));
+        descriptors.extend(
+            lifetime
+                .lifetime_fd()
+                .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)),
+        );
+        match poll(&mut descriptors, None) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error).context("waiting for remote console input"),
         }
         ensure!(
             descriptors
                 .iter()
-                .all(|descriptor| descriptor.revents & libc::POLLNVAL == 0),
+                .all(|descriptor| !descriptor.revents().contains(PollFlags::NVAL)),
             "remote console input or lifetime descriptor is invalid"
         );
-        if descriptors[1].revents != 0 {
+        let ended = descriptors[1..].iter().any(|fd| !fd.revents().is_empty());
+        drop(descriptors);
+        if ended {
             // Consume revocation before any simultaneously readable user input.
             continue;
         }
@@ -323,7 +333,7 @@ fn run_console(
             line.extend_from_slice(bytes);
             if terminated {
                 // A takeover between buffered lines must not deliver stale queued input.
-                if report_retirement(output, lifecycle()?)? {
+                if report_retirement(output, lifetime.poll_lifecycle()?)? {
                     return Ok(());
                 }
                 dispatch_line(output, &line, &mut dispatch)?;
@@ -372,6 +382,18 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    struct Fixture<F>(Option<UnixStream>, F);
+
+    impl<F: FnMut() -> Result<Lifecycle>> Lifetime for Fixture<F> {
+        fn poll_lifecycle(&mut self) -> Result<Lifecycle> {
+            (self.1)()
+        }
+
+        fn lifetime_fd(&self) -> Option<BorrowedFd<'_>> {
+            self.0.as_ref().map(AsFd::as_fd)
+        }
     }
 
     #[test]
@@ -425,8 +447,7 @@ mod tests {
             &mut input,
             &mut output,
             &info(),
-            -1,
-            || Ok(Lifecycle::Active),
+            &mut Fixture(None, || Ok(Lifecycle::Active)),
             |operation| {
                 calls += 1;
                 match operation {
@@ -477,8 +498,7 @@ mod tests {
             &mut input,
             &mut output,
             &info(),
-            -1,
-            || Ok(Lifecycle::Active),
+            &mut Fixture(None, || Ok(Lifecycle::Active)),
             |_| panic!("authority operation reached native dispatch"),
         )
         .unwrap();
@@ -500,8 +520,7 @@ mod tests {
             &mut input,
             &mut output,
             &info(),
-            -1,
-            || {
+            &mut Fixture(None, || {
                 Ok(if calls.get() == 0 {
                     Lifecycle::Active
                 } else {
@@ -509,7 +528,7 @@ mod tests {
                         reason: "takeover".into(),
                     }
                 })
-            },
+            }),
             |_| {
                 calls.set(calls.get() + 1);
                 Ok(json!({"observed":true}))
@@ -531,8 +550,7 @@ mod tests {
             &mut input,
             &mut output,
             &info(),
-            lifetime.as_raw_fd(),
-            || {
+            &mut Fixture(Some(lifetime), || {
                 let previous = checks.get();
                 checks.set(previous + 1);
                 Ok(if previous == 0 {
@@ -542,7 +560,7 @@ mod tests {
                         reason: "takeover".into(),
                     }
                 })
-            },
+            }),
             |_| panic!("lifecycle revocation must not dispatch an operation"),
         )
         .unwrap();
@@ -559,8 +577,7 @@ mod tests {
             &mut input,
             &mut output,
             &info(),
-            -1,
-            || Ok(Lifecycle::Active),
+            &mut Fixture(None, || Ok(Lifecycle::Active)),
             |_| panic!("EOF must not become a native operation"),
         )
         .unwrap();
@@ -575,8 +592,7 @@ mod tests {
             &mut input,
             &mut output,
             &info(),
-            -1,
-            || Ok(Lifecycle::TransportClosed),
+            &mut Fixture(None, || Ok(Lifecycle::TransportClosed)),
             |_| panic!("transport loss must not dispatch queued operations"),
         );
         assert!(result.is_err());

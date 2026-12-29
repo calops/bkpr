@@ -80,14 +80,8 @@ fn next(widget: &mut Worker<Shown>) -> Result<Shown> {
 }
 
 /// Whether the widget's descriptor is readable, or becomes so within this time.
-fn wakes(widget: &Worker<Shown>, millis: i32) -> bool {
-    let mut wake = libc::pollfd {
-        fd: widget.wake_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one initialized descriptor owned by `widget`.
-    unsafe { libc::poll(&mut wake, 1, millis) == 1 }
+fn wakes(widget: &Worker<Shown>, millis: u64) -> bool {
+    bkpr_unix::readable(widget.wake_fd(), Duration::from_millis(millis)).unwrap()
 }
 
 fn first_picture(widget: &mut Worker<Shown>) -> Result<Surface> {
@@ -448,6 +442,37 @@ fn host<'a>(script: &str, cancel: &'a UnixStream) -> Host<'a> {
         cancel,
     )
     .unwrap()
+}
+
+/// Lowering the descriptor limit makes every later wait of the process fail.
+#[test]
+#[ignore = "a program for another test"]
+fn wait_beyond_the_descriptor_limit() {
+    let (_wake, cancel) = UnixStream::pair().unwrap();
+    let mut host = host("sleep 30", &cancel);
+    let limit = rustix::process::Rlimit {
+        current: Some(1),
+        ..rustix::process::getrlimit(rustix::process::Resource::Nofile)
+    };
+    rustix::process::setrlimit(rustix::process::Resource::Nofile, limit).unwrap();
+    let start = Instant::now();
+    let error = host.read(&mut [0], start + Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(4), "{error:?}");
+    let error = error.unwrap_err();
+    assert!(error.is::<std::io::Error>(), "{error:?}");
+}
+
+#[test]
+fn a_failed_wait_ends_at_once_with_its_error() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "--nocapture"])
+        .arg("worker::tests::wait_beyond_the_descriptor_limit")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}{error}");
+    assert!(said.contains("1 passed"), "{said}");
 }
 
 #[test]

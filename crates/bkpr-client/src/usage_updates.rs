@@ -94,20 +94,10 @@ mod tests {
     use super::*;
     use crate::transport::test_wire::{read_request, write_response};
     use bkpr_protocol::{PROTOCOL_VERSION, Response};
-    use std::{
-        io::Read,
-        os::{fd::AsRawFd, unix::net::UnixListener},
-        thread,
-        time::Duration,
-    };
+    use std::{io::Read, os::unix::net::UnixListener, thread, time::Duration};
 
     fn accept(listener: &UnixListener) -> std::os::unix::net::UnixStream {
-        let mut fd = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+        assert!(bkpr_unix::readable(listener, Duration::from_secs(3)).unwrap());
         let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -116,12 +106,7 @@ mod tests {
     }
 
     fn next(observer: &mut Observer<UsageView>) -> Result<UsageView> {
-        let mut fd = libc::pollfd {
-            fd: observer.wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+        assert!(bkpr_unix::readable(&observer.wake, Duration::from_secs(3)).unwrap());
         observer.next().expect("usage publication")
     }
 
@@ -328,12 +313,7 @@ mod tests {
         });
         let mut observer = start(Endpoint::unmanaged(&socket)).unwrap();
         for expected in [("first", 7), ("replacement", 1)] {
-            let mut fd = libc::pollfd {
-                fd: observer.wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
+            assert!(bkpr_unix::readable(&observer.wake, Duration::from_secs(3)).unwrap());
             let snapshot = observer.next().unwrap().unwrap();
             assert_eq!((snapshot.instance_id.as_str(), snapshot.revision), expected);
         }

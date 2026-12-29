@@ -1492,14 +1492,8 @@ fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
     assert!(!client.channel_connected(connected));
     drop(clients);
     eventually(|| server.registry.inner.clients.lock().unwrap().is_empty());
-    let mut poll = libc::pollfd {
-        fd: holder.0.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    assert_eq!(
-        unsafe { libc::poll(&mut poll, 1, 0) },
-        0,
+    assert!(
+        !bkpr_unix::readable(&holder.0, Duration::ZERO).unwrap(),
         "forked descriptor holder must still be alive"
     );
 }
@@ -1832,12 +1826,7 @@ fn forwarding_ignores_attachments_without_an_agent_offer() {
     let (first_path, first_listener) = bind_agent("upstream-first");
     let (second_path, second_listener) = bind_agent("upstream-second");
     let accept = |listener: &UnixListener| {
-        let mut fd = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(listener),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(listener, Duration::from_secs(5)).unwrap());
         let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))

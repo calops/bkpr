@@ -6,4 +6,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["event", "process"] }
+smallvec = "1"
+
+[dev-dependencies]
+nix = { version = "0.31", default-features = false, features = ["pthread", "signal"] }
+signal-hook = "0.3"
+
+[[test]]
+name = "interrupted_poll"
+harness = false

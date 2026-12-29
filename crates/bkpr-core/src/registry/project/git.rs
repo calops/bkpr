@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{ChangeSummary, RepositoryInfo};
 use bkpr_unix::ProcessGroup;
+use bkpr_unix::{PollFd, PollFlags, PollSet};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -899,32 +900,24 @@ fn run_input(
                     stderr: err,
                 });
             }
-            let mut fds = [
-                libc::pollfd {
-                    fd: if eof[0] { -1 } else { stdout.as_raw_fd() },
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: if eof[1] { -1 } else { stderr.as_raw_fd() },
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: stdin.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                },
-            ];
+            // Without open pipes this is a pause before looking for the exit again.
+            let mut fds = PollSet::new();
+            if !eof[0] {
+                fds.push(PollFd::new(&stdout, PollFlags::IN));
+            }
+            if !eof[1] {
+                fds.push(PollFd::new(&stderr, PollFlags::IN));
+            }
+            if let Some(stdin) = &stdin {
+                fds.push(PollFd::new(stdin, PollFlags::OUT));
+            }
             let timeout = deadline
                 .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(50) as i32;
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error.into());
-                }
+                .min(Duration::from_millis(50));
+            if let Err(error) = bkpr_unix::poll(&mut fds, Some(timeout))
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(error.into());
             }
         }
     })();

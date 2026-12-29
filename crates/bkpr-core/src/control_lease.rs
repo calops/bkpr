@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::FromRawFd;
 use std::{
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::OwnedFd,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -152,11 +152,9 @@ impl ProcessLifetime {
     }
     /// Check whether the original process is still alive without process scans.
     pub(crate) fn is_alive(&self) -> bool {
-        let mut descriptor = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe { libc::poll(&mut descriptor, 1, 0) == 0 && descriptor.revents == 0 }
+        matches!(
+            bkpr_unix::readable(&self.0, std::time::Duration::ZERO),
+            Ok(false)
+        )
     }
 }

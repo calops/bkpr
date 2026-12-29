@@ -1,12 +1,14 @@
 //! Antigravity capture uses only root-conversation MCP metadata. Launch never installs settings.
+use bkpr_unix::{PollFd, PollFlags, poll_until};
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread::{self, ScopedJoinHandle};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::{
@@ -256,42 +258,25 @@ fn read_frame<R: Read>(
 // The worker owns the other socket endpoint. Its exit wakes the reader even
 // if the client is idle or has sent only part of its next frame.
 fn transfer_finished(
-    input: &impl AsRawFd,
+    input: &impl AsFd,
     completion: &UnixStream,
     buffered: bool,
 ) -> io::Result<bool> {
     let mut descriptors = [
-        libc::pollfd {
-            fd: input.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: completion.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
+        PollFd::new(input, PollFlags::IN),
+        PollFd::new(completion, PollFlags::IN),
     ];
-    loop {
-        // Both descriptors are borrowed and stay open throughout poll.
-        let ready =
-            unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if buffered { 0 } else { -1 }) };
-        if ready >= 0 {
-            if descriptors
-                .iter()
-                .any(|fd| fd.revents & libc::POLLNVAL != 0)
-            {
-                return Err(io::Error::other(
-                    "invalid AGY MCP input or completion descriptor",
-                ));
-            }
-            return Ok(descriptors[1].revents != 0);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
+    poll_until(&mut descriptors, buffered.then(Instant::now))?;
+    // macOS can't poll every kind of input.
+    if descriptors
+        .iter()
+        .any(|fd| fd.revents().contains(PollFlags::NVAL))
+    {
+        return Err(io::Error::other(
+            "invalid AGY MCP input or completion descriptor",
+        ));
     }
+    Ok(!descriptors[1].revents().is_empty())
 }
 
 struct ActiveTool<'scope> {
@@ -415,7 +400,7 @@ fn call_tool(
 }
 
 fn serve(
-    input: impl Read + AsRawFd,
+    input: impl Read + AsFd,
     output: &mut impl Write,
     (instructions, widgets): (&str, bool),
     authenticate: impl Fn() -> Result<()> + Sync,

@@ -13,7 +13,7 @@ use bkpr_tui_framework::{
     pixel_view::{self, Complete, Fit, TileDamage},
 };
 use std::{
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsFd, BorrowedFd},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -157,8 +157,8 @@ impl View {
         }
     }
 
-    pub(crate) fn wake_fd(&self) -> Option<RawFd> {
-        self.worker.as_ref().map(|worker| worker.wake.as_raw_fd())
+    pub(crate) fn wake_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.worker.as_ref().map(|worker| worker.wake.as_fd())
     }
 
     pub(crate) fn poll(&mut self, transports: &mut Vec<PreparedTransport>) -> Result<Poll> {

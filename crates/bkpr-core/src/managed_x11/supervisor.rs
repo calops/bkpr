@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bkpr_unix::{PollFd, PollFlags, PollSet, poll_until};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::{
             fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
             net::UnixStream,
@@ -19,7 +20,6 @@ use std::{
 
 use super::{START_TIMEOUT, Startup, validate_geometry};
 
-const CONTROL_FD: RawFd = libc::STDIN_FILENO;
 const TOOL: &str = "bkpr-xvnc-host";
 const TERM_GRACE: Duration = Duration::from_secs(1);
 const KILL_RESCAN: Duration = Duration::from_millis(50);
@@ -209,7 +209,8 @@ fn supervise(
         .spawn(&mut app)
         .context("starting X11 application")?
         .id();
-    let channel = unsafe { BorrowedFd::borrow_raw(CONTROL_FD) }.try_clone_to_owned()?;
+    // Standard input is the control stream.
+    let channel = io::stdin().as_fd().try_clone_to_owned()?;
     let control = UnixStream::from(channel);
     std::thread::Builder::new()
         .name("bkpr-xvnc-viewport".into())
@@ -263,7 +264,7 @@ fn read_display(
     let mut bytes = [0; 6];
     let mut used = 0;
     while used < bytes.len() {
-        match processes.wait(&[pid], Some(fd.as_raw_fd()), Some(end))? {
+        match processes.wait(&[pid], Some(fd.as_fd()), Some(end))? {
             Event::Ready => {
                 let size = fd.read(&mut bytes[used..])?;
                 ensure!(
@@ -366,28 +367,36 @@ impl Processes {
         }
     }
 
-    fn wait(&self, watched: &[u32], output: Option<RawFd>, end: Option<Instant>) -> Result<Event> {
+    fn wait(
+        &self,
+        watched: &[u32],
+        output: Option<BorrowedFd<'_>>,
+        end: Option<Instant>,
+    ) -> Result<Event> {
         loop {
             while let Wait::Exited(pid, status) = reap()? {
                 if watched.contains(&pid) {
                     return Ok(Event::Exited(pid, status));
                 }
             }
-            let mut fds = [
-                pollfd(CONTROL_FD),
-                pollfd(self.0.as_raw_fd()),
-                pollfd(output.unwrap_or(-1)),
-            ];
-            if end.is_none() {
-                fds[0].events = libc::POLLRDHUP;
-            }
-            if !poll(&mut fds, end)? {
+            let control = io::stdin();
+            let control_events = if end.is_none() {
+                PollFlags::RDHUP
+            } else {
+                PollFlags::IN
+            };
+            let mut fds = PollSet::new();
+            fds.push(PollFd::new(&control, control_events));
+            fds.push(PollFd::new(&self.0, PollFlags::IN));
+            fds.extend(output.map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)));
+            if poll_until(&mut fds, end)? == 0 {
                 return Ok(Event::TimedOut);
             }
-            if fds[0].revents != 0 || fds[1].revents != 0 && self.stop_signal()? {
+            let ready = |index: usize| fds.get(index).is_some_and(|fd| !fd.revents().is_empty());
+            if ready(0) || ready(1) && self.stop_signal()? {
                 return Ok(Event::Stopped);
             }
-            if fds[2].revents != 0 {
+            if ready(2) {
                 return Ok(Event::Ready);
             }
         }
@@ -429,7 +438,7 @@ impl Processes {
                 Wait::Exited(..) => continue,
                 Wait::Pending => {}
             }
-            if !poll(&mut [pollfd(self.0.as_raw_fd())], Some(end))? {
+            if !self.signalled(end)? {
                 break;
             }
             self.stop_signal()?;
@@ -450,15 +459,16 @@ impl Processes {
             }
             // Reaping can expose newly adopted children. Even without an exit to
             // wake us, retry: procfs may have omitted a live child during the scan.
-            if !reaped
-                && poll(
-                    &mut [pollfd(self.0.as_raw_fd())],
-                    Some(Instant::now() + KILL_RESCAN),
-                )?
-            {
+            if !reaped && self.signalled(Instant::now() + KILL_RESCAN)? {
                 self.stop_signal()?;
             }
         }
+    }
+
+    /// Whether a signal is there for [`Self::stop_signal`] before `end`.
+    fn signalled(&self, end: Instant) -> Result<bool> {
+        let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
+        Ok(poll_until(&mut fds, Some(end))? != 0)
     }
 }
 
@@ -502,32 +512,6 @@ fn reap() -> Result<Wait> {
                 error if error.kind() == io::ErrorKind::Interrupted => {}
                 error => return Err(error.into()),
             },
-        }
-    }
-}
-
-pub(super) fn pollfd(fd: RawFd) -> libc::pollfd {
-    libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    }
-}
-
-pub(super) fn poll(fds: &mut [libc::pollfd], end: Option<Instant>) -> Result<bool> {
-    loop {
-        let timeout = end.map_or(-1, |end| {
-            let nanos = end.saturating_duration_since(Instant::now()).as_nanos();
-            nanos.div_ceil(1_000_000).min(i32::MAX as u128) as i32
-        });
-        match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } {
-            n if n >= 0 => return Ok(n != 0),
-            _ => {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error.into());
-                }
-            }
         }
     }
 }

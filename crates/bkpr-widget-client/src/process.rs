@@ -2,12 +2,13 @@
 
 use crate::area::{Area, Surface};
 use anyhow::{Context, Result, bail, ensure};
+use bkpr_unix::{PollFd, PollFlags, PollSet, poll};
 use std::{
     ffi::{CString, OsStr},
     fs::File,
     io::{BufReader, ErrorKind, Read, Write},
     os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::{fs::MetadataExt, net::UnixStream},
     },
     path::Path,
@@ -115,10 +116,10 @@ enum HostCancel<'a> {
 }
 
 impl HostCancel<'_> {
-    fn fd(&self) -> RawFd {
+    fn stream(&self) -> &UnixStream {
         match self {
-            Self::Borrowed(stream) => stream.as_raw_fd(),
-            Self::Owned(stream) => stream.as_raw_fd(),
+            Self::Borrowed(stream) => stream,
+            Self::Owned(stream) => stream,
         }
     }
 }
@@ -161,33 +162,22 @@ impl<'a> Host<'a> {
     }
 
     /// Wait until the descriptor is ready. Fails at the deadline or once canceled.
-    fn wait(&self, fd: RawFd, events: libc::c_short, deadline: Instant) -> Result<()> {
+    fn wait(&self, fd: impl AsFd, events: PollFlags, deadline: Instant) -> Result<()> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             ensure!(!left.is_zero(), "it took too long to draw");
-            let mut polls = [
-                libc::pollfd {
-                    fd,
-                    events,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.cancel.fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.startup_cancel.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            let descriptors = if self.startup_cancel.is_some() { 3 } else { 2 };
-            // SAFETY: initialized entries whose descriptors outlive the call.
-            let count =
-                unsafe { libc::poll(polls.as_mut_ptr(), descriptors, left.as_millis() as i32 + 1) };
+            let mut polls = PollSet::new();
+            polls.push(PollFd::new(&fd, events));
+            polls.push(PollFd::new(self.cancel.stream(), PollFlags::IN));
+            if let Some(cancel) = &self.startup_cancel {
+                polls.push(PollFd::new(cancel, PollFlags::IN));
+            }
+            let count = match poll(&mut polls, Some(left)) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => result.context("waiting for the widget host")?,
+            };
             ensure!(
-                polls[1].revents == 0 && polls[2].revents == 0,
+                polls[1..].iter().all(|poll| poll.revents().is_empty()),
                 "it was stopped"
             );
             if count > 0 {
@@ -199,7 +189,7 @@ impl<'a> Host<'a> {
 
     pub(crate) fn write(&mut self, mut bytes: &[u8], deadline: Instant) -> Result<()> {
         while !bytes.is_empty() {
-            self.wait(self.input.as_raw_fd(), libc::POLLOUT, deadline)?;
+            self.wait(&self.input, PollFlags::OUT, deadline)?;
             match self.input.write(bytes) {
                 Ok(count) => bytes = &bytes[count..],
                 Err(error) if retry(&error) => {}
@@ -213,7 +203,7 @@ impl<'a> Host<'a> {
         let mut done = 0;
         while done < bytes.len() {
             if self.output.buffer().is_empty() {
-                self.wait(self.output.get_ref().as_raw_fd(), libc::POLLIN, deadline)?;
+                self.wait(self.output.get_ref(), PollFlags::IN, deadline)?;
             }
             match self.output.read(&mut bytes[done..]) {
                 Ok(0) => bail!("its process ended early"),

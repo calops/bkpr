@@ -13,6 +13,7 @@ use bkpr_tui_framework::{
     dropdown::{Dropdown, Layout as DropdownLayout},
     graphics_frame, markdown, safe_text, text, text_width, tile, window,
 };
+use std::os::fd::BorrowedFd;
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
@@ -1710,6 +1711,10 @@ impl Chat {
         self.paint.widget.submitted(surfaces);
         let cell = self.paint.widget_cell(self.paint.button_pointer);
         self.paint.widget.chat_pointer(cell);
+    }
+
+    pub(in crate::app) fn widget_wake_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        self.paint.widget.wake_fds()
     }
 
     pub(in crate::app) fn widgets(&mut self) -> &mut inline_widget::InlineWidgets {
@@ -4677,13 +4682,8 @@ mod tests {
 
         fn load_materials(&mut self) {
             self.graphics.prepare(&self.host, self.size, &[]);
-            let mut fd = libc::pollfd {
-                fd: self.graphics.wake_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
             // Fixture readiness deadline, not a latency expectation.
-            unsafe { libc::poll(&mut fd, 1, 5000) };
+            let _ = bkpr_unix::readable(self.graphics.wake_fd(), std::time::Duration::from_secs(5));
             assert!(self.graphics.drain().unwrap(), "no material publication");
         }
 
@@ -7354,9 +7354,8 @@ mod tests {
                 assert_eq!(slot.rows.len(), 1, "no space is reserved before Run");
             }
             assert!(wanted.is_empty(), "nothing is fetched before Run");
-            assert_eq!(
-                paint.widget.wake_fds().next(),
-                None,
+            assert!(
+                paint.widget.wake_fds().next().is_none(),
                 "nothing runs before Run"
             );
             assert_eq!(entries[0].file_grid.len(), 1, "the source stays a file");
@@ -7376,10 +7375,7 @@ mod tests {
     fn run_stop_and_teardown_use_the_exact_painted_widget_and_channel() {
         use std::{
             io::Read,
-            os::{
-                fd::AsRawFd,
-                unix::{fs::PermissionsExt, net::UnixListener},
-            },
+            os::unix::{fs::PermissionsExt, net::UnixListener},
             time::Duration,
         };
 
@@ -7447,13 +7443,7 @@ mod tests {
             assert!(matches!(chat.release_button(false), Effect::None));
         };
         let accept = |image| {
-            let mut fd = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: fd is an open listener and the pointer is valid for one pollfd.
-            assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+            assert!(bkpr_unix::readable(&listener, Duration::from_secs(5)).unwrap());
             let (mut peer, _) = listener.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let operation = crate::transport::test_wire::read_request(&mut peer)

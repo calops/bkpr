@@ -1,5 +1,6 @@
 use super::*;
 use crate::harness::{NativeStatusStream, Peer};
+use bkpr_unix::{PollFlags, poll_one};
 use std::time::Instant;
 
 const MAX_STATUS_REQUEST: usize = 4096;
@@ -84,23 +85,15 @@ fn wait_readable(
         let timeout = remaining
             .unwrap_or(Duration::from_millis(200))
             .min(Duration::from_millis(200));
-        let mut descriptor = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+        let events = match poll_one(socket, PollFlags::IN, Some(timeout)) {
+            Ok(events) => events,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         };
-        let result = unsafe { libc::poll(&mut descriptor, 1, timeout.as_millis().max(1) as i32) };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
-        if descriptor.revents & libc::POLLIN != 0 {
+        if events.contains(PollFlags::IN) {
             return Ok(());
         }
-        anyhow::ensure!(descriptor.revents == 0, "native status socket disconnected");
+        anyhow::ensure!(events.is_empty(), "native status socket disconnected");
     }
 }
 

@@ -4,7 +4,6 @@ use bkpr_protocol::channels::{
     ChannelResponse, ChannelSource, MembershipMode, MessageId, ParticipantId, PostIntent,
 };
 use bkpr_protocol::{AgentReceiverMode, AgentWakeOutcome, LayoutNode, Window, Workspace, bulk};
-use std::os::fd::AsRawFd;
 
 const NATIVE_ID: &str = "owned-channel-conversation";
 const PAUSED_FILE_KEY: &str = "paused-download";
@@ -218,13 +217,9 @@ fn open_file_stream(
 }
 
 fn await_file_stream_close(stream: &UnixStream) {
-    let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: 0,
-        revents: 0,
-    };
-    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 5_000) }, 1);
-    assert_ne!(descriptor.revents & libc::POLLHUP, 0);
+    let limit = Some(Duration::from_secs(5));
+    let events = bkpr_unix::poll_one(stream, bkpr_unix::PollFlags::empty(), limit).unwrap();
+    assert!(events.contains(bkpr_unix::PollFlags::HUP));
 }
 
 fn paused_file_download(home: &Path, socket: &Path, grant: &CaptureGrant) {

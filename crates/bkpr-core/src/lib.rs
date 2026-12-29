@@ -1823,17 +1823,9 @@ fn run_pane(
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        use std::os::fd::AsRawFd;
-                        let mut ready = libc::pollfd {
-                            fd: reader_ready.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
                         // Only cancellation has a timer; PTY output wakes immediately.
-                        let result = unsafe { libc::poll(&mut ready, 1, 100) };
-                        if result < 0
-                            && std::io::Error::last_os_error().kind()
-                                != std::io::ErrorKind::Interrupted
+                        let ready = bkpr_unix::readable(&reader_ready, Duration::from_millis(100));
+                        if ready.is_err_and(|error| error.kind() != std::io::ErrorKind::Interrupted)
                         {
                             break;
                         }

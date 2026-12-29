@@ -18,6 +18,7 @@ bkpr-tui-framework = { path = "../bkpr-tui-framework" }
 bkpr-widget-client = { path = "../bkpr-widget-client" }
 termwiz = { version = "=0.23.3", default-features = false }
 xkeysym = { version = "=0.2.1", default-features = false }
+bkpr-unix = { path = "../bkpr-unix" }
 libc = "0.2"
 rustix = { version = "1", features = ["process"] }
 signal-hook = "0.3"

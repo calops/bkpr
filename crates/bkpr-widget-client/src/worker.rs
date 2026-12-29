@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     io::{Read, Write},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
     sync::{Arc, Condvar, Mutex, PoisonError, mpsc},
@@ -394,8 +394,8 @@ impl<T: Send + 'static> Worker<T> {
 
     /// Becomes readable when `take` may have something. `take` clears it even for an update
     /// that stays held, so call `take` again once there is no reason to hold it.
-    pub fn wake_fd(&self) -> RawFd {
-        self.wake.as_raw_fd()
+    pub fn wake_fd(&self) -> BorrowedFd<'_> {
+        self.wake.as_fd()
     }
 
     /// Tell the widget how it is shown now. Repeating the same changes nothing.

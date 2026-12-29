@@ -252,11 +252,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bkpr-unix"
+version = "0.26.0"
+dependencies = [
+ "rustix",
+ "smallvec",
+]
+
+[[package]]
 name = "bkpr-widget-client"
 version = "0.26.0"
 dependencies = [
  "anyhow",
  "bkpr-protocol",
+ "bkpr-unix",
  "futures",
  "libc",
  "rustix",

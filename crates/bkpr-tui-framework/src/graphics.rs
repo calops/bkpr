@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -282,8 +282,8 @@ impl SvgGraphics {
         self.uploads_dirty = false;
     }
     /// Borrow the nonblocking publication-notification descriptor for polling.
-    pub fn wake_fd(&self) -> RawFd {
-        self.wake.as_raw_fd()
+    pub fn wake_fd(&self) -> BorrowedFd<'_> {
+        self.wake.as_fd()
     }
 
     /// Set presentation eligibility without changing terminal capability evidence.
@@ -1129,6 +1129,7 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     static ASSETS: &[SvgAsset] = &[SvgAsset {
         id: 7,
         svg: r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="7"/></svg>"#,
@@ -1151,12 +1152,7 @@ mod tests {
         host
     }
     fn prepared(graphics: &mut SvgGraphics) {
-        let mut poll = libc::pollfd {
-            fd: graphics.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(graphics.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(graphics.drain().unwrap());
     }
 
@@ -1755,12 +1751,7 @@ mod tests {
         }
         // An earlier generation may have signalled before it was superseded.
         while graphics.ready.is_empty() {
-            let mut poll = libc::pollfd {
-                fd: graphics.wake_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+            assert!(bkpr_unix::readable(graphics.wake_fd(), Duration::from_secs(5)).unwrap());
             graphics.drain().unwrap();
         }
         let frame = placed(&graphics, 32);
@@ -1892,12 +1883,7 @@ mod tests {
         };
         let style = material();
         graphics.prepare_with_decorations(&host, size, &[], &[style]);
-        let mut poll = libc::pollfd {
-            fd: graphics.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(graphics.wake_fd(), Duration::from_secs(5)).unwrap());
         graphics.prepare_joined(Some(JoinedSurface {
             rects_px: [[60, 16, 180, 112], [20, 48, 66, 64]],
             style: DecorationStyle {
@@ -2082,12 +2068,7 @@ mod tests {
         let mut graphics = SvgGraphics::new(ASSETS, 2, 1).unwrap();
         let host = host();
         graphics.prepare_with_decorations(&host, size(10), &[], &[material()]);
-        let mut poll = libc::pollfd {
-            fd: graphics.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(graphics.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(graphics.shared.state.lock().unwrap().published.is_some());
         graphics.set_enabled(false);
         assert!(!graphics.drain().unwrap());

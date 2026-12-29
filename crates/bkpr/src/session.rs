@@ -1020,7 +1020,6 @@ mod tests {
     impl HostFixture {
         fn start() -> Self {
             use std::io::BufRead;
-            use std::os::fd::AsRawFd;
             let directory = private_fixture();
             let roots = roots(directory.path());
             let host = roots.host().unwrap();
@@ -1060,12 +1059,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             let output = child.stdout.take().unwrap();
-            let mut poll = libc::pollfd {
-                fd: output.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 10_000) } != 1 {
+            if !matches!(
+                bkpr_unix::readable(&output, Duration::from_secs(10)),
+                Ok(true)
+            ) {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("host did not report readiness");
@@ -1486,18 +1483,12 @@ mod tests {
         result: serde_json::Value,
         expected: Operation,
     ) -> std::thread::JoinHandle<()> {
-        use std::os::{fd::AsRawFd, unix::net::UnixListener};
+        use std::os::unix::net::UnixListener;
         let listener = UnixListener::bind(socket).unwrap();
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::thread::spawn(move || {
-            let mut ready = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(
-                unsafe { libc::poll(&mut ready, 1, 3000) },
-                1,
+            assert!(
+                bkpr_unix::readable(&listener, Duration::from_secs(3)).unwrap(),
                 "fixture did not receive the expected session handshake"
             );
             let (mut stream, _) = listener.accept().unwrap();

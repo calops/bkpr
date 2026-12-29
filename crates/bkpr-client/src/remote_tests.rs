@@ -1188,20 +1188,10 @@ fn authoritative_shutdown_drains_original_mutation_receipt_after_owner_drop() {
             !remaining.is_zero(),
             "native retirement did not reach the lifetime socket"
         );
-        let mut fd = libc::pollfd {
-            fd: remote.lifetime_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout = remaining
-            .as_millis()
-            .saturating_add(1)
-            .min(i32::MAX as u128) as i32;
-        let ready = unsafe { libc::poll(&mut fd, 1, timeout) };
-        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        match bkpr_unix::readable(remote.lifetime_fd().unwrap(), remaining) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            ready => assert!(ready.unwrap(), "native lifetime readiness timed out"),
         }
-        assert!(ready > 0, "native lifetime readiness failed: {ready}");
     };
     assert_eq!(
         lifecycle,
