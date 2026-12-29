@@ -326,7 +326,8 @@ fn attempt() {
             // SAFETY: a copy of stdin that nothing else uses.
             let inherited = unsafe { libc::dup(0) };
             assert!(inherited > 2);
-            sandbox::keep_gpu_files(None, false).unwrap();
+            // SAFETY: the test runner owns no descriptor above stderr that it still uses.
+            unsafe { sandbox::keep_gpu_files(None, false) }.unwrap();
             // SAFETY: only asks whether the descriptor is still open.
             assert_eq!(unsafe { libc::fcntl(inherited, libc::F_GETFD) }, -1);
             sandbox::enter_with_gpu().unwrap();
@@ -335,7 +336,8 @@ fn attempt() {
             name
         }
         None => {
-            sandbox::enter().unwrap();
+            // SAFETY: as above.
+            unsafe { sandbox::enter() }.unwrap();
             &name
         }
     };

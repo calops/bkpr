@@ -3,6 +3,7 @@ use bkpr_widget_host::{sandbox, serve::serve};
 
 fn main() -> std::io::Result<()> {
     let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
-    sandbox::enter()?;
+    // SAFETY: the process has opened nothing yet; it only uses the standard streams.
+    unsafe { sandbox::enter()? };
     serve(input, output)
 }

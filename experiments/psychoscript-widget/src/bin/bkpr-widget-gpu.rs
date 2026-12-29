@@ -109,7 +109,8 @@ fn main() -> std::io::Result<()> {
             libc::alarm(60);
         }
     }
-    sandbox::keep_gpu_files(cache.as_deref(), fill)?;
+    // SAFETY: the process has opened nothing yet; it only uses the standard streams.
+    unsafe { sandbox::keep_gpu_files(cache.as_deref(), fill)? };
     let mut painter = Painter::new();
     let stale = cache.is_some() && painter.compiled_in > COMPILING;
     if painter.gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu {
