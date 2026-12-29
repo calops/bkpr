@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 # Lets the tests of a client look inside a widget that has no process, and answer for it.
 testing = []
@@ -13,7 +16,9 @@ testing = []
 anyhow.workspace = true
 bkpr-protocol = { path = "../bkpr-protocol" }
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+bkpr-unix = { path = "../bkpr-unix" }
 libc = "0.2"
+rustix = { version = "1", features = ["fs", "pipe", "process"] }
 tokio = { version = "1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 

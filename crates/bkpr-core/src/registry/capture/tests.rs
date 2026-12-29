@@ -245,14 +245,14 @@ fn managed_peer_fixture() {
             .spawn()
             .unwrap(),
     );
-    unsafe {
-        libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-    }
-    assert_eq!(unsafe { libc::tcsetpgrp(0, background.0.id() as i32) }, 0);
+    let terminal = std::io::stdin();
+    bkpr_unix::set_signal_action(bkpr_unix::Signal::TTOU, bkpr_unix::SignalAction::Ignore).unwrap();
+    let group = rustix::process::Pid::from_child(&background.0);
+    rustix::termios::tcsetpgrp(&terminal, group).unwrap();
     assert_eq!(context()["result"]["active"], false);
     fs::write(home.join("background-ready"), b"ready").unwrap();
     await_file(&home.join("restore"));
-    assert_eq!(unsafe { libc::tcsetpgrp(0, libc::getpgrp()) }, 0);
+    rustix::termios::tcsetpgrp(&terminal, rustix::process::getpgrp()).unwrap();
     let _ = background.0.kill();
     let _ = background.0.wait();
     // Ordinary output after reactivation must not resurrect the old engine OSC cache.
@@ -517,7 +517,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
     let launch = registry.inner.captures.lock().unwrap().launches[launch_id].clone();
     let stale = Peer {
         pid: launch.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: "stale birth".into(),
     };
     assert!(harness::validate_callback(&stale, &launch).is_err());
@@ -564,7 +564,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
     let other_process = proc::process(other_pid).unwrap().unwrap();
     let other_peer = Peer {
         pid: other_pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: other_process.identity,
     };
     assert!(

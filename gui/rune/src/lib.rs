@@ -37,4 +37,5 @@ pub mod widgets;
 pub mod worker;
 
 #[cfg(target_os = "android")]
+#[expect(unsafe_code, reason = "JNI entry points")]
 mod android;

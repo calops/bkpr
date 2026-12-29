@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -18,7 +21,9 @@ bkpr-tui-framework = { path = "../bkpr-tui-framework" }
 bkpr-widget-client = { path = "../bkpr-widget-client" }
 termwiz = { version = "=0.23.3", default-features = false }
 xkeysym = { version = "=0.2.1", default-features = false }
+bkpr-unix = { path = "../bkpr-unix" }
 libc = "0.2"
+rustix = { version = "1", features = ["fs", "net", "process"] }
 signal-hook = "0.3"
 unicode-width = "0.2"
 nucleo-matcher = "0.3"
@@ -35,6 +40,11 @@ tempfile = "3"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 dirs = "7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["process", "term"] }
+gio = { version = "0.22", default-features = false }
+gio-unix = { version = "0.22", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

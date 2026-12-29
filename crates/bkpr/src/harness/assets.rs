@@ -80,7 +80,7 @@ fn read_launch(path: &Path, kind: HarnessKind) -> Result<(Capture, Option<bool>)
     )?;
     ensure!(
         parent.is_dir()
-            && parent.uid() == unsafe { libc::geteuid() }
+            && parent.uid() == rustix::process::geteuid().as_raw()
             && parent.permissions().mode() & 0o777 == 0o700,
         "capture credential directory must be private and owned (0700)"
     );
@@ -92,7 +92,7 @@ fn read_launch(path: &Path, kind: HarnessKind) -> Result<(Capture, Option<bool>)
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.permissions().mode() & 0o777 == 0o600
             && metadata.nlink() == 1
             && metadata.len() <= MAX_CREDENTIAL_BYTES,

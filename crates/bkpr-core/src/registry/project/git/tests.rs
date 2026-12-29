@@ -207,19 +207,61 @@ fn bounded_child_deadline_kills_and_reaps_the_actual_process() {
         .trim()
         .parse()
         .unwrap();
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
-    assert_eq!(
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-        -1
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
-    );
+    assert!(!crate::test_process::exists(pid));
+    assert!(!crate::test_process::is_child(pid));
+}
+
+#[test]
+fn exited_leader_stays_unreaped_until_its_lingering_group_is_retired() {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    let root = tempfile::tempdir().unwrap();
+    let pid_file = root.path().join("pid");
+    let cancel = AtomicBool::new(false);
+    let mut leader = Command::new("/bin/sh");
+    // The background job inherits both output pipes, so the run outlives its leader.
+    leader
+        .args(["-c", "sleep 60 & echo $$ > \"$1\"", "fixture"])
+        .arg(&pid_file);
+    let observe = |pid| {
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        )
+    };
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            run(
+                &mut leader,
+                Instant::now() + Duration::from_secs(10),
+                &cancel,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            assert!(Instant::now() < deadline, "leader did not start");
+            if let Some(line) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| Some(text.strip_suffix('\n')?.to_owned()))
+            {
+                break Pid::from_raw(line.parse().unwrap()).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        while matches!(observe(pid), Ok(None)) {
+            assert!(Instant::now() < deadline, "leader did not exit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Several runner turns pass while the job still holds the pipes.
+        std::thread::sleep(Duration::from_millis(250));
+        let reserved = observe(pid);
+        cancel.store(true, Ordering::Release);
+        assert!(running.join().unwrap().is_err());
+        assert!(
+            matches!(reserved, Ok(Some(_))),
+            "leader was reaped before its group was signalled: {reserved:?}"
+        );
+        assert!(matches!(observe(pid), Err(rustix::io::Errno::CHILD)));
+    });
 }
 
 #[test]

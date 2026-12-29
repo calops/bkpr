@@ -3,14 +3,13 @@
 //! Zellij delivery, forge calls, external diff or textconv participates here.
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{ChangeSummary, RepositoryInfo};
+use bkpr_unix::ProcessGroup;
+use bkpr_unix::{PollFd, PollFlags, PollSet};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStringExt, process::CommandExt},
-    },
+    os::{fd::AsFd, unix::ffi::OsStringExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -785,14 +784,8 @@ pub(crate) fn command(cwd: &Path) -> Command {
         .arg(cwd);
     command
 }
-fn nonblocking(fd: i32) -> Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    ensure!(
-        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
-        "setting Git pipe nonblocking: {}",
-        std::io::Error::last_os_error()
-    );
-    Ok(())
+fn nonblocking(pipe: impl AsFd) -> Result<()> {
+    bkpr_unix::set_nonblocking(pipe).context("setting Git pipe nonblocking")
 }
 pub(crate) fn run(command: &mut Command, deadline: Instant, cancel: &AtomicBool) -> Result<Output> {
     run_input(command, None, deadline, cancel)
@@ -810,34 +803,20 @@ fn run_input(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     #[cfg(target_os = "linux")]
-    unsafe {
-        let parent = libc::getpid();
-        command.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::getppid() != parent {
-                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
-            }
-            Ok(())
-        });
-    }
-    let mut child = command
-        .spawn()
-        .context("starting local Git metadata command")?;
+    bkpr_unix::ChildSetup::die_with_parent(command);
+    let mut group = ProcessGroup::spawn(command).context("starting local Git metadata command")?;
     let result = (|| {
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let mut stdin = child.stdin.take();
+        let mut stdout = group.take_stdout().unwrap();
+        let mut stderr = group.take_stderr().unwrap();
+        let mut stdin = group.take_stdin();
         let mut remaining = input.unwrap_or_default();
         if let Some(stdin) = &stdin {
-            nonblocking(stdin.as_raw_fd())?;
+            nonblocking(stdin)?;
         }
-        nonblocking(stdout.as_raw_fd())?;
-        nonblocking(stderr.as_raw_fd())?;
+        nonblocking(&stdout)?;
+        nonblocking(&stderr)?;
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut eof = [false; 2];
@@ -892,57 +871,43 @@ fn run_input(
                     }
                 }
             }
-            if let Some(status) = child.try_wait()?
-                && eof.iter().all(|eof| *eof)
-            {
+            if group.exited()? && eof.iter().all(|eof| *eof) {
                 ensure!(
                     remaining.is_empty(),
                     "Git exited before reading complete metadata input"
                 );
                 return Ok(Output {
-                    status,
+                    status: group.wait()?,
                     stdout: out,
                     stderr: err,
                 });
             }
-            let mut fds = [
-                libc::pollfd {
-                    fd: if eof[0] { -1 } else { stdout.as_raw_fd() },
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: if eof[1] { -1 } else { stderr.as_raw_fd() },
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: stdin.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                },
-            ];
+            // Without open pipes this is a pause before looking for the exit again.
+            let mut fds = PollSet::new();
+            if !eof[0] {
+                fds.push(PollFd::new(&stdout, PollFlags::IN));
+            }
+            if !eof[1] {
+                fds.push(PollFd::new(&stderr, PollFlags::IN));
+            }
+            if let Some(stdin) = &stdin {
+                fds.push(PollFd::new(stdin, PollFlags::OUT));
+            }
             let timeout = deadline
                 .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(50) as i32;
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(error.into());
-                }
+                .min(Duration::from_millis(50));
+            if let Err(error) = bkpr_unix::poll(&mut fds, Some(timeout))
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                return Err(error.into());
             }
         }
     })();
     if result.is_err() {
         // Kill the group even if the leader already exited: inherited pipes must
         // not let a descendant survive cancellation or hold the worker forever.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.kill();
+        let _ = group.terminate();
     }
-    let _ = child.wait();
     result
 }
 

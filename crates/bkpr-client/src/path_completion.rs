@@ -8,7 +8,7 @@ use nucleo_matcher::{Matcher, Utf32Str};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::fd::RawFd,
+    os::fd::{AsFd, BorrowedFd},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
@@ -107,9 +107,8 @@ impl Worker {
     }
 
     /// Descriptor to include in the application poll set while this worker exists.
-    pub(crate) fn wake_fd(&self) -> RawFd {
-        use std::os::fd::AsRawFd;
-        self.wake.as_raw_fd()
+    pub(crate) fn wake_fd(&self) -> BorrowedFd<'_> {
+        self.wake.as_fd()
     }
 
     /// Queue a completion query, cancelling any active or queued predecessor.
@@ -1015,15 +1014,11 @@ mod tests {
     fn wait(worker: &mut Worker) -> Response {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let mut fd = libc::pollfd {
-                fd: worker.wake_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
-            let ready = unsafe { libc::poll(&mut fd, 1, timeout.max(1)) };
-            assert!(ready > 0, "completion worker did not wake UI");
+            assert!(
+                bkpr_unix::readable(worker.wake_fd(), remaining).unwrap(),
+                "completion worker did not wake UI"
+            );
             if let Some(response) = worker.poll() {
                 return response;
             }
@@ -1032,13 +1027,10 @@ mod tests {
     }
 
     fn wait_ready(worker: &Worker) {
-        let mut fd = libc::pollfd {
-            fd: worker.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&mut fd, 1, 2000) };
-        assert!(ready > 0, "completion worker did not wake UI");
+        assert!(
+            bkpr_unix::readable(worker.wake_fd(), Duration::from_secs(2)).unwrap(),
+            "completion worker did not wake UI"
+        );
     }
 
     #[test]

@@ -499,7 +499,7 @@ mod native {
                         let uid = metadata.uid();
                         let mode = metadata.permissions().mode();
                         ensure!(
-                            (uid == 0 || uid == unsafe { libc::geteuid() })
+                            (uid == 0 || uid == rustix::process::geteuid().as_raw())
                                 && (mode & 0o022 == 0 || uid == 0 && mode & 0o1000 != 0),
                             "unsafe integration directory {}",
                             ancestor.display()
@@ -535,7 +535,7 @@ mod native {
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == rustix::process::geteuid().as_raw()
                 && metadata.nlink() == 1
                 && metadata.permissions().mode() & 0o022 == 0
                 && metadata.len() <= INTEGRATION_MAX_FILE,
@@ -567,7 +567,7 @@ mod native {
         let parent = path.parent().context("invalid installation record path")?;
         let directory = fs::metadata(parent)?;
         ensure!(
-            directory.uid() == unsafe { libc::geteuid() }
+            directory.uid() == rustix::process::geteuid().as_raw()
                 && directory.permissions().mode() & 0o077 == 0
                 && fs::metadata(path)?.permissions().mode() & 0o077 == 0,
             "installation ownership must be private and owned"

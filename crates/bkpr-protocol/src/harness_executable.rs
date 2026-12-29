@@ -1,23 +1,18 @@
 //! Native harness executable lookup shared by `bkpr run` and the session host.
 use anyhow::{Result, bail};
+use rustix::fs::{Access, AtFlags, CWD, accessat};
 use std::{
     env,
-    ffi::{CString, OsStr},
+    ffi::OsStr,
     fs,
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
 /// Whether `path` is a regular file the effective user may execute.
 pub fn is_executable(path: &Path, metadata: &fs::Metadata) -> bool {
-    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `path` is a valid NUL-terminated string for the duration of the call.
-    metadata.is_file()
-        && unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) }
-            == 0
+    metadata.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
 }
 
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {

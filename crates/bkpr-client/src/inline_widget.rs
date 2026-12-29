@@ -23,7 +23,7 @@ use bkpr_widget_client::{
 };
 #[cfg(test)]
 use std::path::PathBuf;
-use std::{os::fd::RawFd, sync::Arc};
+use std::{os::fd::BorrowedFd, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 pub(super) use bkpr_widget_client::{Support, is_widget};
@@ -635,7 +635,7 @@ impl InlineWidgets {
         })
     }
 
-    pub(super) fn wake_fds(&self) -> impl Iterator<Item = RawFd> {
+    pub(super) fn wake_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         self.items
             .iter()
             .filter_map(|item| Some(item.worker.as_ref()?.wake_fd()))
@@ -959,6 +959,7 @@ mod tests {
     use crate::channel_files::WIDGET_MIME;
     use bkpr_protocol::channels::AttachmentMediaType;
     use bkpr_widget_client::{MAX_SIDE, State};
+    use std::os::fd::AsRawFd;
     use std::{
         os::unix::net::UnixStream,
         time::{Duration, Instant},
@@ -1708,9 +1709,13 @@ mod tests {
         assert!(widgets.has_room());
         let running = widgets.items.iter().filter(|item| item.worker.is_some());
         assert_eq!(running.count(), MAX_RUNNING - 1);
-        let wakes = |item: &Item| Some(item.worker.as_ref()?.wake_fd());
-        let running: Vec<_> = widgets.items.iter().filter_map(wakes).collect();
-        assert_eq!(widgets.wake_fds().collect::<Vec<_>>(), running);
+        let running = widgets.items.iter().filter_map(|item| item.worker.as_ref());
+        assert!(
+            widgets
+                .wake_fds()
+                .map(|fd| fd.as_raw_fd())
+                .eq(running.map(|worker| worker.wake_fd().as_raw_fd()))
+        );
     }
 
     #[test]

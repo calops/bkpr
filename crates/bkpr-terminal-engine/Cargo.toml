@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Bkpr normalized terminal scenes and authority policy over libghostty-vt"
 
+[lints]
+workspace = true
+
 [dependencies]
 bkpr-protocol = { path = "../bkpr-protocol" }
 libghostty-vt = { path = "../../vendor/libghostty-rs/crates/libghostty-vt", features = ["png"] }

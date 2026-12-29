@@ -3,6 +3,7 @@
 //! One framing, admission and response-drain implementation serves both roles.
 
 use crate::registry::{Registry, RegistryBusy, SessionClosing, sessions::NativeAuthorityFailure};
+use bkpr_unix::{PeerCredentials, PollFd, PollFlags, poll_one};
 mod administration;
 mod bulk_files;
 mod capacity;
@@ -19,6 +20,10 @@ use bkpr_protocol::{
 };
 use capacity::{FrameBuffers, WorkStages};
 pub(crate) use clients::{ClientOwner, lifetime_connected, send_lifetime_event};
+use rustix::{
+    io::Errno,
+    net::{RecvFlags, SendFlags},
+};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -395,7 +400,7 @@ pub fn bind(socket: &Path) -> Result<BoundSocket> {
     if !std::fs::symlink_metadata(parent)?.is_dir() {
         bail!("socket parent cannot be a symlink");
     }
-    if meta.uid() != unsafe { libc::geteuid() } || meta.permissions().mode() & 0o077 != 0 {
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.permissions().mode() & 0o077 != 0 {
         bail!("socket parent must be owned by current user and mode 0700");
     }
     let lease = std::fs::OpenOptions::new()
@@ -407,7 +412,7 @@ pub fn bind(socket: &Path) -> Result<BoundSocket> {
         .open(socket.with_extension("lock"))?;
     let metadata = lease.metadata()?;
     if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
@@ -420,7 +425,8 @@ pub fn bind(socket: &Path) -> Result<BoundSocket> {
             Ok(_) => bail!("socket already has a live listener"),
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let metadata = std::fs::symlink_metadata(socket)?;
-                if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() }
+                if !metadata.file_type().is_socket()
+                    || metadata.uid() != rustix::process::geteuid().as_raw()
                 {
                     bail!("refusing to replace foreign or non-socket path");
                 }
@@ -1103,6 +1109,11 @@ fn write_response(
     result
 }
 
+/// Return instead of waiting, and report a closed peer without `SIGPIPE`. rustix has no name
+/// for the second flag on macOS.
+const RESPONSE_SEND: SendFlags =
+    SendFlags::DONTWAIT.union(SendFlags::from_bits_retain(libc::MSG_NOSIGNAL as _));
+
 struct ResponseWriter<'a> {
     stream: &'a UnixStream,
     deadline: std::time::Instant,
@@ -1124,47 +1135,28 @@ impl Write for ResponseWriter<'_> {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
             // Per-call nonblocking keeps lifetime sockets' shared file flags intact.
-            let written = unsafe {
-                libc::send(
-                    self.stream.as_raw_fd(),
-                    remaining.as_ptr().cast(),
-                    remaining.len(),
-                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                )
+            let error = match rustix::net::send(self.stream, remaining, RESPONSE_SEND) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(written) => {
+                    remaining = &remaining[written..];
+                    self.sent += written;
+                    self.progress = std::time::Instant::now();
+                    continue;
+                }
+                Err(error) => std::io::Error::from(error),
             };
-            if written > 0 {
-                remaining = &remaining[written as usize..];
-                self.sent += written as usize;
-                self.progress = std::time::Instant::now();
-                continue;
-            }
-            if written == 0 {
-                return Err(std::io::ErrorKind::WriteZero.into());
-            }
-            let error = std::io::Error::last_os_error();
             match error.kind() {
                 std::io::ErrorKind::Interrupted => continue,
                 std::io::ErrorKind::WouldBlock => {
-                    let mut descriptor = libc::pollfd {
-                        fd: self.stream.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
                     let wait = if self.active.is_some() {
                         timeout.min(Duration::from_millis(100))
                     } else {
                         timeout
                     };
-                    let millis = wait.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
-                    let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
-                    if ready == 0 {
-                        continue;
-                    }
-                    if ready < 0 {
-                        let error = std::io::Error::last_os_error();
-                        if error.kind() != std::io::ErrorKind::Interrupted {
-                            return Err(error);
-                        }
+                    if let Err(error) = poll_one(self.stream, PollFlags::OUT, Some(wait))
+                        && error.kind() != std::io::ErrorKind::Interrupted
+                    {
+                        return Err(error);
                     }
                 }
                 _ => return Err(error),
@@ -1219,168 +1211,64 @@ impl ResponseWriter<'_> {
 }
 
 fn peer_connected(stream: &UnixStream) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
+    let events = match poll_one(stream, PollFlags::IN, Some(Duration::ZERO)) {
+        Ok(events) => events,
+        Err(error) => return error.kind() == std::io::ErrorKind::Interrupted,
     };
-    let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-    if result < 0 {
-        return std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
-    }
-    if descriptor.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+    if events.intersects(PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL) {
         return false;
     }
-    if descriptor.revents & libc::POLLIN != 0 {
-        let mut byte = 0_u8;
-        let count = unsafe {
-            libc::recv(
-                stream.as_raw_fd(),
-                (&mut byte as *mut u8).cast(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
+    if events.contains(PollFlags::IN) {
+        return match rustix::net::recv(stream, &mut [0_u8], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+            Ok((count, _)) => count > 0,
+            Err(error) => matches!(error, Errno::AGAIN | Errno::INTR),
         };
-        return count > 0
-            || (count < 0
-                && matches!(
-                    std::io::Error::last_os_error().kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ));
     }
     true
 }
 
-#[cfg(target_os = "linux")]
-fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credential as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("Unix peer credentials");
-    }
-    anyhow::ensure!(
-        length as usize == std::mem::size_of::<libc::ucred>()
-            && credential.uid == unsafe { libc::geteuid() },
-        "invalid Unix peer credentials"
-    );
-    // SO_PEERPIDFD pins the *socket's original peer*, not a possibly recycled claimed PID.
-    // Older kernels fail closed for capture rather than silently weakening birth provenance.
-    let mut fd = -1_i32;
-    let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            77,
-            (&mut fd as *mut i32).cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error())
-            .context("birth-bound Unix peer authentication requires SO_PEERPIDFD");
-    }
-    anyhow::ensure!(
-        fd >= 0 && length as usize == std::mem::size_of::<i32>(),
-        "invalid Unix peer pidfd"
-    );
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let process = crate::harness_process::process(credential.pid)?.context("Unix peer exited")?;
-    let mut poll = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let result = unsafe { libc::poll(&mut poll, 1, 0) };
-    anyhow::ensure!(
-        result == 0 && poll.revents == 0,
-        "Unix socket peer exited or changed birth"
-    );
-    Ok(crate::harness::Peer {
-        pid: credential.pid,
-        uid: credential.uid,
-        birth: process.identity,
-    })
+/// One checked observation of a connection's peer. Its parts belong together: on macOS,
+/// asking the socket again can name another process.
+struct AuthenticatedPeer {
+    peer: crate::harness::Peer,
+    credentials: PeerCredentials,
+    /// Watches the same process that the birth was checked against.
+    #[cfg(target_os = "linux")]
+    exit: bkpr_unix::ExitWitness,
 }
-#[cfg(target_os = "macos")]
-fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
-    // LOCAL_PEERTOKEN includes the kernel PID version. Match PROC_PIDUNIQIDENTIFIERINFO
-    // as well as the microsecond birth read, so a recycled peer PID cannot lend authority.
-    let mut token = [0_u32; 8];
-    let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            0,
-            6,
-            token.as_mut_ptr().cast(),
-            &mut size,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("Darwin Unix peer audit token");
+impl AuthenticatedPeer {
+    /// Pin the peer to its birth: a recycled ID cannot lend authority. Fails closed where
+    /// the kernel can't tell, rather than weakening the birth's provenance.
+    fn of(stream: &UnixStream) -> Result<Self> {
+        let credentials = PeerCredentials::of(stream).context("Unix peer credentials")?;
+        #[cfg(target_os = "linux")]
+        let exit = bkpr_unix::ExitWitness::of_peer(stream)
+            .context("birth-bound Unix peer authentication requires SO_PEERPIDFD")?;
+        let process =
+            crate::harness_process::process(credentials.pid)?.context("Unix peer exited")?;
+        // Only now is the birth that was just read known to be the peer's.
+        #[cfg(target_os = "linux")]
+        let same = exit.is_alive();
+        #[cfg(target_os = "macos")]
+        let same = bkpr_unix::pid_version(credentials.pid).context("Unix peer process version")?
+            == credentials.version;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let same = false;
+        anyhow::ensure!(same, "Unix socket peer exited or changed birth");
+        Ok(Self {
+            peer: crate::harness::Peer {
+                pid: credentials.pid,
+                uid: credentials.uid,
+                birth: process.identity,
+            },
+            credentials,
+            #[cfg(target_os = "linux")]
+            exit,
+        })
     }
-    anyhow::ensure!(
-        size as usize == std::mem::size_of_val(&token) && token[1] == unsafe { libc::geteuid() },
-        "foreign Darwin Unix peer"
-    );
-    #[repr(C)]
-    // xnu bsd/sys/proc_info_private.h: this API structure is exactly 56 bytes.
-    struct Unique {
-        uuid: [u8; 16],
-        unique: u64,
-        parent_unique: u64,
-        version: i32,
-        original_parent_version: i32,
-        reserved2: u64,
-        reserved3: u64,
-    }
-    #[link(name = "proc")]
-    unsafe extern "C" {
-        fn proc_pidinfo(
-            pid: i32,
-            flavor: i32,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            bytes: i32,
-        ) -> i32;
-    }
-    let process =
-        crate::harness_process::process(token[5] as i32)?.context("Darwin Unix peer exited")?;
-    let mut unique: Unique = unsafe { std::mem::zeroed() };
-    let bytes = std::mem::size_of::<Unique>();
-    let count = unsafe {
-        proc_pidinfo(
-            process.pid,
-            17,
-            0,
-            (&mut unique as *mut Unique).cast(),
-            bytes as i32,
-        )
-    };
-    anyhow::ensure!(
-        count as usize == bytes && unique.version as u32 == token[7],
-        "Darwin Unix peer PID version changed"
-    );
-    Ok(crate::harness::Peer {
-        pid: process.pid,
-        uid: token[1],
-        birth: process.identity,
-    })
 }
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn authenticated_peer(_: &UnixStream) -> Result<crate::harness::Peer> {
-    bail!("birth-bound Unix peer authentication unsupported")
+fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
+    Ok(AuthenticatedPeer::of(stream)?.peer)
 }
 fn wait_for_accept(
     listener: &UnixListener,
@@ -1388,38 +1276,29 @@ fn wait_for_accept(
     shutdown: &AtomicBool,
 ) -> Result<bool> {
     let mut descriptors = [
-        libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
+        PollFd::new(listener, PollFlags::IN),
+        PollFd::new(wake, PollFlags::IN),
     ];
     loop {
         if shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let result = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, -1) };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
+        match bkpr_unix::poll(&mut descriptors, None) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         }
         if shutdown.load(Ordering::Acquire) {
             return Ok(false);
         }
         if descriptors.iter().any(|descriptor| {
-            descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+            descriptor
+                .revents()
+                .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
         }) {
             bail!("pane listener or shutdown wake descriptor closed");
         }
-        if descriptors[0].revents & libc::POLLIN != 0 {
+        if descriptors[0].revents().contains(PollFlags::IN) {
             return Ok(true);
         }
     }

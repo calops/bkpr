@@ -1,16 +1,11 @@
 //! Ephemeral launch authority carried through native command admission.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::harness_process;
 use crate::harness_process::Process;
 use anyhow::{Context, Result, ensure};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::os::fd::FromRawFd;
-use std::{
-    os::fd::{AsRawFd, OwnedFd},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+use bkpr_unix::ExitWitness;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Clone, Default)]
@@ -89,74 +84,26 @@ impl ControlLease {
     }
 }
 
-/// The same pidfd/kqueue lifetime primitives used by managed client ownership.
-/// Open off the registry locks; liveness checks only poll the retained descriptor.
-pub(crate) struct ProcessLifetime(OwnedFd);
+/// Retains the exit of one process, checked by birth. Open it off the registry locks;
+/// liveness checks only poll the retained descriptor.
+pub(crate) struct ProcessLifetime(ExitWitness);
 impl ProcessLifetime {
     /// Retain a kernel exit witness for the expected process birth.
     pub(crate) fn observe(expected: &Process) -> Result<Self> {
-        #[cfg(target_os = "linux")]
-        let descriptor = {
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, expected.pid, 0) } as i32;
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error()).context("control launch pidfd");
-            }
-            unsafe { OwnedFd::from_raw_fd(fd) }
-        };
-        #[cfg(target_os = "macos")]
-        let descriptor = {
-            let fd = unsafe { libc::kqueue() };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error()).context("control launch kqueue");
-            }
-            let descriptor = unsafe { OwnedFd::from_raw_fd(fd) };
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("control launch close-on-exec");
-            }
-            let event = libc::kevent {
-                ident: expected.pid as libc::uintptr_t,
-                filter: libc::EVFILT_PROC,
-                flags: libc::EV_ADD | libc::EV_ONESHOT,
-                fflags: libc::NOTE_EXIT,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            if unsafe { libc::kevent(fd, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0
-            {
-                return Err(std::io::Error::last_os_error())
-                    .context("observing control launch exit");
-            }
-            descriptor
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = expected;
-            anyhow::bail!("process-bound control input is unsupported on this platform");
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let current =
-                harness_process::process(expected.pid)?.context("control launch exited")?;
-            ensure!(
-                current.identity == expected.identity,
-                "control launch birth changed"
-            );
-            let lifetime = Self(descriptor);
-            ensure!(
-                lifetime.is_alive(),
-                "control launch exited during authorization"
-            );
-            Ok(lifetime)
-        }
+        let exit = ExitWitness::observe(expected.pid).context("observing control launch exit")?;
+        let current = harness_process::process(expected.pid)?.context("control launch exited")?;
+        ensure!(
+            current.identity == expected.identity,
+            "control launch birth changed"
+        );
+        ensure!(
+            exit.is_alive(),
+            "control launch exited during authorization"
+        );
+        Ok(Self(exit))
     }
     /// Check whether the original process is still alive without process scans.
     pub(crate) fn is_alive(&self) -> bool {
-        let mut descriptor = libc::pollfd {
-            fd: self.0.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe { libc::poll(&mut descriptor, 1, 0) == 0 && descriptor.revents == 0 }
+        self.0.is_alive()
     }
 }

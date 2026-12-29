@@ -148,11 +148,12 @@ pub(super) use portable::{Monitor, Schedule};
 
 mod portable {
     use super::*;
+    use bkpr_unix::ChildSetup;
+    use bkpr_unix::ProcessGroup;
     use std::collections::{BTreeSet, BinaryHeap};
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::process::CommandExt;
-    use std::process::{Child, Stdio};
+    use std::process::Stdio;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     /// When a source is fetched next, kept while an equivalent source replaces it.
@@ -215,49 +216,17 @@ mod portable {
         entry.snapshot.error = Some(RETRY_DEADLINE_ERROR.to_owned());
     }
     struct Pending {
-        child: Child,
+        group: ProcessGroup,
         stdout: File,
         stderr: File,
         sources: Vec<CiSource>,
         deadline: Instant,
-        group_retired: bool,
-        waited: bool,
     }
     impl Pending {
-        fn exited(&self) -> std::io::Result<bool> {
-            // Observe without reaping: the zombie leader reserves its PID/PGID
-            // until the owned process group has been retired.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.child.id() as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(info.si_signo != 0)
-        }
-        fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-            if !self.group_retired {
-                self.group_retired = true;
-                unsafe {
-                    libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-                }
-                let _ = self.child.kill();
-            }
-            self.waited = true;
-            self.child.wait()
-        }
-    }
-    impl Drop for Pending {
-        fn drop(&mut self) {
-            if !self.waited {
-                let _ = self.wait();
-            }
+        /// Kill whatever the request left running, then report how its leader ended. Only
+        /// the wait can fail: the reply is there even if a helper couldn't be killed.
+        fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            self.group.terminate().or_else(|_| self.group.wait())
         }
     }
 
@@ -716,7 +685,7 @@ mod portable {
         pub(crate) fn request_pid(&self) -> i32 {
             self.pending
                 .as_ref()
-                .map_or(-1, |pending| pending.child.id() as i32)
+                .map_or(-1, |pending| pending.group.id() as i32)
         }
         pub(crate) fn timeout(&self) -> i32 {
             let deadline = self
@@ -761,7 +730,7 @@ mod portable {
             if self.context_retry.is_some_and(|due| due <= now) {
                 self.reconcile_contexts(now);
             }
-            let observed = self.pending.as_ref().map(Pending::exited);
+            let observed = self.pending.as_ref().map(|pending| pending.group.exited());
             let done = self
                 .pending
                 .as_ref()
@@ -1101,35 +1070,19 @@ mod portable {
             .stdin(Stdio::from(stdin))
             .stdout(stdout.try_clone()?)
             .stderr(stderr.try_clone()?);
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let limit = libc::rlimit {
-                    rlim_cur: 4 * 1024 * 1024,
-                    rlim_max: 4 * 1024 * 1024,
-                };
-                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = command.spawn()?;
+        command.new_session().file_size_limit(4 * 1024 * 1024);
+        let group = ProcessGroup::adopt(command.spawn()?);
         Ok(Pending {
-            child,
+            group,
             stdout,
             stderr,
             sources: sources.to_vec(),
             deadline: Instant::now() + Duration::from_secs(DEADLINE_SECONDS),
-            group_retired: false,
-            waited: false,
         })
     }
     fn response(pending: &mut Pending) -> Result<BatchResponse, FetchError> {
         let status = pending
-            .wait()
+            .finish()
             .map_err(|_| FetchError::normal("CI CLI process could not be reaped"))?;
         pending
             .stdout
@@ -1168,6 +1121,7 @@ mod portable {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::test_process::{exists, is_child};
         use serde_json::{Value, json};
         use std::process::Command;
         struct Repository(PathBuf);
@@ -1495,23 +1449,14 @@ mod portable {
         fn pending_fixture(sources: &[CiSource]) -> Pending {
             let mut command = Command::new("sleep");
             command.arg("60");
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            let child = command.spawn().unwrap();
+            command.new_session();
+            let group = ProcessGroup::adopt(command.spawn().unwrap());
             Pending {
-                child,
+                group,
                 stdout: scratch_file().unwrap(),
                 stderr: scratch_file().unwrap(),
                 sources: sources.to_vec(),
                 deadline: Instant::now() + Duration::from_secs(60),
-                group_retired: false,
-                waited: false,
             }
         }
 
@@ -2792,31 +2737,29 @@ mod portable {
         fn child_readiness_keeps_the_leader_unreaped_until_owned_group_cleanup() {
             let source = source("leader");
             let mut command = Command::new("/bin/sh");
-            command.args(["-c", "exit 0"]).process_group(0);
-            let child = command.spawn().unwrap();
-            let pid = child.id() as i32;
+            // The helper keeps the leader's output open for as long as it runs.
+            let (mut output, theirs) = std::io::pipe().unwrap();
+            command.args(["-c", "sleep 60 & exit 0"]).stdout(theirs);
+            let group = ProcessGroup::spawn(&mut command).unwrap();
+            drop(command);
+            let pid = group.id() as i32;
             let mut pending = Pending {
-                child,
+                group,
                 stdout: scratch_file().unwrap(),
                 stderr: scratch_file().unwrap(),
                 sources: vec![source],
                 deadline: Instant::now() + Duration::from_secs(5),
-                group_retired: false,
-                waited: false,
             };
-            while !pending.exited().unwrap() {
+            while !pending.group.exited().unwrap() {
                 assert!(Instant::now() < pending.deadline);
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(
-                unsafe { libc::kill(pid, 0) },
-                0,
-                "leader must still reserve its PID"
-            );
-            assert!(pending.wait().unwrap().success());
-            assert!(pending.waited && pending.group_retired);
-            drop(pending);
-            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert!(is_child(pid), "leader must still reserve its PID");
+            assert!(pending.finish().unwrap().success());
+            assert!(!is_child(pid));
+            assert!(pending.finish().unwrap().success(), "the status is kept");
+            assert!(bkpr_unix::readable(&output, Duration::from_secs(5)).unwrap());
+            assert_eq!(output.read(&mut [0]).unwrap(), 0, "a helper survived");
         }
 
         fn history_bytes(sources: &[CiSource]) -> usize {
@@ -3108,8 +3051,8 @@ mod portable {
                 let mut monitor = Monitor::new();
                 monitor.sync([old.clone()].into_iter());
                 let pending = pending_fixture(std::slice::from_ref(&old));
-                let pid = pending.child.id() as i32;
-                let fd = pending.child.id() as i32;
+                let pid = pending.group.id() as i32;
+                let fd = pending.group.id() as i32;
                 monitor.pending = Some(pending);
                 monitor.sync([source("old"), source("unrelated")].into_iter());
                 assert_eq!(monitor.request_pid(), fd);
@@ -3126,11 +3069,7 @@ mod portable {
                     assert_eq!(monitor.request_pid(), -1);
                 }
                 drop(monitor);
-                assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-                assert_eq!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::ESRCH)
-                );
+                assert!(!exists(pid));
             }
         }
     }

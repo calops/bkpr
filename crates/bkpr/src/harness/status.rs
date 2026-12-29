@@ -3,11 +3,12 @@ use super::{Capture, bind_arguments, sanitize_request_error};
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::wire::{self, Codec, Kind};
 use bkpr_protocol::{CaptureEvent, ConversationSource, NativeStatus, Operation, Request};
+use bkpr_unix::{PollFd, PollFlags, poll};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     io::{self, BufRead, Read, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::unix::net::UnixStream,
     time::Duration,
 };
 
@@ -142,28 +143,17 @@ impl BufRead for CancellableInput {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         loop {
             let buffered = self.start < self.end;
+            let stdin = io::stdin();
             let mut descriptors = [
-                libc::pollfd {
-                    fd: libc::STDIN_FILENO,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.socket.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
+                PollFd::new(&stdin, PollFlags::IN),
+                PollFd::new(&self.socket, PollFlags::IN),
             ];
-            let result =
-                unsafe { libc::poll(descriptors.as_mut_ptr(), 2, if buffered { 0 } else { -1 }) };
-            if result < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
+            match poll(&mut descriptors, buffered.then_some(Duration::ZERO)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
-            if descriptors[1].revents != 0 {
+            if !descriptors[1].revents().is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "native status outlet disconnected",
@@ -172,25 +162,17 @@ impl BufRead for CancellableInput {
             if buffered {
                 return Ok(&self.bytes[self.start..self.end]);
             }
-            if descriptors[0].revents == 0 {
+            if descriptors[0].revents().is_empty() {
                 continue;
             }
-            let count = unsafe {
-                libc::read(
-                    libc::STDIN_FILENO,
-                    self.bytes.as_mut_ptr().cast(),
-                    self.bytes.len(),
-                )
+            // Not through std's own buffer, which `poll` can't see.
+            let count = match rustix::io::read(&stdin, &mut self.bytes[..]) {
+                Ok(count) => count,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
             };
-            if count < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
             self.start = 0;
-            self.end = count as usize;
+            self.end = count;
             return Ok(&self.bytes[..self.end]);
         }
     }

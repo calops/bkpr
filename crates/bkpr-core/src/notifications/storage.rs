@@ -1266,7 +1266,7 @@ fn private_path(path: &Path) -> Result<File> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_dir()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.permissions().mode() & 0o077 == 0,
         "notification directory must be private and current-user-owned"
     );
@@ -1277,7 +1277,7 @@ fn open_private(path: &Path, create: bool) -> Result<File> {
         Ok(metadata) => ensure!(
             metadata.is_file()
                 && metadata.nlink() == 1
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == rustix::process::geteuid().as_raw()
                 && metadata.permissions().mode() & 0o077 == 0,
             UnsafeStorage
         ),

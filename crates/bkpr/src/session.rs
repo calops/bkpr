@@ -2,15 +2,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_client::{SpawnDefaults, transport};
 use bkpr_protocol::{DaemonInfo, Operation, PaneSpawnSpec, SessionEndpoint, SessionInfo, Size};
+use bkpr_unix::ChildSetup;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
     time::Duration,
@@ -86,7 +84,7 @@ fn default_runtime_root(system_tmp: &Path) -> Result<PathBuf> {
     Ok(system_tmp
         .canonicalize()
         .context("resolving system temporary directory")?
-        .join(format!("bkpr-{}", unsafe { libc::geteuid() })))
+        .join(format!("bkpr-{}", rustix::process::geteuid().as_raw())))
 }
 
 impl Roots {
@@ -245,7 +243,8 @@ impl LocalPaths {
 }
 
 fn owned_private(metadata: &std::fs::Metadata) -> bool {
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.permissions().mode() & 0o077 == 0
+    metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.permissions().mode() & 0o077 == 0
 }
 
 /// Refuse symlink traversal, including ancestors, before creating or opening any
@@ -268,7 +267,7 @@ fn directory_chain(path: &Path, create: bool) -> Result<bool> {
                 );
                 let mode = metadata.permissions().mode();
                 ensure!(
-                    (metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() })
+                    (metadata.uid() == 0 || metadata.uid() == rustix::process::geteuid().as_raw())
                         && (mode & 0o022 == 0 || (metadata.uid() == 0 && mode & 0o1000 != 0)),
                     "{} has an untrusted owner or writable ancestors",
                     current.display()
@@ -894,14 +893,7 @@ fn start_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log.try_clone()?));
     if !managed {
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        command.new_session();
     }
     check_cancelled(cancellation)?;
     let mut child = {
@@ -1019,7 +1011,6 @@ mod tests {
     impl HostFixture {
         fn start() -> Self {
             use std::io::BufRead;
-            use std::os::fd::AsRawFd;
             let directory = private_fixture();
             let roots = roots(directory.path());
             let host = roots.host().unwrap();
@@ -1059,12 +1050,10 @@ mod tests {
                 .spawn()
                 .unwrap();
             let output = child.stdout.take().unwrap();
-            let mut poll = libc::pollfd {
-                fd: output.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut poll, 1, 10_000) } != 1 {
+            if !matches!(
+                bkpr_unix::readable(&output, Duration::from_secs(10)),
+                Ok(true)
+            ) {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("host did not report readiness");
@@ -1485,18 +1474,12 @@ mod tests {
         result: serde_json::Value,
         expected: Operation,
     ) -> std::thread::JoinHandle<()> {
-        use std::os::{fd::AsRawFd, unix::net::UnixListener};
+        use std::os::unix::net::UnixListener;
         let listener = UnixListener::bind(socket).unwrap();
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::thread::spawn(move || {
-            let mut ready = libc::pollfd {
-                fd: listener.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(
-                unsafe { libc::poll(&mut ready, 1, 3000) },
-                1,
+            assert!(
+                bkpr_unix::readable(&listener, Duration::from_secs(3)).unwrap(),
                 "fixture did not receive the expected session handshake"
             );
             let (mut stream, _) = listener.accept().unwrap();

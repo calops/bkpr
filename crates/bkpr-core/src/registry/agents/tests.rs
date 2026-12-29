@@ -143,7 +143,7 @@ fn stale_receiver_birth_and_conversation_generation_reject_callbacks() {
     let (_dir, registry, launch, receiver_id) = receiver_fixture();
     let peer = Peer {
         pid: std::process::id() as i32,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     let receiver_id = &receiver_id;
@@ -214,7 +214,7 @@ fn receiver_fixture() -> (tempfile::TempDir, Registry, Launch, String) {
         .insert("a".into(), launch.clone());
     let peer = Peer {
         pid: std::process::id() as i32,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     let result = registry
@@ -244,7 +244,7 @@ fn subscriptions_are_bounded_and_shutdown_wakes_real_waiters() {
         workers.push(std::thread::spawn(move || {
             let peer = Peer {
                 pid: std::process::id() as i32,
-                uid: unsafe { libc::geteuid() },
+                uid: rustix::process::geteuid().as_raw(),
                 birth: launch.root.identity.clone(),
             };
             let first = std::cell::Cell::new(true);
@@ -260,7 +260,7 @@ fn subscriptions_are_bounded_and_shutdown_wakes_real_waiters() {
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let peer = Peer {
         pid: std::process::id() as i32,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     let excess = registry
@@ -294,7 +294,7 @@ fn conversation_rebind_wins_over_receiver_registration_waiting_on_writer() {
     let worker = std::thread::spawn(move || {
         let peer = Peer {
             pid: std::process::id() as i32,
-            uid: unsafe { libc::geteuid() },
+            uid: rustix::process::geteuid().as_raw(),
             birth: old_launch.root.identity.clone(),
         };
         entered_tx.send(()).unwrap();
@@ -336,7 +336,7 @@ fn replacement_readiness_excludes_old_live_subscription() {
     let worker = std::thread::spawn(move || {
         let peer = Peer {
             pid: std::process::id() as i32,
-            uid: unsafe { libc::geteuid() },
+            uid: rustix::process::geteuid().as_raw(),
             birth: worker_launch.root.identity.clone(),
         };
         worker_registry.agent_subscribe(&worker_launch, &peer, receiver, 25000, &|| {
@@ -352,7 +352,7 @@ fn replacement_readiness_excludes_old_live_subscription() {
     }
     let peer = Peer {
         pid: std::process::id() as i32,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     let replacement = registry
@@ -385,7 +385,7 @@ fn replacement_readiness_excludes_old_live_subscription() {
     let worker = std::thread::spawn(move || {
         let peer = Peer {
             pid: std::process::id() as i32,
-            uid: unsafe { libc::geteuid() },
+            uid: rustix::process::geteuid().as_raw(),
             birth: worker_launch.root.identity.clone(),
         };
         worker_registry.agent_subscribe(&worker_launch, &peer, receiver, 0, &|| {

@@ -1,54 +1,73 @@
 //! Drops every system capability a widget doesn't need. Only the open stdin and stdout
 //! pipes, memory and the clock stay usable.
+#[cfg(target_os = "linux")]
+use rustix::process::{
+    DumpableBehavior, Resource, Rlimit, Signal, set_dumpable_behavior,
+    set_parent_process_death_signal, setrlimit,
+};
 
 /// Most address space the process may map, in bytes. Allocating past it aborts.
 pub const ADDRESS_SPACE: u64 = 256 << 20;
 
-/// Close every descriptor above stderr. Call it while the process owns none of its own, so
-/// that any such descriptor was inherited by accident.
+/// Close every descriptor above stderr, which the process inherited by accident.
+///
+/// # Safety
+/// Nothing in the process may own or later use a descriptor above stderr that is open now:
+/// its number would soon name another file.
 #[cfg(target_os = "linux")]
-fn close_inherited() -> std::io::Result<()> {
-    // SAFETY: plain integer arguments, and by contract nothing here uses these descriptors.
+unsafe fn close_inherited() -> std::io::Result<()> {
+    // SAFETY: plain integer arguments, and the caller vouches for the descriptors.
     match unsafe { libc::syscall(libc::SYS_close_range, 3, u32::MAX, 0) } {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
 }
 
-/// Enter the sandbox for good. Call it before reading any untrusted input.
+#[cfg(target_os = "linux")]
+fn limit(resource: Resource, value: u64) -> std::io::Result<()> {
+    let limit = Rlimit {
+        current: Some(value),
+        maximum: Some(value),
+    };
+    Ok(setrlimit(resource, limit)?)
+}
+
+/// Be killed with the parent, and keep this process's memory from core dumps and from other
+/// processes of the user.
+#[cfg(target_os = "linux")]
+fn protect_process() -> std::io::Result<()> {
+    limit(Resource::Core, 0)?;
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    Ok(set_dumpable_behavior(DumpableBehavior::NotDumpable)?)
+}
+
+/// Enter the sandbox for good. Call it before reading any untrusted input. It also closes
+/// every descriptor above stderr.
 ///
 /// Files can't be opened or looked up any more: Rune searches for system fonts, so that
 /// fails instead of killing the process. Any attempt to use a socket, start or signal a
 /// process, or map executable memory kills it, as does anything else not listed here.
 /// Threads stay possible, because Rune compiles on one.
+///
+/// # Safety
+/// The process may own no descriptor above stderr: call it first in `main`.
+///
+/// ```compile_fail,E0133
+/// bkpr_widget_host::sandbox::enter().unwrap();
+/// ```
 #[cfg(target_os = "linux")]
-pub fn enter() -> std::io::Result<()> {
+pub unsafe fn enter() -> std::io::Result<()> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen::Dword, SeccompCmpOp::MaskedEq,
         SeccompCondition, SeccompFilter, SeccompRule,
     };
-    let check = |result: libc::c_long| match result {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
-    };
-    let limit = |resource, value| {
-        let limit = libc::rlimit {
-            rlim_cur: value,
-            rlim_max: value,
-        };
-        // SAFETY: `limit` is initialized and outlives the call.
-        check(unsafe { libc::setrlimit(resource, &limit) }.into())
-    };
-    limit(libc::RLIMIT_AS, ADDRESS_SPACE)?;
-    limit(libc::RLIMIT_CORE, 0)?;
-    close_inherited()?;
-    // SAFETY: plain integer arguments.
-    unsafe {
-        check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL).into())?;
-        check(libc::prctl(libc::PR_SET_DUMPABLE, 0).into())?;
-        // A second malloc arena would reserve 128 MiB of the address space.
-        libc::mallopt(libc::M_ARENA_MAX, 1);
-    }
+    limit(Resource::As, ADDRESS_SPACE)?;
+    // SAFETY: the caller owns no descriptor above stderr.
+    unsafe { close_inherited()? };
+    protect_process()?;
+    // A second malloc arena would reserve 128 MiB of the address space.
+    // SAFETY: plain integer arguments, for a setting that malloc reads under its own lock.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
 
     let error = std::io::Error::other::<seccompiler::Error>;
     let backend = |why: seccompiler::BackendError| error(why.into());
@@ -151,17 +170,25 @@ const DRIVER_FILES: &[&str] = &[
 
 /// Leave a process only the files its graphics driver needs. Call it before starting the
 /// driver, so the driver's threads are limited too. It also closes every descriptor above
-/// stderr, so the process must not own any yet.
+/// stderr.
 ///
 /// Nothing in the user's home, temporary or runtime directories can be opened, except
 /// `cache`. Only the GPU's device files can be written, and the cache if `fill` says so.
+///
+/// # Safety
+/// The process may own no descriptor above stderr: call it before anything opens one.
+///
+/// ```compile_fail,E0133
+/// bkpr_widget_host::sandbox::keep_gpu_files(None, false).unwrap();
+/// ```
 #[cfg(target_os = "linux")]
-pub fn keep_gpu_files(cache: Option<&std::path::Path>, fill: bool) -> std::io::Result<()> {
+pub unsafe fn keep_gpu_files(cache: Option<&std::path::Path>, fill: bool) -> std::io::Result<()> {
     use landlock::{
         ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr, RulesetCreatedAttr,
         RulesetStatus, path_beneath_rules,
     };
-    close_inherited()?;
+    // SAFETY: the caller owns no descriptor above stderr.
+    unsafe { close_inherited()? };
     let devices = std::fs::read_dir("/dev")?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| {
@@ -208,16 +235,7 @@ pub fn keep_gpu_files(cache: Option<&std::path::Path>, fill: bool) -> std::io::R
 /// what is forbidden, so calls that it doesn't name stay possible.
 #[cfg(target_os = "linux")]
 pub fn enter_with_gpu() -> std::io::Result<()> {
-    let core = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: plain integer arguments, and an initialized limit that outlives its call.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-        libc::prctl(libc::PR_SET_DUMPABLE, 0);
-        libc::setrlimit(libc::RLIMIT_CORE, &core);
-    }
+    protect_process()?;
     for filter in gpu_filters(std::process::id())? {
         seccompiler::apply_filter_all_threads(&filter).map_err(std::io::Error::other)?;
     }
@@ -390,20 +408,31 @@ pub(super) fn no_x32() -> seccompiler::BpfProgram {
 }
 
 /// Always fails, as [`enter`] does here.
+///
+/// # Safety
+/// None here; it matches the Linux function.
 #[cfg(not(target_os = "linux"))]
-pub fn keep_gpu_files(_cache: Option<&std::path::Path>, _fill: bool) -> std::io::Result<()> {
-    enter()
+pub unsafe fn keep_gpu_files(_cache: Option<&std::path::Path>, _fill: bool) -> std::io::Result<()> {
+    unsupported()
 }
 
 /// Always fails, as [`enter`] does here.
 #[cfg(not(target_os = "linux"))]
 pub fn enter_with_gpu() -> std::io::Result<()> {
-    enter()
+    unsupported()
 }
 
 /// Always fails: there is no sandbox for this system yet, so no script may run.
+///
+/// # Safety
+/// None here; it matches the Linux function.
 #[cfg(not(target_os = "linux"))]
-pub fn enter() -> std::io::Result<()> {
+pub unsafe fn enter() -> std::io::Result<()> {
+    unsupported()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> std::io::Result<()> {
     Err(std::io::Error::other("no widget sandbox on this system"))
 }
 

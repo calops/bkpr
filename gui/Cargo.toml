@@ -2,5 +2,12 @@
 resolver = "3"
 members = ["mobile-core", "android-host", "transport"]
 
+# As in the root workspace.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [profile.dev]
 debug = 0

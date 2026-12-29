@@ -8,7 +8,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
-    os::fd::{AsRawFd, BorrowedFd},
+    os::fd::BorrowedFd,
     time::{Duration, Instant},
 };
 use termwiz::input::{InputEvent, InputParser, KeyCode, Modifiers};
@@ -285,33 +285,26 @@ impl TerminalGuard {
             }
         }
         while let Some(left) = self.fenced(Instant::now()) {
-            let mut ready = libc::pollfd {
-                fd: input.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let mut byte = 0u8;
-            // SAFETY: `ready` is one valid pollfd and `byte` one writable byte.
-            let count = unsafe {
-                match libc::poll(&mut ready, 1, left.as_millis() as i32 + 1) {
-                    1 => libc::read(ready.fd, (&raw mut byte).cast(), 1),
-                    0 => continue,
-                    _ => -1,
-                }
+            let mut byte = [0u8];
+            let count = match bkpr_unix::readable(input, left) {
+                Ok(true) => rustix::io::read(input, &mut byte).map_err(io::Error::from),
+                Ok(false) => continue,
+                Err(error) => Err(error),
             };
             match count {
-                1 => {}
-                -1 if matches!(
-                    io::Error::last_os_error().kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
+                Ok(1) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
                 {
                     continue;
                 }
                 // The terminal is gone, and so is its answer.
                 _ => return,
             }
-            for part in demux.feed(&[byte]) {
+            for part in demux.feed(&byte) {
                 if let InputPart::Reply(reply) = part {
                     self.observe_scaled_text_reply(&reply, Instant::now());
                 }
@@ -575,20 +568,18 @@ pub(crate) fn validate_text(text: &str) -> Result<()> {
 /// Read host grid/pixel geometry, using positive fallback cell dimensions when unavailable.
 pub fn dimensions() -> Result<Size> {
     let (cols, rows) = crossterm::terminal::size()?;
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws);
-    }
+    let (width, height) = rustix::termios::tcgetwinsize(std::io::stdout())
+        .map_or((0, 0), |size| (size.ws_xpixel, size.ws_ypixel));
     Ok(Size {
         cols: cols.max(1),
         rows: rows.max(1),
-        cell_width: if ws.ws_xpixel > 0 {
-            (ws.ws_xpixel / cols.max(1)).max(1) as u32
+        cell_width: if width > 0 {
+            (width / cols.max(1)).max(1) as u32
         } else {
             8
         },
-        cell_height: if ws.ws_ypixel > 0 {
-            (ws.ws_ypixel / rows.max(1)).max(1) as u32
+        cell_height: if height > 0 {
+            (height / rows.max(1)).max(1) as u32
         } else {
             16
         },
@@ -3538,13 +3529,8 @@ mod material_cache_tests {
             cell_height: 20,
         };
         graphics.prepare_with_decorations(&host, size, &[], &[style()]);
-        let mut poll = libc::pollfd {
-            fd: graphics.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
         while !graphics.drain().unwrap() {
-            assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+            assert!(bkpr_unix::readable(graphics.wake_fd(), Duration::from_secs(5)).unwrap());
         }
         let first = material(&graphics, size);
         let mut renderer = Renderer::default();

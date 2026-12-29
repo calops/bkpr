@@ -7,7 +7,7 @@ use bkpr_tui_framework::{
     decoration::{DecorationGeometry, DecorationStyle},
     graphics::{SvgAsset, SvgGraphics},
 };
-use std::{io, os::fd::RawFd};
+use std::{io, os::fd::BorrowedFd};
 
 #[used]
 static NOTICES: &str = concat!(
@@ -225,7 +225,7 @@ impl ChromeGraphics {
     pub(crate) fn register_uploads(&mut self, terminal: &mut bkpr_tui_framework::TerminalGuard) {
         self.0.register_uploads(terminal);
     }
-    pub(crate) fn wake_fd(&self) -> RawFd {
+    pub(crate) fn wake_fd(&self) -> BorrowedFd<'_> {
         self.0.wake_fd()
     }
     pub(crate) fn decorations_ready(&self) -> bool {
@@ -953,6 +953,7 @@ impl ChromeGraphics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn limits() -> PaneLimits {
         PaneLimits {
@@ -1011,12 +1012,7 @@ mod tests {
         let mut chrome = ChromeGraphics::new(None).unwrap();
         chrome.prepare(&host, size, &[]);
         chrome.prepare_panes(size, std::iter::once(rect));
-        let mut poll = libc::pollfd {
-            fd: chrome.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(chrome.drain().unwrap());
 
         let mut raised = bkpr_tui_framework::blank(size);
@@ -1131,12 +1127,7 @@ mod tests {
         let mut chrome = ChromeGraphics::new(None).unwrap();
         chrome.prepare(&host, size, &[]);
         chrome.prepare_panes(size, std::iter::once(rect));
-        let mut poll = libc::pollfd {
-            fd: chrome.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(chrome.drain().unwrap());
         let styles = chrome.1.as_ref().unwrap();
         let normal = styles[NATIVE_PANE];
@@ -1294,12 +1285,7 @@ mod tests {
         let mut chrome = ChromeGraphics::new(None).unwrap();
         chrome.prepare(&host, size, &[]);
         chrome.prepare_panes(size, std::iter::once(rect));
-        let mut poll = libc::pollfd {
-            fd: chrome.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(chrome.drain().unwrap());
         let decorate = |chrome: &ChromeGraphics, state, limits| {
             let mut frame = bkpr_tui_framework::blank(size);
@@ -1429,12 +1415,7 @@ mod tests {
         let mut chrome = ChromeGraphics::new(None).unwrap();
         chrome.prepare(&host, size, &[]);
         chrome.prepare_panes(size, std::iter::once(rect));
-        let mut poll = libc::pollfd {
-            fd: chrome.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(chrome.drain().unwrap());
         let mut frame = bkpr_tui_framework::blank(size);
         assert!(chrome.place_pane_base(&mut frame, rect, 0, 64, pane_base(false, &[])));
@@ -1496,12 +1477,7 @@ mod tests {
         };
         let mut chrome = ChromeGraphics::new(None).unwrap();
         chrome.prepare(&host, size, &[]);
-        let mut poll = libc::pollfd {
-            fd: chrome.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 10000) }, 1);
+        assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(10)).unwrap());
         assert!(chrome.drain().unwrap());
         let styles = chrome.1.unwrap();
         for index in [NATIVE_PANE, SIDEBAR_EDGE_PANE, FOCUS_PANE, HOVER_PANE] {
@@ -1531,12 +1507,7 @@ mod tests {
         };
         let mut chrome = ChromeGraphics::new(None).unwrap();
         chrome.prepare(&host, size, &[]);
-        let mut poll = libc::pollfd {
-            fd: chrome.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(chrome.drain().unwrap());
         let mut theme = Theme::default();
         crate::appearance::update_guide_theme(&mut theme, &host, None);
@@ -1594,12 +1565,7 @@ mod tests {
             };
             let mut chrome = ChromeGraphics::new(None).unwrap();
             chrome.prepare(&host, size, &[]);
-            let mut poll = libc::pollfd {
-                fd: chrome.wake_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+            assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(5)).unwrap());
             assert!(chrome.drain().unwrap());
             let mut frame = bkpr_tui_framework::blank(size);
             bkpr_tui_framework::text(&mut frame, 0, 1, "│● Workspace !", false);
@@ -1737,12 +1703,7 @@ mod tests {
         };
         let mut chrome = ChromeGraphics::new(None).unwrap();
         let prepared = |chrome: &mut ChromeGraphics| {
-            let mut poll = libc::pollfd {
-                fd: chrome.wake_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+            assert!(bkpr_unix::readable(chrome.wake_fd(), Duration::from_secs(5)).unwrap());
             assert!(chrome.drain().unwrap());
         };
         chrome.prepare(&host, size, &[]);

@@ -1,4 +1,8 @@
 use super::*;
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, WaitOptions, kill_process, waitpid},
+};
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
@@ -27,6 +31,12 @@ fn fixture(name: &str, root: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// The process group of a live `pid`.
+fn process_group(pid: Option<Pid>) -> Option<Pid> {
+    assert!(pid.is_some());
+    Some(rustix::process::getpgid(pid).unwrap())
+}
+
 fn fixture_root() -> Result<std::path::PathBuf> {
     std::env::var_os("BKPR_USAGE_FIXTURE_ROOT")
         .map(Into::into)
@@ -39,6 +49,7 @@ fn fixture_root() -> Result<std::path::PathBuf> {
     clippy::zombie_processes,
     reason = "The native fixture deliberately leaves a live child for the production utility owner."
 )]
+#[expect(unsafe_code, reason = "it closes its own stdin")]
 fn native_utility_fixture() -> Result<()> {
     let root = fixture_root()?;
     let mut descendant = fixture("native_descendant_fixture", &root)?;
@@ -58,9 +69,10 @@ fn native_utility_fixture() -> Result<()> {
             std::io::stdout().write_all(&vec![b'x'; 8192])?;
             std::io::stdout().flush()?;
         }
-        b'I' => unsafe {
-            libc::close(0);
-        },
+        b'I' => {
+            // SAFETY: this fixture process never uses its stdin again.
+            unsafe { libc::close(0) };
+        }
         _ => {}
     }
     loop {
@@ -78,14 +90,13 @@ fn native_descendant_fixture() -> Result<()> {
     }
 }
 
-struct OwnedPid(libc::pid_t);
+/// A process to clean up if the fixture fails before the expected owner did.
+struct OwnedPid(Option<Pid>);
 impl Drop for OwnedPid {
     fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                libc::kill(self.0, libc::SIGKILL);
-                libc::waitpid(self.0, std::ptr::null_mut(), 0);
-            }
+        if let Some(pid) = self.0 {
+            let _ = kill_process(pid, Signal::KILL);
+            let _ = waitpid(Some(pid), WaitOptions::empty());
         }
     }
 }
@@ -93,10 +104,8 @@ impl Drop for OwnedPid {
 #[test]
 #[ignore = "isolated Linux subreaper controller"]
 fn process_group_controller_fixture() -> Result<()> {
-    ensure!(
-        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0,
-        "fixture subreaper"
-    );
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+        .context("fixture subreaper")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -115,13 +124,14 @@ fn process_group_controller_fixture() -> Result<()> {
             let token = cancelled.clone();
             let input = (mode == "write").then(|| vec![0; 1024 * 1024]);
             let task = tokio::spawn(async move { invoke(command, input, 4096, &token).await });
-            let mut root_pid = 0;
-            let mut descendant = OwnedPid(0);
+            let mut root_pid = None;
+            let mut descendant = OwnedPid(None);
             let mut root_control = None;
             for _ in 0..2 {
                 let (mut control, _) =
                     tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
-                let pid = control.peer_cred()?.pid().context("native peer PID")?;
+                let pid = control.peer_cred()?.pid().and_then(Pid::from_raw);
+                ensure!(pid.is_some(), "native peer PID");
                 let mut role = [0];
                 tokio::time::timeout(Duration::from_secs(5), control.read_exact(&mut role))
                     .await??;
@@ -133,8 +143,8 @@ fn process_group_controller_fixture() -> Result<()> {
                     descendant.0 = pid;
                 }
             }
-            assert_eq!(unsafe { libc::getpgid(root_pid) }, root_pid);
-            assert_eq!(unsafe { libc::getpgid(descendant.0) }, root_pid);
+            assert_eq!(process_group(root_pid), root_pid);
+            assert_eq!(process_group(descendant.0), root_pid);
             let mut control = root_control.context("native root ready")?;
             match mode {
                 "cancel" => cancelled.cancel(),
@@ -187,25 +197,23 @@ fn process_group_controller_fixture() -> Result<()> {
                 }
             }
             let mut root_pid = OwnedPid(root_pid);
-            let root_wait =
-                unsafe { libc::waitpid(root_pid.0, std::ptr::null_mut(), libc::WNOHANG) };
-            if root_wait != 0 {
-                root_pid.0 = 0;
+            let root_wait = waitpid(root_pid.0, WaitOptions::NOHANG);
+            if !matches!(root_wait, Ok(None)) {
+                root_pid.0 = None;
             }
-            assert_eq!(root_wait, -1, "{mode}: production owner must reap root");
             assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ECHILD)
+                root_wait.map(|exit| exit.is_some()),
+                Err(Errno::CHILD),
+                "{mode}: production owner must reap root"
             );
             let status = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let mut status = 0;
-                    let waited = unsafe { libc::waitpid(descendant.0, &mut status, libc::WNOHANG) };
-                    if waited == descendant.0 {
-                        descendant.0 = 0;
+                    let waited = waitpid(descendant.0, WaitOptions::NOHANG)
+                        .context("exact adopted descendant wait")?;
+                    if let Some((_, status)) = waited {
+                        descendant.0 = None;
                         return Ok::<_, anyhow::Error>(status);
                     }
-                    ensure!(waited == 0, "exact adopted descendant wait");
                     exits
                         .recv()
                         .await
@@ -213,11 +221,11 @@ fn process_group_controller_fixture() -> Result<()> {
                 }
             })
             .await??;
-            assert!(
-                libc::WIFSIGNALED(status),
-                "{mode}: descendant must be terminated"
+            assert_eq!(
+                status.terminating_signal(),
+                Some(Signal::KILL.as_raw()),
+                "{mode}: descendant must be killed"
             );
-            assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
             eprintln!(
                 "{mode}: live same-group root reaped; exact adopted descendant killed/reaped"
             );

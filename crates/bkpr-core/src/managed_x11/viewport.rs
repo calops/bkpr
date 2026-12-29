@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use std::{
     io::{Read, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::unix::net::UnixStream,
 };
 use x11rb::{
     NONE,
@@ -18,7 +18,7 @@ use x11rb::{
     rust_connection::{DefaultStream, RustConnection},
 };
 
-use super::supervisor::{poll, pollfd};
+use bkpr_unix::{PeerCredentials, PollFd, PollFlags, poll_until};
 
 pub(super) fn serve(control: &UnixStream, display: u16, pid: u32, cookie: &[u8]) -> Result<()> {
     let socket = UnixStream::connect(format!("/tmp/.X11-unix/X{display}"))?;
@@ -34,23 +34,9 @@ pub(super) fn serve(control: &UnixStream, display: u16, pid: u32, cookie: &[u8])
 }
 
 fn check_peer(socket: &UnixStream, pid: u32) -> Result<()> {
-    let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let result = unsafe {
-        libc::getsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credential as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    let peer = PeerCredentials::of(socket)?;
     ensure!(
-        length as usize == std::mem::size_of::<libc::ucred>()
-            && u32::try_from(credential.pid)? == pid,
+        u32::try_from(peer.pid)? == pid,
         "X11 socket no longer belongs to the owned Xvnc"
     );
     Ok(())
@@ -92,12 +78,9 @@ impl Viewport {
     }
 
     fn serve(mut self, mut control: &UnixStream) -> Result<()> {
-        let mut fds = [
-            pollfd(control.as_raw_fd()),
-            pollfd(self.x.stream().as_raw_fd()),
-        ];
+        let mut control_ready = false;
         loop {
-            if fds[0].revents != 0 {
+            if control_ready {
                 let mut bytes = [0; 4];
                 let count = control.read(&mut bytes)?;
                 if count == 0 {
@@ -131,7 +114,12 @@ impl Viewport {
                     _ => {}
                 }
             }
-            poll(&mut fds, exhausts_budget.then(std::time::Instant::now))?;
+            let mut fds = [
+                PollFd::new(control, PollFlags::IN),
+                PollFd::new(self.x.stream(), PollFlags::IN),
+            ];
+            poll_until(&mut fds, exhausts_budget.then(std::time::Instant::now))?;
+            control_ready = !fds[0].revents().is_empty();
         }
     }
 

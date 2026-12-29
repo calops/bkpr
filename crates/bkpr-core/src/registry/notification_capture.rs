@@ -305,7 +305,7 @@ impl AttentionScope {
                     let meta = fs::symlink_metadata(sessions)?;
                     ensure!(
                         meta.is_dir()
-                            && meta.uid() == unsafe { libc::geteuid() }
+                            && meta.uid() == rustix::process::geteuid().as_raw()
                             && meta.mode() & 0o077 == 0,
                         "unsafe host sessions root"
                     );

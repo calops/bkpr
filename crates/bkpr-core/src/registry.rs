@@ -3802,7 +3802,9 @@ pub(crate) fn private_directory(root: &Path) -> Result<()> {
     }
     let m = fs::symlink_metadata(root)?;
     ensure!(
-        m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.permissions().mode() & 0o077 == 0,
+        m.is_dir()
+            && m.uid() == rustix::process::geteuid().as_raw()
+            && m.permissions().mode() & 0o077 == 0,
         "state root must be private, current-user-owned directory"
     );
     Ok(())
@@ -3812,7 +3814,7 @@ pub(crate) fn check_file(file: &File) -> Result<()> {
     ensure!(
         m.is_file()
             && m.nlink() <= 1
-            && m.uid() == unsafe { libc::geteuid() }
+            && m.uid() == rustix::process::geteuid().as_raw()
             && m.permissions().mode() & 0o077 == 0,
         "registry file must be private and current-user-owned"
     );

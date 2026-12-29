@@ -6,9 +6,8 @@ use std::io::IsTerminal;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -16,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use bkpr_protocol::{ConversationSource, HarnessKind};
+use bkpr_unix::ProcessGroup;
 
 use super::{Capture, exit_code, install, passthrough, scrub};
 #[path = "codex_agent.rs"]
@@ -260,33 +260,6 @@ fn native_tui_arguments(
     arguments
 }
 
-// Every return path reaps the app-server before the private runtime is removed.
-struct OwnedServer(Child);
-impl Drop for OwnedServer {
-    fn drop(&mut self) {
-        // The app-server has its own group; terminate its launch-owned helpers too.
-        unsafe {
-            libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn configure_server_process(command: &mut Command) {
-    // The foreground TUI receives terminal interrupts, not our native servers.
-    unsafe {
-        command.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-            if libc::setpgid(0, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-}
-
 struct Signals(Vec<signal_hook::SigId>);
 impl Drop for Signals {
     fn drop(&mut self) {
@@ -362,10 +335,7 @@ fn managed(
         .write(true)
         .mode(0o600)
         .open(&log_path)?;
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-    }
+    super::signals::ignore_interrupts();
     let mut command = Command::new(executable);
     scrub(&mut command);
     command
@@ -380,19 +350,19 @@ fn managed(
     for setting in mcp.iter().flatten() {
         command.args(["-c", setting]);
     }
-    configure_server_process(&mut command);
-    let mut server = OwnedServer(
-        command
-            .spawn()
-            .context("start launch-local Codex app-server")?,
-    );
+    super::signals::restore_interrupts_in_child(&mut command);
+    // Every return path kills the app-server's group, including its helpers, and
+    // reaps it before the private runtime is removed.
+    let mut server =
+        ProcessGroup::spawn(&mut command).context("start launch-local Codex app-server")?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let signal = cancelled.load(Ordering::Acquire);
         if signal != 0 {
             return Ok(-(signal as i32));
         }
-        if let Some(status) = server.0.try_wait()? {
+        if server.exited()? {
+            let status = server.terminate()?;
             bail!(
                 "Codex app-server exited ({status}): {}",
                 startup_log(&log_path, &relay.token)
@@ -410,7 +380,7 @@ fn managed(
         thread::sleep(Duration::from_millis(25));
     }
     validate_endpoint(&socket)?;
-    let receiver = agent::Receiver::start(capture, executable, &endpoint, server.0.id());
+    let receiver = agent::Receiver::start(capture, executable, &endpoint, server.id());
     let proxy_socket = runtime.path().join("tui.sock");
     let listener = UnixListener::bind(&proxy_socket).context("open private Codex TUI transport")?;
     let tui_endpoint = format!(
@@ -424,13 +394,7 @@ fn managed(
     // TODO: Replace identity spoofing with native graphics capability discovery.
     tui.env("TERM_PROGRAM", "kitty");
     // The proxy alone holds capture authority; native children do not need its token.
-    unsafe {
-        tui.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-            Ok(())
-        });
-    }
+    super::signals::restore_interrupts_in_child(&mut tui);
     let tui = tui
         .args(["--remote", &tui_endpoint])
         .args(arguments)
@@ -449,7 +413,7 @@ fn managed(
                 tui,
                 listener,
                 &socket,
-                &mut server.0,
+                &mut server,
                 &cancelled,
                 defaults.as_ref(),
                 startup::Callbacks {
@@ -504,7 +468,7 @@ fn startup_log(path: &Path, relay_token: &str) -> String {
 }
 
 fn validate_endpoint(socket: &Path) -> Result<()> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let validate_parent = |socket: &Path| -> Result<()> {
         let parent = fs::symlink_metadata(socket.parent().context("locate Codex runtime")?)?;
         if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o077 != 0 {

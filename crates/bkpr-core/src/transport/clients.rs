@@ -1,111 +1,49 @@
 use super::*;
-use std::os::fd::{FromRawFd, OwnedFd};
+use bkpr_unix::{ExitWitness, PeerCredentials, PollFd, PollFlags};
 
 /// The owner's kernel lifetime is retained independently of inherited sockets.
+/// All three fields describe the one process that was authenticated.
 pub(crate) struct ClientOwner {
     peer: crate::harness::Peer,
-    exit: OwnedFd,
-    #[cfg(target_os = "macos")]
-    version: u32,
+    credentials: PeerCredentials,
+    exit: ExitWitness,
 }
 impl ClientOwner {
     pub(crate) fn authenticate(stream: &UnixStream) -> Result<Self> {
-        let peer = authenticated_peer(stream)?;
+        let first = AuthenticatedPeer::of(stream)?;
         #[cfg(target_os = "linux")]
-        let owner = {
-            let mut fd = -1_i32;
-            let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
-            if unsafe {
-                libc::getsockopt(
-                    stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    77,
-                    (&mut fd as *mut i32).cast(),
-                    &mut length,
-                )
-            } != 0
-            {
-                return Err(std::io::Error::last_os_error()).context("client owner pidfd");
-            }
+        let exit = first.exit;
+        #[cfg(not(target_os = "linux"))]
+        let exit = {
+            let exit =
+                ExitWitness::observe(first.peer.pid).context("observing client owner exit")?;
+            // The witness has whatever process used the ID when it was opened. The peer was
+            // that process only if it is still the same one now.
+            let checked = AuthenticatedPeer::of(stream)?;
             anyhow::ensure!(
-                fd >= 0 && length as usize == std::mem::size_of::<i32>(),
-                "invalid client owner pidfd"
+                checked.credentials == first.credentials && checked.peer == first.peer,
+                "client owner changed during registration"
             );
-            Self {
-                peer,
-                exit: unsafe { OwnedFd::from_raw_fd(fd) },
-            }
+            exit
         };
-        #[cfg(target_os = "macos")]
-        let owner = {
-            let (_, _, version) = kernel_peer(stream)?;
-            let descriptor = unsafe { libc::kqueue() };
-            if descriptor < 0 {
-                return Err(std::io::Error::last_os_error()).context("client owner kqueue");
-            }
-            let exit = unsafe { OwnedFd::from_raw_fd(descriptor) };
-            if unsafe { libc::fcntl(exit.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-                return Err(std::io::Error::last_os_error()).context("client owner close-on-exec");
-            }
-            let event = libc::kevent {
-                ident: peer.pid as libc::uintptr_t,
-                filter: libc::EVFILT_PROC,
-                flags: libc::EV_ADD | libc::EV_ONESHOT,
-                fflags: libc::NOTE_EXIT,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            if unsafe {
-                libc::kevent(
-                    exit.as_raw_fd(),
-                    &event,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null(),
-                )
-            } < 0
-            {
-                return Err(std::io::Error::last_os_error()).context("observing client owner exit");
-            }
-            let checked = authenticated_peer(stream)?;
-            anyhow::ensure!(
-                checked.pid == peer.pid && checked.uid == peer.uid && checked.birth == peer.birth,
-                "client owner birth changed"
-            );
-            Self {
-                peer,
-                exit,
-                version,
-            }
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        anyhow::bail!("managed client authentication is unsupported on this platform");
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            anyhow::ensure!(owner.is_alive(), "client owner exited during registration");
-            Ok(owner)
-        }
+        anyhow::ensure!(exit.is_alive(), "client owner exited during registration");
+        Ok(Self {
+            peer: first.peer,
+            credentials: first.credentials,
+            exit,
+        })
     }
     pub(crate) fn is_alive(&self) -> bool {
-        let mut descriptor = libc::pollfd {
-            fd: self.exit.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-        result == 0 && descriptor.revents == 0
+        self.exit.is_alive()
     }
+    /// Check that the retained owner is alive and is the process at the other end of this
+    /// connection. Runs for every request, so it doesn't look up the process.
     pub(crate) fn validate(&self, stream: &UnixStream) -> Result<()> {
-        let (pid, uid, version) = kernel_peer(stream)?;
+        let credentials = PeerCredentials::of(stream).context("client Unix peer credentials")?;
         anyhow::ensure!(
-            pid == self.peer.pid && uid == self.peer.uid && self.is_alive(),
+            credentials == self.credentials && self.is_alive(),
             "client authority belongs to a different or exited process"
         );
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(version == self.version, "client peer birth changed");
-        #[cfg(not(target_os = "macos"))]
-        let _ = version;
         Ok(())
     }
 
@@ -146,98 +84,23 @@ fn check_external_ancestry(
     anyhow::bail!("channel client process ancestry exceeds bound")
 }
 
-#[cfg(target_os = "linux")]
-fn kernel_peer(stream: &UnixStream) -> Result<(i32, u32, u32)> {
-    let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credential as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("client Unix peer credentials");
-    }
-    anyhow::ensure!(
-        length as usize == std::mem::size_of::<libc::ucred>()
-            && credential.uid == unsafe { libc::geteuid() },
-        "invalid client Unix peer credentials"
-    );
-    Ok((credential.pid, credential.uid, 0))
-}
-#[cfg(target_os = "macos")]
-fn kernel_peer(stream: &UnixStream) -> Result<(i32, u32, u32)> {
-    let mut token = [0_u32; 8];
-    let mut length = std::mem::size_of_val(&token) as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            0,
-            6,
-            token.as_mut_ptr().cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("client Unix peer audit token");
-    }
-    anyhow::ensure!(
-        length as usize == std::mem::size_of_val(&token) && token[1] == unsafe { libc::geteuid() },
-        "invalid client Unix peer audit token"
-    );
-    Ok((token[5] as i32, token[1], token[7]))
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn kernel_peer(_: &UnixStream) -> Result<(i32, u32, u32)> {
-    anyhow::bail!("client peer authentication unsupported")
-}
-
 pub(crate) fn send_lifetime_event(stream: &UnixStream, bytes: &[u8]) -> bool {
     // Never wait for a displaced frontend's reader, including a stopped process.
     #[cfg(target_os = "macos")]
-    {
-        let enabled = 1_i32;
-        if unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&enabled as *const i32).cast(),
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            )
-        } != 0
-        {
-            return false;
-        }
+    if rustix::net::sockopt::set_socket_nosigpipe(stream, true).is_err() {
+        return false;
     }
     #[cfg(target_os = "linux")]
-    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
-    let flags = libc::MSG_DONTWAIT;
-    let sent = unsafe {
-        libc::send(
-            stream.as_raw_fd(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            flags,
-        )
-    };
-    sent == bytes.len() as isize
+    let flags = SendFlags::DONTWAIT;
+    rustix::net::send(stream, bytes, flags) == Ok(bytes.len())
 }
 
 pub(crate) fn lifetime_connected(stream: &UnixStream) -> bool {
-    let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
     // A lifetime stream accepts no traffic after registration; readiness means
     // either EOF or a protocol violation, neither can authorize takeover.
-    unsafe { libc::poll(&mut descriptor, 1, 0) == 0 && descriptor.revents == 0 }
+    matches!(bkpr_unix::readable(stream, Duration::ZERO), Ok(false))
 }
 
 pub(super) fn watch_client(
@@ -250,34 +113,18 @@ pub(super) fn watch_client(
             return;
         }
         let mut descriptors = [
-            libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: client.owner().exit.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(&client.owner().exit, PollFlags::IN),
         ];
-        let result = unsafe {
-            libc::poll(
-                descriptors.as_mut_ptr(),
-                descriptors.len() as libc::nfds_t,
-                -1,
-            )
-        };
-        if result < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break "disconnected";
+        match bkpr_unix::poll(&mut descriptors, None) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break "disconnected",
         }
-        if descriptors[1].revents != 0 {
+        if !descriptors[1].revents().is_empty() {
             break "owner_exited";
         }
-        if descriptors[0].revents != 0 {
+        if !descriptors[0].revents().is_empty() {
             // This is a watch-only stream: EOF or unsolicited bytes end its lease.
             break "disconnected";
         }
@@ -288,6 +135,38 @@ pub(super) fn watch_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_owner_accepts_only_its_own_live_process() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let mut owner = ClientOwner::authenticate(&stream).unwrap();
+        assert_eq!(owner.peer.pid, owner.credentials.pid);
+        assert_eq!(owner.peer.pid, std::process::id() as i32);
+        owner.validate(&stream).unwrap();
+
+        let own = owner.credentials;
+        owner.credentials.pid += 1;
+        assert!(owner.validate(&stream).is_err());
+        owner.credentials = own;
+        #[cfg(target_os = "macos")]
+        {
+            owner.credentials.version += 1;
+            assert!(owner.validate(&stream).is_err());
+            owner.credentials = own;
+        }
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        owner.exit = ExitWitness::observe(child.id() as i32).unwrap();
+        owner.validate(&stream).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(owner.validate(&stream).is_err());
+    }
 
     #[test]
     fn channel_ancestry_accepts_external_peer_through_foreign_uid_parent() {

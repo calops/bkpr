@@ -7,6 +7,13 @@ publish = false
 [lib]
 doctest = false
 
+# As in the root workspace.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
 [dependencies]
 # The features Rune builds its own tests with.
 rune = { path = "../../../../target/rune-sdk/source/crates/rune" }

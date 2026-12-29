@@ -270,24 +270,14 @@ fn digest_str(hex: &[u8; 64]) -> &str {
 // FIN terminates the protocol. Do not wait for half-close (which cancels the
 // SSH relay); reject any additional bytes already in the socket receive queue.
 fn reject_queued_input(stream: &UnixStream) -> Result<()> {
-    let mut byte = 0_u8;
+    let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
     loop {
-        let count = unsafe {
-            libc::recv(
-                stream.as_raw_fd(),
-                (&mut byte as *mut u8).cast(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        match count {
-            0 => bail!("file transfer peer disconnected"),
-            n if n > 0 => bail!("unexpected input after file protocol boundary"),
-            _ => match io::Error::last_os_error() {
-                error if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                error if error.kind() == ErrorKind::Interrupted => continue,
-                error => return Err(error.into()),
-            },
+        match rustix::net::recv(stream, &mut [0_u8], flags) {
+            Ok((0, _)) => bail!("file transfer peer disconnected"),
+            Ok(_) => bail!("unexpected input after file protocol boundary"),
+            Err(Errno::AGAIN) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
         }
     }
 }

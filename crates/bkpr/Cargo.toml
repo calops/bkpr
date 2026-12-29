@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 base64 = "0.22.1"
@@ -18,7 +21,7 @@ parking_lot = "0.12"
 notify = "8"
 pathdiff = "0.2.3"
 png = "0.18.1"
-rustix = { version = "1", features = ["net"] }
+rustix = { version = "1", features = ["net", "process"] }
 serde.workspace = true
 signal-hook = "0.3"
 socket2 = "0.6"
@@ -37,6 +40,7 @@ bkpr-client = { path = "../bkpr-client" }
 bkpr-protocol = { path = "../bkpr-protocol", features = ["unix-integration"] }
 bkpr-rfb = { path = "../bkpr-rfb" }
 bkpr-tui-framework = { path = "../bkpr-tui-framework" }
+bkpr-unix = { path = "../bkpr-unix" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

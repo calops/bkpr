@@ -1373,6 +1373,7 @@ fn copied_client_token_from_another_process_is_not_authority() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "subprocess-only client owner exit fixture"]
+#[expect(unsafe_code, reason = "a forked child may only make raw calls")]
 fn inherited_lifetime_fixture() {
     assert_eq!(std::env::var("BKPR_CLIENT_FIXTURE").unwrap(), "owner");
     let socket = PathBuf::from(std::env::var_os("BKPR_CLIENT_FIXTURE_SOCKET").unwrap());
@@ -1410,11 +1411,13 @@ fn inherited_lifetime_fixture() {
         )["ok"],
         true
     );
+    // SAFETY: the child only makes the async-signal-safe calls below.
     let holder = unsafe { libc::fork() };
     assert!(holder >= 0);
     if holder == 0 {
-        // Only async-signal-safe syscalls in this forked test child. Its inherited
-        // socket must not keep its exited original owner's attachment alive.
+        // Its inherited socket must not keep its exited original owner's attachment alive.
+        // SAFETY: only async-signal-safe calls. The child closes its own copies and ends in
+        // `_exit`, so it never drops what the parent owns.
         unsafe {
             libc::close(libc::STDOUT_FILENO);
             libc::close(libc::STDERR_FILENO);
@@ -1431,22 +1434,15 @@ fn inherited_lifetime_fixture() {
 #[cfg(target_os = "linux")]
 #[test]
 fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
     use std::{
-        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        os::fd::OwnedFd,
         process::{Command, Stdio},
     };
     struct Holder(OwnedFd);
     impl Drop for Holder {
         fn drop(&mut self) {
-            unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    self.0.as_raw_fd(),
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0,
-                );
-            }
+            let _ = pidfd_send_signal(&self.0, Signal::KILL);
         }
     }
     let server = Server::new("owner");
@@ -1474,9 +1470,8 @@ fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
             break pid.parse::<i32>().unwrap();
         }
     };
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, holder_pid, 0) } as i32;
-    assert!(fd >= 0);
-    let holder = Holder(unsafe { OwnedFd::from_raw_fd(fd) });
+    let holder_pid = Pid::from_raw(holder_pid).unwrap();
+    let holder = Holder(pidfd_open(holder_pid, PidfdFlags::empty()).unwrap());
     let (request, _request_peer) = UnixStream::pair().unwrap();
     // Block the watcher from invalidating the lease to exercise the admission
     // check while the active flag and both descriptor lifetimes still hold.
@@ -1492,14 +1487,8 @@ fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
     assert!(!client.channel_connected(connected));
     drop(clients);
     eventually(|| server.registry.inner.clients.lock().unwrap().is_empty());
-    let mut poll = libc::pollfd {
-        fd: holder.0.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    assert_eq!(
-        unsafe { libc::poll(&mut poll, 1, 0) },
-        0,
+    assert!(
+        !bkpr_unix::readable(&holder.0, Duration::ZERO).unwrap(),
         "forked descriptor holder must still be alive"
     );
 }
@@ -1832,12 +1821,7 @@ fn forwarding_ignores_attachments_without_an_agent_offer() {
     let (first_path, first_listener) = bind_agent("upstream-first");
     let (second_path, second_listener) = bind_agent("upstream-second");
     let accept = |listener: &UnixListener| {
-        let mut fd = libc::pollfd {
-            fd: std::os::fd::AsRawFd::as_raw_fd(listener),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut fd, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(listener, Duration::from_secs(5)).unwrap());
         let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))

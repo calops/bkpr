@@ -1,21 +1,17 @@
 use super::*;
 use std::io::{BufRead, BufReader};
+use std::os::fd::OwnedFd;
 
 const FIXTURE: &str = "managed_x11::supervisor::cleanup_tests::adoption_fixture";
 const DEADLINE: Duration = Duration::from_secs(5);
 
 fn pidfd(pid: u32) -> OwnedFd {
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as RawFd;
-    assert!(fd >= 0, "pidfd_open: {}", io::Error::last_os_error());
-    unsafe { OwnedFd::from_raw_fd(fd) }
+    let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+    rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap()
 }
 
 fn exited(fd: &OwnedFd, timeout: Duration) -> bool {
-    poll(
-        &mut [pollfd(fd.as_raw_fd())],
-        Some(Instant::now() + timeout),
-    )
-    .unwrap()
+    bkpr_unix::readable(fd, timeout).unwrap()
 }
 
 #[test]
@@ -41,7 +37,7 @@ fn adoption_fixture() -> Result<()> {
             // Exercise a procfs scan that missed the newly adopted living child.
             return Ok(());
         }
-        signal_children(libc::SIGKILL)?;
+        signal_children(Signal::KILL)?;
         if pass == 1 {
             // Make adoption occur after the first signal pass but before its reap.
             assert!(exited(&parent_exit, DEADLINE));
@@ -59,6 +55,16 @@ fn adoption_fixture() -> Result<()> {
         "adopted child survived"
     );
     assert!(matches!(reap()?, Wait::None), "owned wait state remained");
+
+    for (script, code, signal) in [("exit 7", Some(7), None), ("kill -9 $$", None, Some(9))] {
+        let child = processes.spawn(Command::new("/bin/sh").args(["-c", script]))?;
+        assert!(exited(&pidfd(child.id()), DEADLINE));
+        let Wait::Exited(pid, status) = reap()? else {
+            panic!("the exit of {script:?} was not reported");
+        };
+        assert_eq!(pid, child.id());
+        assert_eq!((status.code(), status.signal()), (code, signal));
+    }
     Ok(())
 }
 

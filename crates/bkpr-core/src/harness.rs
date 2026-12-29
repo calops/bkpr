@@ -154,6 +154,7 @@ impl NativeContexts {
     }
 }
 /// Constructed exclusively from Unix socket credentials by the transport.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Peer {
     pub pid: i32,
     pub uid: u32,
@@ -161,7 +162,10 @@ pub(crate) struct Peer {
 }
 impl Peer {
     pub(crate) fn current(&self) -> Result<Process> {
-        ensure!(self.uid == unsafe { libc::geteuid() }, "foreign peer uid");
+        ensure!(
+            self.uid == rustix::process::geteuid().as_raw(),
+            "foreign peer uid"
+        );
         let p = proc::process(self.pid)?.context("capture peer exited")?;
         ensure!(p.identity == self.birth, "capture peer birth changed");
         Ok(p)
@@ -182,7 +186,7 @@ pub(crate) struct NativeStatusObservation {
 impl NativeStatusChannel {
     pub fn ensure_reporter(&self, peer: &Peer, binding: &NativeConversation) -> Result<()> {
         ensure!(
-            peer.uid == unsafe { libc::geteuid() }
+            peer.uid == rustix::process::geteuid().as_raw()
                 && peer.pid as u32 == self.peer.pid
                 && peer.birth == self.peer.birth,
             "native status originating process does not match enrollment"
@@ -614,7 +618,7 @@ pub(crate) fn provision(root: &Path, socket: &Path, executable: &Path) -> Result
     let meta = std::fs::symlink_metadata(&utilities)?;
     ensure!(
         meta.is_dir()
-            && meta.uid() == unsafe { libc::geteuid() }
+            && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.permissions().mode() & 0o077 == 0,
         "utility directory must be private and user-owned"
     );
@@ -628,7 +632,7 @@ pub(crate) fn provision(root: &Path, socket: &Path, executable: &Path) -> Result
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             ensure!(
-                meta.file_type().is_symlink() && meta.uid() == unsafe { libc::geteuid() },
+                meta.file_type().is_symlink() && meta.uid() == rustix::process::geteuid().as_raw(),
                 "refusing foreign utility entry"
             );
             if std::fs::read_link(&path)? != executable {

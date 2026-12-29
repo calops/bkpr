@@ -4,7 +4,6 @@ use bkpr_protocol::channels::{
     ChannelResponse, ChannelSource, MembershipMode, MessageId, ParticipantId, PostIntent,
 };
 use bkpr_protocol::{AgentReceiverMode, AgentWakeOutcome, LayoutNode, Window, Workspace, bulk};
-use std::os::fd::AsRawFd;
 
 const NATIVE_ID: &str = "owned-channel-conversation";
 const PAUSED_FILE_KEY: &str = "paused-download";
@@ -218,13 +217,9 @@ fn open_file_stream(
 }
 
 fn await_file_stream_close(stream: &UnixStream) {
-    let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
-        events: 0,
-        revents: 0,
-    };
-    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 5_000) }, 1);
-    assert_ne!(descriptor.revents & libc::POLLHUP, 0);
+    let limit = Some(Duration::from_secs(5));
+    let events = bkpr_unix::poll_one(stream, bkpr_unix::PollFlags::empty(), limit).unwrap();
+    assert!(events.contains(bkpr_unix::PollFlags::HUP));
 }
 
 fn paused_file_download(home: &Path, socket: &Path, grant: &CaptureGrant) {
@@ -439,7 +434,7 @@ fn send(registry: &Registry, op: Operation) -> Value {
 fn launch_request(registry: &Registry, launch: &Launch, operation: Operation) -> Result<Payload> {
     let peer = Peer {
         pid: launch.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     registry.request_authenticated(Request::new(operation), &peer)
@@ -700,7 +695,7 @@ fn revoking_channel_membership_stops_a_paused_download_from_a_still_bound_agent(
     };
     let peer = Peer {
         pid: launch.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     let attachment = registry
@@ -1491,7 +1486,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
             }),
             &Peer {
                 pid: recovered.root.pid,
-                uid: unsafe { libc::geteuid() },
+                uid: rustix::process::geteuid().as_raw(),
                 birth: recovered.root.identity.clone(),
             },
         )
@@ -1573,7 +1568,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
         .unwrap()
         .unwrap();
     assert_eq!(process.identity, replacement.root.identity);
-    assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+    crate::test_process::signal(process.pid, rustix::process::Signal::KILL);
     let lifetime = replacement.channel_lifetime.as_ref().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while lifetime.is_alive() {
@@ -2783,7 +2778,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
     let previous = b.managed.conversation.as_ref().unwrap();
     let peer = Peer {
         pid: b.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: b.root.identity.clone(),
     };
     let error = registry
@@ -2948,7 +2943,7 @@ fn channel_subscription_sees_empty_to_pending_and_rechecks_an_exiting_receiver()
         let launch_ref = &launch;
         let validating = scope.spawn(move || agent_result(registry_ref, launch_ref, req));
         notice.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(unsafe { libc::kill(native.pid, libc::SIGKILL) }, 0);
+        crate::test_process::signal(native.pid, rustix::process::Signal::KILL);
         let deadline = Instant::now() + Duration::from_secs(5);
         while lifetime.is_alive() {
             assert!(
@@ -3089,7 +3084,7 @@ fn role_wake_replacement_and_subscriber_backpressure_preserve_pending_work() {
             scope.spawn(move || {
                 let peer = Peer {
                     pid: launch.root.pid,
-                    uid: unsafe { libc::geteuid() },
+                    uid: rustix::process::geteuid().as_raw(),
                     birth: launch.root.identity.clone(),
                 };
                 let reply = registry
@@ -4221,7 +4216,7 @@ fn wake_validation_and_settlement_wait_for_request_admission() {
         let worker = thread::spawn(move || {
             let peer = Peer {
                 pid: launch_clone.root.pid,
-                uid: unsafe { libc::geteuid() },
+                uid: rustix::process::geteuid().as_raw(),
                 birth: launch_clone.root.identity.clone(),
             };
             let response = registry_clone.request_authenticated_cancellable(

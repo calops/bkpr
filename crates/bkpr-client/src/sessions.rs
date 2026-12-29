@@ -6,6 +6,8 @@ use bkpr_protocol::channels::{
     ChannelId, ChannelRequest, ChannelResponse, ChannelSummary, MAX_PAGE_LIMIT,
 };
 use bkpr_protocol::{ChannelNotificationSource, NotificationSource};
+use bkpr_unix::{PollFd, PollFlags, PollSet};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::{io, sync::Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -80,7 +82,7 @@ impl Attachment {
             _ => self.lifecycle(),
         }
     }
-    fn lifetime_fd(&self) -> std::os::fd::RawFd {
+    fn lifetime_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
             Self::Local(client) => client.lifetime_fd(),
             Self::Remote(session) => session.lifetime_fd(),
@@ -1813,60 +1815,41 @@ impl Coordinator {
         }
     }
 
-    pub fn append_poll_fds(&self, fds: &mut Vec<libc::pollfd>) {
-        fds.push(libc::pollfd {
-            fd: self.connections.as_ref().unwrap().wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        fds.push(libc::pollfd {
-            fd: self.retirement_jobs.as_ref().unwrap().wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        fds.push(libc::pollfd {
-            fd: self.jobs.wake.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
+    /// Add everything that wakes the frontend, except what its loop owns itself.
+    pub(super) fn append_poll_fds<'a>(&'a self, fds: &mut PollSet<'a>) {
+        let mut wake = |fd: BorrowedFd<'a>| {
+            fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
+        };
+        wake(self.connections.as_ref().unwrap().wake.as_fd());
+        wake(self.retirement_jobs.as_ref().unwrap().wake.as_fd());
+        wake(self.jobs.wake.as_fd());
         if let Some(pending) = &self.channel_activation {
-            fds.push(libc::pollfd {
-                fd: pending.lookup.wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            });
+            wake(pending.lookup.wake.as_fd());
         }
         for (index, session) in self.sessions.iter().enumerate() {
             if session.stop == StopState::Pending {
-                if let Some(owner) = &session.owner {
-                    fds.push(libc::pollfd {
-                        fd: owner.lifetime_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    });
+                if let Some(fd) = session.owner.as_ref().and_then(Attachment::lifetime_fd) {
+                    wake(fd);
                 }
                 continue;
             }
-            for fd in [
-                session.owner.as_ref().map(Attachment::lifetime_fd),
-                session.registry.as_ref().map(|pump| pump.wake.as_raw_fd()),
+            [
+                session.owner.as_ref().and_then(Attachment::lifetime_fd),
+                session.registry.as_ref().map(|pump| pump.wake.as_fd()),
                 session
                     .catalog
                     .as_ref()
-                    .map(|observer| observer.wake.as_raw_fd()),
+                    .map(|observer| observer.wake.as_fd()),
                 session
                     .notifications
                     .as_ref()
-                    .map(|observer| observer.wake.as_raw_fd()),
-                session
-                    .usage
-                    .as_ref()
-                    .map(|observer| observer.wake.as_raw_fd()),
+                    .map(|observer| observer.wake.as_fd()),
+                session.usage.as_ref().map(|observer| observer.wake.as_fd()),
                 session
                     .app
                     .as_ref()
                     .filter(|_| index != self.selected)
-                    .map(|app| app.input.wake.as_raw_fd()),
+                    .map(|app| app.input.wake.as_fd()),
                 session
                     .app
                     .as_ref()
@@ -1874,14 +1857,9 @@ impl Coordinator {
             ]
             .into_iter()
             .flatten()
-            {
-                fds.push(libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-            }
+            .for_each(&mut wake);
         }
+        self.app().wake_fds().for_each(wake);
     }
     pub fn timeout(&self, timeout: i32) -> i32 {
         let now = Instant::now();
@@ -3553,13 +3531,8 @@ mod tests {
         };
         use std::os::unix::net::{UnixListener, UnixStream};
 
-        fn wait_readable(fd: std::os::fd::RawFd) {
-            let mut ready = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            assert_eq!(unsafe { libc::poll(&mut ready, 1, 3_000) }, 1);
+        fn wait_readable(fd: impl AsFd) {
+            assert!(bkpr_unix::readable(fd, Duration::from_secs(3)).unwrap());
         }
 
         for (sequence, newer_input, replace_generation) in [
@@ -3592,7 +3565,7 @@ mod tests {
             let expected = target.clone();
             let server = std::thread::spawn(move || {
                 let accept = || {
-                    wait_readable(listener.as_raw_fd());
+                    wait_readable(&listener);
                     let (stream, _) = listener.accept().unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -3748,7 +3721,7 @@ mod tests {
             coordinator.start_channel_activation(owner, target.clone());
             assert_eq!(coordinator.selected, 0);
             let pending = coordinator.channel_activation.as_ref().unwrap();
-            wait_readable(pending.lookup.wake.as_raw_fd());
+            wait_readable(&pending.lookup.wake);
             let _lifetime = server.join().unwrap();
             if newer_input {
                 assert!(
@@ -4290,12 +4263,13 @@ mod tests {
                 .unwrap()
             };
             let await_failure = |coordinator: &mut Coordinator, geometry| {
-                let mut ready = libc::pollfd {
-                    fd: coordinator.connections.as_ref().unwrap().wake.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                assert_eq!(unsafe { libc::poll(&mut ready, 1, 5_000) }, 1);
+                assert!(
+                    bkpr_unix::readable(
+                        &coordinator.connections.as_ref().unwrap().wake,
+                        Duration::from_secs(5)
+                    )
+                    .unwrap()
+                );
                 coordinator.tick(geometry).unwrap();
                 assert!(coordinator.sessions[0].phase == Phase::Offline);
             };

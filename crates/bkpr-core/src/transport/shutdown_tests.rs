@@ -134,9 +134,8 @@ fn explicit_shutdown_stops_poisoned_daemon_and_reaps_live_pane_even_when_respons
             .is_err()
     );
     assert!(!socket.exists(), "daemon socket survived shutdown");
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        -1,
+    assert!(
+        !crate::test_process::exists(pid),
         "explicit shutdown did not reap its live child"
     );
 }
@@ -321,19 +320,7 @@ fn session_shutdown_during_client_registration_preserves_response_then_lifetime_
 #[test]
 fn review_regression_response_deadline_bounds_continuing_partial_progress() {
     let (writer, mut reader) = UnixStream::pair().unwrap();
-    let buffer: libc::c_int = 64 * 1024;
-    assert_eq!(
-        unsafe {
-            libc::setsockopt(
-                writer.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&buffer as *const libc::c_int).cast(),
-                std::mem::size_of_val(&buffer) as libc::socklen_t,
-            )
-        },
-        0
-    );
+    rustix::net::sockopt::set_socket_send_buffer_size(&writer, 64 * 1024).unwrap();
     let consumer = thread::spawn(move || {
         let mut bytes = [0; 64 * 1024];
         while reader.read(&mut bytes).unwrap_or(0) != 0 {

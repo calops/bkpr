@@ -21,6 +21,8 @@ pub use managed_x11::run_managed_x11_supervisor;
 pub mod registry;
 mod search;
 mod selection;
+#[cfg(any(not(target_os = "linux"), test))]
+mod session_child;
 mod ssh_agent;
 pub mod transport;
 mod writer;
@@ -38,6 +40,8 @@ use bkpr_protocol::{MAX_INPUT_BYTES, PaneRequest as Request, valid_size};
 use bkpr_protocol::{MAX_SEARCH_BYTES, SearchAction, SearchSnapshot};
 use bkpr_terminal_engine::Terminal;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+#[cfg(target_os = "linux")]
+use rustix::process::Signal;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -524,9 +528,7 @@ impl Pane {
     ) -> Result<Self> {
         let spec = spec.0;
         #[cfg(target_os = "linux")]
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
         let (session, workspace) = match context {
             Some(context) => (Some(context.session), context.workspace),
             None => (None, None),
@@ -1753,15 +1755,16 @@ fn run_pane(
         let tree = pid
             .map(|pid| process_tree::Tree::new(pid, spec.isolated_process))
             .transpose()?;
+        #[cfg(target_os = "linux")]
         let child = OwnedChild {
             pid,
             inner: raw_child,
             cleaned: false,
-            #[cfg(target_os = "linux")]
             tree,
-            #[cfg(target_os = "linux")]
             exit_observed: false,
         };
+        #[cfg(not(target_os = "linux"))]
+        let child = OwnedChild::new(raw_child)?;
         Ok((pair.master, child, terminal))
     })();
     let (master, child, mut terminal) = match setup {
@@ -1778,10 +1781,11 @@ fn run_pane(
     let fd = master
         .as_raw_fd()
         .context("pane runtime requires a native PTY descriptor")?;
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    // SAFETY: `master` owns the descriptor and stays open for this call.
+    #[expect(unsafe_code, reason = "the PTY only lends its descriptor as a number")]
+    let reader_ready = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    // The duplicate shares its open file with the reader and the writer.
+    bkpr_unix::set_nonblocking(&reader_ready)?;
     let changes = shared.changes.clone();
     let (writer_notify, writer_events) = crossbeam_channel::bounded(1);
     let (writer, writer_thread) = writer::Queue::start(
@@ -1795,12 +1799,6 @@ fn run_pane(
     *shared.writer.lock().unwrap() = Some(writer.clone());
     let mut reader = master.try_clone_reader()?;
     let (output_tx, output) = crossbeam_channel::bounded::<(u64, Vec<u8>)>(64);
-    let reader_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if reader_fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let reader_ready =
-        unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(reader_fd) };
     let reader_stop = ReaderStop(Arc::new(AtomicBool::new(false)));
     let reader_cancel = reader_stop.0.clone();
     let reader_state = shared.clone();
@@ -1820,17 +1818,9 @@ fn run_pane(
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        use std::os::fd::AsRawFd;
-                        let mut ready = libc::pollfd {
-                            fd: reader_ready.as_raw_fd(),
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
                         // Only cancellation has a timer; PTY output wakes immediately.
-                        let result = unsafe { libc::poll(&mut ready, 1, 100) };
-                        if result < 0
-                            && std::io::Error::last_os_error().kind()
-                                != std::io::ErrorKind::Interrupted
+                        let ready = bkpr_unix::readable(&reader_ready, Duration::from_millis(100));
+                        if ready.is_err_and(|error| error.kind() != std::io::ErrorKind::Interrupted)
                         {
                             break;
                         }
@@ -2479,7 +2469,7 @@ fn run_pane(
     })();
     // Always tear down the owned session even on an engine/PTY error.
     let cleanup = child.terminate();
-    if child.cleaned {
+    if cleanup.is_ok() {
         cleanup_owner.take();
     }
     diagnostics::record(
@@ -2507,45 +2497,38 @@ impl Drop for ReaderStop {
         self.0.store(true, Ordering::Release);
     }
 }
+#[cfg(not(target_os = "linux"))]
+use session_child::OwnedChild;
+#[cfg(target_os = "linux")]
 struct OwnedChild {
     inner: Box<dyn portable_pty::Child + Send + Sync>,
     pid: Option<u32>,
     cleaned: bool,
-    #[cfg(target_os = "linux")]
     tree: Option<process_tree::Tree>,
-    #[cfg(target_os = "linux")]
     exit_observed: bool,
 }
+#[cfg(target_os = "linux")]
 impl OwnedChild {
     fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>> {
-        #[cfg(target_os = "linux")]
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
         if !self.exit_observed
             && let Some(pid) = self.pid
         {
             // Keep the session leader's birth-bound /proc identity alive until the
             // final session observation. waitpid/Child::try_wait would reap it first,
             // losing same-session jobs already adopted by this multi-pane subreaper.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    return Ok(None);
+            let pid = Pid::from_raw(pid as i32).context("owned child process ID")?;
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            match waitid(WaitId::Pid(pid), options) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(rustix::io::Errno::INTR) => return Ok(None),
+                Err(error) => {
+                    return Err(error).context("observe owned child exit without reaping");
                 }
-                return Err(error).context("observe owned child exit without reaping");
-            }
-            if unsafe { info.si_pid() } == 0 {
-                return Ok(None);
             }
             if let Some(tree) = self.tree.as_mut() {
                 tree.observe_exit()?;
+                tree.release_root();
             }
             self.exit_observed = true;
         }
@@ -2555,15 +2538,8 @@ impl OwnedChild {
         if self.cleaned {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
         if let Some(tree) = self.tree.as_mut() {
-            tree.signal(libc::SIGHUP);
-        }
-        #[cfg(not(target_os = "linux"))]
-        if let Some(pid) = self.pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGHUP);
-            }
+            tree.signal(Signal::HUP);
         }
         let grace = Instant::now() + Duration::from_millis(250);
         while Instant::now() < grace {
@@ -2574,25 +2550,15 @@ impl OwnedChild {
         }
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            #[cfg(target_os = "linux")]
             if let Some(tree) = self.tree.as_mut() {
-                tree.signal(libc::SIGKILL);
-            }
-            #[cfg(not(target_os = "linux"))]
-            if let Some(pid) = self.pid {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+                tree.signal(Signal::KILL);
             }
             let exited = self.try_wait()?.is_some();
-            #[cfg(target_os = "linux")]
             let remaining = if let Some(tree) = self.tree.as_mut() {
                 tree.remaining().context("observe owned process cleanup")?
             } else {
                 0
             };
-            #[cfg(not(target_os = "linux"))]
-            let remaining = 0;
             if exited && remaining == 0 {
                 self.cleaned = true;
                 return Ok(());
@@ -2606,6 +2572,7 @@ impl OwnedChild {
         }
     }
 }
+#[cfg(target_os = "linux")]
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         let _ = self.terminate();
@@ -2618,6 +2585,8 @@ mod control_lease_tests;
 mod lifecycle_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod process_exit_tests;
+#[cfg(test)]
+mod test_process;
 
 #[cfg(test)]
 mod snapshot_tests {

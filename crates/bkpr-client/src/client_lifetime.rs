@@ -16,7 +16,7 @@ use std::{
     io::Read,
     net::Shutdown,
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsFd, BorrowedFd},
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -866,9 +866,9 @@ impl RegisteredClient {
             .expect("registered client retains its native authority")
             .client_id
     }
-    /// Pollable lifetime descriptor, or `-1` after local retirement.
-    pub fn lifetime_fd(&self) -> RawFd {
-        self.lifetime.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    /// Pollable lifetime descriptor, or `None` after local retirement.
+    pub fn lifetime_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.lifetime.as_ref().map(AsFd::as_fd)
     }
 
     fn ensure_activation_live(&mut self) -> Result<()> {

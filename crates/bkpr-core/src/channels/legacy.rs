@@ -9,16 +9,17 @@ use bkpr_protocol::{
     },
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rustix::{
+    fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat},
+    io::Errno,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::CStr,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
-    },
+    os::unix::fs::MetadataExt,
     path::Path,
 };
 use uuid::Uuid;
@@ -112,12 +113,12 @@ pub(super) fn maintain(
     workspace_for_pane: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<u64>> {
     let root = open_session_directory(root)?;
-    let Some(directory) = open_at(&root, c"agents", libc::O_RDONLY | libc::O_DIRECTORY)? else {
+    let Some(directory) = open_at(&root, c"agents", OFlags::RDONLY | OFlags::DIRECTORY)? else {
         return Ok(None);
     };
     let metadata = directory.metadata()?;
     ensure!(
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o077 == 0,
         "legacy agents directory is not private"
     );
     let Some(source) = existing(&directory, SOURCE)? else {
@@ -448,7 +449,7 @@ fn stage(directory: &File, quarantine: &Quarantine) -> Result<File> {
     let file = open_at(
         directory,
         STAGED,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
     )?
     .context("create legacy cleanup stage")?;
     let mut writer = BufWriter::new(&file);
@@ -482,18 +483,13 @@ fn check_identity(directory: &File, name: &CStr, expected: &str) -> Result<()> {
 fn replace(directory: &File, expected_source: &str, staged: &File) -> Result<()> {
     check_identity(directory, SOURCE, expected_source)?;
     check_identity(directory, STAGED, &stamp(staged)?)?;
-    let fd = directory.as_raw_fd();
-    if unsafe { libc::renameat(fd, STAGED.as_ptr(), fd, SOURCE.as_ptr()) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    renameat(directory, STAGED, directory, SOURCE).map_err(io::Error::from)?;
     Ok(())
 }
 
 fn unlink(directory: &File, name: &CStr, expected: &str) -> Result<()> {
     check_identity(directory, name, expected)?;
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    unlinkat(directory, name, AtFlags::empty()).map_err(io::Error::from)?;
     Ok(())
 }
 
@@ -505,30 +501,18 @@ fn remove_staged(directory: &File) -> Result<()> {
 }
 
 fn existing(directory: &File, name: &CStr) -> Result<Option<File>> {
-    let file = open_at(directory, name, libc::O_RDONLY)?;
+    let file = open_at(directory, name, OFlags::RDONLY)?;
     if let Some(file) = &file {
         crate::registry::check_file(file)?;
     }
     Ok(file)
 }
 
-fn open_at(directory: &File, name: &CStr, flags: libc::c_int) -> Result<Option<File>> {
-    let fd = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            0o600,
-        )
-    };
-    if fd >= 0 {
-        // SAFETY: openat returned a fresh owned descriptor.
-        return Ok(Some(unsafe { File::from_raw_fd(fd) }));
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound {
-        Ok(None)
-    } else {
-        Err(error.into())
+fn open_at(directory: &File, name: &CStr, flags: OFlags) -> Result<Option<File>> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    match openat(directory, name, flags, Mode::from_raw_mode(0o600)) {
+        Ok(file) => Ok(Some(file.into())),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(io::Error::from(error).into()),
     }
 }

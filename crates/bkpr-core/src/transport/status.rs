@@ -1,5 +1,6 @@
 use super::*;
 use crate::harness::{NativeStatusStream, Peer};
+use bkpr_unix::{PollFlags, poll_one};
 use std::time::Instant;
 
 const MAX_STATUS_REQUEST: usize = 4096;
@@ -84,23 +85,15 @@ fn wait_readable(
         let timeout = remaining
             .unwrap_or(Duration::from_millis(200))
             .min(Duration::from_millis(200));
-        let mut descriptor = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+        let events = match poll_one(socket, PollFlags::IN, Some(timeout)) {
+            Ok(events) => events,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         };
-        let result = unsafe { libc::poll(&mut descriptor, 1, timeout.as_millis().max(1) as i32) };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.into());
-        }
-        if descriptor.revents & libc::POLLIN != 0 {
+        if events.contains(PollFlags::IN) {
             return Ok(());
         }
-        anyhow::ensure!(descriptor.revents == 0, "native status socket disconnected");
+        anyhow::ensure!(events.is_empty(), "native status socket disconnected");
     }
 }
 
@@ -113,26 +106,11 @@ fn read_exact(
 ) -> Result<()> {
     while !bytes.is_empty() {
         wait_readable(socket, enrollment, shutdown, Some(deadline))?;
-        let read = unsafe {
-            libc::recv(
-                socket.as_raw_fd(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if read > 0 {
-            bytes = &mut bytes[read as usize..];
-        } else if read == 0 {
-            bail!("native status socket disconnected");
-        } else {
-            let error = std::io::Error::last_os_error();
-            if !matches!(
-                error.kind(),
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-            ) {
-                return Err(error.into());
-            }
+        match rustix::net::recv(socket, &mut *bytes, RecvFlags::DONTWAIT) {
+            Ok((0, _)) => bail!("native status socket disconnected"),
+            Ok((read, _)) => bytes = &mut bytes[read..],
+            Err(Errno::INTR | Errno::AGAIN) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
         }
     }
     Ok(())
@@ -169,7 +147,7 @@ mod tests {
             },
             Peer {
                 pid: process.pid,
-                uid: unsafe { libc::geteuid() },
+                uid: rustix::process::geteuid().as_raw(),
                 birth: process.identity,
             },
         )

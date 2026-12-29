@@ -1215,7 +1215,7 @@ fn coordinator_exit_during_post_admission_broadcasts_to_fresh_binding_and_pins_r
             .unwrap()
             .unwrap();
         assert_eq!(process.identity, holder.root.identity);
-        assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+        crate::test_process::signal(process.pid, rustix::process::Signal::KILL);
         let lifetime = holder.channel_lifetime.as_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while lifetime.is_alive() {

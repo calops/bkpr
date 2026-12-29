@@ -1,15 +1,26 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bkpr_unix::{
+    ChildSetup, PollFd, PollFlags, PollSet, SignalAction, poll_until, set_signal_action,
+};
+use nix::sys::{
+    signal::Signal as NixSignal,
+    signalfd::{SfdFlags, SigSet, SignalFd},
+};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, WaitOptions, kill_process, wait},
+};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
+        fd::{AsFd, BorrowedFd},
         unix::{
             fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
             net::UnixStream,
-            process::{CommandExt, ExitStatusExt},
+            process::ExitStatusExt,
         },
     },
     path::Path,
@@ -19,7 +30,6 @@ use std::{
 
 use super::{START_TIMEOUT, Startup, validate_geometry};
 
-const CONTROL_FD: RawFd = libc::STDIN_FILENO;
 const TOOL: &str = "bkpr-xvnc-host";
 const TERM_GRACE: Duration = Duration::from_secs(1);
 const KILL_RESCAN: Duration = Duration::from_millis(50);
@@ -209,7 +219,8 @@ fn supervise(
         .spawn(&mut app)
         .context("starting X11 application")?
         .id();
-    let channel = unsafe { BorrowedFd::borrow_raw(CONTROL_FD) }.try_clone_to_owned()?;
+    // Standard input is the control stream.
+    let channel = io::stdin().as_fd().try_clone_to_owned()?;
     let control = UnixStream::from(channel);
     std::thread::Builder::new()
         .name("bkpr-xvnc-viewport".into())
@@ -263,7 +274,7 @@ fn read_display(
     let mut bytes = [0; 6];
     let mut used = 0;
     while used < bytes.len() {
-        match processes.wait(&[pid], Some(fd.as_raw_fd()), Some(end))? {
+        match processes.wait(&[pid], Some(fd.as_fd()), Some(end))? {
             Event::Ready => {
                 let size = fd.read(&mut bytes[used..])?;
                 ensure!(
@@ -283,7 +294,7 @@ fn read_display(
     bail!("invalid Xvnc display number")
 }
 
-struct Processes(OwnedFd);
+struct Processes(SignalFd);
 
 enum Event {
     Ready,
@@ -307,44 +318,30 @@ impl Processes {
     fn new() -> Result<Self> {
         // Exclusive, single-thread wait ownership includes descendants that call setsid or double fork.
         File::open("/proc/thread-self/children").context("opening the supervisor's child list")?;
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
-            return Err(io::Error::last_os_error()).context("owning X11 subprocesses");
-        }
-        unsafe {
-            libc::umask(0o077);
-            if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {
-                return Err(io::Error::last_os_error())
-                    .context("claiming supervisor wait ownership");
-            }
-            let mut signals = std::mem::zeroed();
-            libc::sigemptyset(&mut signals);
-            for signal in [libc::SIGCHLD, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-                libc::sigaddset(&mut signals, signal);
-            }
-            if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) < 0 {
-                return Err(io::Error::last_os_error()).context("blocking supervisor signals");
-            }
-            let fd = libc::signalfd(-1, &signals, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
-            if fd < 0 {
-                return Err(io::Error::last_os_error())
-                    .context("opening supervisor signal descriptor");
-            }
-            Ok(Self(OwnedFd::from_raw_fd(fd)))
-        }
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+            .context("owning X11 subprocesses")?;
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+        set_signal_action(Signal::CHILD, SignalAction::Default)
+            .context("claiming supervisor wait ownership")?;
+        let signals = SigSet::from_iter([
+            NixSignal::SIGCHLD,
+            NixSignal::SIGTERM,
+            NixSignal::SIGINT,
+            NixSignal::SIGHUP,
+        ]);
+        signals
+            .thread_block()
+            .map_err(io::Error::from)
+            .context("blocking supervisor signals")?;
+        SignalFd::with_flags(&signals, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)
+            .map(Self)
+            .map_err(io::Error::from)
+            .context("opening supervisor signal descriptor")
     }
 
     fn spawn(&self, command: &mut Command) -> Result<Child> {
-        unsafe {
-            command.pre_exec(|| {
-                let mut mask = std::mem::zeroed();
-                libc::sigemptyset(&mut mask);
-                if libc::sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut()) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
         command
+            .unblocked_signals()
             .spawn()
             .with_context(|| format!("executing {:?}", command.get_program()))
     }
@@ -367,28 +364,36 @@ impl Processes {
         }
     }
 
-    fn wait(&self, watched: &[u32], output: Option<RawFd>, end: Option<Instant>) -> Result<Event> {
+    fn wait(
+        &self,
+        watched: &[u32],
+        output: Option<BorrowedFd<'_>>,
+        end: Option<Instant>,
+    ) -> Result<Event> {
         loop {
             while let Wait::Exited(pid, status) = reap()? {
                 if watched.contains(&pid) {
                     return Ok(Event::Exited(pid, status));
                 }
             }
-            let mut fds = [
-                pollfd(CONTROL_FD),
-                pollfd(self.0.as_raw_fd()),
-                pollfd(output.unwrap_or(-1)),
-            ];
-            if end.is_none() {
-                fds[0].events = libc::POLLRDHUP;
-            }
-            if !poll(&mut fds, end)? {
+            let control = io::stdin();
+            let control_events = if end.is_none() {
+                PollFlags::RDHUP
+            } else {
+                PollFlags::IN
+            };
+            let mut fds = PollSet::new();
+            fds.push(PollFd::new(&control, control_events));
+            fds.push(PollFd::new(&self.0, PollFlags::IN));
+            fds.extend(output.map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)));
+            if poll_until(&mut fds, end)? == 0 {
                 return Ok(Event::TimedOut);
             }
-            if fds[0].revents != 0 || fds[1].revents != 0 && self.stop_signal()? {
+            let ready = |index: usize| fds.get(index).is_some_and(|fd| !fd.revents().is_empty());
+            if ready(0) || ready(1) && self.stop_signal()? {
                 return Ok(Event::Stopped);
             }
-            if fds[2].revents != 0 {
+            if ready(2) {
                 return Ok(Event::Ready);
             }
         }
@@ -397,45 +402,30 @@ impl Processes {
     fn stop_signal(&self) -> Result<bool> {
         let mut stop = false;
         loop {
-            let mut info = std::mem::MaybeUninit::<libc::signalfd_siginfo>::uninit();
-            let len = unsafe {
-                libc::read(
-                    self.0.as_raw_fd(),
-                    info.as_mut_ptr().cast(),
-                    size_of::<libc::signalfd_siginfo>(),
-                )
-            };
-            if len < 0 {
-                let error = io::Error::last_os_error();
-                match error.kind() {
-                    io::ErrorKind::Interrupted => continue,
-                    io::ErrorKind::WouldBlock => return Ok(stop),
-                    _ => return Err(error.into()),
-                }
+            match self.0.read_signal() {
+                Ok(Some(info)) => stop |= info.ssi_signo != libc::SIGCHLD as u32,
+                Ok(None) => return Ok(stop),
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(error) => return Err(io::Error::from(error).into()),
             }
-            ensure!(
-                len as usize == size_of::<libc::signalfd_siginfo>(),
-                "short supervisor signal read"
-            );
-            stop |= unsafe { info.assume_init() }.ssi_signo != libc::SIGCHLD as u32;
         }
     }
 
     fn terminate(&self) -> Result<()> {
         let end = Instant::now() + TERM_GRACE;
-        signal_children(libc::SIGTERM)?;
+        signal_children(Signal::TERM)?;
         loop {
             match reap()? {
                 Wait::None => return Ok(()),
                 Wait::Exited(..) => continue,
                 Wait::Pending => {}
             }
-            if !poll(&mut [pollfd(self.0.as_raw_fd())], Some(end))? {
+            if !self.signalled(end)? {
                 break;
             }
             self.stop_signal()?;
         }
-        self.kill_remaining(|| signal_children(libc::SIGKILL))
+        self.kill_remaining(|| signal_children(Signal::KILL))
     }
 
     fn kill_remaining(&self, mut signal: impl FnMut() -> Result<()>) -> Result<()> {
@@ -451,19 +441,20 @@ impl Processes {
             }
             // Reaping can expose newly adopted children. Even without an exit to
             // wake us, retry: procfs may have omitted a live child during the scan.
-            if !reaped
-                && poll(
-                    &mut [pollfd(self.0.as_raw_fd())],
-                    Some(Instant::now() + KILL_RESCAN),
-                )?
-            {
+            if !reaped && self.signalled(Instant::now() + KILL_RESCAN)? {
                 self.stop_signal()?;
             }
         }
     }
+
+    /// Whether a signal is there for [`Self::stop_signal`] before `end`.
+    fn signalled(&self, end: Instant) -> Result<bool> {
+        let mut fds = [PollFd::new(&self.0, PollFlags::IN)];
+        Ok(poll_until(&mut fds, Some(end))? != 0)
+    }
 }
 
-fn signal_children(signal: libc::c_int) -> Result<()> {
+fn signal_children(signal: Signal) -> Result<()> {
     // waitpid can reap children of any supervisor thread; adoption can move
     // a child to the thread-group leader.
     for task in fs::read_dir("/proc/self/task").context("listing supervisor threads")? {
@@ -473,13 +464,11 @@ fn signal_children(signal: libc::c_int) -> Result<()> {
             Err(error) => return Err(error).context("reading the supervisor's owned children"),
         };
         for pid in listing.split_whitespace() {
-            let pid: libc::pid_t = pid.parse()?;
+            let pid = Pid::from_raw(pid.parse()?).context("reading an owned child's process ID")?;
             // The sole reaper has not yet freed any listed PID for reuse.
-            if unsafe { libc::kill(pid, signal) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error.into());
-                }
+            match kill_process(pid, signal) {
+                Ok(()) | Err(Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -493,43 +482,14 @@ enum Wait {
 }
 
 fn reap() -> Result<Wait> {
-    loop {
-        let mut raw = 0;
-        match unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) } {
-            0 => return Ok(Wait::Pending),
-            pid if pid > 0 => return Ok(Wait::Exited(pid as u32, ExitStatus::from_raw(raw))),
-            _ => match io::Error::last_os_error() {
-                error if error.raw_os_error() == Some(libc::ECHILD) => return Ok(Wait::None),
-                error if error.kind() == io::ErrorKind::Interrupted => {}
-                error => return Err(error.into()),
-            },
-        }
-    }
-}
-
-pub(super) fn pollfd(fd: RawFd) -> libc::pollfd {
-    libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    }
-}
-
-pub(super) fn poll(fds: &mut [libc::pollfd], end: Option<Instant>) -> Result<bool> {
-    loop {
-        let timeout = end.map_or(-1, |end| {
-            let nanos = end.saturating_duration_since(Instant::now()).as_nanos();
-            nanos.div_ceil(1_000_000).min(i32::MAX as u128) as i32
-        });
-        match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } {
-            n if n >= 0 => return Ok(n != 0),
-            _ => {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error.into());
-                }
-            }
-        }
+    match rustix::io::retry_on_intr(|| wait(WaitOptions::NOHANG)) {
+        Ok(None) => Ok(Wait::Pending),
+        Ok(Some((pid, status))) => Ok(Wait::Exited(
+            pid.as_raw_pid() as u32,
+            ExitStatus::from_raw(status.as_raw()),
+        )),
+        Err(Errno::CHILD) => Ok(Wait::None),
+        Err(error) => Err(error.into()),
     }
 }
 

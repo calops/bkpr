@@ -854,7 +854,9 @@ impl Terminal<'_, '_> {
     }
     /// Keep each completed image's transmitted PNG or zlib payload, readable
     /// through [`Image::source`], so it can be forwarded without re-encoding.
-    /// Retained bytes count against the Kitty image storage limit.
+    /// Retained bytes aren't charged to the Kitty image storage limit. A payload
+    /// larger than the image's pixels isn't kept, so this at most doubles the
+    /// memory of an image.
     ///
     /// Has no effect when Kitty graphics are disabled at build time.
     pub fn set_kitty_image_retain_source(&mut self, retain: bool) -> Result<&mut Self> {

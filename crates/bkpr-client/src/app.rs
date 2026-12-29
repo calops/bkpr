@@ -19,11 +19,12 @@ use bkpr_tui_framework::overlay::{
     Policy as OverlayPolicy,
 };
 use bkpr_tui_framework::{ClientEvent, *};
+use bkpr_unix::{PollFd, PollFlags, PollSet, poll};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
-    os::fd::{AsFd, AsRawFd, RawFd},
+    os::fd::{AsFd, BorrowedFd},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -2240,10 +2241,31 @@ impl App {
         }
     }
 
-    pub(super) fn path_completion_fd(&self) -> Option<RawFd> {
+    pub(super) fn path_completion_fd(&self) -> Option<BorrowedFd<'_>> {
         self.path_completion
             .as_ref()
             .map(crate::path_completion::Worker::wake_fd)
+    }
+
+    /// What wakes the frontend while this app is the one shown.
+    pub(super) fn wake_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        let views = self
+            .views
+            .iter()
+            .filter(|(pane, view)| {
+                !view.retirement_requested
+                    && !self.view_failures.contains_key(*pane)
+                    && view.spec.visible
+            })
+            .map(|(_, view)| view.pump.wake.as_fd());
+        let graphical = self
+            .graphical_views
+            .values()
+            .filter_map(|graphical| graphical.view.as_ref()?.wake_fd());
+        std::iter::once(self.input.wake.as_fd())
+            .chain(views)
+            .chain(self.chat.widget_wake_fds())
+            .chain(graphical)
     }
 
     fn record_recent_directory(&mut self, directory: PathBuf) {
@@ -8280,25 +8302,44 @@ const INPUT_CHUNK_BYTES: usize = 8192;
 const INPUT_TURN_BYTES: usize = 256 * 1024;
 const INPUT_TURN_TIME: Duration = Duration::from_millis(4);
 
+/// Everything that ends the event loop's wait, borrowed from its current owners. Terminal
+/// input comes first.
+fn watched<'fd>(
+    input: BorrowedFd<'fd>,
+    resize: BorrowedFd<'fd>,
+    graphics: BorrowedFd<'fd>,
+    sessions: &'fd Coordinator,
+    composer_drop: Option<PollFd<'fd>>,
+) -> PollSet<'fd> {
+    let mut fds = PollSet::new();
+    fds.extend([input, resize, graphics].map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::IN)));
+    sessions.append_poll_fds(&mut fds);
+    fds.extend(composer_drop);
+    fds
+}
+
 struct PhysicalInputTurn<'a> {
     buffer: &'a mut [u8; INPUT_CHUNK_BYTES],
     bytes_read: usize,
     deadline: Instant,
     clipboard_only: bool,
+    ready: bool,
 }
 
 impl<'a> PhysicalInputTurn<'a> {
-    fn new(buffer: &'a mut [u8; INPUT_CHUNK_BYTES], deadline: Instant) -> Self {
+    /// `ready` says whether the poll that started this turn found terminal input.
+    fn new(buffer: &'a mut [u8; INPUT_CHUNK_BYTES], deadline: Instant, ready: bool) -> Self {
         Self {
             buffer,
             bytes_read: 0,
             deadline,
             clipboard_only: true,
+            ready,
         }
     }
 
-    fn ready(input: &libc::pollfd) -> bool {
-        input.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    fn ready(input: &PollFd<'_>) -> bool {
+        input.revents().intersects(PollFlags::IN | PollFlags::HUP)
     }
 
     fn limit_to_clipboard(&mut self, parts: &[InputPart]) {
@@ -8307,41 +8348,40 @@ impl<'a> PhysicalInputTurn<'a> {
             .all(|part| matches!(part, InputPart::Reply(reply) if reply.starts_with(b"5522;")));
     }
 
-    /// Descriptor zero is the sole terminal reader. Recheck readiness without
-    /// waiting before extending a turn; never buffer further device bytes ahead
-    /// of dispatch or a ready lifecycle, resize, or completion descriptor.
-    fn read(&mut self, fds: &mut [libc::pollfd]) -> std::io::Result<Option<&[u8]>> {
+    /// This is the sole terminal reader. Recheck readiness without waiting before
+    /// extending a turn; never buffer further device bytes ahead of dispatch or a
+    /// ready lifecycle, resize, or completion descriptor. `watched` returns these after
+    /// `input` itself.
+    fn read<'fd>(
+        &mut self,
+        input: BorrowedFd<'fd>,
+        watched: impl FnOnce() -> PollSet<'fd>,
+    ) -> std::io::Result<Option<&[u8]>> {
         let len = (INPUT_TURN_BYTES - self.bytes_read).min(self.buffer.len());
-        if len == 0 || !Self::ready(&fds[0]) {
+        if len == 0 || !self.ready {
             return Ok(None);
         }
         if self.bytes_read != 0 {
             if !self.clipboard_only || Instant::now() >= self.deadline {
                 return Ok(None);
             }
-            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
-            if ready < 0 {
-                let error = std::io::Error::last_os_error();
-                return if error.kind() == std::io::ErrorKind::Interrupted {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
-            if ready != 1 || !Self::ready(&fds[0]) || Instant::now() >= self.deadline {
+            let mut fds = watched();
+            let ready = match poll(&mut fds, Some(Duration::ZERO)) {
+                Ok(ready) => ready,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            self.ready = Self::ready(&fds[0]);
+            if ready != 1 || !self.ready || Instant::now() >= self.deadline {
                 return Ok(None);
             }
         }
         // Use the same descriptor as poll, with no stdio read-ahead outside the budget.
-        let n = unsafe { libc::read(fds[0].fd, self.buffer.as_mut_ptr().cast(), len) };
-        if n < 0 {
-            let error = std::io::Error::last_os_error();
-            return match error.kind() {
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => Ok(None),
-                _ => Err(error),
-            };
-        }
-        let n = n as usize;
+        let n = match rustix::io::read(input, &mut self.buffer[..len]) {
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         self.bytes_read += n;
         Ok(Some(&self.buffer[..n]))
     }
@@ -8486,8 +8526,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
         let mut resize_feedback_style = None;
         let mut placeholders = HashMap::<String, (pane_feedback::NoticeCard, bool)>::new();
         let mut session_notice = pane_feedback::NoticeCard::new(initial_size);
-        let mut session_fds = Vec::new();
-        let mut fds = Vec::new();
+        let stdin = std::io::stdin();
         let mut graphical_transports = Vec::new();
         'ui: loop {
             // UiSurface may retain identical text/theme inputs. Remove the last
@@ -8508,8 +8547,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             if sessions.should_exit() {
                 return Ok(());
             }
-            session_fds.clear();
-            sessions.append_poll_fds(&mut session_fds);
             let session_timeout = sessions.timeout(1000);
             let session_timeout =
                 terminal
@@ -8525,7 +8562,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let (attachment, generation) = sessions.namespace();
             let active_owner = sessions.current_owner();
             let composer_wire_active = sessions.composer_paste_wire_active();
-            let app = sessions.app_mut();
+            let mut app = sessions.app_mut();
             app.role_activity(terminal.observed_focus(), false);
             app.sync_role_surface()?;
             graphics.drain()?;
@@ -9611,55 +9648,6 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             if !composer_wire_active {
                 app.history_clipboard(&mut out)?;
             }
-            fds.clear();
-            fds.extend([
-                libc::pollfd {
-                    fd: libc::STDIN_FILENO,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: resize_read.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: app.input.wake.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: graphics.wake_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ]);
-            fds.extend_from_slice(&session_fds);
-            for (pane, view) in &app.views {
-                if view.retirement_requested
-                    || app.view_failures.contains_key(pane)
-                    || !view.spec.visible
-                {
-                    continue;
-                }
-                fds.push(libc::pollfd {
-                    fd: view.pump.wake.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-            }
-            fds.extend(app.chat.widgets().wake_fds().map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            }));
-            fds.extend(app.graphical_views.values().filter_map(|graphical| {
-                Some(libc::pollfd {
-                    fd: graphical.view.as_ref()?.wake_fd()?,
-                    events: libc::POLLIN,
-                    revents: 0,
-                })
-            }));
             let escape = Duration::from_millis(50).saturating_sub(last_input.elapsed());
             let timeout = if escape.is_zero() {
                 1000
@@ -9723,6 +9711,8 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             }
             let mut large_widgets = app.chat.widgets().take_large();
             let mut hits = None;
+            let mut input_ready = false;
+            let mut watch_composer_drop = false;
             let hits = loop {
                 title_animation.apply(&mut chrome_surface.frame);
                 let mut surfaces = vec![Surface {
@@ -10559,7 +10549,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                     )? {
                         break hits.expect("composer drop changed the draft after rendering");
                     }
-                    fds.extend(composer_drop.poll());
+                    watch_composer_drop = true;
                 }
                 app.composer_paths_presented(
                     !consent_open
@@ -10575,20 +10565,25 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 } else {
                     app.roles.mark_presented(false);
                 }
-                let ready = unsafe {
-                    libc::poll(
-                        fds.as_mut_ptr(),
-                        fds.len() as _,
-                        title_animation.timeout(presentation_deadline, Instant::now()),
-                    )
+                let timeout = title_animation.timeout(presentation_deadline, Instant::now());
+                let timeout = Duration::from_millis(timeout as u64);
+                let mut fds = watched(
+                    stdin.as_fd(),
+                    resize_read.as_fd(),
+                    graphics.wake_fd(),
+                    &sessions,
+                    composer_drop.poll().filter(|_| watch_composer_drop),
+                );
+                let timed_out = match poll(&mut fds, Some(timeout)) {
+                    Ok(ready) => ready == 0,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => false,
+                    Err(error) => return Err(error.into()),
                 };
-                if ready < 0
-                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                {
-                    return Err(std::io::Error::last_os_error().into());
-                }
+                input_ready = PhysicalInputTurn::ready(&fds[0]);
+                drop(fds);
+                app = sessions.app_mut();
                 let now = Instant::now();
-                if ready == 0 && now < presentation_deadline && title_animation.clock.advance(now) {
+                if timed_out && now < presentation_deadline && title_animation.clock.advance(now) {
                     continue;
                 }
                 break hits.expect("the first presentation determines hit geometry");
@@ -10626,7 +10621,7 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
                 app.observe_chat_geometry(rects);
             }
             let input_rects = resized_rects.as_deref().unwrap_or(rects);
-            if !PhysicalInputTurn::ready(&fds[0]) {
+            if !input_ready {
                 let parts = if last_input.elapsed() > Duration::from_millis(50) {
                     vec![InputPart::Keys(demux.flush_escape())]
                 } else {
@@ -10637,10 +10632,20 @@ pub fn run_sessions(targets: Vec<crate::SessionTarget>, options: Options) -> Res
             let mut input_turn = PhysicalInputTurn::new(
                 &mut input_buffer,
                 presentation_deadline.min(Instant::now() + INPUT_TURN_TIME),
+                input_ready,
             );
             loop {
                 let Some(event) = incoming.pop_front() else {
-                    let Some(bytes) = input_turn.read(&mut fds)? else {
+                    let bytes = input_turn.read(stdin.as_fd(), || {
+                        watched(
+                            stdin.as_fd(),
+                            resize_read.as_fd(),
+                            graphics.wake_fd(),
+                            &sessions,
+                            composer_drop.poll().filter(|_| watch_composer_drop),
+                        )
+                    })?;
+                    let Some(bytes) = bytes else {
                         break;
                     };
                     if bytes.is_empty() {
@@ -11146,14 +11151,6 @@ pub(super) mod tests {
     use crate::tree;
     use std::{io, path::Path};
 
-    fn input_poll_fd(file: &impl AsRawFd) -> libc::pollfd {
-        libc::pollfd {
-            fd: file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }
-    }
-
     #[test]
     fn physical_clipboard_drain_batches_actual_reads_and_yields_after_cancel_input() {
         use io::Seek;
@@ -11170,15 +11167,13 @@ pub(super) mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&data).unwrap();
         file.rewind().unwrap();
-        let mut fds = [input_poll_fd(&file)];
-        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
         let mut demux = ReplyDemux::default();
         let mut parser = InputParser::new();
         let mut buffer = [0; INPUT_CHUNK_BYTES];
         let deadline = Instant::now() + Duration::from_secs(30);
-        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline, true);
         let (mut reads, mut bytes_read, mut replies) = (0, 0, 0);
-        while let Some(bytes) = turn.read(&mut fds).unwrap() {
+        while let Some(bytes) = turn.read(file.as_fd(), || alone(&file)).unwrap() {
             reads += 1;
             bytes_read += bytes.len();
             let parts = demux.feed(bytes);
@@ -11195,9 +11190,8 @@ pub(super) mod tests {
         assert_eq!(bytes_read, INPUT_TURN_BYTES);
         assert_eq!(replies * FRAME_BYTES, bytes_read);
 
-        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
-        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
-        let parts = demux.feed(turn.read(&mut fds).unwrap().unwrap());
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline, true);
+        let parts = demux.feed(turn.read(file.as_fd(), || alone(&file)).unwrap().unwrap());
         turn.limit_to_clipboard(&parts);
         let events = decode_input(&mut parser, parts, true);
         assert!(matches!(
@@ -11205,14 +11199,17 @@ pub(super) mod tests {
             [ClientEvent::Reply(reply), ClientEvent::Reply(key)]
                 if reply.as_slice() == &frame[2..FRAME_BYTES - 2] && key == b"key;27"
         ));
-        assert!(turn.read(&mut fds).unwrap().is_none());
-        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) }, 1);
-        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline);
-        let parts = demux.feed(turn.read(&mut fds).unwrap().unwrap());
+        assert!(turn.read(file.as_fd(), || alone(&file)).unwrap().is_none());
+        let mut turn = PhysicalInputTurn::new(&mut buffer, deadline, true);
+        let parts = demux.feed(turn.read(file.as_fd(), || alone(&file)).unwrap().unwrap());
         assert!(matches!(
             decode_input(&mut parser, parts, true).first(),
             Some(ClientEvent::Reply(reply)) if reply.as_slice() == &frame[2..FRAME_BYTES - 2]
         ));
+    }
+
+    fn alone(input: &impl AsFd) -> PollSet<'_> {
+        PollSet::from_iter([PollFd::new(input, PollFlags::IN)])
     }
 
     #[test]
@@ -11223,19 +11220,39 @@ pub(super) mod tests {
         file.write_all(&vec![b'a'; INPUT_CHUNK_BYTES * 3]).unwrap();
         file.rewind().unwrap();
         let (wake, mut notify) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut fds = [input_poll_fd(&file), input_poll_fd(&wake)];
+        // More quiet descriptors than the set holds without allocating, before the one that wakes.
+        let quiet: Vec<_> = (0..40)
+            .map(|_| std::os::unix::net::UnixStream::pair().unwrap())
+            .collect();
+        let watched = || {
+            let mut fds = alone(&file);
+            fds.extend(quiet.iter().map(|(fd, _)| PollFd::new(fd, PollFlags::IN)));
+            fds.push(PollFd::new(&wake, PollFlags::IN));
+            assert!(fds.spilled());
+            fds
+        };
         let mut buffer = [0; INPUT_CHUNK_BYTES];
-        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 2, 0) }, 1);
-        let mut expired = PhysicalInputTurn::new(&mut buffer, Instant::now());
-        assert!(!expired.read(&mut fds).unwrap().unwrap().is_empty());
-        assert!(expired.read(&mut fds).unwrap().is_none());
+        let mut expired = PhysicalInputTurn::new(&mut buffer, Instant::now(), true);
+        assert!(
+            !expired
+                .read(file.as_fd(), watched)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(expired.read(file.as_fd(), watched).unwrap().is_none());
 
         let mut turn =
-            PhysicalInputTurn::new(&mut buffer, Instant::now() + Duration::from_secs(30));
-        assert!(!turn.read(&mut fds).unwrap().unwrap().is_empty());
+            PhysicalInputTurn::new(&mut buffer, Instant::now() + Duration::from_secs(30), true);
+        assert!(
+            !turn
+                .read(file.as_fd(), watched)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
         notify.write_all(b"1").unwrap();
-        assert!(turn.read(&mut fds).unwrap().is_none());
-        assert_ne!(fds[1].revents & libc::POLLIN, 0);
+        assert!(turn.read(file.as_fd(), watched).unwrap().is_none());
         assert_eq!(
             file.stream_position().unwrap(),
             (INPUT_CHUNK_BYTES * 2) as u64
@@ -14502,15 +14519,25 @@ pub(super) mod tests {
         app.reap_retiring().unwrap();
         assert!(app.retiring.is_empty());
     }
+    #[test]
+    fn only_views_that_can_still_update_wake_the_frontend() {
+        use std::os::fd::AsRawFd;
+        let (mut app, _) = fixture();
+        attach_fixture(&mut app);
+        let watched = |app: &App, wake: &std::os::unix::net::UnixStream| {
+            app.wake_fds().any(|fd| fd.as_raw_fd() == wake.as_raw_fd())
+        };
+        assert!(watched(&app, &app.input.wake));
+        assert!(watched(&app, &app.views["focused-pane"].pump.wake));
+        app.views.get_mut("focused-pane").unwrap().spec.visible = false;
+        assert!(!watched(&app, &app.views["focused-pane"].pump.wake));
+        assert!(watched(&app, &app.input.wake));
+    }
+
     fn wait_background(app: &mut App, key: &str) {
         while app.jobs.contains(key) {
-            let mut fd = libc::pollfd {
-                fd: app.jobs.wake.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
             assert!(
-                unsafe { libc::poll(&mut fd, 1, 5000) } > 0,
+                bkpr_unix::readable(&app.jobs.wake, Duration::from_secs(5)).unwrap(),
                 "background completion did not wake UI"
             );
             app.complete_background().unwrap();
@@ -16441,19 +16468,10 @@ pub(super) mod tests {
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(!remaining.is_zero(), "retirement worker did not connect");
-                let mut ready = libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let result =
-                    unsafe { libc::poll(&mut ready, 1, remaining.as_millis().max(1) as i32) };
-                if result < 0
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {
-                    continue;
+                match bkpr_unix::readable(&listener, remaining) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    ready => assert!(ready.unwrap(), "retirement worker did not connect"),
                 }
-                assert_eq!(result, 1, "retirement worker did not connect");
                 return listener.accept().unwrap().0;
             }
         };
@@ -16474,14 +16492,8 @@ pub(super) mod tests {
         assert!(matches!(read_resize_request(&mut policy), Operation::Pane {
             request: PaneRequest::Update { spec, .. }, ..
         } if !spec.visible && !spec.interactive && !spec.clipboard));
-        let mut pending_detach = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(
-            unsafe { libc::poll(&mut pending_detach, 1, 100) },
-            0,
+        assert!(
+            !bkpr_unix::readable(&listener, Duration::from_millis(100)).unwrap(),
             "Detach overtook unacknowledged policy revocation"
         );
         transport::test_wire::write_response(
@@ -17211,13 +17223,7 @@ pub(super) mod tests {
                     return;
                 }
                 let fd = app.path_completion_fd().unwrap();
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
-                assert!(ready >= 0);
+                bkpr_unix::readable(fd, Duration::from_millis(25)).unwrap();
                 assert!(Instant::now() < deadline, "completion did not become ready");
             }
         };
@@ -17290,13 +17296,7 @@ pub(super) mod tests {
                 return;
             }
             let fd = app.path_completion_fd().unwrap();
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
-            assert!(ready >= 0);
+            bkpr_unix::readable(fd, Duration::from_millis(25)).unwrap();
             assert!(
                 Instant::now() < deadline,
                 "completion did not become {prefix}"
@@ -19198,12 +19198,7 @@ pub(super) mod tests {
         let mut graphics = crate::chrome_graphics::ChromeGraphics::new(None).unwrap();
         graphics.prepare(&host, size, &[]);
         graphics.prepare_panes(size, rects.iter().map(|(_, rect)| *rect));
-        let mut poll = libc::pollfd {
-            fd: graphics.wake_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+        assert!(bkpr_unix::readable(graphics.wake_fd(), Duration::from_secs(5)).unwrap());
         assert!(graphics.drain().unwrap());
         let base_cost = |index: usize, rect: Rect| {
             let mut probe = blank(size);

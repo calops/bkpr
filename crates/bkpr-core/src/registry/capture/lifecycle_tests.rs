@@ -99,7 +99,7 @@ fn seed_launch_command(
         grant,
         Peer {
             pid: root.pid,
-            uid: unsafe { libc::geteuid() },
+            uid: rustix::process::geteuid().as_raw(),
             birth: root.identity,
         },
     )

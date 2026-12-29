@@ -81,7 +81,7 @@ impl Launch {
         if !needs_service(&cgroups, runtime, Path::new("/run/systemd/system").is_dir()) {
             return Ok(None);
         }
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         let mut loginctl = tokio::process::Command::new(tool("loginctl")?);
         loginctl
             .env_clear()

@@ -86,6 +86,10 @@ impl Painter {
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "sets up the process before it does anything else"
+)]
 fn main() -> std::io::Result<()> {
     let cache = std::env::args_os().nth(1).map(PathBuf::from);
     let fill = std::env::args_os()
@@ -93,7 +97,7 @@ fn main() -> std::io::Result<()> {
         .is_some_and(|word| word == "fill");
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    // SAFETY: nothing else runs in this process yet.
+    // SAFETY: this process has no other thread yet that could read its environment.
     unsafe {
         std::env::set_var("WGPU_POWER_PREF", "high");
         std::env::set_var("MESA_SHADER_CACHE_DISABLE", "true");
@@ -105,11 +109,13 @@ fn main() -> std::io::Result<()> {
             std::env::set_var("XDG_CACHE_HOME", cache);
             std::env::set_var("RUNE_PIPELINE_CACHE", "on");
         }
-        if fill {
-            libc::alarm(60);
-        }
     }
-    sandbox::keep_gpu_files(cache.as_deref(), fill)?;
+    if fill {
+        // SAFETY: a plain integer argument. Nothing handles the signal, so it ends the process.
+        unsafe { libc::alarm(60) };
+    }
+    // SAFETY: the process has opened nothing yet; it only uses the standard streams.
+    unsafe { sandbox::keep_gpu_files(cache.as_deref(), fill)? };
     let mut painter = Painter::new();
     let stale = cache.is_some() && painter.compiled_in > COMPILING;
     if painter.gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu {

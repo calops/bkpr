@@ -1,9 +1,7 @@
 use super::*;
+use bkpr_unix::ChildSetup;
 use std::{
-    os::{
-        fd::{FromRawFd, OwnedFd},
-        unix::{net::UnixStream, process::CommandExt},
-    },
+    os::unix::{net::UnixStream, process::CommandExt},
     process::{Child, Command, Stdio},
     thread,
     time::Instant,
@@ -66,7 +64,7 @@ fn peer(pid: i32) -> Peer {
     let process = proc::process(pid).unwrap().expect("owned peer is live");
     Peer {
         pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: process.identity,
     }
 }
@@ -443,6 +441,25 @@ impl Drop for OwnedChild {
     }
 }
 
+struct OwnedNested(Box<dyn portable_pty::Child + Send + Sync>);
+impl Drop for OwnedNested {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn pty_command(command: &Command) -> portable_pty::CommandBuilder {
+    let mut builder = portable_pty::CommandBuilder::new(command.get_program());
+    builder.args(command.get_args());
+    builder.env_clear();
+    for (key, value) in command.get_envs() {
+        builder.env(key, value.unwrap());
+    }
+    builder.cwd(command.get_current_dir().unwrap());
+    builder
+}
+
 fn child_command(home: &Path) -> Command {
     crate::prepare_home(home).unwrap();
     fs::write(home.join("context-fixture"), b"owned context fixture").unwrap();
@@ -495,46 +512,19 @@ fn lineage_peer_fixture() {
     );
     let detached_home = home.join("detached");
     let mut detached = child_command(&detached_home);
-    unsafe {
-        detached.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    detached.new_session();
     let detached = OwnedChild(detached.spawn().unwrap());
     let nested_home = home.join("nested");
-    let mut master = -1;
-    let mut slave = -1;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
+    let terminal = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize::default())
+        .unwrap();
+    // Leads its own session on the new terminal.
+    let nested = OwnedNested(
+        terminal
+            .slave
+            .spawn_command(pty_command(&child_command(&nested_home)))
+            .unwrap(),
     );
-    let _master = unsafe { OwnedFd::from_raw_fd(master) };
-    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-    let mut nested = child_command(&nested_home);
-    nested
-        .stdin(Stdio::from(slave.try_clone().unwrap()))
-        .stdout(Stdio::from(slave.try_clone().unwrap()))
-        .stderr(Stdio::from(slave));
-    unsafe {
-        nested.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let nested = OwnedChild(nested.spawn().unwrap());
     for directory in [&background_home, &detached_home, &nested_home] {
         await_bytes(&directory.join("ready"), b"ready");
     }
@@ -542,7 +532,7 @@ fn lineage_peer_fixture() {
         &home,
         "children.json",
         &json!({
-            "background": background.0.id(), "detached": detached.0.id(), "nested": nested.0.id(),
+            "background": background.0.id(), "detached": detached.0.id(), "nested": nested.0.process_id(),
         }),
     );
     await_bytes(&home.join("release"), b"release");
@@ -613,26 +603,26 @@ fn peer_birth_and_controlling_pty_reject_stale_foreign_detached_and_nested_peers
         selected(
             &fixture.registry,
             &Peer {
-                uid: unsafe { libc::geteuid() }.wrapping_add(1),
+                uid: rustix::process::geteuid().as_raw().wrapping_add(1),
                 ..peer(background.pid)
             },
             None
         )
         .is_err()
     );
-    assert_eq!(unsafe { libc::kill(background.pid, libc::SIGSTOP) }, 0);
+    crate::test_process::signal(background.pid, rustix::process::Signal::STOP);
     wait_for("stopped background peer", || {
         background.current().ok().filter(|process| process.stopped)
     });
     let stopped = selected(&fixture.registry, &background, None).is_err();
-    assert_eq!(unsafe { libc::kill(background.pid, libc::SIGCONT) }, 0);
+    crate::test_process::signal(background.pid, rustix::process::Signal::CONT);
     assert!(stopped);
-    assert_eq!(unsafe { libc::kill(root_peer.pid, libc::SIGSTOP) }, 0);
+    crate::test_process::signal(root_peer.pid, rustix::process::Signal::STOP);
     wait_for("stopped native root", || {
         root_peer.current().ok().filter(|process| process.stopped)
     });
     let stopped = selected(&fixture.registry, &background, Some(pane)).is_err();
-    assert_eq!(unsafe { libc::kill(root_peer.pid, libc::SIGCONT) }, 0);
+    crate::test_process::signal(root_peer.pid, rustix::process::Signal::CONT);
     assert!(stopped);
     fs::write(home.join("release"), b"release").unwrap();
 }

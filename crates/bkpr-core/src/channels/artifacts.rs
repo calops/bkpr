@@ -3,7 +3,6 @@ use std::{
     ffi::{CStr, OsStr},
     fs::{self, File, Metadata, OpenOptions, Permissions},
     io::{self, Write},
-    os::fd::{AsRawFd, FromRawFd},
     os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -14,11 +13,20 @@ use anyhow::{Context, Result, ensure};
 use bkpr_protocol::channels::{
     AttachmentFile, AttachmentId, MANAGED_ARTIFACT_MARKER, MAX_FILE_ATTACHMENT_BYTES,
 };
+use rustix::{
+    fs::{AtFlags, Mode, OFlags, fstatvfs, openat, unlinkat},
+    io::Errno,
+};
 use sha2::{Digest, Sha256, digest::Output};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 const DIRECTORY: &str = "channel-artifacts";
+/// Never follow a link, wait for a FIFO or leak into a child.
+const READ_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
 const STAGING_PREFIX: &str = ".pending-";
 const MAX_EXTENSION_BYTES: usize = 16;
 const LEAF_BUFFER_BYTES: usize = uuid::fmt::Hyphenated::LENGTH + 1 + MAX_EXTENSION_BYTES + 1;
@@ -135,13 +143,9 @@ impl Drop for DiskReservation {
 }
 
 fn available_bytes(file: &File) -> Result<u64> {
-    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: the descriptor is live and stats points to writable storage for fstatvfs.
-    if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error()).context("inspect channel artifact free disk space");
-    }
-    // SAFETY: fstatvfs succeeded and initialized stats.
-    let stats = unsafe { stats.assume_init() };
+    let stats = fstatvfs(file)
+        .map_err(io::Error::from)
+        .context("inspect channel artifact free disk space")?;
     let available = u128::from(stats.f_bavail) * u128::from(stats.f_frsize);
     Ok(u64::try_from(available).unwrap_or(u64::MAX))
 }
@@ -277,19 +281,10 @@ impl Artifacts {
         let mut leaf = [0; LEAF_BUFFER_BYTES];
         let leaf = artifact_name(id, display_name, &mut leaf)?;
         self.0.check()?;
-        // SAFETY: the checked directory is open and the filename is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                self.0.file.as_raw_fd(),
-                leaf.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error()).context("open channel artifact for reading");
-        }
-        // SAFETY: openat returned a fresh owned descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
+        let file: File = openat(&self.0.file, leaf, READ_FLAGS, Mode::empty())
+            .map_err(io::Error::from)
+            .context("open channel artifact for reading")?
+            .into();
         let metadata = file.metadata()?;
         check_snapshot(&metadata)?;
         Ok((file, metadata))
@@ -353,25 +348,17 @@ impl Directory {
     }
 
     fn unlink(&self, path: &Path) -> Result<()> {
-        let bytes = path
+        let name = path
             .file_name()
-            .context("missing channel artifact filename")?
-            .as_bytes();
-        let mut leaf = [0; LEAF_BUFFER_BYTES];
+            .context("missing channel artifact filename")?;
         ensure!(
-            bytes.len() < leaf.len(),
+            name.len() < LEAF_BUFFER_BYTES,
             "invalid channel artifact filename"
         );
-        leaf[..bytes.len()].copy_from_slice(bytes);
-        let name = CStr::from_bytes_with_nul(&leaf[..=bytes.len()])?;
-        // SAFETY: the directory descriptor and NUL-terminated name remain live.
-        if unsafe { libc::unlinkat(self.file.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::NotFound {
-                return Err(error).context("remove channel artifact file");
-            }
+        match unlinkat(&self.file, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(io::Error::from(error)).context("remove channel artifact file"),
         }
-        Ok(())
     }
 
     fn sync(&self) -> Result<()> {
@@ -396,29 +383,18 @@ fn open_directory(path: &Path) -> Result<(File, Metadata)> {
 }
 
 fn ensure_owner_marker(directory: &File) -> Result<()> {
-    const MARKER_MODE: libc::c_uint = 0o400;
-    let open_marker = |flags| {
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                MANAGED_ARTIFACT_MARKER.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | flags,
-                MARKER_MODE,
-            )
-        };
-        if fd == -1 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(unsafe { File::from_raw_fd(fd) })
-        }
+    const MARKER_MODE: u32 = 0o400;
+    let open_marker = |flags| -> io::Result<File> {
+        let mode = Mode::from_raw_mode(MARKER_MODE as _);
+        Ok(openat(directory, MANAGED_ARTIFACT_MARKER, READ_FLAGS | flags, mode)?.into())
     };
-    let marker = match open_marker(libc::O_CREAT | libc::O_EXCL) {
+    let marker = match open_marker(OFlags::CREATE | OFlags::EXCL) {
         Ok(file) => {
             file.set_permissions(Permissions::from_mode(MARKER_MODE))?;
             file
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            open_marker(0).context("open channel artifact ownership marker")?
+            open_marker(OFlags::empty()).context("open channel artifact ownership marker")?
         }
         Err(error) => return Err(error).context("create channel artifact ownership marker"),
     };
@@ -447,14 +423,14 @@ fn check_directory(path: &Path, device: u64, inode: u64) -> Result<()> {
 
 fn private_directory(metadata: &Metadata) -> bool {
     metadata.is_dir()
-        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.uid() == rustix::process::geteuid().as_raw()
         && metadata.mode() & 0o077 == 0
 }
 
 fn check_artifact(metadata: &Metadata) -> Result<()> {
     ensure!(
         metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.mode() & 0o7777 == 0o400
             && metadata.len() <= MAX_FILE_ATTACHMENT_BYTES,
         "unsafe channel artifact file"
@@ -473,7 +449,7 @@ fn check_pending(metadata: &Metadata) -> Result<()> {
     // A crash in tempfile's no-replace fallback can leave both names for an orphan.
     ensure!(
         metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.len() <= MAX_FILE_ATTACHMENT_BYTES
             && mode & !0o600 == 0
             && (metadata.nlink() == 1 || (metadata.nlink() == 2 && mode == 0o400)),

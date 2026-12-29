@@ -619,13 +619,8 @@ mod tests {
     }
 
     fn read_admission(listener: &UnixListener) -> Result<(UnixStream, ChannelRequest)> {
-        let mut ready = libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
         ensure!(
-            unsafe { libc::poll(&mut ready, 1, 5_000) } == 1 && ready.revents & libc::POLLIN != 0,
+            bkpr_unix::readable(listener, Duration::from_secs(5))?,
             "fixture native admission did not arrive"
         );
         let (mut stream, _) = listener.accept()?;
