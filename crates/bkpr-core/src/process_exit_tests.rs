@@ -1,4 +1,5 @@
 use super::*;
+use rustix::process::{Pid, WaitOptions, waitpid};
 
 fn birth(pid: i32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -22,10 +23,7 @@ impl Drop for OwnedOrphan {
     fn drop(&mut self) {
         // Failure cleanup is exact-birth scoped; never kill an unrelated reused PID.
         if birth(self.pid) == Some(self.birth) {
-            unsafe {
-                libc::kill(self.pid, libc::SIGKILL);
-                libc::waitpid(self.pid, std::ptr::null_mut(), 0);
-            }
+            crate::test_process::kill_and_reap(self.pid);
         }
     }
 }
@@ -99,14 +97,11 @@ fn quick_exit_fork_fixture() {
     unsafe {
         libc::close(pipe[0]);
     }
-    let mut status = 0;
-    assert_eq!(
-        unsafe { libc::waitpid(child, &mut status, libc::WUNTRACED) },
-        child
-    );
-    assert!(libc::WIFSTOPPED(status));
+    let child_pid = Pid::from_raw(child);
+    let (stopped, status) = waitpid(child_pid, WaitOptions::UNTRACED).unwrap().unwrap();
+    assert_eq!(Some(stopped), child_pid);
+    assert!(status.stopped());
     let child_birth = birth(child).unwrap();
-    let child_pid = rustix::process::Pid::from_raw(child);
     let pgrp = rustix::process::getpgid(child_pid).unwrap();
     let session = rustix::process::getsid(child_pid).unwrap();
     let root = std::process::id();
@@ -301,9 +296,10 @@ fn orphan_burst_fixture() {
             },
             std::mem::size_of::<i32>() as isize
         );
-        let mut status = 0;
-        assert_eq!(unsafe { libc::waitpid(middle, &mut status, 0) }, middle);
-        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        let (_, status) = waitpid(Pid::from_raw(middle), WaitOptions::empty())
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.exit_status(), Some(0));
         children.push((orphan, birth(orphan).unwrap()));
     }
     std::fs::write(

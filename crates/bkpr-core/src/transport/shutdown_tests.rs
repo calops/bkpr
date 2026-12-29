@@ -134,9 +134,8 @@ fn explicit_shutdown_stops_poisoned_daemon_and_reaps_live_pane_even_when_respons
             .is_err()
     );
     assert!(!socket.exists(), "daemon socket survived shutdown");
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        -1,
+    assert!(
+        !crate::test_process::exists(pid),
         "explicit shutdown did not reap its live child"
     );
 }

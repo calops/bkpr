@@ -1431,22 +1431,15 @@ fn inherited_lifetime_fixture() {
 #[cfg(target_os = "linux")]
 #[test]
 fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
     use std::{
-        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        os::fd::OwnedFd,
         process::{Command, Stdio},
     };
     struct Holder(OwnedFd);
     impl Drop for Holder {
         fn drop(&mut self) {
-            unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    self.0.as_raw_fd(),
-                    libc::SIGKILL,
-                    std::ptr::null::<libc::siginfo_t>(),
-                    0,
-                );
-            }
+            let _ = pidfd_send_signal(&self.0, Signal::KILL);
         }
     }
     let server = Server::new("owner");
@@ -1474,9 +1467,8 @@ fn owner_exit_revokes_even_when_a_fork_inherits_the_lifetime_socket() {
             break pid.parse::<i32>().unwrap();
         }
     };
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, holder_pid, 0) } as i32;
-    assert!(fd >= 0);
-    let holder = Holder(unsafe { OwnedFd::from_raw_fd(fd) });
+    let holder_pid = Pid::from_raw(holder_pid).unwrap();
+    let holder = Holder(pidfd_open(holder_pid, PidfdFlags::empty()).unwrap());
     let (request, _request_peer) = UnixStream::pair().unwrap();
     // Block the watcher from invalidating the lease to exercise the admission
     // check while the active flag and both descriptor lifetimes still hold.

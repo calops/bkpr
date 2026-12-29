@@ -11,6 +11,7 @@ use bkpr_protocol::usage::{
     AccountUsage, MAX_WINDOWS, UsageAccount, UsageObservation, UsageReport, UsageUnit,
     UsageVersionRequirement, UsageWindow,
 };
+use bkpr_unix::ProcessGroup;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -108,67 +109,15 @@ fn supported(version: &str) -> bool {
     version_parts(version).is_some_and(|version| version >= [1, 5, 28])
 }
 
-struct OwnedUtility(Option<std::process::Child>);
-
-impl OwnedUtility {
-    async fn exited(&self, changed: &mut tokio::signal::unix::Signal) -> Result<()> {
-        let pid = self.0.as_ref().expect("owned native utility").id();
-        loop {
-            let exited = {
-                let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-                let result = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid,
-                        &mut info,
-                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                    )
-                };
-                if result == -1 {
-                    return Err(std::io::Error::last_os_error())
-                        .context("observe native utility exit");
-                }
-                info.si_signo != 0
-            };
-            if exited {
-                return Ok(());
-            }
-            changed
-                .recv()
-                .await
-                .context("native utility exit signal closed")?;
-        }
+/// Wait until the utility exits, without reaping it.
+async fn exited(group: &ProcessGroup, changed: &mut tokio::signal::unix::Signal) -> Result<()> {
+    while !group.exited().context("observe native utility exit")? {
+        changed
+            .recv()
+            .await
+            .context("native utility exit signal closed")?;
     }
-
-    fn finish(mut self) -> std::io::Result<std::process::ExitStatus> {
-        terminate_utility(self.0.take().expect("owned native utility"))
-    }
-}
-
-fn terminate_utility(mut child: std::process::Child) -> std::io::Result<std::process::ExitStatus> {
-    // Keep the exact root unreaped until its fresh group has been signalled.
-    let result = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-    let signal = if result == -1 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(error)
-        }
-    } else {
-        Ok(())
-    };
-    let status = child.wait();
-    signal?;
-    status
-}
-
-impl Drop for OwnedUtility {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.take() {
-            let _ = terminate_utility(child);
-        }
-    }
+    Ok(())
 }
 
 async fn invoke(
@@ -177,29 +126,22 @@ async fn invoke(
     limit: usize,
     cancelled: &CancellationToken,
 ) -> Result<Vec<u8>> {
-    use std::os::unix::process::CommandExt;
     ensure!(!cancelled.is_cancelled(), "native usage cancelled");
     command.stdin(if input.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
     });
-    command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut changed = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
-    let mut owned = OwnedUtility(Some(command.spawn().context("start native usage utility")?));
-    let child = owned.0.as_mut().expect("fresh native utility");
+    let mut group = ProcessGroup::spawn(&mut command).context("start native usage utility")?;
     let stdout = tokio::process::ChildStdout::from_std(
-        child
-            .stdout
-            .take()
+        group
+            .take_stdout()
             .context("native utility has no output pipe")?,
     )?;
-    let stdin = child
-        .stdin
-        .take()
+    let stdin = group
+        .take_stdin()
         .map(tokio::process::ChildStdin::from_std)
         .transpose()?;
     let result = {
@@ -221,7 +163,7 @@ async fn invoke(
                 Ok::<_, anyhow::Error>(())
             };
             let (bytes, ()) = tokio::try_join!(read, write)?;
-            owned.exited(&mut changed).await?;
+            exited(&group, &mut changed).await?;
             Ok(bytes)
         };
         tokio::select! {
@@ -229,7 +171,9 @@ async fn invoke(
             _ = cancelled.cancelled() => Err(anyhow!("native usage cancelled")),
         }
     };
-    let status = owned.finish().context("reap native usage utility group")?;
+    let status = group
+        .terminate()
+        .context("reap native usage utility group")?;
     let bytes = result?;
     ensure!(status.success(), "native usage utility failed");
     Ok(bytes)

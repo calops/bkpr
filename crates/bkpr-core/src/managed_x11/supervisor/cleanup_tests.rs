@@ -36,7 +36,7 @@ fn adoption_fixture() -> Result<()> {
             // Exercise a procfs scan that missed the newly adopted living child.
             return Ok(());
         }
-        signal_children(libc::SIGKILL)?;
+        signal_children(Signal::KILL)?;
         if pass == 1 {
             // Make adoption occur after the first signal pass but before its reap.
             assert!(exited(&parent_exit, DEADLINE));
@@ -54,6 +54,16 @@ fn adoption_fixture() -> Result<()> {
         "adopted child survived"
     );
     assert!(matches!(reap()?, Wait::None), "owned wait state remained");
+
+    for (script, code, signal) in [("exit 7", Some(7), None), ("kill -9 $$", None, Some(9))] {
+        let child = processes.spawn(Command::new("/bin/sh").args(["-c", script]))?;
+        assert!(exited(&pidfd(child.id()), DEADLINE));
+        let Wait::Exited(pid, status) = reap()? else {
+            panic!("the exit of {script:?} was not reported");
+        };
+        assert_eq!(pid, child.id());
+        assert_eq!((status.code(), status.signal()), (code, signal));
+    }
     Ok(())
 }
 

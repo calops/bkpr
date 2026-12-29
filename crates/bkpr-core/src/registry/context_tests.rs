@@ -620,19 +620,19 @@ fn peer_birth_and_controlling_pty_reject_stale_foreign_detached_and_nested_peers
         )
         .is_err()
     );
-    assert_eq!(unsafe { libc::kill(background.pid, libc::SIGSTOP) }, 0);
+    crate::test_process::signal(background.pid, rustix::process::Signal::STOP);
     wait_for("stopped background peer", || {
         background.current().ok().filter(|process| process.stopped)
     });
     let stopped = selected(&fixture.registry, &background, None).is_err();
-    assert_eq!(unsafe { libc::kill(background.pid, libc::SIGCONT) }, 0);
+    crate::test_process::signal(background.pid, rustix::process::Signal::CONT);
     assert!(stopped);
-    assert_eq!(unsafe { libc::kill(root_peer.pid, libc::SIGSTOP) }, 0);
+    crate::test_process::signal(root_peer.pid, rustix::process::Signal::STOP);
     wait_for("stopped native root", || {
         root_peer.current().ok().filter(|process| process.stopped)
     });
     let stopped = selected(&fixture.registry, &background, Some(pane)).is_err();
-    assert_eq!(unsafe { libc::kill(root_peer.pid, libc::SIGCONT) }, 0);
+    crate::test_process::signal(root_peer.pid, rustix::process::Signal::CONT);
     assert!(stopped);
     fs::write(home.join("release"), b"release").unwrap();
 }

@@ -1,6 +1,8 @@
 use crate::harness_process::{self as process, ObservationLease};
 use anyhow::{Context, Result};
-use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
+use rustix::process::{
+    Pid, PidfdFlags, Signal, WaitOptions, kill_process, pidfd_open, pidfd_send_signal, waitpid,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     os::fd::OwnedFd,
@@ -266,7 +268,8 @@ impl Tracked {
                 return true;
             }
             // Exact PID only: ECHILD leaves another parent's wait ownership alone.
-            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) != pid }
+            let reaped = Pid::from_raw(pid).map(|pid| waitpid(Some(pid), WaitOptions::NOHANG));
+            !matches!(reaped, Some(Ok(Some(_))))
         });
     }
 }

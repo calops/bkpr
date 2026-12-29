@@ -948,10 +948,13 @@ struct OwnedSsh {
 }
 impl OwnedSsh {
     fn terminate(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
         if let Some(pid) = self.child.id() {
             // Signal before wait: reaping first would permit PID/PGID reuse.
             // process_group(0) made this child, not the client, the group leader.
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+            if let Some(leader) = Pid::from_raw(pid as i32) {
+                let _ = kill_process_group(leader, Signal::KILL);
+            }
             let _ = self.child.start_kill();
         }
     }

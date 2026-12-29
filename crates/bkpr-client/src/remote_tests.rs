@@ -1,4 +1,8 @@
 use super::*;
+use rustix::{
+    io::Errno,
+    process::{Pid, WaitOptions, test_kill_process, waitpid},
+};
 
 fn target() -> RemoteTarget {
     RemoteTarget {
@@ -850,7 +854,8 @@ fn cancellation_kills_and_reaps_stopped_owned_ssh_before_welcome() {
         let pid = timeout(Duration::from_secs(2), async {
             loop {
                 if let Ok(text) = std::fs::read_to_string(&pid_file)
-                    && let Ok(pid) = text.parse::<libc::pid_t>()
+                    && let Ok(pid) = text.parse()
+                    && let Some(pid) = Pid::from_raw(pid)
                 {
                     break pid;
                 }
@@ -861,13 +866,11 @@ fn cancellation_kills_and_reaps_stopped_owned_ssh_before_welcome() {
         .unwrap();
         timeout(Duration::from_secs(1), async {
             loop {
-                let mut status = 0;
-                let observed =
-                    unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
-                if observed == pid && libc::WIFSTOPPED(status) {
+                let options = WaitOptions::NOHANG | WaitOptions::UNTRACED;
+                let observed = waitpid(Some(pid), options).expect("owned SSH was reaped");
+                if observed.is_some_and(|(_, status)| status.stopped()) {
                     break;
                 }
-                assert!(observed >= 0, "owned SSH exited before its stop");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -881,10 +884,11 @@ fn cancellation_kills_and_reaps_stopped_owned_ssh_before_welcome() {
             .unwrap_err();
         assert!(format!("{error:#}").contains("owned SSH transport cancelled"));
         assert!(ready_rx.recv_timeout(Duration::from_millis(50)).is_err());
-        let exists = unsafe { libc::kill(pid, 0) };
-        let error = std::io::Error::last_os_error();
-        assert_eq!(exists, -1, "owned SSH was not reaped");
-        assert_eq!(error.raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(
+            test_kill_process(pid),
+            Err(Errno::SRCH),
+            "owned SSH was not reaped"
+        );
     });
 }
 
@@ -926,13 +930,14 @@ fn abandoned_transport_completion_cancels_without_joining_ssh_cleanup() {
     assert!(cancelled, "Drop did not cancel owned transport");
 }
 
-#[cfg(target_os = "linux")]
 /// The process group of a live `pid`.
+#[cfg(target_os = "linux")]
 fn process_group(pid: i32) -> i32 {
     let pid = rustix::process::Pid::from_raw(pid).unwrap();
     rustix::process::getpgid(Some(pid)).unwrap().as_raw_pid()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn cancellation_kills_stopped_proxy_descendant_without_touching_unrelated_child() {
     let directory = tempfile::tempdir().unwrap();
@@ -1004,7 +1009,11 @@ fn cancellation_kills_stopped_proxy_descendant_without_touching_unrelated_child(
         assert_ne!(rustix::process::getpgrp().as_raw_pid(), leader);
         cancellation.cancel();
         timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
-        assert_eq!(unsafe { libc::kill(leader, 0) }, -1, "proxy leader not reaped");
+        assert_eq!(
+            test_kill_process(Pid::from_raw(leader).unwrap()),
+            Err(Errno::SRCH),
+            "proxy leader not reaped"
+        );
         timeout(Duration::from_secs(1), async {
             loop {
                 match std::fs::read_to_string(format!("/proc/{nested}/status")) {

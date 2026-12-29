@@ -1568,7 +1568,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
         .unwrap()
         .unwrap();
     assert_eq!(process.identity, replacement.root.identity);
-    assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+    crate::test_process::signal(process.pid, rustix::process::Signal::KILL);
     let lifetime = replacement.channel_lifetime.as_ref().unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while lifetime.is_alive() {
@@ -2943,7 +2943,7 @@ fn channel_subscription_sees_empty_to_pending_and_rechecks_an_exiting_receiver()
         let launch_ref = &launch;
         let validating = scope.spawn(move || agent_result(registry_ref, launch_ref, req));
         notice.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(unsafe { libc::kill(native.pid, libc::SIGKILL) }, 0);
+        crate::test_process::signal(native.pid, rustix::process::Signal::KILL);
         let deadline = Instant::now() + Duration::from_secs(5);
         while lifetime.is_alive() {
             assert!(

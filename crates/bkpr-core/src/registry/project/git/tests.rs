@@ -207,19 +207,8 @@ fn bounded_child_deadline_kills_and_reaps_the_actual_process() {
         .trim()
         .parse()
         .unwrap();
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
-    assert_eq!(
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-        -1
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
-    );
+    assert!(!crate::test_process::exists(pid));
+    assert!(!crate::test_process::is_child(pid));
 }
 
 #[test]

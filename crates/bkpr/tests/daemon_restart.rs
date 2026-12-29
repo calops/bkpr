@@ -336,7 +336,8 @@ fn register_operation(session: &SessionInfo) -> Operation {
 }
 
 fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::test_kill_process(pid).is_ok()
 }
 
 /// Layout identity: workspaces, windows and split trees, ignoring revisions.

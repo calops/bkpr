@@ -2515,30 +2515,21 @@ struct OwnedChild {
 #[cfg(target_os = "linux")]
 impl OwnedChild {
     fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>> {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
         if !self.exit_observed
             && let Some(pid) = self.pid
         {
             // Keep the session leader's birth-bound /proc identity alive until the
             // final session observation. waitpid/Child::try_wait would reap it first,
             // losing same-session jobs already adopted by this multi-pane subreaper.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if result < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    return Ok(None);
+            let pid = Pid::from_raw(pid as i32).context("owned child process ID")?;
+            let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            match waitid(WaitId::Pid(pid), options) {
+                Ok(Some(_)) => {}
+                Ok(None) | Err(rustix::io::Errno::INTR) => return Ok(None),
+                Err(error) => {
+                    return Err(error).context("observe owned child exit without reaping");
                 }
-                return Err(error).context("observe owned child exit without reaping");
-            }
-            if unsafe { info.si_pid() } == 0 {
-                return Ok(None);
             }
             if let Some(tree) = self.tree.as_mut() {
                 tree.observe_exit()?;
@@ -2599,6 +2590,8 @@ mod control_lease_tests;
 mod lifecycle_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod process_exit_tests;
+#[cfg(test)]
+mod test_process;
 
 #[cfg(test)]
 mod snapshot_tests {

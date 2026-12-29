@@ -1431,14 +1431,13 @@ mod tests {
                 .is_err()
             );
             // waitpid reports ECHILD only after the supervisor has reaped its child.
-            let mut status = 0;
-            assert_eq!(
-                unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) },
-                -1
+            let wait = rustix::process::waitpid(
+                rustix::process::Pid::from_raw(pid as i32),
+                rustix::process::WaitOptions::NOHANG,
             );
             assert_eq!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(libc::ECHILD)
+                wait.map(|exit| exit.is_some()),
+                Err(rustix::io::Errno::CHILD)
             );
         }
         Ok(())

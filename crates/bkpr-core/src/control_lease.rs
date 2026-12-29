@@ -3,7 +3,7 @@
 use crate::harness_process;
 use crate::harness_process::Process;
 use anyhow::{Context, Result, ensure};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use std::os::fd::FromRawFd;
 use std::{
     os::fd::OwnedFd,
@@ -97,11 +97,9 @@ impl ProcessLifetime {
     pub(crate) fn observe(expected: &Process) -> Result<Self> {
         #[cfg(target_os = "linux")]
         let descriptor = {
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, expected.pid, 0) } as i32;
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error()).context("control launch pidfd");
-            }
-            unsafe { OwnedFd::from_raw_fd(fd) }
+            use rustix::process::{Pid, PidfdFlags, pidfd_open};
+            let pid = Pid::from_raw(expected.pid).context("control launch process ID")?;
+            pidfd_open(pid, PidfdFlags::empty()).context("control launch pidfd")?
         };
         #[cfg(target_os = "macos")]
         let descriptor = {

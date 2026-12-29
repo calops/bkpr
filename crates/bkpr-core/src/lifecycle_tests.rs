@@ -55,14 +55,12 @@ fn last_view_detaches_without_killing_and_explicit_termination_reaps_stopped_job
         .unwrap()
         .into_json()
         .unwrap();
-    assert_eq!(
-        unsafe { libc::kill(shell_pid, 0) },
-        0,
+    assert!(
+        crate::test_process::exists(shell_pid),
         "detaching the last projection must preserve the shell"
     );
-    assert_eq!(
-        unsafe { libc::kill(child_pid, 0) },
-        0,
+    assert!(
+        crate::test_process::exists(child_pid),
         "detaching must preserve its job"
     );
     let second = pane
@@ -77,14 +75,12 @@ fn last_view_detaches_without_killing_and_explicit_termination_reaps_stopped_job
         .unwrap()
         .into_json()
         .unwrap();
-    assert_eq!(
-        unsafe { libc::kill(shell_pid, 0) },
-        -1,
+    assert!(
+        !crate::test_process::exists(shell_pid),
         "shell must be reaped before terminate returns"
     );
-    assert_eq!(
-        unsafe { libc::kill(child_pid, 0) },
-        -1,
+    assert!(
+        !crate::test_process::exists(child_pid),
         "stopped-session job must be killed and reaped"
     );
     assert_eq!(

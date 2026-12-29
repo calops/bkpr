@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bkpr_unix::{PollFd, PollFlags, PollSet, poll_until};
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, WaitOptions, kill_process, wait},
+};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -431,7 +435,7 @@ impl Processes {
 
     fn terminate(&self) -> Result<()> {
         let end = Instant::now() + TERM_GRACE;
-        signal_children(libc::SIGTERM)?;
+        signal_children(Signal::TERM)?;
         loop {
             match reap()? {
                 Wait::None => return Ok(()),
@@ -443,7 +447,7 @@ impl Processes {
             }
             self.stop_signal()?;
         }
-        self.kill_remaining(|| signal_children(libc::SIGKILL))
+        self.kill_remaining(|| signal_children(Signal::KILL))
     }
 
     fn kill_remaining(&self, mut signal: impl FnMut() -> Result<()>) -> Result<()> {
@@ -472,7 +476,7 @@ impl Processes {
     }
 }
 
-fn signal_children(signal: libc::c_int) -> Result<()> {
+fn signal_children(signal: Signal) -> Result<()> {
     // waitpid can reap children of any supervisor thread; adoption can move
     // a child to the thread-group leader.
     for task in fs::read_dir("/proc/self/task").context("listing supervisor threads")? {
@@ -482,13 +486,11 @@ fn signal_children(signal: libc::c_int) -> Result<()> {
             Err(error) => return Err(error).context("reading the supervisor's owned children"),
         };
         for pid in listing.split_whitespace() {
-            let pid: libc::pid_t = pid.parse()?;
+            let pid = Pid::from_raw(pid.parse()?).context("reading an owned child's process ID")?;
             // The sole reaper has not yet freed any listed PID for reuse.
-            if unsafe { libc::kill(pid, signal) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error.into());
-                }
+            match kill_process(pid, signal) {
+                Ok(()) | Err(Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -502,17 +504,14 @@ enum Wait {
 }
 
 fn reap() -> Result<Wait> {
-    loop {
-        let mut raw = 0;
-        match unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) } {
-            0 => return Ok(Wait::Pending),
-            pid if pid > 0 => return Ok(Wait::Exited(pid as u32, ExitStatus::from_raw(raw))),
-            _ => match io::Error::last_os_error() {
-                error if error.raw_os_error() == Some(libc::ECHILD) => return Ok(Wait::None),
-                error if error.kind() == io::ErrorKind::Interrupted => {}
-                error => return Err(error.into()),
-            },
-        }
+    match rustix::io::retry_on_intr(|| wait(WaitOptions::NOHANG)) {
+        Ok(None) => Ok(Wait::Pending),
+        Ok(Some((pid, status))) => Ok(Wait::Exited(
+            pid.as_raw_pid() as u32,
+            ExitStatus::from_raw(status.as_raw()),
+        )),
+        Err(Errno::CHILD) => Ok(Wait::None),
+        Err(error) => Err(error.into()),
     }
 }
 

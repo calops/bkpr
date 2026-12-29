@@ -716,9 +716,9 @@ mod platform {
         if require_visible {
             // hidepid can report ENOENT for a live process in a children list.
             // A signal-zero probe checks existence without delivering a signal.
+            let probe = rustix::process::Pid::from_raw(pid).map(rustix::process::test_kill_process);
             anyhow::ensure!(
-                unsafe { libc::kill(pid, 0) } == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+                probe == Some(Err(rustix::io::Errno::SRCH)),
                 "live process {pid} is not visible in procfs"
             );
         }

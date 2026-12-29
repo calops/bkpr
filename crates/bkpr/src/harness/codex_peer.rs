@@ -332,6 +332,7 @@ fn platform_peer(stream: &UnixStream) -> Result<Peer> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixListener;
@@ -340,10 +341,9 @@ mod tests {
     struct Child(i32);
     impl Drop for Child {
         fn drop(&mut self) {
-            unsafe {
-                libc::kill(self.0, libc::SIGKILL);
-                libc::waitpid(self.0, std::ptr::null_mut(), 0);
-            }
+            let pid = Pid::from_raw(self.0);
+            let _ = kill_process(pid.unwrap(), Signal::KILL);
+            let _ = waitpid(pid, WaitOptions::empty());
         }
     }
     fn child_connect(path: &std::path::Path) -> Child {
