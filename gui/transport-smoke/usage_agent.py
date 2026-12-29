@@ -69,7 +69,7 @@ def report(sequence, used):
 class UsageAgent:
     """The agent in a window of its own, in `workspace` of the session at `endpoint`."""
 
-    def __init__(self, owned, tools, bkpr, family, endpoint, workspace, defaults, root):
+    def __init__(self, owned, tools, bkpr, family, endpoint, workspace, defaults, root, *, requester=None):
         root.mkdir(mode=0o700)
         self.home = root / "home"
         self.home.mkdir(mode=0o700)
@@ -79,10 +79,10 @@ class UsageAgent:
         actor.write_text(ACTOR)
         runner = freeze(tools["sh"], root / "omp")
         command = shlex.join(map(str, (tools["python"], "-I", "-S", actor, self.reports)))
-        wrapper = Path(owned.env["PATH"]) / "omp"
+        wrapper = Path(owned.env["PATH"].split(os.pathsep, 1)[0]) / "omp"
         wrapper.write_text(f"#!{runner}\n{command}\n")
         wrapper.chmod(0o500)
-        self.request = lambda op, **fields: request(owned, bkpr, family, endpoint, op, **fields)
+        self.request = requester or (lambda op, **fields: request(owned, bkpr, family, endpoint, op, **fields))
         current, = (item for item in self.request("inspect")["registry"]["workspaces"] if item["id"] == workspace)
         self.request("window_create", workspace_id=workspace, expected_revision=current["revision"],
                      name="Usage fixture", spec={

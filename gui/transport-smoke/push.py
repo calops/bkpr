@@ -117,8 +117,9 @@ log-level: ERROR
     return {"version": "v2.38.3", "archive_sha256": digest(args.server), "https_health": health}
 
 
-def boot_device(args, root, owned, log, *, api="35", hardware_keyboard=True, machine=None, gpu="swiftshader"):
-    """Boot the owned emulator. `machine` is a new socket path on which to control its virtual hardware."""
+def boot_device(args, root, owned, log, *, api="35", image_tag="default",
+                hardware_keyboard=True, machine=None, gpu="swiftshader"):
+    """Boot the selected owned emulator. `machine` is an optional new socket to control its virtual hardware."""
     avd_root = root / "avd"
     avd = avd_root / f"{AVD}.avd"
     avd.mkdir(parents=True)
@@ -132,12 +133,17 @@ hw.lcd.height=2160
 hw.lcd.width=1080
 hw.lcd.density=420
 hw.mainKeys=no
-image.sysdir.1=system-images/android-{api}/default/x86_64/
+image.sysdir.1=system-images/android-{api}/{image_tag}/x86_64/
+tag.id={image_tag}
 PlayStore.enabled=false
 """)
     device_env = {**owned.env, "ANDROID_HOME": str(args.sdk), "ANDROID_SDK_ROOT": str(args.sdk),
                   "ANDROID_USER_HOME": owned.env["HOME"], "ANDROID_AVD_HOME": str(avd_root),
                   "ANDROID_ADB_SERVER_PORT": str(ADB_PORT), "ADB_USB": "0", "ADB_MDNS": "0", "ADB_EMU": "0"}
+    functional_lavapipe = api == "35" and gpu == "lavapipe"
+    if functional_lavapipe:
+        # Mesa's default pool scales with host CPUs, independently of the 2 emulated cores.
+        device_env["LP_NUM_THREADS"] = "4"
     adb = args.sdk / "platform-tools/adb"
     previous, owned.env = owned.env, device_env
     try:
@@ -164,7 +170,14 @@ PlayStore.enabled=false
         return False
     wait_for(device_ready, "boot of new owned emulator", 180)
     lab.verify_emulator()
-    require(lab.receipt["sdk"] == api, f"Expected disposable Android API {api}")
+    if functional_lavapipe:
+        lab.receipt["lp_num_threads_requested"] = int(device_env["LP_NUM_THREADS"])
+    major, _, minor = api.partition(".")
+    require(lab.receipt["sdk"] == major, f"Expected disposable Android API {api}")
+    if minor:
+        full_sdk = lab.shell("read full API level", "getprop", "ro.build.version.sdk_full")
+        lab.receipt["sdk_full"] = full_sdk
+        require(full_sdk == api, f"Expected Android API {api}, got full SDK {full_sdk!r}")
     if not hardware_keyboard:
         detach_keyboard(lab)
     # First-boot broadcasts still change resource overlays, which recreates a running activity.
@@ -289,13 +302,14 @@ def middle(node):
     return (left + right) // 2, (top + bottom) // 2
 
 
-def tap_shown(lab, label, timeout=40):
+def tap_shown(lab, label, timeout=40, *, hold_ms=0):
     """Tap the control `label` where it is, once it takes taps."""
     def ready():
         node = labelled(lab, label)
         return node if node and node["enabled"] == "true" else None
 
-    lab.tap({"label": label, "tap": middle(wait_for(ready, f"{label} is not shown or stays disabled", timeout))})
+    lab.tap({"label": label, "tap": middle(wait_for(ready, f"{label} is not shown or stays disabled", timeout))},
+            hold_ms=hold_ms)
 
 
 def native_tap(lab, label, predicate, timeout=18):
@@ -406,6 +420,40 @@ def foreground_control(lab, label, **kwargs):
     return screen_control(lab, label, activity=ACTIVITY, **kwargs)
 
 
+def launch_visible_home(lab, label, *, save):
+    """Launch once and require physical Home content even if the guest Activity wait times out."""
+    began = time.monotonic()
+    report = lab.receipt["home_launch"] = {"visible_after_s": None}
+    result = lab.shell("start the owned foreground activity", "am", "start", "-W", "-a", "android.intent.action.MAIN",
+                       "-c", "android.intent.category.LAUNCHER", "-n", ACTIVITY, timeout=30)
+    report["activity_manager"] = result
+    require("Status: ok" in result or "Status: timeout" in result, "Android rejected the foreground activity launch")
+    if "Status: timeout" in result:
+        with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
+            lab.save(f"{save}-activity-timeout", lab.screenshot()[0])
+        diagnostics = [("last-anr", ("dumpsys", "activity", "lastanr"))]
+        with contextlib.suppress(RuntimeError, subprocess.SubprocessError):
+            pid = lab.process()
+            report["diagnostic_pid"] = pid
+            diagnostics[:0] = [("native-stacks", ("debuggerd", "-b", pid)),
+                               ("art-sigquit", ("run-as", PACKAGE, "kill", "-3", pid))]
+        for name, args in diagnostics:
+            try:
+                if name != "last-anr" and lab.process() != pid:
+                    report[name] = "original app process retired"
+                    continue
+                reply = subprocess.run([*lab.adb, "shell", "-T", *map(str, args)], env=lab.env, capture_output=True,
+                                       timeout=15, check=False)
+                (lab.output / f"{save}-{name}.txt").write_bytes(reply.stdout + b"\n[stderr]\n" + reply.stderr)
+                report[name] = reply.returncode
+            except subprocess.TimeoutExpired:
+                report[name] = "diagnostic timed out"
+            except RuntimeError as error:
+                report[name] = str(error)
+    foreground_control(lab, label, save=save, text_only=True, timeout=60)
+    report["visible_after_s"] = round(time.monotonic() - began, 3)
+
+
 def close_keyboard(lab):
     """Hide an open keyboard with Back, so that the next Back can leave the page."""
     if lab.settled_keyboard():
@@ -449,13 +497,26 @@ def tap_foreground(lab, label, **options):
     lab.tap(foreground_control(lab, label, **options))
 
 
-def open_settings(lab):
-    title = foreground_control(lab, "Sessions", edge="top")
-    _, screen, _ = lab.screenshot()
-    # The icon-only action shares the title row; the trailing gutter and
-    # half button width are measured in Android logical pixels.
-    center = round(screen.width - 42 * lab.display_scale())
-    lab.tap({"label": "Settings", "tap": (center, title["tap"][1])})
+def glass_unavailable(lab, save):
+    """Require a visible explanation and no glass controls on Settings on an unsupported Android release."""
+    foreground_control(lab, "Appearance", text_only=True)
+    foreground_control(lab, "Android 17", save=save, text_only=True)
+    nodes = app_nodes(lab)
+    require(node_labelled(nodes, "Back to sessions"), "No foreground Settings tree for fallback")
+    controls = ("Glass effects", "Blur radius", "Tint opacity", "Reset glass")
+    require(not any(node_labelled(nodes, label) for label in controls),
+            "Android Settings exposed controls for unsupported glass")
+
+
+def open_settings(lab, *, slint=False):
+    if slint:
+        title = foreground_control(lab, "Sessions", edge="top")
+        _, screen, _ = lab.screenshot()
+        # The Slint fixture has no exposed label for the icon-only button on the title row.
+        center = round(screen.width - 42 * lab.display_scale())
+        lab.tap({"label": "Settings", "tap": (center, title["tap"][1])})
+    else:
+        tap_shown(lab, "Settings", hold_ms=120)
     foreground_control(lab, "Settings", edge="top")
     foreground_control(lab, "Notifications", save="bkpr-settings", text_only=True)
 
@@ -471,9 +532,9 @@ def native_step(lab, name, action):
         raise
 
 
-def choose_download_folder(lab, folder, *, save):
+def choose_download_folder(lab, folder, *, save, slint=False):
     """Grant an existing folder through the OS picker and require the app to show its name."""
-    open_settings(lab)
+    open_settings(lab, slint=slint)
     tap_foreground(lab, "Choose folder", save=f"{save}-settings")
     wait_for(lambda: lab.focused_activity() not in (None, ACTIVITY), "the folder picker did not open")
     for step, label in (("folder", folder), ("folder-open", "Use this folder"), ("folder-grant", "Allow")):
@@ -612,7 +673,7 @@ def verify_password_choices(lab, host, ssh_log, public, password, receipt):
                                    "checked_verified_key_after_restart": True}
 
 
-def enroll(lab, host, receipt, *, enable_session=False):
+def enroll(lab, host, receipt, *, enable_session=False, slint=False):
     sshd, ssh_bridge = connect_host(lab, host, receipt, enable_session=enable_session)
 
     def tap(label, **options):
@@ -620,7 +681,7 @@ def enroll(lab, host, receipt, *, enable_session=False):
 
     require(host.push("list")["destinations"] == [], "Fresh fixture daemon already had a push destination")
     require(not active_alerts(lab), "Bkpr posted before explicit pairing")
-    open_settings(lab)
+    open_settings(lab, slint=slint)
     reveal_pairing(lab)
     tap("Allow notifications")
     select_text(lab, "Allow", resource=":id/permission_allow_button")
@@ -631,7 +692,7 @@ def enroll(lab, host, receipt, *, enable_session=False):
                            f"(focus={lab.focused_activity()}, resumed={lab.top_resumed_activity()})") from error
     _, screen, _ = lab.screenshot()
     if label_matches(lab.words(screen.crop((0, 0, screen.width, screen.height // 4))), "Sessions"):
-        open_settings(lab)
+        open_settings(lab, slint=slint)
     reveal_pairing(lab)
     tap("Pair notifications", save="bkpr-explicit-pair")
     reveal_pairing(lab)
@@ -751,7 +812,7 @@ def accept(args, lab, owned, root, ca, receipt):
     receipt["apk_sha256"] = digest(apk)
     install(lab, apk, PACKAGE)
     host = Host(args.pair, owned, root, ca, receipt)
-    sshd, ssh_bridge = enroll(lab, host, receipt)
+    sshd, ssh_bridge = enroll(lab, host, receipt, slint=bool(args.upgrade_from))
     active = receipt["enrollment"]
     updated = host.push("update", request_id="fixture-filters",
                         destination_id=active["destination_id"], generation=active["generation"],
