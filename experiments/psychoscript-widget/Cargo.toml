@@ -25,6 +25,7 @@ seccompiler = "0.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
+rustix = { version = "1", features = ["process"] }
 
 [profile.dev]
 debug = false

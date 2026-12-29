@@ -68,9 +68,10 @@ fn native_utility_fixture() -> Result<()> {
             std::io::stdout().write_all(&vec![b'x'; 8192])?;
             std::io::stdout().flush()?;
         }
-        b'I' => unsafe {
-            libc::close(0);
-        },
+        b'I' => {
+            // SAFETY: this fixture process never uses its stdin again.
+            unsafe { libc::close(0) };
+        }
         _ => {}
     }
     loop {

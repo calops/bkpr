@@ -200,17 +200,21 @@ mod tests {
         }
     }
     fn child_connect(path: &std::path::Path) -> Child {
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        let mut address = libc::sockaddr_un {
+            sun_family: libc::AF_UNIX as libc::sa_family_t,
+            sun_path: [0; 108],
+        };
         let bytes = path.as_os_str().as_bytes();
         assert!(bytes.len() < address.sun_path.len());
         for (target, source) in address.sun_path.iter_mut().zip(bytes) {
             *target = *source as libc::c_char;
         }
+        // SAFETY: the child only makes the async-signal-safe calls below.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            // Only async-signal-safe libc calls after fork; no Rust allocation or locks.
+            // SAFETY: only async-signal-safe calls until `_exit`, on memory that outlives them.
+            // The child never returns, so it drops nothing that the parent owns.
             unsafe {
                 let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
                 if fd < 0

@@ -1,5 +1,10 @@
 //! Drops every system capability a widget doesn't need. Only the open stdin and stdout
 //! pipes, memory and the clock stay usable.
+#[cfg(target_os = "linux")]
+use rustix::process::{
+    DumpableBehavior, Resource, Rlimit, Signal, set_dumpable_behavior,
+    set_parent_process_death_signal, setrlimit,
+};
 
 /// Most address space the process may map, in bytes. Allocating past it aborts.
 pub const ADDRESS_SPACE: u64 = 256 << 20;
@@ -16,6 +21,24 @@ unsafe fn close_inherited() -> std::io::Result<()> {
         0 => Ok(()),
         _ => Err(std::io::Error::last_os_error()),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn limit(resource: Resource, value: u64) -> std::io::Result<()> {
+    let limit = Rlimit {
+        current: Some(value),
+        maximum: Some(value),
+    };
+    Ok(setrlimit(resource, limit)?)
+}
+
+/// Be killed with the parent, and keep this process's memory from core dumps and from other
+/// processes of the user.
+#[cfg(target_os = "linux")]
+fn protect_process() -> std::io::Result<()> {
+    limit(Resource::Core, 0)?;
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    Ok(set_dumpable_behavior(DumpableBehavior::NotDumpable)?)
 }
 
 /// Enter the sandbox for good. Call it before reading any untrusted input. It also closes
@@ -38,29 +61,13 @@ pub unsafe fn enter() -> std::io::Result<()> {
         BpfProgram, SeccompAction, SeccompCmpArgLen::Dword, SeccompCmpOp::MaskedEq,
         SeccompCondition, SeccompFilter, SeccompRule,
     };
-    let check = |result: libc::c_long| match result {
-        0 => Ok(()),
-        _ => Err(std::io::Error::last_os_error()),
-    };
-    let limit = |resource, value| {
-        let limit = libc::rlimit {
-            rlim_cur: value,
-            rlim_max: value,
-        };
-        // SAFETY: `limit` is initialized and outlives the call.
-        check(unsafe { libc::setrlimit(resource, &limit) }.into())
-    };
-    limit(libc::RLIMIT_AS, ADDRESS_SPACE)?;
-    limit(libc::RLIMIT_CORE, 0)?;
+    limit(Resource::As, ADDRESS_SPACE)?;
     // SAFETY: the caller owns no descriptor above stderr.
     unsafe { close_inherited()? };
-    // SAFETY: plain integer arguments.
-    unsafe {
-        check(libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL).into())?;
-        check(libc::prctl(libc::PR_SET_DUMPABLE, 0).into())?;
-        // A second malloc arena would reserve 128 MiB of the address space.
-        libc::mallopt(libc::M_ARENA_MAX, 1);
-    }
+    protect_process()?;
+    // A second malloc arena would reserve 128 MiB of the address space.
+    // SAFETY: plain integer arguments, for a setting that malloc reads under its own lock.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 1) };
 
     let error = std::io::Error::other::<seccompiler::Error>;
     let backend = |why: seccompiler::BackendError| error(why.into());
@@ -228,16 +235,7 @@ pub unsafe fn keep_gpu_files(cache: Option<&std::path::Path>, fill: bool) -> std
 /// what is forbidden, so calls that it doesn't name stay possible.
 #[cfg(target_os = "linux")]
 pub fn enter_with_gpu() -> std::io::Result<()> {
-    let core = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: plain integer arguments, and an initialized limit that outlives its call.
-    unsafe {
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-        libc::prctl(libc::PR_SET_DUMPABLE, 0);
-        libc::setrlimit(libc::RLIMIT_CORE, &core);
-    }
+    protect_process()?;
     for filter in gpu_filters(std::process::id())? {
         seccompiler::apply_filter_all_threads(&filter).map_err(std::io::Error::other)?;
     }

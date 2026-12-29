@@ -1,9 +1,16 @@
 //! The boundary around the host process, checked from outside it.
 #![cfg(target_os = "linux")]
 use bkpr_widget_host::sandbox;
+use rustix::process::{
+    DumpableBehavior, Resource, Signal, dumpable_behavior, getpid, getrlimit,
+    parent_process_death_signal, test_kill_process,
+};
 use std::{
     io::{Read, Write},
-    os::unix::process::ExitStatusExt,
+    os::{
+        fd::{AsFd, IntoRawFd},
+        unix::process::ExitStatusExt,
+    },
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::Duration,
 };
@@ -323,13 +330,14 @@ fn attempt() {
     };
     let name = match name.strip_prefix("gpu ") {
         Some(name) => {
-            // SAFETY: a copy of stdin that nothing else uses.
-            let inherited = unsafe { libc::dup(0) };
-            assert!(inherited > 2);
+            // Without an owner, which would close a number that the sandbox closes too.
+            let copy = std::io::stdin().as_fd().try_clone_to_owned().unwrap();
+            let inherited = format!("/proc/self/fd/{}", copy.into_raw_fd());
+            let is_open = || std::fs::symlink_metadata(&inherited).is_ok();
+            assert!(is_open());
             // SAFETY: the test runner owns no descriptor above stderr that it still uses.
             unsafe { sandbox::keep_gpu_files(None, false) }.unwrap();
-            // SAFETY: only asks whether the descriptor is still open.
-            assert_eq!(unsafe { libc::fcntl(inherited, libc::F_GETFD) }, -1);
+            assert!(!is_open());
             sandbox::enter_with_gpu().unwrap();
             assert!(std::fs::read_dir("/tmp").is_err());
             assert!(std::fs::read_to_string("/proc/meminfo").is_ok());
@@ -341,70 +349,76 @@ fn attempt() {
             &name
         }
     };
-    // SAFETY: each call has valid arguments, and the sandbox kills the process instead
-    // of letting any of them take effect.
-    unsafe {
-        match name {
-            "files" => {
-                assert!(std::fs::File::open("/etc/passwd").is_err());
-                assert!(std::fs::write("/tmp/bkpr-widget-escape", "x").is_err());
+    match name {
+        "files" => {
+            assert!(std::fs::File::open("/etc/passwd").is_err());
+            assert!(std::fs::write("/tmp/bkpr-widget-escape", "x").is_err());
+        }
+        "lookups" => {
+            assert!(std::fs::metadata("/etc").is_err());
+            assert!(std::fs::read_link("/proc/self/exe").is_err());
+        }
+        "refused" => {
+            // Nothing here creates or changes anything, even without the filter: then the
+            // missing object or file would be the error.
+            const KEY: libc::key_t = 0x626b_7072;
+            let missing = c"/proc/self/bkpr-missing".as_ptr();
+            // SAFETY (each): plain numbers, or strings that live as long as the program.
+            let calls: [&dyn Fn() -> i32; 7] = [
+                &|| unsafe { libc::shmget(KEY, 0, 0) },
+                &|| unsafe { libc::msgget(KEY, 0) },
+                &|| unsafe { libc::semget(KEY, 0, 0) },
+                &|| unsafe { libc::chmod(missing, 0o600) },
+                &|| unsafe { libc::chown(missing, u32::MAX, u32::MAX) },
+                &|| unsafe { libc::utimensat(libc::AT_FDCWD, missing, std::ptr::null(), 0) },
+                &|| unsafe { libc::removexattr(missing, c"user.bkpr".as_ptr()) },
+            ];
+            for (index, call) in calls.iter().enumerate() {
+                assert_eq!(call(), -1, "{index}");
+                let error = std::io::Error::last_os_error().raw_os_error();
+                assert_eq!(error, Some(libc::EPERM), "{index}");
             }
-            "lookups" => {
-                assert!(std::fs::metadata("/etc").is_err());
-                assert!(std::fs::read_link("/proc/self/exe").is_err());
-            }
-            "refused" => {
-                // Nothing here creates or changes anything, even without the filter: then the
-                // missing object or file would be the error.
-                const KEY: libc::key_t = 0x626b_7072;
-                let missing = c"/proc/self/bkpr-missing".as_ptr();
-                let calls: [&dyn Fn() -> i32; 7] = [
-                    &|| libc::shmget(KEY, 0, 0),
-                    &|| libc::msgget(KEY, 0),
-                    &|| libc::semget(KEY, 0, 0),
-                    &|| libc::chmod(missing, 0o600),
-                    &|| libc::chown(missing, u32::MAX, u32::MAX),
-                    &|| libc::utimensat(libc::AT_FDCWD, missing, std::ptr::null(), 0),
-                    &|| libc::removexattr(missing, c"user.bkpr".as_ptr()),
-                ];
-                for (index, call) in calls.iter().enumerate() {
-                    assert_eq!(call(), -1, "{index}");
-                    let error = std::io::Error::last_os_error().raw_os_error();
-                    assert_eq!(error, Some(libc::EPERM), "{index}");
-                }
-            }
-            "nothing" => std::thread::spawn(|| ()).join().unwrap(),
-            "socket" => drop(std::net::TcpStream::connect("127.0.0.1:9")),
-            "fork" => drop(libc::fork()),
-            "exec" => drop(Command::new("/bin/true").status()),
-            "kill" => drop(libc::kill(libc::getpid(), 0)),
-            "itself" => {
-                let (own, thread) = (libc::getpid(), libc::gettid());
-                assert_eq!(libc::syscall(libc::SYS_tgkill, own, thread, 0), 0);
-                let mut limit = std::mem::zeroed::<libc::rlimit>();
-                assert_eq!(libc::getrlimit(libc::RLIMIT_CORE, &mut limit), 0);
-                assert_eq!(limit.rlim_max, 0);
-            }
-            "abort" => libc::abort(),
-            "ioctl" => drop(libc::ioctl(0, libc::TIOCSTI, c"x".as_ptr())),
-            "executable memory" => {
-                let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
-                let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-                libc::mmap(std::ptr::null_mut(), 4096, prot, flags, -1, 0);
-            }
-            "make executable" => {
-                let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        }
+        "nothing" => std::thread::spawn(|| ()).join().unwrap(),
+        "socket" => drop(std::net::TcpStream::connect("127.0.0.1:9")),
+        // SAFETY: the sandbox kills this process instead. A child would only exit.
+        "fork" => drop(unsafe { libc::fork() }),
+        "exec" => drop(Command::new("/bin/true").status()),
+        "kill" => drop(test_kill_process(getpid())),
+        "itself" => {
+            // SAFETY: plain numbers, and signal 0 only asks whether the thread exists.
+            let answer =
+                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), libc::gettid(), 0) };
+            assert_eq!(answer, 0);
+            assert_eq!(getrlimit(Resource::Core).maximum, Some(0));
+            assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
+            assert_eq!(parent_process_death_signal().unwrap(), Some(Signal::KILL));
+        }
+        "abort" => std::process::abort(),
+        // SAFETY: the byte outlives the call, which the sandbox kills this process for.
+        "ioctl" => drop(unsafe { libc::ioctl(0, libc::TIOCSTI, c"x".as_ptr()) }),
+        "executable memory" => {
+            let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            // SAFETY: a new private mapping, which nothing uses.
+            unsafe { libc::mmap(std::ptr::null_mut(), 4096, prot, flags, -1, 0) };
+        }
+        "make executable" => {
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            // SAFETY: a new private mapping, which nothing else uses.
+            unsafe {
                 let page = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ, flags, -1, 0);
                 libc::mprotect(page, 4096, libc::PROT_READ | libc::PROT_EXEC);
             }
-            "memory" => drop(std::hint::black_box(vec![
-                1u8;
-                sandbox::ADDRESS_SPACE as usize
-            ])),
-            _ => unreachable!(),
         }
-        libc::_exit(0);
+        "memory" => drop(std::hint::black_box(vec![
+            1u8;
+            sandbox::ADDRESS_SPACE as usize
+        ])),
+        _ => unreachable!(),
     }
+    // SAFETY: a plain exit status. The sandbox forbids what a normal exit would do.
+    unsafe { libc::_exit(0) }
 }
 
 #[test]

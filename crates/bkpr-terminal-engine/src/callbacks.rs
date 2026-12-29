@@ -368,8 +368,8 @@ impl sdk::kitty::graphics::DecodePng for BoundedPng {
 }
 pub(super) fn initialize_sys() -> Result<()> {
     static INITIALIZED: LazyLock<std::result::Result<(), String>> = LazyLock::new(|| {
-        // Every engine constructor waits for this initialization before any
-        // native call; the process-global hook is never changed afterwards.
+        // SAFETY: no thread is inside a native call. Each needs a `Terminal` or the factory
+        // palette, and both wait here first. The hook is never changed afterwards.
         unsafe {
             sdk::kitty::graphics::set_png_decoder(Some(Box::new(BoundedPng(
                 sdk::kitty::graphics::RustPngDecoder::new().with_max_decoded_bytes(IMAGE_MAX_BYTES),

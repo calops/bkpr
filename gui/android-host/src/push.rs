@@ -3,7 +3,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use bkpr_mobile_core::push::{DISTRIBUTOR_ICON, PushChallenge, PushDistributor, PushPlatform};
 use bkpr_protocol::{PushRevision, PushSubscription};
 use jni::{
-    Env, EnvUnowned, JValue, NativeMethod, jni_sig, jni_str,
+    Env, JValue, NativeMethod,
+    errors::LogErrorAndDefault,
+    jni_sig, jni_str, native_method,
     objects::{JClass, JObject, JString},
     refs::{Global, Reference},
     signature::MethodSignature,
@@ -40,17 +42,13 @@ impl Push {
         let (class, context) = bridge
             .with(|env, object| -> jni::errors::Result<_> {
                 let (class, context) = Bridge::class(env, object, "dev.bkpr.android.PushBridge")?;
-                // SAFETY: matches the static native PushBridge.dispatchChange ABI.
-                unsafe {
-                    env.register_native_methods(
-                        &class,
-                        &[NativeMethod::from_raw_parts(
-                            jni_str!("dispatchChange"),
-                            jni_str!("()V"),
-                            dispatch_change as *mut _,
-                        )],
-                    )?;
-                }
+                const METHODS: &[NativeMethod] = &[native_method! {
+                    static fn dispatch_change() -> void,
+                    error_policy = LogErrorAndDefault,
+                }];
+                // SAFETY: `native_method!` checks the function against its signature, and it
+                // takes a class, as PushBridge.dispatchChange is static.
+                unsafe { env.register_native_methods(&class, METHODS) }?;
                 env.call_static_method(&class, jni_str!("enableChanges"), jni_sig!("()V"), &[])?
                     .v()?;
                 Ok((env.new_global_ref(class)?, env.new_global_ref(context)?))
@@ -319,9 +317,10 @@ fn failed(_: jni::errors::Error) -> anyhow::Error {
     anyhow!("Android push connector operation failed")
 }
 
-extern "system" fn dispatch_change(_: EnvUnowned<'_>, _: JClass<'_>) {
+fn dispatch_change(_: &mut Env<'_>, _: JClass<'_>) -> jni::errors::Result<()> {
     let changed = CHANGED.lock().ok().and_then(|changed| changed.clone());
     if let Some(changed) = changed {
         changed();
     }
+    Ok(())
 }

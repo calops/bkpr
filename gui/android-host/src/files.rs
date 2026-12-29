@@ -3,7 +3,9 @@ use anyhow::{Result, anyhow, ensure};
 use bkpr_foreground_transport::DownloadedAttachment;
 use bkpr_mobile_core::platform::{AttachmentExport, AttachmentExportObserver};
 use jni::{
-    Env, EnvUnowned, JValue, NativeMethod, jni_sig, jni_str,
+    Env, JValue, NativeMethod,
+    errors::LogErrorAndDefault,
+    jni_sig, jni_str, native_method,
     objects::{JObject, JString},
     sys::{jboolean, jlong},
 };
@@ -400,29 +402,30 @@ fn cancel_picker(bridge: &Bridge, owner: jlong, request: jlong) {
 
 fn register(env: &mut Env<'_>, bridge: &JObject<'_>) -> jni::errors::Result<()> {
     let class = env.get_object_class(bridge)?;
-    // SAFETY: these functions match ActivityBridge's instance methods and their JNI signatures.
-    unsafe {
-        env.register_native_methods(
-            class,
-            &[
-                NativeMethod::from_raw_parts(
-                    jni_str!("downloadFolderChanged"),
-                    jni_str!("(JLjava/lang/String;)V"),
-                    folder_changed as *mut _,
-                ),
-                NativeMethod::from_raw_parts(
-                    jni_str!("attachmentPickerActive"),
-                    jni_str!("(JJ)Z"),
-                    attachment_picker_active as *mut _,
-                ),
-                NativeMethod::from_raw_parts(
-                    jni_str!("attachmentPicked"),
-                    jni_str!("(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"),
-                    attachment_picked as *mut _,
-                ),
-            ],
-        )
-    }
+    const METHODS: &[NativeMethod] = &[
+        native_method! {
+            fn download_folder_changed(owner: jlong, label: JString) -> void,
+            error_policy = LogErrorAndDefault,
+        },
+        native_method! {
+            fn attachment_picker_active(owner: jlong, request: jlong) -> jboolean,
+            error_policy = LogErrorAndDefault,
+        },
+        native_method! {
+            fn attachment_picked(
+                owner: jlong,
+                request: jlong,
+                path: JString,
+                name: JString,
+                mime: JString,
+                error: JString,
+            ) -> void,
+            error_policy = LogErrorAndDefault,
+        },
+    ];
+    // SAFETY: `native_method!` checks each function against its signature, and all of them are
+    // instance methods of ActivityBridge, as they take an object and not a class.
+    unsafe { env.register_native_methods(class, METHODS) }
 }
 
 fn take_pick(receiver: &mut Receiver, request: i64) -> bool {
@@ -463,34 +466,29 @@ fn deliver(
     Ok(())
 }
 
-extern "system" fn attachment_picker_active(
-    mut env: EnvUnowned<'_>,
+fn attachment_picker_active(
+    env: &mut Env<'_>,
     source: JObject<'_>,
     owner: jlong,
     request: jlong,
-) -> jboolean {
-    env.with_env(|env| -> jni::errors::Result<_> {
-        Ok(current_source(env, &source, owner)?
-            && with_receiver(owner, |receiver| receiver.pick == Some(request)).unwrap_or(false))
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>()
+) -> jni::errors::Result<jboolean> {
+    Ok(current_source(env, &source, owner)?
+        && with_receiver(owner, |receiver| receiver.pick == Some(request)).unwrap_or(false))
 }
 
-extern "system" fn folder_changed(
-    mut env: EnvUnowned<'_>,
+fn download_folder_changed(
+    env: &mut Env<'_>,
     source: JObject<'_>,
     owner: jlong,
     label: JString<'_>,
-) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let label = label.try_to_string(env)?;
-        deliver(env, &source, owner, FileEvent::DownloadFolder(label))
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+) -> jni::errors::Result<()> {
+    let label = label.try_to_string(env)?;
+    deliver(env, &source, owner, FileEvent::DownloadFolder(label))
 }
 
-extern "system" fn attachment_picked(
-    mut env: EnvUnowned<'_>,
+#[expect(clippy::too_many_arguments, reason = "the Java method's parameters")]
+fn attachment_picked(
+    env: &mut Env<'_>,
     source: JObject<'_>,
     owner: jlong,
     request: jlong,
@@ -498,24 +496,21 @@ extern "system" fn attachment_picked(
     name: JString<'_>,
     mime: JString<'_>,
     error: JString<'_>,
-) {
-    env.with_env(|env| -> jni::errors::Result<()> {
-        let path = path.try_to_string(env)?;
-        // Holds the private copy from here on, so a later failure still deletes it.
-        let mut file = PickedFile {
-            path: (!path.is_empty()).then(|| path.into()),
-            name: String::new(),
-            mime: String::new(),
-        };
-        file.name = name.try_to_string(env)?;
-        file.mime = mime.try_to_string(env)?;
-        let error = error.try_to_string(env)?;
-        let file = if error.is_empty() {
-            Ok(file.path.is_some().then_some(file))
-        } else {
-            Err(error)
-        };
-        deliver(env, &source, owner, FileEvent::Picked { request, file })
-    })
-    .resolve::<jni::errors::LogErrorAndDefault>();
+) -> jni::errors::Result<()> {
+    let path = path.try_to_string(env)?;
+    // Holds the private copy from here on, so a later failure still deletes it.
+    let mut file = PickedFile {
+        path: (!path.is_empty()).then(|| path.into()),
+        name: String::new(),
+        mime: String::new(),
+    };
+    file.name = name.try_to_string(env)?;
+    file.mime = mime.try_to_string(env)?;
+    let error = error.try_to_string(env)?;
+    let file = if error.is_empty() {
+        Ok(file.path.is_some().then_some(file))
+    } else {
+        Err(error)
+    };
+    deliver(env, &source, owner, FileEvent::Picked { request, file })
 }

@@ -193,8 +193,12 @@ impl Terminal {
     }
     /// Ghostty's built-in indexed palette, independent of pane and application state.
     pub fn factory_palette() -> &'static [[u8; 3]; 256] {
-        static PALETTE: LazyLock<[[u8; 3]; 256]> =
-            LazyLock::new(|| sdk::style::Palette::default().0.map(render::rgb));
+        static PALETTE: LazyLock<[[u8; 3]; 256]> = LazyLock::new(|| {
+            // The palette doesn't need the hooks, but no native call may run while they are
+            // set. `Terminal::new` reports a failure.
+            let _ = callbacks::initialize_sys();
+            sdk::style::Palette::default().0.map(render::rgb)
+        });
         &PALETTE
     }
     /// Set virtual RGB defaults (unset on `None`) and optionally replace the indexed
