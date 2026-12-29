@@ -1,3 +1,28 @@
+## [0.26.0](https://github.com/calops/bkpr/compare/v0.25.0...v0.26.0) (2026-12-29)
+
+### Features
+
+* **android:** start a managed agent from a workspace ([#409](https://github.com/calops/bkpr/issues/409)) ([2975262](https://github.com/calops/bkpr/commit/2975262189864a78e331d6df5166d9acb1efb2fe))
+* **mobile:** let pages scroll behind the system bars ([#378](https://github.com/calops/bkpr/issues/378)) ([e6c2c05](https://github.com/calops/bkpr/commit/e6c2c05d8ffaaa49f6d4a9fac3d9b3e57d5ed253)), closes [#366](https://github.com/calops/bkpr/issues/366)
+* **mobile:** open workspace chat from Sessions ([#403](https://github.com/calops/bkpr/issues/403)) ([b5d754f](https://github.com/calops/bkpr/commit/b5d754fc88365b2683777cf03d4f2f7855c4fe38))
+* **mobile:** show who sent and received each chat message ([#386](https://github.com/calops/bkpr/issues/386)) ([d7a416a](https://github.com/calops/bkpr/commit/d7a416adb0ad872c5ea171a7da7cbbddc6fa7e91))
+* **session:** list and launch managed harnesses on the owning host ([#408](https://github.com/calops/bkpr/issues/408)) ([16a6e54](https://github.com/calops/bkpr/commit/16a6e54fde21b62edcb6123eb51f5ff119a2c7d9))
+
+### Bug Fixes
+
+* **android:** carry system bar paper through predictive Back ([#398](https://github.com/calops/bkpr/issues/398)) ([5fe7276](https://github.com/calops/bkpr/commit/5fe727616d9e7e4dfa756f44a631aea29668e745))
+* **android:** open downloaded attachments in the viewer task ([#396](https://github.com/calops/bkpr/issues/396)) ([113f9dd](https://github.com/calops/bkpr/commit/113f9dd95760e21aeaf5e5ce08280258ec73d065))
+* **android:** soften the status and navigation bar fades ([#405](https://github.com/calops/bkpr/issues/405)) ([55e1c84](https://github.com/calops/bkpr/commit/55e1c845998639b0eb3c6bd6dd739ab150466693))
+* **mobile:** align session identities and show matching connection icons ([#397](https://github.com/calops/bkpr/issues/397)) ([7f8e33c](https://github.com/calops/bkpr/commit/7f8e33c71fd762ad47036d2750fac64f9ebfe22d))
+* **mobile:** ease new messages into Rune chat ([#393](https://github.com/calops/bkpr/issues/393)) ([168dfb4](https://github.com/calops/bkpr/commit/168dfb4147653e264534098504cad388bcec6865))
+* **mobile:** keep cached catalogs in place ([#392](https://github.com/calops/bkpr/issues/392)) ([ed3b1e1](https://github.com/calops/bkpr/commit/ed3b1e1d9dafddd30be9adc93d85fefdf303e328))
+* **mobile:** keep verified session and workspace caches on reconnect ([#391](https://github.com/calops/bkpr/issues/391)) ([ecc0e2e](https://github.com/calops/bkpr/commit/ecc0e2ec382470ad3e764d910e992e70b06399fd))
+* **mobile:** open notification destinations directly ([#394](https://github.com/calops/bkpr/issues/394)) ([e288382](https://github.com/calops/bkpr/commit/e28838255341a4a1310b3303369477687eb77911))
+* **mobile:** restore the Sessions heading ([#400](https://github.com/calops/bkpr/issues/400)) ([8a5d8b7](https://github.com/calops/bkpr/commit/8a5d8b7bcf4a6801fdf749e9bc5c27cf2e74c4ba))
+* **mobile:** show session list refusals in Rune ([#389](https://github.com/calops/bkpr/issues/389)) ([643b936](https://github.com/calops/bkpr/commit/643b936099fe5e5b88248277b25a3696ff75f1a7))
+* **notifications:** deliver channel notes without blocking later posts ([#406](https://github.com/calops/bkpr/issues/406)) ([516250c](https://github.com/calops/bkpr/commit/516250cdf559615096d81433f9bf1fee848e7ac5))
+* **ssh:** report incompatible daemons during session startup ([#390](https://github.com/calops/bkpr/issues/390)) ([18e5bac](https://github.com/calops/bkpr/commit/18e5bac1c463b278504a9c75b5a4868c1e644a14))
+
 ## [0.25.0](https://github.com/calops/bkpr/compare/v0.24.1...v0.25.0) (2026-12-28)
 
 ### Features
