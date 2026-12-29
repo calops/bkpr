@@ -37,6 +37,7 @@ bkpr-client = { path = "../bkpr-client" }
 bkpr-protocol = { path = "../bkpr-protocol", features = ["unix-integration"] }
 bkpr-rfb = { path = "../bkpr-rfb" }
 bkpr-tui-framework = { path = "../bkpr-tui-framework" }
+bkpr-unix = { path = "../bkpr-unix" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

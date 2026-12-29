@@ -62,6 +62,8 @@ Claude wakes: `integration/claude/mod-wakes.js` holds one `capture claude-wake` 
 
 Every quota utility/helper gets a fresh process group. Its std `Child` remains unreaped through `waitid(WNOWAIT)` and group termination; normal return, cancellation and future drop signal that owned group before exact root wait. Cleanup runs on the dedicated collector worker, not a global reaper. Tokio owns nonblocking pipe conversion and SIGCHLD notification. Evaluated `process-wrap` 11.1.0 (MIT/Apache-2.0): its Tokio group `wait` reaps the root before wildcard group waits, which cannot preserve this ownership order; retain narrow lifetime glue instead. These group guarantees do not claim cleanup of a descendant that deliberately leaves the group.
 
+The launch-local Codex app-server is a `bkpr_unix::ProcessGroup`. Observe its exit with `exited()`; `terminate()` kills its helpers before reaping it and returns its native status. Never use `Child::try_wait()` on a process whose group is signalled later.
+
 Omp reset inventory uses `UsageUnit::Resets` with its exact native count in `remaining`. `next_expiry_at_ms` requires complete, dated banked-credit coverage; never substitute redemption cooldown or quota refill. Keep per-credit facts in details, including paused credits, and do not age an observed balance into a different count.
 
 ## Installation boundaries

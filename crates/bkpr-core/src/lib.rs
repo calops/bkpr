@@ -21,6 +21,8 @@ pub use managed_x11::run_managed_x11_supervisor;
 pub mod registry;
 mod search;
 mod selection;
+#[cfg(any(not(target_os = "linux"), test))]
+mod session_child;
 mod ssh_agent;
 pub mod transport;
 mod writer;
@@ -38,6 +40,8 @@ use bkpr_protocol::{MAX_INPUT_BYTES, PaneRequest as Request, valid_size};
 use bkpr_protocol::{MAX_SEARCH_BYTES, SearchAction, SearchSnapshot};
 use bkpr_terminal_engine::Terminal;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+#[cfg(target_os = "linux")]
+use rustix::process::Signal;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -1753,15 +1757,16 @@ fn run_pane(
         let tree = pid
             .map(|pid| process_tree::Tree::new(pid, spec.isolated_process))
             .transpose()?;
+        #[cfg(target_os = "linux")]
         let child = OwnedChild {
             pid,
             inner: raw_child,
             cleaned: false,
-            #[cfg(target_os = "linux")]
             tree,
-            #[cfg(target_os = "linux")]
             exit_observed: false,
         };
+        #[cfg(not(target_os = "linux"))]
+        let child = OwnedChild::new(raw_child)?;
         Ok((pair.master, child, terminal))
     })();
     let (master, child, mut terminal) = match setup {
@@ -2479,7 +2484,7 @@ fn run_pane(
     })();
     // Always tear down the owned session even on an engine/PTY error.
     let cleanup = child.terminate();
-    if child.cleaned {
+    if cleanup.is_ok() {
         cleanup_owner.take();
     }
     diagnostics::record(
@@ -2507,18 +2512,19 @@ impl Drop for ReaderStop {
         self.0.store(true, Ordering::Release);
     }
 }
+#[cfg(not(target_os = "linux"))]
+use session_child::OwnedChild;
+#[cfg(target_os = "linux")]
 struct OwnedChild {
     inner: Box<dyn portable_pty::Child + Send + Sync>,
     pid: Option<u32>,
     cleaned: bool,
-    #[cfg(target_os = "linux")]
     tree: Option<process_tree::Tree>,
-    #[cfg(target_os = "linux")]
     exit_observed: bool,
 }
+#[cfg(target_os = "linux")]
 impl OwnedChild {
     fn try_wait(&mut self) -> Result<Option<portable_pty::ExitStatus>> {
-        #[cfg(target_os = "linux")]
         if !self.exit_observed
             && let Some(pid) = self.pid
         {
@@ -2546,6 +2552,7 @@ impl OwnedChild {
             }
             if let Some(tree) = self.tree.as_mut() {
                 tree.observe_exit()?;
+                tree.release_root();
             }
             self.exit_observed = true;
         }
@@ -2555,15 +2562,8 @@ impl OwnedChild {
         if self.cleaned {
             return Ok(());
         }
-        #[cfg(target_os = "linux")]
         if let Some(tree) = self.tree.as_mut() {
-            tree.signal(libc::SIGHUP);
-        }
-        #[cfg(not(target_os = "linux"))]
-        if let Some(pid) = self.pid {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGHUP);
-            }
+            tree.signal(Signal::HUP);
         }
         let grace = Instant::now() + Duration::from_millis(250);
         while Instant::now() < grace {
@@ -2574,25 +2574,15 @@ impl OwnedChild {
         }
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            #[cfg(target_os = "linux")]
             if let Some(tree) = self.tree.as_mut() {
-                tree.signal(libc::SIGKILL);
-            }
-            #[cfg(not(target_os = "linux"))]
-            if let Some(pid) = self.pid {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
+                tree.signal(Signal::KILL);
             }
             let exited = self.try_wait()?.is_some();
-            #[cfg(target_os = "linux")]
             let remaining = if let Some(tree) = self.tree.as_mut() {
                 tree.remaining().context("observe owned process cleanup")?
             } else {
                 0
             };
-            #[cfg(not(target_os = "linux"))]
-            let remaining = 0;
             if exited && remaining == 0 {
                 self.cleaned = true;
                 return Ok(());
@@ -2606,6 +2596,7 @@ impl OwnedChild {
         }
     }
 }
+#[cfg(target_os = "linux")]
 impl Drop for OwnedChild {
     fn drop(&mut self) {
         let _ = self.terminate();

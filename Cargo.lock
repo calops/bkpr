@@ -316,6 +316,7 @@ dependencies = [
  "bkpr-protocol",
  "bkpr-rfb",
  "bkpr-tui-framework",
+ "bkpr-unix",
  "clap",
  "clap_complete",
  "fs2",
@@ -392,6 +393,7 @@ dependencies = [
  "bkpr-protocol",
  "bkpr-rfb",
  "bkpr-terminal-engine",
+ "bkpr-unix",
  "bytes",
  "crossbeam-channel",
  "flate2",
@@ -409,6 +411,7 @@ dependencies = [
  "pulldown-cmark",
  "reqwest",
  "rusqlite",
+ "rustix",
  "scraper",
  "semver",
  "serde",
@@ -514,6 +517,13 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "bkpr-unix"
+version = "0.26.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]

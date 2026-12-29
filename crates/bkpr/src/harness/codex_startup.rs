@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bkpr_unix::ProcessGroup;
 use parking_lot::Mutex;
 use serde_json::Value;
 
@@ -59,7 +60,7 @@ pub(super) fn supervise(
     mut tui: Child,
     listener: UnixListener,
     native_socket: &Path,
-    native: &mut Child,
+    native: &mut ProcessGroup,
     cancelled: &AtomicUsize,
     defaults: Option<&ThreadDefaults<'_>>,
     callbacks: Callbacks<'_, impl FnMut(&str, &str) -> Result<()> + Send>,
@@ -89,7 +90,8 @@ pub(super) fn supervise(
                 if cancelled.load(Ordering::Acquire) != 0 {
                     bail!("Codex launch cancelled");
                 }
-                if let Some(status) = native.try_wait().context("wait for Codex app-server")? {
+                if native.exited().context("observe Codex app-server exit")? {
+                    let status = native.terminate().context("reap Codex app-server")?;
                     bail!("owned Codex app-server exited ({status})");
                 }
                 if let Some(status) = tui.try_wait().context("wait for Codex TUI")? {
@@ -1392,21 +1394,22 @@ mod tests {
         let executable = std::env::current_exe()?;
         let module = module_path!().split_once("::").unwrap().1;
         let fixture = format!("{module}::supervisor_child_fixture");
-        let child = |role: &str| -> Result<Child> {
-            Ok(Command::new(&executable)
+        let command = |role: &str| {
+            let mut command = Command::new(&executable);
+            command
                 .args(["--exact", &fixture, "--ignored", "--nocapture"])
                 .env("BKPR_CODEX_SUPERVISOR_TEST_CHILD", role)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?)
+                .stderr(Stdio::null());
+            command
         };
         for cancelled in [false, true] {
             let runtime = tempfile::tempdir()?;
             let listener = UnixListener::bind(runtime.path().join("tui.sock"))?;
-            let mut native = child("native")?;
+            let mut native = ProcessGroup::spawn(&mut command("native"))?;
             assert!(native.wait()?.success());
-            let tui = child("tui")?;
+            let tui = command("tui").spawn()?;
             let pid = tui.id();
             let cancellation = AtomicUsize::new(if cancelled { libc::SIGHUP as usize } else { 0 });
             assert!(
@@ -1438,6 +1441,56 @@ mod tests {
                 Some(libc::ECHILD)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn exited_app_server_reports_its_status_and_retires_its_helpers() -> Result<()> {
+        use std::os::fd::OwnedFd;
+        use std::process::{Command, Stdio};
+        let runtime = tempfile::tempdir()?;
+        let listener = UnixListener::bind(runtime.path().join("tui.sock"))?;
+        let (mut held, helper) = UnixStream::pair()?;
+        held.set_read_timeout(Some(Duration::from_secs(2)))?;
+        // The helper keeps the leader's group and stdout after the leader exits.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 60 & exit 7"])
+            .stdin(Stdio::null())
+            .stdout(OwnedFd::from(helper))
+            .stderr(Stdio::null());
+        let mut native = ProcessGroup::spawn(&mut command)?;
+        drop(command);
+        let tui = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let error = codex_usage::observe(
+            |_| Ok(()),
+            |usage| {
+                supervise(
+                    tui,
+                    listener,
+                    &runtime.path().join("unused.sock"),
+                    &mut native,
+                    &AtomicUsize::new(0),
+                    None,
+                    Callbacks {
+                        usage,
+                        selected: |_: &str, _: &str| panic!("no selection"),
+                    },
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exit status: 7"), "{error:#}");
+        assert_eq!(
+            held.read(&mut [0; 1])
+                .context("app-server helper outlived its reaped leader")?,
+            0
+        );
         Ok(())
     }
 

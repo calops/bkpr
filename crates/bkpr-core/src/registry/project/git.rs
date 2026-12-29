@@ -3,14 +3,12 @@
 //! Zellij delivery, forge calls, external diff or textconv participates here.
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{ChangeSummary, RepositoryInfo};
+use bkpr_unix::ProcessGroup;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
     io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{ffi::OsStringExt, process::CommandExt},
-    },
+    os::{fd::AsRawFd, unix::ffi::OsStringExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -810,10 +808,10 @@ fn run_input(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
     #[cfg(target_os = "linux")]
     unsafe {
+        use std::os::unix::process::CommandExt;
         let parent = libc::getpid();
         command.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
@@ -825,13 +823,11 @@ fn run_input(
             Ok(())
         });
     }
-    let mut child = command
-        .spawn()
-        .context("starting local Git metadata command")?;
+    let mut group = ProcessGroup::spawn(command).context("starting local Git metadata command")?;
     let result = (|| {
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let mut stdin = child.stdin.take();
+        let mut stdout = group.take_stdout().unwrap();
+        let mut stderr = group.take_stderr().unwrap();
+        let mut stdin = group.take_stdin();
         let mut remaining = input.unwrap_or_default();
         if let Some(stdin) = &stdin {
             nonblocking(stdin.as_raw_fd())?;
@@ -892,15 +888,13 @@ fn run_input(
                     }
                 }
             }
-            if let Some(status) = child.try_wait()?
-                && eof.iter().all(|eof| *eof)
-            {
+            if group.exited()? && eof.iter().all(|eof| *eof) {
                 ensure!(
                     remaining.is_empty(),
                     "Git exited before reading complete metadata input"
                 );
                 return Ok(Output {
-                    status,
+                    status: group.wait()?,
                     stdout: out,
                     stderr: err,
                 });
@@ -937,12 +931,8 @@ fn run_input(
     if result.is_err() {
         // Kill the group even if the leader already exited: inherited pipes must
         // not let a descendant survive cancellation or hold the worker forever.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-        let _ = child.kill();
+        let _ = group.terminate();
     }
-    let _ = child.wait();
     result
 }
 
