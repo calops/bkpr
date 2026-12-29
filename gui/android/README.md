@@ -10,7 +10,7 @@ Follow [Running it](../rune/README.md#running-it) to enter `.#mobile-rune`, fetc
 gui/rune/build-apk.sh arm64-v8a debug official   # x86_64 for an emulator
 ```
 
-The build needs a licensed Android SDK with platform **35**, build-tools **35.0.0** and the exact NDK in [`nix/mobile-ndk.json`](../../nix/mobile-ndk.json). The shell supplies the pinned Nix SDK once you accept Google's SDK terms with `NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1`. To use your own SDK instead, leave that variable unset, enter the shell without `--impure` and set `ANDROID_HOME` to the SDK's root, and `BKPR_ANDROID_NDK` if the NDK is elsewhere.
+The build needs a licensed Android SDK with platform **37.0**, build-tools **35.0.0** and the exact NDK in [`nix/mobile-ndk.json`](../../nix/mobile-ndk.json). This is the compile SDK; the app still runs on Android 8 (API 26) and later. The shell supplies the pinned Nix SDK once you accept Google's SDK terms with `NIXPKGS_ACCEPT_ANDROID_SDK_LICENSE=1`. To use your own SDK instead, leave that variable unset, enter the shell without `--impure` and set `ANDROID_HOME` to the SDK's root, and `BKPR_ANDROID_NDK` if the NDK is elsewhere.
 
 Debug APKs are signed with the private key in `target/gui-android/`. Keep it to reinstall with `adb install -r`; do not share it. The build does not install or launch the app.
 

@@ -15,7 +15,7 @@ let
       repo = lib.recursiveUpdate (lib.importJSON (pkgs.path + "/pkgs/development/mobile/androidenv/repo.json")) {
         packages.ndk.${ndkVersion} = ndk;
       };
-      platformVersions = [ "35" ];
+      platformVersions = [ "37.0" ];
       buildToolsVersions = [ "35.0.0" ];
       cmdLineToolsVersion = "22.0";
       platformToolsVersion = "37.0.1";

@@ -33,7 +33,7 @@ use_sdk() {
     export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME" ANDROID_NDK="$ANDROID_NDK_HOME"
     export ANDROID_BUILD_TOOLS_VERSION=35.0.0
     # cargo-ndk sets ANDROID_PLATFORM to the native API floor, not the Java compile SDK.
-    export ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+    export ANDROID_JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
     export ANDROID_D8_JAR="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION/lib/d8.jar"
     build_tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
     for path in "$ANDROID_JAR" "$ANDROID_D8_JAR" "$ANDROID_NDK_HOME/source.properties" \
