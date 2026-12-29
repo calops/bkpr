@@ -14,6 +14,8 @@ pub use ci::*;
 pub use context::*;
 pub mod display;
 mod harness;
+#[cfg(feature = "unix-integration")]
+pub mod harness_executable;
 mod link;
 pub use harness::*;
 pub use link::safe_link;

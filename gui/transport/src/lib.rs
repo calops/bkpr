@@ -1648,7 +1648,7 @@ fn rejected_native_authority(
         RequestFailure::AuthorityChanged {
             reason: RequestAuthorityLoss::SessionIdentityMismatch,
         } => "native session changed during registration",
-        RequestFailure::Busy { .. } => return None,
+        RequestFailure::Busy { .. } | RequestFailure::ManagedLaunchRejected { .. } => return None,
     }))
 }
 

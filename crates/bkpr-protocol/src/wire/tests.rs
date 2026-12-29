@@ -2929,6 +2929,84 @@ fn typed_busy_failure_roundtrips_exact_target_without_registry() {
 }
 
 #[test]
+fn managed_launch_refusal_roundtrips_exact_reason() {
+    for reason in [
+        crate::ManagedLaunchRejection::HarnessUnavailable,
+        crate::ManagedLaunchRejection::WorkspaceChanged,
+        crate::ManagedLaunchRejection::NotStarted,
+    ] {
+        let response = Response {
+            version: PROTOCOL_VERSION,
+            ok: false,
+            result: None,
+            error: Some("the agent was not started".into()),
+            failure: Some(RequestFailure::ManagedLaunchRejected { reason }),
+        };
+        let mut codec = Codec::new();
+        let reply = decode_response(codec.encode_response(&response).unwrap()).unwrap();
+        assert_eq!(reply.failure, response.failure);
+    }
+}
+
+#[test]
+fn managed_launch_requires_an_explicit_harness() {
+    for kind in HarnessKind::MANAGED {
+        assert_request(Operation::ManagedWindowCreate {
+            workspace_id: "workspace".into(),
+            expected_revision: u64::MAX,
+            kind,
+            size: Size {
+                cols: 91,
+                rows: 31,
+                cell_width: 9,
+                cell_height: 18,
+            },
+        });
+    }
+    assert_request(Operation::ManagedHarnesses);
+    let mut builder = planus::Builder::new();
+    let size = g::Size::create(&mut builder, 80, 24, 8, 16);
+    let launch = g::OperationManagedWindowCreate::create(
+        &mut builder,
+        "workspace",
+        1,
+        None::<g::HarnessKind>,
+        size,
+    );
+    let operation = g::Operation::create_operation_managed_window_create(&mut builder, launch);
+    let root = g::Request::create(
+        &mut builder,
+        PROTOCOL_VERSION,
+        operation,
+        false,
+        false,
+        false,
+    );
+    let error = decode_request(builder.finish(root, None)).unwrap_err();
+    assert!(error.to_string().contains("omits its harness"), "{error:#}");
+}
+
+#[test]
+fn managed_catalog_skips_families_from_newer_hosts() {
+    let decode = |value| serde_json::from_value::<crate::ManagedHarnessCatalog>(value);
+    let catalog = decode(serde_json::json!({
+        "managed_harnesses": ["claude", "future", "omp"]
+    }))
+    .unwrap();
+    assert_eq!(
+        catalog.managed_harnesses,
+        [HarnessKind::Claude, HarnessKind::Omp]
+    );
+    for invalid in [
+        serde_json::json!({}),
+        serde_json::json!({"managed_harnesses": ["omp", "claude", "omp"]}),
+        serde_json::json!({"managed_harnesses": ["claude", "aider"]}),
+    ] {
+        assert!(decode(invalid).is_err());
+    }
+}
+
+#[test]
 fn native_authority_refusal_roundtrips_exact_reason() {
     for reason in [
         crate::RequestAuthorityLoss::AttachmentRetired,

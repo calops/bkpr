@@ -16,6 +16,7 @@ enum MouseAction : ubyte { Press, Release, Motion }
 enum SelectionAction : ubyte { Press, Drag, Release, Clear, Tick }
 enum RequestOutcome : ubyte { NotDispatched, Unknown }
 enum RequestAuthorityLoss : ubyte { Unspecified, AttachmentRetired, SessionIdentityMismatch }
+enum ManagedLaunchRejection : ubyte { Unspecified, HarnessUnavailable, WorkspaceChanged, NotStarted }
 enum ForgeProvider : ubyte { Github }
 enum NativeStatusState : ubyte { Idle, Working, Done, Blocked, Error, Clear }
 enum NativeStatusKind : ubyte { None, Permission, Question, Auth }
@@ -738,6 +739,15 @@ table OperationHarnessUsage {
   token:string (required);
   report:UsageReport (required);
 }
+table OperationManagedHarnesses {
+
+}
+table OperationManagedWindowCreate {
+  workspace_id:string (required);
+  expected_revision:ulong;
+  kind:HarnessKind = null;
+  size:Size (required);
+}
 union Operation {
   OperationSessionInfo,
   OperationClientRegister,
@@ -782,7 +792,9 @@ union Operation {
   OperationPaneGuiLaunch,
   OperationUsage,
   OperationHarnessUsage,
-  OperationChatOpen
+  OperationChatOpen,
+  OperationManagedHarnesses,
+  OperationManagedWindowCreate
 }
 table PaneRequestInspect {
 
@@ -1086,7 +1098,10 @@ table RequestFailureBusy {
 table RequestFailureAuthorityChanged {
   reason:RequestAuthorityLoss;
 }
-union RequestFailure { RequestFailureSessionClosing, RequestFailureBusy, RequestFailureAuthorityChanged }
+table RequestFailureManagedLaunchRejected {
+  reason:ManagedLaunchRejection;
+}
+union RequestFailure { RequestFailureSessionClosing, RequestFailureBusy, RequestFailureAuthorityChanged, RequestFailureManagedLaunchRejected }
 table OptionalU32 {
   value:uint;
 }

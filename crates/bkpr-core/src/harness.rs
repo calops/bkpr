@@ -12,9 +12,10 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(crate) struct SpawnEnvironment {
     pub socket: PathBuf,
-    /// Private directory exposing only the matching `bkpr` utility.
-    pub utilities: PathBuf,
     pub executable: PathBuf,
+    /// Command search path given to every pane, starting with the private directory that
+    /// exposes only the matching `bkpr` utility.
+    pub path: std::ffi::OsString,
 }
 /// Integration data root for a pane's environment, relative to `XDG_DATA_HOME` or HOME.
 fn integration_data_root_with(
@@ -640,10 +641,13 @@ pub(crate) fn provision(root: &Path, socket: &Path, executable: &Path) -> Result
         }
         Err(error) => return Err(error.into()),
     }
+    let inherited = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let search =
+        std::env::join_paths(std::iter::once(utilities).chain(std::env::split_paths(&inherited)))?;
     Ok(SpawnEnvironment {
         socket: socket.to_owned(),
-        utilities,
         executable: executable.to_owned(),
+        path: search,
     })
 }
 

@@ -291,6 +291,24 @@ pub enum Operation {
         /// Where the pane must end up.
         placement: ChatPlacement,
     },
+    /// List managed harnesses this session's host can launch, without running any.
+    ///
+    /// Replies with [`crate::ManagedHarnessCatalog`].
+    ManagedHarnesses,
+    /// Create a window running one managed harness, with the session's spawn defaults.
+    ///
+    /// The host selects the command and environment. A
+    /// [`RequestFailure::ManagedLaunchRejected`] reply proves nothing started.
+    ManagedWindowCreate {
+        /// Owning workspace.
+        workspace_id: String,
+        /// Required workspace revision.
+        expected_revision: u64,
+        /// Exact harness to launch; the host never substitutes another.
+        kind: crate::HarnessKind,
+        /// Initial terminal size.
+        size: crate::Size,
+    },
     /// Launch an application from the foreground job of the transport peer's own pane.
     PaneGuiLaunch {
         /// Placement relative to the verified caller's terminal.
@@ -789,6 +807,23 @@ pub enum RequestFailure {
         /// The authority that changed.
         reason: RequestAuthorityLoss,
     },
+    /// A managed harness launch was refused before any process started.
+    ManagedLaunchRejected {
+        /// Why the host refused.
+        reason: ManagedLaunchRejection,
+    },
+}
+
+/// Why a managed harness launch was refused before any process started.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedLaunchRejection {
+    /// The harness does not resolve on the owning host, or has no managed integration.
+    HarnessUnavailable,
+    /// The workspace is gone, busy or at another revision.
+    WorkspaceChanged,
+    /// Another failure stopped the launch before a process started.
+    NotStarted,
 }
 
 /// Positive evidence that a registered request cannot use its selected authority.

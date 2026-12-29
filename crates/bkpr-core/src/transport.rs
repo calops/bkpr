@@ -326,7 +326,8 @@ fn diagnostic_operation(operation: &Operation) -> Option<DiagnosticOperation> {
         Operation::WorkspaceClose { workspace_id, .. } => {
             ("workspace.close", Some(workspace_id.as_str()), "success")
         }
-        Operation::WindowCreate { workspace_id, .. } => {
+        Operation::WindowCreate { workspace_id, .. }
+        | Operation::ManagedWindowCreate { workspace_id, .. } => {
             ("window.create", Some(workspace_id.as_str()), "success")
         }
         Operation::WindowRename { window_id, .. } => {
@@ -827,10 +828,7 @@ impl BoundSocket {
                                 registry.request_authenticated_cancellable(Request::new(operation), &peer, &|| peer_connected(&stream), reply_support)?
                             }
                             operation => {
-                                if matches!(
-                                    &operation,
-                                    Operation::GraphicalAttach { .. } | Operation::GraphicalLaunch { .. }
-                                ) {
+                                if crate::registry::requires_external_user(&operation) {
                                     ClientOwner::authenticate(&stream)?.ensure_external_to_daemon()?;
                                 }
                                 registry.request_native(Request::new(operation), reply_support, || {
@@ -1002,7 +1000,11 @@ fn response_with_opt_ins(
             version: PROTOCOL_VERSION,
             ok: false,
             result: None,
-            failure: if supports_authority_failure
+            failure: if let Some(refusal) =
+                error.downcast_ref::<crate::registry::ManagedLaunchRefused>()
+            {
+                Some(RequestFailure::ManagedLaunchRejected { reason: refusal.0 })
+            } else if supports_authority_failure
                 && let Some(loss) = error.downcast_ref::<NativeAuthorityFailure>()
             {
                 Some(RequestFailure::AuthorityChanged { reason: loss.0 })

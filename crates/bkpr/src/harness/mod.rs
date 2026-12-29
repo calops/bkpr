@@ -16,6 +16,7 @@ mod status;
 
 use anyhow::{Context, Result, bail};
 use bkpr_protocol::channels::{ChannelWake, MAX_ID_BYTES};
+use bkpr_protocol::harness_executable::resolve_on_path;
 use bkpr_protocol::roles::RoleWake;
 use bkpr_protocol::{
     CaptureEvent, CaptureGrant, ConversationSource, HarnessKind, Operation, Payload, RUN_SELECTORS,
@@ -28,7 +29,6 @@ use std::{
     io::Read,
     os::unix::{
         ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -415,47 +415,7 @@ fn bind_arguments(arguments: Vec<OsString>) -> Result<(ConversationSource, Strin
     ))
 }
 
-fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-// Stale wrapper entries from earlier Bkpr versions may remain on PATH; never execute them via `bkpr run`.
-fn managed_script(path: &Path, length: u64) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut buffer = [0; 8192];
-    let bytes = &mut buffer[..length.min(8192) as usize];
-    if file.read_exact(bytes).is_err() || !bytes.starts_with(b"#!") {
-        return false;
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    (text.contains("--wrapper-dir")
-        && ["claude-launch", "codex-launch", "omp-launch", "agy-launch"]
-            .iter()
-            .any(|command| text.contains(command)))
-        || (text.contains("BKPR_HARNESS_WRAPPER_DIR") && text.contains(" run "))
-}
-
-fn managed_link(path: &Path) -> bool {
-    if fs::read_link(path).is_err() {
-        return false;
-    }
-    let Ok(target) = fs::canonicalize(path) else {
-        return false;
-    };
-    matches!(
-        target.file_name().and_then(OsStr::to_str),
-        Some("bkpr" | ".bkpr-wrapped")
-    )
-}
-
 pub(super) fn resolve(name: &str) -> Result<PathBuf> {
-    if name.is_empty() || name.as_bytes().contains(&b'/') || name == "." || name == ".." {
-        bail!("harness executable name must be a single PATH component");
-    }
     // Never resolve the running bkpr executable itself as a native harness.
     let mut excluded = Vec::new();
     if let Ok(program) = env::current_exe().and_then(fs::metadata) {
@@ -467,34 +427,6 @@ pub(super) fn resolve(name: &str) -> Result<PathBuf> {
         &env::current_dir()?,
         &excluded,
     )
-}
-
-fn resolve_on_path(
-    name: &str,
-    path: &OsStr,
-    cwd: &Path,
-    excluded: &[fs::Metadata],
-) -> Result<PathBuf> {
-    for directory in env::split_paths(path) {
-        let candidate = if directory.is_absolute() {
-            directory.join(name)
-        } else {
-            cwd.join(directory).join(name)
-        };
-        let Ok(metadata) = fs::metadata(&candidate) else {
-            continue;
-        };
-        if metadata.is_file()
-            && metadata.permissions().mode() & 0o111 != 0
-            && !excluded.iter().any(|other| same_file(&metadata, other))
-            && !managed_link(&candidate)
-            && !managed_script(&candidate, metadata.len())
-        {
-            // Canonicalizing here breaks Nix/native executable symlink dispatch.
-            return Ok(candidate);
-        }
-    }
-    bail!("{name} is not installed on PATH")
 }
 
 fn private_environment(name: &OsStr) -> bool {
@@ -870,6 +802,7 @@ pub(crate) fn terminate(code: i32) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -1091,6 +1024,33 @@ mod tests {
         assert_eq!(
             resolve_on_path("claude", OsStr::new(""), root.path(), &[]).unwrap(),
             root.path().join("claude")
+        );
+    }
+
+    #[test]
+    fn an_executable_bit_for_other_users_does_not_make_a_harness_runnable() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["first", "second"] {
+            fs::create_dir(root.path().join(directory)).unwrap();
+            executable(
+                &root.path().join(directory).join("omp"),
+                "#!/bin/sh\nexit 0\n",
+            );
+        }
+        fs::set_permissions(
+            root.path().join("first/omp"),
+            fs::Permissions::from_mode(0o601),
+        )
+        .unwrap();
+        let find = |path| resolve_on_path("omp", OsStr::new(path), root.path(), &[]);
+        assert!(find("first").is_err());
+        assert_eq!(
+            find("first:second").unwrap(),
+            root.path().join("second/omp")
         );
     }
 

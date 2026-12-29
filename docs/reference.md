@@ -460,6 +460,32 @@ Defaults are not persisted or inferred from existing executions. A new daemon
 captures its current configuration; creating or replacing panes does not change
 it. Explicit callers retain arbitrary commands through the existing spawn API.
 
+### Managed harness launches from clients
+
+A client can ask the session's host which managed harnesses it can start. Check
+that `SessionInfo` reports `supports_managed_harnesses: true` first; an older
+host rejects both operations, which is not the same as having no harnesses.
+
+- `managed_harnesses` returns `{"managed_harnesses":["claude","omp"]}`. The
+  host looks up Claude, Codex, Omp, Antigravity, OpenCode and Pi with the rules
+  of `bkpr run`, on the `PATH` it gives new panes, and runs none of them.
+  Programs that only a shell startup file adds to `PATH` aren't listed.
+- `managed_window_create` takes `workspace_id`, the workspace's
+  `expected_revision`, the harness `kind` and the initial `size`. The host runs
+  its own `bkpr run HARNESS` with the spawn defaults above, and returns the same
+  receipt as `window_create`. Clients can't supply a command or environment.
+
+The host checks the harness again at launch and never substitutes another. A
+`managed_launch_rejected` failure proves that no process started. Its `reason` is
+`harness_unavailable` (not found, or not a managed harness), `workspace_changed`
+or `not_started`. Treat any other
+failure after sending the request as unknown and don't replay it. A receipt
+confirms the pane, not that the harness is ready.
+
+Both operations require a user process outside the daemon's process tree, with or
+without a registered client. Processes in panes are refused; managed agents use
+`window.create`.
+
 ### Pane context
 
 Every native pane exec receives `BKPR_SESSION_ID`, `BKPR_SESSION_NAME` and

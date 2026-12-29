@@ -109,13 +109,49 @@ impl HarnessKind {
             _ => None,
         }
     }
+    /// Families admitted by the managed capture protocol, in display order.
+    pub const MANAGED: [Self; 6] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Omp,
+        Self::Agy,
+        Self::Opencode,
+        Self::Pi,
+    ];
     /// Whether this family is admitted by the managed capture protocol.
     pub fn is_managed(self) -> bool {
-        matches!(
-            self,
-            Self::Claude | Self::Codex | Self::Omp | Self::Agy | Self::Opencode | Self::Pi
-        )
+        Self::MANAGED.contains(&self)
     }
+}
+/// Managed harnesses that resolve on a session's owning host.
+///
+/// Decoding skips families this client does not recognize, and fails on a duplicate or
+/// a family without a managed integration.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManagedHarnessCatalog {
+    /// Launchable families in display order; empty when the host has none.
+    #[serde(deserialize_with = "known_harnesses")]
+    pub managed_harnesses: Vec<HarnessKind>,
+}
+fn known_harnesses<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<HarnessKind>, D::Error> {
+    use serde::de::{Error, IntoDeserializer, value};
+    let mut known = Vec::new();
+    for name in Vec::<String>::deserialize(deserializer)? {
+        let name = IntoDeserializer::<value::Error>::into_deserializer(name);
+        let Ok(kind) = HarnessKind::deserialize(name) else {
+            continue;
+        };
+        if !kind.is_managed() || known.contains(&kind) {
+            return Err(D::Error::custom(format_args!(
+                "invalid managed harness entry: {}",
+                kind.as_str()
+            )));
+        }
+        known.push(kind);
+    }
+    Ok(known)
 }
 /// Native integration that authenticated a conversation binding.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
