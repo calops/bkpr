@@ -952,31 +952,6 @@ mod platform {
     const PROC_FLAG_INEXIT: u32 = 4;
 
     #[repr(C)]
-    struct BsdInfo {
-        flags: u32,
-        status: u32,
-        xstatus: u32,
-        pid: u32,
-        parent: u32,
-        uid: u32,
-        gid: u32,
-        ruid: u32,
-        rgid: u32,
-        svuid: u32,
-        svgid: u32,
-        reserved: u32,
-        comm: [u8; 16],
-        name: [u8; 32],
-        nfiles: u32,
-        group: u32,
-        jobc: u32,
-        tty: u32,
-        foreground: u32,
-        nice: i32,
-        start_sec: u64,
-        start_usec: u64,
-    }
-    #[repr(C)]
     struct VnodePath {
         vnode: [u64; 19],
         path: [u8; 1024],
@@ -999,7 +974,10 @@ mod platform {
         fn proc_pidpath(pid: i32, buffer: *mut libc::c_void, bytes: u32) -> i32;
     }
     fn check_error() -> Result<()> {
-        let error = std::io::Error::last_os_error();
+        absent(std::io::Error::last_os_error())
+    }
+    /// Accept an error that means there is no such process, or none that we may see.
+    fn absent(error: std::io::Error) -> Result<()> {
         if matches!(
             error.raw_os_error(),
             Some(libc::ESRCH | libc::ENOENT | libc::EPERM | libc::EACCES)
@@ -1013,35 +991,28 @@ mod platform {
         if pid <= 0 {
             return Ok(None);
         }
-        let mut info: BsdInfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<BsdInfo>();
-        let count =
-            unsafe { proc_pidinfo(pid, 3, 0, (&mut info as *mut BsdInfo).cast(), size as i32) };
-        if count <= 0 {
-            check_error()?;
-            return Ok(None);
-        }
-        if count as usize != size {
-            bail!("incomplete Darwin process identity");
-        }
-        if info.uid != rustix::process::geteuid().as_raw()
-            || info.status == libc::SZOMB
-            || info.flags & PROC_FLAG_INEXIT != 0
+        let info = match bkpr_unix::process_info(pid) {
+            Ok(info) => info,
+            Err(error) => return absent(error).map(|()| None),
+        };
+        if info.pbi_uid != rustix::process::geteuid().as_raw()
+            || info.pbi_status == libc::SZOMB
+            || info.pbi_flags & PROC_FLAG_INEXIT != 0
         {
             return Ok(None);
         }
         Ok(Some(Process {
             pid,
-            parent: info.parent as i32,
-            group: info.group as i32,
-            foreground: info.foreground as i32,
-            tty: if info.tty == u32::MAX {
+            parent: info.pbi_ppid as i32,
+            group: info.pbi_pgid as i32,
+            foreground: info.e_tpgid as i32,
+            tty: if info.e_tdev == u32::MAX {
                 0
             } else {
-                u64::from(info.tty)
+                u64::from(info.e_tdev)
             },
-            stopped: info.status == 4,
-            identity: format!("darwin:{}:{}", info.start_sec, info.start_usec),
+            stopped: info.pbi_status == libc::SSTOP,
+            identity: format!("darwin:{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
         }))
     }
 

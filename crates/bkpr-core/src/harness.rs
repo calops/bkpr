@@ -154,6 +154,7 @@ impl NativeContexts {
     }
 }
 /// Constructed exclusively from Unix socket credentials by the transport.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Peer {
     pub pid: i32,
     pub uid: u32,

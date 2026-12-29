@@ -82,7 +82,9 @@ impl ProcessGroup {
         }
         match kill_process_group(self.leader(), signal) {
             Ok(()) | Err(Errno::SRCH) => Ok(()),
-            // macOS reports this for a group whose only member is a zombie.
+            // macOS reports this for a group whose only member is a zombie. Linux can signal
+            // one, so there it always means a member that this user must not signal.
+            #[cfg(target_os = "macos")]
             Err(Errno::PERM) if self.exited()? => Ok(()),
             Err(error) => Err(error.into()),
         }

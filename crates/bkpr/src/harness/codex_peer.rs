@@ -1,11 +1,8 @@
 //! Narrow provenance port of core transport.rs/harness_process.rs; keep kernel birth checks aligned.
-use bkpr_unix::{PollFd, PollFlags, poll_until};
-use std::os::fd::{AsRawFd, OwnedFd};
+use bkpr_unix::{ExitWitness, PeerCredentials, PollFd, PollFlags, poll_until};
 use std::os::unix::net::UnixStream;
 
-#[cfg(target_os = "linux")]
-use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Process {
@@ -25,13 +22,26 @@ impl Root {
 pub(super) struct Peer {
     process: Process,
     #[cfg(target_os = "linux")]
-    pidfd: OwnedFd,
+    exit: ExitWitness,
     #[cfg(target_os = "macos")]
     version: u32,
 }
 impl Peer {
     pub fn authenticate(stream: &UnixStream) -> Result<Self> {
-        platform_peer(stream)
+        let credentials =
+            PeerCredentials::of(stream).context("Codex relay socket peer credentials")?;
+        #[cfg(target_os = "linux")]
+        let exit = ExitWitness::of_peer(stream)
+            .context("Codex relay birth authentication requires SO_PEERPIDFD")?;
+        let peer = Self {
+            process: process(credentials.pid)?,
+            #[cfg(target_os = "linux")]
+            exit,
+            #[cfg(target_os = "macos")]
+            version: credentials.version,
+        };
+        peer.pinned()?;
+        Ok(peer)
     }
 
     pub fn validate(&self, root: &Root) -> Result<()> {
@@ -78,16 +88,17 @@ impl Peer {
         handoff: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         #[cfg(target_os = "linux")]
-        let exit = &self.pidfd;
+        let exit = &self.exit;
         #[cfg(target_os = "macos")]
-        let exit = darwin_watch_exit(self.process.pid)?;
+        let exit =
+            &ExitWitness::observe(self.process.pid).context("observing Codex relay peer exit")?;
         // Darwin registers a PID; check the audit-token version after installing
         // the watch. The handoff separately checks full ancestry after the ACK.
         self.pinned()?;
         handoff()?;
         let mut descriptors = [
             PollFd::new(relay, PollFlags::IN),
-            PollFd::new(&exit, PollFlags::IN),
+            PollFd::new(exit, PollFlags::IN),
         ];
         // EOF, relay shutdown and unsolicited control traffic all end the lease.
         poll_until(&mut descriptors, None)?;
@@ -97,10 +108,7 @@ impl Peer {
     #[cfg(target_os = "linux")]
     fn pinned(&self) -> Result<()> {
         ensure!(
-            matches!(
-                bkpr_unix::readable(&self.pidfd, std::time::Duration::ZERO),
-                Ok(false)
-            ),
+            self.exit.is_alive(),
             "Codex relay original socket peer exited"
         );
         Ok(())
@@ -108,7 +116,7 @@ impl Peer {
     #[cfg(target_os = "macos")]
     fn pinned(&self) -> Result<()> {
         ensure!(
-            darwin_version(self.process.pid)? == self.version,
+            bkpr_unix::pid_version(self.process.pid)? == self.version,
             "Codex relay original socket peer PID version changed"
         );
         Ok(())
@@ -155,178 +163,23 @@ fn process(pid: i32) -> Result<Process> {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn platform_peer(stream: &UnixStream) -> Result<Peer> {
-    use std::os::fd::FromRawFd;
-    let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    ensure!(
-        unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut credential as *mut libc::ucred).cast(),
-                &mut length,
-            )
-        } == 0
-            && length as usize == std::mem::size_of::<libc::ucred>()
-            && credential.uid == rustix::process::geteuid().as_raw(),
-        "invalid Codex relay socket peer credentials"
-    );
-    let mut fd = -1_i32;
-    let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
-    ensure!(
-        unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                77,
-                (&mut fd as *mut i32).cast(),
-                &mut length,
-            )
-        } == 0,
-        "Codex relay birth authentication requires SO_PEERPIDFD"
-    );
-    ensure!(
-        fd >= 0 && length as usize == std::mem::size_of::<i32>(),
-        "invalid Codex relay peer pidfd"
-    );
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let peer = Peer {
-        process: process(credential.pid)?,
-        pidfd,
-    };
-    peer.pinned()?;
-    Ok(peer)
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct BsdInfo {
-    flags: u32,
-    status: u32,
-    xstatus: u32,
-    pid: u32,
-    parent: u32,
-    uid: u32,
-    gid: u32,
-    ruid: u32,
-    rgid: u32,
-    svuid: u32,
-    svgid: u32,
-    reserved: u32,
-    comm: [u8; 16],
-    name: [u8; 32],
-    nfiles: u32,
-    group: u32,
-    jobc: u32,
-    tty: u32,
-    foreground: u32,
-    nice: i32,
-    start_sec: u64,
-    start_usec: u64,
-}
-#[cfg(target_os = "macos")]
-#[link(name = "proc")]
-unsafe extern "C" {
-    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut libc::c_void, bytes: i32) -> i32;
-}
 #[cfg(target_os = "macos")]
 fn process(pid: i32) -> Result<Process> {
+    const PROC_FLAG_INEXIT: u32 = 4;
     ensure!(pid > 0, "invalid Codex relay process");
-    let mut info: BsdInfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<BsdInfo>();
+    let info = bkpr_unix::process_info(pid).context("Codex relay process identity")?;
     ensure!(
-        unsafe { proc_pidinfo(pid, 3, 0, (&mut info as *mut BsdInfo).cast(), size as i32) }
-            as usize
-            == size,
-        "incomplete Darwin Codex relay process identity"
-    );
-    ensure!(
-        info.uid == rustix::process::geteuid().as_raw()
-            && !matches!(info.status, 4 | 5)
-            && info.flags & 4 == 0,
+        info.pbi_uid == rustix::process::geteuid().as_raw()
+            && !matches!(info.pbi_status, libc::SSTOP | libc::SZOMB)
+            && info.pbi_flags & PROC_FLAG_INEXIT == 0,
         "Darwin Codex relay process is not a live same-user process"
     );
     Ok(Process {
         pid,
-        parent: info.parent as i32,
-        birth: [info.start_sec, info.start_usec],
-        tty: u64::from(info.tty),
+        parent: info.pbi_ppid as i32,
+        birth: [info.pbi_start_tvsec, info.pbi_start_tvusec],
+        tty: u64::from(info.e_tdev),
     })
-}
-#[cfg(target_os = "macos")]
-fn darwin_version(pid: i32) -> Result<u32> {
-    #[repr(C)]
-    struct Unique {
-        uuid: [u8; 16],
-        unique: u64,
-        parent_unique: u64,
-        version: i32,
-        original_parent_version: i32,
-        reserved2: u64,
-        reserved3: u64,
-    }
-    let mut unique: Unique = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<Unique>();
-    ensure!(
-        unsafe { proc_pidinfo(pid, 17, 0, (&mut unique as *mut Unique).cast(), size as i32) }
-            as usize
-            == size,
-        "incomplete Darwin Codex relay peer PID version"
-    );
-    Ok(unique.version as u32)
-}
-#[cfg(target_os = "macos")]
-fn darwin_watch_exit(pid: i32) -> Result<OwnedFd> {
-    use anyhow::Context;
-    use std::os::fd::FromRawFd;
-
-    let fd = unsafe { libc::kqueue() };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error()).context("Codex relay peer kqueue");
-    }
-    let exit = unsafe { OwnedFd::from_raw_fd(fd) };
-    rustix::io::fcntl_setfd(&exit, rustix::io::FdFlags::CLOEXEC)?;
-    let event = libc::kevent {
-        ident: pid as libc::uintptr_t,
-        filter: libc::EVFILT_PROC,
-        flags: libc::EV_ADD | libc::EV_ONESHOT,
-        fflags: libc::NOTE_EXIT,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    if unsafe { libc::kevent(fd, &event, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
-        return Err(std::io::Error::last_os_error()).context("observing Codex relay peer exit");
-    }
-    Ok(exit)
-}
-
-#[cfg(target_os = "macos")]
-fn platform_peer(stream: &UnixStream) -> Result<Peer> {
-    let mut token = [0_u32; 8];
-    let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
-    ensure!(
-        unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                0,
-                6,
-                token.as_mut_ptr().cast(),
-                &mut size,
-            )
-        } == 0
-            && size as usize == std::mem::size_of_val(&token)
-            && token[1] == rustix::process::geteuid().as_raw(),
-        "invalid Darwin Codex relay socket audit token"
-    );
-    let peer = Peer {
-        process: process(token[5] as i32)?,
-        version: token[7],
-    };
-    peer.pinned()?;
-    Ok(peer)
 }
 
 #[cfg(all(test, target_os = "linux"))]

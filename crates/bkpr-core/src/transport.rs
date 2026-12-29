@@ -3,7 +3,7 @@
 //! One framing, admission and response-drain implementation serves both roles.
 
 use crate::registry::{Registry, RegistryBusy, SessionClosing, sessions::NativeAuthorityFailure};
-use bkpr_unix::{PollFd, PollFlags, poll_one};
+use bkpr_unix::{PeerCredentials, PollFd, PollFlags, poll_one};
 mod administration;
 mod bulk_files;
 mod capacity;
@@ -1237,131 +1237,48 @@ fn peer_connected(stream: &UnixStream) -> bool {
     true
 }
 
-#[cfg(target_os = "linux")]
-fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    let mut credential: libc::ucred = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credential as *mut libc::ucred).cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("Unix peer credentials");
-    }
-    anyhow::ensure!(
-        length as usize == std::mem::size_of::<libc::ucred>()
-            && credential.uid == rustix::process::geteuid().as_raw(),
-        "invalid Unix peer credentials"
-    );
-    // SO_PEERPIDFD pins the *socket's original peer*, not a possibly recycled claimed PID.
-    // Older kernels fail closed for capture rather than silently weakening birth provenance.
-    let mut fd = -1_i32;
-    let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            77,
-            (&mut fd as *mut i32).cast(),
-            &mut length,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error())
-            .context("birth-bound Unix peer authentication requires SO_PEERPIDFD");
-    }
-    anyhow::ensure!(
-        fd >= 0 && length as usize == std::mem::size_of::<i32>(),
-        "invalid Unix peer pidfd"
-    );
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let process = crate::harness_process::process(credential.pid)?.context("Unix peer exited")?;
-    anyhow::ensure!(
-        matches!(bkpr_unix::readable(&pidfd, Duration::ZERO), Ok(false)),
-        "Unix socket peer exited or changed birth"
-    );
-    Ok(crate::harness::Peer {
-        pid: credential.pid,
-        uid: credential.uid,
-        birth: process.identity,
-    })
+/// One checked observation of a connection's peer. Its parts belong together: on macOS,
+/// asking the socket again can name another process.
+struct AuthenticatedPeer {
+    peer: crate::harness::Peer,
+    credentials: PeerCredentials,
+    /// Watches the same process that the birth was checked against.
+    #[cfg(target_os = "linux")]
+    exit: bkpr_unix::ExitWitness,
 }
-#[cfg(target_os = "macos")]
-fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
-    // LOCAL_PEERTOKEN includes the kernel PID version. Match PROC_PIDUNIQIDENTIFIERINFO
-    // as well as the microsecond birth read, so a recycled peer PID cannot lend authority.
-    let mut token = [0_u32; 8];
-    let mut size = std::mem::size_of_val(&token) as libc::socklen_t;
-    if unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            0,
-            6,
-            token.as_mut_ptr().cast(),
-            &mut size,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error()).context("Darwin Unix peer audit token");
+impl AuthenticatedPeer {
+    /// Pin the peer to its birth: a recycled ID cannot lend authority. Fails closed where
+    /// the kernel can't tell, rather than weakening the birth's provenance.
+    fn of(stream: &UnixStream) -> Result<Self> {
+        let credentials = PeerCredentials::of(stream).context("Unix peer credentials")?;
+        #[cfg(target_os = "linux")]
+        let exit = bkpr_unix::ExitWitness::of_peer(stream)
+            .context("birth-bound Unix peer authentication requires SO_PEERPIDFD")?;
+        let process =
+            crate::harness_process::process(credentials.pid)?.context("Unix peer exited")?;
+        // Only now is the birth that was just read known to be the peer's.
+        #[cfg(target_os = "linux")]
+        let same = exit.is_alive();
+        #[cfg(target_os = "macos")]
+        let same = bkpr_unix::pid_version(credentials.pid).context("Unix peer process version")?
+            == credentials.version;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let same = false;
+        anyhow::ensure!(same, "Unix socket peer exited or changed birth");
+        Ok(Self {
+            peer: crate::harness::Peer {
+                pid: credentials.pid,
+                uid: credentials.uid,
+                birth: process.identity,
+            },
+            credentials,
+            #[cfg(target_os = "linux")]
+            exit,
+        })
     }
-    anyhow::ensure!(
-        size as usize == std::mem::size_of_val(&token)
-            && token[1] == rustix::process::geteuid().as_raw(),
-        "foreign Darwin Unix peer"
-    );
-    #[repr(C)]
-    // xnu bsd/sys/proc_info_private.h: this API structure is exactly 56 bytes.
-    struct Unique {
-        uuid: [u8; 16],
-        unique: u64,
-        parent_unique: u64,
-        version: i32,
-        original_parent_version: i32,
-        reserved2: u64,
-        reserved3: u64,
-    }
-    #[link(name = "proc")]
-    unsafe extern "C" {
-        fn proc_pidinfo(
-            pid: i32,
-            flavor: i32,
-            arg: u64,
-            buffer: *mut libc::c_void,
-            bytes: i32,
-        ) -> i32;
-    }
-    let process =
-        crate::harness_process::process(token[5] as i32)?.context("Darwin Unix peer exited")?;
-    let mut unique: Unique = unsafe { std::mem::zeroed() };
-    let bytes = std::mem::size_of::<Unique>();
-    let count = unsafe {
-        proc_pidinfo(
-            process.pid,
-            17,
-            0,
-            (&mut unique as *mut Unique).cast(),
-            bytes as i32,
-        )
-    };
-    anyhow::ensure!(
-        count as usize == bytes && unique.version as u32 == token[7],
-        "Darwin Unix peer PID version changed"
-    );
-    Ok(crate::harness::Peer {
-        pid: process.pid,
-        uid: token[1],
-        birth: process.identity,
-    })
 }
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn authenticated_peer(_: &UnixStream) -> Result<crate::harness::Peer> {
-    bail!("birth-bound Unix peer authentication unsupported")
+fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
+    Ok(AuthenticatedPeer::of(stream)?.peer)
 }
 fn wait_for_accept(
     listener: &UnixListener,

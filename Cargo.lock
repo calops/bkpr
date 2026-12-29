@@ -529,6 +529,7 @@ dependencies = [
 name = "bkpr-unix"
 version = "0.26.0"
 dependencies = [
+ "libc",
  "nix 0.31.3",
  "rustix",
  "signal-hook",
