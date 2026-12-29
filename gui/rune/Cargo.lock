@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-file-icons"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "devicons",
 ]
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-protocol"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-widget-client"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "bkpr-protocol",
