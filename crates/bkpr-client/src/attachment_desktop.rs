@@ -224,40 +224,25 @@ async fn wait_for_dispatch(
 #[cfg(target_os = "linux")]
 mod linux_text {
     use anyhow::{Context, Result, ensure};
-    use std::{
-        ffi::{CStr, OsStr, c_char, c_int, c_void},
-        os::unix::ffi::OsStrExt,
-        path::PathBuf,
-        ptr::NonNull,
-    };
-
-    #[link(name = "gio-2.0")]
-    unsafe extern "C" {
-        fn g_app_info_get_default_for_type(content_type: *const c_char, uris: c_int)
-        -> *mut c_void;
-        fn g_desktop_app_info_get_filename(app: *mut c_void) -> *const c_char;
-    }
-
-    #[link(name = "gobject-2.0")]
-    unsafe extern "C" {
-        fn g_object_unref(object: *mut c_void);
-    }
+    use gio::prelude::Cast;
+    use std::path::PathBuf;
 
     pub(super) fn default_editor() -> Result<PathBuf> {
         // Ask GIO for the user's text association, not the file's detected MIME
-        // type or a generic file URI handler. The filename is owned by the app info.
-        let editor = unsafe { g_app_info_get_default_for_type(c"text/plain".as_ptr(), 0) };
-        let editor = NonNull::new(editor).context(
+        // type or a generic file URI handler.
+        let editor = gio::AppInfo::default_for_type("text/plain", false).context(
             "No client desktop handler is registered for plain text; save a copy instead",
         )?;
-        let path = unsafe {
-            let filename = g_desktop_app_info_get_filename(editor.as_ptr());
-            let path = (!filename.is_null())
-                .then(|| PathBuf::from(OsStr::from_bytes(CStr::from_ptr(filename).to_bytes())));
-            g_object_unref(editor.as_ptr());
-            path
-        };
-        let path = path
+        desktop_file(editor)
+    }
+
+    /// Only a desktop entry has a file that `gio launch` accepts. GIO may return
+    /// another kind of handler.
+    pub(super) fn desktop_file(editor: gio::AppInfo) -> Result<PathBuf> {
+        let path = editor
+            .downcast::<gio_unix::DesktopAppInfo>()
+            .ok()
+            .and_then(|editor| editor.filename())
             .context("The default plain-text handler has no desktop file; save a copy instead")?;
         ensure!(
             path.is_absolute(),
@@ -270,6 +255,91 @@ mod linux_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run the ignored fixture with a private desktop database, never the user's.
+    #[cfg(target_os = "linux")]
+    fn editor_lookup(root: &Path, associate: bool) -> std::process::Output {
+        let applications = root.join("share/applications");
+        std::fs::create_dir_all(&applications).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        if associate {
+            for name in ["alpha", "chosen", "zulu"] {
+                std::fs::write(
+                    applications.join(format!("{name}.desktop")),
+                    format!(
+                        "[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/sh %f\nMimeType=text/plain;\n"
+                    ),
+                )
+                .unwrap();
+            }
+            std::fs::write(
+                root.join("config/mimeapps.list"),
+                "[Default Applications]\ntext/plain=chosen.desktop\n",
+            )
+            .unwrap();
+        }
+        Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "attachment_desktop::tests::editor_lookup_fixture",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", root)
+            .env("XDG_DATA_HOME", root.join("share"))
+            .env("XDG_DATA_DIRS", root.join("none"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CONFIG_DIRS", root.join("none"))
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs the private desktop database of editor_lookup"]
+    #[cfg(target_os = "linux")]
+    fn editor_lookup_fixture() {
+        match linux_text::default_editor() {
+            Ok(path) => println!("editor={}", path.display()),
+            Err(error) => println!("error={error}"),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn plain_text_opens_with_the_associated_editor() {
+        let root = tempfile::tempdir().unwrap();
+        let output = editor_lookup(root.path(), true);
+        let expected = root.path().join("share/applications/chosen.desktop");
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.contains(&format!("editor={}\n", expected.display())),
+            "{output}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_editor_without_a_desktop_file_is_refused() {
+        let command =
+            gio::AppInfo::create_from_commandline("/bin/sh", None, gio::AppInfoCreateFlags::NONE)
+                .unwrap();
+        assert_eq!(
+            linux_text::desktop_file(command).unwrap_err().to_string(),
+            "The default plain-text handler has no desktop file; save a copy instead"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn plain_text_without_an_association_suggests_a_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let output = String::from_utf8(editor_lookup(root.path(), false).stdout).unwrap();
+        assert!(
+            output.contains("error=No client desktop handler is registered for plain text; save a copy instead\n"),
+            "{output}"
+        );
+    }
 
     #[tokio::test]
     async fn cancellation_before_spawn_does_not_dispatch() {

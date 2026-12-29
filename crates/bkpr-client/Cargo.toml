@@ -36,6 +36,10 @@ tempfile = "3"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 dirs = "7"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+gio = { version = "0.22", default-features = false }
+gio-unix = { version = "0.22", default-features = false }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSFileManager", "NSPathUtilities", "NSURL"] }
