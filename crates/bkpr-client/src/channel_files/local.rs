@@ -398,7 +398,7 @@ impl Directory {
         {
             return Ok(false);
         }
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         if !entry_stat(&self.file, c"..")?.is_some_and(|parent| {
             parent.st_uid == uid
                 && parent.st_mode & libc::S_IFMT == libc::S_IFDIR
@@ -707,14 +707,14 @@ struct CacheEntry {
 
 fn private_regular_file(metadata: &Metadata) -> bool {
     metadata.is_file()
-        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.uid() == rustix::process::geteuid().as_raw()
         && metadata.nlink() == 1
         && metadata.mode() & 0o7177 == 0
 }
 
 fn private_directory(metadata: &Metadata) -> bool {
     metadata.is_dir()
-        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.uid() == rustix::process::geteuid().as_raw()
         && metadata.mode() & 0o077 == 0
 }
 
@@ -732,7 +732,7 @@ fn open_cache_root(root: &Path) -> Result<Directory> {
         root.is_absolute() && root.file_name().is_some(),
         "attachment cache needs an absolute private directory"
     );
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let mut path = PathBuf::from("/");
     for component in root.components() {
         let name = match component {

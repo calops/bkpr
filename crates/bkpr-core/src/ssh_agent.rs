@@ -147,7 +147,7 @@ impl SocketLease {
             .context("opening forwarding socket lease")?;
         let metadata = file.metadata()?;
         if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.mode() & 0o077 != 0
         {
             bail!("forwarding socket lease must be a private current-user-owned regular file");
@@ -174,7 +174,7 @@ fn remove_stale(path: &Path) -> Result<()> {
     };
     let safe = |metadata: &fs::Metadata| {
         metadata.file_type().is_socket()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.mode() & 0o077 == 0
     };
     if !safe(&metadata) {
@@ -338,7 +338,7 @@ impl Relay {
         let parent_metadata =
             fs::symlink_metadata(parent).context("inspecting forwarding socket parent")?;
         if !parent_metadata.is_dir()
-            || parent_metadata.uid() != unsafe { libc::geteuid() }
+            || parent_metadata.uid() != rustix::process::geteuid().as_raw()
             || parent_metadata.mode() & 0o777 != 0o700
         {
             bail!("forwarding socket parent must be current-user-owned, non-symlink and mode 0700");

@@ -439,7 +439,7 @@ fn send(registry: &Registry, op: Operation) -> Value {
 fn launch_request(registry: &Registry, launch: &Launch, operation: Operation) -> Result<Payload> {
     let peer = Peer {
         pid: launch.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     registry.request_authenticated(Request::new(operation), &peer)
@@ -700,7 +700,7 @@ fn revoking_channel_membership_stops_a_paused_download_from_a_still_bound_agent(
     };
     let peer = Peer {
         pid: launch.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: launch.root.identity.clone(),
     };
     let attachment = registry
@@ -1491,7 +1491,7 @@ fn verified_resume_inherits_channel_history_but_not_live_delivery() {
             }),
             &Peer {
                 pid: recovered.root.pid,
-                uid: unsafe { libc::geteuid() },
+                uid: rustix::process::geteuid().as_raw(),
                 birth: recovered.root.identity.clone(),
             },
         )
@@ -2783,7 +2783,7 @@ fn authenticated_channel_tools_and_native_wakes_keep_recipient_and_membership_fe
     let previous = b.managed.conversation.as_ref().unwrap();
     let peer = Peer {
         pid: b.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: b.root.identity.clone(),
     };
     let error = registry
@@ -3089,7 +3089,7 @@ fn role_wake_replacement_and_subscriber_backpressure_preserve_pending_work() {
             scope.spawn(move || {
                 let peer = Peer {
                     pid: launch.root.pid,
-                    uid: unsafe { libc::geteuid() },
+                    uid: rustix::process::geteuid().as_raw(),
                     birth: launch.root.identity.clone(),
                 };
                 let reply = registry
@@ -4221,7 +4221,7 @@ fn wake_validation_and_settlement_wait_for_request_admission() {
         let worker = thread::spawn(move || {
             let peer = Peer {
                 pid: launch_clone.root.pid,
-                uid: unsafe { libc::geteuid() },
+                uid: rustix::process::geteuid().as_raw(),
                 birth: launch_clone.root.identity.clone(),
             };
             let response = registry_clone.request_authenticated_cancellable(

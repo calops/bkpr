@@ -137,7 +137,7 @@ fn process(pid: i32) -> Result<Process> {
     ensure!(pid > 0, "invalid Codex relay process");
     let directory = std::path::PathBuf::from(format!("/proc/{pid}"));
     ensure!(
-        std::fs::metadata(&directory)?.uid() == unsafe { libc::geteuid() },
+        std::fs::metadata(&directory)?.uid() == rustix::process::geteuid().as_raw(),
         "Codex relay process belongs to another user"
     );
     let stat = std::fs::read_to_string(directory.join("stat"))?;
@@ -187,7 +187,7 @@ fn platform_peer(stream: &UnixStream) -> Result<Peer> {
             )
         } == 0
             && length as usize == std::mem::size_of::<libc::ucred>()
-            && credential.uid == unsafe { libc::geteuid() },
+            && credential.uid == rustix::process::geteuid().as_raw(),
         "invalid Codex relay socket peer credentials"
     );
     let mut fd = -1_i32;
@@ -260,7 +260,7 @@ fn process(pid: i32) -> Result<Process> {
         "incomplete Darwin Codex relay process identity"
     );
     ensure!(
-        info.uid == unsafe { libc::geteuid() }
+        info.uid == rustix::process::geteuid().as_raw()
             && !matches!(info.status, 4 | 5)
             && info.flags & 4 == 0,
         "Darwin Codex relay process is not a live same-user process"
@@ -334,7 +334,7 @@ fn platform_peer(stream: &UnixStream) -> Result<Peer> {
             )
         } == 0
             && size as usize == std::mem::size_of_val(&token)
-            && token[1] == unsafe { libc::geteuid() },
+            && token[1] == rustix::process::geteuid().as_raw(),
         "invalid Darwin Codex relay socket audit token"
     );
     let peer = Peer {

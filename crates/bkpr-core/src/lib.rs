@@ -528,9 +528,7 @@ impl Pane {
     ) -> Result<Self> {
         let spec = spec.0;
         #[cfg(target_os = "linux")]
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
         let (session, workspace) = match context {
             Some(context) => (Some(context.session), context.workspace),
             None => (None, None),

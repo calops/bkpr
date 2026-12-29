@@ -66,7 +66,7 @@ fn peer(pid: i32) -> Peer {
     let process = proc::process(pid).unwrap().expect("owned peer is live");
     Peer {
         pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: process.identity,
     }
 }
@@ -613,7 +613,7 @@ fn peer_birth_and_controlling_pty_reject_stale_foreign_detached_and_nested_peers
         selected(
             &fixture.registry,
             &Peer {
-                uid: unsafe { libc::geteuid() }.wrapping_add(1),
+                uid: rustix::process::geteuid().as_raw().wrapping_add(1),
                 ..peer(background.pid)
             },
             None

@@ -307,9 +307,8 @@ impl Processes {
     fn new() -> Result<Self> {
         // Exclusive, single-thread wait ownership includes descendants that call setsid or double fork.
         File::open("/proc/thread-self/children").context("opening the supervisor's child list")?;
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
-            return Err(io::Error::last_os_error()).context("owning X11 subprocesses");
-        }
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+            .context("owning X11 subprocesses")?;
         unsafe {
             libc::umask(0o077);
             if libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_ERR {

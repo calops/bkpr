@@ -169,7 +169,7 @@ mod tests {
             },
             Peer {
                 pid: process.pid,
-                uid: unsafe { libc::geteuid() },
+                uid: rustix::process::geteuid().as_raw(),
                 birth: process.identity,
             },
         )

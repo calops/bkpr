@@ -86,7 +86,7 @@ fn default_runtime_root(system_tmp: &Path) -> Result<PathBuf> {
     Ok(system_tmp
         .canonicalize()
         .context("resolving system temporary directory")?
-        .join(format!("bkpr-{}", unsafe { libc::geteuid() })))
+        .join(format!("bkpr-{}", rustix::process::geteuid().as_raw())))
 }
 
 impl Roots {
@@ -245,7 +245,8 @@ impl LocalPaths {
 }
 
 fn owned_private(metadata: &std::fs::Metadata) -> bool {
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.permissions().mode() & 0o077 == 0
+    metadata.uid() == rustix::process::geteuid().as_raw()
+        && metadata.permissions().mode() & 0o077 == 0
 }
 
 /// Refuse symlink traversal, including ancestors, before creating or opening any
@@ -268,7 +269,7 @@ fn directory_chain(path: &Path, create: bool) -> Result<bool> {
                 );
                 let mode = metadata.permissions().mode();
                 ensure!(
-                    (metadata.uid() == 0 || metadata.uid() == unsafe { libc::geteuid() })
+                    (metadata.uid() == 0 || metadata.uid() == rustix::process::geteuid().as_raw())
                         && (mode & 0o022 == 0 || (metadata.uid() == 0 && mode & 0o1000 != 0)),
                     "{} has an untrusted owner or writable ancestors",
                     current.display()

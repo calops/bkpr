@@ -232,7 +232,7 @@ impl SocketLocator {
 
 impl SocketStamp {
     fn read(path: &Path) -> Result<Self> {
-        let uid = unsafe { libc::geteuid() };
+        let uid = rustix::process::geteuid().as_raw();
         let parent = fs::symlink_metadata(path.parent().expect("registered path has a parent"))
             .context("read RFB socket parent")?;
         ensure!(

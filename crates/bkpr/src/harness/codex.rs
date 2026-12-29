@@ -468,7 +468,7 @@ fn startup_log(path: &Path, relay_token: &str) -> String {
 }
 
 fn validate_endpoint(socket: &Path) -> Result<()> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let validate_parent = |socket: &Path| -> Result<()> {
         let parent = fs::symlink_metadata(socket.parent().context("locate Codex runtime")?)?;
         if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o077 != 0 {

@@ -266,7 +266,7 @@ fn open_session_directory(root: &Path) -> Result<File> {
         .context("open channel session directory")?;
     let metadata = directory.metadata()?;
     ensure!(
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o077 == 0,
         "channel session directory is not private"
     );
     Ok(directory)
@@ -3423,7 +3423,7 @@ fn private_storage_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
             ensure!(
                 metadata.is_file()
                     && metadata.nlink() == 1
-                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
                     && metadata.mode() & 0o077 == 0,
                 "unsafe channel storage file"
             );

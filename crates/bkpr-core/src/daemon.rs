@@ -37,9 +37,8 @@ impl HostConfig {
     pub fn default_socket() -> Result<PathBuf> {
         let runtime = match std::env::var_os("XDG_RUNTIME_DIR") {
             Some(path) => PathBuf::from(path),
-            None => {
-                std::fs::canonicalize("/tmp")?.join(format!("bkpr-{}", unsafe { libc::geteuid() }))
-            }
+            None => std::fs::canonicalize("/tmp")?
+                .join(format!("bkpr-{}", rustix::process::geteuid().as_raw())),
         };
         ensure!(runtime.is_absolute(), "runtime directory must be absolute");
         Ok(runtime.join("bkpr/d"))

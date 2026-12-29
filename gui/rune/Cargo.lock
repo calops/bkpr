@@ -283,6 +283,7 @@ dependencies = [
  "bkpr-protocol",
  "futures",
  "libc",
+ "rustix",
  "tokio",
  "tokio-util",
 ]

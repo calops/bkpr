@@ -447,14 +447,14 @@ fn check_directory(path: &Path, device: u64, inode: u64) -> Result<()> {
 
 fn private_directory(metadata: &Metadata) -> bool {
     metadata.is_dir()
-        && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.uid() == rustix::process::geteuid().as_raw()
         && metadata.mode() & 0o077 == 0
 }
 
 fn check_artifact(metadata: &Metadata) -> Result<()> {
     ensure!(
         metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.mode() & 0o7777 == 0o400
             && metadata.len() <= MAX_FILE_ATTACHMENT_BYTES,
         "unsafe channel artifact file"
@@ -473,7 +473,7 @@ fn check_pending(metadata: &Metadata) -> Result<()> {
     // A crash in tempfile's no-replace fallback can leave both names for an orphan.
     ensure!(
         metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.len() <= MAX_FILE_ATTACHMENT_BYTES
             && mode & !0o600 == 0
             && (metadata.nlink() == 1 || (metadata.nlink() == 2 && mode == 0o400)),

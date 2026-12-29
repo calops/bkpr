@@ -106,8 +106,9 @@ fn quick_exit_fork_fixture() {
     );
     assert!(libc::WIFSTOPPED(status));
     let child_birth = birth(child).unwrap();
-    let pgrp = unsafe { libc::getpgid(child) };
-    let session = unsafe { libc::getsid(child) };
+    let child_pid = rustix::process::Pid::from_raw(child);
+    let pgrp = rustix::process::getpgid(child_pid).unwrap();
+    let session = rustix::process::getsid(child_pid).unwrap();
     let root = std::process::id();
     std::fs::write(
         home.join("owned-child.tmp"),

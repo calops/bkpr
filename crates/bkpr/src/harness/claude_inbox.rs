@@ -32,7 +32,7 @@ pub(super) fn directory() -> Result<PathBuf> {
     if !path.is_absolute()
         || !metadata.is_dir()
         || metadata.file_type().is_symlink()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.mode() & 0o077 != 0
     {
         bail!("Claude inbox directory is not private and user-owned");
@@ -50,7 +50,7 @@ fn private_file(path: &Path) -> Result<File> {
         .open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.mode() & 0o077 != 0
         || metadata.nlink() != 1
     {

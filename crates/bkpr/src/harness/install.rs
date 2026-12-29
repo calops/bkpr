@@ -296,7 +296,7 @@ fn directory(path: &Path, private: bool) -> Result<()> {
     );
     if private {
         ensure!(
-            metadata.uid() == unsafe { libc::geteuid() }
+            metadata.uid() == rustix::process::geteuid().as_raw()
                 && metadata.permissions().mode() & 0o077 == 0,
             "integration directory must be private and owned: {}",
             path.display()
@@ -345,7 +345,7 @@ fn private_file(path: &Path, create: bool) -> Result<File> {
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.nlink() == 1
             && metadata.permissions().mode() & 0o077 == 0,
         "unsafe integration lease {}",

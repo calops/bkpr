@@ -395,7 +395,7 @@ pub fn bind(socket: &Path) -> Result<BoundSocket> {
     if !std::fs::symlink_metadata(parent)?.is_dir() {
         bail!("socket parent cannot be a symlink");
     }
-    if meta.uid() != unsafe { libc::geteuid() } || meta.permissions().mode() & 0o077 != 0 {
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.permissions().mode() & 0o077 != 0 {
         bail!("socket parent must be owned by current user and mode 0700");
     }
     let lease = std::fs::OpenOptions::new()
@@ -407,7 +407,7 @@ pub fn bind(socket: &Path) -> Result<BoundSocket> {
         .open(socket.with_extension("lock"))?;
     let metadata = lease.metadata()?;
     if !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != rustix::process::geteuid().as_raw()
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
@@ -420,7 +420,8 @@ pub fn bind(socket: &Path) -> Result<BoundSocket> {
             Ok(_) => bail!("socket already has a live listener"),
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let metadata = std::fs::symlink_metadata(socket)?;
-                if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() }
+                if !metadata.file_type().is_socket()
+                    || metadata.uid() != rustix::process::geteuid().as_raw()
                 {
                     bail!("refusing to replace foreign or non-socket path");
                 }
@@ -1270,7 +1271,7 @@ fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
     }
     anyhow::ensure!(
         length as usize == std::mem::size_of::<libc::ucred>()
-            && credential.uid == unsafe { libc::geteuid() },
+            && credential.uid == rustix::process::geteuid().as_raw(),
         "invalid Unix peer credentials"
     );
     // SO_PEERPIDFD pins the *socket's original peer*, not a possibly recycled claimed PID.
@@ -1331,7 +1332,8 @@ fn authenticated_peer(stream: &UnixStream) -> Result<crate::harness::Peer> {
         return Err(std::io::Error::last_os_error()).context("Darwin Unix peer audit token");
     }
     anyhow::ensure!(
-        size as usize == std::mem::size_of_val(&token) && token[1] == unsafe { libc::geteuid() },
+        size as usize == std::mem::size_of_val(&token)
+            && token[1] == rustix::process::geteuid().as_raw(),
         "foreign Darwin Unix peer"
     );
     #[repr(C)]

@@ -927,6 +927,12 @@ fn abandoned_transport_completion_cancels_without_joining_ssh_cleanup() {
 }
 
 #[cfg(target_os = "linux")]
+/// The process group of a live `pid`.
+fn process_group(pid: i32) -> i32 {
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::getpgid(Some(pid)).unwrap().as_raw_pid()
+}
+
 #[test]
 fn cancellation_kills_stopped_proxy_descendant_without_touching_unrelated_child() {
     let directory = tempfile::tempdir().unwrap();
@@ -993,9 +999,9 @@ fn cancellation_kills_stopped_proxy_descendant_without_touching_unrelated_child(
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }).await.unwrap();
-        assert_eq!(unsafe { libc::getpgid(leader) }, leader);
-        assert_eq!(unsafe { libc::getpgid(nested) }, leader);
-        assert_ne!(unsafe { libc::getpgrp() }, leader);
+        assert_eq!(process_group(leader), leader);
+        assert_eq!(process_group(nested), leader);
+        assert_ne!(rustix::process::getpgrp().as_raw_pid(), leader);
         cancellation.cancel();
         timeout(Duration::from_secs(1), task).await.unwrap().unwrap().unwrap_err();
         assert_eq!(unsafe { libc::kill(leader, 0) }, -1, "proxy leader not reaped");

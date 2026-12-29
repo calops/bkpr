@@ -361,7 +361,7 @@ struct PrivateFiles {
 fn private(file: &File, directory: bool) -> Result<()> {
     let metadata = file.metadata()?;
     ensure!(
-        metadata.uid() == unsafe { libc::geteuid() }
+        metadata.uid() == rustix::process::geteuid().as_raw()
             && metadata.permissions().mode() & 0o077 == 0
             && if directory {
                 metadata.is_dir()

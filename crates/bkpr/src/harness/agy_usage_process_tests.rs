@@ -27,6 +27,12 @@ fn fixture(name: &str, root: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// The process group of a live `pid`.
+fn process_group(pid: i32) -> i32 {
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::getpgid(Some(pid)).unwrap().as_raw_pid()
+}
+
 fn fixture_root() -> Result<std::path::PathBuf> {
     std::env::var_os("BKPR_USAGE_FIXTURE_ROOT")
         .map(Into::into)
@@ -93,10 +99,8 @@ impl Drop for OwnedPid {
 #[test]
 #[ignore = "isolated Linux subreaper controller"]
 fn process_group_controller_fixture() -> Result<()> {
-    ensure!(
-        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0,
-        "fixture subreaper"
-    );
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+        .context("fixture subreaper")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -133,8 +137,8 @@ fn process_group_controller_fixture() -> Result<()> {
                     descendant.0 = pid;
                 }
             }
-            assert_eq!(unsafe { libc::getpgid(root_pid) }, root_pid);
-            assert_eq!(unsafe { libc::getpgid(descendant.0) }, root_pid);
+            assert_eq!(process_group(root_pid), root_pid);
+            assert_eq!(process_group(descendant.0), root_pid);
             let mut control = root_control.context("native root ready")?;
             match mode {
                 "cancel" => cancelled.cancel(),

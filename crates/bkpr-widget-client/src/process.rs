@@ -73,8 +73,7 @@ pub fn trusted(path: &Path) -> Result<Program> {
     );
     let file = File::open(path).context("opening a widget program")?;
     let found = file.metadata()?;
-    // SAFETY: has no preconditions.
-    let user = unsafe { libc::geteuid() };
+    let user = rustix::process::geteuid().as_raw();
     ensure!(
         found.is_file() && [0, user].contains(&found.uid()) && found.mode() & 0o222 == 0,
         "a widget program must be a read-only file owned by you or root"

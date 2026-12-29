@@ -938,8 +938,7 @@ mod tests {
 
     #[test]
     fn an_executable_bit_for_other_users_does_not_make_a_harness_runnable() {
-        // SAFETY: geteuid has no preconditions.
-        if unsafe { libc::geteuid() } == 0 {
+        if rustix::process::geteuid().as_raw() == 0 {
             return;
         }
         let root = tempfile::tempdir().unwrap();

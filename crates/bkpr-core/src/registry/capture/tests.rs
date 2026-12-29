@@ -517,7 +517,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
     let launch = registry.inner.captures.lock().unwrap().launches[launch_id].clone();
     let stale = Peer {
         pid: launch.root.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: "stale birth".into(),
     };
     assert!(harness::validate_callback(&stale, &launch).is_err());
@@ -564,7 +564,7 @@ fn authenticated_capture_bootstrap_lifecycle_and_startup_status() {
     let other_process = proc::process(other_pid).unwrap().unwrap();
     let other_peer = Peer {
         pid: other_pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: other_process.identity,
     };
     assert!(

@@ -435,7 +435,7 @@ mod platform {
             return Ok(None);
         }
         let directory = PathBuf::from(format!("/proc/{pid}"));
-        if !fs::metadata(&directory).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
+        if !fs::metadata(&directory).is_ok_and(|m| m.uid() == rustix::process::geteuid().as_raw()) {
             return Ok(None);
         }
         process_stat(
@@ -541,7 +541,7 @@ mod platform {
         let available = if let Some(available) = AVAILABLE.get() {
             *available
         } else {
-            let task = format!("/proc/self/task/{}", unsafe { libc::gettid() });
+            let task = format!("/proc/self/task/{}", rustix::thread::gettid().as_raw_pid());
             let available = match File::open(Path::new(&task).join("children")) {
                 Ok(_) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -691,7 +691,7 @@ mod platform {
         }
         let mut path = PathBuf::from(format!("/proc/{pid}"));
         match fs::metadata(&path) {
-            Ok(metadata) if metadata.uid() != unsafe { libc::geteuid() } => {
+            Ok(metadata) if metadata.uid() != rustix::process::geteuid().as_raw() => {
                 anyhow::ensure!(
                     !require_visible,
                     "cannot enumerate descendants of process {pid} owned by a different user"
@@ -1024,7 +1024,7 @@ mod platform {
         if count as usize != size {
             bail!("incomplete Darwin process identity");
         }
-        if info.uid != unsafe { libc::geteuid() }
+        if info.uid != rustix::process::geteuid().as_raw()
             || info.status == libc::SZOMB
             || info.flags & PROC_FLAG_INEXIT != 0
         {
@@ -1076,7 +1076,7 @@ mod platform {
         let bytes = unsafe {
             proc_listpids(
                 4,
-                libc::geteuid(),
+                rustix::process::geteuid().as_raw(),
                 pids.as_mut_ptr().cast(),
                 capacity as i32,
             )

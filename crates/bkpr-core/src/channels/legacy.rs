@@ -117,7 +117,7 @@ pub(super) fn maintain(
     };
     let metadata = directory.metadata()?;
     ensure!(
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o077 == 0,
         "legacy agents directory is not private"
     );
     let Some(source) = existing(&directory, SOURCE)? else {

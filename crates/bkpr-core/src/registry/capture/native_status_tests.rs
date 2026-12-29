@@ -135,7 +135,7 @@ fn enrollment_and_reports_reject_copied_foreign_and_mismatched_authority() {
     let process = proc::process(std::process::id() as i32).unwrap().unwrap();
     let foreign = Peer {
         pid: process.pid,
-        uid: unsafe { libc::geteuid() },
+        uid: rustix::process::geteuid().as_raw(),
         birth: process.identity,
     };
     assert!(

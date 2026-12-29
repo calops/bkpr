@@ -65,7 +65,7 @@ fn validate_agent_socket(socket: &std::path::Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(socket)
         .context("checking the remote forwarded SSH agent socket")?;
     ensure!(
-        metadata.file_type().is_socket() && metadata.uid() == unsafe { libc::geteuid() },
+        metadata.file_type().is_socket() && metadata.uid() == rustix::process::geteuid().as_raw(),
         "the remote SSH_AUTH_SOCK must be an absolute owned Unix socket, not a symlink"
     );
     Ok(())

@@ -164,7 +164,7 @@ fn kernel_peer(stream: &UnixStream) -> Result<(i32, u32, u32)> {
     }
     anyhow::ensure!(
         length as usize == std::mem::size_of::<libc::ucred>()
-            && credential.uid == unsafe { libc::geteuid() },
+            && credential.uid == rustix::process::geteuid().as_raw(),
         "invalid client Unix peer credentials"
     );
     Ok((credential.pid, credential.uid, 0))
@@ -186,7 +186,8 @@ fn kernel_peer(stream: &UnixStream) -> Result<(i32, u32, u32)> {
         return Err(std::io::Error::last_os_error()).context("client Unix peer audit token");
     }
     anyhow::ensure!(
-        length as usize == std::mem::size_of_val(&token) && token[1] == unsafe { libc::geteuid() },
+        length as usize == std::mem::size_of_val(&token)
+            && token[1] == rustix::process::geteuid().as_raw(),
         "invalid client Unix peer audit token"
     );
     Ok((token[5] as i32, token[1], token[7]))
