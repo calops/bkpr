@@ -12,6 +12,7 @@ pub(crate) mod install;
 mod omp;
 mod opencode;
 mod pi;
+mod signals;
 mod status;
 
 use anyhow::{Context, Result, bail};
@@ -33,10 +34,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicI32, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const HARNESS_HELP: &str = "Usage: bkpr run HARNESS [--] ARGS...\nHarnesses: claude, codex, omp, agy, opencode, cursor, copilot, aider, cline, goose, pi";
@@ -666,29 +664,6 @@ fn socket_from_environment() -> Result<PathBuf> {
     Ok(socket)
 }
 
-struct SignalGuards(Vec<(signal_hook::SigId, i32, libc::sigaction)>);
-impl SignalGuards {
-    fn register(&mut self, signal: i32, action: impl Fn() + Send + Sync + 'static) -> Result<()> {
-        let mut previous = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sigaction(signal, std::ptr::null(), &mut previous) } != 0 {
-            return Err(std::io::Error::last_os_error()).context("read native signal disposition");
-        }
-        let id = unsafe { signal_hook::low_level::register(signal, action) }?;
-        self.0.push((id, signal, previous));
-        Ok(())
-    }
-}
-impl Drop for SignalGuards {
-    fn drop(&mut self) {
-        for (id, signal, previous) in self.0.drain(..).rev() {
-            signal_hook::low_level::unregister(id);
-            unsafe {
-                libc::sigaction(signal, &previous, std::ptr::null_mut());
-            }
-        }
-    }
-}
-
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {
@@ -701,37 +676,9 @@ impl Drop for OwnedChild {
 }
 
 pub(super) fn run_managed(command: &mut Command, capture: &Capture) -> Result<i32> {
-    let pid = Arc::new(AtomicI32::new(0));
-    let pending = Arc::new(AtomicI32::new(0));
-    let mut handlers = SignalGuards(Vec::new());
-    for signal in [libc::SIGINT, libc::SIGQUIT] {
-        // The native child receives foreground-group interrupts. The wrapper
-        // must survive a cancelled model turn to retain its package and grant.
-        handlers.register(signal, || {})?;
-    }
-    for signal in [libc::SIGTERM, libc::SIGHUP] {
-        let pid = Arc::clone(&pid);
-        let pending = Arc::clone(&pending);
-        handlers.register(signal, move || {
-            pending.store(signal, Ordering::SeqCst);
-            let pid = pid.load(Ordering::SeqCst);
-            if pid > 0 {
-                unsafe {
-                    libc::kill(pid, signal);
-                }
-            }
-        })?;
-    }
-    unsafe {
-        command.pre_exec(|| {
-            for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
-                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    // The wrapper must survive a cancelled model turn to retain its package and grant.
+    let signals = signals::Launcher::install()?;
+    signals::restore_in_child(command);
     let mut child = match command.spawn() {
         Ok(child) => OwnedChild(child),
         Err(error) => {
@@ -739,36 +686,7 @@ pub(super) fn run_managed(command: &mut Command, capture: &Capture) -> Result<i3
             return Err(error).context("execute managed native harness");
         }
     };
-    pid.store(child.0.id() as i32, Ordering::SeqCst);
-    let interrupted = pending.load(Ordering::SeqCst);
-    if interrupted != 0 {
-        unsafe {
-            libc::kill(child.0.id() as i32, interrupted);
-        }
-    }
-    // Keep the exited child unreaped until forwarding is disabled. Otherwise a
-    // late signal could target a reused PID between wait() and pid.store(0).
-    loop {
-        let mut information = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.0.id(),
-                &mut information,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if result == 0 {
-            break;
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            pid.store(0, Ordering::SeqCst);
-            return Err(error).context("observe managed native harness exit");
-        }
-    }
-    pid.store(0, Ordering::SeqCst);
-    let status = child.0.wait().context("reap managed native harness")?;
+    let status = signals.wait(&mut child.0)?;
     // Capture cleanup must not change the native program's actual exit status.
     if let Err(error) = capture.end() {
         eprintln!("bkpr: capture cleanup: {error}");
@@ -785,16 +703,7 @@ pub(super) fn exit_code(status: ExitStatus) -> i32 {
 
 pub(crate) fn terminate(code: i32) -> ! {
     if code < 0 {
-        let signal = -code;
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-            let mut mask = std::mem::zeroed();
-            libc::sigemptyset(&mut mask);
-            libc::sigaddset(&mut mask, signal);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut());
-            libc::raise(signal);
-        }
-        std::process::exit(128 + signal);
+        signals::die_from(-code);
     }
     std::process::exit(code);
 }

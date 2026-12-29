@@ -6,7 +6,6 @@ use std::io::IsTerminal;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -261,17 +260,6 @@ fn native_tui_arguments(
     arguments
 }
 
-fn configure_server_process(command: &mut Command) {
-    // The foreground TUI receives terminal interrupts, not our native servers.
-    unsafe {
-        command.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-            Ok(())
-        });
-    }
-}
-
 struct Signals(Vec<signal_hook::SigId>);
 impl Drop for Signals {
     fn drop(&mut self) {
@@ -347,10 +335,7 @@ fn managed(
         .write(true)
         .mode(0o600)
         .open(&log_path)?;
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-        libc::signal(libc::SIGQUIT, libc::SIG_IGN);
-    }
+    super::signals::ignore_interrupts();
     let mut command = Command::new(executable);
     scrub(&mut command);
     command
@@ -365,7 +350,7 @@ fn managed(
     for setting in mcp.iter().flatten() {
         command.args(["-c", setting]);
     }
-    configure_server_process(&mut command);
+    super::signals::restore_interrupts_in_child(&mut command);
     // Every return path kills the app-server's group, including its helpers, and
     // reaps it before the private runtime is removed.
     let mut server =
@@ -409,13 +394,7 @@ fn managed(
     // TODO: Replace identity spoofing with native graphics capability discovery.
     tui.env("TERM_PROGRAM", "kitty");
     // The proxy alone holds capture authority; native children do not need its token.
-    unsafe {
-        tui.pre_exec(|| {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
-            Ok(())
-        });
-    }
+    super::signals::restore_interrupts_in_child(&mut tui);
     let tui = tui
         .args(["--remote", &tui_endpoint])
         .args(arguments)
