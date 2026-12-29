@@ -424,19 +424,7 @@ fn stopping_and_reopening_a_session_cancels_its_retained_partial_maximum_frame()
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     peer.set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let send_bytes = 4096_i32;
-    assert_eq!(
-        unsafe {
-            libc::setsockopt(
-                std::os::fd::AsRawFd::as_raw_fd(&peer),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&send_bytes as *const i32).cast(),
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            )
-        },
-        0
-    );
+    rustix::net::sockopt::set_socket_send_buffer_size(&peer, 4096).unwrap();
     let mut header =
         bkpr_protocol::wire::encode_frame(bkpr_protocol::wire::Kind::Request, &[]).unwrap();
     header[12..16].copy_from_slice(&(bkpr_protocol::wire::MAX_REQUEST as u32).to_le_bytes());

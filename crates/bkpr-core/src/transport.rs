@@ -20,6 +20,10 @@ use bkpr_protocol::{
 };
 use capacity::{FrameBuffers, WorkStages};
 pub(crate) use clients::{ClientOwner, lifetime_connected, send_lifetime_event};
+use rustix::{
+    io::Errno,
+    net::{RecvFlags, SendFlags},
+};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -1105,6 +1109,11 @@ fn write_response(
     result
 }
 
+/// Return instead of waiting, and report a closed peer without `SIGPIPE`. rustix has no name
+/// for the second flag on macOS.
+const RESPONSE_SEND: SendFlags =
+    SendFlags::DONTWAIT.union(SendFlags::from_bits_retain(libc::MSG_NOSIGNAL as _));
+
 struct ResponseWriter<'a> {
     stream: &'a UnixStream,
     deadline: std::time::Instant,
@@ -1126,24 +1135,16 @@ impl Write for ResponseWriter<'_> {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
             // Per-call nonblocking keeps lifetime sockets' shared file flags intact.
-            let written = unsafe {
-                libc::send(
-                    self.stream.as_raw_fd(),
-                    remaining.as_ptr().cast(),
-                    remaining.len(),
-                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                )
+            let error = match rustix::net::send(self.stream, remaining, RESPONSE_SEND) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(written) => {
+                    remaining = &remaining[written..];
+                    self.sent += written;
+                    self.progress = std::time::Instant::now();
+                    continue;
+                }
+                Err(error) => std::io::Error::from(error),
             };
-            if written > 0 {
-                remaining = &remaining[written as usize..];
-                self.sent += written as usize;
-                self.progress = std::time::Instant::now();
-                continue;
-            }
-            if written == 0 {
-                return Err(std::io::ErrorKind::WriteZero.into());
-            }
-            let error = std::io::Error::last_os_error();
             match error.kind() {
                 std::io::ErrorKind::Interrupted => continue,
                 std::io::ErrorKind::WouldBlock => {
@@ -1218,21 +1219,10 @@ fn peer_connected(stream: &UnixStream) -> bool {
         return false;
     }
     if events.contains(PollFlags::IN) {
-        let mut byte = 0_u8;
-        let count = unsafe {
-            libc::recv(
-                stream.as_raw_fd(),
-                (&mut byte as *mut u8).cast(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
+        return match rustix::net::recv(stream, &mut [0_u8], RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+            Ok((count, _)) => count > 0,
+            Err(error) => matches!(error, Errno::AGAIN | Errno::INTR),
         };
-        return count > 0
-            || (count < 0
-                && matches!(
-                    std::io::Error::last_os_error().kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ));
     }
     true
 }

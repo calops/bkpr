@@ -1419,26 +1419,12 @@ async fn write_refusal(
     .await;
 }
 
-fn socket_bounds(socket: &impl std::os::fd::AsRawFd) -> Result<()> {
-    let size: libc::c_int = (2 * CHUNK) as libc::c_int;
-    for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
-        // SAFETY: valid owned socket descriptor, correctly sized integer pointer.
-        let result = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                option,
-                (&size as *const libc::c_int).cast(),
-                std::mem::size_of_val(&size) as libc::socklen_t,
-            )
-        };
-        ensure!(
-            result == 0,
-            "setting remote stream socket buffer: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
+fn socket_bounds(socket: &impl std::os::fd::AsFd) -> Result<()> {
+    use rustix::net::sockopt::{set_socket_recv_buffer_size, set_socket_send_buffer_size};
+    set_socket_send_buffer_size(socket, 2 * CHUNK)
+        .and_then(|()| set_socket_recv_buffer_size(socket, 2 * CHUNK))
+        .map_err(std::io::Error::from)
+        .context("setting remote stream socket buffer")
 }
 
 /// Tokio stdin uses a non-cancellable blocking thread. The helper instead owns
@@ -1446,21 +1432,7 @@ fn socket_bounds(socket: &impl std::os::fd::AsRawFd) -> Result<()> {
 struct Pipe(tokio::io::unix::AsyncFd<std::fs::File>);
 impl Pipe {
     fn new(file: std::fs::File) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: fcntl acts on the valid owned descriptor; no pointers involved.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        ensure!(
-            flags >= 0,
-            "reading helper pipe flags: {}",
-            std::io::Error::last_os_error()
-        );
-        let result =
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-        ensure!(
-            result == 0,
-            "setting helper pipe nonblocking: {}",
-            std::io::Error::last_os_error()
-        );
+        bkpr_unix::set_nonblocking(&file).context("setting helper pipe nonblocking")?;
         // SAFETY: File owns this descriptor. Pipe never exposes, replaces or
         // closes it before AsyncFd deregisters and drops the owned file.
         Ok(Self(unsafe { tokio::io::unix::AsyncFd::register(file)? }))

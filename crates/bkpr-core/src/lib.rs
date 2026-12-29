@@ -1781,10 +1781,10 @@ fn run_pane(
     let fd = master
         .as_raw_fd()
         .context("pane runtime requires a native PTY descriptor")?;
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    // SAFETY: `master` owns the descriptor and stays open for this call.
+    let reader_ready = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    // The duplicate shares its open file with the reader and the writer.
+    bkpr_unix::set_nonblocking(&reader_ready)?;
     let changes = shared.changes.clone();
     let (writer_notify, writer_events) = crossbeam_channel::bounded(1);
     let (writer, writer_thread) = writer::Queue::start(
@@ -1798,12 +1798,6 @@ fn run_pane(
     *shared.writer.lock().unwrap() = Some(writer.clone());
     let mut reader = master.try_clone_reader()?;
     let (output_tx, output) = crossbeam_channel::bounded::<(u64, Vec<u8>)>(64);
-    let reader_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if reader_fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let reader_ready =
-        unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(reader_fd) };
     let reader_stop = ReaderStop(Arc::new(AtomicBool::new(false)));
     let reader_cancel = reader_stop.0.clone();
     let reader_state = shared.clone();

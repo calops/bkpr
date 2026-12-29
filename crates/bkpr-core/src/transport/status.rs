@@ -106,26 +106,11 @@ fn read_exact(
 ) -> Result<()> {
     while !bytes.is_empty() {
         wait_readable(socket, enrollment, shutdown, Some(deadline))?;
-        let read = unsafe {
-            libc::recv(
-                socket.as_raw_fd(),
-                bytes.as_mut_ptr().cast(),
-                bytes.len(),
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if read > 0 {
-            bytes = &mut bytes[read as usize..];
-        } else if read == 0 {
-            bail!("native status socket disconnected");
-        } else {
-            let error = std::io::Error::last_os_error();
-            if !matches!(
-                error.kind(),
-                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
-            ) {
-                return Err(error.into());
-            }
+        match rustix::net::recv(socket, &mut *bytes, RecvFlags::DONTWAIT) {
+            Ok((0, _)) => bail!("native status socket disconnected"),
+            Ok((read, _)) => bytes = &mut bytes[read..],
+            Err(Errno::INTR | Errno::AGAIN) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
         }
     }
     Ok(())

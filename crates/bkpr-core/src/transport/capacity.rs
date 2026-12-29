@@ -346,19 +346,7 @@ mod tests {
         let work = Arc::new(WorkStages::new(1));
         let buffers = Arc::new(FrameBuffers::new(1024, 2 * 1024 * 1024));
         let (mut writer, mut reader) = UnixStream::pair().unwrap();
-        let send_bytes = 4096_i32;
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    writer.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    (&send_bytes as *const i32).cast(),
-                    std::mem::size_of::<i32>() as libc::socklen_t,
-                )
-            },
-            0
-        );
+        rustix::net::sockopt::set_socket_send_buffer_size(&writer, 4096).unwrap();
         reader
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();

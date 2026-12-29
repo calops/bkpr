@@ -20,7 +20,7 @@ termwiz = { version = "=0.23.3", default-features = false }
 xkeysym = { version = "=0.2.1", default-features = false }
 bkpr-unix = { path = "../bkpr-unix" }
 libc = "0.2"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 signal-hook = "0.3"
 unicode-width = "0.2"
 nucleo-matcher = "0.3"

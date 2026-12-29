@@ -1,7 +1,6 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +9,12 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::bulk::MAX_BYTES as MAX_LENGTH;
 use bkpr_protocol::channels::MANAGED_ARTIFACT_MARKER;
+use rustix::{
+    fs::{
+        AtFlags, FileType, Mode, OFlags, Stat, linkat, mkdirat, openat, renameat, statat, unlinkat,
+    },
+    io::Errno,
+};
 use sha2::{Digest, Sha256};
 
 use super::TransferCancellation;
@@ -22,7 +27,13 @@ const OPEN_PROTECTION: Duration = Duration::from_secs(5 * 60);
 const CACHE_INCOMING: &CStr = c".incoming";
 const CACHE_PROTECTION: &CStr = c".open-protection";
 const PAYLOAD: &CStr = c"payload";
-const DIRECTORY_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW);
+/// Open a private file without following a link or waiting for a FIFO.
+const PRIVATE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK);
 const SHA256_HEX_LEN: usize = 64;
 const CACHE_NAME_BYTES: usize = 255;
 
@@ -352,7 +363,7 @@ fn identity(metadata: &Metadata) -> (u64, u64) {
 fn open_directory(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(DIRECTORY_FLAGS)
+        .custom_flags(DIRECTORY_FLAGS.bits() as _)
         .open(path)
 }
 
@@ -401,7 +412,7 @@ impl Directory {
         let uid = rustix::process::geteuid().as_raw();
         if !entry_stat(&self.file, c"..")?.is_some_and(|parent| {
             parent.st_uid == uid
-                && parent.st_mode & libc::S_IFMT == libc::S_IFDIR
+                && FileType::from_raw_mode(parent.st_mode) == FileType::Directory
                 && parent.st_mode & 0o077 == 0
         }) {
             return Ok(false);
@@ -409,7 +420,7 @@ impl Directory {
         Ok(
             entry_stat(&self.file, c"../channels.sqlite3")?.is_some_and(|database| {
                 database.st_uid == uid
-                    && database.st_mode & libc::S_IFMT == libc::S_IFREG
+                    && FileType::from_raw_mode(database.st_mode) == FileType::RegularFile
                     && database.st_mode & 0o077 == 0
                     && database.st_nlink == 1
             }),
@@ -470,12 +481,7 @@ fn store(
     check_cancel(cancel)?;
     file.sync_all().context("sync verified attachment")?;
     directory.verify()?;
-    let staged = open_at(
-        &stage.file,
-        PAYLOAD,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        0,
-    )?;
+    let staged = open_at(&stage.file, PAYLOAD, PRIVATE_FLAGS)?;
     let stamp = SourceStamp::from_metadata(&metadata)?;
     ensure!(
         SourceStamp::from_metadata(&staged.metadata()?)? == stamp,
@@ -520,7 +526,7 @@ impl<'a> Stage<'a> {
     }
 
     fn open(parent: &'a File, name: &'a CStr) -> Result<Self> {
-        let file = open_at(parent, name, DIRECTORY_FLAGS, 0)?;
+        let file = open_at(parent, name, DIRECTORY_FLAGS)?;
         ensure!(
             private_directory(&file.metadata()?),
             "unsafe attachment staging directory"
@@ -537,29 +543,21 @@ impl<'a> Stage<'a> {
         let file = open_at(
             &self.file,
             PAYLOAD,
-            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW,
-            0o600,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW,
         )
         .context("create private attachment temporary file")?;
         Ok(self.payload.insert(file))
     }
 
     fn publish(&mut self, destination: &CStr, overwrite: bool) -> io::Result<()> {
-        let from = self.file.as_raw_fd();
-        let to = self.parent.as_raw_fd();
+        let (from, to) = (&self.file, self.parent);
         if overwrite {
-            if unsafe { libc::renameat(from, PAYLOAD.as_ptr(), to, destination.as_ptr()) } == -1 {
-                return Err(io::Error::last_os_error());
-            }
+            renameat(from, PAYLOAD, to, destination)?;
         } else {
             match rename_noreplace(from, to, destination) {
                 Ok(()) => {}
                 Err(error) if unsupported_rename(&error) => {
-                    if unsafe { libc::linkat(from, PAYLOAD.as_ptr(), to, destination.as_ptr(), 0) }
-                        == -1
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
+                    linkat(from, PAYLOAD, to, destination, AtFlags::empty())?;
                     return Ok(()); // Drop removes the staging link.
                 }
                 Err(error) => return Err(error),
@@ -573,24 +571,19 @@ impl<'a> Stage<'a> {
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
         if let Some(owned) = &self.payload
-            && let Ok(entry) = open_at(
-                &self.file,
-                PAYLOAD,
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-                0,
-            )
+            && let Ok(entry) = open_at(&self.file, PAYLOAD, PRIVATE_FLAGS)
             && let Ok(entry) = entry.metadata()
             && let Ok(owned) = owned.metadata()
             && identity(&entry) == identity(&owned)
         {
-            let _ = unlink_at(&self.file, PAYLOAD, 0);
+            let _ = unlink_at(&self.file, PAYLOAD, AtFlags::empty());
         }
-        if let Ok(entry) = open_at(self.parent, self.name, DIRECTORY_FLAGS, 0)
+        if let Ok(entry) = open_at(self.parent, self.name, DIRECTORY_FLAGS)
             && let Ok(entry) = entry.metadata()
             && let Ok(staged) = self.file.metadata()
             && identity(&entry) == identity(&staged)
         {
-            let _ = unlink_at(self.parent, self.name, libc::AT_REMOVEDIR);
+            let _ = unlink_at(self.parent, self.name, AtFlags::REMOVEDIR);
         }
     }
 }
@@ -604,93 +597,42 @@ fn unsupported_rename(error: &io::Error) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn rename_noreplace(from: libc::c_int, to: libc::c_int, destination: &CStr) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            from,
-            PAYLOAD.as_ptr(),
-            to,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let result = unsafe {
-        libc::renameatx_np(
-            from,
-            PAYLOAD.as_ptr(),
-            to,
-            destination.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    if result == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+fn rename_noreplace(from: &File, to: &File, destination: &CStr) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    Ok(renameat_with(
+        from,
+        PAYLOAD,
+        to,
+        destination,
+        RenameFlags::NOREPLACE,
+    )?)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn rename_noreplace(_: libc::c_int, _: libc::c_int, _: &CStr) -> io::Result<()> {
-    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+fn rename_noreplace(_: &File, _: &File, _: &CStr) -> io::Result<()> {
+    Err(Errno::NOSYS.into())
 }
 
-fn entry_stat(dir: &File, name: &CStr) -> io::Result<Option<libc::stat>> {
-    let mut entry = std::mem::MaybeUninit::uninit();
-    if unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            entry.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-    {
-        // SAFETY: successful fstatat initialized the result.
-        return Ok(Some(unsafe { entry.assume_init() }));
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::NotFound {
-        Ok(None)
-    } else {
-        Err(error)
+/// Inspect an entry without following a link.
+fn entry_stat(dir: &File, name: &CStr) -> io::Result<Option<Stat>> {
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
-fn open_at(dir: &File, name: &CStr, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
-    // The variadic openat mode argument is passed as a promoted C integer.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_CLOEXEC,
-            libc::c_uint::from(mode),
-        )
-    };
-    if fd == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(unsafe { File::from_raw_fd(fd) })
-    }
+fn open_at(dir: &File, name: &CStr, flags: OFlags) -> io::Result<File> {
+    let mode = Mode::from_raw_mode(0o600);
+    Ok(openat(dir, name, flags | OFlags::CLOEXEC, mode)?.into())
 }
 
 fn mkdir_at(dir: &File, name: &CStr) -> io::Result<()> {
-    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    Ok(mkdirat(dir, name, Mode::from_raw_mode(0o700))?)
 }
 
-fn unlink_at(dir: &File, name: &CStr, flags: libc::c_int) -> io::Result<()> {
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+fn unlink_at(dir: &File, name: &CStr, flags: AtFlags) -> io::Result<()> {
+    Ok(unlinkat(dir, name, flags)?)
 }
 
 #[derive(Clone, Copy)]
@@ -779,7 +721,7 @@ fn open_cache_protection(directory: &Directory) -> Result<Directory> {
         path: directory
             .path
             .join(OsStr::from_bytes(CACHE_PROTECTION.to_bytes())),
-        file: open_at(&directory.file, CACHE_PROTECTION, DIRECTORY_FLAGS, 0)
+        file: open_at(&directory.file, CACHE_PROTECTION, DIRECTORY_FLAGS)
             .context("open attachment cache protection")?,
     };
     ensure!(
@@ -868,7 +810,7 @@ fn cache_entries(
         }
     }
     for name in orphaned {
-        unlink_at(&protection.file, &name, 0)
+        unlink_at(&protection.file, &name, AtFlags::empty())
             .context("remove orphaned attachment cache protection")?;
     }
     Ok(entries)
@@ -876,13 +818,8 @@ fn cache_entries(
 
 fn protect_open(protection: &Directory, name: &CStr) -> Result<()> {
     protection.verify()?;
-    let marker = open_at(
-        &protection.file,
-        name,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CREAT,
-        0o600,
-    )
-    .context("open attachment cache protection marker")?;
+    let marker = open_at(&protection.file, name, PRIVATE_FLAGS | OFlags::CREATE)
+        .context("open attachment cache protection marker")?;
     check_protection_marker(&marker.metadata()?)?;
     // Touch only the marker: mtime and ctime on the payload are part of every held SourceStamp.
     marker
@@ -896,12 +833,12 @@ fn remove_cache_entry(
     name: &CStr,
 ) -> io::Result<()> {
     // Remove the marker first so a crash cannot leave protection attached to a future payload.
-    match unlink_at(&protection.file, name, 0) {
+    match unlink_at(&protection.file, name, AtFlags::empty()) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    unlink_at(&directory.file, name, 0)
+    unlink_at(&directory.file, name, AtFlags::empty())
 }
 
 fn make_room(
@@ -1075,12 +1012,7 @@ fn remove_abandoned_stage(directory: &Directory) -> Result<()> {
         Err(error) => return Err(error),
     };
     // There can be two links if the last process exited just after publishing.
-    match open_at(
-        &stage.file,
-        PAYLOAD,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-        0,
-    ) {
+    match open_at(&stage.file, PAYLOAD, PRIVATE_FLAGS) {
         Ok(file) => {
             ensure!(
                 file.metadata()?.is_file(),
@@ -1162,9 +1094,10 @@ mod tests {
         symlink(&path, &link).unwrap();
         assert!(SourceStamp::select(&link).is_err());
         assert!(Source::open(&root).is_err());
-        let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(Source::open(&root.join("fifo")).is_err());
+        let fifo = root.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        assert!(Source::open(&fifo).is_err());
         file.set_len(MAX_LENGTH + 1).unwrap();
         assert!(Source::open(&path).is_err());
     }

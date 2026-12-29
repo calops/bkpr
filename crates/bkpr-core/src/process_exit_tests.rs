@@ -1,5 +1,6 @@
 use super::*;
 use rustix::process::{Pid, WaitOptions, waitpid};
+use std::{io::Read, os::fd::AsRawFd};
 
 fn birth(pid: i32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -60,11 +61,8 @@ fn quick_exit_fork_fixture() {
         );
         thread::sleep(Duration::from_millis(2));
     }
-    let mut pipe = [-1; 2];
-    assert_eq!(
-        unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
-        0
-    );
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let pipe = [reader.as_raw_fd(), writer.as_raw_fd()];
     let child = unsafe { libc::fork() };
     assert!(child >= 0);
     if child == 0 {
@@ -86,17 +84,9 @@ fn quick_exit_fork_fixture() {
             }
         }
     }
-    unsafe {
-        libc::close(pipe[1]);
-    }
-    let mut ready = 0u8;
-    assert_eq!(
-        unsafe { libc::read(pipe[0], (&mut ready as *mut u8).cast(), 1) },
-        1
-    );
-    unsafe {
-        libc::close(pipe[0]);
-    }
+    drop(writer);
+    reader.read_exact(&mut [0]).unwrap();
+    drop(reader);
     let child_pid = Pid::from_raw(child);
     let (stopped, status) = waitpid(child_pid, WaitOptions::UNTRACED).unwrap().unwrap();
     assert_eq!(Some(stopped), child_pid);
@@ -246,16 +236,10 @@ fn orphan_burst_fixture() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(2));
     }
-    let mut gate = [-1; 2];
-    let mut report = [-1; 2];
-    assert_eq!(
-        unsafe { libc::pipe2(gate.as_mut_ptr(), libc::O_CLOEXEC) },
-        0
-    );
-    assert_eq!(
-        unsafe { libc::pipe2(report.as_mut_ptr(), libc::O_CLOEXEC) },
-        0
-    );
+    let (gate_reader, gate_writer) = std::io::pipe().unwrap();
+    let (mut report_reader, report_writer) = std::io::pipe().unwrap();
+    let gate = [gate_reader.as_raw_fd(), gate_writer.as_raw_fd()];
+    let report = [report_reader.as_raw_fd(), report_writer.as_raw_fd()];
     let mut children = Vec::new();
     for _ in 0..96 {
         let middle = unsafe { libc::fork() };
@@ -285,17 +269,9 @@ fn orphan_burst_fixture() {
                 libc::_exit(0);
             }
         }
-        let mut orphan = 0i32;
-        assert_eq!(
-            unsafe {
-                libc::read(
-                    report[0],
-                    (&mut orphan as *mut i32).cast(),
-                    std::mem::size_of::<i32>(),
-                )
-            },
-            std::mem::size_of::<i32>() as isize
-        );
+        let mut orphan = [0; size_of::<i32>()];
+        report_reader.read_exact(&mut orphan).unwrap();
+        let orphan = i32::from_ne_bytes(orphan);
         let (_, status) = waitpid(Pid::from_raw(middle), WaitOptions::empty())
             .unwrap()
             .unwrap();
@@ -310,14 +286,10 @@ fn orphan_burst_fixture() {
             .collect::<String>(),
     )
     .unwrap();
-    unsafe {
-        libc::close(gate[0]);
-        libc::close(gate[1]);
-        libc::close(report[0]);
-        libc::close(report[1]);
-        loop {
-            libc::pause();
-        }
+    // Closing the gate lets the orphans exit.
+    drop((gate_reader, gate_writer, report_reader, report_writer));
+    loop {
+        thread::park();
     }
 }
 

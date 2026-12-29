@@ -87,34 +87,14 @@ fn check_external_ancestry(
 pub(crate) fn send_lifetime_event(stream: &UnixStream, bytes: &[u8]) -> bool {
     // Never wait for a displaced frontend's reader, including a stopped process.
     #[cfg(target_os = "macos")]
-    {
-        let enabled = 1_i32;
-        if unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&enabled as *const i32).cast(),
-                std::mem::size_of::<i32>() as libc::socklen_t,
-            )
-        } != 0
-        {
-            return false;
-        }
+    if rustix::net::sockopt::set_socket_nosigpipe(stream, true).is_err() {
+        return false;
     }
     #[cfg(target_os = "linux")]
-    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    let flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
-    let flags = libc::MSG_DONTWAIT;
-    let sent = unsafe {
-        libc::send(
-            stream.as_raw_fd(),
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            flags,
-        )
-    };
-    sent == bytes.len() as isize
+    let flags = SendFlags::DONTWAIT;
+    rustix::net::send(stream, bytes, flags) == Ok(bytes.len())
 }
 
 pub(crate) fn lifetime_connected(stream: &UnixStream) -> bool {

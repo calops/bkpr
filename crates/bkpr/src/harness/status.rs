@@ -165,22 +165,14 @@ impl BufRead for CancellableInput {
             if descriptors[0].revents().is_empty() {
                 continue;
             }
-            let count = unsafe {
-                libc::read(
-                    libc::STDIN_FILENO,
-                    self.bytes.as_mut_ptr().cast(),
-                    self.bytes.len(),
-                )
+            // Not through std's own buffer, which `poll` can't see.
+            let count = match rustix::io::read(&stdin, &mut self.bytes[..]) {
+                Ok(count) => count,
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
             };
-            if count < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
-            }
             self.start = 0;
-            self.end = count as usize;
+            self.end = count;
             return Ok(&self.bytes[..self.end]);
         }
     }

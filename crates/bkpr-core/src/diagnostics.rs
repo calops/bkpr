@@ -5,15 +5,16 @@
 //! events, and successful writes do not promise filesystem durability.
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
+use rustix::{
+    fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, unlinkat},
+    io::Errno,
+};
 use serde::Serialize;
 use std::{
     ffi::CStr,
     fs::{File, OpenOptions},
     io::Write,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
         Arc, OnceLock, RwLock,
@@ -372,20 +373,9 @@ fn private(file: &File, directory: bool) -> Result<()> {
     );
     Ok(())
 }
-fn open_at(directory: &File, name: &CStr, flags: i32) -> std::io::Result<File> {
-    let descriptor = unsafe {
-        libc::openat(
-            directory.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-            0o600,
-        )
-    };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: openat returned a fresh owned descriptor.
-    Ok(unsafe { File::from_raw_fd(descriptor) })
+fn open_at(directory: &File, name: &CStr, flags: OFlags) -> std::io::Result<File> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    Ok(openat(directory, name, flags, Mode::from_raw_mode(0o600))?.into())
 }
 impl PrivateFiles {
     fn open(root: &Path, limit: u64) -> Result<Self> {
@@ -394,14 +384,11 @@ impl PrivateFiles {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(root)?;
         private(&root, true)?;
-        let created = unsafe { libc::mkdirat(root.as_raw_fd(), c"diagnostics".as_ptr(), 0o700) };
-        if created != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error.into());
-            }
+        match mkdirat(&root, c"diagnostics", Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(error) => return Err(std::io::Error::from(error).into()),
         }
-        let directory = open_at(&root, c"diagnostics", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let directory = open_at(&root, c"diagnostics", OFlags::RDONLY | OFlags::DIRECTORY)?;
         private(&directory, true)?;
         // Check every managed file before modifying any. Do not follow a symlink
         // into user configuration, nor write through a hard link to another file.
@@ -418,7 +405,7 @@ impl PrivateFiles {
         let current = open_at(
             &directory,
             FILES[0],
-            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
+            OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE,
         )?;
         private(&current, false)?;
         let bytes = current.metadata()?.len();
@@ -430,7 +417,7 @@ impl PrivateFiles {
         })
     }
     fn existing(directory: &File, name: &CStr) -> Result<Option<File>> {
-        match open_at(directory, name, libc::O_RDONLY) {
+        match open_at(directory, name, OFlags::RDONLY) {
             Ok(file) => {
                 private(&file, false)?;
                 Ok(Some(file))
@@ -440,10 +427,8 @@ impl PrivateFiles {
         }
     }
     fn remove(directory: &File, name: &CStr) -> Result<()> {
-        if Self::existing(directory, name)?.is_some()
-            && unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
+        if Self::existing(directory, name)?.is_some() {
+            unlinkat(directory, name, AtFlags::empty()).map_err(std::io::Error::from)?;
         }
         Ok(())
     }
@@ -454,23 +439,16 @@ impl PrivateFiles {
         }
         Self::remove(&self.directory, FILES[FILES.len() - 1])?;
         for index in (0..FILES.len() - 1).rev() {
-            if Self::existing(&self.directory, FILES[index])?.is_some()
-                && unsafe {
-                    libc::renameat(
-                        self.directory.as_raw_fd(),
-                        FILES[index].as_ptr(),
-                        self.directory.as_raw_fd(),
-                        FILES[index + 1].as_ptr(),
-                    )
-                } != 0
-            {
-                return Err(std::io::Error::last_os_error().into());
+            if Self::existing(&self.directory, FILES[index])?.is_some() {
+                let (from, to) = (FILES[index], FILES[index + 1]);
+                renameat(&self.directory, from, &self.directory, to)
+                    .map_err(std::io::Error::from)?;
             }
         }
         self.current = open_at(
             &self.directory,
             FILES[0],
-            libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT | libc::O_EXCL,
+            OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::EXCL,
         )?;
         private(&self.current, false)?;
         self.bytes = 0;

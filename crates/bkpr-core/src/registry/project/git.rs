@@ -9,7 +9,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     io::{Read, Write},
-    os::{fd::AsRawFd, unix::ffi::OsStringExt},
+    os::{fd::AsFd, unix::ffi::OsStringExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -784,14 +784,8 @@ pub(crate) fn command(cwd: &Path) -> Command {
         .arg(cwd);
     command
 }
-fn nonblocking(fd: i32) -> Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    ensure!(
-        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
-        "setting Git pipe nonblocking: {}",
-        std::io::Error::last_os_error()
-    );
-    Ok(())
+fn nonblocking(pipe: impl AsFd) -> Result<()> {
+    bkpr_unix::set_nonblocking(pipe).context("setting Git pipe nonblocking")
 }
 pub(crate) fn run(command: &mut Command, deadline: Instant, cancel: &AtomicBool) -> Result<Output> {
     run_input(command, None, deadline, cancel)
@@ -831,10 +825,10 @@ fn run_input(
         let mut stdin = group.take_stdin();
         let mut remaining = input.unwrap_or_default();
         if let Some(stdin) = &stdin {
-            nonblocking(stdin.as_raw_fd())?;
+            nonblocking(stdin)?;
         }
-        nonblocking(stdout.as_raw_fd())?;
-        nonblocking(stderr.as_raw_fd())?;
+        nonblocking(&stdout)?;
+        nonblocking(&stderr)?;
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut eof = [false; 2];

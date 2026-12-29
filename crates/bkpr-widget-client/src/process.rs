@@ -4,7 +4,7 @@ use crate::area::{Area, Surface};
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_unix::{PollFd, PollFlags, PollSet, poll};
 use std::{
-    ffi::{CString, OsStr},
+    ffi::OsStr,
     fs::File,
     io::{BufReader, ErrorKind, Read, Write},
     os::{
@@ -80,11 +80,9 @@ pub fn trusted(path: &Path) -> Result<Program> {
         "a widget program must be a read-only file owned by you or root"
     );
     let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let checked = CString::new(path.as_str())?;
-    // SAFETY: a terminated string that outlives the call. Unlike the mode, this also covers
-    // a file system that lets nothing run.
+    // Unlike the mode, this also covers a file system that lets nothing run.
     ensure!(
-        unsafe { libc::access(checked.as_ptr(), libc::X_OK) } == 0,
+        rustix::fs::access(&path, rustix::fs::Access::EXEC_OK).is_ok(),
         "a widget program can't be run"
     );
     Ok(Program(Start::Command {
@@ -147,16 +145,12 @@ impl<'a> Host<'a> {
             startup_cancel: None,
             _permit: permit,
         };
-        for fd in [host.input.as_raw_fd(), host.output.get_ref().as_raw_fd()] {
-            // SAFETY: `host` owns both descriptors, and only this side's flags change.
-            let set = unsafe {
-                // Only saves switches between the processes, so it may be refused.
-                #[cfg(target_os = "linux")]
-                libc::fcntl(fd, libc::F_SETPIPE_SZ, PIPE_BYTES as libc::c_int);
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-            };
-            ensure!(set, "preparing the widget host's pipes");
+        for pipe in [&host.input, host.output.get_ref()] {
+            // Only saves switches between the processes, so it may be refused.
+            #[cfg(target_os = "linux")]
+            let _ = rustix::pipe::fcntl_setpipe_size(pipe, PIPE_BYTES);
+            // Only this side's flags change: each end of a pipe has its own.
+            bkpr_unix::set_nonblocking(pipe).context("preparing the widget host's pipes")?;
         }
         Ok(host)
     }
