@@ -1,14 +1,16 @@
 diff --git a/crates/libghostty-vt/src/kitty/graphics.rs b/crates/libghostty-vt/src/kitty/graphics.rs
-index 4ed7920..570314f 100644
+index 4ed7920..f873de4 100644
 --- a/crates/libghostty-vt/src/kitty/graphics.rs
 +++ b/crates/libghostty-vt/src/kitty/graphics.rs
-@@ -852,6 +852,15 @@ impl Terminal<'_, '_> {
+@@ -852,6 +852,17 @@ impl Terminal<'_, '_> {
          self.set(ffi::TerminalOption::KITTY_IMAGE_MEDIUM_SHARED_MEM, &allowed)?;
          Ok(self)
      }
 +    /// Keep each completed image's transmitted PNG or zlib payload, readable
 +    /// through [`Image::source`], so it can be forwarded without re-encoding.
-+    /// Retained bytes count against the Kitty image storage limit.
++    /// Retained bytes aren't charged to the Kitty image storage limit. A payload
++    /// larger than the image's pixels isn't kept, so this at most doubles the
++    /// memory of an image.
 +    ///
 +    /// Has no effect when Kitty graphics are disabled at build time.
 +    pub fn set_kitty_image_retain_source(&mut self, retain: bool) -> Result<&mut Self> {
@@ -18,7 +20,7 @@ index 4ed7920..570314f 100644
  
      /// Set the maximum bytes the APC handler will buffer for Kitty graphics
      /// protocol data.
-@@ -993,7 +1002,17 @@ impl<'t> Image<'t> {
+@@ -993,7 +1004,17 @@ impl<'t> Image<'t> {
      /// [generation](Image::generation) changes whenever the current frame
      /// changes, so generation-keyed caches remain coherent.
      pub fn data(&self) -> Result<Option<&'t [u8]>> {
@@ -37,7 +39,7 @@ index 4ed7920..570314f 100644
          if ptr.is_null() {
              return Ok(None);
          }
-@@ -1003,6 +1022,55 @@ impl<'t> Image<'t> {
+@@ -1003,6 +1024,55 @@ impl<'t> Image<'t> {
          // SAFETY: We trust libghostty to return valid results
          Ok(Some(unsafe { std::slice::from_raw_parts(ptr, len) }))
      }
@@ -93,7 +95,7 @@ index 4ed7920..570314f 100644
  }
  
  impl<'alloc> PlacementIterator<'alloc> {
-@@ -1566,17 +1634,38 @@ pub trait DecodePng: Send + 'static {
+@@ -1566,17 +1636,38 @@ pub trait DecodePng: Send + 'static {
  /// # }
  /// ```
  #[cfg(all(feature = "kitty-graphics", feature = "png"))]
@@ -135,7 +137,7 @@ index 4ed7920..570314f 100644
      }
  }
  #[cfg(all(feature = "kitty-graphics", feature = "png"))]
-@@ -1601,6 +1690,9 @@ impl DecodePng for RustPngDecoder {
+@@ -1601,6 +1692,9 @@ impl DecodePng for RustPngDecoder {
          let (width, height) = reader.info().size();
          let pixels = (width as usize).checked_mul(height as usize)?;
          let rgba_len = pixels.checked_mul(4)?;
@@ -145,7 +147,7 @@ index 4ed7920..570314f 100644
  
          // Allocate the output with the provided allocator *before* decoding
          // anything. libghostty caps what the decoder may allocate, and the
-@@ -1804,7 +1896,7 @@ mod png_decoder_tests {
+@@ -1804,7 +1898,7 @@ mod png_decoder_tests {
      }
  
      fn decode(encoded: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -154,7 +156,7 @@ index 4ed7920..570314f 100644
              .decode_png(&Allocator::GLOBAL, encoded)
              .map(|image| (image.width, image.height, image.data.to_vec()))
      }
-@@ -1917,13 +2009,61 @@ mod png_decoder_tests {
+@@ -1917,13 +2011,61 @@ mod png_decoder_tests {
  
          let capped = Capped::new(1024 * 1024);
          assert!(

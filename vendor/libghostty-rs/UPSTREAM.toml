@@ -7,7 +7,7 @@ manifest_license = "MIT OR Apache-2.0"
 license_note = "LICENSE is the complete MIT license file shipped in the pinned upstream archive; manifests are retained verbatim."
 source_selection = ["Cargo.toml", "LICENSE", "crates"]
 local_patch = "patches/sdk-native-and-offer.patch"
-local_patch_sha256 = "88e8f2cc109f790c5d88a6ba50c9230eb52c9cac5911091364ee308ac9e527f6"
+local_patch_sha256 = "67e5176d791430917e0910b3e0eb80c7ebb92ebaaf09a8d5e6e1fdc7bdd0d288"
 reacquire = "scripts/prepare-ghostty-sdk.sh OUTPUT_DIRECTORY"
 update = "Review upstream safe/sys as a pair, inspect its native pin, update the separately reviewable SDK patch, archive hash and native ABI matrix, regenerate declarations with upstream gen-bindings when new layouts are needed, then run coordinated engine and product acceptance. Do not mix arbitrary system Ghostty with checked-in SDK declarations."
 
