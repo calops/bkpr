@@ -3115,9 +3115,10 @@ impl Model {
         });
     }
 
-    /// Open the new-workspace page for the connected session.
+    /// Open a fresh workspace form. Reopening it invalidates input meant for the previous form.
     pub fn open_new_workspace(&mut self) {
-        if self.modal.is_none() && self.creation_allowed() {
+        if matches!(self.modal, None | Some(Modal::NewWorkspace { .. })) && self.creation_allowed()
+        {
             self.modal = Some(Modal::NewWorkspace {
                 error: None,
                 form: Occurrence::fresh(),
