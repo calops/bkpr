@@ -32,6 +32,8 @@ pub struct Plan {
     pub groups: Vec<usize>,
     /// What Android blurs, in paint order.
     pub regions: Vec<Region>,
+    /// Whether the topmost dialog lies on the foreground, where its text can be magnified.
+    pub dialog: bool,
 }
 
 impl Plan {
@@ -57,12 +59,40 @@ impl Plan {
     }
 }
 
-/// Standard deviation, in points, of the blur that marks a cover (`ui::cover`). Android never
-/// draws it, and no glass has one as small.
-pub const COVER_SIGMA: f32 = 1.0 / 64.0;
-/// What a blur must stay below to be a cover, clear of rounding.
-const COVER_LIMIT: f32 = 2.0 * COVER_SIGMA;
-const _: () = assert!(COVER_LIMIT < RANGES.blur.minimum);
+/// What begins at a marker (`ui::begins`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    /// A page or a sheet over the whole window. All that lies beneath it stays on the page, where
+    /// glass keeps only its tint. What lies above it stays there too, unless it has glass of its
+    /// own to blur what is beneath.
+    Cover = 1,
+    /// A dialog without glass. It changes nothing beneath it, and lies on the foreground if that
+    /// has begun.
+    Dialog = 2,
+}
+
+/// Rune's paint list carries no data of the app, so a marker is a blur that Android never draws,
+/// whose standard deviation in these steps of a point is the [`Layer`].
+const MARKER_STEP: f32 = 1.0 / 64.0;
+// No glass is mistaken for a marker.
+const _: () = assert!((Layer::Dialog as u8 as f32 + 1.0) * MARKER_STEP < RANGES.blur.minimum);
+
+impl Layer {
+    /// Standard deviation, in points, of the blur that marks this layer.
+    pub fn marker(self) -> f32 {
+        f32::from(self as u8) * MARKER_STEP
+    }
+
+    /// The layer that a blur record marks, or `None` for glass.
+    pub fn marked(record: &Instance) -> Option<Self> {
+        // Rune multiplies the deviation by the device pixels per point, which it keeps beside it.
+        let [sigma, _, _, pixels] = record.params;
+        let steps = (sigma / pixels / MARKER_STEP).round();
+        [Self::Cover, Self::Dialog]
+            .into_iter()
+            .find(|&layer| steps == f32::from(layer as u8))
+    }
+}
 
 /// Plans the frame painted as `records`, or `None` if it shows no glass.
 ///
@@ -79,15 +109,19 @@ pub fn plan(records: &[Instance]) -> Option<Plan> {
             }
             Some(Kind::BackdropBlur) => {
                 let fade: f32 = open.iter().map(|&group| records[group].fill[3]).product();
-                if is_cover(record) {
+                if let Some(layer) = Layer::marked(record) {
                     if record.fill[3] * fade > 0.0 {
-                        plan = None;
+                        match layer {
+                            Layer::Cover => plan = None,
+                            Layer::Dialog => plan.iter_mut().for_each(|plan| plan.dialog = true),
+                        }
                     }
                 } else if let Some(region) = region(record, fade) {
                     let plan = plan.get_or_insert_with(|| Plan {
                         split: at,
                         groups: open.clone(),
                         regions: Vec::new(),
+                        dialog: false,
                     });
                     plan.regions.push(region);
                 }
@@ -96,13 +130,6 @@ pub fn plan(records: &[Instance]) -> Option<Plan> {
         }
     }
     plan
-}
-
-/// Whether a blur record only marks a cover.
-fn is_cover(record: &Instance) -> bool {
-    // Rune multiplies the deviation by the device pixels per point, which it keeps beside it.
-    let [sigma, _, _, pixels] = record.params;
-    sigma < COVER_LIMIT * pixels
 }
 
 /// What a glass record asks Android to blur inside groups that show `fade` of their content, if

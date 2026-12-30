@@ -8,12 +8,13 @@ use crate::back::{BackGesture, BackLayer, PaperTravel, Shown};
 use crate::chat::{Chat, editor_selection, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
+use crate::glass_plan::Layer;
 use crate::model::{
     Command, Downloads, Event, Fault, Modal, Model, Occurrence, Page, SubmitFate, UsageRef,
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
-use crate::ui::{COMPOSER_HEIGHT, announced, body, cover, spinner, washed};
+use crate::ui::{COMPOSER_HEIGHT, announced, begins, body, spinner, washed};
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::chat::{Arrivals, JumpHold};
@@ -943,7 +944,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .paint_order(i16::from(depth(page)))
             .exit_fill(page_paper(page, &p))
-            .children(cover(&p))
+            .children(begins(Layer::Cover, &p))
     };
     let travel = s.travel(BackLayer::Page);
     let mut route = motion::route_page(

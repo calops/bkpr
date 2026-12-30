@@ -7,7 +7,7 @@
 use crate::app::AppState;
 use crate::appearance::GlassBlur;
 use crate::fonts::block_line;
-use crate::glass_plan::COVER_SIGMA;
+use crate::glass_plan::Layer;
 use crate::icons;
 use crate::motion;
 use crate::theme::{self, Palette};
@@ -196,20 +196,17 @@ fn material(
     )
 }
 
-/// Marks where a page, a sheet or a dialog over the whole window begins, or `None` where Android
-/// doesn't draw the glass. As a child of that surface it paints before the others.
-///
-/// All that lies beneath it stays on the page, where glass keeps only its tint. What lies above
-/// it stays there too, unless it has glass of its own to blur what is beneath.
-pub fn cover(p: &Palette) -> Option<El> {
+/// Marks where `layer` begins, or `None` where Android doesn't draw the glass. As a child of that
+/// layer it paints before the others and shows nothing.
+pub fn begins(layer: Layer, p: &Palette) -> Option<El> {
     (p.glass_on() && p.blur == GlassBlur::System).then(|| {
         rune::el()
-            .key("cover")
+            .key("layer-start")
             .paint_order(-1)
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .inert()
             .a11y_hidden()
-            .backdrop_blur(COVER_SIGMA)
+            .backdrop_blur(layer.marker())
     })
 }
 
@@ -1290,12 +1287,10 @@ pub fn modal<S: 'static>(
         surface = surface.on_background_press(dismiss.clone());
     }
     let scrim = if look.fades_with_scrim {
-        surface = surface.fill(p.scrim()).children(cover(p));
+        surface = surface.fill(p.scrim());
         None
     } else {
-        let scrim = layer(format!("{key}-scrim"))
-            .fill(p.scrim())
-            .children(cover(p));
+        let scrim = layer(format!("{key}-scrim")).fill(p.scrim());
         Some(motion::carried(scrim, motion::fade(), travel))
     };
     let surface = surface
@@ -1305,6 +1300,7 @@ pub fn modal<S: 'static>(
         .pb(insets.bottom + theme::DIALOG_MARGIN)
         .pl(insets.left + theme::DIALOG_MARGIN)
         .modal(false, dismiss)
+        .children(begins(Layer::Dialog, p))
         .child(motion::carried(
             card,
             // The surface already fades it.

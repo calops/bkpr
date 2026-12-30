@@ -3,7 +3,7 @@
 
 use crate::app::{self, AppState};
 use crate::appearance::GlassBlur;
-use crate::glass_plan::{Plan, plan};
+use crate::glass_plan::{Layer, Plan, plan};
 use crate::views::scenes::SCENES;
 use crate::worker::{BarFrame, Device};
 use bkpr_protocol::channels::ChannelId;
@@ -288,29 +288,70 @@ fn usage_details_blur_the_whole_page_below() {
 }
 
 #[test]
-fn a_dialog_and_all_beneath_it_are_on_the_page() {
-    // A magnifier reads the page wherever there is no glass, so a dialog's text has to be there.
-    for name in ["verify", "password", "replace-profile", "consent"] {
+fn a_dialog_lies_above_the_page_and_leaves_its_glass_blurred() {
+    type Close = fn(&mut AppState);
+    let dialogs: [(&str, Close); 4] = [
+        ("verify", |s| s.model.modal = None),
+        ("password", |s| s.model.modal = None),
+        ("replace-profile", |s| s.model.modal = None),
+        ("consent", |s| s.model.decision_notice = None),
+    ];
+    for (name, close) in dialogs {
         let (mut stepper, _) = settled("workspaces", 844.0, GlassBlur::System);
-        assert!(plan(stepper.runtime().instances()).is_some());
+        let (before, ..) = divided(stepper.runtime().instances()).expect("glass");
+        assert!(!before.dialog);
         open(&mut stepper, name);
-        stepper.step_frames(90).expect("open");
-        let records = stepper.runtime().instances();
-        assert!(
-            records.iter().any(|r| r.kind() == Some(Kind::BackdropBlur)),
-            "{name}"
-        );
-        assert!(plan(records).is_none(), "{name}");
-        stepper.update(move |s: &mut AppState, _: &mut Tx| {
-            if name == "consent" {
-                s.model.decision_notice = None;
-            } else {
-                s.model.modal = None;
+        let check = |stepper: &mut Stepper, shown: Option<bool>| {
+            stepper.step_frame().expect("frame");
+            let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
+            for region in &before.regions {
+                assert!(plan.regions.contains(region), "{name} takes blur away");
             }
-        });
-        stepper.step_frames(90).expect("closed");
-        assert!(plan(stepper.runtime().instances()).is_some(), "{name}");
+            assert!(shown.is_none_or(|shown| plan.dialog == shown), "{name}");
+        };
+        for _ in 0..90 {
+            check(&mut stepper, None);
+        }
+        check(&mut stepper, Some(true));
+        if name == "verify" {
+            let (_, page, foreground) = divided(stepper.runtime().instances()).expect("glass");
+            let fingerprint = stepper
+                .runtime()
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("SHA256:"))
+                })
+                .expect("fingerprint");
+            assert!(text_inside(&foreground, fingerprint.rect));
+            assert!(!foreground.is_empty() && !page.is_empty());
+        }
+        stepper.update(move |s: &mut AppState, _: &mut Tx| close(s));
+        for _ in 0..90 {
+            check(&mut stepper, None);
+        }
+        check(&mut stepper, Some(false));
     }
+}
+
+#[test]
+fn a_dialog_stays_on_the_page_under_the_first_glass() {
+    let (mut stepper, _) = settled("workspaces", 844.0, GlassBlur::System);
+    open(&mut stepper, "verify");
+    stepper.step_frames(90).expect("open");
+    let records = stepper.runtime().instances();
+    let is_glass =
+        |r: &Instance| r.kind() == Some(Kind::BackdropBlur) && Layer::marked(r).is_none();
+    let glass = *records.iter().find(|r| is_glass(r)).expect("glass");
+    let mut bare: Vec<Instance> = records.iter().filter(|r| !is_glass(r)).copied().collect();
+    assert_eq!(plan(&bare), None, "nothing to blur");
+
+    // As when a notice comes up over a dialog on a page without glass.
+    bare.push(glass);
+    let plan = plan(&bare).expect("glass");
+    assert_eq!((plan.split, plan.dialog), (bare.len() - 1, false));
 }
 
 #[test]

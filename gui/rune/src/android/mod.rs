@@ -148,6 +148,7 @@ fn divide(records: &[Instance]) -> Option<ForegroundSplit> {
         split,
         records: own,
         regions: regions.collect(),
+        dialog: plan.dialog,
     })
 }
 

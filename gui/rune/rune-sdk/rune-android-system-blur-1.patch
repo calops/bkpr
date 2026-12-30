@@ -150,16 +150,19 @@
 +}
 --- a/crates/rune/android/src/main/java/dev/rune/RuneSelectionOverlay.kt
 +++ b/crates/rune/android/src/main/java/dev/rune/RuneSelectionOverlay.kt
-@@ -28,6 +28,8 @@
+@@ -28,6 +28,11 @@
   */
  internal class RuneSelectionOverlay(
      private val hostView: View,
-+    /** The view with the bounds of [hostView] whose surface shows the text at a point. */
-+    private val viewShowing: (xPx: Float, yPx: Float) -> View,
++    /**
++     * The view with the bounds of [hostView] whose surface shows the text at a point, given
++     * whether that text is in a dialog above the page.
++     */
++    private val viewShowing: (xPx: Float, yPx: Float, inDialog: Boolean) -> View,
      private val onHandleGrab: (kind: Int, xPx: Float, yPx: Float) -> Unit,
      private val onHandleMove: (xPx: Float, yPx: Float) -> Unit,
      private val onHandleRelease: () -> Unit,
-@@ -45,6 +47,7 @@
+@@ -45,6 +50,7 @@
      private var toolbarLearnLabel: String? = null
      private val toolbarRect = Rect()
      private var magnifier: Any? = null
@@ -167,16 +170,41 @@
  
      private val actionModeCallback = object : ActionMode.Callback2() {
          override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-@@ -227,7 +230,7 @@
+@@ -95,7 +101,7 @@
+         hasStart: Boolean, startX: Float, startTop: Float, startBottom: Float,
+         hasEnd: Boolean, endX: Float, endTop: Float, endBottom: Float,
+         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
+-        hasMagnifier: Boolean, magX: Float, magY: Float,
++        hasMagnifier: Boolean, magX: Float, magY: Float, magForeground: Boolean,
+         actions: Int,
+         spellSuggestions: Array<String>,
+         learnSpellingLabel: String?,
+@@ -108,7 +114,7 @@
+         startHandle.update(hasStart, startX, startTop, startBottom)
+         endHandle.update(hasEnd, endX, endTop, endBottom)
+         caretHandle.update(hasCaret, caretX, caretTop, caretBottom)
+-        updateMagnifier(hasMagnifier, magX, magY)
++        updateMagnifier(hasMagnifier, magX, magY, magForeground)
+         updateToolbar(actions, spellSuggestions, learnSpellingLabel, rectLeft, rectTop, rectRight, rectBottom)
+     }
+ 
+@@ -221,13 +227,13 @@
+         }
+     }
+ 
+-    private fun updateMagnifier(show: Boolean, xPx: Float, yPx: Float) {
++    private fun updateMagnifier(show: Boolean, xPx: Float, yPx: Float, inDialog: Boolean) {
+         if (Build.VERSION.SDK_INT < 28) return
+         if (!show) {
              dismissMagnifier()
              return
          }
 -        val mag = ensureMagnifier() ?: return
-+        val mag = ensureMagnifier(viewShowing(xPx, yPx)) ?: return
++        val mag = ensureMagnifier(viewShowing(xPx, yPx, inDialog)) ?: return
          try {
              (mag as Magnifier).show(xPx, yPx)
          } catch (_: Throwable) {
-@@ -235,20 +238,22 @@
+@@ -235,20 +241,22 @@
          }
      }
  
@@ -252,15 +280,17 @@
      private val wakeRunnable = Runnable { if (!detached) nativeWake() }
      private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
      private val showSoftInputRunnable = Runnable {
-@@ -411,6 +430,7 @@
+@@ -411,6 +430,9 @@
          )
          selectionOverlay = RuneSelectionOverlay(
              hostView = this,
-+            viewShowing = { xPx, yPx -> foreground?.takeIf { it.covers(xPx, yPx) }?.view ?: this },
++            viewShowing = { xPx, yPx, inDialog ->
++                foreground?.takeIf { inDialog || it.covers(xPx, yPx) }?.view ?: this
++            },
              onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
              onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
              onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
-@@ -2018,6 +2038,8 @@
+@@ -2018,6 +2040,8 @@
  
      override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
          if (detached) return
@@ -269,7 +299,7 @@
          if (!surfaceAttached && holder.surface.isValid) {
              surfaceCreated(holder)
          } else {
-@@ -2048,7 +2070,11 @@
+@@ -2048,7 +2072,11 @@
          if (detached) return
          if (!frameScheduled) {
              frameScheduled = true
@@ -282,7 +312,7 @@
          }
      }
  
-@@ -2056,7 +2082,11 @@
+@@ -2056,7 +2084,11 @@
      fun cancelFrame() {
          if (frameScheduled) {
              frameScheduled = false
@@ -295,7 +325,7 @@
          }
          mainHandler.removeCallbacks(wakeRunnable)
          mainHandler.removeCallbacks(timerWakeRunnable)
-@@ -2185,6 +2215,21 @@
+@@ -2185,6 +2217,21 @@
          excludeFromCaptureRequested = true
      }
  
@@ -317,7 +347,7 @@
      private fun hostActivity(): Activity? =
          findActivity(context) ?: rootView?.context?.let { findActivity(it) }
  
-@@ -2205,6 +2250,7 @@
+@@ -2205,6 +2252,7 @@
          applyWindowSecureFlag(exclude)
          if (surfaceSecure != exclude) {
              setSecure(exclude)
@@ -325,7 +355,25 @@
              surfaceSecure = exclude
              if (surfaceAttached && isAttachedToWindow && visibility == VISIBLE) {
                  val hadFocus = hasFocus()
-@@ -3027,6 +3073,7 @@
+@@ -2988,7 +3036,7 @@
+         hasStart: Boolean, startX: Float, startTop: Float, startBottom: Float,
+         hasEnd: Boolean, endX: Float, endTop: Float, endBottom: Float,
+         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
+-        hasMagnifier: Boolean, magX: Float, magY: Float,
++        hasMagnifier: Boolean, magX: Float, magY: Float, magForeground: Boolean,
+         toolbarActions: Int,
+         spellSuggestions: Array<String>,
+         learnSpellingLabel: String?,
+@@ -2998,7 +3046,7 @@
+             hasStart, startX, startTop, startBottom,
+             hasEnd, endX, endTop, endBottom,
+             hasCaret, caretX, caretTop, caretBottom,
+-            hasMagnifier, magX, magY,
++            hasMagnifier, magX, magY, magForeground,
+             toolbarActions,
+             spellSuggestions,
+             learnSpellingLabel,
+@@ -3027,6 +3075,7 @@
          currentColorScheme = COLOR_SCHEME_SYSTEM
          colorSchemeApplied = false
          holder.removeCallback(this)
@@ -333,7 +381,7 @@
          setOnApplyWindowInsetsListener(null)
          clearPreparedImeAnimation()
          activeImeAnimations.clear()
-@@ -3103,6 +3150,7 @@
+@@ -3103,6 +3152,7 @@
      private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
      private external fun nativeSurfaceDestroyed()
      private external fun nativeFrame(lagNanos: Long)
@@ -744,6 +792,17 @@
                          self.surface = Some(surface);
                          (size, applied_scale)
                      });
+--- a/crates/rune/src/platform/android/host/selection.rs
++++ b/crates/rune/src/platform/android/host/selection.rs
+@@ -15,6 +15,8 @@
+ use super::{HOST, Host, ViewBridge};
+ 
+ pub(super) fn step_selection(host: &mut Host, event: selection::Event) -> (Option<Presentation>, bool) {
++    host.selection.on_foreground =
++        host.surface.as_ref().is_some_and(|surface| surface.foreground.holds_dialog());
+     let mut latest: Option<Presentation> = None;
+     let mut needs_frame = false;
+     let mut pending_events = vec![event];
 --- a/crates/rune/src/platform/android/page/entry/lifecycle.rs
 +++ b/crates/rune/src/platform/android/page/entry/lifecycle.rs
 @@ -120,6 +120,7 @@
@@ -800,6 +859,106 @@
      focused: bool,
      _incoming: crate::open_url::incoming::Listeners,
      ready_notified: bool,
+--- a/crates/rune/src/platform/android/selection_jni.rs
++++ b/crates/rune/src/platform/android/selection_jni.rs
+@@ -17,7 +17,7 @@
+ 
+ /// JNI method signature for `RuneView.updateSelectionUi`.
+ pub(super) const UPDATE_SELECTION_UI_SIG: &CStr =
+-    c"(ZFFFZFFFZFFFZFFI[Ljava/lang/String;Ljava/lang/String;FFFF)V";
++    c"(ZFFFZFFFZFFFZFFZI[Ljava/lang/String;Ljava/lang/String;FFFF)V";
+ 
+ /// Returns the native JNI methods on `dev.rune.RuneView` for touch text-selection handles and
+ /// floating toolbar actions.
+@@ -145,6 +145,7 @@
+         jvalue { z: jbool(has_mag != JNI_FALSE) },
+         jvalue { f: mx },
+         jvalue { f: my },
++        jvalue { z: jbool(p.magnifies_foreground) },
+         jvalue { i: p.toolbar_actions.bits() },
+         jvalue { l: suggestions_arr.obj() },
+         jvalue { l: learn_jstr.as_ref().map_or(ptr::null_mut(), LocalRef::obj) },
+--- a/crates/rune/src/platform/android/selection.rs
++++ b/crates/rune/src/platform/android/selection.rs
+@@ -214,6 +214,8 @@
+     pub end: Option<HandlePose>,
+     pub caret: Option<HandlePose>,
+     pub magnifier: Option<(f32, f32)>,
++    /// Whether the magnified text is in a dialog on the foreground surface.
++    pub magnifies_foreground: bool,
+     pub toolbar_actions: ToolbarActions,
+     /// Spellcheck replacement suggestions displayed at the start of the floating `ActionMode`.
+     pub toolbar_suggestions: Vec<Box<str>>,
+@@ -288,6 +290,8 @@
+     dismissed_caret_rev: Option<u64>,
+     pub(crate) suspended: bool,
+     restore_toolbar: bool,
++    /// Whether the selected text is in a dialog on the foreground surface, as the host last saw.
++    pub(crate) on_foreground: bool,
+     last_applied: Presentation,
+ }
+ 
+@@ -301,6 +305,7 @@
+             dismissed_caret_rev: Some(0),
+             suspended: false,
+             restore_toolbar: false,
++            on_foreground: false,
+             last_applied: Presentation::default(),
+         }
+     }
+@@ -339,6 +344,7 @@
+                     end: None,
+                     caret: *caret,
+                     magnifier: None,
++                    magnifies_foreground: false,
+                     toolbar_actions: if visible_menu { toolbar.actions } else { ToolbarActions::NONE },
+                     toolbar_suggestions: if visible_menu { toolbar.suggestions.clone() } else { Vec::new() },
+                     toolbar_learn_label: if visible_menu { toolbar.learn_label.clone() } else { None },
+@@ -358,6 +364,7 @@
+                     end: *end,
+                     caret: None,
+                     magnifier: None,
++                    magnifies_foreground: false,
+                     toolbar_actions: if visible_menu { toolbar.actions } else { ToolbarActions::NONE },
+                     toolbar_suggestions: if visible_menu { toolbar.suggestions.clone() } else { Vec::new() },
+                     toolbar_learn_label: if visible_menu { toolbar.learn_label.clone() } else { None },
+@@ -369,6 +376,7 @@
+                 end: *end,
+                 caret: *caret,
+                 magnifier: *magnifier,
++                magnifies_foreground: self.on_foreground && magnifier.is_some(),
+                 toolbar_actions: ToolbarActions::NONE,
+                 toolbar_suggestions: Vec::new(),
+                 toolbar_learn_label: None,
+--- a/crates/rune/src/platform/android/selection_tests.rs
++++ b/crates/rune/src/platform/android/selection_tests.rs
+@@ -114,6 +114,26 @@
+ }
+ 
+ #[test]
++fn only_a_drag_over_a_dialog_magnifies_the_foreground() {
++    let mut st = State::default();
++    let snap = range_snap(anchor(20.0, 50.0, 70.0, true), anchor(90.0, 50.0, 70.0, true), [20.0, 50.0, 90.0, 70.0]);
++    let sync = |st: &mut State, now| {
++        step(st, Event::Sync { now, snapshot: Some(snap), menu: None }).into_iter().collect::<Vec<_>>()
++    };
++    st.on_foreground = true;
++    sync(&mut st, 1.0);
++    assert!(!st.presentation().magnifies_foreground, "nothing is magnified yet");
++    let _ = step(&mut st, Event::HandleGrab { handle: HandleKind::End, x: 90.0, y: 60.0 });
++    assert!(st.presentation().magnifies_foreground);
++    assert!(sync(&mut st, 1.1).is_empty(), "an unchanged drag calls Android no more");
++
++    // The dialog moves to the page under a finger that rests.
++    st.on_foreground = false;
++    let moved = sync(&mut st, 1.2);
++    assert!(matches!(moved.as_slice(), [Effect::Apply(p)] if p.magnifier.is_some() && !p.magnifies_foreground));
++}
++
++#[test]
+ fn clipped_handles_hide_and_reappear_when_scrolled_back() {
+     let mut st = State::default();
+     let actions = ToolbarActions(ToolbarActions::COPY);
 --- a/crates/rune/src/platform/android/stack.rs
 +++ b/crates/rune/src/platform/android/stack.rs
 @@ -176,6 +176,16 @@
@@ -821,7 +980,7 @@
          self.sync_top_env();
 --- a/crates/rune/src/platform/android/surface/draw/divided.rs
 +++ b/crates/rune/src/platform/android/surface/draw/divided.rs
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,69 @@
 +//! Draws a frame that is divided between the page and the foreground above it.
 +
 +use super::super::retained::Shown;
@@ -860,6 +1019,7 @@
 +            look,
 +            settled,
 +        ));
++        foreground.set_dialog(split.dialog);
 +        foreground.set_regions(split.regions);
 +        foreground.pin_frame(prepared.draws());
 +    }
@@ -1273,7 +1433,7 @@
              let mut prepared = prepared;
 --- a/crates/rune/src/platform/android/surface/foreground.rs
 +++ b/crates/rune/src/platform/android/surface/foreground.rs
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,506 @@
 +//! The second surface that lets Android blur the page itself.
 +//!
 +//! Android 17 blurs regions of a `SurfaceView` behind whatever lies above that view. So the
@@ -1328,6 +1488,9 @@
 +    pub records: Option<Vec<Instance>>,
 +    /// What Android blurs, in paint order.
 +    pub regions: Vec<BlurRegion>,
++    /// Whether a dialog that alone takes input lies on the foreground, so that the text magnifier
++    /// reads its text there. Without one, the magnifier reads the foreground only over a region.
++    pub dialog: bool,
 +}
 +
 +/// Divides the records of one painted frame, or gives `None` to draw all of them on the page.
@@ -1456,6 +1619,8 @@
 +    missed: bool,
 +    regions: Vec<BlurRegion>,
 +    regions_changed: bool,
++    /// Whether the frame shows a dialog on the foreground.
++    dialog: bool,
 +    pub(super) bridge: Option<Arc<Mutex<Option<ViewBridge>>>>,
 +}
 +
@@ -1471,6 +1636,7 @@
 +            regions: Vec::new(),
 +            // The view may still blur what an earlier surface asked for.
 +            regions_changed: true,
++            dialog: false,
 +            bridge: None,
 +        }
 +    }
@@ -1489,6 +1655,7 @@
 +    pub(super) fn reset_view(&mut self) {
 +        self.regions.clear();
 +        self.regions_changed = false;
++        self.dialog = false;
 +    }
 +
 +    pub(super) fn drop_surface(&mut self) {
@@ -1511,6 +1678,7 @@
 +    pub(super) fn set_emptied(&mut self) {
 +        self.shown = None;
 +        self.drawn = false;
++        self.dialog = false;
 +    }
 +
 +    /// Makes the swapchain match the page's. `false` means there is no surface to draw on.
@@ -1602,6 +1770,16 @@
 +            self.regions = regions;
 +            self.regions_changed = true;
 +        }
++    }
++
++    /// Notes whether the frame shows a dialog on the foreground.
++    pub(super) fn set_dialog(&mut self, dialog: bool) {
++        self.dialog = dialog;
++    }
++
++    /// Whether text that can be selected now is in a dialog on the foreground.
++    pub(crate) fn holds_dialog(&self) -> bool {
++        self.dialog
 +    }
 +
 +    /// Ties the buffers of the surfaces that `draws` names to the display frame that the
