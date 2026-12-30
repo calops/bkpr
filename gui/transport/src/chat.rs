@@ -11,15 +11,14 @@ use bkpr_protocol::{
     HarnessKind, Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
     channels::{
         AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
-        ChannelChangeKind, ChannelCursor, ChannelId, ChannelMessage, ChannelPost, ChannelRequest,
-        ChannelResponse, ChannelSubscriptionStatus, ChannelSummary, MAX_ATTACHMENTS,
-        MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS, MessageId,
-        MessageSummary, Participant, ParticipantId, ParticipantKind, PostIntent,
+        ChannelChangeKind, ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage,
+        ChannelPost, ChannelRequest, ChannelResponse, ChannelSubscriptionStatus, ChannelSummary,
+        MAX_ATTACHMENTS, MAX_PAGE_LIMIT, MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_DIMENSION, MAX_WAIT_MS,
+        MessageId, MessageSummary, ParticipantId, ParticipantKind, PostIntent,
     },
 };
 use futures::FutureExt as _;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::{
     fs::File,
     future::Future,
@@ -34,7 +33,10 @@ use tokio::{
     time::timeout,
 };
 
-pub use bkpr_protocol::channels::{ChannelAttachmentSpan, MAX_POST_BYTES};
+pub use bkpr_protocol::channels::{
+    ChannelAttachmentSpan, ChannelMentionSpan, ChannelResolvedMentionSpan, ChannelRosterEntry,
+    MAX_MENTIONS, MAX_POST_BYTES,
+};
 
 const CHANNEL_PAGE_LIMIT: u16 = 32;
 const SPAN_SUPPORT_PAGE_LIMIT: u16 = 1;
@@ -91,6 +93,8 @@ pub struct MessageEntry {
     pub attachments: Vec<MessageAttachment>,
     /// Exact committed byte ranges in `text`; these do not grant attachment access.
     pub attachment_spans: Vec<ChannelAttachmentSpan>,
+    /// Exact committed byte ranges in `text` that name addressed participants, for display only.
+    pub mention_spans: Vec<ChannelResolvedMentionSpan>,
 }
 
 /// Server-established identity of a message's author, independent of the display name.
@@ -314,9 +318,25 @@ pub fn new_post_key() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-/// Submit one user post, with optional resolved attachments, to the selected live workspace channel.
+/// The participants one post addresses, as the user picked them from a [`ChannelRosterEntry`] list.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PostMentions {
+    /// Each addressed participant once.
+    pub participants: Vec<ParticipantId>,
+    /// The exact binding observed for every addressed agent; the session user has none.
+    pub bindings: Vec<ChannelMentionBinding>,
+    /// Sorted, disjoint byte ranges of the post's text that name them.
+    pub spans: Vec<ChannelMentionSpan>,
+}
+
+/// Submit one user post, with optional resolved attachments and mentions, to the selected live
+/// workspace channel.
 ///
-/// The caller retains the key bound to the original text, attachments, spans and selection.
+/// The caller retains the key bound to the original text, attachments, mentions, spans and
+/// selection. A post that mentions agents first reads the roster on the same connection, and is
+/// rejected before dispatch if a picked binding is no longer current.
+/// Call this only for the first attempt with a key: that check can't tell whether an earlier
+/// attempt was committed.
 /// A peer that confirms legacy support receives the original text and attachments without
 /// spans. The deadline and `cancelled` both cover connection through detach; a validated
 /// receipt still counts if cleanup fails or is cancelled. Cancellation closes
@@ -332,6 +352,7 @@ pub async fn post_channel(
     text: String,
     attachments: Vec<AttachmentDescriptor>,
     attachment_spans: Vec<ChannelAttachmentSpan>,
+    mentions: PostMentions,
     idempotency_key: String,
     deadline: Duration,
     cancelled: impl Future<Output = ()>,
@@ -356,14 +377,14 @@ pub async fn post_channel(
                 idempotency_key,
                 text,
                 intent: Default::default(),
-                mentions: Vec::new(),
+                mentions: mentions.participants,
                 reply_to: None,
                 attachments: attachment_ids,
-                mention_spans: Vec::new(),
+                mention_spans: mentions.spans,
                 source: None,
                 acknowledge_reply: false,
             },
-            bindings: Vec::new(),
+            bindings: mentions.bindings,
         };
         request.validate()?;
         let prepared = prepare_exact_session(config, pin, session)?;
@@ -376,9 +397,17 @@ pub async fn post_channel(
                     ));
                     return Ok(());
                 }
-                let ChannelRequest::PostUser { post, .. } = &mut request else {
+                let ChannelRequest::PostUser { post, bindings, .. } = &mut request else {
                     unreachable!();
                 };
+                if !bindings.is_empty() {
+                    let roster = channel_roster(client, selected, deadline).await?;
+                    if !bindings_current(bindings, &roster) {
+                        *progress =
+                            PostProgress::Resolved(PostOutcome::Rejected(STALE_MENTION.to_owned()));
+                        return Ok(());
+                    }
+                }
                 if !post.attachment_spans.is_empty()
                     && !read_post_span_support(client, &selected.id, deadline).await?
                 {
@@ -400,9 +429,8 @@ pub async fn post_channel(
                 *progress = PostProgress::Resolved(post_outcome(
                     response,
                     &selected.id,
-                    post.text,
+                    post,
                     &attachments,
-                    post.attachment_spans,
                 ));
                 Ok(())
             }),
@@ -670,9 +698,8 @@ impl PostProgress {
 fn post_outcome(
     response: Response,
     channel_id: &ChannelId,
-    text: String,
+    post: ChannelPost,
     attachments: &[AttachmentDescriptor],
-    attachment_spans: Vec<ChannelAttachmentSpan>,
 ) -> PostOutcome {
     if !response.ok && response.result.is_none() {
         let diagnostic = response
@@ -703,22 +730,17 @@ fn post_outcome(
             .zip(attachments)
             .all(|(posted, expected)| posted == &expected.id)
         && message.intent == Default::default()
-        && match (&message.coordinator_addressee, message.mentions.as_slice()) {
-            (None, []) => true,
-            (Some(holder), [id]) => {
-                holder.kind == ParticipantKind::Agent && &holder.id == id && !id.as_ref().is_empty()
-            }
-            _ => false,
-        }
-        && message.mention_spans.is_empty()
+        && addresses_exactly(&message, &post.mentions)
+        && names_exactly(&message.mention_spans, &post.mention_spans)
         && message.reply_to.is_none()
         && message.source.is_none()
     {
         let recipients = project_recipients(&message);
         return PostOutcome::Accepted(Box::new(MessageEntry {
             author: message.author.display_name,
-            text,
-            attachment_spans,
+            text: post.text,
+            attachment_spans: post.attachment_spans,
+            mention_spans: message.mention_spans,
             sequence: message.sequence,
             presentation: MessagePresentation {
                 id: Some(message.id),
@@ -735,6 +757,50 @@ fn post_outcome(
         }));
     }
     PostOutcome::Unknown("unconfirmed native post receipt".to_owned())
+}
+
+const STALE_MENTION: &str =
+    "A mentioned agent restarted or left the channel. Pick them again from Members.";
+
+/// Whether every picked agent still has exactly the binding it was picked with.
+fn bindings_current(bindings: &[ChannelMentionBinding], roster: &[ChannelRosterEntry]) -> bool {
+    bindings.iter().all(|binding| {
+        roster
+            .iter()
+            .any(|entry| entry.binding.as_ref() == Some(binding))
+    })
+}
+
+/// Whether a receipt addresses the `requested` participants and nobody else, except a Coordinator
+/// the channel's own policy added after them.
+fn addresses_exactly(message: &MessageSummary, requested: &[ParticipantId]) -> bool {
+    let Some(rest) = message.mentions.strip_prefix(requested) else {
+        return false;
+    };
+    match (&message.coordinator_addressee, rest) {
+        (None, []) => true,
+        (Some(holder), rest) => {
+            holder.kind == ParticipantKind::Agent
+                && !holder.id.as_ref().is_empty()
+                && match rest {
+                    [] => requested.contains(&holder.id),
+                    [id] => &holder.id == id,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn names_exactly(
+    committed: &[ChannelResolvedMentionSpan],
+    requested: &[ChannelMentionSpan],
+) -> bool {
+    committed.len() == requested.len()
+        && committed.iter().zip(requested).all(|(shown, asked)| {
+            (shown.start, shown.end, &shown.participant.id)
+                == (asked.start, asked.end, &asked.participant_id)
+        })
 }
 
 async fn verify_post_scope(client: &mut NativeClient<'_>, selected: &ChannelEntry) -> Result<bool> {
@@ -871,65 +937,64 @@ pub async fn find_workspace_channel(
     .context("foreground SSH channel lookup deadline expired")?
 }
 
-/// Names in a current snapshot of one channel's members, keyed by exact participant identity.
-pub type ChannelMemberNames = BTreeMap<ParticipantId, String>;
-
-/// Read the selected channel's current member names over a separate pinned read connection.
+/// Read the selected channel's current members over a separate pinned read connection.
 ///
-/// Uses the exact live session, bounds the complete lookup by `deadline` and the metadata budget,
-/// and grants no input, posting or mention-selection authority.
-pub async fn read_channel_member_names(
+/// Uses the exact live session and bounds the complete lookup by `deadline` and the metadata
+/// budget. Members come in ID order. A binding is what a mention of that agent must carry in
+/// [`PostMentions`]; reading it grants no input or posting authority.
+pub async fn read_channel_roster(
     config: &Config,
     pin: &HostPin,
     identity: &UserIdentity,
     session: &SessionInfo,
     selected: &ChannelEntry,
     deadline: Duration,
-) -> Result<ChannelMemberNames> {
+) -> Result<Vec<ChannelRosterEntry>> {
     let prepared = prepare_exact_session(config, pin, session)?;
-    let (_, names) = timeout(
+    let (_, roster) = timeout(
         deadline,
         exchange(config, identity, prepared, None, async |client, _| {
-            member_names(client, &selected.id, deadline).await
+            channel_roster(client, selected, deadline).await
         }),
     )
     .await
     .context("foreground SSH channel member lookup deadline expired")??;
-    Ok(names)
+    Ok(roster)
 }
 
-fn list_members(channel_id: &ChannelId, after: Option<ParticipantId>) -> Operation {
+fn roster_page(selected: &ChannelEntry, after: Option<ParticipantId>) -> Operation {
     Operation::Channels {
-        request: ChannelRequest::ListMembers {
-            channel_id: channel_id.clone(),
+        request: ChannelRequest::UserRoster {
+            workspace_id: selected.workspace_id.clone(),
+            channel_id: Some(selected.id.clone()),
             after,
             limit: MAX_PAGE_LIMIT,
         },
     }
 }
 
-async fn member_names(
+async fn channel_roster(
     client: &mut NativeClient<'_>,
-    channel_id: &ChannelId,
+    selected: &ChannelEntry,
     deadline: Duration,
-) -> Result<ChannelMemberNames> {
-    let mut names = ChannelMemberNames::new();
+) -> Result<Vec<ChannelRosterEntry>> {
+    let mut roster = Vec::new();
     let mut after = None;
     let mut bytes = 0;
     loop {
-        let operation = list_members(channel_id, after.clone());
+        let operation = roster_page(selected, after.clone());
         let response = read_channel_operation(client, &operation, deadline, None).await?;
-        let (participants, next) = checked_members(response, after.as_ref())?;
-        for participant in participants {
-            bytes += participant.id.as_ref().len() + participant.display_name.len();
+        let (entries, next) = checked_roster(response, after.as_ref())?;
+        for entry in entries {
+            bytes += entry.participant.id.as_ref().len() + entry.participant.display_name.len();
             ensure!(
                 bytes <= MAX_METADATA,
                 "native channel roster exceeded the metadata budget"
             );
-            names.insert(participant.id, participant.display_name);
+            roster.push(entry);
         }
         let Some(next) = next else {
-            return Ok(names);
+            return Ok(roster);
         };
         after = Some(next);
     }
@@ -1639,11 +1704,11 @@ fn user_can_post(channel: &ChannelSummary) -> bool {
     !channel.direct && channel.role_thread.is_none_or(|thread| !thread.archived)
 }
 
-fn checked_members(
+fn checked_roster(
     response: ChannelResponse,
     after: Option<&ParticipantId>,
-) -> Result<(Vec<Participant>, Option<ParticipantId>)> {
-    let ChannelResponse::Members {
+) -> Result<(Vec<ChannelRosterEntry>, Option<ParticipantId>)> {
+    let ChannelResponse::UserRoster {
         participants,
         next_after,
     } = response
@@ -1655,17 +1720,20 @@ fn checked_members(
         "native channel member list exceeded the requested page size"
     );
     let mut previous = after;
-    for participant in &participants {
+    for entry in &participants {
+        let id = &entry.participant.id;
         ensure!(
-            previous.is_none_or(|id| id < &participant.id),
+            previous.is_none_or(|previous| previous < id),
             "native channel member list did not advance in ID order"
         );
-        previous = Some(&participant.id);
+        previous = Some(id);
     }
     ensure!(
-        next_after
-            .as_ref()
-            .is_none_or(|id| { participants.last().is_some_and(|last| &last.id == id) }),
+        next_after.as_ref().is_none_or(|id| {
+            participants
+                .last()
+                .is_some_and(|last| &last.participant.id == id)
+        }),
         "native channel member list continuation did not match the page boundary"
     );
     Ok((participants, next_after))
@@ -1833,6 +1901,7 @@ fn project_history(
                     author: entry.message.author.display_name,
                     text: entry.text,
                     attachment_spans: entry.attachment_spans,
+                    mention_spans: entry.message.mention_spans,
                     sequence: entry.message.sequence,
                     presentation: MessagePresentation {
                         id: Some(entry.message.id),
@@ -1864,7 +1933,8 @@ fn project_history(
 mod tests {
     use super::*;
     use bkpr_protocol::channels::{
-        ChannelChange, ChannelSummary, MembershipMode, MessageId, ParticipantId, ParticipantKind,
+        ChannelChange, ChannelSummary, MembershipMode, MessageId, Participant, ParticipantId,
+        ParticipantKind,
     };
 
     #[test]
@@ -2567,9 +2637,8 @@ mod tests {
                 post_outcome(
                     response(failure),
                     &channel,
-                    "exact text".into(),
-                    &[],
-                    vec![]
+                    written("exact text", vec![]),
+                    &[]
                 ),
                 PostOutcome::Unknown(_)
             ));
@@ -2580,12 +2649,110 @@ mod tests {
                     outcome: RequestOutcome::NotDispatched,
                 })),
                 &channel,
-                "exact text".into(),
+                written("exact text", vec![]),
                 &[],
-                vec![],
             ),
             PostOutcome::AuthorityChanged(_)
         ));
+    }
+
+    fn written(text: &str, attachment_spans: Vec<ChannelAttachmentSpan>) -> ChannelPost {
+        ChannelPost {
+            attachment_spans,
+            idempotency_key: "key".into(),
+            text: text.into(),
+            intent: Default::default(),
+            mentions: Vec::new(),
+            reply_to: None,
+            attachments: Vec::new(),
+            mention_spans: Vec::new(),
+            source: None,
+            acknowledge_reply: false,
+        }
+    }
+
+    #[test]
+    fn a_mention_receipt_must_address_and_name_exactly_who_was_picked() {
+        let channel = ChannelId("selected".into());
+        let agent = |id: &str| Participant {
+            id: ParticipantId(id.into()),
+            kind: ParticipantKind::Agent,
+            display_name: "Mira".into(),
+        };
+        let (picked, other) = (agent("picked"), agent("other"));
+        let mut post = written("@Mira look", vec![]);
+        post.mentions = vec![picked.id.clone()];
+        post.mention_spans = vec![ChannelMentionSpan {
+            start: 0,
+            end: 5,
+            participant_id: picked.id.clone(),
+        }];
+        let ChannelResponse::History { mut messages, .. } =
+            history(channel.as_ref(), &[7], None, None)
+        else {
+            unreachable!();
+        };
+        let mut message = messages.pop().unwrap().message;
+        message.mentions = post.mentions.clone();
+        message.mention_spans = vec![ChannelResolvedMentionSpan {
+            start: 0,
+            end: 5,
+            participant: picked.clone(),
+        }];
+        let outcome = |message: &MessageSummary| {
+            let response = read_success(ChannelResponse::Posted {
+                channel_id: Some(channel.clone()),
+                message: message.clone(),
+                wake_count: 1,
+                attention: false,
+                reply_ack: None,
+            });
+            post_outcome(response, &channel, post.clone(), &[])
+        };
+        assert!(matches!(outcome(&message), PostOutcome::Accepted(posted)
+            if posted.mention_spans == message.mention_spans));
+
+        // A channel policy can add its Coordinator, after the picked ones and named as such.
+        let mut added = message.clone();
+        added.mentions.push(other.id.clone());
+        assert!(matches!(outcome(&added), PostOutcome::Unknown(_)));
+        added.coordinator_addressee = Some(other.clone());
+        assert!(matches!(outcome(&added), PostOutcome::Accepted(_)));
+
+        let wrong: [fn(&mut MessageSummary, &Participant); 4] = [
+            |message, _| message.mentions.clear(),
+            |message, _| message.mention_spans.clear(),
+            |message, _| message.mention_spans[0].end = 4,
+            |message, other| message.mention_spans[0].participant = other.clone(),
+        ];
+        for change in wrong {
+            let mut changed = message.clone();
+            change(&mut changed, &other);
+            assert!(matches!(outcome(&changed), PostOutcome::Unknown(_)));
+        }
+    }
+
+    #[test]
+    fn a_picked_binding_counts_only_while_the_roster_still_has_it() {
+        let binding = |launch: &str, generation| ChannelMentionBinding {
+            participant_id: ParticipantId("agent".into()),
+            launch_id: launch.into(),
+            binding_generation: generation,
+        };
+        let roster = [ChannelRosterEntry {
+            participant: Participant {
+                id: ParticipantId("agent".into()),
+                kind: ParticipantKind::Agent,
+                display_name: "Mira".into(),
+            },
+            binding: Some(binding("launch", 2)),
+            role: None,
+        }];
+        assert!(bindings_current(&[binding("launch", 2)], &roster));
+        for stale in [binding("launch", 1), binding("relaunched", 2)] {
+            assert!(!bindings_current(&[binding("launch", 2), stale], &roster));
+        }
+        assert!(!bindings_current(&[binding("launch", 2)], &[]));
     }
 
     #[test]
@@ -2614,6 +2781,7 @@ mod tests {
             presentation: MessagePresentation::default(),
             attachments: Vec::new(),
             attachment_spans: Vec::new(),
+            mention_spans: Vec::new(),
         };
         assert!(matches!(
             PostProgress::Resolved(PostOutcome::Accepted(Box::new(accepted)))
@@ -2633,6 +2801,7 @@ mod tests {
                 presentation: MessagePresentation::default(),
                 attachments: Vec::new(),
                 attachment_spans: Vec::new(),
+                mention_spans: Vec::new(),
             })));
             stop.send(()).unwrap();
             std::future::pending().await
@@ -2671,9 +2840,8 @@ mod tests {
                     failure: None,
                 },
                 &desk,
-                "plain body".into(),
+                written("plain body", vec![]),
                 &[],
-                vec![],
             )
         };
         message.mentions.push(coordinator.id.clone());
@@ -2799,9 +2967,8 @@ mod tests {
         let PostOutcome::Accepted(accepted) = post_outcome(
             response.clone(),
             &channel,
-            body.into(),
+            written(body, vec![span.clone()]),
             std::slice::from_ref(&attachment),
-            vec![span.clone()],
         ) else {
             panic!("matching attachment receipt was not accepted");
         };
@@ -2813,19 +2980,16 @@ mod tests {
             post_outcome(
                 response.clone(),
                 &channel,
-                body.into(),
-                std::slice::from_ref(&attachment),
-                vec![],
-            ),
+                written(body, vec![]), std::slice::from_ref(&attachment)),
             PostOutcome::Accepted(post) if post.text == body && post.attachment_spans.is_empty()
         ));
         assert!(matches!(
-            post_outcome(response.clone(), &channel, body.into(), &[], vec![]),
+            post_outcome(response.clone(), &channel, written(body, vec![]), &[]),
             PostOutcome::Unknown(_)
         ));
         let other = descriptor("other.txt");
         assert!(matches!(
-            post_outcome(response, &channel, body.into(), &[other], vec![]),
+            post_outcome(response, &channel, written(body, vec![]), &[other]),
             PostOutcome::Unknown(_)
         ));
     }
@@ -2856,9 +3020,8 @@ mod tests {
         let outcome = post_outcome(
             response(Some(channel.clone())),
             &channel,
-            exact_text.into(),
+            written(exact_text, vec![]),
             &[],
-            vec![],
         );
         let PostOutcome::Accepted(accepted) = outcome else {
             panic!("matching commit receipt was not accepted: {outcome:?}");
@@ -2871,9 +3034,8 @@ mod tests {
                 post_outcome(
                     response(channel_id),
                     &channel,
-                    exact_text.into(),
-                    &[],
-                    vec![]
+                    written(exact_text, vec![]),
+                    &[]
                 ),
                 PostOutcome::Unknown(_)
             ));
@@ -2881,7 +3043,7 @@ mod tests {
         let mut contradictory = response(Some(channel.clone()));
         contradictory.ok = false;
         assert!(matches!(
-            post_outcome(contradictory, &channel, exact_text.into(), &[], vec![]),
+            post_outcome(contradictory, &channel, written(exact_text, vec![]), &[]),
             PostOutcome::Unknown(_)
         ));
     }
@@ -2969,38 +3131,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookup_keys_same_named_members_by_id_and_refuses_a_stalled_boundary() {
-        let channel = ChannelId(WATCH_CHANNEL.into());
-        let named = |id: &str| Participant {
-            id: ParticipantId(id.into()),
-            kind: ParticipantKind::Agent,
-            display_name: "Mira".into(),
+    async fn roster_keeps_same_named_members_apart_and_refuses_a_stalled_boundary() {
+        let channel = ChannelEntry {
+            workspace_id: "workspace".into(),
+            id: ChannelId(WATCH_CHANNEL.into()),
+            name: "#team".into(),
+            direct: false,
+            can_post: true,
         };
-        let (first, last) = (named("agent-1"), named("agent-2"));
-        let page = |participant, next_after| {
-            read_success(ChannelResponse::Members {
-                participants: vec![participant],
+        let member = |id: &str| ChannelRosterEntry {
+            participant: Participant {
+                id: ParticipantId(id.into()),
+                kind: ParticipantKind::Agent,
+                display_name: "Mira".into(),
+            },
+            binding: Some(ChannelMentionBinding {
+                participant_id: ParticipantId(id.into()),
+                launch_id: format!("launch-{id}"),
+                binding_generation: 1,
+            }),
+            role: None,
+        };
+        let (first, last) = (member("agent-1"), member("agent-2"));
+        let boundary = first.participant.id.clone();
+        let page = |entry, next_after| {
+            read_success(ChannelResponse::UserRoster {
+                participants: vec![entry],
                 next_after,
             })
         };
         let start = || {
             (
-                list_members(&channel, None),
-                page(first.clone(), Some(first.id.clone())),
+                roster_page(&channel, None),
+                page(first.clone(), Some(boundary.clone())),
             )
         };
-        let continuation = || list_members(&channel, Some(first.id.clone()));
-        let names = channel_script(
+        let continuation = || roster_page(&channel, Some(boundary.clone()));
+        let roster = channel_script(
             [start(), (continuation(), page(last.clone(), None))],
-            async |client| member_names(client, &channel, CHANNEL_WATCH_IO_TIMEOUT).await,
+            async |client| channel_roster(client, &channel, CHANNEL_WATCH_IO_TIMEOUT).await,
         )
         .await
         .unwrap();
-        assert_eq!(names.get(&first.id), Some(&first.display_name));
-        assert_eq!(names.get(&last.id), Some(&last.display_name));
+        assert_eq!(roster, [first.clone(), last]);
         let result = channel_script(
             [start(), (continuation(), page(first.clone(), None))],
-            async |client| member_names(client, &channel, CHANNEL_WATCH_IO_TIMEOUT).await,
+            async |client| channel_roster(client, &channel, CHANNEL_WATCH_IO_TIMEOUT).await,
         )
         .await;
         assert!(
@@ -3071,6 +3247,12 @@ mod tests {
             },]
         );
         assert!(addressed(2).is_empty());
+        assert!(page.messages[2].mention_spans.is_empty());
+        let [named] = page.messages[1].mention_spans.as_slice() else {
+            panic!("expected the committed mention span");
+        };
+        assert_eq!((named.start, named.end), (0, 5));
+        assert_eq!(named.participant.display_name, "Mira at commit");
     }
 
     #[tokio::test]

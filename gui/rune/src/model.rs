@@ -13,7 +13,7 @@ use crate::identity::{DeviceKey, KeyError};
 use crate::notifications::Push;
 use crate::terminal::TerminalScreen;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelMemberNames, ChannelPage, ChannelUpdate,
+    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelPage, ChannelRosterEntry, ChannelUpdate,
     ClipboardPending, ConsentAccess, CreationOutcome, Endpoint, HistoryBound, HistoryPage,
     HostProfile, PaneCatalog, PaneInput, PaneInputOutcome, PaneInputSubmitError, PaneScene,
     PostOutcome, RoleApproval, SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds,
@@ -384,7 +384,7 @@ pub enum Command {
         /// Which page.
         bound: HistoryBound,
     },
-    /// Resolve unstamped recipient IDs through a read-only channel member snapshot.
+    /// Read the channel's members, to name unstamped recipients and to pick mentions from.
     ChannelMembers {
         /// Exact selected channel and session.
         at: ChannelRef,
@@ -751,7 +751,7 @@ pub enum Event {
     /// A history page was read.
     History(u64, Result<HistoryPage, Fault>),
     /// Names for exactly this lookup, or `None` when the roster was unavailable.
-    ChannelMembers(Occurrence, Option<ChannelMemberNames>),
+    ChannelMembers(Occurrence, Option<Vec<ChannelRosterEntry>>),
     /// A draft file finished uploading.
     Uploaded {
         /// The draft's channel.
@@ -6946,7 +6946,17 @@ mod tests {
                 _ => None,
             })
             .expect("watch channel");
+        catch_up(model, watch);
+    }
+
+    fn catch_up(model: &mut Model, watch: u64) {
         model.apply(Event::Channel(watch, ChannelUpdate::Current));
+        for command in model.take_commands() {
+            assert!(matches!(command, Command::ChannelMembers { .. }));
+            for answer in crate::demo::answer(command) {
+                model.apply(answer);
+            }
+        }
     }
 
     fn start_post(model: &mut Model, text: &str) -> (Occurrence, Cancellation) {
@@ -7183,7 +7193,7 @@ mod tests {
                 _ => None,
             })
             .expect("watch resumed");
-        model.apply(Event::Channel(generation, ChannelUpdate::Current));
+        catch_up(&mut model, generation);
         posted(
             &mut model,
             request,
@@ -8299,7 +8309,7 @@ mod tests {
 
     #[test]
     fn deleting_a_connected_remote_leaves_the_other_usable() {
-        let (file, mut model, [deleted, kept]) = two_remotes("two");
+        let (file, mut model, [deleted, kept]) = two_remotes("deleted");
         let (deleted, kept) = (deleted.as_str(), kept.as_str());
         model.open_manage();
         model.take_commands();

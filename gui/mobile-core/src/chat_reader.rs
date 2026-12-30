@@ -8,6 +8,33 @@ use bkpr_foreground_transport::{ChannelEntry, ChannelId, ChannelPage, HistoryBou
 use std::collections::VecDeque;
 
 const RETAINED_HISTORIES: usize = 3;
+const VISITED_CHANNELS: usize = 64;
+const VISITED_WORKSPACES: usize = 32;
+
+/// The channels visited in each workspace of a remote while the app runs. They outlive the
+/// [`Reader`] that shows one of those workspaces.
+#[derive(Default)]
+pub struct Visits(VecDeque<(String, String, VecDeque<ChannelEntry>)>);
+
+impl Visits {
+    /// Keep what was visited in `workspace` of `session`, the last one first.
+    pub fn keep(&mut self, session: &str, workspace: &str, recent: VecDeque<ChannelEntry>) {
+        self.take(session, workspace);
+        if !recent.is_empty() {
+            self.0
+                .push_front((session.to_owned(), workspace.to_owned(), recent));
+            self.0.truncate(VISITED_WORKSPACES);
+        }
+    }
+
+    /// Hand back what was kept for `workspace` of `session`.
+    pub fn take(&mut self, session: &str, workspace: &str) -> VecDeque<ChannelEntry> {
+        let kept = (self.0.iter())
+            .position(|(of, place, _)| of == session && place == workspace)
+            .and_then(|index| self.0.remove(index));
+        kept.map(|(_, _, recent)| recent).unwrap_or_default()
+    }
+}
 
 /// Why the channel catalog is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,13 +120,13 @@ pub struct ChatTarget {
     pub sequence: u64,
 }
 
-/// The workspace's channel catalog and the quick choices ahead of it.
+/// The workspace's channel catalog and the visited channels ahead of it.
 pub struct Channels {
     /// First catalog page.
     pub first: ChannelPage,
     /// The later page shown instead, if any.
     pub page: Option<ChannelPage>,
-    /// Up to three quick choices, most recent first.
+    /// Visited channels, the last one first.
     pub recent: VecDeque<ChannelEntry>,
 }
 
@@ -109,7 +136,7 @@ impl Channels {
         self.page.as_ref().unwrap_or(&self.first)
     }
 
-    /// Quick choices, then the rest of the shown page.
+    /// Visited channels by their last visit, then the rest of the shown page.
     pub fn choices(&self) -> impl Iterator<Item = &ChannelEntry> {
         self.recent.iter().chain(
             self.current()
@@ -136,21 +163,19 @@ impl Channels {
         }
     }
 
-    /// Make room for an opened channel among the first three choices.
+    /// Put an opened channel first.
     pub fn visit(&mut self, channel: ChannelEntry) {
-        if self.choices().take(3).any(|entry| entry.id == channel.id) {
-            let count = self.choices().take(3).count();
-            if self.recent.len() != count {
-                self.recent = self.choices().take(3).cloned().collect();
-            }
-            return;
-        }
-        let mut recent = self.choices().take(2).cloned().collect::<VecDeque<_>>();
-        recent.push_front(channel);
-        self.recent = recent;
+        self.recent.retain(|entry| entry.id != channel.id);
+        self.recent.push_front(channel);
+        self.recent.truncate(VISITED_CHANNELS);
     }
 
     fn reconcile_recent(&mut self) {
+        if self.first.next_after.is_none() {
+            let listed = &self.first.channels;
+            self.recent
+                .retain(|entry| listed.iter().any(|channel| channel.id == entry.id));
+        }
         let current = self.page.as_ref().unwrap_or(&self.first);
         for entry in &mut self.recent {
             if let Some(new) = current
@@ -188,6 +213,8 @@ struct ChannelHistory<R, A> {
 pub struct Reader<R, A, I> {
     /// Catalog, once read.
     pub channels: Option<Channels>,
+    /// Channels visited before the catalog was read, the last one first.
+    visited: VecDeque<ChannelEntry>,
     /// Selected channel.
     pub selected: Option<ChannelEntry>,
     /// Its shown posts.
@@ -213,6 +240,7 @@ impl<R: PostRows, A, I: Default> Default for Reader<R, A, I> {
     fn default() -> Self {
         Self {
             channels: None,
+            visited: VecDeque::new(),
             selected: None,
             history: History::default(),
             watch: WatchState::default(),
@@ -254,6 +282,26 @@ pub enum TargetStep {
 const MESSAGE_GONE: &str = "Notification message is no longer available.";
 
 impl<R: PostRows, A, I> Reader<R, A, I> {
+    /// A reader that has read nothing yet, of a workspace whose channels in `visited` were visited
+    /// before, the last one first.
+    pub fn returning(visited: VecDeque<ChannelEntry>) -> Self
+    where
+        Self: Default,
+    {
+        Self {
+            visited,
+            ..Self::default()
+        }
+    }
+
+    /// Take the visited channels, the last one first.
+    pub fn take_visited(&mut self) -> VecDeque<ChannelEntry> {
+        match &mut self.channels {
+            Some(channels) => std::mem::take(&mut channels.recent),
+            None => std::mem::take(&mut self.visited),
+        }
+    }
+
     /// Forget reads in flight.
     pub fn cancel_pending_lookups(&mut self) {
         self.catalog_lookup.cancel_pending();
@@ -402,11 +450,10 @@ impl<R: PostRows, A, I> Reader<R, A, I> {
             None
         };
         if first {
-            let recent = self
-                .channels
-                .take()
-                .map(|channels| channels.recent)
-                .unwrap_or_default();
+            let recent = self.channels.take().map_or_else(
+                || std::mem::take(&mut self.visited),
+                |channels| channels.recent,
+            );
             self.channels = Some(Channels {
                 first: page,
                 page: None,
@@ -615,64 +662,78 @@ impl<R: PostRows, A, I> Reader<R, A, I> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn quick_access_stays_put_until_an_overflow_channel_is_opened() {
-        let entry = |name: &str| ChannelEntry {
+    fn entry(name: &str) -> ChannelEntry {
+        ChannelEntry {
             workspace_id: "workspace".into(),
             id: ChannelId(name.into()),
             name: name.into(),
             direct: false,
             can_post: true,
-        };
+        }
+    }
+
+    fn page(names: &[&str], next_after: Option<&str>) -> ChannelPage {
+        ChannelPage {
+            channels: names.iter().map(|name| entry(name)).collect(),
+            next_after: next_after.map(|name| ChannelId(name.into())),
+        }
+    }
+
+    fn names(channels: &Channels) -> Vec<&str> {
+        channels
+            .choices()
+            .map(|channel| channel.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn choices_follow_the_last_visit_and_then_the_catalog() {
         let mut channels = Channels {
-            first: ChannelPage {
-                channels: ["desk", "team", "coordinator", "extra", "another"]
-                    .map(entry)
-                    .into(),
-                next_after: None,
-            },
+            first: page(&["desk", "team", "extra", "another"], Some("another")),
             page: None,
             recent: VecDeque::new(),
         };
-        let names = |channels: &Channels| {
-            channels
-                .choices()
-                .map(|channel| channel.name.clone())
-                .collect::<Vec<_>>()
-        };
-
-        for name in ["desk", "team", "coordinator", "desk"] {
-            channels.visit(entry(name));
-            assert_eq!(
-                names(&channels),
-                ["desk", "team", "coordinator", "extra", "another"]
-            );
+        assert_eq!(names(&channels), ["desk", "team", "extra", "another"]);
+        for (visited, expected) in [
+            ("extra", ["extra", "desk", "team", "another"]),
+            ("team", ["team", "extra", "desk", "another"]),
+            ("extra", ["extra", "team", "desk", "another"]),
+        ] {
+            channels.visit(entry(visited));
+            assert_eq!(names(&channels), expected);
         }
+        channels.page = Some(page(&["later"], None));
+        assert_eq!(names(&channels), ["extra", "team", "later"]);
+    }
 
-        channels.page = Some(ChannelPage {
-            channels: vec![entry("later")],
-            next_after: None,
-        });
-        assert_eq!(names(&channels), ["desk", "team", "coordinator", "later"]);
-        channels.page = None;
-
-        channels.visit(entry("extra"));
-        assert_eq!(
-            names(&channels),
-            ["extra", "desk", "team", "coordinator", "another"]
+    #[test]
+    fn visits_come_back_with_the_workspace_but_not_with_a_closed_channel() {
+        let mut visits = Visits::default();
+        visits.keep(
+            "session",
+            "workspace",
+            [entry("gone"), entry("team")].into(),
         );
-        for name in ["team", "desk", "extra"] {
-            channels.visit(entry(name));
-            assert_eq!(
-                names(&channels),
-                ["extra", "desk", "team", "coordinator", "another"]
-            );
+        assert!(visits.take("session", "elsewhere").is_empty());
+        assert!(visits.take("another", "workspace").is_empty());
+
+        let mut reader = Reader::<Vec<crate::chat_history::Post<Plain>>, (), ()>::returning(
+            visits.take("session", "workspace"),
+        );
+        assert!(visits.take("session", "workspace").is_empty());
+        reader.catalog_read(page(&["desk", "team"], None), true, CatalogLookup::Initial);
+        assert_eq!(names(reader.channels.as_ref().unwrap()), ["team", "desk"]);
+    }
+
+    #[derive(Clone, Default)]
+    struct Plain;
+
+    impl crate::chat_markdown::InlineText for Plain {
+        fn plain(_: &str) -> Self {
+            Self
         }
-
-        channels.visit(entry("coordinator"));
-        assert_eq!(
-            names(&channels),
-            ["coordinator", "extra", "desk", "team", "another"]
-        );
+        fn from_markdown(_: &str) -> Option<Self> {
+            Some(Self)
+        }
     }
 }

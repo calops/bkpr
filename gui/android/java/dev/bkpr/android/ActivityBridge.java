@@ -4,11 +4,17 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
 import android.view.Window;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
 /**
@@ -28,6 +34,8 @@ final class ActivityBridge {
     private final ChatWebLink chatWebLink;
     /** Over the status bar and the navigation bar, once the app has a page to match. */
     private BarPaper[] bars;
+    private TextView fps;
+    private Runnable idle;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object paperLock = new Object();
     private Papers pendingPapers = new Papers();
@@ -118,13 +126,63 @@ final class ActivityBridge {
                 papers.navigationInside, papers.route, papers.radius, papers.exact);
     }
 
+    private boolean previewFpsEnabled() {
+        return activity.getSharedPreferences("preview", Context.MODE_PRIVATE).getBoolean("fps", true);
+    }
+
+    // Only the experiment's native library calls this. Keep the readout outside Rune's
+    // surfaces so changing the number cannot count another frame or keep the app drawing.
+    private void previewFps(int rate, boolean save) {
+        if (save) {
+            activity.getSharedPreferences("preview", Context.MODE_PRIVATE)
+                    .edit().putBoolean("fps", rate >= 0).apply();
+        }
+        if (idle != null) main.removeCallbacks(idle);
+        if (rate < 0) {
+            if (fps != null) fps.setVisibility(View.GONE);
+            return;
+        }
+        if (fps == null) {
+            float density = activity.getResources().getDisplayMetrics().density;
+            TextView label = new TextView(activity);
+            label.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            label.setGravity(Gravity.CENTER);
+            label.setTextColor(0xffffffff);
+            label.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 11);
+            GradientDrawable background = new GradientDrawable();
+            background.setColor(0xcc162529);
+            background.setCornerRadius(9 * density);
+            label.setBackground(background);
+            FrameLayout.LayoutParams placement = new FrameLayout.LayoutParams(
+                    Math.round(60 * density), Math.round(18 * density), Gravity.TOP | Gravity.RIGHT);
+            int gap = Math.round(3 * density);
+            label.setOnApplyWindowInsetsListener((view, insets) -> {
+                view.setTranslationY(insets.getSystemWindowInsetTop() + gap);
+                view.setTranslationX(-insets.getSystemWindowInsetRight() - gap);
+                return insets;
+            });
+            activity.addContentView(label, placement);
+            fps = label;
+            idle = () -> label.setText("idle");
+        }
+        fps.setVisibility(View.VISIBLE);
+        fps.setText(rate == 0 ? "idle" : rate + " FPS");
+        if (rate > 0) main.postDelayed(idle, 650);
+    }
+
     void setResumed(boolean value) {
         resumed = value;
         chatWebLink.setResumed(value);
+        if (!value && fps != null) {
+            main.removeCallbacks(idle);
+            idle.run();
+        }
     }
 
     void close() {
         chatWebLink.destroy();
+        if (idle != null) main.removeCallbacks(idle);
         attachments.close();
         downloads.close();
     }

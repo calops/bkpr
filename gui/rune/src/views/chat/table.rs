@@ -114,7 +114,7 @@ pub(super) fn table(
     p: &Palette,
     text_scale: f32,
 ) -> El {
-    let block = &row.body[index];
+    let (block, mentions) = (&row.body[index], &row.mentions);
     let columns = block
         .table_rows
         .iter()
@@ -144,7 +144,10 @@ pub(super) fn table(
                     } else {
                         p.card_face
                     })
-                    .child(rich_text(&cell.text, 14.0 * text_scale, false, p.ink, p).align(align)),
+                    .child(
+                        rich_text(&cell.text, mentions, 14.0 * text_scale, false, p.ink, p)
+                            .align(align),
+                    ),
             );
         }
     }

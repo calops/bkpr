@@ -4,6 +4,7 @@
 //! linear-light `Color::mix`.
 
 use crate::appearance::{self, GlassBlur, GlassPreference, RANGES, TINT_CAP};
+use bkpr_protocol::channels::{Participant, ParticipantKind};
 use rune::{BackdropBlur, Color, Curve, Easing, Shadow, Spring};
 
 /// Every colour token of one appearance.
@@ -43,8 +44,6 @@ pub struct Palette {
     pub amber: Color,
     /// Failures and destructive confirmations.
     pub error: Color,
-    /// Selected segment of the chat channel rail.
-    pub segment: Color,
     /// The user's glass preference: blurred translucent glass, or solid opaque surfaces.
     pub appearance: GlassPreference,
     /// What blurs the page behind glass.
@@ -119,7 +118,6 @@ impl Palette {
             green: color(green),
             amber: color(amber),
             error: color(error),
-            segment: color(if dark { mix(ink, canvas, 0.32) } else { canvas }),
             appearance: appearance.clamped(&RANGES),
             blur,
             rims: (ink, accent, canvas),
@@ -159,6 +157,15 @@ impl Palette {
         });
         let colors = if self.dark { DARK } else { LIGHT };
         Color::srgb(colors[hash as usize % colors.len()])
+    }
+
+    /// The ink of `participant`'s name wherever the chat shows it.
+    pub(crate) fn chat_name(&self, participant: &Participant) -> Color {
+        match participant.kind {
+            ParticipantKind::User => self.chat_user().0,
+            ParticipantKind::Agent => self.chat_agent(participant.id.as_ref()),
+            ParticipantKind::System => self.ink,
+        }
     }
 
     /// The human post's name, backing and outline.

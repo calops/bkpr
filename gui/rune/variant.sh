@@ -18,7 +18,7 @@ set_release_version() {
 case "$variant" in
     official) package=dev.bkpr label=bkpr name=bkpr-mobile; set_release_version || exit 1 ;;
     # Increase for each green phone preview, independently of official releases.
-    experiment) package=dev.bkpr.rune.experiment label='Bkpr (Rune experiment)' name=bkpr-rune version_code=11 version_name=0.1.7 ;;
+    experiment) package=dev.bkpr.rune.experiment label='Bkpr (Rune experiment)' name=bkpr-rune version_code=20 version_name=0.1.16 ;;
     *) printf 'Unknown variant: %s (official or experiment)\n' "$variant" >&2; exit 2 ;;
 esac
 case "$origin" in

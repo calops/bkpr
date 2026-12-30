@@ -13,6 +13,7 @@ use crate::model::{
 };
 use crate::ui::{BAR_FADE_REACH as REACH, BAR_FADES};
 use crate::views::chat::jump_offer;
+use crate::views::chat::lists::Side;
 use crate::views::modals;
 use crate::views::scenes::SCENES;
 use crate::worker::{BarFrame, BarPaper, Device};
@@ -46,6 +47,8 @@ use std::time::Instant;
 mod alert_frame_tests;
 #[path = "catalog_page_tests.rs"]
 mod catalog_page_tests;
+#[path = "channel_list_tests.rs"]
+mod channel_list_tests;
 #[path = "chat_page_tests.rs"]
 mod chat_page_tests;
 #[path = "composer_tests.rs"]
@@ -331,7 +334,7 @@ fn solid_surfaces_keep_the_shadow_of_the_default_glass() {
         assert!(shaded < page, "no shadow, dark {dark}: {shaded} on {page}");
 
         // As with glass on, for a surface that blurs by itself and one with a plate.
-        for (name, key) in [("home", "manage-sessions"), ("chat", "channel-rail")] {
+        for (name, key) in [("home", "manage-sessions"), ("chat", "channel-pill")] {
             let mut on = scene(name, PHONE, dark, glass(true));
             let mut off = scene(name, PHONE, dark, glass(false));
             let height = keyed(&elements(&on), key).rect[3];
@@ -499,18 +502,12 @@ fn glass_tunables_reach_every_glass_surface() {
         .collect();
     assert!(blurred.len() >= 4, "chat glass surfaces: {}", blurred.len());
     let tinted = 0.68 * 0.6;
-    let wash = theme::Palette::new(true).pill_tint.a;
     for element in blurred {
         assert_eq!(element.backdrop_blur, 14.5, "{}", element.path);
         let surface = face_of(&elements, element);
         let face = tint_of(&elements, surface);
-        // The channel bar has a wash in its face too.
-        let expected = match surface.key.as_deref() {
-            Some("channel-rail") => 1.0 - (1.0 - tinted) * (1.0 - wash),
-            _ => tinted,
-        };
         assert!(
-            (face.fill.a - expected).abs() < 0.01,
+            (face.fill.a - tinted).abs() < 0.01,
             "{} tint {}",
             face.path,
             face.fill.a
@@ -1177,7 +1174,7 @@ fn read_back(s: &mut AppState) {
 fn busy_chat(stepper: &mut Stepper) {
     stepper.update(|s: &mut AppState, _: &mut Tx| {
         read_back(s);
-        s.channels_open = true;
+        s.show_list(Some(Side::Channels));
         s.model.chat.as_mut().expect("chat").notify("Sending…");
     });
     stepper.step_frames(60).expect("settle");
@@ -1955,7 +1952,9 @@ fn glass_plates_sit_exactly_under_their_faces() {
             .collect();
         let keys: Vec<&str> = plates.iter().filter_map(|e| e.key.as_deref()).collect();
         for expected in [
-            "channel-rail-plate",
+            "channel-pill-plate",
+            "channels-plate",
+            "members-plate",
             "back-plate",
             "breadcrumb-plate",
             "post-status-plate",
@@ -1967,8 +1966,8 @@ fn glass_plates_sit_exactly_under_their_faces() {
             );
         }
         assert!(
-            keys.iter().any(|k| k.starts_with("menu-")),
-            "{name}: no menu plates"
+            !keys.iter().any(|k| k.starts_with("menu-")),
+            "{name}: the solid list blurs: {keys:?}"
         );
         for plate in plates {
             let face = face_of(&all, plate);
@@ -2006,7 +2005,7 @@ fn glass_plates_sit_exactly_under_their_faces() {
                 .accessibility_action("back", click, None)
         );
         stepper.step_frames(60).expect("closed");
-        assert!(!stepper.state().channels_open, "{name}");
+        assert!(stepper.state().lists.open().is_none(), "{name}");
         let all = elements(&stepper);
         let tree = stepper.runtime().accessibility_json().to_string();
         let back = keyed(&all, "back").label.clone().expect("back label");
@@ -2042,7 +2041,6 @@ fn the_back_button_stays_drawn_as_taps_open_and_close_the_channel_menu() {
     ] {
         let mut stepper = scene("chat", PHONE, true, glass(true));
         stepper.runtime_mut().set_system_reduced_motion(reduced);
-        // More channels than the rail has tabs for, so it offers the menu.
         stepper.update(|s: &mut AppState, _: &mut Tx| {
             let chat = s.model.chat.as_mut().expect("chat");
             let channels = chat.reader.channels.as_mut().expect("channels");
@@ -2064,7 +2062,7 @@ fn the_back_button_stays_drawn_as_taps_open_and_close_the_channel_menu() {
         assert!(light - dark > 60, "no arrow");
         for open in [true, false, true, false] {
             if open {
-                tap(&mut stepper, "channel-menu");
+                tap(&mut stepper, "channels");
             } else {
                 let runtime = stepper.runtime_mut();
                 runtime.pointer_down(40.0, 500.0);
@@ -2072,7 +2070,7 @@ fn the_back_button_stays_drawn_as_taps_open_and_close_the_channel_menu() {
             }
             for frame in 0..frames {
                 stepper.step_by(seconds).expect("frame");
-                assert_eq!(stepper.state().channels_open, open);
+                assert_eq!(stepper.state().lists.open().is_some(), open);
                 let case =
                     format!("reduced: {reduced}, open: {open}, frame {frame} of {seconds:.3} s");
                 let all = elements(&stepper);
@@ -2187,12 +2185,9 @@ fn a_whole_touch_beside_the_channel_menu_closes_it() {
         runtime.touch(1, TouchPhase::Ended, x, y, 1.05);
         stepper.step_frames(60).expect("touched");
     };
-    // Between the first two items, then beside them.
-    let [x, y, w, _] = keyed(&elements(&stepper), "channel-menu-items").rect;
-    touch(&mut stepper, x + w / 2.0, y + 4.0 + 42.0 + 3.0);
-    assert!(stepper.state().channels_open, "a gap closed the menu");
-    touch(&mut stepper, x - 40.0, y + 100.0);
-    assert!(!stepper.state().channels_open);
+    let [x, y, ..] = keyed(&elements(&stepper), "channel-menu-items").rect;
+    touch(&mut stepper, x - 40.0, y + 120.0);
+    assert!(stepper.state().lists.open().is_none());
 }
 
 /// Green levels at `points` of the last frame.
@@ -2911,15 +2906,15 @@ fn a_consent_request_over_the_channel_menu_isolates_it() {
     runtime.pointer_up(8.0, 120.0);
     stepper.step_frames(60).expect("tapped beside");
     assert!(stepper.state().model.prompt().is_some());
-    assert!(stepper.state().channels_open);
+    assert!(stepper.state().lists.open().is_some());
 
     stepper.update(|s: &mut AppState, _: &mut Tx| s.act(|model| model.answer_prompt(false)));
     stepper.step_frames(60).expect("answered");
-    assert!(stepper.state().channels_open);
+    assert!(stepper.state().lists.open().is_some());
     let runtime = stepper.runtime_mut();
     assert!(runtime.accessibility_action("back", click, None));
     stepper.step_frames(60).expect("closed");
-    assert!(!stepper.state().channels_open);
+    assert!(stepper.state().lists.open().is_none());
 }
 
 #[test]
@@ -2939,16 +2934,19 @@ fn plated_controls_still_take_taps() {
             .is_some_and(|chat| chat.position.follows),
         "jump circle missed the tap"
     );
-    stepper.update(|s: &mut AppState, _: &mut Tx| s.channels_open = true);
+    stepper.update(|s: &mut AppState, _: &mut Tx| s.show_list(Some(Side::Channels)));
     stepper.step_frames(60).expect("menu");
     let item = elements(&stepper)
         .into_iter()
         .filter_map(|element| element.key)
-        .find(|key| key.starts_with("menu-") && !key.ends_with("-plate"))
+        .find(|key| key.starts_with("menu-"))
         .expect("menu item");
     tap(&mut stepper, &item);
     stepper.step_frames(30).expect("chosen");
-    assert!(!stepper.state().channels_open, "menu item missed the tap");
+    assert!(
+        stepper.state().lists.open().is_none(),
+        "menu item missed the tap"
+    );
     tap(&mut stepper, "back");
     stepper.step_frames(60).expect("back");
     assert_eq!(stepper.state().model.page, crate::model::Page::Workspaces);
@@ -3586,10 +3584,7 @@ fn what_lies_under_the_channel_menu_takes_no_input() {
     let mut stepper = scene("chat", PHONE, true, glass(true));
     stepper.update(|s: &mut AppState, _: &mut Tx| s.type_draft("hello"));
     stepper.step_frames(10).expect("typed");
-    tap(&mut stepper, "draft");
-    stepper.step_frames(10).expect("focused");
-    assert!(keyed(&elements(&stepper), "draft").focused);
-    stepper.update(|s: &mut AppState, _: &mut Tx| s.show_channels(true));
+    stepper.update(|s: &mut AppState, _: &mut Tx| s.show_list(Some(Side::Channels)));
     stepper.step_frames(60).expect("open");
     let untouched = |stepper: &Stepper| {
         let state = stepper.state();
@@ -3614,10 +3609,10 @@ fn what_lies_under_the_channel_menu_takes_no_input() {
     );
     back(&mut stepper, BackGestureEvent::Cancelled);
     stepper.step_frames(60).expect("cancelled");
-    assert!(stepper.state().channels_open);
+    assert!(stepper.state().lists.open().is_some());
     untouched(&stepper);
 
-    // Every way to close it gives the draft its focus back, and never sends it.
+    // No way to close it sends the draft, or starts writing there: that would open the keyboard.
     let close: [fn(&mut Stepper); 5] = [
         |stepper| {
             for _ in 0..12 {
@@ -3641,10 +3636,10 @@ fn what_lies_under_the_channel_menu_takes_no_input() {
     for (way, close) in close.into_iter().enumerate() {
         close(&mut stepper);
         stepper.step_frames(60).expect("closed");
-        assert!(!stepper.state().channels_open, "way {way}");
+        assert!(stepper.state().lists.open().is_none(), "way {way}");
         untouched(&stepper);
-        assert_eq!(focused(&stepper).as_deref(), Some("draft"), "way {way}");
-        stepper.update(|s: &mut AppState, _: &mut Tx| s.show_channels(true));
+        assert_ne!(focused(&stepper).as_deref(), Some("draft"), "way {way}");
+        stepper.update(|s: &mut AppState, _: &mut Tx| s.show_list(Some(Side::Channels)));
         stepper.step_frames(60).expect("open again");
         assert_ne!(focused(&stepper).as_deref(), Some("draft"), "way {way}");
     }
@@ -3652,9 +3647,9 @@ fn what_lies_under_the_channel_menu_takes_no_input() {
     // A tap beside the menu closes it and does nothing else.
     tap(&mut stepper, "post");
     stepper.step_frames(60).expect("tapped beside");
-    assert!(!stepper.state().channels_open);
+    assert!(stepper.state().lists.open().is_none());
     untouched(&stepper);
-    assert_eq!(focused(&stepper).as_deref(), Some("draft"));
+    assert_ne!(focused(&stepper).as_deref(), Some("draft"));
 }
 
 #[test]
@@ -3682,22 +3677,6 @@ fn what_shows_beside_a_carried_new_workspace_page_takes_no_input() {
     stepper.step_frames(60).expect("cancelled");
     let settled = elements(&stepper);
     assert_eq!(keyed(&settled, &page).scale, 1.0);
-}
-
-#[test]
-fn a_back_gesture_rolls_up_the_channel_menu() {
-    let mut stepper = scene("chat-channels", PHONE, true, glass(true));
-    stepper.step_frames(60).expect("open");
-    let full = keyed(&elements(&stepper), "channel-menu-drop").rect[3];
-    let items = keyed(&elements(&stepper), "channel-menu-items").rect[3];
-    assert!((full - items).abs() < 0.5, "menu {full} around {items}");
-    let held = keyed(&hold_back(&mut stepper, 0.5), "channel-menu-drop").rect[3];
-    assert!((held - full / 2.0).abs() < 0.5);
-    back(&mut stepper, BackGestureEvent::Cancelled);
-    stepper.step_frames(60).expect("cancelled");
-    assert!(stepper.state().channels_open);
-    let settled = keyed(&elements(&stepper), "channel-menu-drop").rect[3];
-    assert!((settled - full).abs() < 0.5);
 }
 
 #[test]
@@ -3742,9 +3721,9 @@ const CARRIED: [Carried; 6] = [
     }),
     (
         "chat-channels",
-        BackLayer::ChannelMenu,
-        "channel-menu-drop",
-        |e| e.opacity,
+        BackLayer::ChatList,
+        "menu-channel-team",
+        |e| -e.rect[0],
     ),
 ];
 
@@ -3793,12 +3772,12 @@ fn poses(stepper: &mut Stepper, key: &str, shows: fn(&ElementInfo) -> f32) -> Ve
 
 #[test]
 fn a_committed_gesture_goes_on_from_the_pose_it_was_let_go_in() {
-    for (name, layer, key, shows) in CARRIED {
+    for (name, layer, own, shows) in CARRIED {
         // Android can deliver the last step and the release before the same frame.
         for steps in [&[][..], &[0.7], &[0.5, 0.41]] {
             let case = format!("{name} after {steps:?}");
             let mut stepper = scene(name, PHONE, true, glass(true));
-            let key = carried_key(&stepper, layer, key);
+            let key = carried_key(&stepper, layer, own);
             let rest = pose(&stepper, &key, shows).expect("open");
             hold_back(&mut stepper, 0.4);
             let held = pose(&stepper, &key, shows).expect("held");
@@ -3814,11 +3793,19 @@ fn a_committed_gesture_goes_on_from_the_pose_it_was_let_go_in() {
             };
             assert!(closed, "{case} waited");
             let poses = poses(&mut stepper, &key, shows);
-            assert!(poses.len() > 5, "{case} vanished: {held}, then {poses:?}");
+            // A row let go of near its end, at speed, has only a few frames left to go.
+            let few = if layer == BackLayer::ChatList { 2 } else { 5 };
+            assert!(poses.len() > few, "{case} vanished: {held}, then {poses:?}");
             assert!(poses.len() < 40, "{case} stayed: {poses:?}");
             let near = 0.5 * (rest - held);
             assert!(near > 0.0, "{case} was not held: {held} of {rest}");
-            assert!((poses[0] - held).abs() < near, "{case}: {held}, {poses:?}");
+            // A surface may first show the last step, which no frame had shown.
+            let mut shown = scene(name, PHONE, true, glass(true));
+            let same = carried_key(&shown, layer, own);
+            hold_back(&mut shown, *steps.last().unwrap_or(&0.4));
+            let last = pose(&shown, &same, shows).expect("last step");
+            let jump = (poses[0] - last).abs();
+            assert!(jump < near, "{case}: {held}, {last}, {poses:?}");
             assert!(poses[0] <= held + 0.001, "{case} went back: {poses:?}");
             assert!(
                 poses.windows(2).all(|two| two[1] <= two[0] + 0.001),
@@ -4988,7 +4975,7 @@ fn system_bars_leave_fixed_controls_in_place() {
     let controls = [
         ("home", "manage-sessions", false),
         ("home", "settings", true),
-        ("chat", "channel-rail", true),
+        ("chat", "channel-pill", true),
         ("chat", "composer", false),
         ("new-workspace", "create-workspace", true),
     ];

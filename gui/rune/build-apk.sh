@@ -26,6 +26,7 @@ case "$profile" in
     *) printf 'Unknown profile: %s (debug or release)\n' "$profile" >&2; exit 2 ;;
 esac
 source "$host_dir/variant.sh"
+if [[ $variant == experiment ]]; then build_flags+=(--features preview-fps); fi
 name+=-$origin
 
 # File order, javac's encoding and entry times must not depend on the machine. Cargo's symbol names

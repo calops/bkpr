@@ -26,7 +26,7 @@ use bkpr_foreground_transport::{
     download_attachment_with_progress, enroll_ssh_key, find_workspace_channel, list_existing_panes,
     list_existing_sessions, list_managed_harnesses, list_workspace_channels, new_post_key,
     pane_input_channel, post_channel, read_attachment, read_attachment_preview,
-    read_channel_history, read_channel_member_names, upload_channel_file, watch_channel,
+    read_channel_history, read_channel_roster, upload_channel_file, watch_channel,
     watch_existing_with_input, watch_role_approvals, watch_usage,
 };
 use bkpr_mobile_core::chat_draft::PostRequest;
@@ -1503,14 +1503,8 @@ fn connected(command: Command, state: &mut State, sink: Sink, services: &Arc<Ser
                     pin,
                     identity,
                 } = &*endpoint;
-                let read = read_channel_member_names(
-                    config,
-                    pin,
-                    identity,
-                    &at.session,
-                    &at.channel,
-                    DEADLINE,
-                );
+                let read =
+                    read_channel_roster(config, pin, identity, &at.session, &at.channel, DEADLINE);
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => {},
@@ -1726,6 +1720,7 @@ async fn publish(
         post.text,
         post.attachments,
         post.attachment_spans,
+        post.mentions,
         key,
         DEADLINE,
         cancel.cancelled(),

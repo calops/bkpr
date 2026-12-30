@@ -16,10 +16,10 @@ The app keeps the pages, flow, labels, palette, glass controls and states of the
 | Verify / password dialogs | Unpinned remotes are probed (`discover_host_key`) and the fingerprint is shown; the pin is stored only after **Trust and connect**. A refused device key opens the password dialog. Installing the key (`enroll_ssh_key`) is off until ticked; the password is never stored. |
 | Workspaces | Usage card (`WatchUsage`), workspace cards with project tint, status, harness icons, expandable pane rows, **Open chat**, **New shell** and **New agent**; floating **New workspace** page. |
 | Pane | Breadcrumb, live terminal well (canonical scene projected to a Rune grid; viewport reported from layout), hardware keys, line composer, explicit input state. |
-| Chat | Channel rail, tinted user posts, colored agent names and known harness icons, Coordinator badges, addressed recipients, Markdown, intents/tags, reply sources, attachments with thumbnail preview and save, [chat widgets](../../docs/reference.md) (on Linux with a `bkpr-widget-host` beside the program), upload with draft chips, older-history paging, jump to latest, post receipts. |
+| Chat | The current channel in a pill between two buttons: Members (left) and Channels (right, last visited first). Either list floats at its side above the composer and also follows a sideways swipe. Picking a member mentions them in the draft, in the color of their name, as mentions show in posts. Tinted user posts, colored agent names and known harness icons, Coordinator badges, addressed recipients, Markdown, intents/tags, reply sources, attachments with thumbnail preview and save, [chat widgets](../../docs/reference.md) (on Linux with a `bkpr-widget-host` beside the program), upload with draft chips, older-history paging, jump to latest, post receipts. |
 | Settings, approvals | **Appearance**: a Glass effects switch (off makes every glass surface solid: no blur, no transparency, but still its shadow) and sliders for blur radius and tint opacity, applied live and saved to `appearance.json` in the app's private files (desktop: `--appearance PATH`); download destination and notifications status; workspace Coordinator consent dialog. On Android, glass needs Android 17: before it every glass surface is solid and Settings says so instead of offering the controls, and the stored preference is kept. |
 
-Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate, switches slide, the channel rail indicator glides. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
+Motion has two paces (feedback 240 ms, navigation 300 ms, cubic(0.22, 0.80, 0.18, 1)): pages grow in from 0.9 scale and recede on back, dialogs rise with a fading scrim, toasts rise, reveals drop down, chevrons rotate and switches slide. In the chat's lists each pill moves for 500 ms, starting 40 ms after its neighbour. The top pill leads both opening and dismissal. Only visible rows count. A swipe or Back moves the wave by hand and it continues at the speed of release, leaving the keyboard as it was. Rune honours the system reduce-motion setting; idle pages schedule no frames. Every page scrolls by touch and wheel.
 
 Sessions and Workspaces keep the last successful lists in place while they refresh. During a reconnect, the header marks the retained lists as offline, even while you scroll. You can still browse them, but opening panes or chats and creating workspaces, shells or agents need a verified connection.
 
@@ -40,6 +40,7 @@ Deliberate:
 - The device key wraps, and text uses real monospace and italic faces.
 - The chat and pane headers show the session name before the workspace.
 - Chat messages follow the system text size. Older hosts still show messages, but may not have a harness mark for the sender.
+- Members load alongside the transcript, so opening the list can show names immediately. On hosts without live membership updates, opening the list also refreshes it. Direct conversations have no member picker.
 - `Addressed:` lists the recipients recorded on a post, including on backend events. It uses a name recorded with the post when available; otherwise it uses the exact channel member's name or their ID.
 - Status pills wrap instead of running off the screen.
 - A page scrolls from anywhere across its width, not only over its column.
@@ -55,7 +56,7 @@ Defects of the Slint app that are not copied: overline drawn as strikethrough, t
 Known limits:
 
 - Kitty graphics aren't drawn in panes. The Slint app didn't request them either, so this isn't a regression.
-- On Android 17 and later, floating controls share one blurred view of the page. A menu blurs the page behind it, not other controls. Opening usage details blurs the whole workspace page once, including its floating controls.
+- On Android 17 and later, floating controls share one blurred view of the page. Channels and Members use solid pills so the gaps stay sharp and even long lists leave the header and composer blurred. Opening usage details blurs the whole workspace page once, including its floating controls.
 - While Android has blur turned off, for example to save power, glass is solid and Settings says why. If the phone repeatedly fails to draw the controls over the blur, they stay solid until Android recreates the view. Neither case changes your saved preference.
 - Emulator frame times describe the guest compositor, not how smoothly the app scrolls on a phone.
 
@@ -76,6 +77,7 @@ cargo run -j8 --bin bkpr-rune                         # windowed offline demo
 cargo run -j8 --bin bkpr-rune -- --snap ../../target/smoke/rune/scenes/chat.png --scene chat
 #   scenes (`--list-scenes`): home manage profile settings verify password workspaces
 #   new-workspace pane chat chat-editorial chat-recipients chat-attachments chat-channels
+#   chat-many-channels chat-members chat-mention chat-swipe
 #   chat-widgets settings-solid chat-solid; add `--theme light` for light mode
 cargo run -j8 --release --bin bkpr-rune -- --perf ../../target/smoke/rune/perf.json
 #   headless GPU frame times at default (4 pt) and minimum (1 pt) blur and with glass off
@@ -126,6 +128,8 @@ The **Android APKs** workflow builds the debug app for pull requests, `main` and
 The official app's version comes from the root `Cargo.toml`: Bkpr 1.23.4 has version code 1023004, and so do its prereleases. A release tag must name that version. The Slint releases all had code 1. Android refuses a lower code, so an installed Rune release can't go back to one of them, or to an older Rune release, without being uninstalled, which deletes its SSH key and saved hosts. Undo a bad release with a newer one.
 
 The `experiment` variant, `dev.bkpr.rune.experiment`, installs beside the official app. CI doesn't build it.
+
+The preview shows Rune's submitted frames per second in the top right. A frame drawing both the page and the glass counts once. `idle` means the app isn't drawing continuously. This isn't the screen refresh rate or proof of display. Turn it off in **Settings → Appearance → FPS counter**.
 
 Every APK contains the library that runs chat widgets, each in an isolated service process. It has its own Rust version and lock file, so [build it first](#running-it), for the same ABI and profile. `build-apk.sh` refuses one that doesn't match the checkout. Nothing limits the native memory of those processes yet ([#371](https://github.com/calops/bkpr/issues/371)).
 

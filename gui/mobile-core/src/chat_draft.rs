@@ -5,9 +5,11 @@
 
 use crate::chat_history::file_glyph;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, ChannelAttachmentSpan, ChannelEntry, MAX_ATTACHMENTS, MAX_POST_BYTES,
-    PaneCatalog, SessionInfo,
+    AttachmentDescriptor, ChannelAttachmentSpan, ChannelEntry, ChannelMentionSpan,
+    ChannelRosterEntry, MAX_ATTACHMENTS, MAX_MENTIONS, MAX_POST_BYTES, PaneCatalog, PostMentions,
+    SessionInfo,
 };
+use bkpr_protocol::channels::{Participant, ParticipantKind};
 use std::ops::Range;
 
 // Refuse a new draft rather than evicting an existing unsent one.
@@ -16,6 +18,10 @@ const DRAFT_CAPACITY: &str = "Too many drafts. Clear one before starting another
 /// Status of a post whose delivery could not be confirmed.
 pub const POST_UNKNOWN: &str = "Delivery unconfirmed. Not retried. Check history before reposting.";
 const PARTIAL_MARKER: &str = "Select the entire attachment marker to remove it.";
+const QUOTED_MENTION: &str =
+    "A mention is now in code, a quote or a link. Move or remove it before sending.";
+const REBOUND_MENTION: &str =
+    "A mentioned agent restarted. Remove their mentions and pick them again.";
 const AMBIGUOUS_MARKER: &str =
     "Could not locate this edit around the attachment. Select the text to edit.";
 
@@ -67,6 +73,17 @@ pub struct Draft {
     /// Delivery state.
     pub phase: Phase,
     files: Vec<DraftAttachment>,
+    mentions: Vec<DraftMention>,
+}
+
+/// A member the user picked, and where the draft names them. Typing the same text never makes one,
+/// and an edit inside its text leaves that as plain text that addresses nobody.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DraftMention {
+    /// Exact UTF-8 byte range in the draft, `@` included.
+    pub range: Range<usize>,
+    /// The member as picked, with the binding a post must carry.
+    pub member: ChannelRosterEntry,
 }
 
 /// A staged file as the composer lists it.
@@ -110,6 +127,8 @@ pub struct PostRequest {
     pub attachments: Vec<AttachmentDescriptor>,
     /// Exact ranges of the staged captions in the submitted body.
     pub attachment_spans: Vec<ChannelAttachmentSpan>,
+    /// The members the draft still names.
+    pub mentions: PostMentions,
 }
 
 /// Editor selection as UTF-8 offsets; negative when unknown.
@@ -172,6 +191,7 @@ impl Draft {
             text,
             phase: Phase::Idle,
             files: Vec::new(),
+            mentions: Vec::new(),
         }
     }
 
@@ -209,6 +229,55 @@ impl Draft {
         self.files.iter().map(|file| &file.row)
     }
 
+    /// The members the draft names, in no particular order.
+    pub fn mentions(&self) -> &[DraftMention] {
+        &self.mentions
+    }
+
+    fn post_mentions(&self) -> Result<PostMentions, &'static str> {
+        let mut mentions = PostMentions::default();
+        if self.mentions.is_empty() {
+            return Ok(mentions);
+        }
+        let literal = literal_ranges(&self.text);
+        for DraftMention { range, member } in &self.mentions {
+            if literal
+                .iter()
+                .any(|literal| literal.start < range.end && range.start < literal.end)
+            {
+                return Err(QUOTED_MENTION);
+            }
+            let id = &member.participant.id;
+            if !mentions.participants.contains(id) {
+                mentions.participants.push(id.clone());
+                mentions.bindings.extend(member.binding.clone());
+            } else if (member.binding.as_ref())
+                .is_some_and(|binding| !mentions.bindings.contains(binding))
+            {
+                return Err(REBOUND_MENTION);
+            }
+            mentions.spans.push(ChannelMentionSpan {
+                start: range.start as u32,
+                end: range.end as u32,
+                participant_id: id.clone(),
+            });
+        }
+        mentions.spans.sort_unstable_by_key(|span| span.start);
+        Ok(mentions)
+    }
+
+    /// Follow an insertion of `length` bytes at `at`, which is in no mention's middle.
+    fn shift_mentions(&mut self, at: usize, length: usize) {
+        self.mentions.retain_mut(|mention| {
+            let range = &mut mention.range;
+            if at <= range.start {
+                range.start += length;
+                range.end += length;
+            }
+            at <= range.start || at >= range.end
+        });
+    }
+
     /// Whether a file is still uploading.
     pub fn is_uploading(&self) -> bool {
         self.uploading().is_some()
@@ -242,9 +311,50 @@ impl Draft {
                 later.range.end -= file.range.len();
             }
         }
+        for mention in &mut self.mentions {
+            if mention.range.start >= file.range.end {
+                mention.range.start -= file.range.len();
+                mention.range.end -= file.range.len();
+            }
+        }
         self.renumber([&self.text[..file.range.start], &self.text[file.range.end..]].concat());
         file
     }
+}
+
+/// What Markdown shows literally or as its own control in `text`: code, quotes and links.
+fn literal_ranges(text: &str) -> Vec<Range<usize>> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES;
+    Parser::new_ext(text, options)
+        .into_offset_iter()
+        .filter(|(event, _)| {
+            matches!(
+                event,
+                Event::Code(_)
+                    | Event::Start(
+                        Tag::CodeBlock(_)
+                            | Tag::BlockQuote(_)
+                            | Tag::Link { .. }
+                            | Tag::Image { .. }
+                            | Tag::HtmlBlock
+                    )
+            )
+        })
+        .map(|(_, range)| range)
+        .collect()
+}
+
+/// How a mention of `member` reads: `@` and their name on one line.
+fn mention_text(member: &Participant) -> String {
+    let name = member.display_name.chars().map(|character| {
+        if character.is_control() {
+            ' '
+        } else {
+            character
+        }
+    });
+    std::iter::once('@').chain(name).collect()
 }
 
 fn marker_edit(marker: &Range<usize>, replaced: Range<usize>, inserted: usize) -> MarkerEdit {
@@ -408,6 +518,17 @@ impl Composer {
                         return Err(PARTIAL_MARKER.into());
                     }
                 }
+                // A mention is only text: one the edit splits, or can't be told apart from its
+                // like, stops being one instead of holding up the edit.
+                let old = &draft.text;
+                draft.mentions.retain_mut(|mention| {
+                    let edit = reconcile_marker(old, &text, &mention.range, before, after);
+                    let Ok(MarkerEdit::KeepAt(start)) = edit else {
+                        return false;
+                    };
+                    mention.range = start..start + mention.range.len();
+                    true
+                });
                 let mut edits = edits.into_iter();
                 draft
                     .files
@@ -459,6 +580,62 @@ impl Composer {
             }
         }
         Ok(())
+    }
+
+    /// Name `member` in the draft in place of `selection`, followed by a space, and remember
+    /// exactly whom. Returns the caret after it and the upload whose marker it replaced, or a
+    /// status message, having changed nothing.
+    pub fn mention(
+        &mut self,
+        target: Target<'_>,
+        member: &ChannelRosterEntry,
+        selection: Selection,
+    ) -> Result<(i32, Option<u64>), String> {
+        if member.participant.kind != ParticipantKind::User && member.binding.is_none() {
+            return Err("This member can't be mentioned right now.".into());
+        }
+        let text = self.text(target).unwrap_or_default();
+        let replaced = selection
+            .range(text)
+            .ok_or("Mention not added: the draft cursor changed.")?;
+        let kept = self.draft(target).map_or(0, |draft| {
+            let clear =
+                |range: &Range<usize>| range.end <= replaced.start || replaced.end <= range.start;
+            let mentions = draft.mentions.iter();
+            mentions.filter(|mention| clear(&mention.range)).count()
+        });
+        if kept >= MAX_MENTIONS {
+            return Err(format!("A post can hold {MAX_MENTIONS} mentions."));
+        }
+        let before = &text[..replaced.start];
+        let after = &text[replaced.end..];
+        let name = mention_text(&member.participant);
+        // Not part of the word before it, and one space from whatever follows.
+        let lead = if before.ends_with(|c: char| !c.is_whitespace()) {
+            " "
+        } else {
+            ""
+        };
+        let trail = if after.starts_with(' ') { "" } else { " " };
+        let start = replaced.start + lead.len();
+        let end = start + name.len();
+        let edited = [before, lead, &name, trail, after].concat();
+        let caret = end + trail.len();
+        let revision = self.draft_revision;
+        let collapsed = Selection {
+            anchor: caret as i32,
+            caret: caret as i32,
+        };
+        let cancelled = self.edit_at(target, edited, selection, collapsed)?;
+        if self.draft_revision == revision {
+            return Err("The draft can't change right now.".into());
+        }
+        let index = self.index(target).expect("the draft just edited");
+        self.drafts[index].mentions.push(DraftMention {
+            range: start..end,
+            member: member.clone(),
+        });
+        Ok(((end + 1) as i32, cancelled))
     }
 
     /// Insert a caption at a UTF-8 boundary and reserve its exact upload identity.
@@ -522,6 +699,7 @@ impl Composer {
                 file.range.end += marker.len();
             }
         }
+        draft.shift_mentions(caret, marker.len());
         draft.files.push(DraftAttachment {
             id,
             row: DraftFile {
@@ -656,6 +834,13 @@ impl Composer {
         if draft.uploading().is_some() || (draft.files.is_empty() && draft.text.trim().is_empty()) {
             return None;
         }
+        let mentions = match draft.post_mentions() {
+            Ok(mentions) => mentions,
+            Err(error) => {
+                draft.phase = Phase::Rejected(error.into());
+                return None;
+            }
+        };
         let mut attachments = Vec::with_capacity(draft.files.len());
         let mut attachment_spans = Vec::with_capacity(draft.files.len());
         for file in &draft.files {
@@ -675,6 +860,7 @@ impl Composer {
             text: draft.text.clone(),
             attachments,
             attachment_spans,
+            mentions,
         })
     }
 
@@ -685,6 +871,7 @@ impl Composer {
         if matches!(phase, Phase::Accepted) {
             draft.text = String::new();
             draft.files.clear();
+            draft.mentions.clear();
             self.draft_revision += 1;
         }
         draft.phase = phase;
@@ -776,6 +963,193 @@ mod tests {
         assert_eq!(composer.begin(team).unwrap().text.as_str(), "team draft");
         composer.finish(Phase::Rejected("rejected".into()));
         assert_eq!(composer.begin(desk).unwrap().text.as_str(), "desk draft");
+    }
+
+    fn member(id: &str, name: &str) -> ChannelRosterEntry {
+        use bkpr_protocol::channels::{ChannelMentionBinding, ParticipantId};
+        ChannelRosterEntry {
+            participant: Participant {
+                id: ParticipantId(id.into()),
+                kind: ParticipantKind::Agent,
+                display_name: name.into(),
+            },
+            binding: Some(ChannelMentionBinding {
+                participant_id: ParticipantId(id.into()),
+                launch_id: format!("launch-{id}"),
+                binding_generation: 1,
+            }),
+            role: None,
+        }
+    }
+
+    fn named(composer: &Composer, at: Target<'_>) -> Vec<(String, String)> {
+        let draft = composer.draft(at).unwrap();
+        let mentions = draft.mentions().iter().map(|mention| {
+            (
+                draft.text[mention.range.clone()].to_owned(),
+                mention.member.participant.id.as_ref().to_owned(),
+            )
+        });
+        mentions.collect()
+    }
+
+    fn at(offset: usize) -> Selection {
+        selection(offset as i32, offset as i32)
+    }
+
+    #[test]
+    fn a_picked_member_is_named_at_the_caret_and_addressed_with_the_exact_binding() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        composer.edit(desk, "é ask  @Mira".into()).unwrap();
+        // Typed text of the same name addresses nobody.
+        let mira = member("mira", "Mira");
+        let (caret, cancelled) = composer.mention(desk, &mira, at("é ask ".len())).unwrap();
+        assert_eq!(cancelled, None);
+        assert_eq!(composer.text(desk), Some("é ask @Mira @Mira"));
+        assert_eq!(caret as usize, "é ask @Mira ".len());
+        // The same name and a second mention of the same agent keep their own ranges.
+        let twin = member("twin", "Mira");
+        let end = composer.text(desk).unwrap().len();
+        composer.mention(desk, &twin, at(end)).unwrap();
+        composer.mention(desk, &mira, at(0)).unwrap();
+        assert_eq!(composer.text(desk), Some("@Mira é ask @Mira @Mira @Mira "));
+        let post = composer.begin(desk).unwrap();
+        let ids = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| (*id).into()).collect() };
+        let participants: Vec<_> = (post.mentions.participants.iter())
+            .map(|id| id.as_ref().to_owned())
+            .collect();
+        assert_eq!(participants, ids(&["mira", "twin"]));
+        let launches: Vec<_> = (post.mentions.bindings.iter())
+            .map(|binding| binding.launch_id.clone())
+            .collect();
+        assert_eq!(launches, ids(&["launch-mira", "launch-twin"]));
+        let spans: Vec<_> = (post.mentions.spans.iter())
+            .map(|span| {
+                let text = &post.text[span.start as usize..span.end as usize];
+                assert_eq!(text, "@Mira");
+                (span.start, span.participant_id.as_ref())
+            })
+            .collect();
+        assert_eq!(spans, [(0, "mira"), (13, "mira"), (25, "twin")]);
+    }
+
+    #[test]
+    fn an_edit_moves_a_mention_and_one_inside_it_leaves_plain_text() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        let mira = member("mira", "Mira");
+        composer.mention(desk, &mira, at(0)).unwrap();
+        let mut edit = |text: &str, before, after| {
+            composer
+                .edit_at(desk, text.into(), at(before), at(after))
+                .unwrap();
+            named(&composer, desk)
+        };
+        let whole = vec![("@Mira".to_owned(), "mira".to_owned())];
+        assert_eq!(edit("hey @Mira ", 0, 4), whole);
+        assert_eq!(edit("hey @Mira ok", 10, 12), whole);
+        // Without one of its letters it is no longer the picked name.
+        assert_eq!(edit("hey @Mra ok", 7, 6), []);
+        assert_eq!(
+            edit("hey @Mira ok", 6, 7),
+            [],
+            "typing it again picks nobody"
+        );
+        let post = composer.begin(desk).unwrap();
+        assert_eq!(post.mentions, PostMentions::default());
+        assert_eq!(post.text, "hey @Mira ok");
+    }
+
+    #[test]
+    fn mentions_and_attachment_markers_move_each_other() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        let mira = member("mira", "Mira");
+        composer.mention(desk, &mira, at(0)).unwrap();
+        composer
+            .begin_upload(desk, "a.txt".into(), 0, "text/plain")
+            .unwrap();
+        assert_eq!(composer.text(desk), Some("[File 1]@Mira "));
+        assert_eq!(named(&composer, desk)[0].0, "@Mira");
+        assert!(composer.mention(desk, &mira, at(3)).is_err());
+        assert_eq!(composer.text(desk), Some("[File 1]@Mira "));
+        let (_, cancelled) = composer.mention(desk, &mira, selection(0, 8)).unwrap();
+        assert!(cancelled.is_some(), "it replaced the uploading file");
+        assert_eq!(composer.text(desk), Some("@Mira @Mira "));
+        assert_eq!(named(&composer, desk).len(), 2);
+        let (_, end) = composer
+            .begin_upload(desk, "b.txt".into(), 0, "text/plain")
+            .unwrap();
+        assert_eq!(end, 8);
+        composer.cancel_uploading(None);
+        assert_eq!(composer.text(desk), Some("@Mira @Mira "));
+        assert!(
+            named(&composer, desk)
+                .iter()
+                .all(|(text, _)| text == "@Mira")
+        );
+    }
+
+    #[test]
+    fn a_draft_full_of_mentions_takes_another_only_in_place_of_one() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        let (mira, ren) = (member("mira", "Mira"), member("ren", "Ren"));
+        for _ in 0..MAX_MENTIONS {
+            let end = composer.text(desk).unwrap_or_default().len();
+            composer.mention(desk, &mira, at(end)).unwrap();
+        }
+        let full = composer.text(desk).unwrap().to_owned();
+        // At either edge of a mention nothing makes room.
+        for caret in [0, 5, full.len()] {
+            assert!(composer.mention(desk, &ren, at(caret)).is_err(), "{caret}");
+        }
+        assert_eq!(composer.text(desk), Some(full.as_str()));
+        assert_eq!(named(&composer, desk).len(), MAX_MENTIONS);
+
+        composer.mention(desk, &ren, selection(0, 5)).unwrap();
+        let mentions = named(&composer, desk);
+        assert_eq!(mentions.len(), MAX_MENTIONS);
+        assert!(mentions.contains(&("@Ren".into(), "ren".into())));
+        let whole = composer.text(desk).unwrap().len();
+        composer
+            .mention(desk, &ren, selection(0, whole as i32))
+            .unwrap();
+        assert_eq!(composer.text(desk), Some("@Ren "));
+        assert_eq!(named(&composer, desk).len(), 1);
+    }
+
+    #[test]
+    fn a_mention_that_would_not_read_as_one_is_never_sent() {
+        let mut composer = Composer::default();
+        let desk = target("desk");
+        let mira = member("mira", "Mira");
+        for (before, after) in [("`", "`"), ("> ", ""), ("```\n", "\n```"), ("[", "](x)")] {
+            composer.mention(desk, &mira, at(0)).unwrap();
+            let opened = format!("{before}@Mira ");
+            let length = before.len();
+            composer
+                .edit_at(desk, opened.clone(), at(0), at(length))
+                .unwrap();
+            let closed = format!("{opened}{after}");
+            let (from, to) = (at(opened.len()), at(closed.len()));
+            composer.edit_at(desk, closed.clone(), from, to).unwrap();
+            assert_eq!(named(&composer, desk).len(), 1, "{closed}");
+            assert!(composer.begin(desk).is_none(), "{closed}");
+            assert!(composer.draft(desk).unwrap().status().contains("mention"));
+            assert_eq!(composer.text(desk), Some(closed.as_str()));
+            composer.edit(desk, String::new()).unwrap();
+        }
+        // Picked again after a restart, the draft would address two bindings of one agent.
+        composer.mention(desk, &mira, at(0)).unwrap();
+        let mut restarted = mira;
+        restarted.binding.as_mut().unwrap().binding_generation = 2;
+        composer.mention(desk, &restarted, at(0)).unwrap();
+        assert!(composer.begin(desk).is_none());
+        let mut unbound = restarted;
+        unbound.binding = None;
+        assert!(composer.mention(desk, &unbound, at(0)).is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use crate::markdown::Rich;
 use crate::model::{ChannelRef, Command, Event, Fault, FaultKind, Occurrence, UploadSource};
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelMemberNames, ChannelUpdate, HistoryBound,
+    AttachmentDescriptor, ChannelEntry, ChannelId, ChannelRosterEntry, ChannelUpdate, HistoryBound,
     MessageEntry, PostOutcome, SessionInfo,
 };
 use bkpr_mobile_core::chat_draft::{Composer, Draft, Phase, Selection, Target, UploadCompletion};
@@ -17,10 +17,11 @@ use bkpr_mobile_core::chat_images::{
 };
 use bkpr_mobile_core::chat_markdown::ChatBlockKind;
 use bkpr_mobile_core::chat_reader::{
-    self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, WatchState,
+    self, CatalogLookup, CatalogNext, ChatTarget, LookupState, Retry, TargetStep, Visits,
+    WatchState,
 };
 use bkpr_mobile_core::chat_widgets::{self, Widgets};
-use bkpr_protocol::channels::ParticipantId;
+use bkpr_protocol::channels::{ParticipantId, ParticipantKind};
 use bkpr_widget_client::Support;
 use rune::{FileHandle, Pixels, TextEdit};
 use std::cell::Cell;
@@ -189,7 +190,7 @@ pub struct Viewer {
     pub fallback: String,
 }
 
-/// What the status pill under the channel rail reports.
+/// What the status pill under the channel bar reports.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Status {
     /// Reading.
@@ -270,16 +271,63 @@ struct Refusal {
     shown: Cell<Option<Instant>>,
 }
 
+/// How current the channel's members are.
 #[derive(Default)]
-enum Members {
+enum Roster {
+    /// Nothing reports when they change.
     #[default]
     NoObserver,
+    /// They changed, or were never read.
     Unread,
     Reading {
         request: Occurrence,
+        /// A later change will be reported.
+        observed: bool,
         _cancel: CancelOnDrop,
     },
-    Read(ChannelMemberNames),
+    Read {
+        observed: bool,
+    },
+    Failed {
+        observed: bool,
+    },
+}
+
+/// The members of the watched channel.
+#[derive(Default)]
+struct Members {
+    roster: Roster,
+    /// What the last read found, in display order. It stays while they are read again.
+    listed: Option<Vec<ChannelRosterEntry>>,
+    /// The reader is looking at the list.
+    wanted: bool,
+}
+
+/// What the list of members shows.
+pub enum MemberList<'a> {
+    /// They are still to be read.
+    Loading,
+    /// They could not be read.
+    Failed,
+    /// The user, those with a role, then the others, each group by name.
+    Listed(&'a [ChannelRosterEntry]),
+}
+
+/// Whether a post can mention `member` now.
+pub fn mentionable(member: &ChannelRosterEntry) -> bool {
+    member.participant.kind == ParticipantKind::User || member.binding.is_some()
+}
+
+fn sort_members(members: &mut [ChannelRosterEntry]) {
+    members.sort_by_cached_key(|member| {
+        let rank = match (member.participant.kind, &member.role) {
+            (ParticipantKind::User, _) => 0,
+            (_, Some(_)) => 1,
+            _ => 2,
+        };
+        let person = &member.participant;
+        (rank, person.display_name.to_lowercase(), person.id.clone())
+    });
 }
 
 fn needs_member_names(post: &MessageEntry) -> bool {
@@ -347,6 +395,8 @@ pub struct Chat {
     watch_generation: u64,
     history_request: u64,
     members: Members,
+    /// Channels visited in the remote's other workspaces.
+    visits: Visits,
 }
 
 impl Chat {
@@ -384,6 +434,7 @@ impl Chat {
             watch_generation: 0,
             history_request: 0,
             members: Members::default(),
+            visits: Visits::default(),
         }
     }
 
@@ -401,21 +452,75 @@ impl Chat {
 
     /// The current channel member name for this exact ID, if observed.
     pub(crate) fn member_name(&self, id: &ParticipantId) -> Option<&str> {
-        match &self.members {
-            Members::Read(members) => members.get(id).map(String::as_str),
-            _ => None,
+        let listed = (self.members.listed.as_ref())
+            .filter(|_| matches!(self.members.roster, Roster::Read { observed: true }))?;
+        let member = listed.iter().find(|entry| entry.participant.id == *id)?;
+        Some(&member.participant.display_name)
+    }
+
+    /// Whether the selected channel has a list of members to show.
+    pub fn lists_members(&self) -> bool {
+        (self.reader.selected.as_ref()).is_some_and(|channel| !channel.direct)
+    }
+
+    /// What the list of members shows.
+    pub fn member_list(&self) -> MemberList<'_> {
+        match (&self.members.listed, &self.members.roster) {
+            (Some(members), _) => MemberList::Listed(members),
+            (None, Roster::Failed { .. }) => MemberList::Failed,
+            (None, _) => MemberList::Loading,
         }
     }
 
-    fn read_member_names(&mut self, needed: bool) -> Option<Command> {
-        if !needed || !self.live() || !matches!(self.members, Members::Unread) {
+    /// Take `members` as if they had just been read.
+    pub(crate) fn show_members(&mut self, mut members: Vec<ChannelRosterEntry>) {
+        sort_members(&mut members);
+        self.members.listed = Some(members);
+        self.members.roster = Roster::Read { observed: true };
+    }
+
+    /// Whether the list of members is open.
+    pub(crate) fn wants_members(&self) -> bool {
+        self.members.wanted
+    }
+
+    /// The reader opened the list of members or closed it. While it is open it follows every
+    /// reported change; opening it reads again what nothing reports on, or what failed.
+    pub fn want_members(&mut self, wanted: bool) -> Vec<Command> {
+        self.members.wanted = wanted;
+        if !wanted {
+            return Vec::new();
+        }
+        match self.members.roster {
+            Roster::Read { observed: false } | Roster::Failed { observed: false } => {
+                self.members.roster = Roster::NoObserver;
+            }
+            Roster::Failed { observed: true } => self.members.roster = Roster::Unread,
+            _ => {}
+        }
+        self.read_members(false).into_iter().collect()
+    }
+
+    /// Populate the picker with the transcript. Once populated, refresh invalidated names
+    /// when a recipient or the open list needs them.
+    fn read_members(&mut self, named: bool) -> Option<Command> {
+        let observed = match self.members.roster {
+            Roster::Unread if self.members.listed.is_none() || named || self.members.wanted => true,
+            Roster::NoObserver => false,
+            _ => return None,
+        };
+        // The roster subscription may be ready before history. Without its signal use
+        // the transcript's first Current instead; neither lane waits for the other.
+        let opening = observed && matches!(self.reader.watch, WatchState::Opening);
+        if !(opening || self.live()) || !self.lists_members() {
             return None;
         }
-        let at = self.channel_ref().filter(|at| !at.channel.direct)?;
+        let at = self.channel_ref()?;
         let request = Occurrence::fresh();
         let cancel = Cancellation::new();
-        self.members = Members::Reading {
+        self.members.roster = Roster::Reading {
             request,
+            observed,
             _cancel: CancelOnDrop(cancel.clone()),
         };
         Some(Command::ChannelMembers {
@@ -426,7 +531,8 @@ impl Chat {
     }
 
     fn retained_need_member_names(&self) -> bool {
-        matches!(self.members, Members::Unread)
+        matches!(self.members.roster, Roster::Unread)
+            && self.members.listed.is_some()
             && self.rows().any(|post| {
                 post.recipients
                     .iter()
@@ -601,9 +707,19 @@ impl Chat {
         self.composer.cancel_uploading(None);
         let composer = std::mem::take(&mut self.composer);
         let post = self.post.take();
+        let mut visits = std::mem::take(&mut self.visits);
+        let visited = self.reader.take_visited();
+        visits.keep(
+            &self.place.session.session_id,
+            &self.place.workspace_id,
+            visited,
+        );
+        let visited = visits.take(&place.session.session_id, &place.workspace_id);
         *self = Self {
             password_visit: self.password_visit,
             post,
+            visits,
+            reader: Reader::returning(visited),
             ..Self::new(place, composer)
         };
     }
@@ -630,7 +746,7 @@ impl Chat {
         if self.reader.channels.is_some() {
             self.reader.retain();
         } else {
-            self.reader = Reader::default();
+            self.reader = Reader::returning(self.reader.take_visited());
         }
     }
 
@@ -666,10 +782,18 @@ impl Chat {
         self.listing = None;
         self.watch_generation = 0;
         self.history_request = 0;
-        self.members = Members::default();
+        self.forget_members();
         self.catalog_generation = 0;
         self.close_card();
         self.widgets.clear();
+    }
+
+    /// The watch that reported on the members is over.
+    fn forget_members(&mut self) {
+        self.members = Members {
+            wanted: self.members.wanted,
+            ..Members::default()
+        };
     }
 
     fn saved_scroll(&self) -> Scroll {
@@ -783,7 +907,7 @@ impl Chat {
         };
         self.reader.watch = WatchState::Opening;
         self.watch_generation = generation;
-        self.members = Members::default();
+        self.forget_members();
         vec![Command::WatchChannel { at, generation }]
     }
 
@@ -991,6 +1115,35 @@ impl Chat {
                 self.restore_text(Some(before));
                 false
             }
+        }
+    }
+
+    /// Name a listed member in the draft at the caret, in place of what is selected. Only this
+    /// makes a post address them: a name that is typed stays text.
+    pub fn mention(&mut self, id: &ParticipantId) {
+        if !self.editable() || !self.finish_word() {
+            return;
+        }
+        let listed = self.members.listed.iter().flatten();
+        let Some(member) = listed.into_iter().find(|entry| entry.participant.id == *id) else {
+            return;
+        };
+        let Some(target) = writable_target(&self.place.session, self.reader.selected.as_ref())
+        else {
+            return;
+        };
+        match self.composer.mention(target, member, self.selection) {
+            Ok((caret, removed)) => {
+                self.dismiss();
+                self.restore_text(Some(Selection {
+                    anchor: caret,
+                    caret,
+                }));
+                if let Some(upload) = removed {
+                    self.cancel_upload(upload);
+                }
+            }
+            Err(error) => self.notify(error),
         }
     }
 
@@ -1682,13 +1835,13 @@ impl Chat {
             }
             Event::Channel(watch, update) if watch == self.watch_generation => self.updated(update),
             Event::ChannelRoster(watch) if watch == self.watch_generation => {
-                self.members = Members::Unread;
-                self.read_member_names(self.retained_need_member_names())
+                self.members.roster = Roster::Unread;
+                self.read_members(self.retained_need_member_names())
                     .into_iter()
                     .collect()
             }
             Event::ChannelEnded(watch, result) if watch == self.watch_generation => {
-                self.members = Members::default();
+                self.forget_members();
                 if let Err(fault) = result
                     && !self.retires(&fault)
                     && self.reader.watch.active()
@@ -1699,9 +1852,18 @@ impl Chat {
                 }
                 Vec::new()
             }
-            Event::ChannelMembers(request, result) if matches!(&self.members, Members::Reading { request: pending, .. } if *pending == request) =>
+            Event::ChannelMembers(request, result) if matches!(&self.members.roster, Roster::Reading { request: pending, .. } if *pending == request) =>
             {
-                self.members = Members::Read(result.unwrap_or_default());
+                let observed =
+                    matches!(self.members.roster, Roster::Reading { observed: true, .. });
+                self.members.roster = match result {
+                    Some(mut members) => {
+                        sort_members(&mut members);
+                        self.members.listed = Some(members);
+                        Roster::Read { observed }
+                    }
+                    None => Roster::Failed { observed },
+                };
                 Vec::new()
             }
             Event::History(read, result) if read == self.history_request => {
@@ -1721,7 +1883,7 @@ impl Chat {
                     false
                 };
                 let mut commands = self.advance_target();
-                commands.extend(self.read_member_names(needed));
+                commands.extend(self.read_members(needed));
                 commands
             }
             Event::Image(key, attempt, result) => {
@@ -1778,7 +1940,7 @@ impl Chat {
                 let wanted = self.reader.images.start_wanted();
                 let mut commands = self.load_images(wanted);
                 commands.extend(self.start_waiting());
-                commands.extend(self.read_member_names(self.retained_need_member_names()));
+                commands.extend(self.read_members(self.retained_need_member_names()));
                 return commands;
             }
             ChannelUpdate::Closed => {
@@ -1786,8 +1948,8 @@ impl Chat {
                 return Vec::new();
             }
         };
-        let need_members =
-            matches!(self.members, Members::Unread) && page.messages.iter().any(needs_member_names);
+        let need_members = matches!(self.members.roster, Roster::Unread)
+            && page.messages.iter().any(needs_member_names);
         let arrival = !snapshot && self.takes_arrivals();
         let change = self.reader.live_page(page, snapshot, self.position.follows);
         if change == LiveChange::Replace {
@@ -1795,13 +1957,13 @@ impl Chat {
         }
         self.reader.clear_obsolete_history_failure();
         let mut commands = self.advance_target();
-        commands.extend(self.read_member_names(need_members));
+        commands.extend(self.read_members(need_members));
         commands
     }
 
     fn closed(&mut self) {
         self.cancel_uploads();
-        self.members = Members::default();
+        self.forget_members();
         let Some(closed) = self.reader.close() else {
             return;
         };

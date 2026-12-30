@@ -85,6 +85,9 @@ stroked! {
     WIDGET: "Chat widget.", "2" => "M6.5 4 H17.5 A3.5 3.5 0 0 1 21 7.5 V16.5 A3.5 3.5 0 0 1 17.5 20 H6.5 A3.5 3.5 0 0 1 3 16.5 V7.5 A3.5 3.5 0 0 1 6.5 4 Z M7.5 15.5 V12.5 M12 15.5 V8.5 M16.5 15.5 V10.5",
     MAXIMIZE: "Fill the screen.", "2.4" => "M4 9 V6 A2 2 0 0 1 6 4 H9 M15 4 H18 A2 2 0 0 1 20 6 V9 M20 15 V18 A2 2 0 0 1 18 20 H15 M9 20 H6 A2 2 0 0 1 4 18 V15",
     CLOSE: "Dismiss cross.", "2" => "M6 6 L18 18 M18 6 L6 18",
+    PEOPLE: "The members of a channel.", "2" => "M16 20 V18.5 A3.5 3.5 0 0 0 12.5 15 H5.5 A3.5 3.5 0 0 0 2 18.5 V20 M9 11 A3.5 3.5 0 1 0 9 4 A3.5 3.5 0 1 0 9 11 M22 20 V18.5 A3.5 3.5 0 0 0 19.4 15.1 M16 4.1 A3.5 3.5 0 0 1 16 10.9",
+    HASH: "The channels of a workspace.", "2.2" => "M10 3 L7 21 M17 3 L14 21 M4 9 H21 M3 15 H20",
+    CHECK: "The current choice of a list.", "2.4" => "M5 12.5 L10 17.5 L19 7",
     PERSON: "An authenticated human author.", "1.9" => "M12 11 A3.5 3.5 0 1 0 12 4 A3.5 3.5 0 1 0 12 11 M5 20 V19 A4.5 4.5 0 0 1 9.5 14.5 H14.5 A4.5 4.5 0 0 1 19 19 V20",
 }
 

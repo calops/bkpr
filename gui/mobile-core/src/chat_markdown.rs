@@ -129,6 +129,37 @@ pub struct AttachmentCaption<'a> {
     pub glyph: Option<&'a str>,
 }
 
+/// A display annotation for one committed mention of a participant.
+pub struct MentionLabel<'a> {
+    /// Exact UTF-8 byte range in the unchanged post body.
+    pub range: Range<usize>,
+    /// Opaque key the front end resolves to the participant, in the alphabet of
+    /// [`AttachmentCaption::action_key`].
+    pub key: &'a str,
+}
+
+/// A committed range of the body shown as a link of its own.
+struct Annotation<'a> {
+    range: Range<usize>,
+    action_key: &'a str,
+    label: Label<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Label<'a> {
+    /// What is between the brackets of an attachment caption, behind this glyph.
+    Caption(Option<&'a str>),
+    /// The whole range.
+    Mention,
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
 /// Project same-post `attachment:` images as lazy image blocks if they are previewable, and as
 /// widget blocks if they name a widget script.
 /// Render only the label inside each committed caption as a bold, theme-colored native link.
@@ -138,6 +169,20 @@ pub fn chat_markdown_with_attachments<'a, T: InlineText>(
     body: &str,
     attachments: &[ChatAttachment],
     captions: impl IntoIterator<Item = AttachmentCaption<'a>>,
+) -> Vec<ChatBlock<T>> {
+    chat_markdown_with_annotations(body, attachments, captions, [])
+}
+
+/// [`chat_markdown_with_attachments`], with each committed mention as a bold link to its key.
+///
+/// A mention Markdown doesn't show as plain text (in code, a link or styled markup, or cut by it)
+/// keeps the author's text without the link. A link to one of the keys that the author wrote is
+/// shown literally, so only a committed range ever reads as a mention.
+pub fn chat_markdown_with_annotations<'a, T: InlineText>(
+    body: &str,
+    attachments: &[ChatAttachment],
+    captions: impl IntoIterator<Item = AttachmentCaption<'a>>,
+    mentions: impl IntoIterator<Item = MentionLabel<'a>>,
 ) -> Vec<ChatBlock<T>> {
     let mut captions: Vec<_> = captions
         .into_iter()
@@ -150,13 +195,16 @@ pub fn chat_markdown_with_attachments<'a, T: InlineText>(
                         .get(range.clone())
                         .and_then(attachment_label)
                         .is_some_and(|label| !label.is_empty() && !label.contains(['\r', '\n']))
-                    && !action_key.is_empty()
-                    && action_key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+                    && valid_key(action_key)
             },
         )
+        .map(|caption| Annotation {
+            range: caption.range,
+            action_key: caption.action_key,
+            label: Label::Caption(caption.glyph),
+        })
         .collect();
+    captions.extend(placed_mentions(body, mentions));
     captions.sort_unstable_by_key(|caption| caption.range.start);
     let mut end = 0;
     captions.retain(|caption| {
@@ -169,14 +217,69 @@ pub fn chat_markdown_with_attachments<'a, T: InlineText>(
     blocks(body, attachments, &captions)
 }
 
-type Edit<'a> = (Range<usize>, Option<&'a AttachmentCaption<'a>>);
+/// The mentions at their range where all of that is plain text in the rendered body, and past every
+/// block elsewhere: there they show nowhere, but still keep the author from linking to their key.
+fn placed_mentions<'a>(
+    body: &str,
+    mentions: impl IntoIterator<Item = MentionLabel<'a>>,
+) -> Vec<Annotation<'a>> {
+    let mut mentions: Vec<_> = mentions
+        .into_iter()
+        .filter(|mention| {
+            valid_key(mention.key)
+                && (body.get(mention.range.clone()))
+                    .is_some_and(|text| !text.is_empty() && !text.contains(['\r', '\n']))
+        })
+        .map(|mention| (mention.range.start, mention))
+        .collect();
+    if mentions.is_empty() {
+        return Vec::new();
+    }
+    let options = INLINE_OPTIONS | Options::ENABLE_TABLES;
+    let (mut hidden, mut styled) = (0..0, 0_usize);
+    for (event, range) in Parser::new_ext(body, options).into_offset_iter() {
+        match event {
+            Event::Start(
+                Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock,
+            ) if range.end > hidden.end => hidden = range,
+            Event::InlineHtml(html) if html.starts_with("<font") || html.starts_with("<u") => {
+                styled += 1;
+            }
+            Event::InlineHtml(html) if matches!(html.as_ref(), "</font>" | "</u>") => {
+                styled = styled.saturating_sub(1);
+            }
+            Event::Text(_) if styled == 0 && !hidden.contains(&range.start) => {
+                for (covered, mention) in &mut mentions {
+                    if range.contains(covered) {
+                        *covered = range.end.min(mention.range.end);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    mentions
+        .into_iter()
+        .map(|(covered, mention)| Annotation {
+            range: if covered == mention.range.end {
+                mention.range
+            } else {
+                usize::MAX..usize::MAX
+            },
+            action_key: mention.key,
+            label: Label::Mention,
+        })
+        .collect()
+}
+
+type Edit<'a> = (Range<usize>, Option<&'a Annotation<'a>>);
 
 const INLINE_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
 
 fn blocks<T: InlineText>(
     body: &str,
     attachments: &[ChatAttachment],
-    captions: &[AttachmentCaption<'_>],
+    captions: &[Annotation<'_>],
 ) -> Vec<ChatBlock<T>> {
     let mut result = Vec::new();
     let options = INLINE_OPTIONS | Options::ENABLE_TABLES;
@@ -391,7 +494,7 @@ fn blocks<T: InlineText>(
 fn append_gap<T: InlineText>(
     body: &str,
     range: Range<usize>,
-    captions: &[AttachmentCaption<'_>],
+    captions: &[Annotation<'_>],
     result: &mut Vec<ChatBlock<T>>,
 ) -> i32 {
     let gap = &body[range.clone()];
@@ -436,7 +539,7 @@ fn table<'a, T: InlineText>(
     events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>,
     alignments: &[Alignment],
     cells_left: &mut usize,
-    captions: &[AttachmentCaption<'_>],
+    captions: &[Annotation<'_>],
     visibility: &mut SourceVisibility<'_>,
 ) -> Option<Vec<ChatTableRow<T>>> {
     let mut rows = Vec::new();
@@ -527,7 +630,7 @@ fn image_block<T: InlineText>(image: &ParsedImage, attachment: &ChatAttachment) 
 struct SplitSource<'a> {
     body: &'a str,
     outer: &'a Range<usize>,
-    captions: &'a [AttachmentCaption<'a>],
+    captions: &'a [Annotation<'a>],
 }
 
 fn split_paragraph<T: InlineText>(
@@ -679,10 +782,7 @@ fn unquote(line: &str) -> &str {
         .map_or(line, |line| line.strip_prefix(' ').unwrap_or(line))
 }
 
-fn captions_in<'a>(
-    outer: &Range<usize>,
-    captions: &'a [AttachmentCaption<'a>],
-) -> &'a [AttachmentCaption<'a>] {
+fn captions_in<'a>(outer: &Range<usize>, captions: &'a [Annotation<'a>]) -> &'a [Annotation<'a>] {
     let start = captions.partition_point(|caption| caption.range.start < outer.start);
     let after_start = &captions[start..];
     &after_start[..after_start.partition_point(|caption| caption.range.end <= outer.end)]
@@ -692,17 +792,17 @@ fn captions_in<'a>(
 // incomplete even if later captions are visible; the caller will keep the source instead.
 #[derive(Clone, Copy)]
 struct SourceVisibility<'a> {
-    remaining: &'a [AttachmentCaption<'a>],
+    remaining: &'a [Annotation<'a>],
 }
 
 impl<'a> SourceVisibility<'a> {
-    fn new(outer: &Range<usize>, captions: &'a [AttachmentCaption<'a>]) -> Self {
+    fn new(outer: &Range<usize>, captions: &'a [Annotation<'a>]) -> Self {
         Self {
             remaining: captions_in(outer, captions),
         }
     }
 
-    fn cover(&mut self, range: &Range<usize>) -> &'a [AttachmentCaption<'a>] {
+    fn cover(&mut self, range: &Range<usize>) -> &'a [Annotation<'a>] {
         let count = self
             .remaining
             .iter()
@@ -723,7 +823,7 @@ impl<'a> SourceVisibility<'a> {
 fn literal_fragment<T: InlineText>(
     body: &str,
     range: Range<usize>,
-    captions: &[AttachmentCaption<'_>],
+    captions: &[Annotation<'_>],
 ) -> T {
     let source = &body[range.clone()];
     let edits: Vec<_> = captions_in(&range, captions)
@@ -741,7 +841,7 @@ fn literal_fragment<T: InlineText>(
 fn literal_edited<T: InlineText>(
     source: &str,
     edits: &[Edit<'_>],
-    captions: &[AttachmentCaption<'_>],
+    captions: &[Annotation<'_>],
 ) -> T {
     if !edits.is_empty()
         && let Some(text) = styled_edited(source, edits, captions, true)
@@ -754,7 +854,7 @@ fn literal_edited<T: InlineText>(
 fn styled_fragment<T: InlineText>(
     body: &str,
     range: Range<usize>,
-    captions: &[AttachmentCaption<'_>],
+    captions: &[Annotation<'_>],
     syntax: InlineSyntax,
 ) -> T {
     let untrimmed = syntax.normalize(&body[range.clone()]);
@@ -854,14 +954,14 @@ fn attachment_label(caption: &str) -> Option<&str> {
     caption.strip_prefix('[')?.strip_suffix(']')
 }
 
-fn has_target(captions: &[AttachmentCaption<'_>], target: &str) -> bool {
+fn has_target(captions: &[Annotation<'_>], target: &str) -> bool {
     captions.iter().any(|caption| caption.action_key == target)
 }
 
 fn styled_edited<T: InlineText>(
     source: &str,
     edits: &[Edit<'_>],
-    captions: &[AttachmentCaption<'_>],
+    captions: &[Annotation<'_>],
     literal: bool,
 ) -> Option<T> {
     let mut markdown = String::with_capacity(source.len());
@@ -877,19 +977,26 @@ fn styled_edited<T: InlineText>(
     for (range, caption) in edits {
         push_source(&mut markdown, source.get(end..range.start)?);
         if let Some(caption) = caption {
-            if let Some(glyph) = caption.glyph {
-                push_literal(&mut markdown, glyph);
-                markdown.push(' ');
-            }
-            markdown.push_str(r"\[");
+            let text = source.get(range.clone())?;
+            let (text, close) = match caption.label {
+                Label::Caption(glyph) => {
+                    if let Some(glyph) = glyph {
+                        push_literal(&mut markdown, glyph);
+                        markdown.push(' ');
+                    }
+                    markdown.push_str(r"\[");
+                    (attachment_label(text)?, r"\]")
+                }
+                Label::Mention => (text, ""),
+            };
             let start = markdown.len();
             markdown.push_str("[**");
-            push_literal(&mut markdown, attachment_label(source.get(range.clone())?)?);
+            push_literal(&mut markdown, text);
             markdown.push_str("**](<");
             markdown.push_str(caption.action_key);
             markdown.push_str(">)");
             generated.push((start..markdown.len(), caption.action_key));
-            markdown.push_str(r"\]");
+            markdown.push_str(close);
         } else {
             push_literal(&mut markdown, source.get(range.clone())?);
         }
