@@ -2,6 +2,7 @@ use super::super::roles_ui;
 use super::upload::UploadProgress;
 use super::{Active, Anchor, Chat, CopyAction, Draft, Picker, Roster, Send, chat_images};
 use crate::app::inline_widget;
+use crate::metadata::ModelCaption;
 use bkpr_protocol::{
     ColorSource, Cursor, CursorShape, Frame, Image, ImageKey, SelectionSpan, Size, Style,
     channels::*,
@@ -296,8 +297,12 @@ impl Entry {
         self.layout.len().max(usize::from(self.files.is_empty()))
     }
 
+    fn has_header(&self, compact: bool) -> bool {
+        compact || self.message.author_model.is_some()
+    }
+
     fn len(&self, compact: bool) -> usize {
-        usize::from(compact)
+        usize::from(self.has_header(compact))
             + self.meta_rows()
             + self.text_rows()
             + self
@@ -3126,6 +3131,20 @@ impl Chat {
                 Some(list_background),
             );
         }
+        let (_, gutter) = history_columns(history_rect.width);
+        if gutter != 0 && !history.entries.is_empty() {
+            let column = history_rect.x + gutter - 2;
+            let mut style = card_style(theme, Role::Border, list_background);
+            if let ColorSource::Rgb(fill) = list_background {
+                style.foreground = crate::appearance::chat_divider_ink(fill);
+                style.foreground_source = ColorSource::Rgb(style.foreground);
+            }
+            // Author headings with a model can span both sides of the divider.
+            for y in history_rect.y..status_at {
+                text(&mut paint.surface.frame, column, y, "│", false);
+                style_cells(&mut paint.surface.frame, column, y, 1, &style);
+            }
+        }
         paint.history = history_rect;
         paint.images.begin_frame(history_rect.size(screen));
         paint.target(history_rect, Hit::History(None));
@@ -3260,21 +3279,6 @@ impl Chat {
                     );
                     paint.target(bounds, Hit::Mention(index));
                 }
-            }
-        }
-        let (_, gutter) = history_columns(history_rect.width);
-        let divider = (gutter != 0 && !history.entries.is_empty()).then(|| {
-            let mut style = card_style(theme, Role::Border, list_background);
-            if let ColorSource::Rgb(fill) = list_background {
-                style.foreground = crate::appearance::chat_divider_ink(fill);
-                style.foreground_source = ColorSource::Rgb(style.foreground);
-            }
-            (history_rect.x + gutter - 2, style)
-        });
-        if let Some((column, style)) = &divider {
-            for y in history_rect.y..status_at {
-                text(&mut paint.surface.frame, *column, y, "│", false);
-                style_cells(&mut paint.surface.frame, *column, y, 1, style);
             }
         }
         if composer_rows > 0 {
@@ -3554,10 +3558,26 @@ fn paint_members(
         }
         for entry in entries.iter().skip(skip).take(usize::from(end - y)) {
             let indent = u16::from(body.width > 1);
+            let width = body.width - indent;
+            let mut label = safe_text(&entry.participant.display_name);
+            if entry.model.is_some()
+                && let Some(model) = ModelCaption::beside(
+                    entry.model.as_deref(),
+                    width,
+                    text_width(&label) as u16,
+                    4,
+                )
+            {
+                let name = window::FittedCaption::fit(&label, width - model.width_with_separator());
+                let mut fitted = String::new();
+                name.push_to(&mut fitted);
+                model.push_after(&mut fitted);
+                label = fitted;
+            }
             paint.card_line(
                 theme,
-                row(body.x + indent, y, body.width - indent),
-                &safe_text(&entry.participant.display_name),
+                row(body.x + indent, y, width),
+                &label,
                 sender_role(&entry.participant),
                 false,
                 background,
@@ -3918,7 +3938,7 @@ fn paint_history(
     let mut duplicates = HashMap::<&str, Option<&ParticipantId>>::new();
     let entry_count = entries.len();
     for (index, entry) in entries.iter_mut().enumerate() {
-        let prefix = usize::from(compact) + entry.meta_rows();
+        let prefix = usize::from(entry.has_header(compact)) + entry.meta_rows();
         let old_layout_len = entry.layout.len();
         let target = anchor
             .filter(|anchor| {
@@ -4020,39 +4040,11 @@ fn paint_history(
             Hit::History(Some(index)),
         );
         let meta = &entry.message.message;
-        let display_name = safe_text(&meta.author.display_name);
-        let duplicate = duplicates.get(meta.author.display_name.as_str()) == Some(&None);
-        let name = if meta.author.kind == ParticipantKind::User {
-            "You".into()
-        } else if meta.author.kind == ParticipantKind::System {
-            // No handle: an agent that takes the same name still shows one.
-            display_name.clone()
-        } else if duplicate {
-            let short: String = meta
-                .author
-                .id
-                .0
-                .chars()
-                .rev()
-                .take(5)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            let max = if compact {
-                area.width.saturating_sub(17)
-            } else {
-                nick.saturating_sub(7)
-            };
-            format!("@{}·{}", window::fit(&display_name, max), safe_text(&short))
-        } else {
-            format!("@{display_name}")
-        };
-        let minute = (meta.posted_at_ms / 60_000) % 1_440;
-        let role = sender_role(&meta.author);
+        let header = entry.has_header(compact);
         let x = body.x;
         if upper == at {
             let y = area.y + (at - start) as u16;
+            let minute = (meta.posted_at_ms / 60_000) % 1_440;
             let time = format!("{:02}:{:02}", minute / 60, minute % 60);
             paint.card_line(
                 theme,
@@ -4062,15 +4054,16 @@ fn paint_history(
                 false,
                 background,
             );
-            let label = window::fit(
-                &name,
-                if compact {
+            let label = history_author_label(
+                entry,
+                duplicates.get(meta.author.display_name.as_str()) == Some(&None),
+                if header {
                     area.width.saturating_sub(6)
                 } else {
                     nick
                 },
             );
-            let aligned = if compact {
+            let aligned = if header {
                 0
             } else {
                 nick - text_width(&label) as u16
@@ -4089,12 +4082,12 @@ fn paint_history(
                     source: None,
                     hyperlink: None,
                 },
-                Some(role),
+                Some(sender_role(&meta.author)),
             );
         }
         let relative =
             |line: usize| (line >= upper && line < lower).then(|| area.y + (line - start) as u16);
-        let mut line = at + usize::from(compact);
+        let mut line = at + usize::from(header);
         if let Some(attribution) = &meta.role {
             if let Some(y) = relative(line) {
                 let label = format!("Posted as {}", roles_ui::label(attribution.role));
@@ -4321,6 +4314,55 @@ fn paint_history(
         }
     }
     anchor
+}
+
+fn history_author_label(entry: &Entry, duplicate: bool, width: u16) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let author = &entry.message.message.author;
+    let name = if author.kind == ParticipantKind::User {
+        Cow::Borrowed("You")
+    } else {
+        Cow::Owned(safe_text(&author.display_name))
+    };
+    let handle = author.kind == ParticipantKind::Agent;
+    let suffix = if handle && duplicate {
+        let start = author
+            .id
+            .0
+            .char_indices()
+            .rev()
+            .nth(4)
+            .map_or(0, |(start, _)| start);
+        safe_text(&author.id.0[start..])
+    } else {
+        String::new()
+    };
+    let suffix_width = u16::from(!suffix.is_empty()) + text_width(&suffix) as u16;
+    let decorations = u16::from(handle) + suffix_width;
+    let model = ModelCaption::beside(
+        entry.message.author_model.as_deref(),
+        width,
+        (text_width(&name) as u16).saturating_add(decorations),
+        4 + decorations,
+    );
+    let name_width = width - model.as_ref().map_or(0, ModelCaption::width_with_separator);
+    let mut label = String::new();
+    if handle {
+        label.push('@');
+    }
+    let show_suffix = !suffix.is_empty() && decorations <= name_width;
+    let name_width = name_width - u16::from(handle) - if show_suffix { suffix_width } else { 0 };
+    window::FittedCaption::fit(&name, name_width).push_to(&mut label);
+    if show_suffix {
+        label.push('·');
+        label.push_str(&suffix);
+    }
+    if let Some(model) = model {
+        model.push_after(&mut label);
+    }
+    label
 }
 
 fn history_body(area: Rect) -> (Rect, u16) {
@@ -5399,7 +5441,6 @@ mod tests {
     fn agent(name: &str) -> ChannelRosterEntry {
         let id = ParticipantId(name.into());
         ChannelRosterEntry {
-            model: None,
             participant: Participant {
                 id: id.clone(),
                 kind: ParticipantKind::Agent,
@@ -5411,6 +5452,7 @@ mod tests {
                 binding_generation: 12,
             }),
             role: None,
+            model: None,
         }
     }
 
@@ -5449,6 +5491,81 @@ mod tests {
             })),
         );
         chat.redraw();
+    }
+
+    #[test]
+    fn transcript_model_is_historical_while_members_follow_fresh_roster() {
+        use bkpr_protocol::{HarnessModel, HarnessModelKind::*};
+
+        let mut chat = Chat::default();
+        open_channel(&mut chat, 1);
+        let channel = chat.summary().unwrap().id.clone();
+        let theme = Theme::default();
+        let wide = Size {
+            cols: 100,
+            rows: 24,
+            ..size()
+        };
+        let narrow = Size { cols: 31, ..wide };
+        let mut member = agent("Ada");
+        member.model = Some(Arc::new(HarnessModel {
+            kind: Selected,
+            id: "fixture/automatic".into(),
+            provider: None,
+            label: Some("Automatic".into()),
+        }));
+        let mut posted = attachment_post(1, &[]).message;
+        posted.message.author = member.participant.clone();
+        posted.author_model = Some(Arc::new(HarnessModel {
+            kind: LastUsed,
+            id: "historical-model".into(),
+            provider: None,
+            label: Some("以前の試験モデル".into()),
+        }));
+        posted.text = "Original note".into();
+        chat.active.as_mut().unwrap().history.entries =
+            VecDeque::from([Entry::new(CopyAction::Save, posted)]);
+        let frame_text = |chat: &Chat| {
+            let frame = &chat.surface().frame;
+            (0..frame.size.rows)
+                .map(|y| rect_text(frame, row(0, y, frame.size.cols)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        paint_thread(&mut chat, wide, &theme);
+        let key = roster_job(&mut chat, Some(&channel), None);
+        finish_roster(&mut chat, &key, vec![member.clone()], None);
+        for size in [wide, narrow] {
+            paint_thread(&mut chat, size, &theme);
+            let text = frame_text(&chat);
+            assert!(text.contains("@Ada · 以前"));
+            assert!(text.contains("Original note"));
+        }
+        paint_thread(&mut chat, wide, &theme);
+        let text = frame_text(&chat);
+        assert!(text.contains("@Ada · 以前の試験モデル"));
+        assert!(text.contains("Ada · Automatic"));
+
+        for id in [Some("alternate"), None] {
+            member.model = id.map(|id| {
+                Arc::new(HarnessModel {
+                    kind: Selected,
+                    id: id.into(),
+                    provider: None,
+                    label: None,
+                })
+            });
+            chat.invalidate_roster();
+            paint_thread(&mut chat, wide, &theme);
+            let key = roster_job(&mut chat, Some(&channel), None);
+            finish_roster(&mut chat, &key, vec![member.clone()], None);
+            paint_thread(&mut chat, wide, &theme);
+            let text = frame_text(&chat);
+            assert!(text.contains("@Ada · 以前"));
+            assert!(!text.contains("Automatic"));
+            assert_eq!(text.contains("Ada · alternate"), id.is_some());
+        }
     }
 
     #[test]
@@ -5632,7 +5749,6 @@ mod tests {
         active.members.entries = ["First", "Second"]
             .into_iter()
             .map(|name| ChannelRosterEntry {
-                model: None,
                 participant: Participant {
                     id: ParticipantId(name.into()),
                     kind: ParticipantKind::Agent,
@@ -5644,6 +5760,7 @@ mod tests {
                     binding_generation: 1,
                 }),
                 role: None,
+                model: None,
             })
             .collect();
         active.members.ready = true;

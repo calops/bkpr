@@ -728,6 +728,11 @@ its foreground identity; resuming it can
 restore the same live binding. Returning to the shell or replacing/exiting a
 launch clears stale facts.
 
+The sidebar shows the model beside the branch instead of a diff count. Pane
+Details distinguishes the selected model from the last one used and includes
+the full model ID. Members shows the live model; the name beside a chat author
+is the model reported when they posted.
+
 Capture grants are private and launch-scoped; recovery never stores them. Only
 authenticated native conversation IDs and their working directories become
 recovery metadata. Pi's temporary extension/MCP package has an owner-only root

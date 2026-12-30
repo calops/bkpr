@@ -97,6 +97,77 @@ pub fn fit(value: &str, width: u16) -> String {
     result
 }
 
+/// Single-line caption clipped to whole graphemes with a trailing ellipsis.
+#[derive(Default)]
+pub struct FittedCaption<'a> {
+    text: std::borrow::Cow<'a, str>,
+    /// Display width including the ellipsis.
+    pub width: u16,
+    /// Whether the caption ends with an ellipsis instead of the full text.
+    pub ellipsis: bool,
+}
+
+impl<'a> FittedCaption<'a> {
+    /// Sanitize metadata and fit it without splitting wide or combining graphemes.
+    pub fn fit(text: &'a str, width: u16) -> Self {
+        if width == 0 {
+            return Self::default();
+        }
+        let text = if text.chars().all(printable) {
+            std::borrow::Cow::Borrowed(text)
+        } else {
+            std::borrow::Cow::Owned(clean(text))
+        };
+        let mut start = 0;
+        let mut columns = 0;
+        let mut ellipsis_end = 0;
+        let mut ellipsis_columns = 0;
+        let mut end = text.len();
+        let mut ellipsis = false;
+        for (offset, glyph) in text.grapheme_indices(true) {
+            let advance = unicode_width::UnicodeWidthStr::width(glyph);
+            let next = offset + glyph.len();
+            if columns == 0 && advance == 0 {
+                start = next;
+                ellipsis_end = next;
+                continue;
+            }
+            if columns + advance > usize::from(width) {
+                end = ellipsis_end;
+                columns = ellipsis_columns + 1;
+                ellipsis = true;
+                break;
+            }
+            columns += advance;
+            if columns < usize::from(width) {
+                ellipsis_end = next;
+                ellipsis_columns = columns;
+            }
+        }
+        let text = match text {
+            std::borrow::Cow::Borrowed(text) => std::borrow::Cow::Borrowed(&text[start..end]),
+            std::borrow::Cow::Owned(mut text) => {
+                text.truncate(end);
+                text.replace_range(..start, "");
+                std::borrow::Cow::Owned(text)
+            }
+        };
+        Self {
+            text,
+            width: columns as u16,
+            ellipsis,
+        }
+    }
+
+    /// Append the fitted text and its ellipsis, if any, to a display label.
+    pub fn push_to(&self, label: &mut String) {
+        label.push_str(&self.text);
+        if self.ellipsis {
+            label.push('…');
+        }
+    }
+}
+
 /// Fit sanitized text by preserving the trailing whole graphemes and prefixing
 /// an ellipsis when the full value exceeds `width` cells.
 pub fn fit_end(value: &str, width: u16) -> String {
@@ -1405,6 +1476,24 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn fitted_caption_elides_whole_graphemes_and_drops_invisible_leading_metadata() {
+        let value = "\u{202e}\u{301}👩‍💻e\u{301}終";
+        for (columns, expected) in [
+            (0, ""),
+            (1, "…"),
+            (3, "👩‍💻…"),
+            (4, "👩‍💻e\u{301}…"),
+            (5, "👩‍💻e\u{301}終"),
+        ] {
+            let fitted = FittedCaption::fit(value, columns);
+            let mut label = String::new();
+            fitted.push_to(&mut label);
+            assert_eq!(label, expected);
+            assert_eq!(usize::from(fitted.width), crate::text_width(expected));
+        }
+    }
+
     #[test]
     fn suffix_fit_keeps_grapheme_summed_output_within_requested_cells() {
         for (value, width) in [("لا", 1), ("aلا", 2), ("abcلا", 3)] {
