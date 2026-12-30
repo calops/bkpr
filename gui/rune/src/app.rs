@@ -15,6 +15,7 @@ use crate::model::{
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
 use crate::ui::{COMPOSER_HEIGHT, announced, begins, body, spinner, washed};
+use crate::views::chat::lists::{Lists, Side};
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::chat::{Arrivals, JumpHold};
@@ -26,6 +27,7 @@ use crate::{demo, fonts, motion, views};
 use bkpr_foreground_transport::{ChannelUpdate, CreationOutcome, PostOutcome};
 use bkpr_mobile_core::chat_widgets::Sight;
 use bkpr_mobile_core::push::TAP_OPENING;
+use bkpr_protocol::channels::ParticipantId;
 use rune::{
     App, AppSpec, Cx, El, Key, KeyEvent, Runtime, ScrollPos, ScrollSource, TextEdit, Transition,
     Tx, col,
@@ -80,8 +82,8 @@ pub struct AppState {
     pub lines: PaneLines,
     /// Where the usage tiles are drawn, for the open tile's details to grow from.
     pub usage_grid: rune::Live<[f32; 4]>,
-    /// Whether the chat channel menu is open.
-    pub channels_open: bool,
+    /// The chat's floating lists of channels and members.
+    pub lists: Lists,
     /// Height of the chat's floating footer as laid out.
     pub chat_footer: f32,
     /// Height of the chat transcript's viewport as laid out.
@@ -140,6 +142,9 @@ pub struct AppState {
     pending_chat_web_link: Option<String>,
     #[cfg(target_os = "android")]
     chat_web_request: Option<Occurrence>,
+    /// The test APK's submitted-frame counter.
+    #[cfg(all(target_os = "android", feature = "preview-fps"))]
+    pub(crate) fps: crate::android::fps::Counter,
     /// The device that lays it, or `None` where the pages draw it themselves.
     pub(crate) device: Option<Arc<dyn Device>>,
     /// The command executor.
@@ -163,7 +168,7 @@ impl AppState {
             networks: TextEdit::new(""),
             lines: PaneLines::default(),
             usage_grid: rune::Live::new([0.0; 4]),
-            channels_open: false,
+            lists: Lists::default(),
             chat_footer: COMPOSER_HEIGHT,
             chat_viewport: 0.0,
             chat_end: 0.0,
@@ -195,6 +200,8 @@ impl AppState {
             pending_chat_web_link: None,
             #[cfg(target_os = "android")]
             chat_web_request: None,
+            #[cfg(all(target_os = "android", feature = "preview-fps"))]
+            fps: crate::android::fps::Counter::new(),
             device: None,
             backend,
         }
@@ -295,6 +302,7 @@ impl AppState {
 
     /// Send every queued command to the backend.
     pub fn flush(&mut self) {
+        self.want_members();
         loop {
             let commands = self.model.take_commands();
             if commands.is_empty() {
@@ -474,7 +482,7 @@ impl AppState {
             self.route_moving = !cut && alert.is_none();
             self.route_since = None;
             self.route_carried = if cut { 0.0 } else { self.gesture.committed() };
-            self.channels_open = false;
+            self.lists.drop_all();
             // The composer outlives its page, and the page's last frame still takes input after
             // the change. Reopening the chat must find neither focus nor a word from it.
             retire_editor(&mut self.composer);
@@ -494,6 +502,11 @@ impl AppState {
             self.touched();
         }
         self.settle_gesture();
+        if (self.lists.shown()).is_some_and(|side| !self.lists_side(side)) {
+            self.lists.drop_all();
+        }
+        self.want_members();
+        self.lists.follow(self.travel(BackLayer::ChatList));
         self.settle_shown();
         if !self.model.foreground {
             self.viewer.retire_touch();
@@ -547,7 +560,7 @@ impl AppState {
         } else {
             match self.back_layer() {
                 Some(BackLayer::Widget) => Sight::Maximized,
-                Some(BackLayer::Page | BackLayer::ChannelMenu) => Sight::Transcript,
+                Some(BackLayer::Page | BackLayer::ChatList) => Sight::Transcript,
                 _ => Sight::None,
             }
         };
@@ -611,10 +624,43 @@ impl AppState {
         }
     }
 
-    /// Open or close the chat's channel menu.
-    pub fn show_channels(&mut self, open: bool) {
-        self.channels_open = open;
-        self.settle();
+    /// Open one of the chat's lists, closing the other, or close the open one.
+    pub fn show_list(&mut self, side: Option<Side>) {
+        let side = side.filter(|side| self.lists_side(*side));
+        let writing = self.composer.focused;
+        (self.lists).show(side, writing, self.gesture.reduced_motion.get());
+        self.flush();
+    }
+
+    /// Whether the chat has something to list on `side`.
+    pub(crate) fn lists_side(&self, side: Side) -> bool {
+        let chat = self
+            .model
+            .chat
+            .as_ref()
+            .filter(|_| self.model.page == Page::Chat);
+        chat.is_some_and(|chat| match side {
+            Side::Members => chat.lists_members(),
+            Side::Channels => chat.reader.channels.is_some(),
+        })
+    }
+
+    /// Follow roster changes while the list shows, including during a swipe.
+    fn want_members(&mut self) {
+        let wanted = self.lists.wanted() == Some(Side::Members);
+        if (self.model.chat.as_ref()).is_some_and(|chat| chat.wants_members() != wanted) {
+            self.model.with_chat(|chat, _| chat.want_members(wanted));
+        }
+    }
+
+    /// Name a channel member in the draft, at its caret. Whether the reader is writing there, with
+    /// the soft keyboard, stays as it is.
+    pub fn mention(&mut self, id: &ParticipantId) {
+        self.chat(|chat, _| {
+            chat.mention(id);
+            Vec::new()
+        });
+        self.show_list(None);
     }
 
     /// The user changed the text of the chat composer.
@@ -659,6 +705,8 @@ impl AppState {
     /// `rt` has just handed a frame to the screen.
     pub(crate) fn frame_drawn(&self, rt: &Runtime<Self>) {
         self.drew(rt);
+        #[cfg(all(target_os = "android", feature = "preview-fps"))]
+        self.fps.drawn();
         if let Some(device) = &self.device {
             self.bars.drawn(rt, self.paper_travel(), device.as_ref());
         }
@@ -764,6 +812,11 @@ fn poll(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
     state.place_chat_scroll(false, tx);
     let (retired, wait) = (state.usage_card).poll(clock, state.gesture.reduced_motion.get());
     changed |= retired;
+    if let Some(wait) = wait {
+        tx.wake_after(wait);
+    }
+    let (gone, wait) = state.lists.poll(clock);
+    changed |= gone;
     if let Some(wait) = wait {
         tx.wake_after(wait);
     }

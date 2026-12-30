@@ -5,6 +5,9 @@
 //! for those services and then hands over to Rune's own loader exactly as `rune::android_main!`
 //! would.
 
+#[cfg(feature = "preview-fps")]
+pub(crate) mod fps;
+
 use crate::app;
 use crate::appearance::GlassBlur;
 use crate::glass_plan;

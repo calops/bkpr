@@ -3,6 +3,7 @@
 //! Block structure comes from `bkpr_mobile_core::chat_markdown`; [`Rich`] renders its inline
 //! subset into text plus styled byte ranges.
 
+use bkpr_mobile_core::chat_history::mention_slot;
 use bkpr_mobile_core::chat_markdown::{self, InlineText};
 use htmlparser::{Token, Tokenizer};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, TextMergeStream};
@@ -30,6 +31,8 @@ pub struct Inline {
     pub color: Option<[u8; 4]>,
     /// Link destination, reported to the caller and never fetched.
     pub link: Option<String>,
+    /// The entry of the post's mentions this names.
+    pub mention: Option<usize>,
 }
 
 /// Text with styled byte ranges.
@@ -48,6 +51,7 @@ enum Open {
     Emphasis,
     Strike,
     Link(String),
+    Mention(usize),
     Underline,
     Color([u8; 4]),
 }
@@ -122,6 +126,7 @@ impl InlineText for Rich {
                     Open::Emphasis => inline.italic = true,
                     Open::Strike => inline.strike = true,
                     Open::Link(url) => inline.link = Some(url.clone()),
+                    Open::Mention(slot) => inline.mention = Some(*slot),
                     Open::Underline => inline.underline = true,
                     Open::Color(color) => inline.color = Some(*color),
                 }
@@ -161,7 +166,10 @@ impl InlineText for Rich {
                 Event::Start(Tag::Emphasis) => styles.push(Open::Emphasis),
                 Event::Start(Tag::Strikethrough) => styles.push(Open::Strike),
                 Event::Start(Tag::Link { dest_url, .. }) => {
-                    styles.push(Open::Link(dest_url.into_string()))
+                    styles.push(match mention_slot(&dest_url) {
+                        Some(slot) => Open::Mention(slot),
+                        None => Open::Link(dest_url.into_string()),
+                    })
                 }
                 Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough)
                 | Event::End(TagEnd::Link) => {
@@ -196,7 +204,10 @@ impl InlineText for Rich {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bkpr_mobile_core::chat_markdown::{AttachmentCaption, chat_markdown_with_attachments};
+    use bkpr_mobile_core::chat_markdown::{
+        AttachmentCaption, MentionLabel, chat_markdown_with_annotations,
+        chat_markdown_with_attachments,
+    };
 
     /// The styled parts of `source`, or `None` if it is shown as written.
     fn parts(source: &str) -> Option<Vec<(String, Inline)>> {
@@ -315,6 +326,95 @@ mod tests {
             assert_eq!(action.link.as_deref(), Some("bkpr-inline:m:0"));
             assert_eq!(action.color, None);
         }
+    }
+
+    /// The words shown as a mention, each with its slot, in a post that says `body`, whose
+    /// mentions are the occurrences of `named` there. Checks that all other text stays.
+    fn mentioned(body: &str, named: &[&str]) -> Vec<(String, usize)> {
+        let mut from = 0;
+        let labels: Vec<_> = named
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                let start = from + body[from..].find(name).expect("name in the post");
+                from = start + name.len();
+                (start..from, format!("bkpr-mention:{slot}"))
+            })
+            .collect();
+        let labels = labels.iter().map(|(range, key)| MentionLabel {
+            range: range.clone(),
+            key,
+        });
+        let blocks = chat_markdown_with_annotations::<Rich>(body, &[], [], labels);
+        let cells = blocks
+            .iter()
+            .flat_map(|block| block.table_rows.iter().flat_map(|row| &row.cells));
+        let texts = blocks
+            .iter()
+            .map(|block| &block.text)
+            .chain(cells.map(|cell| &cell.text));
+        texts
+            .flat_map(|rich| {
+                rich.runs.iter().filter_map(|(range, inline)| {
+                    assert!(
+                        !(inline.link.as_deref()).is_some_and(|url| url.starts_with("bkpr-")),
+                        "{body}: a mention opens as a link"
+                    );
+                    Some((rich.text[range.clone()].to_owned(), inline.mention?))
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn committed_ranges_read_as_mentions_beside_other_markup() {
+        let two = [("@Mira".to_owned(), 0), ("@Ren".to_owned(), 1)];
+        for body in [
+            "@Mira ask @Ren",
+            "**now** @Mira, `x` and\n\n- @Ren",
+            "> @Mira\n\n# @Ren",
+            "| a | b |\n| - | - |\n| @Mira | @Ren |",
+            "é @Mira [the plan](https://example.test) @Ren",
+        ] {
+            assert_eq!(mentioned(body, &["@Mira", "@Ren"]), two, "{body}");
+        }
+        // The same name typed beside a mention names nobody.
+        assert_eq!(mentioned("@Mira and @Mira", &["@Mira"]), two[..1]);
+    }
+
+    #[test]
+    fn a_mention_hidden_by_markup_stays_the_authors_text() {
+        for body in [
+            "`@Mira`",
+            "```\n@Mira\n```",
+            "[@Mira](https://example.test)",
+            r#"<font color="red">@Mira</font>"#,
+        ] {
+            assert_eq!(mentioned(body, &["@Mira"]), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn an_author_cannot_write_a_mention() {
+        for body in [
+            "[@Mira](bkpr-mention:0) and @Ren",
+            "[@Mira](<bkpr-mention:0>) and @Ren",
+            "[@Mira][x] and @Ren\n\n[x]: bkpr-mention:0",
+            "<bkpr-mention:0> and @Ren",
+        ] {
+            let shown = mentioned(body, &["@Ren"]);
+            assert!(
+                shown.iter().all(|(text, _)| text == "@Ren"),
+                "{body}: {shown:?}"
+            );
+        }
+        // The key of a mention that shows nowhere is no more free than that of one that does.
+        let hidden = mentioned("`@Ren` [@Mira](bkpr-mention:0)", &["@Ren"]);
+        assert_eq!(hidden, []);
+        // Nor does a post without mentions show one.
+        let rich = Rich::from_markdown("[@Mira](bkpr-mention:0)");
+        let named = rich.is_some_and(|rich| rich.runs.iter().any(|(_, i)| i.color.is_some()));
+        assert!(!named);
     }
 }
 

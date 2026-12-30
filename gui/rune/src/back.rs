@@ -30,8 +30,8 @@ pub enum BackLayer {
     Usage,
     /// The New workspace page.
     NewWorkspace,
-    /// The chat's channel menu.
-    ChannelMenu,
+    /// The chat's list of channels or members.
+    ChatList,
     /// The presented page.
     Page,
 }
@@ -185,8 +185,8 @@ impl AppState {
             Some(BackLayer::Usage)
         } else if creation {
             Some(BackLayer::NewWorkspace)
-        } else if chat.is_some() && self.channels_open {
-            Some(BackLayer::ChannelMenu)
+        } else if chat.is_some() && self.lists.open().is_some() {
+            Some(BackLayer::ChatList)
         } else {
             (model.page != Page::Home).then_some(BackLayer::Page)
         }
@@ -215,7 +215,7 @@ impl AppState {
             | BackLayer::Viewer
             | BackLayer::Widget
             | BackLayer::Usage
-            | BackLayer::ChannelMenu => true,
+            | BackLayer::ChatList => true,
         }
     }
 
@@ -240,7 +240,7 @@ impl AppState {
                 Subject::Dialog(self.place(), model.modal.as_ref()?.form())
             }
             BackLayer::Usage => Subject::Usage(model.visit()?.shown_usage()?),
-            BackLayer::ChannelMenu | BackLayer::Page => Subject::Place(self.place()),
+            BackLayer::ChatList | BackLayer::Page => Subject::Place(self.place()),
         };
         Some(BackTarget {
             layer,
@@ -299,7 +299,7 @@ impl AppState {
             BackLayer::Usage => self.act(|model| {
                 model.open_usage(None);
             }),
-            BackLayer::ChannelMenu => self.show_channels(false),
+            BackLayer::ChatList => self.show_list(None),
             BackLayer::Alert | BackLayer::Modal | BackLayer::NewWorkspace | BackLayer::Page => self
                 .act(|model| {
                     model.back();
@@ -559,6 +559,7 @@ fn on_back_gesture(state: &mut AppState, event: BackGestureEvent, tx: &mut Tx) -
         .flatten();
     let page = state.model.page;
     let used = state.back_gesture(event);
+    state.lists.follow(state.travel(BackLayer::ChatList));
     let moves = match event {
         BackGestureEvent::Committed => closing
             .as_ref()
@@ -584,6 +585,7 @@ mod tests {
     use crate::chat::Viewer;
     use crate::fixtures;
     use crate::model::{Command, Discovery, Event};
+    use crate::views::chat::lists::Side;
     use crate::views::scenes::SCENES;
     use bkpr_foreground_transport::UsageView;
     use bkpr_protocol::usage::UsageReportRef;
@@ -686,7 +688,7 @@ mod tests {
             ("password", BackLayer::Modal),
             ("usage-details", BackLayer::Usage),
             ("new-workspace", BackLayer::NewWorkspace),
-            ("chat-channels", BackLayer::ChannelMenu),
+            ("chat-channels", BackLayer::ChatList),
             ("pane", BackLayer::Page),
             ("settings", BackLayer::Page),
         ] {
@@ -787,16 +789,16 @@ mod tests {
     fn a_target_that_returns_does_not_get_its_gesture_back() {
         let mut state = scene("chat-channels");
         hold(&mut state, BackSwipeEdge::Right, 0.5);
-        state.show_channels(false);
-        state.show_channels(true);
-        assert_eq!(state.travel(BackLayer::ChannelMenu), Travel::Rest);
-        assert!(commit(&mut state) && state.channels_open);
-        assert!(commit(&mut state) && !state.channels_open);
+        state.show_list(None);
+        state.show_list(Some(Side::Channels));
+        assert_eq!(state.travel(BackLayer::ChatList), Travel::Rest);
+        assert!(commit(&mut state) && state.lists.open().is_some());
+        assert!(commit(&mut state) && state.lists.open().is_none());
 
         // What is left behind a closed target is not a target either.
-        state.show_channels(true);
+        state.show_list(Some(Side::Channels));
         hold(&mut state, BackSwipeEdge::Right, 0.5);
-        state.show_channels(false);
+        state.show_list(None);
         assert!(commit(&mut state));
         assert_eq!(state.model.page, Page::Chat);
         assert!(commit(&mut state));

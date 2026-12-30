@@ -1,6 +1,8 @@
-//! Workspace chat: the floating glass back button, breadcrumb and
-//! channel rail over the transcript, and the footer with the draft.
+//! Workspace chat: the floating glass header over the transcript, with the back button and
+//! breadcrumb above the current channel and the buttons of its [`lists`], and the footer with the
+//! draft.
 
+pub mod lists;
 pub mod post;
 pub(crate) mod table;
 pub mod viewer;
@@ -15,26 +17,26 @@ use crate::icons;
 #[cfg(target_os = "android")]
 use crate::model::Command;
 use crate::model::{Occurrence, Page};
-use crate::motion::{self, Travel};
+use crate::motion;
 use crate::theme::{self, Palette};
 use crate::ui::{
     Blur, CHIPS_GAP, COMPOSER_RADIUS, COMPOSER_RIM, ComposerText, GlassLayer, action_surface,
     announced, back_button, body, caps, composer_action, composer_chips, composer_editor,
-    composer_face, draft_chip, glass, glass_control, glass_tinted, glass_washed, in_view, sans,
-    spinner, under_bars,
+    composer_face, draft_chip, glass, glass_circle, glass_control, in_view, sans, spinner,
+    under_bars,
 };
-use bkpr_foreground_transport::ChannelEntry;
 use bkpr_mobile_core::chat_images::{Cancellation, Key as ImageKey};
+use lists::Side;
 use rune::{
-    Color, El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, Runtime, ScrollGlide,
-    ScrollPos, ScrollSource, ScrollSpec, Transition, Tx, col, icon, row, text,
+    El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, Runtime, ScrollGlide,
+    ScrollPos, ScrollSource, ScrollSpec, Span, Transition, Tx, col, icon, row, text,
 };
 use std::cell::Cell;
 use std::time::Duration;
 
-/// Distance from the back button to the rail below it.
-const RAIL_GAP: f32 = 8.0;
-/// Distance from the rail to the status pill and the channel menu.
+/// Distance from the back button to the channel bar below it.
+const BAR_GAP: f32 = 8.0;
+/// Distance from the channel bar to the status pill.
 const DROP_GAP: f32 = 5.0;
 /// Side margin of the footer.
 const FOOTER_MARGIN: f32 = 12.0;
@@ -46,17 +48,17 @@ const OLDER_WITHIN: f32 = 64.0;
 const OLDER_TRAVEL: f32 = 2.0;
 /// One arrow key press.
 const LINE_SCROLL: f32 = 40.0;
-/// Channels with a tab of their own; the others are in the menu.
-const TABS: usize = 3;
-/// Inset of the tabs in the rail.
-const RAIL_PADDING: f32 = 3.0;
+/// Height of the pill that names the current channel.
+const CHANNEL_PILL: f32 = 36.0;
+/// Distance between it and the buttons beside it.
+const PILL_GAP: f32 = 12.0;
 /// Key of the transcript's scroll viewport.
 pub(crate) const TRANSCRIPT: &str = "transcript";
 const DRAFT: &str = "draft";
 const POST_NOTE: &str = "post-note";
 
-/// Bottom of the channel rail below the safe area.
-const HEADER: f32 = theme::BACK_INSET + 2.0 * theme::BACK_SIZE + RAIL_GAP;
+/// Bottom of the channel bar below the safe area.
+const HEADER: f32 = theme::BACK_INSET + 2.0 * theme::BACK_SIZE + BAR_GAP;
 
 /// Distance from the page's usable bottom to the footer, which short windows drop.
 fn footer_margin(height: f32) -> f32 {
@@ -73,22 +75,22 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
     let Some(chat) = &s.model.chat else {
         return col();
     };
+    lists::lay_out(s, insets);
     let inset = theme::BACK_INSET;
-    let rail_top = inset + theme::BACK_SIZE + RAIL_GAP;
-    let below_rail = rail_top + theme::BACK_SIZE + DROP_GAP;
-    let (back_label, back_layer) = if s.channels_open {
-        ("Close channels", BackLayer::ChannelMenu)
-    } else if s.model.back_page() == Some(Page::Home) {
-        ("Back to sessions", BackLayer::Page)
-    } else {
-        ("Back to workspaces", BackLayer::Page)
+    let bar_top = inset + theme::BACK_SIZE + BAR_GAP;
+    let open = s.lists.open();
+    let (back_label, back_layer) = match open {
+        Some(Side::Channels) => ("Close channels", BackLayer::ChatList),
+        Some(Side::Members) => ("Close members", BackLayer::ChatList),
+        None if s.model.back_page() == Some(Page::Home) => ("Back to sessions", BackLayer::Page),
+        None => ("Back to workspaces", BackLayer::Page),
     };
     // The floating header's surfaces sit a few points apart, so they blur as one layer.
     let mut header = GlassLayer::new(p);
     // In a short window the footer reaches the header, whose covered surfaces make way for it.
     let limit = insets.height - footer_top(s, insets);
     let above_footer = |surface: El, bottom: f32| {
-        let covered = !s.channels_open && limit < bottom;
+        let covered = open.is_none() && limit < bottom;
         let surface = surface
             .opacity(if covered { 0.0 } else { 1.0 })
             .opacity_motion(theme::FEEDBACK);
@@ -100,24 +102,13 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
     };
     let first_row = inset + theme::BACK_SIZE;
     header.surface(
-        "channel-rail",
-        theme::BACK_SIZE / 2.0,
-        |e| {
-            let e = e
-                .h(theme::BACK_SIZE)
-                .pin(Some(inset), Some(rail_top), Some(inset), None);
-            above_footer(e, HEADER)
-        },
-        rail(chat, insets.width - 2.0 * inset, p),
-    );
-    header.surface(
         "back",
         theme::BACK_SIZE / 2.0,
         |e| {
             let e = e
                 .size(theme::BACK_SIZE, theme::BACK_SIZE)
                 .pin(Some(inset), Some(inset), None, None)
-                // It moves between the page and the open menu, and nothing of it may fade on the way.
+                // It moves between the page and the open list, and nothing of it may fade on the way.
                 .transition(Transition::none())
                 .mount_whole();
             above_footer(e, first_row)
@@ -136,72 +127,137 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
         |e| above_footer(e, first_row),
         p,
     );
-    let (plates, mut faces) = header.into_parts();
-    // The open menu holds the back button, which closes it, so both stay live over the rest.
-    let close = s.channels_open.then(|| faces.remove(1));
+    let (plates, faces) = header.into_parts();
     let mut faces = faces.into_iter();
+    let back = faces.next();
+    // The open list holds the back button, which closes it, so both stay live over the rest.
+    let (back, close) = if open.is_some() {
+        (None, back)
+    } else {
+        (back, None)
+    };
+    // Under a list that leaves the draft its focus, which a modal would take, the rest of the page
+    // is out of reach here.
+    let behind = |element: El| {
+        if s.lists.beside_field() {
+            element.inert().a11y_hidden()
+        } else {
+            element
+        }
+    };
+    let bar = channel_bar(
+        s,
+        chat,
+        insets.width - 2.0 * inset,
+        |e| above_footer(e, HEADER),
+        p,
+    )
+    .pin(Some(inset), Some(bar_top), Some(inset), None);
     let mut page = col()
         .w_full()
         .h_full()
-        .child(under_bars(
+        .child(behind(lists::swiped(under_bars(
             transcript(s, chat, p, insets, text_scale),
             insets.bars,
             page_paper(Page::Chat, p),
-        ))
+        ))))
         .children(plates)
-        .children(faces.next());
-    // The status pill sizes itself, so it keeps its own blur. It paints over the rail's shadow,
+        .child(behind(bar));
+    // The status pill sizes itself, so it keeps its own blur. It paints over the bar's shadow,
     // so at light blurs it batches apart from the header while it shows.
     if let Some(status) = chat.status() {
-        page = page.child(motion::feedback(
+        page = page.child(behind(motion::feedback(
             row()
                 .key("chat-status-row")
                 .justify_center()
                 .child(status_pill(status, p))
-                .pin(Some(16.0), Some(below_rail), Some(16.0), None),
+                .pin(
+                    Some(16.0),
+                    Some(bar_top + theme::BACK_SIZE + DROP_GAP),
+                    Some(16.0),
+                    None,
+                ),
             motion::fade(),
-        ));
+        )));
     }
-    page = page.children(faces).child(footer(s, chat, p, insets));
-    if let Some(close) = close {
-        let travel = s.travel(BackLayer::ChannelMenu);
-        let width = (insets.width - 2.0 * inset).min(200.0);
-        let menu = menu(chat, width, insets.height - below_rail - 12.0, travel, p)
-            .key("channel-menu-drop")
-            // The gaps between its items are not beside it.
-            .on_background_press(|_: &mut AppState| {});
-        let left = insets.width - inset - width;
-        let surface = col()
-            .key("channel-menu")
-            .w(width)
-            .role("dialog")
-            .label("Channels")
-            // Closed by a whole press beside it: Android starts its Back swipe as a touch there.
-            .modal(false, close_channels)
-            .pin(Some(left), Some(below_rail), None, None)
-            .child(
-                rune::el()
-                    .key("channel-menu-beside")
-                    .a11y_hidden()
-                    .pin(Some(-left), Some(-below_rail), None, None)
-                    .size(insets.width, insets.height)
-                    .on_background_press(close_channels),
-            )
-            .child(close.pin(Some(inset - left), Some(inset - below_rail), None, None))
-            .child(motion::carried(menu, motion::drop_down(), travel));
-        let surface = if s.gesture.reduced_motion.get() {
-            // Without a roll-up to clip it, the leaving button would fade over the page's own.
-            surface.transition(Transition::none())
+    page = page
+        .children(back)
+        .children(faces)
+        .child(footer(s, chat, p, insets));
+    if let Some(side) = s.lists.shown() {
+        let list = lists::surface(s, chat, side, close, insets, p);
+        page = page.child(if open.is_some() {
+            s.takes_back(list)
         } else {
-            motion::around_carried(surface, motion::drop_down(), travel)
-        };
-        page = page.child(s.takes_back(surface));
+            list
+        });
     }
     page
 }
 
-fn close_channels(s: &mut AppState) {
-    s.show_channels(false);
+/// The current channel's name between the buttons of the members and the channels, in a box
+/// `width` wide. `place` gates each of them.
+fn channel_bar(s: &AppState, chat: &Chat, width: f32, place: impl Fn(El) -> El, p: &Palette) -> El {
+    const SIZE: f32 = theme::BACK_SIZE;
+    let mut layer = GlassLayer::new(p);
+    let mut circle = |side: Side, glyph, key: &str, label: &str, column| {
+        if s.lists_side(side) {
+            layer.surface(
+                key,
+                SIZE / 2.0,
+                |e| place(e.size(SIZE, SIZE).grid_place(column, 1, 0, 1)),
+                glass_circle(
+                    glyph,
+                    label,
+                    s.lists.open() == Some(side),
+                    p,
+                    Blur::Plate,
+                    lists::toggle(side),
+                )
+                .preserve_focus_on_press(true),
+            );
+        }
+    };
+    circle(Side::Members, &icons::PEOPLE, "members", "Members", 0);
+    circle(Side::Channels, &icons::HASH, "channels", "Channels", 4);
+    let name = chat.channel_name();
+    if !name.is_empty() {
+        let scale = s.type_scale.get().clamp(1.0, SIZE / CHANNEL_PILL);
+        let height = CHANNEL_PILL * scale;
+        layer.surface(
+            "channel-pill",
+            height / 2.0,
+            // In a column as wide as the pill, which its blur can only take from there.
+            |e| {
+                place(
+                    e.h(height)
+                        .my((SIZE - height) / 2.0)
+                        .max_w((width - 2.0 * (SIZE + PILL_GAP)).max(0.0))
+                        .grid_place(2, 1, 0, 1),
+                )
+            },
+            glass(height, p, Blur::Plate)
+                .role("status")
+                .label(format!("Current channel {name}"))
+                .px(18.0)
+                .center()
+                .child(
+                    text(name.to_owned())
+                        .font(sans(15.0 * scale, 700.0))
+                        .color(p.ink)
+                        .truncate()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    let side = GridTrack::fixed(SIZE);
+    let space = GridTrack::fr(1.0);
+    rune::el()
+        .key("channel-bar")
+        .h(SIZE)
+        .grid_columns(&[side, space, GridTrack::auto(), space, side])
+        .children(layer.into_children())
 }
 
 /// Size of the circle that jumps to the latest post, and its distance from the composer.
@@ -486,7 +542,7 @@ fn offers_jump(s: &AppState) -> bool {
         let left = !chat.position.follows && !chat.rests_at_end;
         chat.reader.history.newer || (s.chat_overflows && left)
     };
-    !s.channels_open && s.model.chat.as_ref().is_some_and(away)
+    s.lists.open().is_none() && s.model.chat.as_ref().is_some_and(away)
 }
 
 /// Remember where the transcript is, and read the next page at either end. Returns whether it
@@ -562,7 +618,7 @@ fn hold(s: &mut AppState, tx: &mut Tx) {
 
 /// Scroll the transcript with a hardware key no control took.
 pub fn scroll_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.channels_open || s.composer.focused {
+    if s.lists.open().is_some() || s.composer.focused {
         return false;
     }
     let Some(chat) = &mut s.model.chat else {
@@ -600,7 +656,7 @@ pub fn scroll_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
 // ---- channels ---------------------------------------------------------------------------------
 
 fn choose(s: &mut AppState, id: String) {
-    s.show_channels(false);
+    s.show_list(None);
     s.connected_chat(|chat, generation| chat.choose(generation, &id));
 }
 
@@ -637,189 +693,6 @@ fn tab<M>(
         p,
         action,
     )
-}
-
-/// Where each rail slot starts and how wide it is.
-fn slots(inner: f32, tabs: usize, menu: bool) -> Vec<(f32, f32)> {
-    let widths: Vec<f32> = if menu && tabs == TABS {
-        let short = inner * 0.235;
-        let long = inner * 0.38;
-        vec![short, short, long, inner - 2.0 * short - long]
-    } else {
-        let count = tabs + usize::from(menu);
-        vec![inner / count.max(1) as f32; count]
-    };
-    let mut at = 0.0;
-    widths
-        .into_iter()
-        .map(|width| {
-            let slot = (at, width);
-            at += width;
-            slot
-        })
-        .collect()
-}
-
-fn choices(chat: &Chat) -> Vec<&ChannelEntry> {
-    let channels = chat.reader.channels.iter();
-    channels.flat_map(|channels| channels.choices()).collect()
-}
-
-fn page_action(chat: &Chat) -> Option<&'static str> {
-    chat.reader.channels.as_ref()?.page_action()
-}
-
-fn rail(chat: &Chat, width: f32, p: &Palette) -> El {
-    let choices = choices(chat);
-    let selected = chat
-        .reader
-        .selected
-        .as_ref()
-        .and_then(|channel| choices.iter().position(|choice| choice.id == channel.id));
-    let tabs = choices.len().min(TABS);
-    let menu = choices.len() > TABS || page_action(chat).is_some();
-    let slots = slots(width - 2.0 * RAIL_PADDING, tabs, menu);
-    let height = theme::BACK_SIZE - 2.0 * RAIL_PADDING;
-    let mut rail = glass_washed(theme::BACK_SIZE, p.card_face, p.pill_tint, p, Blur::Plate)
-        .role("tablist")
-        .label("Channels")
-        .padding(RAIL_PADDING);
-    if let Some(&(x, width)) = selected.and_then(|index| slots.get(index.min(TABS))) {
-        // The final slot doubles as the selected indicator for overflow channels.
-        rail = rail.child(
-            rune::el()
-                .key("rail-indicator")
-                .pin(Some(RAIL_PADDING + x), Some(RAIL_PADDING), None, None)
-                .w(width)
-                .h(height)
-                .frame_motion(theme::NAVIGATION)
-                .radius(height / 2.0)
-                .fill(p.segment)
-                .shadow(
-                    1.0,
-                    3.0,
-                    Color::BLACK.alpha(if p.dark { 0.48 } else { 0.18 }),
-                ),
-        );
-    }
-    for (index, (channel, &(_, width))) in choices.iter().zip(&slots).take(tabs).enumerate() {
-        let id = channel.id.0.clone();
-        let current = selected == Some(index);
-        rail = rail.child(
-            tab(
-                &format!("channel-{id}"),
-                &channel.name,
-                (width, 6.0),
-                current,
-                true,
-                p,
-                move |s: &mut AppState| choose(s, id.clone()),
-            )
-            .h(height)
-            .role("tab")
-            .a11y_selected(current),
-        );
-    }
-    if menu && let Some(&(_, width)) = slots.last() {
-        let overflow = selected.filter(|index| *index >= TABS);
-        rail = rail.child(
-            tab(
-                "channel-menu",
-                "…",
-                (width, 6.0),
-                overflow.is_some(),
-                true,
-                p,
-                |s: &mut AppState| s.show_channels(!s.channels_open),
-            )
-            .h(height)
-            .label(overflow.map_or_else(
-                || "All channels".to_owned(),
-                |index| format!("All channels · {}", choices[index].name),
-            )),
-        );
-    }
-    rail
-}
-
-/// Every channel and the catalog page action, dropping from the rail, at most `height` tall. A Back
-/// gesture rolls it up to its top edge.
-fn menu(chat: &Chat, width: f32, height: f32, travel: Travel, p: &Palette) -> El {
-    const ITEM: f32 = 42.0;
-    const PADDING: f32 = 4.0;
-    const ITEM_GAP: f32 = 6.0;
-    let inner = width - 2.0 * PADDING;
-    let selected = chat.reader.selected.as_ref().map(|channel| &channel.id);
-    let mut items = GlassLayer::new(p);
-    let mut item = |key: &str, index: usize, current: bool, content: El| {
-        items.surface(
-            key,
-            ITEM / 2.0,
-            |e| e.w(inner).h(ITEM).grid_place(0, 1, index, 1),
-            glass_tinted(
-                ITEM,
-                if current { p.hover } else { p.canvas },
-                p,
-                Blur::Plate,
-            )
-            .child(content),
-        );
-    };
-    let choices = choices(chat);
-    for (index, channel) in choices.iter().enumerate() {
-        let id = channel.id.0.clone();
-        let current = selected == Some(&channel.id);
-        item(
-            &format!("menu-face-{id}"),
-            index,
-            current,
-            tab(
-                &format!("menu-{id}"),
-                &channel.name,
-                (inner, 12.0),
-                current,
-                true,
-                p,
-                move |s: &mut AppState| choose(s, id.clone()),
-            )
-            .h(ITEM),
-        );
-    }
-    if let Some(action) = page_action(chat) {
-        item(
-            "page-channels-face",
-            choices.len(),
-            false,
-            tab(
-                "page-channels",
-                action,
-                (inner, 12.0),
-                false,
-                !chat.reader.catalog_lookup.pending(),
-                p,
-                |s: &mut AppState| {
-                    s.connected_chat(|chat, generation| chat.page_channels(generation))
-                },
-            )
-            .h(ITEM),
-        );
-    }
-    let count = (choices.len() + usize::from(page_action(chat).is_some())) as f32;
-    let whole = count * ITEM + (count - 1.0).max(0.0) * ITEM_GAP + 2.0 * PADDING;
-    let openness = 1.0 - travel.held().unwrap_or(0.0);
-    col()
-        .w(width)
-        .animated_height(whole.min(height.max(0.0)) * openness, travel.settling())
-        .scroll(ScrollSpec::default())
-        .child(
-            col()
-                .key("channel-menu-items")
-                .w_full()
-                .padding(PADDING)
-                .grid_columns(&[GridTrack::fr(1.0)])
-                .gap(ITEM_GAP)
-                .children(items.into_children()),
-        )
 }
 
 fn status_pill(status: Status, p: &Palette) -> El {
@@ -922,7 +795,7 @@ fn footer(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
         );
     }
     if chat.reader.selected.is_some() {
-        let editable = chat.editable() && !s.channels_open;
+        let editable = chat.editable() && s.lists.open().is_none();
         let files = chat.draft().into_iter().flat_map(|draft| draft.files());
         let chips = files.map(|file| {
             let key = file.key.clone();
@@ -1041,7 +914,7 @@ fn post_note(note: String, discard: bool, height: f32, p: &Palette) -> El {
 }
 
 fn composer(s: &AppState, chat: &Chat, room: f32, p: &Palette) -> El {
-    let enabled = !s.channels_open;
+    let enabled = s.lists.open().is_none();
     let label = format!("Message {}", chat.channel_name());
     let placeholder = if chat.writable() {
         label.clone()
@@ -1058,6 +931,7 @@ fn composer(s: &AppState, chat: &Chat, room: f32, p: &Palette) -> El {
         |s: &mut AppState| &mut s.composer,
     )
     .placeholder(placeholder, p.muted)
+    .spans(mention_spans(s, chat, p))
     .on_input_change(|s: &mut AppState, _: &mut Tx| s.draft_edited())
     .on_input_selection(|s: &mut AppState, _: &mut Tx| s.draft_selected())
     .on_submit(send);
@@ -1089,7 +963,28 @@ fn composer(s: &AppState, chat: &Chat, room: f32, p: &Palette) -> El {
     )
 }
 
+/// The members named in the draft, as their names look in the transcript. None while the editor is
+/// ahead of the draft, whose ranges would mark other text.
+fn mention_spans(s: &AppState, chat: &Chat, p: &Palette) -> Vec<Span> {
+    let draft = chat.draft().filter(|draft| *draft.text == *s.composer.text);
+    let mentions = draft.map(|draft| draft.mentions()).unwrap_or_default();
+    let mut spans: Vec<_> = mentions
+        .iter()
+        .map(|mention| {
+            Span::new(mention.range.start, mention.range.end)
+                .weight(700.0)
+                .color(p.chat_name(&mention.member.participant))
+        })
+        .collect();
+    spans.sort_unstable_by_key(|span| span.start);
+    spans
+}
+
 fn send(s: &mut AppState, tx: &mut Tx) {
+    // The draft can be written beside an open list, but not sent from under it.
+    if s.lists.open().is_some() {
+        return;
+    }
     let press = tx.press_point();
     let began = press.map_or_else(|| tx.input_time(), |press| press.started_at());
     if (s.model.chat.as_ref()).is_some_and(|chat| chat.precedes_refusal(began)) {
@@ -1187,23 +1082,4 @@ fn save(s: &mut AppState, key: &ImageKey, tx: &mut Tx) {
             });
         },
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rail_slots_follow_their_shares() {
-        let four = slots(1000.0, 3, true);
-        let widths: Vec<i32> = four.iter().map(|(_, width)| width.round() as i32).collect();
-        assert_eq!(widths, [235, 235, 380, 150]);
-        assert_eq!(four[3].0.round() as i32, 850);
-        assert_eq!(
-            slots(300.0, 3, false),
-            [(0.0, 100.0), (100.0, 100.0), (200.0, 100.0)]
-        );
-        assert_eq!(slots(300.0, 2, true).len(), 3);
-        assert!(slots(300.0, 0, false).is_empty());
-    }
 }

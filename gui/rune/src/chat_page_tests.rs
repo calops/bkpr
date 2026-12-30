@@ -3,6 +3,7 @@
 use super::*;
 use crate::chat::{Status, card_key};
 use crate::consent::ClipboardAnswer;
+use crate::views::chat::lists::Side;
 use bkpr_foreground_transport::{AuthorIdentity, PostIntent};
 use bkpr_mobile_core::chat_widgets;
 use bkpr_protocol::channels::AttachmentId;
@@ -134,7 +135,7 @@ fn selecting_over_a_link_or_pressing_behind_the_menu_opens_nothing() {
     drag(&mut stepper, (x - 4.0, on_link.1), on_link);
     assert!(stepper.runtime_mut().take_url_requests().is_empty());
 
-    stepper.update(|s: &mut AppState, _: &mut Tx| s.channels_open = true);
+    stepper.update(|s: &mut AppState, _: &mut Tx| s.show_list(Some(Side::Channels)));
     stepper.step_frames(60).expect("menu");
     drag(&mut stepper, on_link, on_link);
     assert!(stepper.runtime_mut().take_url_requests().is_empty());
@@ -1494,7 +1495,7 @@ fn draws(stepper: &mut Stepper, key: chat_widgets::Key, pixels: (u32, u32)) {
 /// Where the header ends and the composer begins.
 fn room(stepper: &Stepper) -> (f32, f32) {
     let shown = elements(stepper);
-    let rail = keyed(&shown, "channel-rail").rect;
+    let rail = keyed(&shown, "channels").rect;
     let footer = PHONE.1 - 12.0 - stepper.state().chat_footer;
     (rail[1] + rail[3], footer)
 }
@@ -1717,9 +1718,9 @@ fn a_starting_widget_does_not_move_a_reader_who_did_something_else() {
             stepper.update(|s: &mut AppState, _: &mut Tx| s.type_draft("hello"));
         }),
         ("menu", |stepper| {
-            stepper.update(|s: &mut AppState, _: &mut Tx| s.show_channels(true));
+            stepper.update(|s: &mut AppState, _: &mut Tx| s.show_list(Some(Side::Channels)));
             stepper.step_frames(30).expect("open");
-            stepper.update(|s: &mut AppState, _: &mut Tx| s.show_channels(false));
+            stepper.update(|s: &mut AppState, _: &mut Tx| s.show_list(None));
         }),
     ];
     for (name, meanwhile) in cases {

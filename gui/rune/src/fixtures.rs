@@ -6,15 +6,16 @@
 use crate::hosts::HostEntry;
 use bkpr_foreground_transport::{
     AttachmentDescriptor, AttachmentId, AuthorIdentity, ChannelEntry, ChannelId,
-    ChannelMemberNames, HostProfile, MessageAttachment, MessageEntry, MessagePresentation,
-    MessageRecipient, PaneCatalog, PaneEntry, PaneRepository, PostIntent, SessionEntry,
-    SessionInfo, Size, WorkspaceEntry,
+    ChannelResolvedMentionSpan, ChannelRosterEntry, HostProfile, MessageAttachment, MessageEntry,
+    MessagePresentation, MessageRecipient, PaneCatalog, PaneEntry, PaneRepository, PostIntent,
+    SessionEntry, SessionInfo, Size, WorkspaceEntry,
 };
 use bkpr_protocol::HarnessKind;
 use bkpr_protocol::channels::{
-    AttachmentFile, AttachmentMediaType, ChannelAttachmentSpan, MessageId, ParticipantId,
-    ParticipantKind,
+    AttachmentFile, AttachmentMediaType, ChannelAttachmentSpan, ChannelMentionBinding, MessageId,
+    Participant, ParticipantId, ParticipantKind,
 };
+use bkpr_protocol::roles::{RoleAttribution, RoleGrantId, WorkspaceRole};
 use bkpr_protocol::usage::{
     AccountUsage, UsageAccount, UsageDetail, UsageGroupKind, UsageObservation, UsageProvider,
     UsageReport, UsageReportRef, UsageSource, UsageSummary, UsageUnit, UsageView, UsageWindow,
@@ -205,6 +206,24 @@ pub fn catalog() -> PaneCatalog {
     }
 }
 
+/// Further channels, for a list that is longer than the screen.
+pub(crate) const MORE_CHANNELS: [&str; 14] = [
+    "android",
+    "builds",
+    "design",
+    "events",
+    "review",
+    "release",
+    "desktop",
+    "transport",
+    "testing",
+    "notes",
+    "widgets",
+    "docs",
+    "metrics",
+    "triage",
+];
+
 /// Channels of the first fixture workspace.
 pub fn channels() -> Vec<ChannelEntry> {
     vec![
@@ -238,6 +257,7 @@ fn message(sequence: u64, author: &str, text: &str, intent: PostIntent) -> Messa
         },
         attachments: Vec::new(),
         attachment_spans: Vec::new(),
+        mention_spans: Vec::new(),
     }
 }
 
@@ -352,7 +372,7 @@ pub(crate) fn editorial_messages() -> Vec<MessageEntry> {
             "agent-3",
             Some(Omp),
             true,
-            "Mira, cover the draft. Ren, check the send receipt. Keep the two cases separate.",
+            "@Mira cover the draft. @Ren check the send receipt. Keep the two cases separate.",
         ),
         (
             "You",
@@ -379,6 +399,18 @@ pub(crate) fn editorial_messages() -> Vec<MessageEntry> {
                 demo_user()
             });
             entry.presentation.coordinator = coordinator;
+            entry.mention_spans = (editorial_members().into_iter())
+                .filter_map(|member| {
+                    let name = format!("@{}", member.participant.display_name);
+                    let start = body.find(&name)?;
+                    Some(ChannelResolvedMentionSpan {
+                        start: start as u32,
+                        end: (start + name.len()) as u32,
+                        participant: member.participant,
+                    })
+                })
+                .collect();
+            entry.mention_spans.sort_by_key(|span| span.start);
             entry
         })
         .collect()
@@ -423,17 +455,61 @@ pub fn recipient_messages() -> Vec<MessageEntry> {
     vec![addressed, user, event(3, "The release build passed.")]
 }
 
-/// The current demonstration roster. The stamped name on the message predates Sam's rename.
-pub fn recipient_members() -> ChannelMemberNames {
-    [
-        (
-            ParticipantId("demo-mira".into()),
-            "Mira (Build and Release)".into(),
+/// A channel member, with the binding an agent is mentioned with.
+pub(crate) fn member(
+    id: &str,
+    name: &str,
+    kind: ParticipantKind,
+    role: Option<WorkspaceRole>,
+) -> ChannelRosterEntry {
+    let id = ParticipantId(id.into());
+    ChannelRosterEntry {
+        binding: (kind == ParticipantKind::Agent).then(|| ChannelMentionBinding {
+            participant_id: id.clone(),
+            launch_id: format!("launch-{id}", id = id.as_ref()),
+            binding_generation: 1,
+        }),
+        role: role.map(|role| RoleAttribution {
+            role,
+            grant_id: RoleGrantId("demo-grant".into()),
+        }),
+        participant: Participant {
+            id,
+            kind,
+            display_name: name.into(),
+        },
+    }
+}
+
+/// The current demonstration roster, in ID order. The stamped name on the message in
+/// [`recipient_messages`] predates Sam's rename.
+pub fn members() -> Vec<ChannelRosterEntry> {
+    use ParticipantKind::{Agent, User};
+    vec![
+        member(
+            "demo-claude",
+            "claude",
+            Agent,
+            Some(WorkspaceRole::Coordinator),
         ),
-        (ParticipantId("demo-sam".into()), "Samantha".into()),
+        member("demo-mira", "Mira (Build and Release)", Agent, None),
+        member("demo-sam", "Samantha", Agent, None),
+        member("demo-user", "You", User, None),
     ]
-    .into_iter()
-    .collect()
+}
+
+/// The authors of [`editorial_messages`], and an agent that can't be mentioned.
+pub(crate) fn editorial_members() -> Vec<ChannelRosterEntry> {
+    use ParticipantKind::{Agent, User};
+    let mut away = member("agent-7", "Theo", Agent, None);
+    away.binding = None;
+    vec![
+        member("agent-2", "Ren", Agent, None),
+        member("agent-3", "Sam", Agent, Some(WorkspaceRole::Coordinator)),
+        member("agent-5", "Mira", Agent, None),
+        away,
+        member("demo-user", "You", User, None),
+    ]
 }
 
 /// A small gradient thumbnail of the fixture screenshot, as tightly packed RGBA.

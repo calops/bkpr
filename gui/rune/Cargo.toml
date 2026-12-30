@@ -24,6 +24,9 @@ unsafe_code = "deny"
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
+[features]
+preview-fps = []
+
 [dependencies]
 anyhow = "1"
 bkpr-foreground-transport = { path = "../transport" }

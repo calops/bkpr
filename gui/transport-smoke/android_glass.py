@@ -260,7 +260,7 @@ def delta(one, other, box):
 
 @dataclass
 class Poses:
-    rail: tuple[int, int, int, int]
+    header: tuple[int, int, int, int]
     pictures: list[Image.Image]
     idle: float
 
@@ -283,13 +283,15 @@ def visual_scroll(lab, proof, mode, trace_prefix):
         anchor, change = traced(lab, "show-jump", trace_prefix, show_jump, transition=True)
     else:
         anchor, change = show_jump(), None
-    rail = bounds(shown(lab, "Channels"))
-    crop = inside(rail, .2)
-    require(crop[2] > crop[0] and crop[3] > crop[1], f"Empty channel rail: {rail}")
+    # In the stock APK the channel header was one wide control labelled "Channels".
+    label = "Channels" if mode == "stock" else "Current channel #desk"
+    header = bounds(shown(lab, label))
+    crop = inside(header, .2)
+    require(crop[2] > crop[0] and crop[3] > crop[1], f"Empty channel header: {header}")
     pictures = [anchor]
     idle = delta(pictures[0], lab.screenshot()[1], crop)
     evidence = proof.setdefault("transcript", {}).setdefault(mode, {})
-    evidence.update(rail=rail, rail_sample=crop, rail_idle_delta=idle,
+    evidence.update(header=header, header_sample=crop, header_idle_delta=idle,
                     initial_layers=layers(lab, f"{mode}-anchor"), scroll=[])
     if mode == "native":
         require(len(evidence["initial_layers"]) == 2, "Native glass did not show a content/overlay buffer pair")
@@ -301,10 +303,10 @@ def visual_scroll(lab, proof, mode, trace_prefix):
         after = views.at_rest(f"{mode}-scroll-{index}")
         travelled_levels = travelled(pictures[-1], after, clock)
         require(travelled_levels > 1, f"{mode}: alleged scrolling did not visibly move the Chat")
-        require(bounds(shown(lab, "Channels")) == rail, "Channel rail moved with the transcript")
+        require(bounds(shown(lab, label)) == header, "Channel header moved with the transcript")
         after_layers = layers(lab, f"{mode}-scroll-{index}")
         evidence["scroll"].append({"travelled_levels": travelled_levels, "layers": after_layers,
-                                   "rail_delta": delta(pictures[-1], after, crop)})
+                                   "header_delta": delta(pictures[-1], after, crop)})
         require(after_layers == evidence["initial_layers"], "A settled scroll replaced a compositor layer")
         pictures.append(after)
     if mode == "native":
@@ -320,7 +322,7 @@ def visual_scroll(lab, proof, mode, trace_prefix):
     shown(lab, COMPOSER, gone=JUMP)
     require_not_typing(lab, "Jump to latest")
     views.same(views.at_rest(f"{mode}-jumped"), latest, "Jump did not return to the same latest posts")
-    return Poses(rail, pictures, idle)
+    return Poses(header, pictures, idle)
 
 
 def check_retention(evidence, *, draw_trace):
@@ -344,8 +346,8 @@ def check_retention(evidence, *, draw_trace):
 
 
 def compare_glass(native_pose, solid_pose, proof):
-    require(native_pose.rail == solid_pose.rail, "Enabling glass changed the channel rail hit geometry")
-    box = inside(native_pose.rail, .2)
+    require(native_pose.header == solid_pose.header, "Enabling glass changed the channel pill geometry")
+    box = inside(native_pose.header, .2)
     first, second = native_pose.pictures, solid_pose.pictures
     report = proof["foreground_glass"] = {
         "on_scroll_delta": max(delta(a, b, box) for a, b in zip(first, first[1:])),
@@ -354,14 +356,14 @@ def compare_glass(native_pose, solid_pose, proof):
     }
     noise = max(native_pose.idle, solid_pose.idle, report["off_scroll_delta"])
     require(report["on_scroll_delta"] > noise + .15 and report["on_off_delta"] > noise + .15,
-            f"No visible glass response beyond the solid/idle control in the same rail: {report}; noise={noise}")
+            f"No visible glass response beyond the solid/idle control in the same pill: {report}; noise={noise}")
 
 
 def check_solid(poses, proof, mode):
-    box = inside(poses.rail, .2)
+    box = inside(poses.header, .2)
     changes = [delta(a, b, box) for a, b in zip(poses.pictures, poses.pictures[1:])]
-    proof[f"{mode}_solid"] = {"moving_backdrop_rail_delta": changes, "idle_rail_delta": poses.idle}
-    require(max(changes) <= poses.idle + .15, f"{mode}: scrolling showed through the solid rail: {changes}")
+    proof[f"{mode}_solid"] = {"moving_backdrop_header_delta": changes, "idle_header_delta": poses.idle}
+    require(max(changes) <= poses.idle + .15, f"{mode}: scrolling showed through the solid pill: {changes}")
 
 
 def predictive(lab, name, proof, open_control, parent_control, opened, closed):
@@ -410,13 +412,13 @@ def gesture_and_resize(lab, proof, trace_prefix):
             "Android resized without relayout of the accessible Chat chrome")
     shown(lab, COMPOSER)
     lab.save("chat-landscape", lab.screenshot()[0])
-    proof["resize"] = {"portrait_rail": portrait, "landscape_rail": landscape, "landscape_size": [width, height],
+    proof["resize"] = {"portrait_channels": portrait, "landscape_channels": landscape, "landscape_size": [width, height],
                        "region_mutations": changes, "landscape_layers": layers(lab, "landscape")}
     tap(lab, BACK)
     shown(lab, OPEN_CHAT, gone=COMPOSER)
     rotate(lab, False)
     tap(lab, OPEN_CHAT)
-    require(bounds(shown(lab, "Channels")) == portrait, "Returning to portrait did not restore the rail geometry")
+    require(bounds(shown(lab, "Channels")) == portrait, "Returning to portrait did not restore Channels geometry")
     proof["resize"]["restored_layers"] = layers(lab, "portrait-restored")
 
 

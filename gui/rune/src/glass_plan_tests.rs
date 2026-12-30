@@ -4,6 +4,7 @@
 use crate::app::{self, AppState};
 use crate::appearance::GlassBlur;
 use crate::glass_plan::{Layer, Plan, plan};
+use crate::views::chat::lists::Side;
 use crate::views::scenes::SCENES;
 use crate::worker::{BarFrame, Device};
 use bkpr_protocol::channels::ChannelId;
@@ -230,7 +231,7 @@ fn blurred(stepper: &Stepper, plan: &Plan, key: &str) -> bool {
 }
 
 #[test]
-fn the_open_channel_menu_takes_no_blur_from_other_glass() {
+fn the_pickers_keep_the_pages_blur_and_leave_the_gaps_sharp() {
     let phone = (390.0, 844.0);
     let landscape = (844.0, 390.0);
     for (size, more) in [(phone, 0), (phone, 18), (landscape, 0), (landscape, 18)] {
@@ -250,28 +251,33 @@ fn the_open_channel_menu_takes_no_blur_from_other_glass() {
         stepper.step_frames(60).expect("status");
         let floating = [
             "back",
-            "channel-rail",
+            "channel-pill",
+            "channels",
+            "members",
             "breadcrumb",
             "chat-status",
             "post-status",
             "composer",
         ];
-        let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
-        assert_eq!(plan.regions.len(), floating.len());
-        stepper.update(|s: &mut AppState, _: &mut Tx| s.show_channels(true));
-        for frame in 0..90 {
-            stepper.step_frame().expect("frame");
-            let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
-            for key in floating {
-                assert!(
-                    blurred(&stepper, &plan, key),
-                    "{key} in frame {frame}, {size:?}"
-                );
+        let (before, ..) = divided(stepper.runtime().instances()).expect("glass");
+        assert_eq!(before.regions.len(), floating.len());
+        for side in [Side::Channels, Side::Members] {
+            for target in [Some(side), None] {
+                stepper.update(move |s: &mut AppState, _: &mut Tx| s.show_list(target));
+                for frame in 0..90 {
+                    stepper.step_frame().expect("frame");
+                    let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
+                    assert_eq!(
+                        plan.regions, before.regions,
+                        "{side:?} in frame {frame}, {size:?}"
+                    );
+                }
+                assert_eq!(stepper.state().lists.shown(), target);
             }
         }
-        let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
-        assert!(blurred(&stepper, &plan, "menu-face-channel-team"));
-        assert!(plan.regions.len() >= floating.len() + 2);
+        for key in floating {
+            assert!(blurred(&stepper, &before, key), "{key} at {size:?}");
+        }
     }
 }
 

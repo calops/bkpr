@@ -5,10 +5,11 @@ use crate::demo;
 use crate::fixtures;
 use crate::model::{Downloads, Event, HostKey, Modal, Occurrence};
 use crate::notifications::Distributor;
-use bkpr_foreground_transport::{ChannelUpdate, HistoryPage, MessageEntry};
+use crate::views::chat::lists::Side;
+use bkpr_foreground_transport::{ChannelId, ChannelUpdate, HistoryPage, MessageEntry};
 use bkpr_mobile_core::chat_widgets::Key;
 use bkpr_mobile_core::push::{PushDestinationRow, PushHostRow, PushView};
-use bkpr_protocol::channels::{ChannelCursor, MessageId};
+use bkpr_protocol::channels::{ChannelCursor, MessageId, ParticipantId};
 use bkpr_widget_client::{Programs, Support, WIDGET_MIME};
 use rune::TextEdit;
 use std::sync::Arc;
@@ -32,6 +33,26 @@ fn session(s: &mut AppState) {
 fn chat(s: &mut AppState) {
     session(s);
     s.act(|model| model.open_chat("workspace-rune"));
+}
+
+/// A list settled in place.
+fn list(s: &mut AppState, side: Side) {
+    s.show_list(Some(side));
+    s.lists.land();
+}
+
+/// The short transcript with its members, in a workspace of many channels.
+fn editorial(s: &mut AppState) {
+    transcript(s, fixtures::editorial_messages());
+    let chat = s.model.chat.as_mut().expect("demo chat");
+    chat.show_members(fixtures::editorial_members());
+    let channels = chat.reader.channels.as_mut().expect("demo channels");
+    for name in fixtures::MORE_CHANNELS {
+        let mut channel = channels.first.channels[0].clone();
+        channel.id = ChannelId(format!("channel-{name}"));
+        channel.name = format!("#{name}");
+        channels.first.channels.push(channel);
+    }
 }
 
 /// One post whose widgets can run, take a long label, start, or have failed. None has a process.
@@ -215,7 +236,29 @@ pub const SCENES: &[(&str, Setup)] = &[
     }),
     ("chat-channels", |s| {
         chat(s);
-        s.channels_open = true;
+        list(s, Side::Channels);
+    }),
+    ("chat-many-channels", |s| {
+        editorial(s);
+        list(s, Side::Channels);
+    }),
+    ("chat-members", |s| {
+        editorial(s);
+        list(s, Side::Members);
+    }),
+    ("chat-mention", |s| {
+        editorial(s);
+        s.type_draft("can you check this on a smaller phone?");
+        s.composer.set_selection(0, 0);
+        s.draft_selected();
+        s.chat(|chat, _| {
+            chat.mention(&ParticipantId("agent-3".into()));
+            Vec::new()
+        });
+    }),
+    ("chat-swipe", |s| {
+        editorial(s);
+        s.lists.hold(Side::Channels, 1.0);
     }),
     ("chat-widgets", widgets),
     ("settings-solid", |s| {
@@ -225,7 +268,7 @@ pub const SCENES: &[(&str, Setup)] = &[
     ("chat-solid", |s| {
         s.model.appearance.glass = false;
         chat(s);
-        s.channels_open = true;
+        list(s, Side::Channels);
         s.model.show_toast("Message sent");
     }),
 ];

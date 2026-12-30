@@ -18,7 +18,7 @@ use bkpr_mobile_core::chat_images::{ImageState, Key};
 use bkpr_mobile_core::chat_markdown::ChatBlockKind;
 use bkpr_mobile_core::chat_widgets;
 use bkpr_mobile_core::links::external_link_url;
-use bkpr_protocol::channels::ParticipantKind;
+use bkpr_protocol::channels::{Participant, ParticipantKind};
 use rune::{
     Align, Color, El, IntersectionEntry, IntersectionSpec, Link, Pixels, Span, SurfaceFit, Tx, col,
     icon, memo, rich, row, text,
@@ -501,7 +501,16 @@ impl Context<'_> {
 
     fn block(&self, index: usize, block: &ChatBlock) -> El {
         let p = self.p;
-        let prose = |size, color| rich_text(&block.text, size * self.text_scale, false, color, p);
+        let prose = |size, color| {
+            rich_text(
+                &block.text,
+                &self.row.mentions,
+                size * self.text_scale,
+                false,
+                color,
+                p,
+            )
+        };
         let element = match block.kind {
             ChatBlockKind::Rule => rune::el().w_full().h(1.0).fill(p.rule),
             ChatBlockKind::Table => table(self.s, self.row, index, self.width, p, self.text_scale),
@@ -515,6 +524,7 @@ impl Context<'_> {
                 .py(8.0)
                 .child(rich_text(
                     &block.text,
+                    &self.row.mentions,
                     13.0 * self.text_scale,
                     true,
                     p.ink,
@@ -911,7 +921,14 @@ fn attachments_toggle(
 
 /// The look of one styled range in text of `size` and `color`. A link keeps its own colour and
 /// underline whatever the author asked for, so none is invisible.
-fn text_span(range: &Range<usize>, inline: &Inline, size: f32, color: Color, p: &Palette) -> Span {
+fn text_span(
+    range: &Range<usize>,
+    inline: &Inline,
+    mentions: &[Participant],
+    size: f32,
+    color: Color,
+    p: &Palette,
+) -> Span {
     let mut span = Span::new(range.start, range.end);
     if inline.bold {
         span = span.weight(700.0);
@@ -931,11 +948,21 @@ fn text_span(range: &Range<usize>, inline: &Inline, size: f32, color: Color, p: 
     if inline.link.is_some() {
         span = span.color(p.accent).underline(p.accent);
     }
+    if let Some(participant) = inline.mention.and_then(|slot| mentions.get(slot)) {
+        span = span.color(p.chat_name(participant));
+    }
     span
 }
 
-/// Selectable Rune rich text for a projected Markdown run list.
-pub fn rich_text(value: &Rich, size: f32, mono_face: bool, color: Color, p: &Palette) -> El {
+/// Selectable Rune rich text for a projected Markdown run list of a post with these `mentions`.
+pub fn rich_text(
+    value: &Rich,
+    mentions: &[Participant],
+    size: f32,
+    mono_face: bool,
+    color: Color,
+    p: &Palette,
+) -> El {
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
     let mut rings = Vec::new();
@@ -950,7 +977,7 @@ pub fn rich_text(value: &Rich, size: f32, mono_face: bool, color: Color, p: &Pal
         if inline.strike {
             strikes.push((range.start, range.end, None));
         }
-        spans.push(text_span(range, inline, size, color, p));
+        spans.push(text_span(range, inline, mentions, size, color, p));
     }
     let font = if mono_face {
         mono(size, 400.0)
@@ -1025,7 +1052,7 @@ mod tests {
         );
         let value = Rich::from_markdown(source).expect("supported");
         let looks = value.runs.iter().map(|(range, inline)| {
-            let span = text_span(range, inline, 15.0, p.ink, &p);
+            let span = text_span(range, inline, &[], 15.0, p.ink, &p);
             (&value.text[range.clone()], span.color, span.underline)
         });
         let half = Color::srgba_u8(255, 0, 0, 128);

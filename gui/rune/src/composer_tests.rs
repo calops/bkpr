@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::fixtures;
+use crate::views::chat::lists::Side;
 use bkpr_foreground_transport::{ChannelUpdate, MAX_POST_BYTES, PostOutcome};
 use bkpr_mobile_core::chat_draft::Target;
 use rune::edit::{RegionEdit, SeenText};
@@ -64,6 +65,13 @@ impl Phone {
     fn tap(&mut self, key: &str) {
         let at = self.stepper.runtime().core().find_shown(key);
         self.tap_at(at.expect("a control in view"));
+    }
+
+    /// Switches channels through their list.
+    fn choose(&mut self, channel: &str) {
+        self.tap("channels");
+        self.frames(40);
+        self.tap(&format!("menu-{channel}"));
     }
 
     /// Focuses the field by touch, with the caret at the end.
@@ -336,12 +344,12 @@ fn choosing_another_channel_keeps_an_unfinished_word_in_its_own_draft() {
     for reduced in [false, true] {
         let mut phone = Phone::new(reduced);
         phone.compose();
-        phone.tap(&format!("channel-{DESK}"));
+        phone.choose(DESK);
         phone.frames(30);
         assert_eq!(phone.saved(TEAM), Some(finished.clone()));
         assert_eq!(phone.saved(DESK).as_deref(), Some(OTHER));
         assert_eq!(phone.shown(), OTHER);
-        phone.tap(&format!("channel-{TEAM}"));
+        phone.choose(TEAM);
         phone.frames(30);
         assert_eq!(phone.shown(), finished);
         assert_eq!(phone.saved(TEAM), Some(finished.clone()));
@@ -363,7 +371,7 @@ fn a_closed_channel_passes_neither_its_word_nor_focus_to_the_next() {
             phone.close_channel();
             assert!(!phone.typing(), "{case}: the closed channel kept focus");
             assert_eq!(phone.shown(), "", "{case}");
-            phone.tap(&format!("channel-{DESK}"));
+            phone.choose(DESK);
             phone.frames(30);
             for visit in ["chosen", "reopened"] {
                 assert!(!phone.typing(), "{case}, {visit}: focus crossed over");
@@ -399,7 +407,7 @@ fn choosing_another_channel_ends_what_the_input_method_marked() {
     for reduced in [false, true] {
         let mut phone = Phone::new(reduced);
         phone.mark();
-        phone.tap(&format!("channel-{DESK}"));
+        phone.choose(DESK);
         phone.frames(30);
         assert_eq!(phone.shown(), OTHER);
         // The replacement was meant for #team's marked word.
@@ -640,7 +648,7 @@ fn what_sends_nothing_keeps_the_field_and_its_focus() {
         let mut phone = Phone::recording();
         phone.focus();
         phone.send(by);
-        phone.tap(&format!("channel-{DESK}"));
+        phone.choose(DESK);
         phone.frames(30);
         phone.focus();
         phone.send(by);
@@ -807,12 +815,12 @@ fn a_covered_draft_was_not_shown() {
     phone.keyboard([KeyboardEdit::FinishComposingText], Some(Instant::now()));
     phone
         .stepper
-        .update(|s: &mut AppState, _: &mut Tx| s.show_channels(true));
+        .update(|s: &mut AppState, _: &mut Tx| s.show_list(Some(Side::Channels)));
     phone.settle();
     assert!(phone.hides_refusal(), "under the channel menu");
     phone
         .stepper
-        .update(|s: &mut AppState, _: &mut Tx| s.show_channels(false));
+        .update(|s: &mut AppState, _: &mut Tx| s.show_list(None));
     phone.settle();
     assert!(!phone.hides_refusal(), "uncovered");
 }
@@ -877,7 +885,7 @@ fn leaving_the_chat_drops_every_message_but_an_unseen_refusal() {
 fn covered_header(shown: &[ElementInfo]) -> Vec<&'static str> {
     let footer = keyed(shown, "chat-footer").rect[1];
     let mut covered = Vec::new();
-    for key in ["back", "breadcrumb", "channel-rail"] {
+    for key in ["back", "breadcrumb", "channel-pill"] {
         let surface = keyed(shown, key);
         let under = footer < surface.rect[1] + surface.rect[3];
         let gone = (surface.opacity < 0.01, surface.inert);
@@ -894,7 +902,7 @@ fn the_header_goes_only_where_the_footer_covers_it() {
     const SIDEWAYS: (f32, f32) = (844.0, 390.0);
     for (room, covered) in [
         (SIDEWAYS.1, &[][..]),
-        (100.0, &["back", "breadcrumb", "channel-rail"][..]),
+        (100.0, &["back", "breadcrumb", "channel-pill"][..]),
     ] {
         let mut phone = Phone::on(SIDEWAYS, false);
         phone.focus();
@@ -989,7 +997,7 @@ fn a_refusal_in_a_short_window_leaves_the_draft_and_its_actions_in_reach() {
 
     // What the footer covers of the header goes. A tap beside the chips neither changes channel nor
     // leaves the chat, also where Back was.
-    assert!(covered_header(&shown).contains(&"channel-rail"));
+    assert!(covered_header(&shown).contains(&"channel-pill"));
     let selected = |phone: &Phone| {
         let chat = phone.stepper.state().model.chat.as_ref().expect("chat");
         chat.reader

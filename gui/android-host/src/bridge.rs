@@ -168,6 +168,28 @@ impl Bridge {
         })
     }
 
+    /// Read the test app's frame-counter switch at startup.
+    pub fn preview_fps_enabled(&self) -> Result<bool> {
+        self.with(|env, bridge| {
+            env.call_method(bridge, jni_str!("previewFpsEnabled"), jni_sig!("()Z"), &[])?
+                .z()
+        })
+    }
+
+    /// Show a submitted frame rate on the UI thread, zero for idle or `None` to hide.
+    /// Only a user change of the switch should set `save`.
+    pub fn preview_fps(&self, rate: Option<i32>, save: bool) -> Result<()> {
+        self.with(|env, bridge| {
+            env.call_method(
+                bridge,
+                jni_str!("previewFps"),
+                jni_sig!("(IZ)V"),
+                &[JValue::Int(rate.unwrap_or(-1)), JValue::Bool(save)],
+            )?
+            .v()
+        })
+    }
+
     pub(crate) fn with<T>(
         &self,
         call: impl for<'local> FnOnce(&mut Env<'local>, &JObject<'static>) -> Result<T>,

@@ -435,7 +435,7 @@ fn workspace_chat_shortcut_goes_straight_to_chat_and_back_to_scrolled_sessions()
         keyed(&shown, "back").label.as_deref(),
         Some("Back to sessions")
     );
-    for channel in ["channel-channel-desk", "channel-channel-team"] {
+    for channel in ["channel-pill", "channels", "members"] {
         assert!(
             keyed(&shown, channel).visible[2] > 0.0,
             "{channel} is hidden"

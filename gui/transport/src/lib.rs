@@ -72,12 +72,13 @@ pub use catalog::{
 };
 pub use chat::{
     AttachmentBytes, AttachmentPreview, AuthorIdentity, ChannelAttachmentSpan, ChannelEntry,
-    ChannelMemberNames, ChannelPage, ChannelUpdate, ChannelWatchUpdates, DownloadedAttachment,
-    HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES, MAX_POST_BYTES, MessageAttachment,
-    MessageEntry, MessagePresentation, MessageRecipient, PostOutcome,
-    download_attachment_with_progress, find_workspace_channel, list_workspace_channels,
-    new_post_key, post_channel, read_attachment, read_attachment_preview, read_channel_history,
-    read_channel_member_names, upload_channel_file, watch_channel,
+    ChannelMentionSpan, ChannelPage, ChannelResolvedMentionSpan, ChannelRosterEntry, ChannelUpdate,
+    ChannelWatchUpdates, DownloadedAttachment, HistoryBound, HistoryPage, MAX_ATTACHMENT_BYTES,
+    MAX_MENTIONS, MAX_POST_BYTES, MessageAttachment, MessageEntry, MessagePresentation,
+    MessageRecipient, PostMentions, PostOutcome, download_attachment_with_progress,
+    find_workspace_channel, list_workspace_channels, new_post_key, post_channel, read_attachment,
+    read_attachment_preview, read_channel_history, read_channel_roster, upload_channel_file,
+    watch_channel,
 };
 pub use clipboard::{ClipboardDecision, ClipboardReceiver, ClipboardSender, clipboard_channel};
 pub use consent::ConsentAccess;

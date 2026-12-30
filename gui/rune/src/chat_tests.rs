@@ -14,6 +14,7 @@ use bkpr_mobile_core::chat_reader::{ChatTarget, LookupState};
 use bkpr_mobile_core::chat_widgets::{self, ScriptRequest};
 use bkpr_protocol::channels::{
     AttachmentFile, AttachmentId, AttachmentMediaType, ChannelCursor, MessageId, ParticipantId,
+    ParticipantKind,
 };
 use bkpr_widget_client::{Programs, Support, WIDGET_MIME};
 use rune::FileHandle;
@@ -46,20 +47,28 @@ fn recipient_names_are_scoped_to_the_current_membership_and_watch() {
     let result = |request, name: &str| {
         Event::ChannelMembers(
             request,
-            Some([(ParticipantId("target-id".into()), name.into())].into()),
+            Some(vec![crate::fixtures::member(
+                "target-id",
+                name,
+                ParticipantKind::Agent,
+                None,
+            )]),
         )
     };
     let id = ParticipantId("target-id".into());
     let mut reading = Reading::opening();
     assert!(lookup(reading.update(ChannelUpdate::Snapshot(addressed(1)))).is_none());
-    assert!(lookup(reading.update(ChannelUpdate::Current)).is_none());
+    let (initial, cancel_initial) = lookup(reading.update(ChannelUpdate::Current)).unwrap();
     assert!(
         reading.chat.live(),
-        "a host without a roster feed still reaches live chat"
+        "the transcript doesn't wait on members"
     );
     let watch = reading.chat.watching();
     assert!(lookup(reading.apply(Event::ChannelRoster(watch + 1))).is_none());
     let (first, retired) = lookup(reading.apply(Event::ChannelRoster(watch))).unwrap();
+    assert!(cancel_initial.is_cancelled());
+    reading.apply(result(initial, "Before observer"));
+    assert_eq!(reading.chat.member_name(&id), None);
     let follow_up = reading.update(ChannelUpdate::Appended(addressed(2)));
     assert!(lookup(follow_up).is_none());
     let (current, _) = lookup(reading.apply(Event::ChannelRoster(watch))).unwrap();
@@ -77,12 +86,105 @@ fn recipient_names_are_scoped_to_the_current_membership_and_watch() {
     reading.update(ChannelUpdate::Snapshot(addressed(3)));
     let new_watch = reading.chat.watching();
     assert!(lookup(reading.apply(Event::ChannelRoster(watch))).is_none());
-    assert!(lookup(reading.apply(Event::ChannelRoster(new_watch))).is_none());
-    let (returning, _) = lookup(reading.update(ChannelUpdate::Current)).unwrap();
+    let (returning, _) = lookup(reading.apply(Event::ChannelRoster(new_watch))).unwrap();
+    assert!(lookup(reading.update(ChannelUpdate::Current)).is_none());
     reading.apply(result(closing, "Old visit"));
     assert_eq!(reading.chat.member_name(&id), None);
     reading.apply(result(returning, "Returning"));
     assert_eq!(reading.chat.member_name(&id), Some("Returning"));
+}
+
+#[test]
+fn members_load_with_the_transcript_and_follow_reported_changes_while_open() {
+    use crate::chat::MemberList;
+    let lookup = |commands: Vec<Command>| {
+        commands.into_iter().find_map(|command| match command {
+            Command::ChannelMembers { request, .. } => Some(request),
+            _ => None,
+        })
+    };
+    let answer = |request, names: &[&str]| {
+        let member = |name: &&str| fixtures::member(name, name, ParticipantKind::Agent, None);
+        Event::ChannelMembers(request, Some(names.iter().map(member).collect()))
+    };
+    let shown = |chat: &Chat| -> Option<Vec<String>> {
+        match chat.member_list() {
+            MemberList::Listed(members) => {
+                let names = members.iter().map(|m| m.participant.display_name.clone());
+                Some(names.collect())
+            }
+            _ => None,
+        }
+    };
+    let open = |reading: &mut Reading| lookup(reading.act(|chat, _| chat.want_members(true)));
+    let close = |reading: &mut Reading| lookup(reading.act(|chat, _| chat.want_members(false)));
+
+    // An observed roster can already be ready by the time the first messages arrive.
+    let mut reading = Reading::opening();
+    let watch = reading.chat.watching();
+    let first = lookup(reading.apply(Event::ChannelRoster(watch))).unwrap();
+    reading.apply(answer(first, &["ren", "Mira"]));
+    assert!(lookup(reading.update(ChannelUpdate::Snapshot(history(1..=1, None)))).is_none());
+    assert!(lookup(reading.update(ChannelUpdate::Current)).is_none());
+    assert_eq!(shown(&reading.chat).unwrap(), ["Mira", "ren"]);
+    assert_eq!(open(&mut reading), None, "already populated");
+    assert_eq!(shown(&reading.chat).unwrap(), ["Mira", "ren"]);
+
+    // Without an observer, catch-up reads once and opening refreshes the visible rows.
+    let mut reading = Reading::opening();
+    reading.update(ChannelUpdate::Snapshot(history(1..=1, None)));
+    let first = lookup(reading.update(ChannelUpdate::Current)).unwrap();
+    assert!(matches!(reading.chat.member_list(), MemberList::Loading));
+    assert_eq!(open(&mut reading), None, "one read at a time");
+    reading.apply(answer(first, &["ren", "Mira"]));
+    assert_eq!(shown(&reading.chat).unwrap(), ["Mira", "ren"]);
+    assert_eq!(
+        reading.chat.member_name(&ParticipantId("ren".into())),
+        None,
+        "it may have changed since"
+    );
+    assert_eq!(close(&mut reading), None);
+    let again = open(&mut reading).expect("read again");
+    // What was read stays in sight until then.
+    assert_eq!(shown(&reading.chat).unwrap().len(), 2);
+    reading.apply(Event::ChannelMembers(again, None));
+    assert_eq!(shown(&reading.chat).unwrap().len(), 2);
+
+    // One that does is asked after each change, only while the list is open.
+    let watch = reading.chat.watching();
+    let changed = lookup(reading.apply(Event::ChannelRoster(watch))).expect("follows a change");
+    reading.apply(answer(changed, &["Sam"]));
+    assert_eq!(shown(&reading.chat).unwrap(), ["Sam"]);
+    assert_eq!(close(&mut reading), None);
+    assert_eq!(open(&mut reading), None, "nothing changed");
+    assert_eq!(close(&mut reading), None);
+    assert_eq!(lookup(reading.apply(Event::ChannelRoster(watch))), None);
+    assert!(open(&mut reading).is_some());
+
+    // The first read failing says so and can be tried again.
+    let mut reading = Reading::opening();
+    reading.update(ChannelUpdate::Snapshot(history(1..=1, None)));
+    let first = lookup(reading.update(ChannelUpdate::Current)).unwrap();
+    reading.apply(Event::ChannelMembers(first, None));
+    assert!(matches!(reading.chat.member_list(), MemberList::Failed));
+    assert!(open(&mut reading).is_some());
+}
+
+#[test]
+fn direct_transcripts_never_request_a_member_list() {
+    let mut reading = Reading::new();
+    let list = listed(&reading.act(Chat::enter), None);
+    let mut page = channels(&["direct"], None);
+    page.channels[0].direct = true;
+    let watch = watched(&reading.apply(Event::Channels(list, Ok(page))), "direct");
+    assert!(reading.apply(Event::ChannelRoster(watch)).is_empty());
+    assert!(
+        reading
+            .update(ChannelUpdate::Snapshot(history(1..=1, None)))
+            .is_empty()
+    );
+    assert!(reading.update(ChannelUpdate::Current).is_empty());
+    assert!(reading.chat.live() && !reading.chat.lists_members());
 }
 
 fn channel(name: &str) -> ChannelEntry {

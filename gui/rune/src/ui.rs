@@ -355,16 +355,97 @@ pub fn back_button<M>(
     blur: Blur,
     action: impl IntoPressHandler<M>,
 ) -> El {
-    let button = glass_control(theme::BACK_SIZE, p, blur)
-        .key("back")
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .w(theme::BACK_SIZE)
-        .center()
-        .on_press(action)
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(p.ink));
+    glass_circle(&icons::ARROW_LEFT, label, false, p, blur, action).key("back")
+}
+
+/// A round glass button of the floating header, `lit` while what it opens is open.
+pub fn glass_circle<M>(
+    glyph: &'static Icon,
+    label: &str,
+    lit: bool,
+    p: &Palette,
+    blur: Blur,
+    action: impl IntoPressHandler<M>,
+) -> El {
+    let (wash, ink) = if lit {
+        lit_glass(p)
+    } else {
+        (Color::TRANSPARENT, p.ink)
+    };
+    let size = theme::BACK_SIZE;
+    let button = material(
+        row().size(size, size),
+        size / 2.0,
+        p.canvas,
+        wash,
+        p,
+        blur,
+        Taps::Control,
+    )
+    .role("button")
+    .label(label.to_owned())
+    .focusable(true)
+    .center()
+    .on_press(action)
+    .child(icon(glyph, 18.0).color(ink));
     interactive_glass(button, p)
+}
+
+/// The wash and ink of glass that stands for the current choice.
+pub fn lit_glass(p: &Palette) -> (Color, Color) {
+    (
+        p.accent.alpha(if p.dark { 0.24 } else { 0.14 }),
+        p.chat_user().0,
+    )
+}
+
+/// A floating list pill with a full-height touch target.
+pub(crate) struct ListItem<'a> {
+    /// Key of the control.
+    pub key: &'a str,
+    /// Accessibility label.
+    pub label: &'a str,
+    /// Width and height of the control, and height of the pill.
+    pub size: [f32; 3],
+    /// Whether it is the current choice.
+    pub lit: bool,
+    /// Whether a press does something.
+    pub enabled: bool,
+}
+
+impl ListItem<'_> {
+    /// The control around `content`, pressed with `action`.
+    pub fn build<M>(self, content: El, p: &Palette, action: impl IntoPressHandler<M>) -> El {
+        let [width, slot, height] = self.size;
+        let wash = if self.lit {
+            lit_glass(p).0
+        } else {
+            Color::TRANSPARENT
+        };
+        let pill = material(
+            row().size(width, height),
+            height / 2.0,
+            p.canvas,
+            wash,
+            p,
+            Blur::Own,
+            Taps::Control,
+        )
+        .child(content.size(width, height));
+        let control = col()
+            .key(self.key.to_owned())
+            .role("button")
+            .label(self.label.to_owned())
+            .size(width, slot)
+            .radius(slot / 2.0)
+            .center()
+            .child(pill);
+        if self.enabled {
+            interactive_glass(control.focusable(true).on_press(action), p)
+        } else {
+            disabled_button(control)
+        }
+    }
 }
 
 /// A tinted pill: a 38-point face in a 44-point target. Enabled primary pills use

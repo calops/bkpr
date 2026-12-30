@@ -1,12 +1,13 @@
 //! The bounded window of channel history a chat shows, and the projection of its posts.
 
 use crate::chat_markdown::{
-    AttachmentCaption, ChatAttachment, ChatBlock, InlineText, chat_markdown_with_attachments,
+    AttachmentCaption, ChatAttachment, ChatBlock, InlineText, MentionLabel,
+    chat_markdown_with_annotations,
 };
 use bkpr_foreground_transport::{
     AuthorIdentity, ChannelEntry, HistoryBound, MessageEntry, MessageRecipient, PostIntent,
 };
-use bkpr_protocol::channels::{AttachmentDescriptor, ParticipantId};
+use bkpr_protocol::channels::{AttachmentDescriptor, Participant, ParticipantId};
 use bkpr_widget_client::is_widget;
 use chrono::{DateTime, Local};
 use std::collections::VecDeque;
@@ -63,10 +64,20 @@ pub struct Post<T> {
     pub coordinator: bool,
     /// Committed targets of the message, independent of body, intent and delivery.
     pub recipients: Vec<MessageRecipient>,
+    /// Who the mentions in `body` name, in body order. Slot `n` is what [`mention_slot`] finds in
+    /// the key of a mention.
+    pub mentions: Vec<Participant>,
     /// Markdown blocks.
     pub body: Vec<ChatBlock<T>>,
     /// Attachments in post order.
     pub attachments: Vec<PostAttachment>,
+}
+
+const MENTION_KEY: &str = "bkpr-mention:";
+
+/// Which of [`Post::mentions`] the link `key` of a body names, if it is a mention.
+pub fn mention_slot(key: &str) -> Option<usize> {
+    key.strip_prefix(MENTION_KEY)?.parse().ok()
 }
 
 impl<T> Post<T> {
@@ -145,7 +156,10 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                 widget: is_widget(&attachment.posted),
             })
             .collect();
-        let body = chat_markdown_with_attachments(
+        let mention_keys: Vec<_> = (0..message.mention_spans.len())
+            .map(|slot| format!("{MENTION_KEY}{slot}"))
+            .collect();
+        let body = chat_markdown_with_annotations(
             &message.text,
             &projected,
             message.attachment_spans.iter().filter_map(|span| {
@@ -157,6 +171,10 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
                     action_key: attachment.inline_action.as_str(),
                     glyph: Some(attachment.glyph.as_str()),
                 })
+            }),
+            (message.mention_spans.iter().zip(&mention_keys)).map(|(span, key)| MentionLabel {
+                range: span.start as usize..span.end as usize,
+                key,
             }),
         );
         Self {
@@ -174,6 +192,11 @@ impl<T: InlineText> From<MessageEntry> for Post<T> {
             source: message.presentation.has_source,
             coordinator: message.presentation.coordinator,
             recipients: message.presentation.recipients,
+            mentions: message
+                .mention_spans
+                .into_iter()
+                .map(|span| span.participant)
+                .collect(),
             body,
             attachments,
         }
@@ -297,6 +320,11 @@ fn message_bytes(message: &MessageEntry) -> usize {
                 recipient.id.as_ref().len()
                     + recipient.name_at_commit.as_ref().map_or(0, String::len)
             })
+            .sum::<usize>()
+        + message
+            .mention_spans
+            .iter()
+            .map(|span| span.participant.id.as_ref().len() + span.participant.display_name.len())
             .sum::<usize>()
         + message.text.len()
         + message
@@ -545,6 +573,7 @@ mod tests {
                 presentation: Default::default(),
                 attachments: Vec::new(),
                 attachment_spans: Vec::new(),
+                mention_spans: Vec::new(),
             })
             .collect()
     }

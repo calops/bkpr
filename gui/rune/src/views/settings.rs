@@ -24,6 +24,26 @@ pub fn settings(s: &AppState, p: &Palette, insets: Insets) -> El {
         section_title("Appearance", p),
         appearance_panel(s, p),
     ];
+    #[cfg(all(target_os = "android", feature = "preview-fps"))]
+    children.push(
+        panel(p).key("preview").padding(4.0).child(
+            toggle(
+                "fps-counter",
+                "FPS counter",
+                text("FPS counter")
+                    .font(sans(15.0, 600.0))
+                    .color(p.ink)
+                    .grow(1.0),
+                s.fps.enabled(),
+                true,
+                p,
+                |s: &mut AppState| s.fps.toggle(),
+            )
+            .w_full()
+            .h(48.0)
+            .pl(12.0),
+        ),
+    );
     children.extend(
         s.model
             .downloads
