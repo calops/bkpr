@@ -5,6 +5,7 @@
     android:versionCode="1"
     android:versionName="0.1.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- Android WebView honors the app's cleartext policy; chat accepts explicit http links too. -->
     <application
         android:allowBackup="false"
         android:debuggable="true"
@@ -13,7 +14,8 @@
         android:hasCode="true"
         android:icon="@mipmap/launcher"
         android:label="bkpr"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:usesCleartextTraffic="true">
         <uses-library
             android:name="androidx.window.extensions"
             android:required="false" />

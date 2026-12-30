@@ -70,18 +70,48 @@ fn retire() {
     }
 }
 
+fn activity_event(event: Event) {
+    let sink = ACTIVITY
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .map(|app| app.sink.clone());
+    if let Some(sink) = sink {
+        sink(event);
+    }
+}
+
 fn hardware_keyboard(present: bool) {
     if HARDWARE_KEYBOARD.swap(present, Ordering::Relaxed) != present {
-        let sink = ACTIVITY
-            .lock()
-            .unwrap()
-            .active
-            .as_ref()
-            .map(|app| app.sink.clone());
-        if let Some(sink) = sink {
-            sink(Event::HardwareKeyboard(present));
-        }
+        activity_event(Event::HardwareKeyboard(present));
     }
+}
+
+/// `ActivityBridge.currentChatWebActivity`: reject queued work from a replaced Activity.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_bkpr_android_ActivityBridge_currentChatWebActivity<'local>(
+    mut env: EnvUnowned<'local>,
+    source: JObject<'local>,
+) -> jboolean {
+    env.with_env(|env| BRIDGE.get().unwrap().is_current(env, &source))
+        .resolve::<LogErrorAndDefault>()
+}
+
+/// `ActivityBridge.chatWebVisibilityChanged`: only the attached Activity may report its cover.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_bkpr_android_ActivityBridge_chatWebVisibilityChanged<'local>(
+    mut env: EnvUnowned<'local>,
+    source: JObject<'local>,
+    visible: jboolean,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        if BRIDGE.get().unwrap().is_current(env, &source)? {
+            activity_event(Event::ChatWebVisibility(visible));
+        }
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>();
 }
 
 fn exported(key: &bkpr_android_host::DeviceKey) -> DeviceKey {
@@ -153,6 +183,17 @@ fn divide(records: &[Instance]) -> Option<ForegroundSplit> {
 }
 
 impl Device for Phone {
+    fn open_chat_web_link(&self, url: &str) -> Result<()> {
+        self.bridge.open_chat_web_link(url)?;
+        Ok(())
+    }
+
+    fn close_chat_web_link(&self) {
+        if let Err(error) = self.bridge.close_chat_web_link() {
+            eprintln!("bkpr-rune: couldn't dismiss the web surface: {error}");
+        }
+    }
+
     fn configure_downloads(&self, system: bool) {
         self.files.configure_downloads(system);
     }
@@ -289,6 +330,7 @@ extern "system" fn Java_dev_bkpr_android_BkprActivity_attach<'local>(
             files.detach_picker();
         }
         bridge.attach(env, &services)?;
+        activity_event(Event::ChatWebVisibility(false));
         hardware_keyboard(keyboard);
         let papers = *BAR_PAPERS.lock().unwrap();
         if let Some((papers, exact)) = papers {

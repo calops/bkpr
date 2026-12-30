@@ -25,6 +25,7 @@ final class ActivityBridge {
     private final java.util.List<Runnable> notificationPermissionCallbacks = new java.util.ArrayList<>();
     private final AttachmentDownloads downloads;
     private final AttachmentPicker attachments;
+    private final ChatWebLink chatWebLink;
     /** Over the status bar and the navigation bar, once the app has a page to match. */
     private BarPaper[] bars;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -46,6 +47,7 @@ final class ActivityBridge {
         this.activity = activity;
         downloads = new AttachmentDownloads(activity, this);
         attachments = new AttachmentPicker(activity, this);
+        chatWebLink = new ChatWebLink(activity, this::currentChatWebActivity, this::chatWebVisibilityChanged);
     }
 
     /** Let the app's own background show behind transparent system bars. */
@@ -118,9 +120,11 @@ final class ActivityBridge {
 
     void setResumed(boolean value) {
         resumed = value;
+        chatWebLink.setResumed(value);
     }
 
     void close() {
+        chatWebLink.destroy();
         attachments.close();
         downloads.close();
     }
@@ -131,6 +135,17 @@ final class ActivityBridge {
 
     private boolean interactive() {
         return resumed && activity.hasWindowFocus() && !activity.isDestroyed();
+    }
+
+    private native boolean currentChatWebActivity();
+    private native void chatWebVisibilityChanged(boolean visible);
+
+    private void openChatWebLink(String url) {
+        chatWebLink.open(url);
+    }
+
+    private void closeChatWebLink() {
+        chatWebLink.close();
     }
 
     void openDistributorListing() {

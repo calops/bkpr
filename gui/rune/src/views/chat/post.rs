@@ -982,6 +982,9 @@ fn follow_link(s: &mut AppState, link: &str, tx: &mut Tx) {
     }
     match external_link_url(link) {
         Some(url) => {
+            #[cfg(target_os = "android")]
+            s.open_chat_web_link(url, tx);
+            #[cfg(not(target_os = "android"))]
             if tx.open_url(&url).is_err() {
                 s.model.show_toast("Could not open link");
             }

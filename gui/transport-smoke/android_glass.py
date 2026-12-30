@@ -74,10 +74,15 @@ def sdk_view(sdk, image_dir, root, api):
     return root / "sdk", digest(props)
 
 
-def onboard_release(lab, host, proof):
-    """Connect to the verified loopback server with a disposable password, not run-as."""
-    password = secrets.token_hex(16)
-    config, _ = host.prepare_ssh(None, password=password)
+def onboard_release(lab, host, proof, *, key_auth=False):
+    """Verify the saved host by its fingerprint and connect with a fixture password or device key."""
+    launch_visible_home(lab, "Manage sessions", save="glass-initial-home")
+    open_manage_sessions(lab)
+    tap(lab, "Create device key")
+    shown(lab, "Copy public key")
+    key = wait_for(lab.device_key, "real Android public device key") if key_auth else None
+    password = None if key_auth else secrets.token_hex(16)
+    config, _ = host.prepare_ssh(key, password=password)
     host_key = host.owned.command([native("ssh-keygen"), "-lf", host.root / "host.pub", "-E", "sha256"])
     fingerprint = host_key.stdout.decode().split()[1]
     host.start_ssh("sshd")
@@ -85,10 +90,6 @@ def onboard_release(lab, host, proof):
     lab.command("forward owned SSH endpoint", *lab.adb, "reverse", port, port)
     config["address"] = f"localhost:{SSH_PORT}"
     identity = f"{config['username']}@{config['address']}"
-    launch_visible_home(lab, "Manage sessions", save="glass-initial-home")
-    open_manage_sessions(lab)
-    tap(lab, "Create device key")
-    shown(lab, "Copy public key")
     tap_shown(lab, "Add remote", hold_ms=120)
     shown(lab, "SSH host profile")
     for field, value in (("Address", config["address"]), ("SSH username", config["username"])):
@@ -101,9 +102,13 @@ def onboard_release(lab, host, proof):
     tap_shown(lab, f"Connect to {identity}", hold_ms=120)
     seen = shown(lab, fingerprint)
     require(fingerprint in (seen.get("content-desc"), seen.get("text")), "Unexpected fixture host fingerprint")
-    foreground_control(lab, "Verify SSH host", save="glass-local-fingerprint", text_only=True)
+    if key_auth:
+        shown(lab, "Verify SSH host")
+    else:
+        foreground_control(lab, "Verify SSH host", save="glass-local-fingerprint", text_only=True)
     tap_shown(lab, "Trust and connect", hold_ms=120)
-    sign_in_with_password(lab, password, save_prompt="glass-local-password")
+    if password is not None:
+        sign_in_with_password(lab, password, save_prompt="glass-local-password")
     session = f"{SESSION} on {identity}, running"
     tap(lab, session)
     wait_for(lambda: (node := visible(app_nodes(lab), session)) and node["checked"] == "true",
@@ -111,11 +116,16 @@ def onboard_release(lab, host, proof):
     lab.key("BACK")
     shown(lab, OPEN_SESSION)
     ssh = (lab.output / "sshd.log").read_text()
-    require("Accepted password" in ssh and "Accepted publickey" not in ssh,
-            "Fixture did not authenticate over password-only loopback SSH")
-    require(not (Path(host.owned.env["HOME"]) / ".ssh/authorized_keys").exists(),
-            "Password-only fixture unexpectedly enrolled the app")
-    proof["password_only_loopback"] = True
+    if key_auth:
+        require("Accepted publickey" in ssh and "Accepted password" not in ssh,
+                "Fixture did not authenticate with its private device key")
+        proof["device_key_loopback"] = True
+    else:
+        require("Accepted password" in ssh and "Accepted publickey" not in ssh,
+                "Fixture did not authenticate over password-only loopback SSH")
+        require(not (Path(host.owned.env["HOME"]) / ".ssh/authorized_keys").exists(),
+                "Password-only fixture unexpectedly enrolled the app")
+        proof["password_only_loopback"] = True
     proof["host_fingerprint_matched"] = fingerprint
 
 

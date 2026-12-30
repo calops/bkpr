@@ -146,6 +146,28 @@ impl Bridge {
         })
     }
 
+    /// Request Android activation of a validated HTTP(S) chat link. Does not wait for UI dispatch.
+    pub fn open_chat_web_link(&self, url: &str) -> Result<()> {
+        self.with(|env, bridge| {
+            let url = env.new_string(url)?;
+            env.call_method(
+                bridge,
+                jni_str!("openChatWebLink"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&url)],
+            )?
+            .v()
+        })
+    }
+
+    /// Dismiss the attached Activity's chat web surface, if shown. Does not wait for UI dispatch.
+    pub fn close_chat_web_link(&self) -> Result<()> {
+        self.with(|env, bridge| {
+            env.call_method(bridge, jni_str!("closeChatWebLink"), jni_sig!("()V"), &[])?
+                .v()
+        })
+    }
+
     pub(crate) fn with<T>(
         &self,
         call: impl for<'local> FnOnce(&mut Env<'local>, &JObject<'static>) -> Result<T>,

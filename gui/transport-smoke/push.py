@@ -140,7 +140,7 @@ PlayStore.enabled=false
     device_env = {**owned.env, "ANDROID_HOME": str(args.sdk), "ANDROID_SDK_ROOT": str(args.sdk),
                   "ANDROID_USER_HOME": owned.env["HOME"], "ANDROID_AVD_HOME": str(avd_root),
                   "ANDROID_ADB_SERVER_PORT": str(ADB_PORT), "ADB_USB": "0", "ADB_MDNS": "0", "ADB_EMU": "0"}
-    functional_lavapipe = api == "35" and gpu == "lavapipe"
+    functional_lavapipe = gpu == "lavapipe"
     if functional_lavapipe:
         # Mesa's default pool scales with host CPUs, independently of the 2 emulated cores.
         device_env["LP_NUM_THREADS"] = "4"

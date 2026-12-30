@@ -27,6 +27,8 @@ Sessions and Workspaces keep the last successful lists in place while they refre
 
 Notifications, clipboard consent and downloads use the shared Android host code (`gui/android/java`, `bkpr-android-host`, `bkpr-mobile-core`): UnifiedPush pairing and taps, OSC 52 consent in panes, the saved download folder and completion notifications. Tapped alerts show a centered progress indicator until the destination is ready. They open directly on the workspace or message, and Back follows that destination's normal hierarchy.
 
+On Android, a chat web link opens in an eligible installed app if Android selects one. Otherwise, Bkpr opens it in a web view with the site's origin above the page. Tap the origin to expand it. Back goes through pages visited there, then returns to chat; **Close link** returns directly, with the draft intact. An external app pauses Bkpr: key-authenticated visits retain their draft, but password-only visits end as before. Redirects and popups don't launch apps.
+
 ### Differences from the Slint app
 
 Deliberate:
@@ -172,6 +174,7 @@ These drive the official app on a private emulator inside `nix develop --impure 
 | `android_files.py [--jump-only\|--row-only\|--captions-only]` | Sentence capitals from the on-screen keyboard and the attachment picker. With no flags, it chooses a download folder and saves into it (`save-only`); `--jump-only` and `--row-only` check chat attachment rows and the jump control instead. `--captions-only` also picks a picture, then taps both captions in the post: the picture must show in its preview and the other file be saved. |
 | `android_fixes.py [--api 29] [--documents APK] [--only STAGE]` | Launcher re-entry and Back, recovery of the device key's public export, attachments across a replaced activity, a refused edit and attached files in a short landscape window, terminal lines kept after a lost receipt or a pause, and the list's place. The two attachment stages need the document provider that `gui/transport-smoke/documents/build.sh OUT.apk` builds in `.#mobile-rune`. API 35 also opens Bkpr from its icon, because Android 13 and later only keep an activity after Back when the home screen started it. API 29 has its own two stages: the launcher, also with a folder picker left open, and key recovery that asks first. |
 | `android_motion.py [--night]` | With Android's animations on: a Back gesture held, cancelled and committed over the workspaces and the chat, and the jump circle, each ending on exactly the picture it should. The same with them off, where pages must not move. |
+| `android_web_links.py --link-app APK [--api 29 --legacy-raster-workaround \| --image-dir IMAGE]` | Opens a private loopback page, tests Back and Close, hands eligible links to a fixture app, checks that consent takes priority and returns to the unsent chat draft. |
 | `android_images.py` | A posted PNG drawn inside its message, opened full screen and back; an outside address is never fetched. `--pair` also needs the `channel_file_fixture` example. |
 | `android_keyboard.py [--api 29]` | Chat and pane drafts directly above the on-screen keyboard: open, type, hide, rotate, and a long pane command that wraps. Run it on API 35 and [on API 29](#testing-an-older-android); no older image is tested. With `--switch-keyboards DIR` on both, it also switches between two keyboard apps, directly and from Android's picker, in the chat, a pane line and an SSH password. In the first two it leaves an unfinished word open as it switches. Read `discarded_connection` in the receipt's `keyboard_switch`: `not reached` means that Android never made the extra input connection that it discards, so the run does not show that typing survives that. `keyboards/build.sh DIR` builds them in `.#mobile-rune`. |
 | `android_resume.py [--gpu swiftshader] [--small-screen]` | Coming back to the app: an open workspace list that catches up, a pane tapped before its remote is back, a workspace read that fails after the chat was opened, and a visit password asked for again |
@@ -199,6 +202,21 @@ unshare --map-current-user --keep-caps --mount --propagation private \
     --apk target/gui-rune/android/bkpr-mobile-local-x86_64-debug.apk \
     --out "target/smoke/android-resume-$(date +%s%N)"
 ```
+
+For the web link smoke, build the test receiver in `.#mobile-rune`, then run in `.#mobile-android-lab`:
+
+```sh
+bash gui/transport-smoke/web-link-app/build.sh "$PWD/target/smoke/link-app.apk"
+
+unshare --map-current-user --keep-caps --mount --propagation private \
+  --net --pid --fork --kill-child=KILL --mount-proc -- \
+  python3 -I -B gui/transport-smoke/android_web_links.py \
+    --sdk "$BKPR_ANDROID_EMULATOR_SDK" --pair target/debug \
+    --apk target/gui-rune/android/bkpr-mobile-local-x86_64-debug.apk \
+    --link-app target/smoke/link-app.apk --out "target/smoke/android-web-links-$(date +%s%N)"
+```
+
+Use `--image-dir IMAGE` with the API 37.2 Google APIs image to collect a cold WebView trace. For the bundled API 29 image, use `.#mobile-android-lab-legacy` and append `--api 29 --legacy-raster-workaround`. The flag works around a font rendering bug in the emulator's WebView 74; the APK doesn't set it.
 
 `android_agents.py` and `android_resume.py` default to Lavapipe. On SwiftShader, the first SSH password prompt could be accessible but visibly black after resume. Add `--gpu swiftshader` to the `android_resume.py` command to reproduce that renderer path. Both choices verify the actual renderer without falling back; the resume receipt's `emulator.gpu` records the request, Vulkan and GLES modes, and Vulkan device from `emulator.log`. For `android_resume.py`, `--small-screen` is a separate 720 × 1440 configuration, not a standard-display pass.
 
