@@ -426,7 +426,7 @@ impl Context<'_> {
             .shrink()
             .min_w(0.0);
         if model.is_some() {
-            name = name.max_w(self.width * 0.42);
+            name = name.max_w(self.width * 0.42).shrink_by(0.0);
         }
         let identity = row()
             .key("identity")

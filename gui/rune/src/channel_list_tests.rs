@@ -417,7 +417,7 @@ fn channels_are_listed_from_the_last_visited_one() {
 fn drawn_in(stepper: &mut Stepper, id: &str) -> usize {
     let color = {
         let chat = stepper.state().model.chat.as_ref().expect("chat");
-        let crate::chat::MemberList::Listed(members) = chat.member_list() else {
+        let crate::chat::MemberList::Listed { members, .. } = chat.member_list() else {
             panic!("no members");
         };
         let member = members.iter().find(|m| m.participant.id.as_ref() == id);
@@ -440,6 +440,62 @@ fn drawn_in(stepper: &mut Stepper, id: &str) -> usize {
             (frame.bytes[at..at + 3].iter().zip(color)).all(|(a, b)| a.abs_diff(b) < 12)
         })
         .count()
+}
+
+#[test]
+fn a_member_model_stays_hidden_until_a_successful_roster_refresh() {
+    let mut stepper = scene("chat-members", (300.0, 720.0), true, glass(false));
+    record(&mut stepper);
+    let shown = |stepper: &Stepper, model: Option<&str>| {
+        let elements = elements(stepper);
+        let row = keyed(&elements, "member-agent-5");
+        assert!(!row.disabled);
+        let label = model.map_or_else(|| "Mention Mira".into(), |m| format!("Mention Mira, {m}"));
+        assert_eq!(row.label.as_deref(), Some(label.as_str()));
+        let path = format!("{}/", row.path);
+        let caption = elements
+            .iter()
+            .find(|e| e.path.starts_with(&path) && e.key.as_deref() == Some("member-model"));
+        assert_eq!(caption.and_then(|e| e.text.as_deref()), model);
+    };
+    shown(&stepper, Some("Opus 4.6"));
+
+    let invalidate = |stepper: &mut Stepper| {
+        let mut request = None;
+        stepper.update(|s, _| {
+            let watch = s.model.chat.as_ref().unwrap().watching();
+            s.model.apply(Event::ChannelRoster(watch));
+            request = s.model.take_commands().into_iter().find_map(|command| {
+                if let Command::ChannelMembers { request, .. } = command {
+                    Some(request)
+                } else {
+                    None
+                }
+            });
+            s.flush();
+        });
+        stepper.step_frame().expect("invalidation frame");
+        request.expect("open picker requests a fresh roster")
+    };
+    let failed = invalidate(&mut stepper);
+    shown(&stepper, None);
+    stepper.update(|s, tx| s.receive(Event::ChannelMembers(failed, None), tx));
+    stepper.step_frame().expect("failed roster frame");
+    shown(&stepper, None);
+    capture_frame(&mut stepper, "BKPR_RUNE_MODEL_PROOF", "roster-failed");
+
+    let recovered = invalidate(&mut stepper);
+    shown(&stepper, None);
+    let mut members = crate::fixtures::editorial_members();
+    let mira = members
+        .iter_mut()
+        .find(|m| m.participant.id.as_ref() == "agent-5")
+        .unwrap();
+    Arc::make_mut(mira.model.as_mut().unwrap()).label = Some("Sonnet 4.6".into());
+    stepper.update(|s, tx| s.receive(Event::ChannelMembers(recovered, Some(members)), tx));
+    stepper.step_frame().expect("recovered roster frame");
+    shown(&stepper, Some("Sonnet 4.6"));
+    capture_frame(&mut stepper, "BKPR_RUNE_MODEL_PROOF", "roster-recovered");
 }
 
 #[test]

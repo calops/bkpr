@@ -357,6 +357,17 @@ fn last_used_gpt() -> Arc<HarnessModel> {
     })
 }
 
+/// An unlabeled model with a native ID at the protocol's byte limit.
+#[cfg(test)]
+pub(crate) fn long_model_id() -> Arc<HarnessModel> {
+    Arc::new(HarnessModel {
+        kind: HarnessModelKind::Selected,
+        id: "model-id".repeat(32),
+        provider: None,
+        label: None,
+    })
+}
+
 /// Short, attachment-free chat for comparing the transcript in both appearances.
 pub(crate) fn editorial_messages() -> Vec<MessageEntry> {
     use HarnessKind::{Claude, Codex, Omp};

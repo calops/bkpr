@@ -149,6 +149,21 @@ fn scene(name: &str, size: (f32, f32), dark: bool, appearance: GlassPreference) 
     stepper
 }
 
+fn capture_frame(stepper: &mut Stepper, directory_var: &str, name: &str) {
+    if let Some(directory) = std::env::var_os(directory_var) {
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).expect("proof directory");
+        let (frame, _) = stepper.step_and_read_rgba().expect("proof frame");
+        rune::render::write_png(
+            &directory.join(format!("{name}.png")),
+            frame.width,
+            frame.height,
+            &frame.bytes,
+        )
+        .expect("proof capture");
+    }
+}
+
 fn elements(stepper: &Stepper) -> Vec<ElementInfo> {
     stepper.runtime().elements()
 }

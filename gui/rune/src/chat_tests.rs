@@ -131,8 +131,12 @@ fn an_open_member_picker_replaces_and_clears_a_model_without_relabelling_the_tra
             lookup(reading.apply(Event::ChannelRoster(watch))).expect("refreshes in place");
         member.model.clone_from(&model);
         reading.apply(Event::ChannelMembers(request, Some(vec![member.clone()])));
-        let MemberList::Listed(members) = reading.chat.member_list() else {
-            panic!("picker lost its roster");
+        let MemberList::Listed {
+            members,
+            models_current: true,
+        } = reading.chat.member_list()
+        else {
+            panic!("picker lost its current roster");
         };
         assert_eq!(members[0].model, model);
         assert_eq!(members[0].binding, member.binding);
@@ -159,7 +163,7 @@ fn members_load_with_the_transcript_and_follow_reported_changes_while_open() {
     };
     let shown = |chat: &Chat| -> Option<Vec<String>> {
         match chat.member_list() {
-            MemberList::Listed(members) => {
+            MemberList::Listed { members, .. } => {
                 let names = members.iter().map(|m| m.participant.display_name.clone());
                 Some(names.collect())
             }

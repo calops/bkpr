@@ -9,7 +9,7 @@ use crate::model::{AgentChoices, Conn, Creation, Event, Fault, Modal, Summary};
 use bkpr_foreground_transport::CreationOutcome;
 use bkpr_protocol::HarnessKind;
 use rune::BackGestureEvent;
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 fn bounds<const N: usize>(stepper: &Stepper, keys: [&str; N]) -> [[f32; 4]; N] {
     let shown = elements(stepper);
@@ -32,18 +32,7 @@ fn aligned(a: f32, b: f32, surface: &str) {
 }
 
 fn capture(stepper: &mut Stepper, name: &str) {
-    if let Some(directory) = std::env::var_os("BKPR_RUNE_CATALOG_PROOF") {
-        let directory = PathBuf::from(directory);
-        std::fs::create_dir_all(&directory).expect("catalog proof directory");
-        let (frame, _) = stepper.step_and_read_rgba().expect("catalog frame");
-        rune::render::write_png(
-            &directory.join(format!("{name}.png")),
-            frame.width,
-            frame.height,
-            &frame.bytes,
-        )
-        .expect("catalog capture");
-    }
+    super::capture_frame(stepper, "BKPR_RUNE_CATALOG_PROOF", name);
 }
 
 #[test]
@@ -137,6 +126,60 @@ fn a_narrow_pane_list_shows_the_model_only_on_its_managed_row() {
     assert!(!shell.label.as_deref().unwrap().contains("Sonnet"));
     let [x, y, w, h] = caption.visible;
     assert!(w > 0.0 && h > 0.0 && x + w <= 300.0 && y + h <= 900.0);
+}
+
+#[test]
+fn a_long_pane_model_leaves_room_for_the_branch_or_window() {
+    let model = fixtures::long_model_id();
+    for (width, branch, location) in [(240.0, Some("main"), "main"), (300.0, None, "agent")] {
+        let mut stepper = scene("workspaces", (width, 900.0), true, glass(false));
+        let held = hold_workspace_read(&mut stepper);
+        let mut catalog = fixtures::catalog();
+        catalog.revision += 1;
+        let pane = &mut catalog.workspaces[0].panes[1];
+        pane.model = Some(model.clone());
+        if let Some(branch) = branch {
+            pane.repository.as_mut().unwrap().branch = Some(branch.into());
+        } else {
+            pane.repository = None;
+        }
+        let generation = held
+            .into_iter()
+            .find_map(|command| match command {
+                Command::OpenSession { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .unwrap();
+        stepper.update(move |s, tx| {
+            s.receive(
+                Event::Catalog {
+                    generation,
+                    result: Ok(catalog),
+                },
+                tx,
+            );
+        });
+        stepper.step_frame().expect("long model frame");
+
+        let shown = elements(&stepper);
+        let row = keyed(&shown, "pane-pane-agent");
+        let subtree = format!("{}/", row.path);
+        let caption = shown
+            .iter()
+            .find(|e| e.path.starts_with(&subtree) && e.key.as_deref() == Some("pane-location"))
+            .unwrap();
+        let model_caption = keyed(&shown, "model");
+        assert_eq!(caption.text.as_deref(), Some(location));
+        assert!(caption.visible[2] > 0.0 && !caption.text_cut, "{location}");
+        assert_eq!(model_caption.text.as_deref(), Some(model.id.as_str()));
+        assert!(model_caption.visible[2] > 0.0 && model_caption.text_cut);
+        aligned(
+            center_y(caption.rect),
+            center_y(model_caption.rect),
+            location,
+        );
+        super::capture_frame(&mut stepper, "BKPR_RUNE_MODEL_PROOF", location);
+    }
 }
 
 #[test]

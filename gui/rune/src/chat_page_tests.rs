@@ -808,6 +808,52 @@ fn a_model_change_gives_a_contiguous_post_its_own_author_header() {
 }
 
 #[test]
+fn a_long_chat_model_preserves_the_author_at_narrow_and_large_text_sizes() {
+    let model = crate::fixtures::long_model_id();
+    for scale in [1.0, 2.0] {
+        let mut stepper = scene("chat", (300.0, 900.0), true, glass(false));
+        record(&mut stepper);
+        stepper.runtime_mut().set_system_text_scale(scale);
+        stepper.update(|s, _| {
+            s.model.chat.as_mut().unwrap().reader.history = Default::default();
+        });
+        let mut messages = crate::fixtures::editorial_messages();
+        let mut message = messages.remove(1);
+        message.presentation.author_identity.as_mut().unwrap().model = Some(model.clone());
+        receive(
+            &mut stepper,
+            ChannelUpdate::Snapshot(HistoryPage {
+                messages: vec![message],
+                next_before: None,
+                next_after: None,
+                cursor: ChannelCursor {
+                    channel_id: ChannelId("channel-desk".into()),
+                    sequence: 2,
+                },
+            }),
+        );
+
+        let shown = elements(&stepper);
+        let author = keyed(&shown, "author");
+        let caption = keyed(&shown, "author-model");
+        assert_eq!(author.text.as_deref(), Some("Mira"));
+        assert!(author.visible[2] > 0.0 && !author.text_cut, "scale {scale}");
+        assert_eq!(caption.text.as_deref(), Some(model.id.as_str()));
+        assert!(
+            caption.visible[2] > 0.0 && caption.text_cut,
+            "scale {scale}"
+        );
+        assert!(caption.rect[0] > author.rect[0] + author.rect[2]);
+        assert!(caption.rect[0] + caption.rect[2] <= 300.0);
+        capture_frame(
+            &mut stepper,
+            "BKPR_RUNE_MODEL_PROOF",
+            &format!("chat-{scale}x"),
+        );
+    }
+}
+
+#[test]
 fn editorial_chat_keeps_the_badge_and_clock_inside_a_narrow_large_text_post() {
     let mut stepper = scene("chat-editorial", (300.0, 900.0), true, glass(false));
     stepper.runtime_mut().set_system_text_scale(2.0);

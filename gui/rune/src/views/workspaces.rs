@@ -400,11 +400,12 @@ fn pane_row(pane: &PaneEntry, compact: bool, ready: bool, p: &Palette) -> El {
     }
     metadata = metadata.child(
         text(branch.unwrap_or_else(|| pane.window_name.clone()))
+            .key("pane-location")
             .font(mono(12.0, 400.0))
             .color(p.muted)
             .truncate()
             .grow(1.0)
-            .min_w(0.0),
+            .min_w_frac(0.3),
     );
     if let Some(kind) = harness {
         metadata = metadata.child(icons::harness(kind, 14.0, p.secondary, p.dark));
@@ -418,8 +419,6 @@ fn pane_row(pane: &PaneEntry, compact: bool, ready: bool, p: &Palette) -> El {
                     .font(sans(12.0, 400.0))
                     .color(p.secondary)
                     .truncate()
-                    .shrink()
-                    .min_w(0.0)
                     .a11y_hidden(),
             );
         }
