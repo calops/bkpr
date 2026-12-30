@@ -36,7 +36,7 @@ from android_motion import (GESTURAL, JUMP, OPEN_CHAT, OPEN_SESSION, TOUCH, Stag
                             held_back, navigate_by, record, require_not_typing, shown, tap, travelled, visible)
 from android_prompts import open_manage_sessions, pane_state, pane_views, show_line
 from android_resume import GPU_DEVICES, verify_gpu
-from labels import label_matches
+from labels import label_control, label_matches
 from push import (app_nodes, boot_device, close_keyboard, editor, foreground_control, glass_unavailable,
                   install, launch_visible_home, middle, node_labelled, open_settings, sign_in_with_password,
                   tap_foreground, tap_shown)
@@ -561,11 +561,13 @@ def selection_probe(lab, proof, trace_prefix):
     def handles():
         nonlocal latest
         latest = lab.shell("locate native selection handle windows", "dumpsys", "window", "windows", timeout=25)
-        new = {key: box for key, box in selection_popups(latest, field["bounds"], size).items() if key not in known}
-        return new if len(new) >= 2 else None
+        return selection_popups(latest, field["bounds"], size)
 
+    def new_handles():
+        return {key: box for key, box in handles().items() if key not in known}
     try:
-        shown_handles = wait_for(handles, "Android did not expose both native selection handles", 12)
+        shown_handles = wait_for(lambda: len(current := new_handles()) >= 2 and current,
+                                 "Android did not expose both native selection handles", 12)
     finally:
         (lab.output / "selection-handle-windows.txt").write_text(latest + "\n")
     png, screen, _ = lab.screenshot()
@@ -626,7 +628,24 @@ def selection_probe(lab, proof, trace_prefix):
 
     result, motion = traced(lab, "selection", trace_prefix, hold, transition=True)
     proof["selection"] = {**result, "trace": motion}
-    lab.shell("select only the private fixture draft", "input", "keycombination", "KEYCODE_CTRL_LEFT", "KEYCODE_A")
+
+    def select_all():
+        _, frame, _ = lab.screenshot()
+        words = lab.words(frame.crop(toolbar_box), form=True)
+        return label_control(words, "Select all", top=toolbar_box[1])
+
+    control = wait_for(select_all, "Android did not expose Select all after releasing the native handle", 12)
+    partial = wait_for(lambda: len(current := handles()) == 2 and sorted(current.values()),
+                       "Android did not expose both partial selection endpoints", 12)
+    lab.tap(control)
+
+    def whole_draft():
+        current = sorted(handles().values())
+        return current if len(current) == 2 and current[0][0] < partial[0][0] and current[1][0] > partial[1][0] else None
+
+    endpoints = wait_for(whole_draft, "Select all did not expand both draft selection endpoints", 12)
+    proof["selection"]["select_all"] = {"control": control, "partial": partial, "whole_draft": endpoints,
+                                       "frame": lab.save("selection-all", lab.screenshot()[0])}
     lab.key("DEL")
     wait_for(lambda: (field := editor(lab, COMPOSER)) and field["text"] == "",
              "The fixture draft did not clear")
