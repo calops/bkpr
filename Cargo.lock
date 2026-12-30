@@ -308,7 +308,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bkpr"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-client"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "bkpr-file-icons",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-core"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -435,14 +435,14 @@ dependencies = [
 
 [[package]]
 name = "bkpr-file-icons"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "devicons",
 ]
 
 [[package]]
 name = "bkpr-protocol"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-rfb"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-server"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "bkpr-core",
@@ -483,7 +483,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-terminal-engine"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "base64 0.22.1",
  "bkpr-protocol",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-tui-framework"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-unix"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "libc",
  "nix 0.31.3",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "bkpr-widget-client"
-version = "0.26.0"
+version = "0.27.0"
 dependencies = [
  "anyhow",
  "bkpr-protocol",
