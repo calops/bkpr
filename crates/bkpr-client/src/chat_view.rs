@@ -4640,6 +4640,7 @@ mod tests {
                 attachments,
                 current_delegation: None,
                 author_harness: None,
+                author_model: None,
             },
         )
     }
@@ -5398,6 +5399,7 @@ mod tests {
     fn agent(name: &str) -> ChannelRosterEntry {
         let id = ParticipantId(name.into());
         ChannelRosterEntry {
+            model: None,
             participant: Participant {
                 id: id.clone(),
                 kind: ParticipantKind::Agent,
@@ -5630,6 +5632,7 @@ mod tests {
         active.members.entries = ["First", "Second"]
             .into_iter()
             .map(|name| ChannelRosterEntry {
+                model: None,
                 participant: Participant {
                     id: ParticipantId(name.into()),
                     kind: ParticipantKind::Agent,
@@ -5841,6 +5844,7 @@ mod tests {
                     attachments: Vec::new(),
                     current_delegation: None,
                     author_harness: None,
+                    author_model: None,
                 },
             )
         };
@@ -6948,6 +6952,7 @@ mod tests {
                     attachments: Vec::new(),
                     current_delegation: None,
                     author_harness: None,
+                    author_model: None,
                 },
             )
         })

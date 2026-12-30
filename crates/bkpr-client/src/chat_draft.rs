@@ -1178,6 +1178,7 @@ mod tests {
         [("one", "launch-a", 1), ("two", "launch-b", 2)]
             .into_iter()
             .map(|(id, launch, binding_generation)| ChannelRosterEntry {
+                model: None,
                 participant: Participant {
                     id: ParticipantId(id.into()),
                     kind: ParticipantKind::Agent,

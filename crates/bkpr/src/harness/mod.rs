@@ -21,7 +21,8 @@ use bkpr_protocol::channels::{ChannelWake, MAX_ID_BYTES};
 use bkpr_protocol::harness_executable::resolve_on_path;
 use bkpr_protocol::roles::RoleWake;
 use bkpr_protocol::{
-    CaptureEvent, CaptureGrant, ConversationSource, HarnessKind, Operation, Payload, RUN_SELECTORS,
+    CaptureEvent, CaptureGrant, ConversationSource, HarnessKind, HarnessModel,
+    NativeBindingSnapshot, NativeConversation, Operation, Payload, RUN_SELECTORS,
 };
 use serde::Deserialize;
 use std::{
@@ -234,14 +235,7 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
             if arguments.next().as_deref() != Some(OsStr::new("--stdin")) {
                 bail!("usage: bkpr capture {} --stdin", command.to_string_lossy());
             }
-            let capture = if command == "usage" {
-                capture_source(arguments)?
-            } else {
-                if arguments.next().is_some() {
-                    bail!("unexpected capture argument");
-                }
-                Capture::from_environment()?
-            };
+            let capture = capture_source(arguments)?;
             let mut bytes = Vec::new();
             std::io::stdin()
                 .lock()
@@ -261,6 +255,17 @@ fn capture_command(arguments: Vec<OsString>) -> Result<i32> {
                 capture.event(event)?
             };
             agent::write_frame(&mut std::io::stdout().lock(), &value)?;
+            Ok(0)
+        }
+        Some(command) if command == "model-context" => {
+            let capture = capture_source(arguments)?;
+            let context = capture.context()?;
+            let binding = if context["active"] == true {
+                &context["conversation"]
+            } else {
+                &serde_json::Value::Null
+            };
+            agent::write_frame(&mut std::io::stdout().lock(), binding)?;
             Ok(0)
         }
         Some(command) if command == "usage-context" => {
@@ -585,20 +590,45 @@ impl Capture {
         Ok(receipt)
     }
 
-    pub(super) fn bind(&self, source: ConversationSource, id: &str) -> Result<()> {
+    pub(super) fn bind(&self, source: ConversationSource, id: &str) -> Result<NativeConversation> {
         if source.harness() != self.grant.kind {
             bail!("capture source does not match harness");
         }
         validate_text(id, 1024, "native conversation ID")?;
-        self.request(Operation::HarnessEvent {
-            launch_id: self.grant.launch_id.clone(),
-            token: self.grant.token.clone(),
-            event: CaptureEvent::Bind {
-                conversation_id: id.to_owned(),
-                source,
-                expected_revision: None,
-            },
+        let mut receipt = self.event(CaptureEvent::Bind {
+            conversation_id: id.to_owned(),
+            source,
+            expected_revision: None,
         })?;
+        anyhow::ensure!(
+            receipt["accepted"] == true,
+            "native conversation binding was not accepted"
+        );
+        let binding: NativeBindingSnapshot = serde_json::from_value(receipt["binding"].take())?;
+        binding
+            .conversation
+            .filter(|root| {
+                root.source == source
+                    && root.id == id
+                    && root.generation != 0
+                    && root.generation == binding.revision
+            })
+            .context("invalid native conversation binding receipt")
+    }
+    pub(super) fn report_model(
+        &self,
+        conversation: NativeConversation,
+        model: Option<HarnessModel>,
+    ) -> Result<()> {
+        let reply = self.event(CaptureEvent::Model {
+            context_id: conversation.id.clone(),
+            conversation,
+            model,
+        })?;
+        anyhow::ensure!(
+            reply["accepted"] == true,
+            "native model observation was not accepted"
+        );
         Ok(())
     }
     pub(super) fn prompt_submitted(&self, source: ConversationSource, id: &str) -> Result<()> {

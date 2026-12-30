@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use bkpr_protocol::{ConversationSource, HarnessKind, usage::CLAUDE_PROFILE_PREFIX};
+use bkpr_protocol::{
+    ConversationSource, HarnessKind, HarnessModel, HarnessModelKind, usage::CLAUDE_PROFILE_PREFIX,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -609,9 +611,19 @@ fn publish_conversation(capture: &Capture, value: &Value, id: &str) -> Result<()
         value["hook_event_name"].as_str(),
         Some("SessionStart" | "UserPromptSubmit")
     ) {
-        capture.bind(ConversationSource::ClaudeHook, id)?;
+        let root = capture.bind(ConversationSource::ClaudeHook, id)?;
         if value["hook_event_name"] == "UserPromptSubmit" {
             capture.prompt_submitted(ConversationSource::ClaudeHook, id)?;
+        } else if let Some(model) = value["model"].as_str() {
+            let model = HarnessModel {
+                kind: HarnessModelKind::Selected,
+                id: model.to_owned(),
+                provider: None,
+                label: None,
+            };
+            if model.validate().is_ok() {
+                let _ = capture.report_model(root, Some(model));
+            }
         }
     }
     Ok(())
@@ -929,7 +941,11 @@ mod tests {
                 let response = Response {
                     version: bkpr_protocol::PROTOCOL_VERSION,
                     ok: true,
-                    result: Some(json!({"accepted":true}).into()),
+                    result: Some(
+                        json!({"accepted":true, "binding": {"revision":1,
+                        "conversation":{"id":"native", "source":"claude_hook", "generation":1}}})
+                        .into(),
+                    ),
                     error: None,
                     failure: None,
                 };

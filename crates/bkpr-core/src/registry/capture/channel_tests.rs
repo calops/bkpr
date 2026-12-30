@@ -3458,6 +3458,79 @@ fn start_channel_pair(registry: &Registry, root: &Path) -> (Launch, Launch) {
     (first, second)
 }
 
+#[test]
+fn roster_tracks_the_current_model_but_each_post_keeps_its_own_observation() {
+    let root = private_root();
+    let (registry, _server, sender, target) = open_channel_pair(root.path());
+    let conversation = sender.managed.conversation.as_ref().unwrap();
+    let report = |id: Option<&str>| {
+        launch_request(
+            &registry,
+            &sender,
+            Operation::HarnessEvent {
+                launch_id: sender.grant.launch_id.clone(),
+                token: sender.grant.token.clone(),
+                event: CaptureEvent::Model {
+                    conversation: conversation.clone(),
+                    context_id: conversation.id.clone(),
+                    model: id.map(|id| HarnessModel {
+                        kind: HarnessModelKind::LastUsed,
+                        id: id.into(),
+                        provider: None,
+                        label: None,
+                    }),
+                },
+            },
+        )
+        .unwrap();
+    };
+    report(Some("first-model"));
+    let direct = || direct_post(&target.grant.launch_id, "first", "original");
+    let receipt = agent(&registry, &sender, direct());
+    let id = ChannelId(receipt["channel_id"].as_str().unwrap().into());
+    let workspace = registry.snapshot().unwrap().workspaces.remove(0).id;
+    let roster_model = || {
+        let ChannelResponse::UserRoster { participants, .. } = channel(
+            &registry,
+            None,
+            ChannelRequest::UserRoster {
+                workspace_id: workspace.clone(),
+                channel_id: None,
+                after: None,
+                limit: 8,
+            },
+        )
+        .unwrap() else {
+            panic!("workspace roster")
+        };
+        participants
+            .into_iter()
+            .find(|row| Some(&row.participant.id) == sender.channel_participant.as_ref())
+            .unwrap()
+            .model
+    };
+    report(Some("second-model"));
+    assert_eq!(roster_model().unwrap().id, "second-model");
+    assert_eq!(agent(&registry, &sender, direct()), receipt);
+    agent_channel(&registry, &sender, post(&id, "second", PostIntent::Note)).unwrap();
+    report(None);
+    assert!(roster_model().is_none());
+    let ChannelResponse::History { messages, .. } = channel(&registry, None, history(&id)).unwrap()
+    else {
+        panic!("direct history")
+    };
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| (
+                message.text.as_str(),
+                message.author_model.as_ref().unwrap().id.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [("first", "first-model"), ("second", "second-model")]
+    );
+}
+
 fn channel_peer_window<'a>(workspace: &'a Workspace, launch: &Launch) -> &'a Window {
     workspace
         .windows

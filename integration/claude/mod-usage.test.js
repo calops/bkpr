@@ -96,6 +96,35 @@ test('Claude reports the local profile without asserting a provider account', as
   await run('session.end');
 });
 
+test('Claude reports the live root selection, not the queued callback target', async () => {
+  const hooks = new Map();
+  registerUsage((event, matcher, hook) => hooks.set(event, hook ?? matcher), '/fixture/bkpr');
+  const reports = [];
+  const root = { id: 'root', source: 'claude_hook', generation: 31 };
+  let session = 'root';
+  let picker = 'next-native';
+  const host = {
+    env: { get: async () => '/fixture/capture.json' },
+    session: { id: async () => session, model: async () => picker },
+    process: { run: async (argv, options) => {
+      if (argv[2] === 'model-context') return { exitCode: 0, stdout: JSON.stringify(root) };
+      reports.push(JSON.parse(options.stdin));
+      return { exitCode: 0 };
+    } },
+  };
+  const switchModel = hooks.get('classic.PostModelSwitch');
+  switchModel(host, { session_id: 'root', to_model: 'earlier' }, () => {});
+  await nextTurn();
+  expect(reports).toEqual([{ kind: 'model', conversation: root, context_id: root.id,
+    model: { kind: 'selected', id: 'next-native' } }]);
+  picker = 'must-not-leak';
+  switchModel(host, { session_id: 'root', agent_id: 'child' }, () => {});
+  session = 'replacement';
+  switchModel(host, { session_id: 'root' }, () => {});
+  await nextTurn();
+  expect(reports).toHaveLength(1);
+});
+
 test('a failed publication does not replay or continue dispatching', async () => {
   const { reports, load } = fixture(async () => ({ exitCode: 1 }));
   const run = load();

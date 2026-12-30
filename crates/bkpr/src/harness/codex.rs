@@ -408,6 +408,7 @@ fn managed(
     });
     let status = super::codex_usage::observe(
         |report| capture.usage(report).map(|_| ()),
+        |root, model| capture.report_model(root, model),
         |usage| {
             startup::supervise(
                 tui,
@@ -426,7 +427,8 @@ fn managed(
                             if selected != id {
                                 bail!("Codex prompt does not match the bound native thread");
                             }
-                            return capture.prompt_submitted(*source, id);
+                            capture.prompt_submitted(*source, id)?;
+                            return Ok(None);
                         }
                         let source = match method {
                             "thread/start" => ConversationSource::CodexStart,
@@ -434,13 +436,15 @@ fn managed(
                             "thread/fork" => ConversationSource::CodexFork,
                             _ => bail!("unexpected Codex selection method"),
                         };
+                        let mut binding = None;
                         receiver.select(id, || {
-                            capture
-                                .bind(source, id)
-                                .context("bind TUI-selected Codex native thread before response")
+                            binding = Some(capture.bind(source, id).context(
+                                "bind TUI-selected Codex native thread before response",
+                            )?);
+                            Ok(())
                         })?;
                         selected_thread = Some((source, id.to_owned()));
-                        Ok(())
+                        Ok(binding)
                     },
                 },
             )

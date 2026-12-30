@@ -1,7 +1,7 @@
 import { Plugin } from '@opencode/plugin/tui';
 import { createEffect, createRoot } from 'solid-js';
 import { randomUUID } from 'node:crypto';
-import { optionalNativeCallbacks } from '../shared/native.ts';
+import { modelObservation, optionalNativeCallbacks } from '../shared/native.ts';
 import { Contract, NativePluginReadiness } from './rpc.ts';
 import { NativeSession, object, requiredRequest, requiredSession, sessionID, validateRecovery, type RequiredSession } from './session.ts';
 import { createOpenCodeUsageCollector, type OpenCodeUsageCollector } from './usage.ts';
@@ -172,6 +172,12 @@ export default Plugin.define({
     usage = createOpenCodeUsageCollector(native, ctx, () => warn('Native usage publication failed; this collector is inactive'));
     dispose = createRoot(cleanup => {
       createEffect(() => { usage?.observe(); });
+      createEffect(() => {
+        const root = currentRoot();
+        const model = ctx.ui.model?.current();
+        integration.observeModel(root, modelObservation('selected', model?.modelID, model?.providerID,
+          model?.providerID === 'github-copilot' && model?.modelID === 'auto' ? 'Auto' : undefined));
+      });
     createEffect(() => {
       const root = currentRoot();
       const location = currentLocation();

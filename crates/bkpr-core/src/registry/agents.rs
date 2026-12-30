@@ -664,6 +664,7 @@ impl Registry {
                 participants: Vec::new(),
                 launch_id: None,
                 author_harness: None,
+                author_model: None,
             });
         }
 
@@ -672,7 +673,7 @@ impl Registry {
             healthy_agents(&agents)?;
         }
         let captures = self.inner.captures.lock().unwrap();
-        let (actor, author_harness) = if let Some(caller) = caller {
+        let (actor, author_harness, author_model) = if let Some(caller) = caller {
             ensure!(writable, ChannelAccessLost);
             let pane = channel_pane(&state, &caller.grant.pane_id).context(ChannelAccessLost)?;
             let (current, agent) =
@@ -681,9 +682,10 @@ impl Registry {
             (
                 channel_agent(current, agent, &state, pane),
                 Some(current.grant.kind),
+                current.managed.model.clone(),
             )
         } else {
-            (self.channel_user(), None)
+            (self.channel_user(), None, None)
         };
         let mut participants = Vec::new();
         if with_roster {
@@ -692,6 +694,7 @@ impl Registry {
                     actor: self.channel_user(),
                     launch_id: None,
                     binding_revision: 0,
+                    model: None,
                 });
             }
             if healthy_agents(&agents).is_ok() {
@@ -710,6 +713,7 @@ impl Registry {
                         actor: channel_agent(launch, agent, &state, pane),
                         launch_id: Some(launch.grant.launch_id.clone()),
                         binding_revision: launch.binding_generation,
+                        model: launch.managed.model.clone(),
                     })
                 };
                 match roster {
@@ -748,6 +752,7 @@ impl Registry {
         Ok(ChannelAuthority {
             actor,
             author_harness,
+            author_model,
             writable,
             workspace_open,
             workspace_name,
@@ -795,6 +800,7 @@ impl Registry {
                             actor: channel_agent(launch, agent, &state, pane),
                             launch_id: Some(launch.grant.launch_id.clone()),
                             binding_revision: launch.binding_generation,
+                            model: launch.managed.model.clone(),
                         },
                     ))
                 })

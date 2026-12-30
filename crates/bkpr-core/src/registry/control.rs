@@ -683,8 +683,13 @@ fn inspect_page<'a>(
                         json!(live.shared.published.lock().unwrap().scene_revision);
                 }
                 if let Some(harness) = &pane.harness {
-                    value["harness"] = json!({"kind":harness.kind,"launch_id":harness.managed.as_ref().map(|managed| &managed.launch_id),
-                        "first_prompt_submitted_at_ms":harness.managed.as_ref().and_then(|managed| managed.first_prompt_submitted_at_ms)});
+                    let managed = harness.managed.as_ref();
+                    let mut summary = json!({"kind":harness.kind,"launch_id":managed.map(|managed| &managed.launch_id),
+                        "first_prompt_submitted_at_ms":managed.and_then(|managed| managed.first_prompt_submitted_at_ms)});
+                    if let Some(model) = managed.and_then(|managed| managed.model.as_deref()) {
+                        summary["model"] = serde_json::to_value(model)?;
+                    }
+                    value["harness"] = summary;
                 }
                 value["harness_status"] = json!(
                     pane.harness_status

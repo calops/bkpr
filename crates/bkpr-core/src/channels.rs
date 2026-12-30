@@ -47,6 +47,8 @@ pub struct WorkspaceParticipant {
     pub launch_id: Option<String>,
     /// Native binding revision of the launch at roster admission.
     pub binding_revision: u64,
+    /// Model observed on the live binding, never a routing selector.
+    pub model: Option<Arc<bkpr_protocol::HarnessModel>>,
 }
 
 /// Authority and routing snapshot for the workspace resolved by the channel engine.
@@ -57,6 +59,8 @@ pub struct ChannelAuthority {
     pub launch_id: Option<String>,
     /// Harness attested by that same launch, never supplied by a channel request.
     pub author_harness: Option<bkpr_protocol::HarnessKind>,
+    /// Model observed on the authenticated author's binding at admission.
+    pub author_model: Option<Arc<bkpr_protocol::HarnessModel>>,
     /// Whether this caller may mutate state through the current attachment.
     pub writable: bool,
     /// Whether this exact workspace is still active; only the user can inspect an archive.

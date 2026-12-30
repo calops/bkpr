@@ -26,6 +26,7 @@ fn launch(id: &str) -> Launch {
             }),
             error: None,
             first_prompt_submitted_at_ms: None,
+            model: None,
         },
     }
 }

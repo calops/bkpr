@@ -48,6 +48,7 @@ mock.module('@oh-my-pi/pi-coding-agent/mcp', () => ({
 }));
 
 type FixtureContext = {
+  mode: 'tui';
   agent: { kind: string };
   cwd: string;
   sessionManager: { getSessionId(): string };
@@ -68,7 +69,12 @@ type FixtureChild = EventEmitter & {
   kill(): boolean;
 };
 type FixtureTimer = { delay: number | undefined; fire(): void };
+type FixtureBinding = {
+  revision: number;
+  conversation: { id: string; source: string; generation: number } | null;
+};
 type Fixture = {
+  binding: FixtureBinding;
   commands: string[][];
   subscribers: FixtureChild[];
   requests: Record<string, unknown>[];
@@ -123,7 +129,7 @@ async function withFixture(
     commands: [], subscribers: [], requests: [], usage: [], callbacks: [], facts: [], messages: [], warnings: [],
     mcpChildren: [], frames: [], tools: [], occupiedTools: [], holdTools: false, suspended: false,
     toolMetadataLookups: 0,
-    timers: new Map(), callbackKills: 0, session: 'native-one',
+    timers: new Map(), callbackKills: 0, session: 'native-one', binding: { revision: 0, conversation: null },
     advanceMcpClock(ms) {
       const target = mcpNow + ms;
       for (;;) {
@@ -138,7 +144,7 @@ async function withFixture(
       mcpNow = target;
     },
     context(kind = 'main') {
-      return { agent: { kind }, model: fixture.provider ? { provider: fixture.provider } : undefined,
+      return { mode: 'tui', agent: { kind }, model: fixture.provider ? { provider: fixture.provider } : undefined,
         models: { current: () => fixture.provider ? { provider: fixture.provider } : undefined },
         ...(fixture.authStorage ? { modelRegistry: { authStorage: fixture.authStorage } } : {}),
         cwd: '/private/fixture/project', sessionManager: { getSessionId: () => fixture.session },
@@ -154,7 +160,6 @@ async function withFixture(
       stdout.write(frame.slice(7));
     },
   };
-  let generation = 0;
   const realSpawn = childProcess.spawn;
   const spawnFixture = (program: string, args: string[], options: childProcess.SpawnOptions) => {
     if (program !== '/private/fixture/bkpr') return realSpawn(program, args, options);
@@ -187,7 +192,10 @@ async function withFixture(
         fixture.requests.push(request);
         if (fixture.holdCallback === true ||
             (fixture.holdCallback !== undefined && fixture.holdCallback === request.method)) return;
-        child.stdout.write(fixture.callbackResponse ?? JSON.stringify(request.method === 'wake_validate' ? { current: true } : {}) + '\n');
+        const result = request.method === 'whoami'
+          ? { binding_revision: fixture.binding.revision, conversation: fixture.binding.conversation }
+          : request.method === 'wake_validate' ? { current: true } : {};
+        child.stdout.write(fixture.callbackResponse ?? JSON.stringify(result) + '\n');
         child.finish();
       });
     } else if (command === 'usage') {
@@ -204,10 +212,17 @@ async function withFixture(
       child.stdin.on('end', () => {
         const event = JSON.parse(input);
         fixture.facts.push({ command: event.kind, child, event });
+        let result: Record<string, unknown> = { accepted: true };
+        if (event.kind === 'bind') {
+          const accepted = event.expected_revision === fixture.binding.revision;
+          if (accepted) {
+            const generation = fixture.binding.revision + 1;
+            fixture.binding = { revision: generation, conversation: { id: event.conversation_id, source: event.source, generation } };
+          }
+          result = { accepted, binding: fixture.binding };
+        }
         if (fixture.holdFact === event.kind) return;
-        child.stdout.write(JSON.stringify({
-          accepted: true, binding: { conversation: { id: event.conversation_id, source: event.source, generation: ++generation } },
-        }) + '\n');
+        child.stdout.write(JSON.stringify(result) + '\n');
         child.finish();
       });
     } else if (command === 'mcp') {
@@ -496,7 +511,7 @@ test('unexpected exit restarts the same binding without replaying claims or asid
   await settle();
 
   expect(fixture.facts.filter(fact => fact.command === 'bind').map(fact => fact.event)).toEqual([
-    { kind: 'bind', source: 'omp_extension', conversation_id: 'native-one' },
+    { kind: 'bind', source: 'omp_extension', conversation_id: 'native-one', expected_revision: 0 },
   ]);
   expect(commands.filter(args => args[1] === 'agent-subscribe')).toEqual([
     ['capture', 'agent-subscribe', 'native-one'], ['capture', 'agent-subscribe', 'native-one'],
@@ -594,19 +609,31 @@ test('rebind and shutdown discard timers, drain the prior child, and cancel ambi
   expect(requests).toHaveLength(2);
 }));
 
-test('rebind cancels a pending old bind and shutdown cancels the active child and prompt fact', async () => withFixture(async fixture => {
-  const { facts, subscribers, timers, warnings } = fixture;
+test.each(['native-one', 'native-two'])('a switch to %s settles the lost receipt before binding the replacement', async replacement => withFixture(async fixture => {
+  const { facts, subscribers, timers, warnings, requests } = fixture;
   fixture.holdFact = 'bind';
   const starting = fixture.emit('session_start');
   await settle();
   expect(subscribers).toHaveLength(0);
   expect(facts.map(fact => fact.command)).toEqual(['bind']);
   fixture.holdFact = undefined;
-  fixture.session = 'native-two';
-  await fixture.emit('session_switch');
-  await starting;
-  expect(facts[0].child.killed).toBe(true);
+  fixture.session = replacement;
+  const switching = fixture.emit('session_switch');
+  await settle();
+  expect(facts).toHaveLength(1);
+  expect(facts[0].child.killed).toBe(false);
+  facts[0].child.finish(1); // Core committed the old root, but the callback never returned its receipt.
+  await Promise.all([starting, switching]);
+  expect(requests).toEqual([{ method: 'whoami' }]);
+  expect(facts.map(fact => fact.event)).toMatchObject([
+    { conversation_id: 'native-one', expected_revision: 0 },
+    { conversation_id: replacement, expected_revision: 1 },
+  ]);
+  expect(fixture.binding.conversation).toMatchObject({ id: replacement, generation: 2 });
   expect(subscribers).toHaveLength(1);
+  expect(fixture.commands.filter(args => args[1] === 'agent-subscribe')).toEqual([
+    ['capture', 'agent-subscribe', replacement],
+  ]);
 
   fixture.holdFact = 'prompt-submitted';
   const prompting = fixture.emit('before_agent_start', { reason: 'prompt' });
@@ -618,6 +645,68 @@ test('rebind cancels a pending old bind and shutdown cancels the active child an
   expect(facts.at(-1)?.child.killed).toBe(true);
   expect(timers.size).toBe(0);
   expect(warnings).toEqual([]);
+}));
+
+test('a lost bind receipt recovers only the exact authoritative root without revoking its generation', async () => withFixture(async fixture => {
+  fixture.holdFact = 'bind';
+  const starting = fixture.emit('session_start');
+  await settle();
+  fixture.holdFact = undefined;
+  const committed = fixture.binding;
+  // A stale read is not proof of no effect: the callback and server can progress independently.
+  fixture.callbackResponse = '{"binding_revision":0,"conversation":null}\n';
+  fixture.facts[0].child.finish(1);
+  await starting;
+  await fixture.emit('before_agent_start', { reason: 'prompt' });
+  expect(fixture.subscribers).toHaveLength(0);
+  expect(fixture.facts).toHaveLength(1);
+
+  fixture.callbackResponse = JSON.stringify({ binding_revision: committed.revision,
+    conversation: { ...committed.conversation, id: 'foreign-root' } }) + '\n';
+  await fixture.emit('before_agent_start', { reason: 'prompt' });
+  expect(fixture.subscribers).toHaveLength(0);
+  expect(fixture.facts).toHaveLength(1);
+
+  fixture.callbackResponse = undefined;
+  await fixture.emit('before_agent_start', { reason: 'prompt' });
+  await fixture.emit('before_agent_start', { reason: 'prompt' });
+  expect(fixture.binding).toEqual(committed);
+  expect(fixture.facts.map(fact => fact.command)).toEqual(['bind', 'prompt-submitted']);
+  expect(fixture.subscribers).toHaveLength(1);
+}));
+
+test('only an explicit no-effect CAS miss recomputes the Omp bind at the newer revision', async () => withFixture(async fixture => {
+  fixture.binding = { revision: 4, conversation: null };
+  await fixture.emit('session_start');
+  expect(fixture.facts.map(fact => fact.event?.expected_revision)).toEqual([0, 4]);
+  expect(fixture.binding.conversation).toMatchObject({ id: fixture.session, generation: 5 });
+  expect(fixture.requests).toEqual([]);
+  expect(fixture.subscribers).toHaveLength(1);
+}));
+
+test('last-used model only follows successful owned root responses', async () => withFixture(async fixture => {
+  const assistant = { role: 'assistant', stopReason: 'stop', provider: 'openrouter', api: 'openrouter',
+    model: 'auto', upstreamModel: 'served-native', upstreamProvider: 'fixture' };
+  const observations = () => fixture.facts.filter(fact => fact.command === 'model').map(fact => fact.event);
+  await fixture.emit('session_start');
+  await fixture.emit('turn_start');
+  await fixture.emit('turn_end', { message: assistant }, 'subagent');
+  expect(observations()).toEqual([]);
+  await fixture.emit('turn_end', { message: { ...assistant, stopReason: 'error' } });
+  expect(observations()).toEqual([]);
+  await fixture.emit('turn_start');
+  await fixture.emit('turn_end', { message: assistant });
+  await settle();
+  expect(observations()).toMatchObject([{ conversation: { id: 'native-one', generation: 1 },
+    model: { kind: 'last_used', id: 'served-native', provider: 'fixture' } }]);
+  await fixture.emit('turn_start');
+  await fixture.emit('session_switch', { reason: 'resume' });
+  await fixture.emit('turn_end', { message: assistant });
+  expect(observations()).toHaveLength(1);
+  await fixture.emit('turn_start');
+  await fixture.emit('turn_end', { message: { ...assistant, upstreamModel: undefined } });
+  await settle();
+  expect(observations().at(-1)).toMatchObject({ conversation: { id: 'native-one', generation: 2 }, model: null });
 }));
 
 test('only the managed root registers one native catalog and reads the shared instructions and resource', async () => withFixture(async fixture => {

@@ -289,6 +289,7 @@ impl Captures {
                     conversation: None,
                     error: None,
                     first_prompt_submitted_at_ms: None,
+                    model: None,
                 },
                 grant: grant.clone(),
                 control: crate::ControlLease::default(),
@@ -461,6 +462,7 @@ impl Captures {
                     generation,
                 });
                 launch.managed.error = None;
+                launch.managed.model = None;
             }
             CaptureEvent::Unbind { .. } => {
                 let generation = launch
@@ -470,6 +472,7 @@ impl Captures {
                 let launch = self.launches.get_mut(launch_id).unwrap();
                 launch.binding_generation = generation;
                 launch.managed.conversation = None;
+                launch.managed.model = None;
                 launch.channel_participant = None;
                 launch.managed.error = None;
                 launch.control.revoke();
@@ -523,6 +526,9 @@ impl Captures {
             }
             CaptureEvent::StatusEnroll { .. } | CaptureEvent::StatusReport { .. } => {
                 anyhow::bail!("native status requires authenticated enrollment")
+            }
+            CaptureEvent::Model { .. } => {
+                anyhow::bail!("native model requires authenticated observation")
             }
             CaptureEvent::End => {
                 self.retire_launch(launch_id);

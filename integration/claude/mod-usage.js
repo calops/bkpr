@@ -131,9 +131,59 @@ async function begin($, current, program) {
   }
 }
 
+async function publishModels($, state, program) {
+  try {
+    while (state.pending) {
+      const { session, epoch } = state.pending;
+      state.pending = undefined;
+      try {
+        const path = await $.env.get('BKPR_INTEGRATION_FILE');
+        if (!path || state.epoch !== epoch) continue;
+        const args = ['--harness', 'claude', '--capture-file', path];
+        const current = await $.process.run([program, 'capture', 'model-context', ...args], {
+          timeoutMs: helperTimeoutMs,
+        });
+        if (current.exitCode !== 0 || current.isStdoutTruncated || state.epoch !== epoch || state.pending) continue;
+        const root = JSON.parse(current.stdout);
+        if (root?.id !== session || root.source !== 'claude_hook') continue;
+        // A queued PostModelSwitch can be older than the current native picker.
+        const id = await $.session.model();
+        if (await $.session.id() !== session || state.epoch !== epoch || state.pending) continue;
+        const model = typeof id === 'string' && id.trim() && id.length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/u.test(id)
+          ? { kind: 'selected', id } : null;
+        const reply = await $.process.run([program, 'capture', 'event', '--stdin', ...args], {
+          stdin: JSON.stringify({ kind: 'model', conversation: root, context_id: session, model }),
+          timeoutMs: helperTimeoutMs,
+        });
+        if (reply.exitCode !== 0 && state.epoch === epoch) await $.ui.log('Bkpr model observation was not accepted', { to: 'debug' });
+      } catch {
+        // Observations are passive. Never replay a lost receipt or drop a newer observation.
+      }
+    }
+  } finally { state.running = false; }
+}
+
+function queueModel($, event, state, program) {
+  if (event.agent_id != null || typeof event.session_id !== 'string') return;
+  state.pending = { session: event.session_id, epoch: state.epoch };
+  if (!state.running) {
+    state.running = true;
+    void publishModels($, state, program);
+  }
+}
+
 /** Observe native quota changes without taking over Claude's UI or waiting on Bkpr. */
 export function registerUsage(on, program) {
   let session;
+  const model = { epoch: 0, pending: undefined, running: false };
+  on('classic.SessionStart', ($, e, next) => {
+    queueModel($, e, model, program);
+    return next(e);
+  });
+  on('classic.PostModelSwitch', ($, e, next) => {
+    queueModel($, e, model, program);
+    return next(e);
+  });
 
   on('session.start', ($, e, next) => {
     stop(session);
@@ -162,6 +212,8 @@ export function registerUsage(on, program) {
     return result;
   });
   on('session.end', ($, e, next) => {
+    model.epoch++;
+    model.pending = undefined;
     // These are conversation replacements inside the same authenticated
     // launch. Claude doesn't raise another session.start on /clear.
     if (e.reason === 'clear' || e.reason === 'resume') {

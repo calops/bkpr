@@ -203,6 +203,7 @@ mod tests {
             conversation: None,
             error: None,
             first_prompt_submitted_at_ms: None,
+            model: None,
         });
         assert!(for_pane(&managed).is_none());
 

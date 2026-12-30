@@ -718,6 +718,7 @@ fn restored_foreground_facts_are_stripped_and_metadata_writes_do_not_persist_the
                 }),
                 error: None,
                 first_prompt_submitted_at_ms: Some(456),
+                model: None,
             }),
         }),
     };

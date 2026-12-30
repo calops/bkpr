@@ -1,6 +1,7 @@
 use super::paths::{path_bytes, path_ref};
 use super::types::{
-    read_harness_kind, read_text, write_harness_kind, write_optional_text, write_text,
+    read_harness_kind, read_model, read_text, write_harness_kind, write_model, write_optional_text,
+    write_text,
 };
 use super::{Budget, generated::native_wire as g, retain_binary};
 use crate::channels::*;
@@ -1395,6 +1396,7 @@ fn write_renderable_message(
         .map(|id| write_text(b, &id.0, budget))
         .transpose()?;
     let spans = write_attachment_spans(b, &value.attachment_spans, budget, depth)?;
+    let model = write_model(b, value.author_model.as_deref(), budget, depth + 1)?;
     Ok(g::ChannelMessage::create(
         b,
         message,
@@ -1403,6 +1405,7 @@ fn write_renderable_message(
         delegation,
         spans,
         value.author_harness.map(write_harness_kind),
+        model,
     ))
 }
 
@@ -1426,6 +1429,7 @@ fn read_renderable_message(
             .map(|id| read_id(id, budget).map(crate::roles::RoleGrantId))
             .transpose()?,
         author_harness: v.author_harness()?.map(read_harness_kind),
+        author_model: read_model(v.author_model()?, budget, depth + 1)?.map(Into::into),
     };
     message.validate_attachments()?;
     validate_renderable_attribution(&message)?;
@@ -1436,6 +1440,10 @@ fn validate_renderable_attribution(value: &ChannelMessage) -> Result<()> {
     ensure!(
         value.author_harness.is_none() || value.message.author.kind == ParticipantKind::Agent,
         "only agent posts can carry harness attribution"
+    );
+    ensure!(
+        value.author_model.is_none() || value.author_harness.is_some(),
+        "model attribution requires an authenticated harness"
     );
     ensure!(
         value.current_delegation.as_ref().is_none_or(|id| {
@@ -1593,7 +1601,14 @@ fn write_roster_entry(
         })
         .transpose()?;
     let role = write_attribution(b, entry.role.as_ref(), budget, depth + 1)?;
-    Ok(g::ChannelRosterEntry::create(b, participant, binding, role))
+    let model = write_model(b, entry.model.as_deref(), budget, depth + 1)?;
+    Ok(g::ChannelRosterEntry::create(
+        b,
+        participant,
+        binding,
+        role,
+        model,
+    ))
 }
 
 fn read_roster_entry(
@@ -1609,6 +1624,7 @@ fn read_roster_entry(
             .map(|value| read_mention_binding(value, budget, depth + 1))
             .transpose()?,
         role: read_attribution(value.role()?, budget, depth + 1)?,
+        model: read_model(value.model()?, budget, depth + 1)?.map(Into::into),
     };
     entry.validate_binding_relationship()?;
     Ok(entry)

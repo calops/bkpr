@@ -478,6 +478,7 @@ pub(crate) fn member(
             kind,
             display_name: name.into(),
         },
+        model: None,
     }
 }
 

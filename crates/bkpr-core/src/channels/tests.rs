@@ -105,16 +105,19 @@ impl Fixture {
                     actor: self.user.clone(),
                     launch_id: None,
                     binding_revision: 0,
+                    model: None,
                 },
                 WorkspaceParticipant {
                     actor: self.a.clone(),
                     launch_id: Some("launch-a".into()),
                     binding_revision: 1,
+                    model: None,
                 },
                 WorkspaceParticipant {
                     actor: self.b.clone(),
                     launch_id: Some("launch-b".into()),
                     binding_revision: 1,
+                    model: None,
                 },
             ]
         } else {
@@ -122,6 +125,7 @@ impl Fixture {
         };
         Ok(ChannelAuthority {
             author_harness: None,
+            author_model: None,
             actor: actor.clone(),
             launch_id: match actor.id.as_ref() {
                 "participant-a" => Some("launch-a".into()),
@@ -461,12 +465,19 @@ fn author_harness_is_committed_with_its_post_without_changing_the_legacy_store()
     );
     let human = posted(f.request(send(&channel, post("human"))).unwrap());
     let request = send(&channel, post("attributed"));
+    let original = std::sync::Arc::new(bkpr_protocol::HarnessModel {
+        kind: bkpr_protocol::HarnessModelKind::Selected,
+        id: "original".into(),
+        provider: None,
+        label: None,
+    });
     let post_as = |kind| {
         f.engine.request(
             request.clone(),
             |workspace| {
                 let mut authority = f.authority(&f.a, workspace)?;
                 authority.author_harness = Some(kind);
+                authority.author_model = (kind == HarnessKind::Claude).then(|| original.clone());
                 Ok(authority)
             },
             |_| true,
@@ -501,12 +512,16 @@ fn author_harness_is_committed_with_its_post_without_changing_the_legacy_store()
     assert_eq!(
         history
             .iter()
-            .map(|post| (&post.message, post.author_harness))
+            .map(|post| (
+                &post.message,
+                post.author_harness,
+                post.author_model.as_ref()
+            ))
             .collect::<Vec<_>>(),
         [
-            (&unknown, None),
-            (&human, None),
-            (&attributed, Some(HarnessKind::Claude))
+            (&unknown, None, None),
+            (&human, None, None),
+            (&attributed, Some(HarnessKind::Claude), Some(&original))
         ]
     );
     let ChannelResponse::Message { message } = f
@@ -523,6 +538,7 @@ fn author_harness_is_committed_with_its_post_without_changing_the_legacy_store()
     };
     assert_eq!(message.message, attributed);
     assert_eq!(message.author_harness, Some(HarnessKind::Claude));
+    assert_eq!(message.author_model, Some(original));
 }
 
 #[test]
@@ -868,6 +884,7 @@ fn typed_mentions_and_policy_select_only_current_agents_and_preserve_unread_atte
         limit: 2,
     };
     let entry = |participant: &Participant, launch: &str| ChannelRosterEntry {
+        model: None,
         participant: participant.clone(),
         binding: Some(ChannelMentionBinding {
             participant_id: participant.id.clone(),
@@ -889,6 +906,7 @@ fn typed_mentions_and_policy_select_only_current_agents_and_preserve_unread_atte
         f.request(roster(Some(f.b.id.clone()))).unwrap(),
         ChannelResponse::UserRoster {
             participants: vec![ChannelRosterEntry {
+                model: None,
                 participant: f.user.clone(),
                 binding: None,
                 role: None,
@@ -2145,6 +2163,7 @@ fn durable_history_recovery_and_atomic_commit_failure() {
             |_| {
                 Ok(ChannelAuthority {
                     author_harness: None,
+                    author_model: None,
                     actor: user.clone(),
                     launch_id: None,
                     writable: true,
@@ -2217,6 +2236,7 @@ fn recovery_preserves_explicit_membership_and_author_snapshot_not_display_name_a
             |_| {
                 Ok(ChannelAuthority {
                     author_harness: None,
+                    author_model: None,
                     actor: actor.clone(),
                     launch_id: None,
                     writable,
@@ -2467,6 +2487,7 @@ fn attachments_are_validated_immutable_channel_resources_in_archives() {
                 assert_eq!(workspace, WORKSPACE);
                 Ok(ChannelAuthority {
                     author_harness: None,
+                    author_model: None,
                     actor: user.clone(),
                     launch_id: None,
                     writable: true,
@@ -3108,6 +3129,7 @@ fn archive_scan_is_bounded_and_continues_after_empty_pages_without_agent_disclos
                     examined.set(examined.get() + 1);
                     Ok(ChannelAuthority {
                         author_harness: None,
+                        author_model: None,
                         actor: actor.clone(),
                         launch_id: None,
                         writable: false,
@@ -3835,6 +3857,7 @@ fn direct_version_nine_migration_keeps_history_and_uses_the_ordered_queue() {
                             actor: f.a.clone(),
                             launch_id: Some("launch-a".into()),
                             binding_revision: 1,
+                            model: None,
                         })
                     },
                 )
@@ -3940,6 +3963,7 @@ fn first_direct_post_accepts_descending_pair_and_replays_without_resolving_targe
             actor: f.a.clone(),
             launch_id: Some("launch-a".into()),
             binding_revision: 1,
+            model: None,
         })
     });
     assert!(committed);
@@ -5466,6 +5490,7 @@ fn agent_direct_messages_notify_the_user_only_when_they_mention_the_user() {
                             actor: f.a.clone(),
                             launch_id: Some("launch-a".into()),
                             binding_revision: 1,
+                            model: None,
                         })
                     },
                 )

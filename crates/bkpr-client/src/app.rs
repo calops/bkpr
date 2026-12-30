@@ -17057,6 +17057,7 @@ pub(super) mod tests {
             conversation: None,
             error: None,
             first_prompt_submitted_at_ms: None,
+            model: None,
         });
         publish(&mut app, bound);
         assert!(app.toasts.lock().unwrap().is_empty());

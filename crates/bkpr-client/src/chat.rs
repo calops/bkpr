@@ -4034,6 +4034,7 @@ pub(super) mod tests {
                 attachments: vec![file],
                 current_delegation: None,
                 author_harness: None,
+                author_model: None,
             },
         ));
         id
@@ -4108,6 +4109,7 @@ pub(super) mod tests {
                             attachments: Vec::new(),
                             current_delegation: None,
                             author_harness: None,
+                            author_model: None,
                         },
                     ));
                 let mouse = MouseEvent {
@@ -4163,6 +4165,7 @@ pub(super) mod tests {
                             }],
                             current_delegation: None,
                             author_harness: None,
+                            author_model: None,
                         }
                     )],
                     older: false,
@@ -4264,6 +4267,7 @@ pub(super) mod tests {
             attachment_spans: Vec::new(),
             current_delegation: None,
             author_harness: None,
+            author_model: None,
         };
         let history = &mut chat.active.as_mut().unwrap().history;
         history
@@ -4592,6 +4596,7 @@ pub(super) mod tests {
                 attachments: Vec::new(),
                 current_delegation: None,
                 author_harness: None,
+                author_model: None,
             },
         );
         let page = Completion::History {
@@ -4682,6 +4687,7 @@ pub(super) mod tests {
                         let id = ParticipantId(format!("p-{page:04}-{index:04}"));
                         let live = page <= bound_pages || index == 0;
                         ChannelRosterEntry {
+                            model: None,
                             participant: Participant {
                                 id: id.clone(),
                                 kind: if live || index == 1 {

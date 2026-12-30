@@ -1421,6 +1421,7 @@ mod tests {
             participants: entries
                 .iter()
                 .map(|participant| ChannelRosterEntry {
+                    model: None,
                     participant: Participant {
                         id: id(participant),
                         kind: ParticipantKind::Agent,

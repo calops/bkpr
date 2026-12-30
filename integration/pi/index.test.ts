@@ -26,6 +26,7 @@ function fixture(name: string, launchId = name) {
   const requests: Json[] = [];
   const messages: Json[] = [];
   const usage: Json[] = [];
+  const models: Json[] = [];
   const warnings: string[] = [];
   const handlers = new Map<string, (event: Json, ctx: ExtensionContext) => Promise<void> | void>();
   let session = 'native-root-a';
@@ -37,10 +38,21 @@ function fixture(name: string, launchId = name) {
     program: '/private/bkpr', environment: { BKPR_CAPTURE_LAUNCH_ID: launchId },
     async fact(command, source, session) {
       facts.push({ command, source, session });
-      if (command === 'bind') await bind?.();
     },
     async usage(value) { usage.push(structuredClone(value)); return { accepted: true }; },
-    async event(value) { throw new Error(`Pi must not dispatch capture events: ${JSON.stringify(value)}`); },
+    async event(value) {
+      if (value.kind === 'model') {
+        models.push(structuredClone(value));
+        return { accepted: true };
+      }
+      if (value.kind !== 'bind') throw new Error('unexpected Pi capture event');
+      facts.push({ command: 'bind', source: String(value.source), session: String(value.conversation_id) });
+      await bind?.();
+      const revision = Number(value.expected_revision ?? 0) + 1;
+      return { accepted: true, binding: { revision, conversation: {
+        id: value.conversation_id, source: value.source, generation: revision,
+      } } };
+    },
     async request(value, signal) {
       requests.push(value);
       if (signal?.aborted) throw new Error('cancelled');
@@ -68,7 +80,7 @@ function fixture(name: string, launchId = name) {
     channel_wake: { batch_id: id, channel_id: 'channel', pending_count: 1 },
     body: 'PRIVATE_PEER_BODY', ...overrides,
   } }) + '\n');
-  return { facts, requests, messages, usage, warnings, emit, receiver, handshake, notify,
+  return { facts, requests, messages, usage, models, warnings, emit, receiver, handshake, notify,
     setSession(value: string) { session = value; },
     setProvider(value: string) { Object.assign(ctx, { model: { provider: value } }); },
     setBind(value: () => Promise<void>) { bind = value; },
@@ -255,6 +267,22 @@ test('native Pi responses publish every allowance window without provider reques
   const published = item.usage.length;
   await item.emit('after_provider_response', { headers: { 'x-codex-primary-used-percent': '80' } });
   expect(item.usage).toHaveLength(published);
+});
+
+test('native committed selectors replace the startup selection without a provider request', async () => {
+  const item = fixture('selected-model');
+  await item.emit('session_start');
+  await item.emit('model_select', { model: { id: 'auto', provider: 'fixture', name: 'Auto' } });
+  await settle();
+  await item.emit('model_select', { model: { id: 'next', provider: 'fixture' } });
+  await settle();
+  expect(item.models.at(-1)).toMatchObject({
+    conversation: { id: 'native-root-a', source: 'pi_extension', generation: 1 },
+    context_id: 'native-root-a', model: { kind: 'selected', id: 'next', provider: 'fixture' },
+  });
+  expect(item.models.some(value => (value.model as Json | null)?.label === 'Auto')).toBe(true);
+  expect(item.requests).toEqual([]);
+  await item.emit('session_shutdown');
 });
 
 test('native Pi quota observation is independent of conversation binding admission', async () => {

@@ -213,6 +213,52 @@ pub struct AgentBindingGuard {
     /// Actual native MCP caller session, either the root or an attested child.
     pub context_id: String,
 }
+/// What an authenticated native model observation describes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessModelKind {
+    /// The current selection, including an explicit native automatic selector.
+    Selected,
+    /// The last confirmed model used by the current root conversation.
+    LastUsed,
+}
+
+/// Model identity supplied by the active harness, independent of status and quota.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessModel {
+    /// Whether this is the current selection or an observed last-used model.
+    pub kind: HarnessModelKind,
+    /// Native model ID or selector, including any native automatic selection.
+    pub id: String,
+    /// Native provider ID when the integration reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Native display label when distinct from the ID and available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+impl HarnessModel {
+    /// Native model label when available, otherwise the exact model ID.
+    pub fn display_name(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Reject blank, control-bearing or oversized identity fields.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for text in std::iter::once(self.id.as_str())
+            .chain(self.provider.as_deref())
+            .chain(self.label.as_deref())
+        {
+            anyhow::ensure!(
+                text.len() <= 256 && !text.trim().is_empty() && !text.chars().any(char::is_control),
+                "invalid native model identity"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Live managed-launch facts, excluding private capture capabilities.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManagedHarness {
@@ -226,6 +272,9 @@ pub struct ManagedHarness {
     /// Unix milliseconds; absent means unknown, not that no prompt was submitted.
     #[serde(default)]
     pub first_prompt_submitted_at_ms: Option<u64>,
+    /// Current root's volatile model observation, absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<std::sync::Arc<HarnessModel>>,
 }
 /// Supported explicit `bkpr run` selectors.
 pub const RUN_SELECTORS: &[&str] = &[
@@ -374,6 +423,15 @@ pub enum CaptureEvent {
     Error {
         /// Nonblank safe diagnostic, at most 2048 UTF-8 bytes without controls.
         message: String,
+    },
+    /// Replace or withdraw the model observation for the exact current root binding.
+    Model {
+        /// Exact native binding, including its launch-local generation.
+        conversation: NativeConversation,
+        /// Reporting native context; must be the root conversation, not an attested child.
+        context_id: String,
+        /// Observation to publish; absent withdraws the current observation.
+        model: Option<HarnessModel>,
     },
     /// Revoke this launch's capture and control authority without terminating its pane.
     End,
