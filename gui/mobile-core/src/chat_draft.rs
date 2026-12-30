@@ -979,6 +979,7 @@ mod tests {
                 binding_generation: 1,
             }),
             role: None,
+            model: None,
         }
     }
 

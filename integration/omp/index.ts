@@ -8,6 +8,7 @@ import { createOmpUsageCollector, type OmpUsageCollector } from './usage.ts';
 
 const MAX_FRAME = 1024 * 1024;
 const RECEIVER_RETRY_MS = [250, 500, 1000, 2000, 4000] as const;
+const BINDING_SOURCE = 'omp_extension';
 
 type Conversation = {
   session: string;
@@ -27,6 +28,12 @@ type Receiver = {
 function object(value: unknown): Json {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('expected JSON object');
   return value as Json;
+}
+
+function matchesBinding(binding: OmpBinding, revision: unknown, conversation: unknown): boolean {
+  if (revision !== binding.generation || !conversation) return false;
+  const root = object(conversation);
+  return root.id === binding.id && root.source === binding.source && root.generation === binding.generation;
 }
 
 async function nativeMcpConflict(cwd: string): Promise<string | undefined> {
@@ -63,7 +70,8 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   let initializingTools: Promise<void> | undefined;
   let conversation: Conversation | undefined;
   let turnOwner: (Conversation & OmpToolSelection) | undefined;
-  let bindingRevision: number | undefined;
+  let bindingRevision = 0;
+  let uncertainBinding: { selection: Conversation; binding: OmpBinding } | undefined;
   let warnedSessionId: string | undefined;
   let receiver: Receiver | undefined;
   let disposed = false;
@@ -202,38 +210,64 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
     });
   };
 
+  const confirmBinding = (binding: OmpBinding): void => {
+    bindingRevision = binding.generation;
+    uncertainBinding = undefined;
+  };
+  const recoverBinding = async (binding: OmpBinding): Promise<void> => {
+    const identity = await request({ method: 'whoami' }, lifetime.signal);
+    // An unchanged or unrelated snapshot does not prove that the original write cannot still commit.
+    if (!matchesBinding(binding, identity.binding_revision, identity.conversation)) {
+      throw new Error('native binding outcome is unconfirmed; no replay');
+    }
+    confirmBinding(binding);
+  };
   const bindActual = async (selection: Conversation, ctx: ExtensionContext): Promise<void> => {
     if (selection.binding || !current(selection, ctx)) return;
     // A killed subscriber still owns the child slot until its pipes close.
     await receiver?.closed;
     if (!current(selection, ctx)) return;
-    const { session, lifetime } = selection;
+    const { session } = selection;
+    const activate = (binding: OmpBinding): void => {
+      if (!current(selection, ctx)) return;
+      selection.binding = binding;
+      warnedSessionId = undefined;
+      startReceiver(selection, ctx);
+    };
     try {
       if (!session || Buffer.byteLength(session) > 256 || /[\u0000-\u001f\u007f]/u.test(session)) throw new Error('invalid native conversation ID');
-      let expected = bindingRevision ?? 0;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const reply = await captureEvent({ kind: 'bind', source: 'omp_extension', conversation_id: session,
-          expected_revision: expected }, lifetime.signal);
-        const snapshot = object(reply.binding);
-        const revision = snapshot.revision;
-        if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) {
-          throw new Error('invalid native conversation binding revision');
-        }
-        bindingRevision = revision;
+      if (uncertainBinding) {
+        const pending = uncertainBinding;
+        await recoverBinding(pending.binding);
         if (!current(selection, ctx)) return;
-        if (reply.accepted === false) {
-          // A CAS miss had no effect. Recompute only for the still-selected root.
-          expected = revision;
-          continue;
+        if (pending.selection === selection) { activate(pending.binding); return; }
+      }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const expected = bindingRevision;
+        if (!Number.isSafeInteger(expected + 1)) throw new Error('invalid native conversation binding revision');
+        const pending: OmpBinding = { id: session, source: BINDING_SOURCE, generation: expected + 1 };
+        uncertainBinding = { selection, binding: pending };
+        try {
+          // Let this write settle across native switches; only launch shutdown cancels it.
+          const reply = await captureEvent({ kind: 'bind', source: BINDING_SOURCE, conversation_id: session,
+            expected_revision: expected }, lifetime.signal);
+          const snapshot = object(reply.binding);
+          const revision = snapshot.revision;
+          if (reply.accepted === false && typeof revision === 'number' && Number.isSafeInteger(revision) && revision > expected) {
+            uncertainBinding = undefined;
+            bindingRevision = revision;
+            if (!current(selection, ctx)) return;
+            continue;
+          }
+          if (reply.accepted !== true || !matchesBinding(pending, revision, snapshot.conversation)) {
+            throw new Error('invalid native conversation binding receipt');
+          }
+          confirmBinding(pending);
+        } catch {
+          if (!current(selection, ctx)) return;
+          await recoverBinding(pending);
         }
-        const bound = object(snapshot.conversation);
-        if (reply.accepted !== true || bound.id !== session || bound.source !== 'omp_extension' ||
-            bound.generation !== revision || revision < 1) {
-          throw new Error('invalid native conversation binding receipt');
-        }
-        selection.binding = { id: session, source: bound.source, generation: revision };
-        warnedSessionId = undefined;
-        startReceiver(selection, ctx);
+        activate(pending);
         return;
       }
       throw new Error('native binding changed while selecting the conversation');

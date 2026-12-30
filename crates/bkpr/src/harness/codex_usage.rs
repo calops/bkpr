@@ -7,8 +7,9 @@ use bkpr_protocol::usage::{
 use bkpr_protocol::{HarnessModel, HarnessModelKind, NativeConversation};
 use parking_lot::Mutex;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
@@ -23,6 +24,8 @@ use uuid::Uuid;
 const MAX_PENDING: usize = 32;
 const MAX_NATIVE_BYTES: usize = 256 * 1024;
 const MAX_ROUTING_BYTES: usize = 4096;
+const MAX_MODEL_IDENTITY_BYTES: usize = 256;
+const MAX_THREAD_ID_BYTES: usize = 1024;
 const PROVIDER: &str = "openai-codex";
 
 enum Event {
@@ -30,10 +33,9 @@ enum Event {
     Request(u64, String, ReadKind, Option<String>),
     Message(u64, u64, Value),
     QuotaBytes(u64, u64, Vec<u8>),
-    SettingsBytes(u64, Vec<u8>),
     Disconnected(u64),
     Selected(u64, String, Option<String>),
-    Settings(u64, String, String, Option<String>),
+    Settings(u64, Option<SettingsUpdate>),
     ModelBound(u64, NativeConversation, Option<HarnessModel>),
     Failed,
 }
@@ -69,18 +71,28 @@ pub(super) fn observe<T>(
             let mut sequence = 0;
             let mut last_model = None;
             let mut usage_active = true;
-            while let Ok(event) = receiver.recv() {
-                let mut changed = state.apply(event).unwrap_or_else(|_| {
-                    failure.store(true, Ordering::Release);
-                    false
-                });
-                for event in receiver.try_iter().take(MAX_PENDING) {
-                    changed |= state.apply(event).unwrap_or_else(|_| {
-                        failure.store(true, Ordering::Release);
-                        false
-                    });
+            loop {
+                let mut changed = false;
+                if !failure.load(Ordering::Acquire) {
+                    let Ok(event) = receiver.recv() else { break };
+                    for event in std::iter::once(event).chain(receiver.try_iter().take(MAX_PENDING))
+                    {
+                        if failure.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match state.apply(event) {
+                            Ok(observed) => changed |= observed,
+                            Err(_) => {
+                                failure.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
                 }
-                if failure.load(Ordering::Acquire) {
+                // An in-flight callback can lose the observer's queue. Exit only after
+                // processing the failure that this iteration actually observed.
+                let stopping = failure.load(Ordering::Acquire);
+                if stopping {
                     state.unavailable("Passive native usage observation failed");
                     state.withdraw_model();
                     changed = true;
@@ -102,7 +114,7 @@ pub(super) fn observe<T>(
                         usage_active = false;
                     }
                 }
-                if failure.load(Ordering::Acquire) {
+                if stopping {
                     break;
                 }
             }
@@ -167,7 +179,7 @@ impl Observer {
         self.send(Event::ModelBound(
             connection,
             root,
-            selected_model(model, provider),
+            model.and_then(|id| selected_model(Cow::Borrowed(id), provider)),
         ));
     }
 
@@ -197,7 +209,9 @@ impl Observer {
             connection,
             id,
             kind,
-            thread.filter(|id| id.len() <= 1024).map(str::to_owned),
+            thread
+                .filter(|id| id.len() <= MAX_THREAD_ID_BYTES)
+                .map(str::to_owned),
         ));
     }
 
@@ -210,19 +224,7 @@ impl Observer {
             return;
         };
         if message.method == Some("thread/settings/updated") {
-            if bytes.len() <= MAX_NATIVE_BYTES {
-                self.send(Event::SettingsBytes(connection, bytes.to_vec()));
-            } else {
-                match settings_update(bytes) {
-                    Ok((thread, provider, model)) => self.send(Event::Settings(
-                        connection,
-                        thread.into_owned(),
-                        provider.into_owned(),
-                        model.map(std::borrow::Cow::into_owned),
-                    )),
-                    Err(_) => self.fail(),
-                }
-            }
+            self.send(Event::Settings(connection, settings_update(bytes).ok()));
             return;
         }
         let notification = matches!(
@@ -309,14 +311,18 @@ fn native_metadata(bytes: &[u8]) -> Option<Metadata<'_>> {
     })
 }
 
-type SettingsUpdate<'a> = (
-    std::borrow::Cow<'a, str>,
-    std::borrow::Cow<'a, str>,
-    Option<std::borrow::Cow<'a, str>>,
-);
+struct SettingsUpdate {
+    thread: String,
+    provider: String,
+    model: SettingsModel,
+}
 
-fn settings_update(bytes: &[u8]) -> Result<SettingsUpdate<'_>> {
-    use std::borrow::Cow;
+enum SettingsModel {
+    Missing,
+    Observed(Option<HarnessModel>),
+}
+
+fn settings_update(bytes: &[u8]) -> Result<SettingsUpdate> {
     #[derive(Deserialize)]
     struct Envelope<'a> {
         #[serde(borrow)]
@@ -326,7 +332,7 @@ fn settings_update(bytes: &[u8]) -> Result<SettingsUpdate<'_>> {
     #[serde(rename_all = "camelCase")]
     struct Settings<'a> {
         #[serde(borrow)]
-        thread_id: Cow<'a, str>,
+        thread_id: &'a RawValue,
         #[serde(borrow)]
         thread_settings: Provider<'a>,
     }
@@ -334,33 +340,63 @@ fn settings_update(bytes: &[u8]) -> Result<SettingsUpdate<'_>> {
     #[serde(rename_all = "camelCase")]
     struct Provider<'a> {
         #[serde(borrow)]
-        model_provider: Cow<'a, str>,
+        model_provider: &'a RawValue,
         #[serde(borrow)]
-        model: Option<Cow<'a, str>>,
+        model: Option<&'a RawValue>,
     }
-    let update: Envelope<'_> = serde_json::from_slice(bytes)?;
-    ensure!(
-        valid_text(&update.params.thread_settings.model_provider)
-            && update.params.thread_id.len() <= 1024,
-        "invalid native provider settings"
-    );
-    Ok((
-        update.params.thread_id,
-        update.params.thread_settings.model_provider,
-        update.params.thread_settings.model,
-    ))
+    let Envelope { params } = serde_json::from_slice(bytes)?;
+    let thread = bounded_text(params.thread_id, MAX_THREAD_ID_BYTES)?;
+    let provider = bounded_text(
+        params.thread_settings.model_provider,
+        MAX_MODEL_IDENTITY_BYTES,
+    )?;
+    let model = match params.thread_settings.model {
+        None => SettingsModel::Missing,
+        Some(id) => SettingsModel::Observed(
+            bounded_text(id, MAX_MODEL_IDENTITY_BYTES)
+                .ok()
+                .and_then(|id| selected_model(id, Some(&provider))),
+        ),
+    };
+    Ok(SettingsUpdate {
+        thread: thread.into_owned(),
+        provider: provider.into_owned(),
+        model,
+    })
 }
 
-fn selected_model(model: Option<&str>, provider: Option<&str>) -> Option<HarnessModel> {
-    let model = HarnessModel {
+fn bounded_text(raw: &RawValue, limit: usize) -> Result<Cow<'_, str>> {
+    #[derive(Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    // Check the borrowed wire token before Serde can allocate escape scratch.
+    // A JSON \uXXXX escape needs at most six bytes per decoded UTF-8 byte.
+    let wire = raw.get();
+    ensure!(
+        wire.len() <= 6 * limit + 2,
+        "oversized native settings identity"
+    );
+    let Text(value) = serde_json::from_str(wire)?;
+    ensure!(
+        valid_identity(&value, limit),
+        "invalid native settings identity"
+    );
+    Ok(value)
+}
+
+fn valid_identity(value: &str, limit: usize) -> bool {
+    value.len() <= limit && !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+fn selected_model(id: Cow<'_, str>, provider: Option<&str>) -> Option<HarnessModel> {
+    valid_identity(&id, MAX_MODEL_IDENTITY_BYTES).then(|| HarnessModel {
         kind: HarnessModelKind::Selected,
-        id: model?.to_owned(),
+        id: id.into_owned(),
         provider: provider
-            .filter(|provider| valid_text(provider))
+            .filter(|value| valid_identity(value, MAX_MODEL_IDENTITY_BYTES))
             .map(str::to_owned),
         label: None,
-    };
-    model.validate().ok().map(|()| model)
+    })
 }
 
 fn request_id(id: &Value) -> Option<String> {
@@ -450,17 +486,6 @@ impl State {
                     serde_json::from_slice(&bytes)?,
                 ))
             }
-            Event::SettingsBytes(connection, bytes)
-                if self.connected && connection == self.connection =>
-            {
-                let (thread, provider, model) = settings_update(&bytes)?;
-                self.apply(Event::Settings(
-                    connection,
-                    thread.into_owned(),
-                    provider.into_owned(),
-                    model.map(std::borrow::Cow::into_owned),
-                ))
-            }
             Event::Selected(connection, thread, provider)
                 if self.connected && connection == self.connection =>
             {
@@ -468,18 +493,27 @@ impl State {
                 self.model_provider = provider;
                 Ok(true)
             }
-            Event::Settings(connection, thread, provider, model)
-                if self.connected
-                    && connection == self.connection
-                    && self.selected_thread.as_deref() == Some(thread.as_str()) =>
+            Event::Settings(connection, update)
+                if self.connected && connection == self.connection =>
             {
-                if let Some((root, observation)) = &mut self.model
-                    && root.id == thread
-                    && model.is_some()
-                {
-                    *observation = selected_model(model.as_deref(), Some(&provider));
+                let SettingsUpdate {
+                    thread,
+                    provider,
+                    model,
+                } = update.context("invalid native thread settings")?;
+                if self.selected_thread.as_deref() != Some(thread.as_str()) {
+                    return Ok(false);
                 }
                 let changed = self.model_provider.as_deref() != Some(&provider);
+                if let Some((root, observation)) = &mut self.model
+                    && root.id == thread
+                {
+                    match model {
+                        SettingsModel::Observed(next) => *observation = next,
+                        SettingsModel::Missing if changed => *observation = None,
+                        SettingsModel::Missing => {}
+                    }
+                }
                 self.model_provider = Some(provider);
                 Ok(changed)
             }
@@ -978,51 +1012,218 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{sync::mpsc::channel, time::Duration};
 
-    #[test]
-    fn native_model_updates_require_the_selected_thread_and_connection() -> Result<()> {
-        let root = NativeConversation {
+    fn model_root() -> NativeConversation {
+        NativeConversation {
             id: "selected".into(),
             source: bkpr_protocol::ConversationSource::CodexStart,
             generation: 1,
-        };
+        }
+    }
+
+    fn selected_state() -> Result<(NativeConversation, State)> {
+        let root = model_root();
         let mut state = State::default();
         state.apply(Event::Connected(1))?;
         state.apply(Event::Selected(1, root.id.clone(), Some("openai".into())))?;
         state.apply(Event::ModelBound(
             1,
             root.clone(),
-            selected_model(Some("initial"), Some("openai")),
+            selected_model("initial".into(), Some("openai")),
         ))?;
-        let update = |connection, thread: &str, model: &str| {
-            Event::SettingsBytes(
-                connection,
-                serde_json::to_vec(
-                    &serde_json::json!({"params":{"threadId":thread,"threadSettings":{
-                        "model":model, "modelProvider":"openai",
-                        "collaborationMode":{"settings":{"model":"not-the-picker"}}
-                    }}}),
-                )
-                .unwrap(),
-            )
-        };
+        Ok((root, state))
+    }
+
+    fn settings(connection: u64, thread: &str, provider: &str, model: Option<&str>) -> Event {
+        let model = model.map_or(String::new(), |raw| format!(r#", "model":{raw}"#));
+        let wire = format!(
+            r#"{{"method":"thread/settings/updated","params":{{"threadId":"{thread}","threadSettings":{{"modelProvider":"{provider}"{model},"collaborationMode":{{"settings":{{"model":"not-the-picker"}}}}}}}}}}"#,
+        );
+        Event::Settings(connection, Some(settings_update(wire.as_bytes()).unwrap()))
+    }
+
+    #[test]
+    fn native_model_updates_require_the_selected_thread_and_connection() -> Result<()> {
+        let (root, mut state) = selected_state()?;
         for event in [
-            update(2, "selected", "wrong-connection"),
-            update(1, "other", "wrong-thread"),
+            settings(2, "selected", "openai", Some(r#""wrong-connection""#)),
+            settings(1, "other", "openai", Some(r#""wrong-thread""#)),
         ] {
             state.apply(event)?;
         }
         assert_eq!(
-            state.model.as_ref().unwrap().1.as_ref().unwrap().id,
-            "initial"
+            state.model,
+            Some((
+                root.clone(),
+                selected_model("initial".into(), Some("openai"))
+            ))
         );
-        state.apply(update(1, "selected", "new-picker"))?;
+        state.apply(settings(1, "selected", "openai", Some(r#""new-picker""#)))?;
         assert_eq!(
-            state.model.as_ref().unwrap().1.as_ref().unwrap().id,
-            "new-picker"
+            state.model,
+            Some((
+                root.clone(),
+                selected_model("new-picker".into(), Some("openai"))
+            ))
         );
         state.apply(Event::Disconnected(1))?;
         assert_eq!(state.model, Some((root, None)));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_only_change_withdraws_model_until_the_replacement_is_known() -> Result<()> {
+        let (root, mut state) = selected_state()?;
+        state.apply(settings(1, "selected", "openai", None))?;
+        assert_eq!(
+            state.model,
+            Some((
+                root.clone(),
+                selected_model("initial".into(), Some("openai"))
+            ))
+        );
+        state.apply(settings(1, "selected", "gateway", None))?;
+        assert_eq!(state.model, Some((root.clone(), None)));
+        state.apply(settings(
+            1,
+            "selected",
+            "gateway",
+            Some(r#""served-model""#),
+        ))?;
+        assert_eq!(
+            state.model,
+            Some((root, selected_model("served-model".into(), Some("gateway"))))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selected_model_bounds_apply_to_encoded_and_decoded_settings() -> Result<()> {
+        let (root, mut state) = selected_state()?;
+        let largest = format!(r#""{}""#, r"\u006d".repeat(MAX_MODEL_IDENTITY_BYTES));
+        state.apply(settings(1, "selected", "openai", Some(&largest)))?;
+        assert_eq!(
+            state.model.as_ref().unwrap().1.as_ref().unwrap().id,
+            "m".repeat(MAX_MODEL_IDENTITY_BYTES)
+        );
+        for invalid in [
+            format!(r#""{}""#, "x".repeat(MAX_MODEL_IDENTITY_BYTES + 1)),
+            format!(r#""{}""#, r"\u006d".repeat(MAX_MODEL_IDENTITY_BYTES + 1)),
+            r#""a\u0000b""#.into(),
+        ] {
+            state.apply(settings(1, "selected", "openai", Some(&largest)))?;
+            state.apply(settings(1, "selected", "openai", Some(&invalid)))?;
+            assert_eq!(state.model, Some((root.clone(), None)));
+        }
+        assert!(selected_model("x".repeat(MAX_MODEL_IDENTITY_BYTES + 1).into(), None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_settings_withdraw_only_for_the_active_connection() -> Result<()> {
+        const WAIT: Duration = Duration::from_secs(2);
+        const INVALID: &[u8] = br#"{"method":"thread/settings/updated","params":{"threadId":"selected","threadSettings":{"modelProvider":42}}}"#;
+        const VALID: &[u8] = br#"{"method":"thread/settings/updated","params":{"threadId":"selected","threadSettings":{"modelProvider":"openai","model":"still-active"}}}"#;
+        let root = model_root();
+        let (published, models) = channel();
+        observe(
+            |_| Ok(()),
+            |binding, model| {
+                published.send((binding, model.map(|model| model.id)))?;
+                Ok(())
+            },
+            |observer| -> Result<()> {
+                observer.connected(1);
+                observer.disconnected(1);
+                observer.connected(2);
+                observer.selected(2, &root.id, Some("openai"));
+                observer.model_bound(2, root.clone(), Some("picker"), Some("openai"));
+                assert_eq!(
+                    models.recv_timeout(WAIT)?,
+                    (root.clone(), Some("picker".into()))
+                );
+
+                observer.response(1, INVALID);
+                observer.response(2, VALID);
+                assert_eq!(
+                    models.recv_timeout(WAIT)?,
+                    (root.clone(), Some("still-active".into()))
+                );
+
+                observer.response(2, INVALID);
+                assert_eq!(models.recv_timeout(WAIT)?, (root, None));
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn queue_overflow_withdraws_published_selection_even_during_callbacks() -> Result<()> {
+        const WAIT: Duration = Duration::from_secs(2);
+        const LIMITS: &[u8] = br#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":11}}}}"#;
+        for block_quota in [false, true] {
+            let root = model_root();
+            let samples = Mutex::new(Vec::new());
+            let model_seen = AtomicBool::new(false);
+            let (selected, wait_selected) = channel();
+            let (entered, wait_entered) = channel();
+            let (release, wait_release) = channel();
+            let wait_release = Mutex::new(wait_release);
+            let block = || -> Result<()> {
+                entered.send(())?;
+                wait_release.lock().recv_timeout(WAIT)?;
+                Ok(())
+            };
+            let bound = root.clone();
+            observe(
+                |_| {
+                    if block_quota && model_seen.load(Ordering::Acquire) {
+                        block()?;
+                        anyhow::bail!("fixture quota publication failed");
+                    }
+                    Ok(())
+                },
+                |root, model| {
+                    let visible = model.is_some();
+                    samples.lock().push((root, model));
+                    if visible {
+                        model_seen.store(true, Ordering::Release);
+                        selected.send(())?;
+                        if !block_quota {
+                            block()?;
+                        }
+                    }
+                    Ok(())
+                },
+                move |observer| -> Result<()> {
+                    observer.connected(1);
+                    observer.selected(1, &bound.id, Some(PROVIDER));
+                    observer.model_bound(1, bound, Some("picker"), Some(PROVIDER));
+                    wait_selected.recv_timeout(WAIT)?;
+                    if block_quota {
+                        observer.response(1, LIMITS);
+                    }
+                    wait_entered.recv_timeout(WAIT)?;
+                    for _ in 0..=MAX_PENDING {
+                        observer.response(1, LIMITS);
+                    }
+                    release.send(())?;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(
+                samples.into_inner(),
+                [
+                    (
+                        root.clone(),
+                        selected_model("picker".into(), Some(PROVIDER))
+                    ),
+                    (root, None),
+                ],
+                "blocked quota publication: {block_quota}",
+            );
+        }
         Ok(())
     }
 
