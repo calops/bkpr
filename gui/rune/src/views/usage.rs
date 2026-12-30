@@ -5,12 +5,13 @@ use super::Insets;
 use crate::app::AppState;
 use crate::back::BackLayer;
 use crate::fonts::block_line;
+use crate::glass_plan::Layer;
 use crate::icons;
 use crate::model::Usage;
 use crate::motion::{self, Travel};
 use crate::theme::{self, Palette};
 use crate::ui::{
-    action_surface, body, divider, icon_pill, panel, pill, sans, scroll_view, section_title,
+    action_surface, begins, body, divider, icon_pill, panel, pill, sans, scroll_view, section_title,
 };
 use bkpr_mobile_core::usage::{
     Brand, UsageAccountRow, UsageLevel, UsageLimitState, UsageRequirementRow, UsageWindowRow,
@@ -504,6 +505,7 @@ pub fn details(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
         .key(format!("usage-overlay-{}", s.usage_card.opening))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .transition(motion::route_underneath())
+        .children(begins(Layer::Cover, p).map(|e| e.opacity(openness).opacity_motion(curve)))
         .child(backdrop)
         .child(card);
     let overlay = motion::follows(overlay, travel);

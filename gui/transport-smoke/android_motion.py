@@ -231,13 +231,14 @@ def held_back(lab, edge):
             lab.shell("cancel the swipe", f"{TOUCH} CANCEL {steps[-1]} {y}", timeout=60)
 
 
-def record(lab, name, command):
+def record(lab, name, command, *, captures=CAPTURES):
     """Run the shell `command` while Android pictures itself.
 
     Returns the pictures begun after it, and keeps each that differs from the one before."""
+    require(captures > BEFORE, "Recording needs room for at least one post-input capture")
     lab.shell("picture a change", f"""
 rm -rf {FOLDER}; mkdir {FOLDER}
-(i=0; while [ $i -lt {CAPTURES} ]; do
+(i=0; while [ $i -lt {captures} ]; do
   a=$(date +%s%N); screencap {FOLDER}/$i && echo $i $a >> {FOLDER}/times; i=$((i+1)); done) &
 until [ -e {FOLDER}/{BEFORE} ]; do sleep 0.05; done
 date +%s%N > {FOLDER}/at

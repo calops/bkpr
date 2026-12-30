@@ -29,6 +29,8 @@ Patches, applied in this order:
     SHA-256 3806e3ba570f82e0f71e15f57c12707031873addfce8e79329ab174d6a4598da
   rune-wrapping-line-1.patch
     SHA-256 7a5d7cf7d5e9a98c7df7298e214b7640b5f1b86a3f9370e3d01d48584e8adeb3
+  rune-android-system-blur-1.patch
+    SHA-256 9d6d5777c6d4536362b2ba492b8ca99e48c2cb753665af3a7ffd3fd5d9e1682d
 
 What changed, on Android:
 - Rune tracks marked text across edits and rejects replacements it can no longer place
@@ -47,6 +49,10 @@ What changed, on Android:
 - Rune stamps the start of a touch and of a mouse press with its Android event time.
 - Before Android 11, Rune also reports the on-screen keyboard's height to the application,
   apart from the system bars.
+- On Android 17 and later the application can have Android blur the page behind its glass. Rune
+  then draws the glass, and what lies over it, on a second transparent surface. Each frame
+  draws only the surfaces whose content changed, and the text magnifier follows the one that
+  shows the text.
 - The application can prepare itself, or end a duplicate activity, before Rune creates its
   view.
 

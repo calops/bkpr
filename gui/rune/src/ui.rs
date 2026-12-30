@@ -5,7 +5,9 @@
 //! cards. Accessibility keys and labels stay stable for the smoke drivers.
 
 use crate::app::AppState;
+use crate::appearance::GlassBlur;
 use crate::fonts::block_line;
+use crate::glass_plan::Layer;
 use crate::icons;
 use crate::motion;
 use crate::theme::{self, Palette};
@@ -192,6 +194,20 @@ fn material(
             .press_fill(face(p.pressed))
             .press_motion(theme::FEEDBACK, theme::FEEDBACK),
     )
+}
+
+/// Marks where `layer` begins, or `None` where Android doesn't draw the glass. As a child of that
+/// layer it paints before the others and shows nothing.
+pub fn begins(layer: Layer, p: &Palette) -> Option<El> {
+    (p.glass_on() && p.blur == GlassBlur::System).then(|| {
+        rune::el()
+            .key("layer-start")
+            .paint_order(-1)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .inert()
+            .a11y_hidden()
+            .backdrop_blur(layer.marker())
+    })
 }
 
 /// Neighbouring glass surfaces drawn so Rune blurs them together.
@@ -1284,6 +1300,7 @@ pub fn modal<S: 'static>(
         .pb(insets.bottom + theme::DIALOG_MARGIN)
         .pl(insets.left + theme::DIALOG_MARGIN)
         .modal(false, dismiss)
+        .children(begins(Layer::Dialog, p))
         .child(motion::carried(
             card,
             // The surface already fades it.

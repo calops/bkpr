@@ -1,0 +1,2307 @@
+--- a/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneActivity.kt
+@@ -150,7 +150,7 @@
+             launchUserPresence(requestId, reason, cancelLabel, allowDeviceCredential)
+         }
+         val splashView = createSplashView()
+-        if (splashView == null) {
++        if (splashView == null && runeView.foregroundView == null) {
+             setContentView(runeView)
+         } else {
+             setContentView(RuneSplash.wrapWithSplash(this, runeView, splashView))
+--- a/crates/rune/android/src/main/java/dev/rune/RuneForeground.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneForeground.kt
+@@ -0,0 +1,136 @@
++package dev.rune
++
++import android.annotation.TargetApi
++import android.graphics.PixelFormat
++import android.graphics.RectF
++import android.os.Trace
++import android.view.BlurRegion
++import android.view.Choreographer
++import android.view.RoundedRectBlurRegion
++import android.view.SurfaceControl
++import android.view.SurfaceHolder
++import android.view.SurfaceView
++import android.view.View
++
++/**
++ * The transparent surface right above a [RuneView], on Android 17 and later.
++ *
++ * Android blurs regions of [page] itself, and Rune draws the glass over them here. The view takes
++ * no input and has no semantics: [page] keeps both. Put [view] directly above [page], with the
++ * same bounds.
++ */
++@TargetApi(37)
++internal class RuneForeground(
++    private val page: RuneView,
++    private val onSurface: (SurfaceHolder?) -> Unit,
++    private val onFrame: (Long) -> Unit,
++) : SurfaceHolder.Callback, Choreographer.VsyncCallback {
++
++    val view = SurfaceView(page.context).apply {
++        setZOrderMediaOverlay(true)
++        holder.setFormat(PixelFormat.TRANSLUCENT)
++        isFocusable = false
++        isClickable = false
++        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
++        holder.addCallback(this@RuneForeground)
++    }
++
++    /** Whether [setRegions] is running, whose surface callbacks need no new frame. */
++    var settingRegions = false
++        private set
++
++    /** The bounds of the regions Android blurs. */
++    private val glass = ArrayList<RectF>()
++
++    /** The display frame being drawn for, or `null` outside its callback. */
++    private var vsyncId: Long? = null
++
++    override fun surfaceCreated(holder: SurfaceHolder) = onSurface(holder)
++
++    // The page has the same bounds, and its frames resize the foreground's buffers.
++    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
++
++    override fun surfaceDestroyed(holder: SurfaceHolder) = onSurface(null)
++
++    override fun onVsync(data: Choreographer.FrameData) {
++        vsyncId = data.preferredFrameTimeline.vsyncId
++        try {
++            onFrame(data.frameTimeNanos)
++        } finally {
++            vsyncId = null
++        }
++    }
++
++    /** Shows the view while the app divides its frames. Its surface costs nothing when hidden. */
++    fun setWanted(wanted: Boolean) {
++        view.visibility = if (wanted) View.VISIBLE else View.INVISIBLE
++    }
++
++    /** Keeps the surface out of captures along with the page. */
++    fun setSecure(secure: Boolean) {
++        view.setSecure(secure)
++        if (view.isAttachedToWindow && view.visibility == View.VISIBLE) {
++            // Android reads the flag when it creates the surface.
++            view.visibility = View.INVISIBLE
++            view.visibility = View.VISIBLE
++        }
++    }
++
++    /**
++     * Blurs these regions of the page. Each is ten floats, as raw bits: left, top, right, bottom,
++     * the radii from the top left clockwise, the opacity and the blur radius.
++     */
++    fun setRegions(packed: IntArray) {
++        val regions = ArrayList<BlurRegion>(packed.size / REGION_FLOATS)
++        glass.clear()
++        for (at in 0..packed.size - REGION_FLOATS step REGION_FLOATS) {
++            fun value(index: Int) = Float.fromBits(packed[at + index])
++            // Android takes a horizontal and a vertical radius for each corner.
++            val radii = FloatArray(8) { value(4 + it / 2) }
++            val bounds = RectF(value(0), value(1), value(2), value(3))
++            glass.add(bounds)
++            regions.add(RoundedRectBlurRegion(bounds, radii, value(8), value(9)))
++        }
++        val tracing = Trace.isEnabled()
++        settingRegions = true
++        if (tracing) {
++            Trace.setCounter(TRACE_COUNTER, regions.size.toLong())
++            Trace.beginSection(TRACE_SECTION)
++        }
++        try {
++            page.setBlurRegions(regions)
++        } finally {
++            if (tracing) Trace.endSection()
++            settingRegions = false
++        }
++    }
++
++    /** Whether what the user sees at this point of [page] is glass, which is drawn on [view]. */
++    fun covers(xPx: Float, yPx: Float) = glass.any { it.contains(xPx, yPx) }
++
++    /** Ties the next buffers of the surfaces being drawn to this display frame. */
++    fun pinFrame(page: Boolean, foreground: Boolean) {
++        val id = vsyncId ?: return
++        if (page) pin(this.page, id)
++        if (foreground) pin(view, id)
++    }
++
++    private fun pin(target: SurfaceView, id: Long) {
++        try {
++            SurfaceControl.Transaction().use { transaction ->
++                transaction.setFrameTimeline(id)
++                target.applyTransactionToFrame(transaction)
++            }
++        } catch (_: IllegalStateException) {
++            // The surface went away; there is no frame to tie.
++        }
++    }
++
++    fun release() = view.holder.removeCallback(this)
++
++    private companion object {
++        const val REGION_FLOATS = 10
++        const val TRACE_SECTION = "RuneView.setBlurRegions"
++        const val TRACE_COUNTER = "RuneView.blurRegions"
++    }
++}
+--- a/crates/rune/android/src/main/java/dev/rune/RuneSelectionOverlay.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneSelectionOverlay.kt
+@@ -28,6 +28,11 @@
+  */
+ internal class RuneSelectionOverlay(
+     private val hostView: View,
++    /**
++     * The view with the bounds of [hostView] whose surface shows the text at a point, given
++     * whether that text is in a dialog above the page.
++     */
++    private val viewShowing: (xPx: Float, yPx: Float, inDialog: Boolean) -> View,
+     private val onHandleGrab: (kind: Int, xPx: Float, yPx: Float) -> Unit,
+     private val onHandleMove: (xPx: Float, yPx: Float) -> Unit,
+     private val onHandleRelease: () -> Unit,
+@@ -45,6 +50,7 @@
+     private var toolbarLearnLabel: String? = null
+     private val toolbarRect = Rect()
+     private var magnifier: Any? = null
++    private var magnifiedView: View? = null
+ 
+     private val actionModeCallback = object : ActionMode.Callback2() {
+         override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+@@ -95,7 +101,7 @@
+         hasStart: Boolean, startX: Float, startTop: Float, startBottom: Float,
+         hasEnd: Boolean, endX: Float, endTop: Float, endBottom: Float,
+         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
+-        hasMagnifier: Boolean, magX: Float, magY: Float,
++        hasMagnifier: Boolean, magX: Float, magY: Float, magForeground: Boolean,
+         actions: Int,
+         spellSuggestions: Array<String>,
+         learnSpellingLabel: String?,
+@@ -108,7 +114,7 @@
+         startHandle.update(hasStart, startX, startTop, startBottom)
+         endHandle.update(hasEnd, endX, endTop, endBottom)
+         caretHandle.update(hasCaret, caretX, caretTop, caretBottom)
+-        updateMagnifier(hasMagnifier, magX, magY)
++        updateMagnifier(hasMagnifier, magX, magY, magForeground)
+         updateToolbar(actions, spellSuggestions, learnSpellingLabel, rectLeft, rectTop, rectRight, rectBottom)
+     }
+ 
+@@ -221,13 +227,13 @@
+         }
+     }
+ 
+-    private fun updateMagnifier(show: Boolean, xPx: Float, yPx: Float) {
++    private fun updateMagnifier(show: Boolean, xPx: Float, yPx: Float, inDialog: Boolean) {
+         if (Build.VERSION.SDK_INT < 28) return
+         if (!show) {
+             dismissMagnifier()
+             return
+         }
+-        val mag = ensureMagnifier() ?: return
++        val mag = ensureMagnifier(viewShowing(xPx, yPx, inDialog)) ?: return
+         try {
+             (mag as Magnifier).show(xPx, yPx)
+         } catch (_: Throwable) {
+@@ -235,20 +241,22 @@
+         }
+     }
+ 
+-    private fun ensureMagnifier(): Any? {
++    private fun ensureMagnifier(source: View): Any? {
+         if (Build.VERSION.SDK_INT < 28) return null
+-        magnifier?.let { return it }
++        if (magnifiedView === source) magnifier?.let { return it }
++        dismissMagnifier()
+         val created: Any? = try {
+             if (Build.VERSION.SDK_INT >= 29) {
+-                Magnifier.Builder(hostView).build()
++                Magnifier.Builder(source).build()
+             } else {
+                 @Suppress("DEPRECATION")
+-                Magnifier(hostView)
++                Magnifier(source)
+             }
+         } catch (_: Throwable) {
+             null
+         }
+         magnifier = created
++        magnifiedView = source
+         return created
+     }
+ 
+--- a/crates/rune/android/src/main/java/dev/rune/RuneSplash.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneSplash.kt
+@@ -110,14 +110,16 @@
+         return container
+     }
+ 
+-    fun wrapWithSplash(activity: Activity, runeView: RuneView, splashView: View): FrameLayout {
++    fun wrapWithSplash(activity: Activity, runeView: RuneView, splashView: View?): FrameLayout {
+         val container = FrameLayout(activity)
+         val fill = FrameLayout.LayoutParams(
+             ViewGroup.LayoutParams.MATCH_PARENT,
+             ViewGroup.LayoutParams.MATCH_PARENT,
+         )
+         container.addView(runeView, fill)
+-        if (!runeView.hasPresentedFirstFrame) {
++        // A surface shows only through the views placed before its own.
++        runeView.foregroundView?.let { container.addView(it, FrameLayout.LayoutParams(fill)) }
++        if (splashView != null && !runeView.hasPresentedFirstFrame) {
+             container.addView(splashView, FrameLayout.LayoutParams(fill))
+             runeView.onFirstFrameInternal = {
+                 dismissSplash(activity, container, splashView)
+--- a/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -116,6 +116,25 @@
+     private val autofillFieldBounds = Rect()
+     private val autofillManager: AutofillManager? =
+         context.getSystemService(AutofillManager::class.java)
++    private val foreground: RuneForeground? = if (Build.VERSION.SDK_INT >= 37) {
++        RuneForeground(
++            page = this,
++            onSurface = { holder -> if (!detached) nativeForegroundSurface(holder?.surface) },
++            onFrame = { frameTimeNanos -> doFrame(frameTimeNanos) },
++        )
++    } else {
++        null
++    }
++
++    /**
++     * The view to put directly above this one, with the same bounds, or `null` before Android 17.
++     *
++     * Rune draws there what lies over glass that Android blurs, once the app calls
++     * `rune::android::set_foreground_planner`. [RuneActivity] places it; a custom host whose app
++     * does so must place it too.
++     */
++    val foregroundView: View? get() = foreground?.view
++
+     private val wakeRunnable = Runnable { if (!detached) nativeWake() }
+     private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
+     private val showSoftInputRunnable = Runnable {
+@@ -411,6 +430,9 @@
+         )
+         selectionOverlay = RuneSelectionOverlay(
+             hostView = this,
++            viewShowing = { xPx, yPx, inDialog ->
++                foreground?.takeIf { inDialog || it.covers(xPx, yPx) }?.view ?: this
++            },
+             onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
+             onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
+             onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
+@@ -2018,6 +2040,8 @@
+ 
+     override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+         if (detached) return
++        // Setting blur regions calls this at once. The frame they belong to is already drawn.
++        if (foreground?.settingRegions == true) return
+         if (!surfaceAttached && holder.surface.isValid) {
+             surfaceCreated(holder)
+         } else {
+@@ -2048,7 +2072,11 @@
+         if (detached) return
+         if (!frameScheduled) {
+             frameScheduled = true
+-            Choreographer.getInstance().postFrameCallback(this)
++            if (Build.VERSION.SDK_INT >= 37 && foreground != null) {
++                Choreographer.getInstance().postVsyncCallback(foreground)
++            } else {
++                Choreographer.getInstance().postFrameCallback(this)
++            }
+         }
+     }
+ 
+@@ -2056,7 +2084,11 @@
+     fun cancelFrame() {
+         if (frameScheduled) {
+             frameScheduled = false
+-            Choreographer.getInstance().removeFrameCallback(this)
++            if (Build.VERSION.SDK_INT >= 37 && foreground != null) {
++                Choreographer.getInstance().removeVsyncCallback(foreground)
++            } else {
++                Choreographer.getInstance().removeFrameCallback(this)
++            }
+         }
+         mainHandler.removeCallbacks(wakeRunnable)
+         mainHandler.removeCallbacks(timerWakeRunnable)
+@@ -2185,6 +2217,21 @@
+         excludeFromCaptureRequested = true
+     }
+ 
++    /** Called by Rust (UI thread) when the app starts or stops dividing its frames. */
++    fun setForegroundWanted(wanted: Boolean) {
++        foreground?.setWanted(wanted)
++    }
++
++    /** Called by Rust (UI thread) after a frame that changed what Android blurs. */
++    fun setBlurRegions(packed: IntArray) {
++        if (!detached) foreground?.setRegions(packed)
++    }
++
++    /** Called by Rust (UI thread) while drawing what must appear together, with what it draws. */
++    fun pinFrame(page: Boolean, foreground: Boolean) {
++        this.foreground?.pinFrame(page, foreground)
++    }
++
+     private fun hostActivity(): Activity? =
+         findActivity(context) ?: rootView?.context?.let { findActivity(it) }
+ 
+@@ -2205,6 +2252,7 @@
+         applyWindowSecureFlag(exclude)
+         if (surfaceSecure != exclude) {
+             setSecure(exclude)
++            foreground?.setSecure(exclude)
+             surfaceSecure = exclude
+             if (surfaceAttached && isAttachedToWindow && visibility == VISIBLE) {
+                 val hadFocus = hasFocus()
+@@ -2988,7 +3036,7 @@
+         hasStart: Boolean, startX: Float, startTop: Float, startBottom: Float,
+         hasEnd: Boolean, endX: Float, endTop: Float, endBottom: Float,
+         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
+-        hasMagnifier: Boolean, magX: Float, magY: Float,
++        hasMagnifier: Boolean, magX: Float, magY: Float, magForeground: Boolean,
+         toolbarActions: Int,
+         spellSuggestions: Array<String>,
+         learnSpellingLabel: String?,
+@@ -2998,7 +3046,7 @@
+             hasStart, startX, startTop, startBottom,
+             hasEnd, endX, endTop, endBottom,
+             hasCaret, caretX, caretTop, caretBottom,
+-            hasMagnifier, magX, magY,
++            hasMagnifier, magX, magY, magForeground,
+             toolbarActions,
+             spellSuggestions,
+             learnSpellingLabel,
+@@ -3027,6 +3075,7 @@
+         currentColorScheme = COLOR_SCHEME_SYSTEM
+         colorSchemeApplied = false
+         holder.removeCallback(this)
++        foreground?.release()
+         setOnApplyWindowInsetsListener(null)
+         clearPreparedImeAnimation()
+         activeImeAnimations.clear()
+@@ -3103,6 +3152,7 @@
+     private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
+     private external fun nativeSurfaceDestroyed()
+     private external fun nativeFrame(lagNanos: Long)
++    private external fun nativeForegroundSurface(surface: Surface?)
+     private external fun nativeInsets(
+         top: Int,
+         right: Int,
+--- a/crates/rune/src/platform/android/bridge.rs
++++ b/crates/rune/src/platform/android/bridge.rs
+@@ -279,6 +279,14 @@
+     }
+ }
+ 
++pub(super) unsafe fn call_void_2_bools(env: *mut JNIEnv, obj: jobject, method: jmethodID, a: bool, b: bool) {
++    let args = [jvalue { z: jni_bool(a) }, jvalue { z: jni_bool(b) }];
++    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(ZZ)V` method.
++    unsafe {
++        call_void_a(env, obj, method, args.as_ptr());
++    }
++}
++
+ pub(super) unsafe fn call_void_string(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: &str) {
+     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(Ljava/lang/String;)V` method.
+     unsafe {
+@@ -312,6 +320,16 @@
+     }
+ }
+ 
++pub(super) unsafe fn call_void_ints(env: *mut JNIEnv, obj: jobject, method: jmethodID, values: &[jint]) {
++    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `([I)V` method, and the
++    // array made here is deleted after the call.
++    unsafe {
++        let Some(array) = to_jint_array(env, values) else { return };
++        call_void_a(env, obj, method, &jvalue { l: array });
++        jni_delete_local_ref(env, array);
++    }
++}
++
+ unsafe fn jni_delete_local_ref(env: *mut JNIEnv, obj: jobject) {
+     if obj.is_null() || env.is_null() {
+         return;
+--- a/crates/rune/src/platform/android/config_change_tests.rs
++++ b/crates/rune/src/platform/android/config_change_tests.rs
+@@ -54,6 +54,7 @@
+             Effect::SetSafeArea(insets) => stack.set_safe_area(*insets),
+             Effect::SetKeyboardInset(points) => stack.set_keyboard_inset(*points),
+             Effect::SetDark(dark) => stack.set_dark(*dark),
++            Effect::SetReducedTransparency(reduced) => stack.set_reduced_transparency(*reduced),
+             Effect::SetTextScale(scale) => stack.set_text_scale(*scale),
+             Effect::SetLanguages(langs) => stack.set_languages(langs.clone()),
+             Effect::SetHourCycle(cycle) => stack.set_hour_cycle(*cycle),
+@@ -789,4 +790,62 @@
+             && presence_src.contains("fun restorePendingCredentialId(requestId: Long?)"),
+         "RuneUserPresence must support config-change detach and pending credential ID transfer",
+     );
+-}
+\ No newline at end of file
++}
++/// A lost foreground is no system setting: the new view gets its blur back unless Android itself
++/// has blur turned off, and the app's view is built again each time.
++#[test]
++fn a_new_view_restores_blur_without_overriding_the_system() {
++    #[derive(Default)]
++    struct Seen {
++        builds: Cell<u32>,
++        reduced: Cell<bool>,
++    }
++    for reduced in [false, true] {
++        let seen = Rc::new(Seen::default());
++        let state = Rc::clone(&seen);
++        let app = App::new(AppSpec::new(
++            "Main",
++            (360.0, 800.0),
++            Rc::<Seen>::default,
++            |seen: &Rc<Seen>, cx: &mut Cx<Rc<Seen>>| -> El {
++                seen.builds.set(seen.builds.get() + 1);
++                seen.reduced.set(cx.system_reduced_transparency());
++                el().w_full().h_full()
++            },
++        ))
++        .init(move || state);
++        let mut machine = State::default();
++        let mut stack = PageStack::new(Arc::new(|| {}));
++        assert!(stack.set_blur_regions(true));
++        stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
++        let show = |machine: &mut State, stack: &mut PageStack| {
++            drive(machine, stack, Event::ReducedTransparencyChanged(reduced));
++            drive(machine, stack, Event::Started);
++            drive(machine, stack, Event::Resumed);
++            drive(machine, stack, Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true });
++            drive(machine, stack, Event::Frame);
++            stack.step_top_frame(0.0);
++            drive(machine, stack, frame_done(false, None));
++        };
++        show(&mut machine, &mut stack);
++        assert_eq!(seen.reduced.get(), reduced);
++
++        let built = seen.builds.get();
++        assert!(!stack.set_blur_regions(true));
++        stack.step_top_frame(1.0 / 60.0);
++        assert_eq!(seen.builds.get(), built, "nothing changed");
++        assert!(stack.set_blur_regions(false));
++        stack.step_top_frame(1.0 / 60.0);
++        assert!(seen.builds.get() > built, "the app never heard of the loss");
++        assert_eq!(seen.reduced.get(), reduced, "a loss is not Android's setting");
++
++        for event in [Event::Paused, Event::SurfaceDestroyed, Event::Stopped, Event::DetachForConfigChange, Event::ReattachActivity] {
++            drive(&mut machine, &mut stack, event);
++        }
++        let built = seen.builds.get();
++        assert!(stack.set_blur_regions(true));
++        show(&mut machine, &mut stack);
++        assert!(seen.builds.get() > built, "the app never heard of the new view");
++        assert_eq!(seen.reduced.get(), reduced);
++    }
++}
+--- a/crates/rune/src/platform/android/host/emit.rs
++++ b/crates/rune/src/platform/android/host/emit.rs
+@@ -185,6 +185,8 @@
+     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
+     let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
+     let mut pending_color_scheme: Option<(LocalRef, jmethodID, i32)> = None;
++    let mut pending_foreground: Option<(LocalRef, jmethodID, bool)> = None;
++    let mut pending_blur_regions: Option<(LocalRef, jmethodID, Vec<i32>)> = None;
+     let mut pending_first_frame: Option<(LocalRef, jmethodID)> = None;
+     let mut pending_render_error: Option<(LocalRef, jmethodID, String)> = None;
+     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
+@@ -648,6 +650,13 @@
+             pending_pointer_icon = host.take_pointer_icon_sync(env);
+             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+             pending_color_scheme = host.take_color_scheme_sync(env);
++            if host.sync_blur_support() {
++                for next in machine::step(&mut host.state, Event::Wake) {
++                    apply_schedule(env, host, next);
++                }
++            }
++            pending_foreground = host.take_foreground_wanted_sync(env);
++            pending_blur_regions = host.take_blur_regions_sync(env);
+             if pending_render_error.is_none() {
+                 pending_render_error = host.take_render_error_notify(env);
+             }
+@@ -675,6 +684,8 @@
+         }
+         super::apply_bool_sync(env, pending_back_intercept);
+         super::apply_int_sync(env, pending_color_scheme);
++        super::apply_bool_sync(env, pending_foreground);
++        super::foreground::apply_blur_regions(env, pending_blur_regions);
+     }
+ 
+     #[cfg(feature = "accessibility")]
+--- a/crates/rune/src/platform/android/host/foreground.rs
++++ b/crates/rune/src/platform/android/host/foreground.rs
+@@ -0,0 +1,84 @@
++//! The view above the page: its window, and what it and the page are told after a frame.
++
++#![allow(unsafe_code)]
++
++use std::sync::Arc;
++
++use rune_core::android_ffi::{JNIEnv, jmethodID};
++
++use super::super::bridge;
++use super::super::surface::foreground::{self, ForegroundWindow};
++use super::Host;
++
++impl Host {
++    /// Has the app built again when its foreground was lost, or when a new view brought it back.
++    /// Returns whether it was. Android's own setting stays what Android last said.
++    pub(super) fn sync_blur_support(&mut self) -> bool {
++        self.stack.set_blur_regions(foreground::supports_blur_regions())
++    }
++
++    /// Returns a pending `RuneView.setForegroundWanted(boolean)` call when the app started or
++    /// stopped dividing its frames. Call it after releasing the `HOST` borrow: it can create or
++    /// destroy the foreground's surface on the spot.
++    pub(super) fn take_foreground_wanted_sync(
++        &mut self,
++        env: *mut JNIEnv,
++    ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
++        let want = foreground::planner().is_some();
++        if want == self.foreground_wanted {
++            return None;
++        }
++        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
++        let view = guard.as_ref()?;
++        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
++        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
++        self.foreground_wanted = want;
++        Some((obj, view.set_foreground_wanted, want))
++    }
++
++    /// Returns a pending `RuneView.setBlurRegions(int[])` call when the last frame changed what
++    /// Android blurs. Call it after releasing the `HOST` borrow, because `SurfaceView` runs its
++    /// surface callbacks on the spot, but in the same turn, so it goes out with that frame.
++    pub(super) fn take_blur_regions_sync(
++        &mut self,
++        env: *mut JNIEnv,
++    ) -> Option<(bridge::LocalRef, jmethodID, Vec<i32>)> {
++        let foreground = &mut self.surface.as_mut()?.foreground;
++        if !foreground.regions_changed() {
++            return None;
++        }
++        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
++        let view = guard.as_ref()?;
++        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
++        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
++        let regions = foreground.take_regions()?;
++        Some((obj, view.set_blur_regions, regions))
++    }
++
++    /// Takes the window of the view above the page, or gives it up.
++    pub(super) fn set_foreground_window(&mut self, window: Option<Arc<ForegroundWindow>>) {
++        self.foreground_window = window.clone();
++        if let Some(surface) = &mut self.surface {
++            surface.set_foreground_window(window, &self.bridge);
++        }
++    }
++
++    pub(super) fn release_foreground(&mut self) {
++        self.foreground_window = None;
++        if let Some(surface) = &mut self.surface {
++            surface.release_foreground();
++        }
++    }
++}
++
++/// Invokes `RuneView.setBlurRegions(int[])` outside the `HOST` borrow when present.
++pub(super) unsafe fn apply_blur_regions(
++    env: *mut JNIEnv,
++    sync: Option<(bridge::LocalRef, jmethodID, Vec<i32>)>,
++) {
++    if let Some((obj, method, regions)) = sync {
++        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, `method`
++        // matches `([I)V`, and `HOST` is not borrowed.
++        unsafe { bridge::call_void_ints(env, obj.obj(), method, &regions) };
++    }
++}
+--- a/crates/rune/src/platform/android/host/jni.rs
++++ b/crates/rune/src/platform/android/host/jni.rs
+@@ -21,6 +21,7 @@
+ use crate::platform::android::machine::Event;
+ use crate::platform::android::picker::PickAnswer;
+ use crate::platform::android::selection::{self, Presentation};
++use crate::platform::android::surface::foreground::ForegroundWindow;
+ use crate::platform::android::{
+     a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, spell_jni,
+ };
+@@ -57,6 +58,7 @@
+             jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)Z", native_surface_created as *const () as *mut c_void),
+             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
+             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
++            jni_method(c"nativeForegroundSurface", c"(Landroid/view/Surface;)V", native_foreground_surface as *const () as *mut c_void),
+             jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
+             jni_method(c"nativeInsets", c"(IIIIIF)V", native_insets as *const () as *mut c_void),
+             jni_method(c"nativeDisplayFeatures", c"([IF)V", native_display_features as *const () as *mut c_void),
+@@ -230,6 +232,7 @@
+         crate::open_url::incoming::prepare();
+         HOST.with(|slot| {
+             let mut host = Host::new(bridge);
++            host.sync_blur_support();
+             host.state.languages = Some(langs.clone());
+             host.stack.set_languages(langs);
+             host.state.reduced_motion = reduced_motion;
+@@ -334,6 +337,30 @@
+     jni_guard((), || { let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut()); })
+ }
+ 
++/// The surface of the view above the page appeared, or, when null, is about to go.
++unsafe extern "system" fn native_foreground_surface(env: *mut JNIEnv, this: jobject, surface: jobject) {
++    jni_guard((), || {
++        let window = if surface.is_null() {
++            None
++        } else {
++            // SAFETY: `env` and `surface` are valid JNI handles for `android.view.Surface`.
++            unsafe { ForegroundWindow::from_surface(env, surface) }.map(Arc::new)
++        };
++        let current = HOST.with(|slot| {
++            let mut borrow = slot.borrow_mut();
++            let Some(host) = borrow.as_mut() else { return false };
++            if host.state.is_inactive() || !host.matches_view(env, this) {
++                return false;
++            }
++            host.set_foreground_window(window);
++            true
++        });
++        if current {
++            let _ = dispatch(env, this, Event::Wake, ptr::null_mut());
++        }
++    })
++}
++
+ unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
+     jni_guard((), || {
+         let target = crate::platform::android::surface::frame_target_from_lag_nanos(
+@@ -617,6 +644,7 @@
+                 return false;
+             };
+             host.reset_view_state_for_reattach();
++            host.sync_blur_support();
+             {
+                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
+                 stale_bridge = guard.replace(bound);
+--- a/crates/rune/src/platform/android/host/mod.rs
++++ b/crates/rune/src/platform/android/host/mod.rs
+@@ -28,12 +28,14 @@
+ use super::machine::{State, Surface};
+ use super::stack::PageStack;
+ use super::surface::AndroidSurface;
++use super::surface::foreground::{ForegroundWindow, set_supported};
+ 
+ use self::emit::post_wake_from_any_thread;
+ 
+ mod back;
+ mod emit;
+ mod first_frame;
++mod foreground;
+ mod ime;
+ mod insets;
+ mod inspect;
+@@ -87,6 +89,9 @@
+     pub(super) target_refresh_hz: jmethodID,
+     pub(super) on_first_frame_presented: jmethodID,
+     pub(super) on_render_error_reported: jmethodID,
++    pub(super) set_foreground_wanted: jmethodID,
++    pub(super) set_blur_regions: jmethodID,
++    pub(super) pin_frame: jmethodID,
+ }
+ 
+ // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
+@@ -157,6 +162,9 @@
+             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
+             let on_first_frame_presented = first_frame::lookup_method(env, cls);
+             let on_render_error_reported = render_error::lookup_method(env, cls);
++            let set_foreground_wanted = get_method(c"setForegroundWanted", c"(Z)V");
++            let set_blur_regions = get_method(c"setBlurRegions", c"([I)V");
++            let pin_frame = get_method(c"pinFrame", c"(ZZ)V");
+             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
+             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
+             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
+@@ -172,6 +180,12 @@
+                 return None;
+             }
+             let api_level = super::haptics::read_sdk_int(env);
++            set_supported(
++                api_level >= 37
++                    && !set_foreground_wanted.is_null()
++                    && !set_blur_regions.is_null()
++                    && !pin_frame.is_null(),
++            );
+             Some(Self {
+                 obj: global,
+                 schedule_frame,
+@@ -196,6 +210,9 @@
+                 target_refresh_hz,
+                 on_first_frame_presented,
+                 on_render_error_reported,
++                set_foreground_wanted,
++                set_blur_regions,
++                pin_frame,
+             })
+         }
+     }
+@@ -216,6 +233,10 @@
+     pointer_icon: i32,
+     back_gesture_intercept: bool,
+     color_scheme: Option<i32>,
++    /// What the view above the page was last told; it starts out shown.
++    foreground_wanted: bool,
++    /// Kept here because it can arrive before the page's own surface.
++    pub(super) foreground_window: Option<Arc<ForegroundWindow>>,
+     pub(super) first_frame: first_frame::FirstFrameLatch,
+     pub(super) native_window: *mut rune_core::android_ffi::ANativeWindow,
+     bridge: Arc<Mutex<Option<ViewBridge>>>,
+@@ -258,6 +279,8 @@
+             pointer_icon: super::touch::POINTER_ICON_ARROW,
+             back_gesture_intercept: false,
+             color_scheme: None,
++            foreground_wanted: true,
++            foreground_window: None,
+             first_frame: first_frame::FirstFrameLatch::new(),
+             native_window: ptr::null_mut(),
+             bridge,
+@@ -434,6 +457,8 @@
+         self.pointer_icon = super::touch::POINTER_ICON_ARROW;
+         self.back_gesture_intercept = false;
+         self.color_scheme = None;
++        self.foreground_wanted = true;
++        self.release_foreground();
+         self.first_frame.reset();
+         self.stack.render_fallback.reset_view_notification();
+     }
+@@ -502,6 +527,7 @@
+         }
+         let _ = self.stack.take_haptics();
+         self.stack.shutdown();
++        self.release_foreground();
+         self.surface = None;
+         self.release_native_window();
+         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+--- a/crates/rune/src/platform/android/host/render_error.rs
++++ b/crates/rune/src/platform/android/host/render_error.rs
+@@ -296,6 +296,8 @@
+                         )
+                     }
+                     .map(|(surface, size, applied_scale)| {
++                        let mut surface = surface;
++                        surface.set_foreground_window(self.foreground_window.clone(), &self.bridge);
+                         self.surface = Some(surface);
+                         (size, applied_scale)
+                     });
+--- a/crates/rune/src/platform/android/host/selection.rs
++++ b/crates/rune/src/platform/android/host/selection.rs
+@@ -15,6 +15,8 @@
+ use super::{HOST, Host, ViewBridge};
+ 
+ pub(super) fn step_selection(host: &mut Host, event: selection::Event) -> (Option<Presentation>, bool) {
++    host.selection.on_foreground =
++        host.surface.as_ref().is_some_and(|surface| surface.foreground.holds_dialog());
+     let mut latest: Option<Presentation> = None;
+     let mut needs_frame = false;
+     let mut pending_events = vec![event];
+--- a/crates/rune/src/platform/android/page/entry/lifecycle.rs
++++ b/crates/rune/src/platform/android/page/entry/lifecycle.rs
+@@ -120,6 +120,7 @@
+         core.transparent = self.transparent;
+         core.host.set_color_scheme(self.color_scheme);
+         self.env_touch_controls = env.touch_controls;
++        self.env_blur_regions = env.blur_regions;
+         core.set_touch_controls(env.touch_controls);
+         core.set_os_drag(false);
+         core.set_pointer_lock_supported(false);
+@@ -182,6 +183,10 @@
+                 self.env_touch_controls = env.touch_controls;
+                 core.set_touch_controls(env.touch_controls);
+             }
++            if self.env_blur_regions != env.blur_regions {
++                self.env_blur_regions = env.blur_regions;
++                core.invalidate();
++            }
+             core.set_touch_long_press(env.touch_long_press.unwrap_or(0.0));
+             core.set_system_accent(env.accent);
+             core.set_system_reduced_transparency(env.reduced_transparency);
+--- a/crates/rune/src/platform/android/page/entry.rs
++++ b/crates/rune/src/platform/android/page/entry.rs
+@@ -40,6 +40,8 @@
+     pub(crate) touch_long_press: Option<f64>,
+     pub(crate) accent: crate::SystemAccent,
+     pub(crate) reduced_transparency: bool,
++    /// Whether Android can blur regions of the page, which an app reads outside its `Cx`.
++    pub(crate) blur_regions: bool,
+     pub(crate) reduced_motion: bool,
+     pub(crate) increased_contrast: bool,
+     pub(crate) text_scale: f32,
+@@ -62,6 +64,7 @@
+             touch_long_press: None,
+             accent: crate::SystemAccent::DEFAULT,
+             reduced_transparency: false,
++            blur_regions: false,
+             reduced_motion: false,
+             increased_contrast: false,
+             text_scale: crate::platform::text_scale::DEFAULT,
+@@ -137,6 +140,7 @@
+             #[cfg(target_os = "android")]
+             renderer_gpu_generation: 0,
+             env_touch_controls: true,
++            env_blur_regions: false,
+             focused: false,
+             _incoming: incoming,
+             ready_notified: false,
+@@ -224,6 +228,7 @@
+     #[cfg(target_os = "android")]
+     pub(super) renderer_gpu_generation: u64,
+     env_touch_controls: bool,
++    env_blur_regions: bool,
+     focused: bool,
+     _incoming: crate::open_url::incoming::Listeners,
+     ready_notified: bool,
+--- a/crates/rune/src/platform/android/selection_jni.rs
++++ b/crates/rune/src/platform/android/selection_jni.rs
+@@ -17,7 +17,7 @@
+ 
+ /// JNI method signature for `RuneView.updateSelectionUi`.
+ pub(super) const UPDATE_SELECTION_UI_SIG: &CStr =
+-    c"(ZFFFZFFFZFFFZFFI[Ljava/lang/String;Ljava/lang/String;FFFF)V";
++    c"(ZFFFZFFFZFFFZFFZI[Ljava/lang/String;Ljava/lang/String;FFFF)V";
+ 
+ /// Returns the native JNI methods on `dev.rune.RuneView` for touch text-selection handles and
+ /// floating toolbar actions.
+@@ -145,6 +145,7 @@
+         jvalue { z: jbool(has_mag != JNI_FALSE) },
+         jvalue { f: mx },
+         jvalue { f: my },
++        jvalue { z: jbool(p.magnifies_foreground) },
+         jvalue { i: p.toolbar_actions.bits() },
+         jvalue { l: suggestions_arr.obj() },
+         jvalue { l: learn_jstr.as_ref().map_or(ptr::null_mut(), LocalRef::obj) },
+--- a/crates/rune/src/platform/android/selection.rs
++++ b/crates/rune/src/platform/android/selection.rs
+@@ -214,6 +214,8 @@
+     pub end: Option<HandlePose>,
+     pub caret: Option<HandlePose>,
+     pub magnifier: Option<(f32, f32)>,
++    /// Whether the magnified text is in a dialog on the foreground surface.
++    pub magnifies_foreground: bool,
+     pub toolbar_actions: ToolbarActions,
+     /// Spellcheck replacement suggestions displayed at the start of the floating `ActionMode`.
+     pub toolbar_suggestions: Vec<Box<str>>,
+@@ -288,6 +290,8 @@
+     dismissed_caret_rev: Option<u64>,
+     pub(crate) suspended: bool,
+     restore_toolbar: bool,
++    /// Whether the selected text is in a dialog on the foreground surface, as the host last saw.
++    pub(crate) on_foreground: bool,
+     last_applied: Presentation,
+ }
+ 
+@@ -301,6 +305,7 @@
+             dismissed_caret_rev: Some(0),
+             suspended: false,
+             restore_toolbar: false,
++            on_foreground: false,
+             last_applied: Presentation::default(),
+         }
+     }
+@@ -339,6 +344,7 @@
+                     end: None,
+                     caret: *caret,
+                     magnifier: None,
++                    magnifies_foreground: false,
+                     toolbar_actions: if visible_menu { toolbar.actions } else { ToolbarActions::NONE },
+                     toolbar_suggestions: if visible_menu { toolbar.suggestions.clone() } else { Vec::new() },
+                     toolbar_learn_label: if visible_menu { toolbar.learn_label.clone() } else { None },
+@@ -358,6 +364,7 @@
+                     end: *end,
+                     caret: None,
+                     magnifier: None,
++                    magnifies_foreground: false,
+                     toolbar_actions: if visible_menu { toolbar.actions } else { ToolbarActions::NONE },
+                     toolbar_suggestions: if visible_menu { toolbar.suggestions.clone() } else { Vec::new() },
+                     toolbar_learn_label: if visible_menu { toolbar.learn_label.clone() } else { None },
+@@ -369,6 +376,7 @@
+                 end: *end,
+                 caret: *caret,
+                 magnifier: *magnifier,
++                magnifies_foreground: self.on_foreground && magnifier.is_some(),
+                 toolbar_actions: ToolbarActions::NONE,
+                 toolbar_suggestions: Vec::new(),
+                 toolbar_learn_label: None,
+--- a/crates/rune/src/platform/android/selection_tests.rs
++++ b/crates/rune/src/platform/android/selection_tests.rs
+@@ -114,6 +114,26 @@
+ }
+ 
+ #[test]
++fn only_a_drag_over_a_dialog_magnifies_the_foreground() {
++    let mut st = State::default();
++    let snap = range_snap(anchor(20.0, 50.0, 70.0, true), anchor(90.0, 50.0, 70.0, true), [20.0, 50.0, 90.0, 70.0]);
++    let sync = |st: &mut State, now| {
++        step(st, Event::Sync { now, snapshot: Some(snap), menu: None }).into_iter().collect::<Vec<_>>()
++    };
++    st.on_foreground = true;
++    sync(&mut st, 1.0);
++    assert!(!st.presentation().magnifies_foreground, "nothing is magnified yet");
++    let _ = step(&mut st, Event::HandleGrab { handle: HandleKind::End, x: 90.0, y: 60.0 });
++    assert!(st.presentation().magnifies_foreground);
++    assert!(sync(&mut st, 1.1).is_empty(), "an unchanged drag calls Android no more");
++
++    // The dialog moves to the page under a finger that rests.
++    st.on_foreground = false;
++    let moved = sync(&mut st, 1.2);
++    assert!(matches!(moved.as_slice(), [Effect::Apply(p)] if p.magnifier.is_some() && !p.magnifies_foreground));
++}
++
++#[test]
+ fn clipped_handles_hide_and_reappear_when_scrolled_back() {
+     let mut st = State::default();
+     let actions = ToolbarActions(ToolbarActions::COPY);
+--- a/crates/rune/src/platform/android/stack.rs
++++ b/crates/rune/src/platform/android/stack.rs
+@@ -176,6 +176,16 @@
+         self.sync_top_env();
+     }
+ 
++    /// Rebuilds the view when `supported` changed, and returns whether it did.
++    pub(crate) fn set_blur_regions(&mut self, supported: bool) -> bool {
++        let changed = self.env.blur_regions != supported;
++        if changed {
++            self.env.blur_regions = supported;
++            self.sync_top_env();
++        }
++        changed
++    }
++
+     pub(crate) fn set_reduced_motion(&mut self, reduced: bool) {
+         self.env.reduced_motion = reduced;
+         self.sync_top_env();
+--- a/crates/rune/src/platform/android/surface/draw/divided.rs
++++ b/crates/rune/src/platform/android/surface/draw/divided.rs
+@@ -0,0 +1,69 @@
++//! Draws a frame that is divided between the page and the foreground above it.
++
++use super::super::retained::Shown;
++use super::{DividedPlan, PageDraw, PreparedPageFrame, Renderer, host_step};
++
++impl PageDraw<'_> {
++    /// Draws the surfaces whose buffers were taken, and tells Android what to blur.
++    pub(super) fn draw_divided(&mut self, prepared: &mut PreparedPageFrame, divided: DividedPlan) {
++        let DividedPlan { split, look, settled } = divided;
++        let rt = self.page.core_mut();
++        host_step::prepare_ui_records(self.renderer, &self.surface.gpu, rt, prepared.size, split.records.as_deref());
++        let end = split.records.as_ref().map_or(rt.instances.len(), Vec::len) as u32;
++        let at = split.split as u32;
++        if prepared.page.is_some() || prepared.foreground.is_some() {
++            self.renderer.encode_layers(&mut prepared.encoder);
++        }
++        if let Some((_, view)) = &prepared.page {
++            let [r, g, b, a] = look.clear.map(f64::from);
++            self.renderer.draw_target_range_with(
++                &mut prepared.encoder,
++                self.surface.alpha.as_ref().map_or(view, |alpha| &alpha.view),
++                prepared.format,
++                rune_gpu::LoadOp::Clear(rune_gpu::Color { r, g, b, a }),
++                0..at,
++                &mut |_, _| {},
++            );
++        }
++        // A later frame has nothing to compare its damage with.
++        self.damage.reset();
++        draw_foreground(self.renderer, prepared, at..end);
++        let foreground = &mut self.surface.foreground;
++        foreground.set_shown(Shown::new(
++            self.renderer.core.prepare_seq(),
++            split.records,
++            split.split,
++            look,
++            settled,
++        ));
++        foreground.set_dialog(split.dialog);
++        foreground.set_regions(split.regions);
++        foreground.pin_frame(prepared.draws());
++    }
++
++    /// Empties the foreground, if it holds anything, after a frame that is all on the page.
++    pub(super) fn empty_foreground(&mut self, prepared: &mut PreparedPageFrame) {
++        draw_foreground(self.renderer, prepared, 0..0);
++        let foreground = &mut self.surface.foreground;
++        foreground.set_emptied();
++        foreground.set_regions(Vec::new());
++        foreground.pin_frame(prepared.draws());
++    }
++}
++
++/// Draws `range` of the prepared records over nothing, if the frame has a foreground buffer.
++fn draw_foreground(renderer: &Renderer, prepared: &mut PreparedPageFrame, range: std::ops::Range<u32>) {
++    let Some(buffer) = &prepared.foreground else { return };
++    let view = buffer.texture.create_view(&rune_gpu::TextureViewDescriptor {
++        format: (prepared.format != buffer.texture.format()).then_some(prepared.format),
++        ..Default::default()
++    });
++    renderer.draw_target_range_with(
++        &mut prepared.encoder,
++        &view,
++        prepared.format,
++        rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
++        range,
++        &mut |_, _| {},
++    );
++}
+--- a/crates/rune/src/platform/android/surface/draw.rs
++++ b/crates/rune/src/platform/android/surface/draw.rs
+@@ -23,6 +23,8 @@
+ use crate::time::Instant;
+ use crate::window::{Missed, Presented, PresentedSurface};
+ 
++use super::foreground::{self, DividedPlan, FramePlan};
++use super::retained::Layers;
+ use super::telemetry::{
+     AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord, begin_observed_draw,
+     can_record_android_presented, can_time_android_gpu, capture_worker_origin, clear_touch_latency,
+@@ -37,10 +39,20 @@
+     can_offload_surface_present, can_skip_unchanged_before_acquire,
+ };
+ 
++mod divided;
++
++/// The buffers of one frame: of the page and of the foreground above it, if it draws them.
++struct FrameBuffers {
++    divided: Option<DividedPlan>,
++    page: Option<rune_gpu::SurfaceTexture>,
++    foreground: Option<rune_gpu::SurfaceTexture>,
++}
++
+ struct PreparedPageFrame {
+-    frame: rune_gpu::SurfaceTexture,
+-    target: rune_gpu::TextureView,
++    page: Option<(rune_gpu::SurfaceTexture, rune_gpu::TextureView)>,
+     encoder: rune_render_core::draw::TrackedEncoder,
++    divided: Option<DividedPlan>,
++    foreground: Option<rune_gpu::SurfaceTexture>,
+     size: (u32, u32),
+     format: rune_gpu::TextureFormat,
+     capture: Option<crate::frame::capture::GpuCaptureBatch>,
+@@ -51,6 +63,12 @@
+     pre_surface_revs: Vec<u64>,
+ }
+ 
++impl PreparedPageFrame {
++    fn draws(&self) -> Layers {
++        Layers { page: self.page.is_some(), foreground: self.foreground.is_some() }
++    }
++}
++
+ impl AndroidSurface {
+     /// Draws one stacked Android page onto this shared swapchain, scoping all CPU frame stages
+     /// and delivering `FrameReports`, `GpuMeta`, `CompletedGpuTime`, `FrameFastPaths`, and
+@@ -95,6 +113,7 @@
+                 frame_scope,
+                 target,
+                 t0: None,
++                unplanned: false,
+                 acquire_dur: Duration::ZERO,
+                 armed_present_id: None,
+                 encoded: None,
+@@ -110,7 +129,9 @@
+         summary.into()
+     }
+ 
+-    fn acquire(&mut self, measure_image: bool) -> AcquireSample {
++    /// Takes the buffers of the surfaces that this frame draws, or none at all. `stepped` is as in
++    /// [`Self::plan_frame`].
++    fn acquire(&mut self, measure_image: bool, stepped: Option<(&Renderer, &RuntimeCore)>) -> AcquireSample<FrameBuffers> {
+         let worker_wait = self.wait_present();
+         if self.gpu.is_lost() {
+             return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
+@@ -121,6 +142,20 @@
+         if attached.config.width == 0 || attached.config.height == 0 {
+             return (Acquire::Missed(Missed::Occluded), worker_wait, None);
+         }
++        let FramePlan { divided, draws } = self.plan_frame(stepped);
++        let mut foreground = None;
++        if draws.foreground {
++            match self.acquire_foreground() {
++                Acquire::Ready(buffer) => foreground = Some(buffer),
++                Acquire::Missed(missed) => return (Acquire::Missed(missed), worker_wait, None),
++            }
++        }
++        if !draws.page {
++            return (Acquire::Ready(FrameBuffers { divided, page: None, foreground }), worker_wait, None);
++        }
++        let Some(attached) = &self.surface else {
++            return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
++        };
+         let mut image_timer = ImageAcquireTimer::new(measure_image, worker_wait);
+         let gpu = &self.gpu;
+         let got = acquire_guarded(
+@@ -137,6 +172,16 @@
+             },
+             || crate::window::configure(&attached.surface, gpu, &attached.config),
+         );
++        let got = match got {
++            Acquire::Ready(page) => Acquire::Ready(FrameBuffers { divided, page: Some(page), foreground }),
++            Acquire::Missed(missed) => {
++                // Giving back a foreground buffer costs its swapchain.
++                if foreground.is_some() {
++                    self.foreground.redraw();
++                }
++                Acquire::Missed(missed)
++            }
++        };
+         (got, worker_wait, image_timer.finish())
+     }
+ 
+@@ -162,6 +207,7 @@
+         );
+         if ok {
+             self.surface_srgb_blend = rt.srgb_blend();
++            self.foreground.redraw();
+             Presented::invalidate(&mut self.presented);
+         }
+         (ok, worker_wait)
+@@ -230,30 +276,38 @@
+         renderer: &mut Renderer,
+         damage: &mut EmbedDamage,
+         rt: &mut RuntimeCore,
+-        frame: rune_gpu::SurfaceTexture,
++        frame: FrameBuffers,
+         has_compositor: bool,
+         frame_reports: &FrameReports,
+         obs_target: Option<Instant>,
+         gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
+     ) -> PreparedPageFrame {
+-        let (target_format, target, size, dmg_target) = {
++        renderer.core.layers.native_backdrop_blur = foreground::planner().is_some();
++        let FrameBuffers { divided, page, foreground } = frame;
++        // Whoever draws the frame in passes of its own can't redraw parts of the last one.
++        let own_passes = has_compositor || divided.is_some();
++        let (target_format, page, size, dmg_target) = {
+             let attached = self.surface.as_ref().expect("surface attached when drawable was acquired");
+             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
+-            let target = frame.texture.create_view(&rune_gpu::TextureViewDescriptor {
+-                format: (target_format != attached.config.format).then_some(target_format),
+-                ..Default::default()
++            let page = page.map(|page| {
++                let view = page.texture.create_view(&rune_gpu::TextureViewDescriptor {
++                    format: (target_format != attached.config.format).then_some(target_format),
++                    ..Default::default()
++                });
++                (page, view)
+             });
+             let size = (attached.config.width, attached.config.height);
+             let dmg_target = EmbedDamageTarget::for_surface(
+                 &attached.surface,
+                 &attached.config,
+-                has_compositor,
++                own_passes,
+                 self.alpha.is_some(),
+             );
+-            (target_format, target, size, dmg_target)
++            (target_format, page, size, dmg_target)
+         };
+         let obs_seq = frame_reports.obs_fast_path_target().map(|(_, seq)| seq);
+-        let surf_ref = self.surface.as_ref().map(|a| &a.surface);
++        // Only a page that is presented has a display time.
++        let surf_ref = self.surface.as_ref().filter(|_| page.is_some()).map(|a| &a.surface);
+         let armed_present_id = begin_observed_draw(renderer, self.is_vulkan, self.gpu.is_lost(), surf_ref, frame_reports, obs_target, gpu_telemetry, &mut self.display_timing);
+         #[cfg(feature = "native-surface")]
+         let mut pre_surface_revs = Vec::new();
+@@ -276,7 +330,7 @@
+             self.harvest_completed_gpu_times(renderer, gpu_telemetry, mode);
+             let timer_seq = self.gpu_timer_seq;
+             self.gpu_timer_seq = timer_seq.wrapping_add(1);
+-            let armed = if use_encoder_gpu_timer(has_compositor, features) {
++            let armed = if use_encoder_gpu_timer(own_passes, features) {
+                 renderer.begin_gpu_timer_encoder(&self.gpu.device, &self.gpu.queue, timer_seq, &mut encoder)
+             } else {
+                 renderer.begin_gpu_timer(&self.gpu.device, &self.gpu.queue, timer_seq, self.alpha.is_some())
+@@ -286,7 +340,7 @@
+             renderer.release_gpu_timer();
+         }
+         PreparedPageFrame {
+-            frame, target, encoder, size, format: target_format, capture: None, armed_timer_seq, armed_present_id, obs_seq,
++            page, encoder, divided, foreground, size, format: target_format, capture: None, armed_timer_seq, armed_present_id, obs_seq,
+             #[cfg(feature = "native-surface")] pre_surface_revs,
+         }
+     }
+@@ -319,7 +373,8 @@
+                 renderer.before_submit(&mut encoder);
+                 let submit_pins = renderer.note_plain_submit();
+                 let queue = self.gpu.queue.clone();
+-                let frame = prepared.frame;
++                let page = prepared.page.map(|(page, _)| page);
++                let foreground = prepared.foreground;
+                 let submit_nanos = Arc::clone(&self.last_submit_nanos);
+                 let worker_origin = capture_worker_origin(worker.is_inline(), frame_reports);
+                 worker.run(move || {
+@@ -328,7 +383,12 @@
+                     drop(submit_pins);
+                     let t1 = crate::time::now();
+                     store_submit_nanos(&submit_nanos, t0, t1);
+-                    queue.present(frame);
++                    if let Some(page) = page {
++                        queue.present(page);
++                    }
++                    if let Some(foreground) = foreground {
++                        queue.present(foreground);
++                    }
+                     record_offloaded_present_timing(worker_origin, t0, t1);
+                 });
+                 self.in_flight_present = worker_origin.filter(|_| worker.is_busy()).map(|o| o.0);
+@@ -352,7 +412,12 @@
+             *encoded = frame_reports.stamp();
+             {
+                 let _present = StageGuard::enter(FrameStage::Present);
+-                self.gpu.queue.present(prepared.frame);
++                if let Some((page, _)) = prepared.page {
++                    self.gpu.queue.present(page);
++                }
++                if let Some(foreground) = prepared.foreground {
++                    self.gpu.queue.present(foreground);
++                }
+             }
+             *present_returned = frame_reports.stamp();
+         }
+@@ -380,6 +445,8 @@
+     frame_scope: FrameStageScope,
+     target: Option<Instant>,
+     t0: Option<Instant>,
++    /// Whether the buffers were taken before the runtime stepped.
++    unplanned: bool,
+     acquire_dur: Duration,
+     armed_present_id: Option<u32>,
+     encoded: Option<Instant>,
+@@ -420,7 +487,7 @@
+ }
+ 
+ impl FrameHost for PageDraw<'_> {
+-    type Drawable = rune_gpu::SurfaceTexture;
++    type Drawable = FrameBuffers;
+     type Prepared = PreparedPageFrame;
+ 
+     #[inline]
+@@ -443,6 +510,8 @@
+             if can_skip && !self.needs_reblend() { return Gate::QuietTimer; }
+             if self.surface.surface_presented { return Gate::PreStepped(self.step_runtime()); }
+         }
++        // Which buffers a divided frame takes depends on what it paints.
++        if foreground::planner().is_some() { return Gate::PreStepped(self.step_runtime()); }
+         Gate::Draw
+     }
+ 
+@@ -515,12 +584,15 @@
+     }
+ 
+     #[inline]
+-    fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
++    fn acquire(&mut self) -> Acquire<FrameBuffers> {
+         let observe = self.frame_reports.obs_session().is_some();
++        let stepped = self.t0.is_some() && !self.page.has_compositor();
++        self.unplanned = !stepped;
+         let (got, worker_wait, image_wait) = {
+             let _acquire = StageGuard::enter(FrameStage::Acquire);
+             let start = self.t0.map(|_| crate::time::now());
+-            let res = self.surface.acquire(observe);
++            let stepped = stepped.then(|| (&*self.renderer, self.page.core()));
++            let res = self.surface.acquire(observe, stepped);
+             if let Some(start) = start {
+                 self.acquire_dur = self.acquire_dur.saturating_add(start.elapsed());
+             }
+@@ -589,7 +661,10 @@
+     #[inline]
+     fn on_missed(&mut self, missed: Missed, stepped: bool) {
+         let t0 = self.t0.unwrap_or_else(crate::time::now);
+-        let retry_now = self.surface.surface_health.step(EmbedSurfaceEvent::Missed(missed));
++        let retry_now = match self.surface.foreground.take_missed(missed) {
++            Some(retry_now) => retry_now,
++            None => self.surface.surface_health.step(EmbedSurfaceEvent::Missed(missed)),
++        };
+         let comp_animating = self.compositor_animating();
+         self.summary = if stepped {
+             let mut summary = embed_frame::missed_after_step(self.page.core(), t0, comp_animating, retry_now);
+@@ -612,7 +687,7 @@
+     #[inline]
+     fn prepare_render(
+         &mut self,
+-        drawable: rune_gpu::SurfaceTexture,
++        drawable: FrameBuffers,
+         info: &mut StepInfo,
+     ) -> RenderPrep<PreparedPageFrame> {
+         let _upload = StageGuard::enter(FrameStage::Upload);
+@@ -625,39 +700,52 @@
+ 
+     fn render(&mut self, prepared: &mut PreparedPageFrame, info: &StepInfo) -> bool {
+         let _encode = StageGuard::enter(FrameStage::Encode);
+-        let render_target = self.surface.alpha.as_ref().map_or(&prepared.target, |a| &a.view);
+-        let comp_animating = if self.page.has_compositor() {
+-            let args = CompositorArgs {
+-                device: &self.surface.gpu.device,
+-                queue: &self.surface.gpu.queue,
+-                encoder: &mut prepared.encoder,
+-                target: render_target,
+-                format: prepared.format,
+-                size: prepared.size,
+-                dt: info.dt,
+-                update_ms: info.update_ms,
+-                ui: self.renderer,
++        let page_view = prepared.page.as_ref().map(|(_, view)| view);
++        let render_target = self.surface.alpha.as_ref().map(|a| &a.view).or(page_view);
++        let comp_animating = if let Some(divided) = prepared.divided.take() {
++            self.draw_divided(prepared, divided);
++            false
++        } else if let Some(target) = render_target {
++            let animating = if self.page.has_compositor() {
++                let args = CompositorArgs {
++                    device: &self.surface.gpu.device,
++                    queue: &self.surface.gpu.queue,
++                    encoder: &mut prepared.encoder,
++                    target,
++                    format: prepared.format,
++                    size: prepared.size,
++                    dt: info.dt,
++                    update_ms: info.update_ms,
++                    ui: self.renderer,
++                };
++                self.page.render_compositor(args)
++            } else {
++                let clear = self.page.core().clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]);
++                host_step::draw_ui(
++                    self.renderer,
++                    &self.surface.gpu,
++                    &mut prepared.encoder,
++                    target,
++                    self.page.core_mut(),
++                    prepared.size,
++                    clear,
++                );
++                // The app set its planner while painting this frame, too late to divide it.
++                std::mem::take(&mut self.unplanned) && foreground::planner().is_some()
+             };
+-            self.page.render_compositor(args)
++            self.empty_foreground(prepared);
++            animating
+         } else {
+-            let clear = self.page.core().clear_color_for([prepared.size.0 as f32, prepared.size.1 as f32]);
+-            host_step::draw_ui(
+-                self.renderer,
+-                &self.surface.gpu,
+-                &mut prepared.encoder,
+-                render_target,
+-                self.page.core_mut(),
+-                prepared.size,
+-                clear,
+-            );
+             false
+         };
+-        let captures = self.page.core_mut().take_frame_captures();
+-        if !captures.is_empty() {
++        if let Some((page, _)) = &prepared.page
++            && let captures = self.page.core_mut().take_frame_captures()
++            && !captures.is_empty()
++        {
+             let (src_texture, can_copy) = match &self.surface.alpha {
+                 Some(alpha) => (alpha.texture(), true),
+                 None => (
+-                    &prepared.frame.texture,
++                    &page.texture,
+                     self.surface
+                         .surface
+                         .as_ref()
+@@ -680,10 +768,10 @@
+             );
+         }
+         self.damage.finish(self.renderer);
+-        if let Some(alpha) = &self.surface.alpha {
++        if let (Some(alpha), Some((_, view))) = (&self.surface.alpha, &prepared.page) {
+             if prepared.obs_seq.is_some() { self.renderer.note_extra_draw_pass(1, 1); }
+             let alpha_ts = self.renderer.active_gpu_post_pass_end_writes();
+-            alpha.draw_timed(&mut prepared.encoder, &prepared.target, alpha_ts);
++            alpha.draw_timed(&mut prepared.encoder, view, alpha_ts);
+         }
+         if let Some(timer_seq) = prepared.armed_timer_seq.take()
+             && self.renderer.resolve_gpu_timer(&mut prepared.encoder)
+@@ -698,6 +786,7 @@
+ 
+     fn submit_and_present(&mut self, prepared: PreparedPageFrame, _info: &StepInfo) -> Instant {
+         self.armed_present_id = prepared.armed_present_id;
++        foreground::trace_draws(prepared.draws());
+         #[cfg(feature = "native-surface")]
+         let (prepared, pre_surface_revs) = {
+             let mut prepared = prepared;
+--- a/crates/rune/src/platform/android/surface/foreground.rs
++++ b/crates/rune/src/platform/android/surface/foreground.rs
+@@ -0,0 +1,506 @@
++//! The second surface that lets Android blur the page itself.
++//!
++//! Android 17 blurs regions of a `SurfaceView` behind whatever lies above that view. So the
++//! application splits each painted frame once: what may be blurred is drawn on the page, and the
++//! glass over it, with all that follows, on a transparent surface of the same size above. Every
++//! record is drawn exactly once. The foreground keeps its last buffer for as long as what it
++//! shows stays the same, so scrolling the page behind it draws only the page.
++
++#![allow(unsafe_code)]
++
++use std::cell::Cell;
++use std::ffi::c_char;
++use std::ptr::NonNull;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use rune_core::android_ffi::{
++    ANativeWindow, ANativeWindow_fromSurface, ANativeWindow_release, JNIEnv, jint, jobject,
++};
++
++use super::retained::{Divided, Layers, Look, Shown};
++use super::{AcquireOutcome, AndroidSurface, acquire_guarded};
++use crate::frame::host_step::Acquire;
++use crate::platform::android::bridge;
++use crate::platform::android::host::ViewBridge;
++use crate::platform::embed::create_android_surface;
++use crate::platform::embed_frame::{EmbedSurfaceEvent, EmbedSurfaceHealth};
++use crate::render::{Gpu, Instance, Renderer};
++use crate::runtime::*;
++use crate::window::Missed;
++
++/// One rounded rectangle of the page for Android to blur, in device pixels.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct BlurRegion {
++    /// Left, top, right and bottom.
++    pub bounds: [f32; 4],
++    /// Corner radii: top left, top right, bottom right, bottom left.
++    pub radii: [f32; 4],
++    /// How much of the blur shows.
++    pub alpha: f32,
++    /// Standard deviation of the blur.
++    pub sigma: f32,
++}
++
++/// How one frame divides between the page and the foreground above it.
++#[derive(Clone, Debug, Default)]
++pub struct ForegroundSplit {
++    /// Index of the first record of the foreground. Both sides must close every layer they open.
++    pub split: usize,
++    /// What to draw instead of the frame's own records, or `None` to draw those.
++    pub records: Option<Vec<Instance>>,
++    /// What Android blurs, in paint order.
++    pub regions: Vec<BlurRegion>,
++    /// Whether a dialog that alone takes input lies on the foreground, so that the text magnifier
++    /// reads its text there. Without one, the magnifier reads the foreground only over a region.
++    pub dialog: bool,
++}
++
++/// Divides the records of one painted frame, or gives `None` to draw all of them on the page.
++pub type ForegroundPlanner = fn(&[Instance]) -> Option<ForegroundSplit>;
++
++/// Android's blur radius for one standard deviation, as its Gaussian blur converts them.
++const RADIUS_PER_SIGMA: f32 = 1.0 / 0.57735;
++/// Whether the bound view can blur regions of the page and its foreground can be drawn.
++static SUPPORTED: AtomicBool = AtomicBool::new(false);
++
++rune_core::tls::thread_local! {
++    static PLANNER: Cell<Option<ForegroundPlanner>> = const { Cell::new(None) };
++}
++
++/// Lets Android draw every `El::backdrop_blur` of this app, dividing each frame with `planner`,
++/// or hands them back to Rune with `None`. Call it on the UI thread.
++///
++/// While a planner is set Rune draws no backdrop blur of its own. Does nothing where
++/// [`supports_blur_regions`] is false. A custom compositor keeps its whole frame on the page.
++/// Frame captures show the page without its foreground.
++pub fn set_foreground_planner(planner: Option<ForegroundPlanner>) {
++    PLANNER.with(|slot| slot.set(planner));
++}
++
++/// Whether this device can blur regions of the page (Android 17), as far as is known yet.
++///
++/// It turns false when the foreground can't be drawn, until another view is bound, and Rune
++/// builds the app's view again on each change. It stays true while Android has blur turned off
++/// for a time, which `Cx::system_reduced_transparency` tells.
++pub fn supports_blur_regions() -> bool {
++    SUPPORTED.load(Ordering::Relaxed)
++}
++
++pub(crate) fn set_supported(supported: bool) {
++    SUPPORTED.store(supported, Ordering::Relaxed);
++}
++
++/// The planner in charge, if this device can follow it.
++pub(crate) fn planner() -> Option<ForegroundPlanner> {
++    supports_blur_regions().then(|| PLANNER.with(Cell::get)).flatten()
++}
++
++#[link(name = "android")]
++unsafe extern "C" {
++    fn ATrace_isEnabled() -> bool;
++    fn ATrace_beginSection(name: *const c_char);
++    fn ATrace_endSection();
++}
++
++/// Marks in a system trace which surfaces a submitted frame of a dividing app draws.
++pub(super) fn trace_draws(draws: Layers) {
++    // SAFETY: these take no state, and any thread may call them.
++    if planner().is_none() || !unsafe { ATrace_isEnabled() } {
++        return;
++    }
++    for name in [
++        draws.page.then_some(c"Rune page drawn"),
++        draws.foreground.then_some(c"Rune foreground drawn"),
++        (!draws.page && !draws.foreground).then_some(c"Rune neither drawn"),
++    ]
++    .into_iter()
++    .flatten()
++    {
++        // SAFETY: `name` is a C string that Android copies, and each section ends on this thread.
++        unsafe {
++            ATrace_beginSection(name.as_ptr());
++            ATrace_endSection();
++        }
++    }
++}
++
++/// The foreground view's window, held until its swapchain is gone.
++pub(crate) struct ForegroundWindow(NonNull<ANativeWindow>);
++
++impl ForegroundWindow {
++    /// # Safety
++    /// `env` must be this thread's valid `JNIEnv*` and `surface` a live `android.view.Surface`.
++    pub(crate) unsafe fn from_surface(env: *mut JNIEnv, surface: jobject) -> Option<Self> {
++        // SAFETY: the caller's contract; the reference this returns is released in `Drop`.
++        NonNull::new(unsafe { ANativeWindow_fromSurface(env, surface) }).map(Self)
++    }
++}
++
++impl Drop for ForegroundWindow {
++    fn drop(&mut self) {
++        // SAFETY: this is the one reference `ANativeWindow_fromSurface` returned.
++        unsafe { ANativeWindow_release(self.0.as_ptr()) };
++    }
++}
++
++struct Attached {
++    // Dropped before the window it presents to.
++    surface: rune_gpu::Surface<'static>,
++    config: rune_gpu::SurfaceConfiguration,
++    gpu_generation: u64,
++    window: Arc<ForegroundWindow>,
++}
++
++/// How long the UI thread waits for a buffer of the foreground before it misses the frame.
++const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(100);
++
++/// What one frame draws, decided before it takes any buffer.
++pub(super) struct FramePlan {
++    /// `None` to draw the whole frame on the page.
++    pub(super) divided: Option<DividedPlan>,
++    /// The surfaces to draw. An undivided frame empties the foreground.
++    pub(super) draws: Layers,
++}
++
++pub(super) struct DividedPlan {
++    pub(super) split: ForegroundSplit,
++    pub(super) look: Look,
++    pub(super) settled: Layers,
++}
++
++/// The foreground surface of one page surface, and what Android was asked to blur.
++pub(crate) struct Foreground {
++    attached: Option<Attached>,
++    window: Option<Arc<ForegroundWindow>>,
++    /// `None` when the next frame must draw both surfaces.
++    shown: Option<Shown>,
++    /// Whether the buffer on the screen holds anything.
++    drawn: bool,
++    health: EmbedSurfaceHealth,
++    /// Whether the frame being drawn was missed for want of a buffer here, not on the page.
++    missed: bool,
++    regions: Vec<BlurRegion>,
++    regions_changed: bool,
++    /// Whether the frame shows a dialog on the foreground.
++    dialog: bool,
++    pub(super) bridge: Option<Arc<Mutex<Option<ViewBridge>>>>,
++}
++
++impl Foreground {
++    pub(super) fn new() -> Self {
++        Self {
++            attached: None,
++            window: None,
++            shown: None,
++            drawn: false,
++            health: EmbedSurfaceHealth::default(),
++            missed: false,
++            regions: Vec::new(),
++            // The view may still blur what an earlier surface asked for.
++            regions_changed: true,
++            dialog: false,
++            bridge: None,
++        }
++    }
++
++    /// Takes the view's new window, or gives up the old one. The caller has waited for any
++    /// frame still being presented.
++    pub(super) fn set_window(&mut self, window: Option<Arc<ForegroundWindow>>) {
++        self.attached = None;
++        self.window = window;
++        self.shown = None;
++        self.drawn = false;
++        self.health.step(EmbedSurfaceEvent::Resized);
++    }
++
++    /// Forgets what the previous `RuneView` was asked to blur: a new one starts with nothing.
++    pub(super) fn reset_view(&mut self) {
++        self.regions.clear();
++        self.regions_changed = false;
++        self.dialog = false;
++    }
++
++    pub(super) fn drop_surface(&mut self) {
++        self.attached = None;
++        self.redraw();
++    }
++
++    /// Makes the next frame draw both surfaces again.
++    pub(super) fn redraw(&mut self) {
++        self.shown = None;
++    }
++
++    /// Notes the divided frame that both surfaces show from now on.
++    pub(super) fn set_shown(&mut self, shown: Shown) {
++        self.shown = Some(shown);
++        self.drawn = true;
++    }
++
++    /// Notes a frame that is all on the page.
++    pub(super) fn set_emptied(&mut self) {
++        self.shown = None;
++        self.drawn = false;
++        self.dialog = false;
++    }
++
++    /// Makes the swapchain match the page's. `false` means there is no surface to draw on.
++    fn attach(&mut self, gpu: &Gpu, gpu_generation: u64, page: &rune_gpu::SurfaceConfiguration) -> bool {
++        let Some(window) = self.window.clone() else { return false };
++        let current = self.attached.as_ref().is_some_and(|attached| {
++            attached.gpu_generation == gpu_generation && Arc::ptr_eq(&attached.window, &window)
++        });
++        if !current {
++            self.drop_surface();
++            match attach(gpu, gpu_generation, window, page) {
++                Ok(attached) => self.attached = Some(attached),
++                Err(message) => {
++                    self.lose(&message);
++                    return false;
++                }
++            }
++        }
++        true
++    }
++
++    /// The next buffer of the foreground, of the page's size and format.
++    fn acquire(&mut self, gpu: &Gpu, page: &rune_gpu::SurfaceConfiguration) -> Acquire<rune_gpu::SurfaceTexture> {
++        let Some(attached) = &mut self.attached else {
++            return Acquire::Missed(Missed::Unconfigured);
++        };
++        if (attached.config.width, attached.config.height) != (page.width, page.height)
++            || attached.config.format != page.format
++            || attached.config.view_formats != page.view_formats
++        {
++            let config = rune_gpu::SurfaceConfiguration {
++                alpha_mode: attached.config.alpha_mode,
++                ..page.clone()
++            };
++            self.shown = None;
++            if let Err(error) = crate::window::configure(&attached.surface, gpu, &config) {
++                eprintln!("rune: foreground surface refused its new size: {error}");
++                return Acquire::Missed(Missed::Outdated);
++            }
++            attached.config = config;
++        }
++        let attached = &*attached;
++        let got = acquire_guarded(
++            || gpu.is_lost(),
++            true,
++            || {
++                attached.surface.set_next_acquire_timeout(Some(ACQUIRE_TIMEOUT));
++                match attached.surface.get_current_texture() {
++                    rune_gpu::CurrentSurfaceTexture::Success(frame)
++                    | rune_gpu::CurrentSurfaceTexture::Suboptimal(frame) => AcquireOutcome::Ready(frame),
++                    rune_gpu::CurrentSurfaceTexture::Outdated
++                    | rune_gpu::CurrentSurfaceTexture::Lost => AcquireOutcome::OutdatedOrLost,
++                    _ => AcquireOutcome::Other,
++                }
++            },
++            || crate::window::configure(&attached.surface, gpu, &attached.config),
++        );
++        if matches!(got, Acquire::Ready(_)) {
++            self.health.step(EmbedSurfaceEvent::Presented);
++        }
++        got
++    }
++
++    /// Steps the bounded retry if this surface is why the frame was missed. The page then stays
++    /// as it was, with the foreground and regions that belong to it. `None` means the page
++    /// missed; otherwise the frame is due again at once, the last time without a foreground.
++    pub(super) fn take_missed(&mut self, missed: Missed) -> Option<bool> {
++        if !std::mem::take(&mut self.missed) {
++            return None;
++        }
++        if !self.health.step(EmbedSurfaceEvent::Missed(missed)) {
++            self.lose("it gives no buffers");
++        }
++        Some(true)
++    }
++
++    /// Gives up the foreground until another view is bound. The host hides its view this turn.
++    fn lose(&mut self, reason: &str) {
++        eprintln!("rune: no foreground surface for native blur: {reason}");
++        set_supported(false);
++        self.attached = None;
++        self.set_emptied();
++    }
++
++    /// Asks Android to blur `regions` with this frame. The host passes them on once it may be
++    /// called again.
++    pub(super) fn set_regions(&mut self, regions: Vec<BlurRegion>) {
++        if self.regions != regions {
++            self.regions = regions;
++            self.regions_changed = true;
++        }
++    }
++
++    /// Notes whether the frame shows a dialog on the foreground.
++    pub(super) fn set_dialog(&mut self, dialog: bool) {
++        self.dialog = dialog;
++    }
++
++    /// Whether text that can be selected now is in a dialog on the foreground.
++    pub(crate) fn holds_dialog(&self) -> bool {
++        self.dialog
++    }
++
++    /// Ties the buffers of the surfaces that `draws` names to the display frame that the
++    /// window's own changes of this turn go to, so new regions and new pixels appear together.
++    /// Android offers no transaction over all three: a surface that misses that frame still
++    /// comes a frame late.
++    pub(super) fn pin_frame(&self, draws: Layers) {
++        let both = draws.page && draws.foreground;
++        if !both && !(self.regions_changed && (draws.page || draws.foreground)) {
++            return;
++        }
++        let Some(view_bridge) = &self.bridge else { return };
++        let _ = bridge::with_jni_env(|env| {
++            let guard = view_bridge.lock().unwrap_or_else(|e| e.into_inner());
++            let Some(view) = guard.as_ref() else { return };
++            // SAFETY: `env` is attached to this thread and `view` is held alive under `guard`.
++            // The method only fills transactions, so it can't come back into the borrowed host.
++            unsafe { bridge::call_void_2_bools(env, view.obj, view.pin_frame, draws.page, draws.foreground) };
++        });
++    }
++
++    /// Whether [`Self::take_regions`] has something to give.
++    pub(crate) fn regions_changed(&self) -> bool {
++        self.regions_changed
++    }
++
++    /// The regions to hand to `RuneView.setBlurRegions`, if they changed since the last call.
++    pub(crate) fn take_regions(&mut self) -> Option<Vec<jint>> {
++        std::mem::take(&mut self.regions_changed).then(|| {
++            self.regions
++                .iter()
++                .flat_map(|region| {
++                    let [left, top, right, bottom] = region.bounds;
++                    let [a, b, c, d] = region.radii;
++                    let radius = region.sigma * RADIUS_PER_SIGMA;
++                    [left, top, right, bottom, a, b, c, d, region.alpha, radius]
++                })
++                .map(|value| value.to_bits() as jint)
++                .collect()
++        })
++    }
++}
++
++impl AndroidSurface {
++    /// Decides what to draw. `stepped` is the renderer and the runtime whose records are final,
++    /// or `None` before that and for a custom compositor.
++    pub(super) fn plan_frame(&mut self, stepped: Option<(&Renderer, &RuntimeCore)>) -> FramePlan {
++        if let Some(plan) = stepped.and_then(|(renderer, rt)| self.plan_divided(renderer, rt)) {
++            return plan;
++        }
++        FramePlan { divided: None, draws: Layers { page: true, foreground: self.foreground.drawn } }
++    }
++
++    fn plan_divided(&mut self, renderer: &Renderer, rt: &RuntimeCore) -> Option<FramePlan> {
++        let split = planner()?(&rt.instances)?;
++        // Those effects name their record by its index in the frame, which other records shift.
++        let effects = rt.paint.has_custom_layer_draws();
++        if split.records.is_some() && effects {
++            return None;
++        }
++        let page = self.surface.as_ref()?;
++        if !self.foreground.attach(&self.gpu, self.gpu_generation, &page.config) {
++            return None;
++        }
++        let look = Look {
++            clear: rt.clear_color_for([page.config.width as f32, page.config.height as f32]),
++            fade_stops: rt.fade_stops(),
++            atlas_resets: rt.text.atlas.resets(),
++            outlines: rt.text.atlas.outlines.generation(),
++            spatial: rt.paint.spatial.content_hash(),
++            swapchain: crate::window::surface_generation(&page.surface),
++        };
++        // What can change under equal records.
++        let settled = !effects
++            && !rt.paint.shader_clocks_active()
++            && !rt.paint.videos_active()
++            && rt.images.pages.iter().all(|page| page.dirty.is_none())
++            && rt.images.all_shown_current()
++            && !renderer.async_pipelines_pending();
++        #[cfg(feature = "native-surface")]
++        let surfaces = |above: bool| {
++            rt.surfaces.iter().any(|s| (s.before_instance as usize > split.split) == above)
++        };
++        #[cfg(not(feature = "native-surface"))]
++        let surfaces = |_: bool| false;
++        let settled = Layers { page: settled && !surfaces(false), foreground: settled && !surfaces(true) };
++        let next = Divided {
++            records: split.records.as_deref().unwrap_or(&rt.instances),
++            split: split.split,
++            look,
++            settled,
++        };
++        let shows = self.foreground.shown.as_ref().map(|shown| {
++            // What painting already knows spares comparing the page's records.
++            let clean = if split.records.is_none() {
++                renderer.damage_skip_prefix(rt.upload_prefix_proof(false), &rt.instances)
++            } else {
++                0
++            };
++            shown.shows(next, renderer.core.prepare_seq(), renderer.last_instances(), clean)
++        });
++        let draws = Layers {
++            // A capture reads the page's buffer.
++            page: !shows.is_some_and(|shows| shows.page) || rt.has_pending_frame_captures(),
++            foreground: !shows.is_some_and(|shows| shows.foreground),
++        };
++        Some(FramePlan { divided: Some(DividedPlan { split, look, settled }), draws })
++    }
++
++    /// Takes a foreground buffer for a frame that draws it. Call it before taking the page's, so
++    /// that a miss leaves both surfaces as they were.
++    pub(super) fn acquire_foreground(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
++        let Some(page) = &self.surface else {
++            return Acquire::Missed(Missed::Unconfigured);
++        };
++        let got = self.foreground.acquire(&self.gpu, &page.config);
++        self.foreground.missed = matches!(got, Acquire::Missed(_)) && !self.gpu.is_lost();
++        got
++    }
++
++    /// Takes the window of the view above the page, or gives it up before Android destroys it.
++    pub(in crate::platform::android) fn set_foreground_window(
++        &mut self,
++        window: Option<Arc<ForegroundWindow>>,
++        bridge: &Arc<Mutex<Option<ViewBridge>>>,
++    ) {
++        self.wait_present();
++        self.foreground.set_window(window);
++        self.foreground.bridge = Some(Arc::clone(bridge));
++        self.invalidate_presented();
++    }
++
++    /// Ends what belongs to one `RuneView`, before another is bound.
++    pub(crate) fn release_foreground(&mut self) {
++        self.wait_present();
++        self.foreground.set_window(None);
++        self.foreground.reset_view();
++    }
++}
++
++fn attach(
++    gpu: &Gpu,
++    gpu_generation: u64,
++    window: Arc<ForegroundWindow>,
++    page: &rune_gpu::SurfaceConfiguration,
++) -> Result<Attached, String> {
++    // SAFETY: the returned `Attached` holds the window until after its surface is dropped.
++    let surface = unsafe { create_android_surface(&gpu.instance, window.0.as_ptr().cast()) }?;
++    let modes = surface.get_capabilities(&gpu.adapter).alpha_modes;
++    let alpha_mode = [
++        rune_gpu::CompositeAlphaMode::PreMultiplied,
++        rune_gpu::CompositeAlphaMode::Inherit,
++    ]
++    .into_iter()
++    .find(|mode| modes.contains(mode))
++    .ok_or("the GPU has no transparent swapchain")?;
++    let config = rune_gpu::SurfaceConfiguration { alpha_mode, ..page.clone() };
++    crate::window::configure(&surface, gpu, &config)?;
++    Ok(Attached { surface, config, gpu_generation, window })
++}
+--- a/crates/rune/src/platform/android/surface/retained.rs
++++ b/crates/rune/src/platform/android/surface/retained.rs
+@@ -0,0 +1,96 @@
++//! What the page and the foreground above it last showed, so a frame draws only the one that
++//! changes.
++
++use crate::render::Instance;
++
++/// One flag for each of the two surfaces.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Layers {
++    pub(super) page: bool,
++    pub(super) foreground: bool,
++}
++
++/// What decides the pixels of equal records.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) struct Look {
++    pub(super) clear: [f32; 4],
++    pub(super) fade_stops: [f32; 2],
++    pub(super) atlas_resets: u64,
++    pub(super) outlines: u64,
++    pub(super) spatial: u64,
++    /// The page's swapchain, which a new size or format replaces.
++    pub(super) swapchain: u64,
++}
++
++/// One divided frame.
++#[derive(Clone, Copy)]
++pub(super) struct Divided<'a> {
++    pub(super) records: &'a [Instance],
++    /// Index of the first record of the foreground.
++    pub(super) split: usize,
++    pub(super) look: Look,
++    /// The surfaces on which nothing but [`Self::look`] can change under equal records.
++    pub(super) settled: Layers,
++}
++
++/// The divided frame that both surfaces show.
++pub(super) struct Shown {
++    /// The renderer's upload of that frame. After any other, its records are unknown.
++    upload: u64,
++    /// The records, if they were not the runtime's own. The renderer keeps those.
++    own: Option<Vec<Instance>>,
++    split: usize,
++    look: Look,
++    settled: Layers,
++}
++
++impl Shown {
++    pub(super) fn new(
++        upload: u64,
++        own: Option<Vec<Instance>>,
++        split: usize,
++        look: Look,
++        settled: Layers,
++    ) -> Self {
++        Self { upload, own, split, look, settled }
++    }
++
++    /// Which surfaces already show `next`. `upload` and `uploaded` are the renderer's last upload
++    /// and its records, and `clean` is how many leading records of `next` are known to equal
++    /// those.
++    pub(super) fn shows(
++        &self,
++        next: Divided<'_>,
++        upload: u64,
++        uploaded: Option<&[Instance]>,
++        clean: usize,
++    ) -> Layers {
++        let records = self.own.as_deref().or(uploaded);
++        let Some((page, foreground)) = records
++            .filter(|_| self.upload == upload && self.look == next.look)
++            .and_then(|records| records.split_at_checked(self.split))
++        else {
++            return Layers { page: false, foreground: false };
++        };
++        let Some((next_page, next_foreground)) = next.records.split_at_checked(next.split) else {
++            return Layers { page: false, foreground: false };
++        };
++        Layers {
++            page: self.settled.page
++                && next.settled.page
++                && page.len() == next_page.len()
++                && ((self.own.is_none() && clean >= next.split) || same_records(page, next_page)),
++            foreground: self.settled.foreground
++                && next.settled.foreground
++                && same_records(foreground, next_foreground),
++        }
++    }
++}
++
++fn same_records(a: &[Instance], b: &[Instance]) -> bool {
++    bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b)
++}
++
++#[cfg(test)]
++#[path = "retained_tests.rs"]
++mod tests;
+--- a/crates/rune/src/platform/android/surface/retained_tests.rs
++++ b/crates/rune/src/platform/android/surface/retained_tests.rs
+@@ -0,0 +1,79 @@
++use super::{Divided, Layers, Look, Shown};
++use crate::render::Instance;
++
++const BOTH: Layers = Layers { page: true, foreground: true };
++const NEITHER: Layers = Layers { page: false, foreground: false };
++const PAGE: Layers = Layers { page: true, foreground: false };
++const FOREGROUND: Layers = Layers { page: false, foreground: true };
++const LOOK: Look = Look {
++    clear: [0.0; 4],
++    fade_stops: [0.0; 2],
++    atlas_resets: 1,
++    outlines: 1,
++    spatial: 0,
++    swapchain: 1,
++};
++
++fn records(marks: &[u8]) -> Vec<Instance> {
++    let size = size_of::<Instance>();
++    marks
++        .iter()
++        .map(|mark| bytemuck::pod_read_unaligned(&vec![*mark; size]))
++        .collect()
++}
++
++fn next(records: &[Instance], split: usize) -> Divided<'_> {
++    Divided { records, split, look: LOOK, settled: BOTH }
++}
++
++#[test]
++fn only_the_surface_whose_records_changed_is_drawn() {
++    let old = records(&[1, 2, 3, 4]);
++    let shown = Shown::new(7, None, 2, LOOK, BOTH);
++    let shows = |marks: &[u8], split| shown.shows(next(&records(marks), split), 7, Some(&old), 0);
++    assert_eq!(shows(&[1, 2, 3, 4], 2), BOTH);
++    assert_eq!(shows(&[1, 2, 3, 9], 2), PAGE, "a caret blinked in the foreground");
++    assert_eq!(shows(&[9, 2, 3, 4], 2), FOREGROUND, "the page scrolled");
++    assert_eq!(shows(&[1, 2, 5, 3, 4], 3), FOREGROUND, "the page gained a record");
++    assert_eq!(shows(&[1, 2, 3], 2), PAGE, "the foreground lost its last record");
++    assert_eq!(shows(&[1, 2, 3, 4], 3), NEITHER, "a record moved to the page");
++}
++
++#[test]
++fn nothing_is_reused_after_an_upload_or_look_it_was_not_drawn_with() {
++    let old = records(&[1, 2]);
++    let shown = Shown::new(7, None, 1, LOOK, BOTH);
++    assert_eq!(shown.shows(next(&old, 1), 8, Some(&old), 1), NEITHER);
++    assert_eq!(shown.shows(next(&old, 1), 7, None, 1), NEITHER);
++    for look in [
++        Look { clear: [1.0; 4], ..LOOK },
++        Look { fade_stops: [1.0; 2], ..LOOK },
++        Look { atlas_resets: 2, ..LOOK },
++        Look { outlines: 2, ..LOOK },
++        Look { spatial: 2, ..LOOK },
++        Look { swapchain: 2, ..LOOK },
++    ] {
++        let next = Divided { look, ..next(&old, 1) };
++        assert_eq!(shown.shows(next, 7, Some(&old), 1), NEITHER, "{look:?}");
++    }
++}
++
++#[test]
++fn an_unsettled_surface_is_drawn_again_then_and_on_the_next_frame() {
++    let old = records(&[1, 2]);
++    let unsettled = Shown::new(7, None, 1, LOOK, FOREGROUND);
++    assert_eq!(unsettled.shows(next(&old, 1), 7, Some(&old), 1), FOREGROUND);
++    let settled = Shown::new(7, None, 1, LOOK, BOTH);
++    let next = Divided { settled: PAGE, ..next(&old, 1) };
++    assert_eq!(settled.shows(next, 7, Some(&old), 1), PAGE);
++}
++
++#[test]
++fn replaced_records_are_compared_instead_of_the_uploaded_ones() {
++    let uploaded = records(&[1, 2]);
++    let own = records(&[5, 6]);
++    let shown = Shown::new(7, Some(own.clone()), 1, LOOK, BOTH);
++    assert_eq!(shown.shows(next(&own, 1), 7, Some(&uploaded), 0), BOTH);
++    // What is known about the uploaded records says nothing about these.
++    assert_eq!(shown.shows(next(&uploaded, 1), 7, Some(&uploaded), 2), NEITHER);
++}
+--- a/crates/rune/src/platform/android/surface/telemetry.rs
++++ b/crates/rune/src/platform/android/surface/telemetry.rs
+@@ -65,8 +65,8 @@
+ 
+ /// Result of one `AndroidSurface::acquire` call paired with its optional measured wait spans.
+ #[cfg(target_os = "android")]
+-pub(crate) type AcquireSample = (
+-    crate::frame::host_step::Acquire<rune_gpu::SurfaceTexture>,
++pub(crate) type AcquireSample<T> = (
++    crate::frame::host_step::Acquire<T>,
+     Option<PresentWaitRecord>,
+     Option<crate::ObservationSpan>,
+ );
+--- a/crates/rune/src/platform/android/surface.rs
++++ b/crates/rune/src/platform/android/surface.rs
+@@ -28,6 +28,10 @@
+ pub(crate) mod cpu;
+ #[cfg(target_os = "android")]
+ mod draw;
++#[cfg(target_os = "android")]
++pub(crate) mod foreground;
++#[cfg(any(target_os = "android", test))]
++mod retained;
+ #[cfg(any(target_os = "android", test))]
+ pub(crate) mod telemetry;
+ #[cfg(target_os = "android")]
+@@ -402,6 +406,7 @@
+     gpu: Arc<Gpu>,
+     is_vulkan: bool,
+     surface: Option<AttachedSurface>,
++    pub(crate) foreground: foreground::Foreground,
+     alpha: Option<crate::render::surface_alpha::AlphaSurface>,
+     surface_srgb_blend: bool,
+     requested_transparent: bool,
+@@ -459,6 +464,7 @@
+             gpu: acquired.gpu,
+             is_vulkan,
+             surface: Some(AttachedSurface { surface: acquired.surface, config }),
++            foreground: foreground::Foreground::new(),
+             alpha,
+             surface_srgb_blend: srgb_blend,
+             requested_transparent: transparent,
+@@ -567,6 +573,7 @@
+     pub(crate) fn note_active_page(&mut self, slot: usize) {
+         if self.active_page_slot != Some(slot) {
+             self.active_page_slot = Some(slot);
++            self.foreground.redraw();
+             self.invalidate_presented();
+         }
+     }
+@@ -617,6 +624,7 @@
+             rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable, None, msg);
+         }
+         if acquired.replaced_gpu {
++            self.foreground.drop_surface();
+             self.present = None;
+             self.gpu = acquired.gpu;
+             self.is_vulkan = self.gpu.adapter.get_info().backend == rune_gpu::Backend::Vulkan;
+@@ -630,6 +638,7 @@
+         self.effective_transparent = effective_transparent;
+         self.generation = self.generation.wrapping_add(1).max(1);
+         self.surface_presented = false;
++        self.foreground.redraw();
+         self.invalidate_presented();
+         self.last_armed_gpu_seq = None;
+         self.completed_gpu_len = 0;
+@@ -704,6 +713,7 @@
+         self.surface = None;
+         self.alpha = None;
+         self.surface_presented = false;
++        self.foreground.redraw();
+         self.invalidate_presented();
+         self.last_armed_gpu_seq = None;
+         self.completed_gpu_len = 0;
+--- a/crates/rune/src/platform/android.rs
++++ b/crates/rune/src/platform/android.rs
+@@ -123,6 +123,10 @@
+ #[cfg(target_os = "android")]
+ pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
+ #[cfg(target_os = "android")]
++pub use surface::foreground::{
++    BlurRegion, ForegroundPlanner, ForegroundSplit, set_foreground_planner, supports_blur_regions,
++};
++#[cfg(target_os = "android")]
+ pub use widget::{notify_widget_view_data_changed, request_widget_update};
+ #[cfg(target_os = "android")]
+ #[doc(hidden)]
+--- a/crates/rune-host/src/frame/host_step.rs
++++ b/crates/rune-host/src/frame/host_step.rs
+@@ -13,6 +13,7 @@
+ #[doc(hidden)] pub use machine::*;
+ 
+ use crate::frame::clock::FrameClock;
++use crate::frame::stage::{FrameStage, StageGuard};
+ use crate::machine::Effects;
+ use crate::render::{Gpu, Renderer};
+ use crate::runtime::RuntimeCore;
+@@ -473,6 +474,33 @@
+     );
+ }
+ 
++/// Uploads the frame for a host that draws ranges of it itself: `records`, or else the runtime's
++/// own instances. The effect slices name records by index, so `records` may only replace a frame
++/// that has none.
++#[doc(hidden)] pub fn prepare_ui_records(
++    renderer: &mut Renderer,
++    gpu: &Gpu,
++    rt: &mut RuntimeCore,
++    size: (u32, u32),
++    records: Option<&[crate::render::Instance]>,
++) {
++    let _upload = StageGuard::enter(FrameStage::Upload);
++    rt.frame.clear_default_ui_prepared();
++    renderer.set_fade_stops(rt.fade_stops());
++    sync_effect_slices(renderer, rt);
++    let before = crate::compose::paint::AtlasPrepareBefore::capture(rt);
++    let paint = rt.paint_buffers_mut();
++    match records {
++        Some(records) => {
++            // Nothing the runtime knows about its own list holds for this one.
++            renderer.core.uploads.invalidate_ui_baseline();
++            renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, records, size);
++        }
++        None => renderer.prepare_ui(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size),
++    }
++    before.invalidate_if_evicted(rt);
++}
++
+ #[cfg(test)]
+ mod post_step_unchanged_tests {
+     use std::cell::RefCell;
+--- a/crates/rune-render-core/src/layers_core/mod.rs
++++ b/crates/rune-render-core/src/layers_core/mod.rs
+@@ -85,6 +85,8 @@
+     pub spare_policy: SparePolicy,
+     pub explicit_formats: Vec<rune_gpu::TextureFormat>,
+     pub secondary_hdr: bool,
++    /// The system draws every `Kind::BackdropBlur` itself: they draw nothing here.
++    pub native_backdrop_blur: bool,
+     pub hazards: crate::hash_bits::LayerHazards,
+     /// Monotonic frame sequence fed by hosts/runtime so resize-flight tracking observes skipped frames.
+     pub frame_seq: u64,
+@@ -124,6 +126,7 @@
+             spare_policy: SparePolicy::STANDARD,
+             explicit_formats: Vec::new(),
+             secondary_hdr: false,
++            native_backdrop_blur: false,
+             hazards: crate::hash_bits::LayerHazards::default(),
+             frame_seq: 0,
+             top_scopes: Vec::new(),
+--- a/crates/rune-render-core/src/pass.rs
++++ b/crates/rune-render-core/src/pass.rs
+@@ -739,7 +739,8 @@
+ 
+     #[doc(hidden)]
+     pub fn has_active_backdrop_blur_impl(&self, (vw, vh): (u32, u32), cull_root_blurs: bool) -> bool {
+-        vw > 0
++        !self.layers.native_backdrop_blur
++            && vw > 0
+             && vh > 0
+             && self.effects.iter().any(|(at, i)| {
+                 i.kind() == Some(Kind::BackdropBlur)
+--- a/crates/rune-render-fx/src/backdrop_blur/draw.rs
++++ b/crates/rune-render-fx/src/backdrop_blur/draw.rs
+@@ -108,7 +108,8 @@
+             b.prepared_prefix_sig = None;
+             b.prev_unsubmitted_flush = unsubmitted_flush;
+         }
+-        let any = vw > 0
++        let any = !self.layers.native_backdrop_blur
++            && vw > 0
+             && vh > 0
+             && self.effects.iter().any(|(at, i)| {
+                 i.kind() == Some(Kind::BackdropBlur)
+@@ -389,6 +390,9 @@
+         target: Option<usize>,
+         cull_end: u32,
+     ) {
++        if self.layers.native_backdrop_blur {
++            return;
++        }
+         if target.is_none()
+             && !self.layer_has_shader(None)
+             && self.layer_blend(None) != Blend::PlusLighter

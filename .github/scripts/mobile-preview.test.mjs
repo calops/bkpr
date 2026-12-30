@@ -174,7 +174,7 @@ function apkFixture(t) {
   }
   const { revision } = JSON.parse(readFileSync(join(root, 'nix/mobile-ndk.json'), 'utf8'));
   const tools = 'sdk/build-tools/35.0.0';
-  write('sdk/platforms/android-35/android.jar', '');
+  write('sdk/platforms/android-37.0/android.jar', '');
   write('ndk/source.properties', `Pkg.Revision = ${revision}\n`);
   write(`${tools}/lib/d8.jar`, '');
   write(`${tools}/aapt2`, '');

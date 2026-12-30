@@ -24,6 +24,28 @@ pub const RANGES: Ranges = Ranges {
 /// Highest effective glass tint opacity, so tuned glass never silently turns solid.
 pub const TINT_CAP: f32 = 0.95;
 
+/// What blurs the page behind glass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlassBlur {
+    /// Rune's own shader.
+    #[default]
+    Rune,
+    /// Android, in regions of the page's surface.
+    System,
+    /// Android could, but has blur turned off for now, for example to save power.
+    Paused,
+    /// Nothing: this Android is too old, or its graphics failed to draw the glass. Glass is
+    /// solid whatever the preference says.
+    Unavailable,
+}
+
+impl GlassBlur {
+    /// Whether glass can be drawn as glass now.
+    pub fn works(self) -> bool {
+        matches!(self, Self::Rune | Self::System)
+    }
+}
+
 /// The preference of a fresh install.
 pub fn defaults() -> GlassPreference {
     GlassPreference::defaults(&RANGES)

@@ -26,8 +26,9 @@ from PIL import Image, ImageChops
 from run import require, wait_for
 from android import ACTIVITY, PACKAGE
 from android_checks import check_result, run
-from push import (app_nodes, boot_device, choose_download_folder, close_keyboard, foreground_control, install,
-                  labelled, middle, node_labelled, open_settings, replace, reveal_pairing, tap_foreground, tap_shown)
+from push import (app_nodes, boot_device, choose_download_folder, close_keyboard, foreground_control,
+                  glass_unavailable, install, labelled, launch_visible_home, middle, node_labelled, open_settings, replace,
+                  reveal_pairing, tap_foreground, tap_shown)
 from push_host import Host, SESSION, SSH_PORT, WORKSPACE
 from runtime import digest, native
 from labels import label_control, label_matches
@@ -67,6 +68,11 @@ def selection(args):
 def mode_selection(args):
     upgrade_checks = (UPGRADE,) if args.upgrade_from else ()
     not_applicable = () if args.upgrade_from else (UPGRADE,)
+    if args.upgrade_only:
+        require(upgrade_checks, "--upgrade-only needs --upgrade-from")
+        return check_result(args, upgrade_checks, mode="upgrade-only",
+                            skipped=(REFUSE, ROLE, WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
+                            not_applicable=not_applicable)
     if args.role_only:
         return check_result(args, (*upgrade_checks, REFUSE, ROLE), mode="role-only",
                             skipped=(WRITE, ALLOW, DENY, SHADE, BACKGROUND, RESUME, DELETE),
@@ -492,9 +498,9 @@ def upgrade_settings(lab):
     return {path: value for value, path in (line.split(maxsplit=1) for line in listing.splitlines())}
 
 
-def show_blur(lab, save):
+def show_blur(lab, save, *, slint=False):
     """Open Settings from Home and require the stored blur radius, which is no app's default."""
-    open_settings(lab)
+    open_settings(lab, slint=slint)
     for remaining in reversed(range(4)):
         try:
             foreground_control(lab, f"{BLUR} px", save=save, text_only=True, timeout=6)
@@ -512,7 +518,7 @@ def choose_appearance(lab):
     lab.shell("store a glass preference", "run-as", PACKAGE, "sh", "-c",
               shlex.quote(f"umask 077; printf %s {shlex.quote(stored)} > files/appearance.json"))
     lab.restart()
-    show_blur(lab, "before-upgrade-settings")
+    show_blur(lab, "before-upgrade-settings", slint=True)
 
 
 def upgrade(lab, old, new, proof, screen=None):
@@ -523,21 +529,28 @@ def upgrade(lab, old, new, proof, screen=None):
     before, key = upgrade_settings(lab), lab.device_key()
     require(key, "The Slint app did not export a device key before upgrade")
     packages = replace(lab, old, new)
+    after_install = upgrade_settings(lab)
+    evidence = proof["upgrade"] = {**packages, "files_before": before, "files_after_install": after_install}
+    require(before == after_install, "The in-place APK install changed saved preference bytes")
     if screen:
         set_screen(lab, screen)
     proof["display_before_upgrade"], proof["display"] = proof["display"], display(lab)
-    lab.launch()
-    # The session card needs the saved host, its pin, the device key and the attached session.
-    foreground_control(lab, SESSION, save="upgraded-home")
+    # The workspace summary needs the saved host, pin, device key and attachment.
+    launch_visible_home(lab, WORKSPACE, save="upgraded-home")
     require(lab.device_key() == key, "The upgrade replaced the device key")
-    show_blur(lab, "upgraded-settings")
-    open_settings(lab)
+    if int(lab.receipt["sdk"]) < 37:
+        open_settings(lab)
+        glass_unavailable(lab, "upgraded-glass-unavailable")
+        appearance_ui = "unavailable on this device"
+    else:
+        show_blur(lab, "upgraded-settings")
+        open_settings(lab)
+        appearance_ui = f"{BLUR} px"
     foreground_control(lab, FOLDER, save="upgraded-download-folder", text_only=True)
     lab.key("BACK")
     foreground_control(lab, SESSION)
     after = upgrade_settings(lab)
-    proof["upgrade"] = {**packages, "files_before": before, "files_after": after,
-                        "device_key_preserved": True, "download_folder": FOLDER}
+    evidence.update(files_after=after, device_key_preserved=True, download_folder=FOLDER, appearance_ui=appearance_ui)
     changed = sorted(path for path, value in before.items() if after.get(path) != value)
     require(not changed, f"The upgrade changed persisted settings: {changed}")
 
@@ -669,7 +682,7 @@ def exercise(args, root, owned, proof):
     owned.command([native("openssl"), "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                    "-subj", "/CN=Bkpr private consent fixture", "-keyout", host_root / "ca.key", "-out", ca])
     host = Host(args.pair, owned, host_root, ca, proof)
-    lab = boot_device(args, root, owned, args.out, api=args.api)
+    lab = boot_device(args, root, owned, args.out, api=args.api, gpu=args.gpu)
     proof["emulator"] = lab.receipt
     try:
         screen = SMALL_SCREEN if args.small_screen else None
@@ -685,10 +698,13 @@ def exercise(args, root, owned, proof):
             foreground_control(lab, SESSION, save="before-upgrade-home")
             choose_appearance(lab)
             lab.shell("make the upgrade fixture download folder", "mkdir", "-p", f"/sdcard/{FOLDER}")
-            choose_download_folder(lab, FOLDER, save="before-upgrade")
+            choose_download_folder(lab, FOLDER, save="before-upgrade", slint=True)
             lab.key("BACK")
             foreground_control(lab, SESSION)
             upgrade(lab, first, args.apk, proof, screen)
+            if args.upgrade_only:
+                close(lab, host, proof)
+                return
 
         if not args.background_only:
             decide_role(lab, host, proof)
@@ -746,7 +762,11 @@ def main():
     options.add_argument("--upgrade-from", type=lambda path: Path(path).absolute(),
                          help="onboard with this Slint APK, then install the Rune APK given to --apk")
     options.add_argument("--api", default="35", help="Android API level of the system image in --sdk")
+    options.add_argument("--gpu", choices=("swiftshader", "lavapipe"), default="swiftshader",
+                         help="owned emulator renderer; check the actual selection in emulator.log")
     only = options.add_mutually_exclusive_group()
+    only.add_argument("--upgrade-only", action="store_true",
+                      help="verify only the Slint-to-Rune upgrade and the preferences it preserves")
     only.add_argument("--role-only", action="store_true",
                       help="check only that finger taps refuse and approve a Coordinator")
     only.add_argument("--background-only", action="store_true",

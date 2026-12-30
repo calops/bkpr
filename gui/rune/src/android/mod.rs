@@ -6,6 +6,8 @@
 //! would.
 
 use crate::app;
+use crate::appearance::GlassBlur;
+use crate::glass_plan;
 use crate::identity::{DeviceKey, Identities};
 use crate::model::{Event, UploadSource};
 use crate::worker::{BarFrame, Device, PushService, Services, Sink};
@@ -16,6 +18,8 @@ use bkpr_mobile_core::push::PushTap;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::jboolean;
 use jni::{EnvUnowned, errors::LogErrorAndDefault, vm::JavaVM};
+use rune::android::{BlurRegion, ForegroundSplit};
+use rune::render::Instance;
 use std::path::PathBuf;
 use std::{
     ffi::c_void,
@@ -130,6 +134,24 @@ fn paper_bars(bridge: &Bridge, frame: BarFrame, exact: bool) {
     }
 }
 
+/// Divides a painted frame between the page, which Android blurs, and the foreground above it.
+fn divide(records: &[Instance]) -> Option<ForegroundSplit> {
+    let plan = glass_plan::plan(records)?;
+    let (split, own) = plan.divide(records);
+    let regions = plan.regions.iter().map(|region| BlurRegion {
+        bounds: region.bounds,
+        radii: region.radii,
+        alpha: region.alpha,
+        sigma: region.sigma,
+    });
+    Some(ForegroundSplit {
+        split,
+        records: own,
+        regions: regions.collect(),
+        dialog: plan.dialog,
+    })
+}
+
 impl Device for Phone {
     fn configure_downloads(&self, system: bool) {
         self.files.configure_downloads(system);
@@ -146,6 +168,18 @@ impl Device for Phone {
     fn paper_bars(&self, papers: BarFrame, exact: bool) {
         *BAR_PAPERS.lock().unwrap() = Some((papers, exact));
         paper_bars(&self.bridge, papers, exact);
+    }
+
+    fn glass_blur(&self) -> GlassBlur {
+        if rune::android::supports_blur_regions() {
+            GlassBlur::System
+        } else {
+            GlassBlur::Unavailable
+        }
+    }
+
+    fn system_glass(&self, on: bool) {
+        rune::android::set_foreground_planner(on.then_some(divide));
     }
 
     fn open_distributor_listing(&self) {

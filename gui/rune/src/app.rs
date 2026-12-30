@@ -3,17 +3,18 @@
 //! Views only read [`AppState`] and turn gestures into model intents; every side effect goes
 //! through [`AppState::flush`] to the selected [`Backend`].
 
-use crate::appearance::{self, GlassPreference, RANGES};
+use crate::appearance::{self, GlassBlur, GlassPreference, RANGES};
 use crate::back::{BackGesture, BackLayer, PaperTravel, Shown};
 use crate::chat::{Chat, editor_selection, retire_editor};
 use crate::consent::PromptId;
 use crate::fonts::CellMetrics;
+use crate::glass_plan::Layer;
 use crate::model::{
     Command, Downloads, Event, Fault, Modal, Model, Occurrence, Page, SubmitFate, UsageRef,
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
-use crate::ui::{COMPOSER_HEIGHT, announced, body, spinner, washed};
+use crate::ui::{COMPOSER_HEIGHT, announced, begins, body, spinner, washed};
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::chat::{Arrivals, JumpHold};
@@ -220,6 +221,15 @@ impl AppState {
         change(&mut self.model);
         if let Some(editor) = self.model.chat.as_mut().and_then(|chat| chat.editor.take()) {
             self.stand_in = Some(std::mem::replace(&mut self.composer, editor));
+        }
+    }
+
+    /// What blurs the page behind glass, given whether the system asks for less transparency.
+    fn glass_blur(&self, reduced: bool) -> GlassBlur {
+        match self.device.as_ref().map(|device| device.glass_blur()) {
+            Some(GlassBlur::System) if reduced => GlassBlur::Paused,
+            Some(blur) => blur,
+            None => GlassBlur::Rune,
         }
     }
 
@@ -800,6 +810,9 @@ pub fn live_app(
         }
     }
     let device = services.device.clone();
+    if let Some(device) = &device {
+        device.system_glass(model.appearance.glass);
+    }
     let initial_alert = services.initial_alert.take();
     let worker = Worker::spawn(services, sink)?;
     Ok(app.init(move || {
@@ -876,7 +889,11 @@ const TYPE_SCALES: (f32, f32) = (0.8, 2.0);
 /// The root view: the presented page, safe-area insets, modals and the toast.
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.press_on_return();
-    let p = Palette::with(cx.system_dark(), s.model.appearance);
+    let blur = s.glass_blur(cx.system_reduced_transparency());
+    let p = Palette::drawn(cx.system_dark(), s.model.appearance, blur);
+    if let Some(device) = &s.device {
+        device.system_glass(p.glass_on());
+    }
     s.gesture.present(cx.is_reduced_motion());
     s.jump_hold.present();
     s.type_scale
@@ -927,6 +944,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .paint_order(i16::from(depth(page)))
             .exit_fill(page_paper(page, &p))
+            .children(begins(Layer::Cover, &p))
     };
     let travel = s.travel(BackLayer::Page);
     let mut route = motion::route_page(

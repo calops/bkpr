@@ -1,8 +1,8 @@
 //! Rune's own tests of the modules that Bkpr's patches change most: Android keys, the input
-//! connection, the editor, and caret following. The modules and tests are links into the prepared
-//! Rune source, over the runtime they drive, because Rune's whole test binary needs about 24 GB
-//! of memory to build. No production code is stood in for; four test modules that
-//! `machine.rs` declares are empty here.
+//! connection, the editor, caret following, and what a divided frame redraws. The modules and
+//! tests are links into the prepared Rune source, over the runtime they drive, because Rune's
+//! whole test binary needs about 24 GB of memory to build. No production code is stood in for;
+//! four test modules that `machine.rs` declares are empty here.
 #![cfg(test)]
 #![allow(dead_code, unused_imports)]
 
@@ -51,6 +51,9 @@ mod platform {
         mod input_tests;
         pub mod machine;
         pub mod memory;
+        mod surface {
+            mod retained;
+        }
         pub mod touch;
     }
 }
