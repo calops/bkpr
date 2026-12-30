@@ -1669,7 +1669,18 @@ mod tests {
             pid: 41,
             birth: "birth".into(),
             cwd: "/fixture".into(),
-            managed: None,
+            managed: Some(bkpr_protocol::ManagedHarness {
+                launch_id: "fixture-launch".into(),
+                conversation: None,
+                error: None,
+                first_prompt_submitted_at_ms: None,
+                model: Some(std::sync::Arc::new(bkpr_protocol::HarnessModel {
+                    kind: bkpr_protocol::HarnessModelKind::LastUsed,
+                    id: "adapter/code/model-2026-12-30".into(),
+                    provider: None,
+                    label: Some("Example model".into()),
+                })),
+            }),
             launch_selector: None,
             durable_integration: Some(false),
             integration_resolved: true,
@@ -1701,9 +1712,30 @@ mod tests {
             popup
                 .rows
                 .iter()
+                .any(|row| row.text == "Last used model: Example model")
+        );
+        assert!(
+            popup
+                .rows
+                .iter()
+                .any(|row| row.text == "Model ID: adapter/code/model-2026-12-30")
+        );
+        assert!(
+            popup
+                .rows
+                .iter()
                 .any(|row| row.role == Role::Error && row.text.contains("engine error"))
         );
         snapshot.pane_id = "foreign".into();
+        let popup = build_content(&registry, &target, &ProjectSlots::default(), |_| {
+            Some(&snapshot)
+        })
+        .unwrap();
+        assert!(!popup.rows.iter().any(|row| row.text.contains("Codex")
+            || row.text.contains("engine error")
+            || row.text.contains("Example model")));
+        snapshot.pane_id = "terminal".into();
+        snapshot.program_identity.as_mut().unwrap().birth = "previous".into();
         let popup = build_content(&registry, &target, &ProjectSlots::default(), |_| {
             Some(&snapshot)
         })
@@ -1712,15 +1744,8 @@ mod tests {
             !popup
                 .rows
                 .iter()
-                .any(|row| row.text.contains("Codex") || row.text.contains("engine error"))
+                .any(|row| row.text.contains("Codex") || row.text.contains("Example model"))
         );
-        snapshot.pane_id = "terminal".into();
-        snapshot.program_identity.as_mut().unwrap().birth = "previous".into();
-        let popup = build_content(&registry, &target, &ProjectSlots::default(), |_| {
-            Some(&snapshot)
-        })
-        .unwrap();
-        assert!(!popup.rows.iter().any(|row| row.text.contains("Codex")));
     }
 
     #[test]

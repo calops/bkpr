@@ -1,8 +1,12 @@
 use crate::tiling;
-use crate::{metadata::ProjectSpan, project_colors::ProjectPalette};
+use crate::{
+    metadata::{ModelCaption, ProjectSpan, pane_model},
+    project_colors::ProjectPalette,
+};
 use bkpr_protocol::*;
 use bkpr_tui_framework::button::{ChoiceLabels, ChoiceRow};
 use bkpr_tui_framework::tree_guides::{Focus, Prefix};
+use bkpr_tui_framework::window::FittedCaption as SidebarCaptionPart;
 use bkpr_tui_framework::{BackgroundSpan, ForegroundSpan, Rect, Role, RoleSpan, Theme, UiSurface};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -215,51 +219,6 @@ impl SessionGroup {
             (true, SessionStatus::Online) => Some('\u{f048d}'),
             (true, SessionStatus::Offline | SessionStatus::Rejected) => Some('\u{f048e}'),
             _ => self.status.badge().chars().next(),
-        }
-    }
-}
-
-#[derive(Default)]
-struct SidebarCaptionPart<'a> {
-    text: &'a str,
-    width: u16,
-    ellipsis: bool,
-}
-impl<'a> SidebarCaptionPart<'a> {
-    fn fit(text: &'a str, width: u16) -> Self {
-        use unicode_segmentation::UnicodeSegmentation as _;
-        if width == 0 {
-            return Self::default();
-        }
-        let mut columns = 0;
-        let mut ellipsis_end = 0;
-        let mut ellipsis_columns = 0;
-        for (offset, glyph) in text.grapheme_indices(true) {
-            let advance = unicode_width::UnicodeWidthStr::width(glyph);
-            if columns + advance > usize::from(width) {
-                return Self {
-                    text: &text[..ellipsis_end],
-                    width: ellipsis_columns + 1,
-                    ellipsis: true,
-                };
-            }
-            columns += advance;
-            if columns < usize::from(width) {
-                ellipsis_end = offset + glyph.len();
-                ellipsis_columns = columns as u16;
-            }
-        }
-        Self {
-            text,
-            width: columns as u16,
-            ellipsis: false,
-        }
-    }
-
-    fn push_to(&self, caption: &mut String) {
-        caption.push_str(self.text);
-        if self.ellipsis {
-            caption.push('…');
         }
     }
 }
@@ -999,58 +958,62 @@ fn sidebar_pane_label(
     (label, title_start as u16..title_start as u16 + name.width)
 }
 
-fn sidebar_branch(pane: &PaneInfo, width: u16) -> String {
-    let Some(project) = &pane.project else {
-        return String::new();
+fn sidebar_detail(label: &mut String, pane: &PaneInfo, known: Option<&PaneSnapshot>, width: u16) {
+    let model = pane_model(pane, known);
+    let project = pane.project.as_ref();
+    let (marker, branch, ci) = match project.map(|project| (project, project.repository.as_ref())) {
+        Some((project, Some(repository))) => {
+            let marker = match project.state {
+                ProjectState::Ready => project
+                    .ci
+                    .as_ref()
+                    .and_then(|ci| ci.change_request.as_ref())
+                    .map_or("\u{f062c}", |request| crate::ci::request(request.state).0),
+                ProjectState::Loading => "\u{f0996}",
+                ProjectState::Error | ProjectState::NotRepository => "!",
+            };
+            (
+                marker,
+                repository.branch.as_deref().unwrap_or("detached"),
+                project.ci.is_some() && width >= 6,
+            )
+        }
+        Some((project, None)) if project.state == ProjectState::Loading => {
+            ("", "Git loading…", false)
+        }
+        Some((project, None)) if project.state == ProjectState::Error => {
+            ("", "Git unavailable", false)
+        }
+        _ => {
+            if let Some(caption) = model.and_then(|model| ModelCaption::fit(model, width)) {
+                caption.push_to(label);
+            }
+            return;
+        }
     };
-    let Some(repository) = &project.repository else {
-        return match project.state {
-            ProjectState::Loading => "Git loading…".into(),
-            ProjectState::Error => "Git unavailable".into(),
-            _ => String::new(),
-        };
-    };
-    // Freshness owns the existing icon cell, not branch/count columns. Cached
-    // facts keep their geometry and semantic ink while their status changes.
-    let marker = match project.state {
-        ProjectState::Ready => project
-            .ci
-            .as_ref()
-            .and_then(|ci| ci.change_request.as_ref())
-            .map_or("\u{f062c}", |request| crate::ci::request(request.state).0),
-        ProjectState::Loading => "\u{f0996}",
-        ProjectState::Error | ProjectState::NotRepository => "!",
-    };
-    if width < 2 {
-        return if width == 0 {
-            String::new()
-        } else {
-            marker.into()
-        };
+    if width == 0 {
+        return;
     }
-    let badge = if project.ci.is_some() && width >= 6 {
-        format!(" {} ", crate::ci::WORKFLOW)
-    } else {
-        String::new()
-    };
-    let width = width.saturating_sub(unicode_width::UnicodeWidthStr::width(badge.as_str()) as u16);
-    let branch = repository.branch.as_deref().unwrap_or("detached");
-    // Only observed committed totals correspond to main's branch-versus-base
-    // counts. Missing comparison data is not a fabricated zero.
-    let counts = repository
-        .committed
-        .map(|changes| format!(" +{} -{}", changes.insertions, changes.deletions))
-        .unwrap_or_default();
-    let reserved = unicode_width::UnicodeWidthStr::width(counts.as_str());
-    let counts = if reserved + 5 <= usize::from(width) {
-        counts.as_str()
-    } else {
-        ""
-    };
-    let available =
-        width.saturating_sub((unicode_width::UnicodeWidthStr::width(counts) + 2) as u16);
-    let branch = bkpr_tui_framework::window::fit(branch, available);
-    format!("{marker} {branch}{counts}{badge}")
+    let badge_width = if ci { 3 } else { 0 };
+    let marker_width = if marker.is_empty() { 0 } else { 2 };
+    let width = width - badge_width;
+    let branch_width = u16::try_from(bkpr_tui_framework::text_width(branch))
+        .unwrap_or(u16::MAX)
+        .saturating_add(marker_width);
+    let model = ModelCaption::beside(model, width, branch_width, marker_width + 3);
+    let branch_width =
+        width.saturating_sub(model.as_ref().map_or(0, ModelCaption::width_with_separator));
+    label.push_str(marker);
+    if branch_width > marker_width && marker_width > 0 {
+        label.push(' ');
+    }
+    SidebarCaptionPart::fit(branch, branch_width.saturating_sub(marker_width)).push_to(label);
+    if let Some(model) = model {
+        model.push_after(label);
+    }
+    if ci {
+        write!(label, " {} ", crate::ci::WORKFLOW).unwrap();
+    }
 }
 
 fn project_label(project: &ProjectSnapshot) -> String {
@@ -1651,11 +1614,12 @@ fn native_row_label(
             }
         }
         SidebarRowKind::Detail { index } => {
-            let pane = &registry.panes[index];
-            label.push_str(&sidebar_branch(
-                pane,
+            sidebar_detail(
+                &mut label,
+                &registry.panes[index],
+                known,
                 width.saturating_sub(entry.content_column()),
-            ));
+            );
         }
         SidebarRowKind::Spacer => {}
     }
@@ -1811,7 +1775,7 @@ fn render_chrome(
             ),
             crate::tree::Kind::Native(kind) => {
                 let known = match kind {
-                    SidebarRowKind::Pane { index, .. } => {
+                    SidebarRowKind::Pane { index, .. } | SidebarRowKind::Detail { index } => {
                         session.snapshots.get(&session.registry.panes[index].id)
                     }
                     _ => None,
@@ -2129,11 +2093,16 @@ pub(crate) fn theme_tree_chrome(
             });
         }
         let ci_status = match kind {
-            SidebarRowKind::Detail { index } => registry.panes[index]
-                .project
-                .as_ref()
-                .and_then(|project| project.ci.as_ref())
-                .map(crate::ci::state),
+            SidebarRowKind::Detail { index }
+                if row_width.saturating_sub(entry.content_column()) >= 6 =>
+            {
+                registry.panes[index]
+                    .project
+                    .as_ref()
+                    .filter(|project| project.repository.is_some())
+                    .and_then(|project| project.ci.as_ref())
+                    .map(crate::ci::state)
+            }
             SidebarRowKind::Workspace {
                 index,
                 collapsed: true,
@@ -2159,7 +2128,7 @@ pub(crate) fn theme_tree_chrome(
             let cells = &surface.frame.rows[usize::from(row)].cells[..usize::from(sidebar.width)];
             if let Some(x) = cells
                 .iter()
-                .position(|cell| cell.text == crate::ci::WORKFLOW)
+                .rposition(|cell| cell.text == crate::ci::WORKFLOW)
             {
                 spans.push(RoleSpan {
                     rect: Rect {
@@ -2192,7 +2161,9 @@ pub(crate) fn theme_tree_chrome(
         }
         if let SidebarRowKind::Detail { index: pane_index } = kind
             && let Some(project) = &registry.panes[pane_index].project
-            && project.state != ProjectState::Ready
+            && (project.state == ProjectState::Loading
+                || project.state == ProjectState::Error
+                || project.state == ProjectState::NotRepository && project.repository.is_some())
         {
             spans.push(RoleSpan {
                 rect: Rect {
@@ -2207,50 +2178,6 @@ pub(crate) fn theme_tree_chrome(
                     Role::Error
                 },
             });
-        }
-        if let SidebarRowKind::Detail { index: pane_index } = kind
-            && let Some(project) = &registry.panes[pane_index].project
-            && let Some(changes) = project
-                .repository
-                .as_ref()
-                .and_then(|repository| repository.committed)
-        {
-            let added = changes.insertions.checked_ilog10().unwrap_or(0) as usize + 1;
-            let removed = changes.deletions.checked_ilog10().unwrap_or(0) as usize + 1;
-            let badge_width = if project.ci.is_some() { 3 } else { 0 };
-            let available = usize::from(sidebar.width.saturating_sub(entry.content_column()))
-                .saturating_sub(badge_width);
-            if added + removed + 9 <= available {
-                let y = row;
-                let cells = &surface.frame.rows[usize::from(y)].cells[..usize::from(sidebar.width)];
-                if let Some(end) = cells
-                    .iter()
-                    .rposition(|cell| cell.text != " " && cell.text != crate::ci::WORKFLOW)
-                    && let Some(remove_x) = (end + 1).checked_sub(removed + 1)
-                    && let Some(add_x) = remove_x.checked_sub(added + 2)
-                    && cells[remove_x].text == "-"
-                    && cells[add_x].text == "+"
-                {
-                    spans.push(RoleSpan {
-                        rect: Rect {
-                            x: add_x as u16,
-                            y,
-                            width: added as u16 + 1,
-                            height: 1,
-                        },
-                        role: Role::Success,
-                    });
-                    spans.push(RoleSpan {
-                        rect: Rect {
-                            x: remove_x as u16,
-                            y,
-                            width: removed as u16 + 1,
-                            height: 1,
-                        },
-                        role: Role::Error,
-                    });
-                }
-            }
         }
         if let SidebarRowKind::Pane {
             index: pane_index, ..
@@ -3696,7 +3623,7 @@ mod tests {
     }
 
     #[test]
-    fn refreshing_sidebar_preserves_cached_labels_counts_colors_and_hit_geometry() {
+    fn refreshing_sidebar_preserves_cached_labels_colors_and_hit_geometry() {
         let (mut pane, snapshot) = capture_fixture();
         let mut project = project_fixture();
         project.repository.as_mut().unwrap().committed = Some(ChangeSummary {
@@ -3765,10 +3692,12 @@ mod tests {
             }
         }
         for width in 0..=40 {
-            let ready = sidebar_branch(&pane, width);
+            let mut ready = String::new();
+            sidebar_detail(&mut ready, &pane, Some(&snapshot), width);
             let mut stale = pane.clone();
             stale.project.as_mut().unwrap().state = ProjectState::Loading;
-            let loading = sidebar_branch(&stale, width);
+            let mut loading = String::new();
+            sidebar_detail(&mut loading, &stale, Some(&snapshot), width);
             assert!(unicode_width::UnicodeWidthStr::width(loading.as_str()) <= usize::from(width));
             assert_eq!(
                 ready.chars().skip(1).collect::<String>(),
@@ -3975,17 +3904,6 @@ mod tests {
         pane.harness.as_mut().unwrap().kind = HarnessKind::Codex;
         pane.harness_status = Some(working_record(Some("codex")));
         pane.project = Some(project_fixture());
-        pane.project
-            .as_mut()
-            .unwrap()
-            .repository
-            .as_mut()
-            .unwrap()
-            .committed = Some(ChangeSummary {
-            insertions: 10,
-            deletions: 4,
-            ..ChangeSummary::default()
-        });
         let mut registry = capture_registry(&pane);
         let mut native = pane.clone();
         native.id = "native-active".into();
@@ -4084,18 +4002,16 @@ mod tests {
                 }
             }
             assert_eq!(logo.style.background_source, background);
-            let detail = &surface.frame.rows[pane_y + 1].cells;
-            let added = detail.iter().find(|cell| cell.text == "+").unwrap();
-            let removed = detail.iter().find(|cell| cell.text == "-").unwrap();
+            let branch = surface.frame.rows[pane_y + 1]
+                .cells
+                .iter()
+                .find(|cell| cell.text == "/")
+                .unwrap();
             assert_eq!(
-                added.style.foreground_source,
-                theme.ink(Role::Success, active)
+                branch.style.foreground_source,
+                theme.ink(Role::Muted, active)
             );
-            assert_eq!(
-                removed.style.foreground_source,
-                theme.ink(Role::Error, active)
-            );
-            assert_eq!(added.style.background_source, background);
+            assert_eq!(branch.style.background_source, background);
         }
     }
     #[test]
@@ -4761,6 +4677,64 @@ mod tests {
             },
         };
         (pane, snapshot)
+    }
+
+    #[test]
+    fn sidebar_shows_live_model_without_git_and_does_not_restore_diff_counts() {
+        use std::sync::Arc;
+
+        let (mut pane, mut snapshot) = capture_fixture();
+        pane.harness.as_mut().unwrap().managed = Some(ManagedHarness {
+            launch_id: "fixture-launch".into(),
+            conversation: None,
+            error: None,
+            first_prompt_submitted_at_ms: None,
+            model: Some(Arc::new(HarnessModel {
+                kind: HarnessModelKind::Selected,
+                id: "local/exact-model".into(),
+                provider: None,
+                label: Some("試験".into()),
+            })),
+        });
+        let mut surface = capture_surface();
+        capture_chrome(&mut surface, &pane, &snapshot);
+        assert!(painted_text(&surface).contains("試験"));
+
+        let mut project = project_fixture();
+        project.repository.as_mut().unwrap().committed = Some(ChangeSummary {
+            insertions: 13,
+            deletions: 7,
+            ..ChangeSummary::default()
+        });
+        pane.project = Some(project);
+        let managed = pane.harness.as_mut().unwrap().managed.as_mut().unwrap();
+        managed.model = Some(Arc::new(HarnessModel {
+            kind: HarnessModelKind::LastUsed,
+            id: "next".into(),
+            provider: None,
+            label: None,
+        }));
+        capture_chrome(&mut surface, &pane, &snapshot);
+        let label = painted_text(&surface);
+        assert!(label.contains("feature/") && label.contains(" · next"));
+        assert!(!label.contains("試験") && !label.contains("+13") && !label.contains("-7"));
+
+        snapshot.program_identity.as_mut().unwrap().birth = "previous".into();
+        capture_chrome(&mut surface, &pane, &snapshot);
+        assert!(!painted_text(&surface).contains(" · next"));
+
+        pane.harness
+            .as_mut()
+            .unwrap()
+            .managed
+            .as_mut()
+            .unwrap()
+            .model = None;
+        snapshot.program_identity.as_mut().unwrap().birth = "100".into();
+        capture_chrome(&mut surface, &pane, &snapshot);
+        let label = painted_text(&surface);
+        assert!(label.contains("feature/"));
+        assert!(!label.contains("last:") && !label.contains("+13") && !label.contains("-7"));
     }
 
     fn capture_registry(pane: &PaneInfo) -> RegistrySnapshot {

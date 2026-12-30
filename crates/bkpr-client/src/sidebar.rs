@@ -212,13 +212,15 @@ impl Sidebar {
                                 projected: visible,
                             },
                         });
-                        if pane.project.as_ref().is_some_and(|project| {
-                            project.repository.is_some()
-                                || matches!(
-                                    project.state,
-                                    ProjectState::Loading | ProjectState::Error
-                                )
-                        }) {
+                        if crate::metadata::pane_model(pane, None).is_some()
+                            || pane.project.as_ref().is_some_and(|project| {
+                                project.repository.is_some()
+                                    || matches!(
+                                        project.state,
+                                        ProjectState::Loading | ProjectState::Error
+                                    )
+                            })
+                        {
                             self.rows.push(Row {
                                 target: Some(target),
                                 kind: RowKind::Detail { index },

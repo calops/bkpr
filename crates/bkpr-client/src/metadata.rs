@@ -2,10 +2,11 @@
 //! ui.rs::PopupContent/PopupRow/tooltip (Copyright (c) 2026 Rémi Labeyrie, MIT).
 //! Only supplied protocol facts are projected; no terminal or provider reads.
 use bkpr_protocol::{
-    ChangeSummary, PaneInfo, PaneSnapshot, PaneStatus, ProjectSnapshot, ProjectState,
-    RegistrySnapshot,
+    ChangeSummary, HarnessModel, HarnessModelKind, PaneInfo, PaneSnapshot, PaneStatus,
+    ProjectSnapshot, ProjectState, RegistrySnapshot,
 };
 use bkpr_tui_framework::button::Button;
+use bkpr_tui_framework::window::FittedCaption;
 use bkpr_tui_framework::{Rect, Role, RoleSpan};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -282,6 +283,57 @@ pub(crate) fn pane_title<'a>(pane: &'a PaneInfo, known: Option<&PaneSnapshot>) -
     harness.kind.display_title(title)
 }
 
+pub(crate) fn pane_model<'a>(
+    pane: &'a PaneInfo,
+    known: Option<&PaneSnapshot>,
+) -> Option<&'a HarnessModel> {
+    harness_model(crate::controller::recognized_harness(pane, known)?)
+}
+
+fn harness_model(harness: &bkpr_protocol::HarnessInfo) -> Option<&HarnessModel> {
+    harness.managed.as_ref()?.model.as_deref()
+}
+
+const MODEL_SEPARATOR: &str = " · ";
+const MODEL_SEPARATOR_WIDTH: u16 = 3;
+
+pub(crate) struct ModelCaption<'a>(FittedCaption<'a>);
+
+impl<'a> ModelCaption<'a> {
+    pub(crate) fn fit(model: &'a HarnessModel, width: u16) -> Option<Self> {
+        let name = FittedCaption::fit(model.display_name(), width);
+        (name.width > u16::from(name.ellipsis)).then_some(Self(name))
+    }
+
+    pub(crate) fn beside(
+        model: Option<&'a HarnessModel>,
+        width: u16,
+        preferred_neighbor: u16,
+        minimum_neighbor: u16,
+    ) -> Option<Self> {
+        let model = model?;
+        let body = width.checked_sub(MODEL_SEPARATOR_WIDTH)?;
+        let maximum = body.checked_sub(preferred_neighbor.min(minimum_neighbor))?;
+        let available = (body / 2)
+            .max(body.saturating_sub(preferred_neighbor))
+            .max(3);
+        Self::fit(model, maximum.min(available))
+    }
+
+    pub(crate) fn width_with_separator(&self) -> u16 {
+        MODEL_SEPARATOR_WIDTH + self.0.width
+    }
+
+    pub(crate) fn push_after(&self, label: &mut String) {
+        label.push_str(MODEL_SEPARATOR);
+        self.push_to(label);
+    }
+
+    pub(crate) fn push_to(&self, label: &mut String) {
+        self.0.push_to(label);
+    }
+}
+
 pub(crate) fn content(
     pane: &PaneInfo,
     registry: &RegistrySnapshot,
@@ -333,6 +385,24 @@ pub(crate) fn content(
         ),
         Role::Muted,
     );
+    if let Some(model) = harness.and_then(harness_model) {
+        let caption = match model.kind {
+            HarnessModelKind::Selected => "Selected model",
+            HarnessModelKind::LastUsed => "Last used model",
+        };
+        let name = model.display_name();
+        push(&mut rows, format!("{caption}: {name}"), Role::Panel);
+        if name != model.id {
+            push(&mut rows, format!("Model ID: {}", model.id), Role::Muted);
+        }
+        if let Some(provider) = &model.provider {
+            push(
+                &mut rows,
+                format!("Model provider: {provider}"),
+                Role::Muted,
+            );
+        }
+    }
     if let Some(harness) = harness.filter(|h| h.managed.is_some()) {
         if harness
             .managed
