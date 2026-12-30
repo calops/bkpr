@@ -498,20 +498,19 @@ impl Tree {
         }
         self.refresh_viewport();
     }
-    fn cursor_visible(&self) -> bool {
+    fn cursor_anchor_visible(&self) -> bool {
         let Some(cursor) = &self.cursor else {
             return false;
         };
         let height = self.viewport_rows();
         let scroll = self.scroll.min(self.rows.len().saturating_sub(height));
-        self.rows[scroll..]
-            .iter()
-            .take(height)
-            .any(|row| row.target.as_ref() == Some(cursor))
+        self.rows[scroll..].iter().take(height).any(|row| {
+            (row.branch() || row.kind == Kind::Session) && row.target.as_ref() == Some(cursor)
+        })
     }
 
     fn rebuild(&mut self) {
-        let keep_visible = self.active && self.cursor_visible();
+        let keep_visible = self.active && self.cursor_anchor_visible();
         self.navigation.rows.clear();
         self.pane_rows.clear();
         let multi = self.sessions.len() > 1 || self.session_roots;
@@ -708,7 +707,7 @@ impl Tree {
             row.continuations = continuations;
         }
         // Only restore visibility lost to the rebuild, not to manual scrolling.
-        if keep_visible && !self.cursor_visible() {
+        if keep_visible && !self.cursor_anchor_visible() {
             self.navigation.request_reveal();
         }
     }
@@ -1107,14 +1106,19 @@ mod tests {
         assert_eq!(tree.cursor, Some(root(owner(1))));
     }
 
-    fn with_first_model(source: &Session) -> Arc<Session> {
+    fn with_model(source: &Session, pane: &str) -> Arc<Session> {
         use bkpr_protocol::{
             HarnessInfo, HarnessKind, HarnessModel, HarnessModelKind, ManagedHarness,
         };
         let mut session = source.clone();
         let registry = Arc::make_mut(&mut session.registry);
         registry.revision += 1;
-        registry.panes[0].harness = Some(HarnessInfo {
+        let pane = registry
+            .panes
+            .iter_mut()
+            .find(|entry| entry.id == pane)
+            .unwrap();
+        pane.harness = Some(HarnessInfo {
             kind: HarnessKind::Claude,
             pid: 41,
             birth: "fixture".into(),
@@ -1145,7 +1149,7 @@ mod tests {
     fn first_model_row_keeps_keyboard_selection_visible_on_arrival_and_removal() {
         let owner = owner(0);
         let source = session(owner, SessionStatus::Online, true);
-        let modeled = with_first_model(&source);
+        let modeled = with_model(&source, "first");
         let target = native(
             owner,
             SidebarTarget::Pane {
@@ -1178,6 +1182,51 @@ mod tests {
         assert_eq!(tree.cursor.as_ref(), Some(&target));
         assert_eq!(tree.scroll, manual_scroll);
         assert_ne!(tree.rows[tree.scroll].target.as_ref(), Some(&target));
+    }
+
+    #[test]
+    fn model_removal_keeps_the_selected_pane_title_above_its_detail_row() {
+        let owner = owner(0);
+        let source = session(owner, SessionStatus::Online, true);
+        let selected_model = with_model(&source, "first-sibling");
+        let both_models = with_model(&selected_model, "first");
+        let target = native(
+            owner,
+            SidebarTarget::Pane {
+                workspace: "workspace".into(),
+                pane: "first-sibling".into(),
+            },
+        );
+        let mut tree = Tree::new();
+        tree.reconcile(vec![both_models.clone()], owner);
+        tree.enter();
+        tree.select(target.clone());
+        tree.viewport(1);
+        let visible = |tree: &Tree| {
+            let row = &tree.rows[tree.scroll];
+            (row.target.clone(), row.kind)
+        };
+        let title = visible(&tree);
+        assert!(matches!(title.1, Kind::Native(SidebarRowKind::Pane { .. })));
+        assert_eq!(title.0.as_ref(), Some(&target));
+
+        tree.reconcile(vec![selected_model.clone()], owner);
+        assert_eq!(visible(&tree), title);
+
+        tree.reconcile(vec![both_models], owner);
+        tree.scroll_by(1);
+        let detail = visible(&tree);
+        assert!(matches!(
+            detail.1,
+            Kind::Native(SidebarRowKind::Detail { .. })
+        ));
+        assert_eq!(detail.0.as_ref(), Some(&target));
+        let manual_scroll = tree.scroll;
+
+        tree.reconcile(vec![selected_model], owner);
+        assert_eq!(tree.cursor.as_ref(), Some(&target));
+        assert_eq!(tree.scroll, manual_scroll);
+        assert_ne!(visible(&tree), title);
     }
 
     #[test]
