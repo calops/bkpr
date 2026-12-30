@@ -1516,6 +1516,7 @@ mod tests {
             "unrelated",
             "oversized-quota",
             "large-settings",
+            "oversized-settings-model",
             "reordered-small-quota",
         ] {
             let large = "x".repeat(1024 * 1024);
@@ -1537,6 +1538,10 @@ mod tests {
                             "modelProvider":"openai"
                         }
                     }}))?,
+                ],
+                "oversized-settings-model" => vec![
+                    serde_json::to_vec(&quota)?,
+                    format!(r#"{{"method":"thread/settings/updated","params":{{"threadId":"native-thread","threadSettings":{{"modelProvider":"openai","model":"{}"}}}}}}"#, r"\u006d".repeat(64 * 1024)).into_bytes(),
                 ],
                 "reordered-small-quota" => vec![br#"{"result":{"accountId":"fixture-account","rateLimits":{"limitId":"codex","primary":{"usedPercent":42}}},"id":7}"#.to_vec()],
                 _ => unreachable!(),
