@@ -872,19 +872,36 @@ fn push_member(member: &ChannelRosterEntry, editable: bool, scale: f32, rows: &m
     let note = role.or(
         (person.kind == ParticipantKind::User && person.display_name != "You").then_some("You"),
     );
-    let content = row()
-        .px(14.0)
+    let identity = row()
+        .w_full()
         .gap(8.0)
         .center_y()
-        .opacity(if reachable { 1.0 } else { 0.55 })
         .child(name)
         .children(note.map(|note| text(note).font(sans(12.0 * scale, 400.0)).color(p.muted)));
     let id = person.id.as_ref();
-    let label = if reachable {
+    let mut label = if reachable {
         format!("Mention {}", person.display_name)
     } else {
         format!("{} can't be mentioned right now", person.display_name)
     };
+    let model = member.model.as_deref().map(|model| {
+        let caption = model.display_name();
+        label.push_str(", ");
+        label.push_str(caption);
+        text(caption.to_owned())
+            .key("member-model")
+            .w_full()
+            .font(sans(11.0 * scale, 400.0))
+            .color(p.muted)
+            .truncate()
+            .a11y_hidden()
+    });
+    let content = col()
+        .px(14.0)
+        .justify_center()
+        .opacity(if reachable { 1.0 } else { 0.55 })
+        .child(identity)
+        .children(model);
     let picked: ParticipantId = person.id.clone();
     rows.push(
         [&format!("member-{id}"), &label],

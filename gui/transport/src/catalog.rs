@@ -5,9 +5,9 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    HarnessKind, ManagedHarnessCatalog, ManagedLaunchRejection, Operation, PaneSpawnSpec,
-    PaneStatus, RequestFailure, RequestOutcome, Response, SessionInfo, Size, SpawnDefaults,
-    remote_wire, valid_session_name,
+    HarnessKind, HarnessModel, ManagedHarnessCatalog, ManagedLaunchRejection, Operation,
+    PaneSpawnSpec, PaneStatus, RequestFailure, RequestOutcome, Response, SessionInfo, Size,
+    SpawnDefaults, remote_wire, valid_session_name,
 };
 use russh::ChannelMsg;
 use serde::{
@@ -19,6 +19,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::timeout;
@@ -123,6 +124,9 @@ pub struct PaneEntry {
     pub title: String,
     /// Observed harness family, not inferred from the title.
     pub harness: Option<bkpr_protocol::HarnessKind>,
+    /// Current authenticated managed model observation, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<Arc<HarnessModel>>,
     /// State from authenticated program status, when reported.
     pub program_state: Option<String>,
     /// Backend-observed Git repository name and branch, when available.
@@ -760,7 +764,13 @@ struct PaneMetadata {
 
 #[derive(Deserialize)]
 struct HarnessMetadata {
-    kind: bkpr_protocol::HarnessKind,
+    kind: HarnessKind,
+    managed: Option<ManagedHarnessMetadata>,
+}
+
+#[derive(Deserialize)]
+struct ManagedHarnessMetadata {
+    model: Option<Arc<HarnessModel>>,
 }
 
 #[derive(Deserialize)]
@@ -839,12 +849,17 @@ fn project_registry(
                     .get(&window_id)
                     .filter(|(index, _)| result[*index].workspace_id == workspace_id)
                     .context("running pane has no matching registry owner")?;
+                let (harness, model) = pane.harness.map_or((None, None), |harness| {
+                    let model = harness.managed.and_then(|managed| managed.model);
+                    (Some(harness.kind), model)
+                });
                 result[*index].panes.push(PaneEntry {
                     window_id,
                     window_name: name.clone(),
                     pane_id: pane.id,
                     title: pane.title,
-                    harness: pane.harness.map(|harness| harness.kind),
+                    harness,
+                    model,
                     program_state: pane.harness_status.map(|status| status.state),
                     repository: pane
                         .project
@@ -1273,6 +1288,12 @@ mod tests {
                            "harness":"claude", "program_state":"blocked",
                            "repository":{"name":"Sample","branch":"topic","common_dir":"/remote/.git"}}]}])
         );
+        let mut with_model = registry();
+        let model = json!({"kind":"selected","id":"provider/native-id","label":"Display name"});
+        with_model["registry"]["panes"][0]["harness"]["managed"] = json!({"model": &model});
+        let projected = project_panes(with_model).unwrap();
+        let pane = &projected.workspaces[1].panes[0];
+        assert_eq!(serde_json::to_value(&pane.model).unwrap(), model);
         let mut changed_owner = registry();
         changed_owner["registry"]["panes"][0]["workspace_id"] = json!("workspace-a");
         assert!(project_panes(changed_owner).is_err());

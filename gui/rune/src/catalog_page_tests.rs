@@ -126,6 +126,20 @@ fn release(stepper: &mut Stepper, held: Vec<Command>) {
 }
 
 #[test]
+fn a_narrow_pane_list_shows_the_model_only_on_its_managed_row() {
+    let stepper = scene("workspaces", (300.0, 900.0), true, glass(false));
+    let shown = elements(&stepper);
+    let agent = keyed(&shown, "pane-pane-agent");
+    let shell = keyed(&shown, "pane-pane-shell");
+    let caption = keyed(&shown, "model");
+    assert_eq!(caption.text.as_deref(), Some("Sonnet 4.6"));
+    assert!(caption.path.starts_with(&format!("{}/", agent.path)));
+    assert!(!shell.label.as_deref().unwrap().contains("Sonnet"));
+    let [x, y, w, h] = caption.visible;
+    assert!(w > 0.0 && h > 0.0 && x + w <= 300.0 && y + h <= 900.0);
+}
+
+#[test]
 fn workspaces_keep_quota_and_expanded_rows_through_refresh_and_back() {
     let mut stepper = scene("workspaces", (390.0, 310.0), true, glass(true));
     let rest = scroll_part_way(&mut stepper, "workspaces");

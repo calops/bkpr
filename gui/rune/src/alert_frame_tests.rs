@@ -233,6 +233,7 @@ fn notification_replaces_an_old_tap_and_reveals_its_exact_message_in_the_first_c
             id: ParticipantId("fixture-agent".into()),
             kind: ParticipantKind::Agent,
             harness: None,
+            model: None,
         });
         post.presentation.id = Some(MessageId(format!("message-{sequence}")));
         post.text = format!("Live message {sequence}");

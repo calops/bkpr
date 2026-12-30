@@ -10,7 +10,6 @@ use bkpr_foreground_transport::{
     MessagePresentation, MessageRecipient, PaneCatalog, PaneEntry, PaneRepository, PostIntent,
     SessionEntry, SessionInfo, Size, WorkspaceEntry,
 };
-use bkpr_protocol::HarnessKind;
 use bkpr_protocol::channels::{
     AttachmentFile, AttachmentMediaType, ChannelAttachmentSpan, ChannelMentionBinding, MessageId,
     Participant, ParticipantId, ParticipantKind,
@@ -22,6 +21,7 @@ use bkpr_protocol::usage::{
     UsageWindowRef,
 };
 use bkpr_protocol::{Cell, ColorSource, Cursor, CursorShape, Frame, Row, Style};
+use bkpr_protocol::{HarnessKind, HarnessModel, HarnessModelKind};
 use std::sync::Arc;
 
 /// Default terminal foreground of the fixture frame.
@@ -169,6 +169,7 @@ pub fn catalog() -> PaneCatalog {
         pane_id: id.into(),
         title: title.into(),
         harness: None,
+        model: None,
         program_state: None,
         repository: None,
     };
@@ -191,6 +192,7 @@ pub fn catalog() -> PaneCatalog {
                     },
                     PaneEntry {
                         harness: Some(HarnessKind::Claude),
+                        model: Some(selected_claude("claude-sonnet-4-6", "Sonnet 4.6")),
                         program_state: Some("blocked".into()),
                         repository: repository("rune-mobile"),
                         ..pane("pane-agent", "agent", "Port the Slint mobile flow")
@@ -307,6 +309,7 @@ pub fn messages() -> Vec<MessageEntry> {
         id: ParticipantId("demo-claude".into()),
         kind: ParticipantKind::Agent,
         harness: Some(HarnessKind::Claude),
+        model: None,
     });
     let mut question = message(
         3,
@@ -332,7 +335,26 @@ fn demo_user() -> AuthorIdentity {
         id: ParticipantId("demo-user".into()),
         kind: ParticipantKind::User,
         harness: None,
+        model: None,
     }
+}
+
+fn selected_claude(id: &str, label: &str) -> Arc<HarnessModel> {
+    Arc::new(HarnessModel {
+        kind: HarnessModelKind::Selected,
+        id: id.into(),
+        provider: Some("anthropic".into()),
+        label: Some(label.into()),
+    })
+}
+
+fn last_used_gpt() -> Arc<HarnessModel> {
+    Arc::new(HarnessModel {
+        kind: HarnessModelKind::LastUsed,
+        id: "gpt-5.4".into(),
+        provider: Some("openai".into()),
+        label: None,
+    })
 }
 
 /// Short, attachment-free chat for comparing the transcript in both appearances.
@@ -394,6 +416,11 @@ pub(crate) fn editorial_messages() -> Vec<MessageEntry> {
                     id: ParticipantId(id.into()),
                     kind: ParticipantKind::Agent,
                     harness,
+                    model: match id {
+                        "agent-5" => Some(selected_claude("claude-sonnet-4-6", "Sonnet 4.6")),
+                        "agent-2" | "agent-3" => Some(last_used_gpt()),
+                        _ => None,
+                    },
                 }
             } else {
                 demo_user()
@@ -424,6 +451,7 @@ pub fn recipient_messages() -> Vec<MessageEntry> {
             id: ParticipantId("demo-bkpr".into()),
             kind: ParticipantKind::System,
             harness: None,
+            model: None,
         });
         post
     };
@@ -478,6 +506,7 @@ pub(crate) fn member(
             kind,
             display_name: name.into(),
         },
+        model: None,
     }
 }
 
@@ -503,13 +532,13 @@ pub(crate) fn editorial_members() -> Vec<ChannelRosterEntry> {
     use ParticipantKind::{Agent, User};
     let mut away = member("agent-7", "Theo", Agent, None);
     away.binding = None;
-    vec![
-        member("agent-2", "Ren", Agent, None),
-        member("agent-3", "Sam", Agent, Some(WorkspaceRole::Coordinator)),
-        member("agent-5", "Mira", Agent, None),
-        away,
-        member("demo-user", "You", User, None),
-    ]
+    let mut ren = member("agent-2", "Ren", Agent, None);
+    ren.model = Some(last_used_gpt());
+    let mut sam = member("agent-3", "Sam", Agent, Some(WorkspaceRole::Coordinator));
+    sam.model = Some(last_used_gpt());
+    let mut mira = member("agent-5", "Mira", Agent, None);
+    mira.model = Some(selected_claude("claude-opus-4-6", "Opus 4.6"));
+    vec![ren, sam, mira, away, member("demo-user", "You", User, None)]
 }
 
 /// A small gradient thumbnail of the fixture screenshot, as tightly packed RGBA.

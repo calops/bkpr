@@ -410,6 +410,7 @@ fn delivery(sequence: u64, kind: ParticipantKind) -> HistoryPage {
         id: ParticipantId(format!("{kind:?}")),
         kind,
         harness: None,
+        model: None,
     });
     page
 }
@@ -654,6 +655,7 @@ fn only_an_event_of_bkpr_is_marked_as_one() {
                 ParticipantKind::Agent
             },
             harness: None,
+            model: None,
         });
     }
     receive(&mut stepper, ChannelUpdate::Snapshot(page));
@@ -688,6 +690,12 @@ fn editorial_chat_groups_only_the_same_author_and_shows_verified_badges() {
     };
     let (mark, body) = (with_key(2, "author-mark"), with_key(2, "block-0"));
     assert_eq!(mark.label.as_deref(), Some("Claude"));
+    assert_eq!(
+        with_key(2, "author-model").text.as_deref(),
+        Some("Sonnet 4.6")
+    );
+    assert_eq!(with_key(4, "author-model").text.as_deref(), Some("gpt-5.4"));
+    assert!(per_post(1).all(|e| e.key.as_deref() != Some("author-model")));
     assert!((mark.rect[0] - body.rect[0]).abs() < 0.5);
     assert!((with_key(3, "block-0").rect[0] - body.rect[0]).abs() < 0.5);
     assert!(per_post(3).all(|e| e.key.as_deref() != Some("author")));
@@ -711,6 +719,7 @@ fn editorial_chat_groups_only_the_same_author_and_shows_verified_badges() {
         id: ParticipantId("different-mira".into()),
         kind: ParticipantKind::Agent,
         harness: None,
+        model: None,
     });
     messages[4].author = "Mira (renamed)".into();
     messages[4]
@@ -757,6 +766,48 @@ fn editorial_chat_groups_only_the_same_author_and_shows_verified_badges() {
 }
 
 #[test]
+fn a_model_change_gives_a_contiguous_post_its_own_author_header() {
+    let mut stepper = scene("chat", PHONE, false, glass(false));
+    record(&mut stepper);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.model.chat.as_mut().expect("chat").reader.history = Default::default();
+    });
+    let mut messages = crate::fixtures::editorial_messages();
+    let newer_model = messages[3]
+        .presentation
+        .author_identity
+        .as_ref()
+        .unwrap()
+        .model
+        .clone();
+    messages[2]
+        .presentation
+        .author_identity
+        .as_mut()
+        .unwrap()
+        .model = newer_model;
+    receive(
+        &mut stepper,
+        ChannelUpdate::Snapshot(HistoryPage {
+            messages,
+            next_before: None,
+            next_after: None,
+            cursor: ChannelCursor {
+                channel_id: ChannelId("channel-desk".into()),
+                sequence: 6,
+            },
+        }),
+    );
+    let shown = elements(&stepper);
+    for (post, model) in [("message-2", "Sonnet 4.6"), ("message-3", "gpt-5.4")] {
+        let path = format!("{}/", keyed(&shown, post).path);
+        assert!(shown.iter().any(|e| {
+            !e.exiting && e.path.starts_with(&path) && e.text.as_deref() == Some(model)
+        }));
+    }
+}
+
+#[test]
 fn editorial_chat_keeps_the_badge_and_clock_inside_a_narrow_large_text_post() {
     let mut stepper = scene("chat-editorial", (300.0, 900.0), true, glass(false));
     stepper.runtime_mut().set_system_text_scale(2.0);
@@ -771,7 +822,7 @@ fn editorial_chat_keeps_the_badge_and_clock_inside_a_narrow_large_text_post() {
             .unwrap()
     };
     let [x, _, w, _] = post.rect;
-    for key in ["author", "coordinator", "time"] {
+    for key in ["author", "author-model", "coordinator", "time"] {
         let [left, _, width, _] = inside(key).rect;
         assert!(
             width > 0.0 && left >= x && left + width <= x + w + 0.5,
@@ -907,6 +958,7 @@ fn older_pages_preserve_the_visible_body_across_editorial_boundaries() {
                 id: ParticipantId("archive-author".into()),
                 kind,
                 harness: None,
+                model: None,
             });
             message.presentation.intent = intent;
             message.presentation.posted_at_ms = Some(1_766_160_000_000 + message.sequence * 1_000);

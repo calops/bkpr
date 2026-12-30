@@ -95,6 +95,56 @@ fn recipient_names_are_scoped_to_the_current_membership_and_watch() {
 }
 
 #[test]
+fn an_open_member_picker_replaces_and_clears_a_model_without_relabelling_the_transcript() {
+    use crate::chat::MemberList;
+    let lookup = |commands: Vec<Command>| {
+        commands.into_iter().find_map(|command| match command {
+            Command::ChannelMembers { request, .. } => Some(request),
+            _ => None,
+        })
+    };
+    let messages = fixtures::editorial_messages();
+    let author = messages[1].presentation.author_identity.as_ref().unwrap();
+    let original = author.model.as_ref().unwrap();
+    let mut member = fixtures::member(author.id.as_ref(), "Mira", ParticipantKind::Agent, None);
+    member.model = Some(Arc::clone(original));
+
+    let mut reading = Reading::opening();
+    let watch = reading.chat.watching();
+    let initial = lookup(reading.apply(Event::ChannelRoster(watch))).unwrap();
+    let mut page = history(1..=1, None);
+    let mut message = messages[1].clone();
+    message.sequence = 1;
+    page.messages = vec![message];
+    reading.update(ChannelUpdate::Snapshot(page));
+    reading.update(ChannelUpdate::Current);
+    reading.apply(Event::ChannelMembers(initial, Some(vec![member.clone()])));
+    assert!(lookup(reading.act(|chat, _| chat.want_members(true))).is_none());
+
+    let replacement = Arc::new(bkpr_protocol::HarnessModel {
+        id: "new-model".into(),
+        label: None,
+        ..(**original).clone()
+    });
+    for model in [Some(replacement), None] {
+        let request =
+            lookup(reading.apply(Event::ChannelRoster(watch))).expect("refreshes in place");
+        member.model.clone_from(&model);
+        reading.apply(Event::ChannelMembers(request, Some(vec![member.clone()])));
+        let MemberList::Listed(members) = reading.chat.member_list() else {
+            panic!("picker lost its roster");
+        };
+        assert_eq!(members[0].model, model);
+        assert_eq!(members[0].binding, member.binding);
+        let post = reading.chat.rows().next().unwrap();
+        assert_eq!(
+            post.author_identity.as_ref().unwrap().model.as_deref(),
+            Some(original.as_ref())
+        );
+    }
+}
+
+#[test]
 fn members_load_with_the_transcript_and_follow_reported_changes_while_open() {
     use crate::chat::MemberList;
     let lookup = |commands: Vec<Command>| {

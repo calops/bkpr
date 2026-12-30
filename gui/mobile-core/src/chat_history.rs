@@ -311,7 +311,14 @@ fn message_bytes(message: &MessageEntry) -> usize {
             .presentation
             .author_identity
             .as_ref()
-            .map_or(0, |author| author.id.as_ref().len())
+            .map_or(0, |author| {
+                author.id.as_ref().len()
+                    + author.model.as_ref().map_or(0, |model| {
+                        model.id.len()
+                            + model.provider.as_ref().map_or(0, String::len)
+                            + model.label.as_ref().map_or(0, String::len)
+                    })
+            })
         + message
             .presentation
             .recipients

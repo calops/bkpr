@@ -8,7 +8,8 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bkpr_protocol::{
-    HarnessKind, Operation, Payload, RequestFailure, RequestOutcome, Response, SessionInfo, bulk,
+    HarnessKind, HarnessModel, Operation, Payload, RequestFailure, RequestOutcome, Response,
+    SessionInfo, bulk,
     channels::{
         AttachmentDescriptor, AttachmentFileSpec, AttachmentId, AttachmentMediaType,
         ChannelChangeKind, ChannelCursor, ChannelId, ChannelMentionBinding, ChannelMessage,
@@ -25,6 +26,7 @@ use std::{
     io::{Read, Seek as _},
     path::Path,
     pin::{Pin, pin},
+    sync::Arc,
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
@@ -97,7 +99,7 @@ pub struct MessageEntry {
     pub mention_spans: Vec<ChannelResolvedMentionSpan>,
 }
 
-/// Server-established identity of a message's author, independent of the display name.
+/// Server-established author identity and agent observations, independent of the display name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthorIdentity {
     /// Stable channel participant identity.
@@ -106,6 +108,8 @@ pub struct AuthorIdentity {
     pub kind: ParticipantKind,
     /// Authenticated agent harness at commit, when the server retained it.
     pub harness: Option<HarnessKind>,
+    /// Authenticated model observation at commit, never refreshed from the live roster.
+    pub model: Option<Arc<HarnessModel>>,
 }
 
 /// One participant addressed at commit time, never an assertion about notification delivery.
@@ -749,6 +753,7 @@ fn post_outcome(
                     id: message.author.id,
                     kind: message.author.kind,
                     harness: None,
+                    model: None,
                 }),
                 recipients,
                 ..MessagePresentation::default()
@@ -1916,6 +1921,7 @@ fn project_history(
                             id: entry.message.author.id,
                             kind: entry.message.author.kind,
                             harness: entry.author_harness,
+                            model: entry.author_model,
                         }),
                         recipients,
                     },
@@ -2747,6 +2753,7 @@ mod tests {
             },
             binding: Some(binding("launch", 2)),
             role: None,
+            model: None,
         }];
         assert!(bindings_current(&[binding("launch", 2)], &roster));
         for stale in [binding("launch", 1), binding("relaunched", 2)] {
@@ -3116,6 +3123,13 @@ mod tests {
             grant_id: RoleGrantId("recorded-tenure".into()),
         });
         messages[1].author_harness = Some(HarnessKind::Codex);
+        let model = Arc::new(HarnessModel {
+            kind: bkpr_protocol::HarnessModelKind::LastUsed,
+            id: "provider/native-id".into(),
+            provider: Some("provider".into()),
+            label: None,
+        });
+        messages[1].author_model = Some(Arc::clone(&model));
 
         let page = project_history(response, &channel, HistoryBound::Latest, 2).unwrap();
         let [older, codex] = page.messages.as_slice() else {
@@ -3129,6 +3143,8 @@ mod tests {
         assert!(older_author.harness.is_none());
         assert!(!codex.presentation.coordinator);
         assert_eq!(codex_author.harness, Some(HarnessKind::Codex));
+        assert!(older_author.model.is_none());
+        assert_eq!(codex_author.model.as_deref(), Some(model.as_ref()));
     }
 
     #[tokio::test]
@@ -3152,6 +3168,7 @@ mod tests {
                 binding_generation: 1,
             }),
             role: None,
+            model: None,
         };
         let (first, last) = (member("agent-1"), member("agent-2"));
         let boundary = first.participant.id.clone();

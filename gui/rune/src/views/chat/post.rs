@@ -236,6 +236,10 @@ impl Context<'_> {
                     author.id.as_ref(),
                     author.kind as u8,
                     author.harness.map(|kind| kind.as_str()),
+                    author
+                        .model
+                        .as_deref()
+                        .map(|model| (model.kind as u8, &model.id, &model.provider, &model.label)),
                 )
             })
             .hash(&mut hash);
@@ -412,6 +416,18 @@ impl Context<'_> {
             _ => (p.ink, None),
         };
         let font = mono(13.5 * self.text_scale, 700.0);
+        let model = author.and_then(|author| author.model.as_deref());
+        let mut name = text(message.author.clone())
+            .key("author")
+            .min_h(block_line(&font))
+            .font(font)
+            .color(ink)
+            .truncate()
+            .shrink()
+            .min_w(0.0);
+        if model.is_some() {
+            name = name.max_w(self.width * 0.42);
+        }
         let identity = row()
             .key("identity")
             .gap(8.0)
@@ -419,16 +435,16 @@ impl Context<'_> {
             .grow(1.0)
             .min_w(0.0)
             .children(mark.map(|mark| mark.key("author-mark")))
-            .child(
-                text(message.author.clone())
-                    .key("author")
-                    .min_h(block_line(&font))
-                    .font(font)
-                    .color(ink)
+            .child(name)
+            .children(model.map(|model| {
+                text(model.display_name().to_owned())
+                    .key("author-model")
+                    .font(sans(12.0 * self.text_scale, 400.0))
+                    .color(p.muted)
                     .truncate()
                     .shrink()
-                    .min_w(0.0),
-            );
+                    .min_w(0.0)
+            }));
         let badge = message.coordinator.then(|| {
             let font = sans(11.0 * self.text_scale, 700.0);
             row()
@@ -443,7 +459,9 @@ impl Context<'_> {
         });
         let clock = timestamp(message, p, self.text_scale);
         let header = row().w_full().gap(8.0).center_y();
-        let one_line = (if badge.is_some() { 165.0 } else { 107.0 }) * self.text_scale;
+        let one_line = (if badge.is_some() { 165.0 } else { 107.0 }
+            + if model.is_some() { 100.0 } else { 0.0 })
+            * self.text_scale;
         if self.width < one_line && (badge.is_some() || clock.is_some()) {
             col()
                 .key("header")

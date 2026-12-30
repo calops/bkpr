@@ -473,9 +473,9 @@ fn picking_a_member_names_them_at_the_caret_in_their_color() {
         labels,
         [
             "Mention You",
-            "Mention Sam",
-            "Mention Mira",
-            "Mention Ren",
+            "Mention Sam, gpt-5.4",
+            "Mention Mira, Opus 4.6",
+            "Mention Ren, gpt-5.4",
             "Theo can't be mentioned right now"
         ]
     );
