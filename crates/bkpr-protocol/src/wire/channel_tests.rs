@@ -190,6 +190,7 @@ fn renderable_message() -> ChannelMessage {
         attachments: vec![descriptor()],
         current_delegation: None,
         author_harness: None,
+        author_model: None,
     }
 }
 
@@ -905,11 +906,13 @@ fn every_channel_response_round_trips_and_owned_fetch_shares_wire_storage() {
                     },
                     binding: Some(mention_binding()),
                     role: None,
+                    model: Some(test_model()),
                 },
                 ChannelRosterEntry {
                     participant: participant(),
                     binding: None,
                     role: None,
+                    model: None,
                 },
             ],
             next_after: Some(participant().id),
@@ -1994,6 +1997,7 @@ fn native_history_budgets_each_expanded_file_descriptor() {
         None::<Offset<str>>,
         None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
         None::<g::HarnessKind>,
+        None::<Offset<g::HarnessModel>>,
     );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let channel = b.create_string("channel");
@@ -2066,6 +2070,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         attachments: vec![],
         current_delegation: None,
         author_harness: None,
+        author_model: None,
     };
     message.text = "x".repeat(MAX_HISTORY_BYTES / count - message.content_bytes());
     let history = |message: &ChannelMessage| {
@@ -2124,6 +2129,7 @@ fn native_history_budgets_source_ids_even_for_aliased_rows() {
         None::<Offset<str>>,
         None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
         None::<g::HarnessKind>,
+        None::<Offset<g::HarnessModel>>,
     );
     let messages = b.create_vector(vec![alias; count].as_slice());
     let cursor = g::ChannelCursor::create(&mut b, id, count as u64);
@@ -2318,6 +2324,16 @@ fn empty_mention_spans_preserve_legacy_json_and_retry_bytes() {
     );
 }
 
+fn test_model() -> std::sync::Arc<crate::HarnessModel> {
+    crate::HarnessModel {
+        kind: crate::HarnessModelKind::LastUsed,
+        id: "model-id".into(),
+        provider: Some("provider".into()),
+        label: Some("Model".into()),
+    }
+    .into()
+}
+
 #[test]
 fn channel_harness_attribution_distinguishes_claude_from_absence_and_refuses_user_claims() {
     let mut message = renderable_message();
@@ -2329,6 +2345,7 @@ fn channel_harness_attribution_distinguishes_claude_from_absence_and_refuses_use
         Some(crate::HarnessKind::Omp),
     ] {
         message.author_harness = harness;
+        message.author_model = harness.map(|_| test_model());
         let response = reply(ChannelResponse::Message {
             message: Box::new(message.clone()),
         });
@@ -2567,6 +2584,7 @@ fn native_summary_checks_spans_against_body_only_when_present() {
                 None::<Offset<str>>,
                 None::<Offset<[Offset<g::ChannelAttachmentSpan>]>>,
                 None::<g::HarnessKind>,
+                None::<Offset<g::HarnessModel>>,
             );
             let response = g::ChannelResponseMessage::create(&mut b, message);
             g::ChannelResponse::create_channel_response_message(&mut b, response)

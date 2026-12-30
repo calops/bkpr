@@ -856,6 +856,18 @@ Mutations return compact receipts with affected IDs and owning revisions, not a
 copy of the whole registry. Request `reply:"full"` or CLI `--reply full` explicitly
 when needed. `session.inspect` returns flat pages of ten items; ownership filters,
 `after`/`limit`, `detail:true` and `include_retired:true` control expansion.
+A managed foreground terminal's `harness.model` is omitted when unknown.
+`selected` is the current native picker choice (including explicit Auto);
+`last_used` is a confirmed model from the current root conversation, not
+necessarily the current picker choice. Detailed pane and registry metadata
+carry the same observation under `harness.managed.model`. Codex, Claude Code,
+Pi and OpenCode report selection; Omp can report last used after a successful
+root response. Antigravity's installed MCP identifies the conversation but
+doesn't report a model or notify Bkpr when the active conversation is cleared,
+so its observation remains unknown. Live observations end with the binding.
+The member list shows the current observation. Chat history retains the
+observation at the time of each agent post, not necessarily the model that
+generated its text. Changing models never relabels earlier posts.
 Pane creation requires ownership IDs, expected window revision and final layout
 all together, or all absent for explicitly unowned creation at session/all scope.
 

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { formatInboxWake, parseInboxPointer, type InboxPointer, type Json, type NativeCallbacks } from '../shared/native.ts';
+import { formatInboxWake, observeModels, parseInboxPointer,
+  type InboxPointer, type Json, type ModelObservation, type ModelPublisher, type NativeCallbacks } from '../shared/native.ts';
 
 export function object(value: unknown): Json {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('expected native object');
@@ -93,10 +94,28 @@ export class NativeSession {
   private closed = false;
   private readonly delivered = new Set<string>();
   private closing?: Promise<void>;
+  private model?: { root: string; observation: ModelObservation | null };
+  private readonly publishModel: ModelPublisher;
 
   constructor(private readonly native: NativeCallbacks, private readonly currentRoot: () => string | null,
     private readonly queue: QueuePrompt, private readonly warn: (message: string) => void,
-    private readonly checkOwner: () => Promise<boolean>) {}
+    private readonly checkOwner: () => Promise<boolean>) {
+    this.publishModel = observeModels(native, () => this.warn('Bkpr native model publication failed.'));
+  }
+
+  /** Accept the native picker setting for the root currently selected by the TUI. */
+  observeModel(root: string | null, observation: ModelObservation | null): void {
+    this.model = root === null ? undefined : { root, observation };
+    this.publishSelectedModel();
+  }
+
+  private publishSelectedModel(): void {
+    const current = this.owned?.conversation;
+    if (current && !this.closed && current.id === this.bound && current.id === this.currentRoot() &&
+        current.id === this.model?.root) {
+      this.publishModel(current, this.model.observation, this.controller.signal);
+    }
+  }
 
   /** Reserve a fresh Core epoch even when no root was previously selected. */
   enroll(): Promise<void> {
@@ -181,6 +200,7 @@ export class NativeSession {
       if (!await this.checkOwner()) throw new Error('native TUI enrollment was superseded');
       if (epoch !== this.epoch || this.closed || this.currentRoot() !== selected) return;
       this.bound = selected;
+      this.publishSelectedModel();
       if (selected !== null) this.startReceiver(selected, epoch);
     });
     return this.binding;

@@ -48,6 +48,7 @@ mock.module('@oh-my-pi/pi-coding-agent/mcp', () => ({
 }));
 
 type FixtureContext = {
+  mode: 'tui';
   agent: { kind: string };
   cwd: string;
   sessionManager: { getSessionId(): string };
@@ -138,7 +139,7 @@ async function withFixture(
       mcpNow = target;
     },
     context(kind = 'main') {
-      return { agent: { kind }, model: fixture.provider ? { provider: fixture.provider } : undefined,
+      return { mode: 'tui', agent: { kind }, model: fixture.provider ? { provider: fixture.provider } : undefined,
         models: { current: () => fixture.provider ? { provider: fixture.provider } : undefined },
         ...(fixture.authStorage ? { modelRegistry: { authStorage: fixture.authStorage } } : {}),
         cwd: '/private/fixture/project', sessionManager: { getSessionId: () => fixture.session },
@@ -205,9 +206,11 @@ async function withFixture(
         const event = JSON.parse(input);
         fixture.facts.push({ command: event.kind, child, event });
         if (fixture.holdFact === event.kind) return;
-        child.stdout.write(JSON.stringify({
-          accepted: true, binding: { conversation: { id: event.conversation_id, source: event.source, generation: ++generation } },
-        }) + '\n');
+        if (event.kind === 'bind') {
+          generation++;
+          child.stdout.write(JSON.stringify({ accepted: true, binding: { revision: generation,
+            conversation: { id: event.conversation_id, source: event.source, generation } } }) + '\n');
+        } else child.stdout.write('{"accepted":true}\n');
         child.finish();
       });
     } else if (command === 'mcp') {
@@ -496,7 +499,7 @@ test('unexpected exit restarts the same binding without replaying claims or asid
   await settle();
 
   expect(fixture.facts.filter(fact => fact.command === 'bind').map(fact => fact.event)).toEqual([
-    { kind: 'bind', source: 'omp_extension', conversation_id: 'native-one' },
+    { kind: 'bind', source: 'omp_extension', conversation_id: 'native-one', expected_revision: 0 },
   ]);
   expect(commands.filter(args => args[1] === 'agent-subscribe')).toEqual([
     ['capture', 'agent-subscribe', 'native-one'], ['capture', 'agent-subscribe', 'native-one'],
@@ -618,6 +621,31 @@ test('rebind cancels a pending old bind and shutdown cancels the active child an
   expect(facts.at(-1)?.child.killed).toBe(true);
   expect(timers.size).toBe(0);
   expect(warnings).toEqual([]);
+}));
+
+test('last-used model only follows successful owned root responses', async () => withFixture(async fixture => {
+  const assistant = { role: 'assistant', stopReason: 'stop', provider: 'openrouter', api: 'openrouter',
+    model: 'auto', upstreamModel: 'served-native', upstreamProvider: 'fixture' };
+  const observations = () => fixture.facts.filter(fact => fact.command === 'model').map(fact => fact.event);
+  await fixture.emit('session_start');
+  await fixture.emit('turn_start');
+  await fixture.emit('turn_end', { message: assistant }, 'subagent');
+  expect(observations()).toEqual([]);
+  await fixture.emit('turn_end', { message: { ...assistant, stopReason: 'error' } });
+  expect(observations()).toEqual([]);
+  await fixture.emit('turn_start');
+  await fixture.emit('turn_end', { message: assistant });
+  await settle();
+  expect(observations()).toMatchObject([{ conversation: { id: 'native-one', generation: 1 },
+    model: { kind: 'last_used', id: 'served-native', provider: 'fixture' } }]);
+  await fixture.emit('turn_start');
+  await fixture.emit('session_switch', { reason: 'resume' });
+  await fixture.emit('turn_end', { message: assistant });
+  expect(observations()).toHaveLength(1);
+  await fixture.emit('turn_start');
+  await fixture.emit('turn_end', { message: { ...assistant, upstreamModel: undefined } });
+  await settle();
+  expect(observations().at(-1)).toMatchObject({ conversation: { id: 'native-one', generation: 2 }, model: null });
 }));
 
 test('only the managed root registers one native catalog and reads the shared instructions and resource', async () => withFixture(async fixture => {

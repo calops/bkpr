@@ -3083,6 +3083,7 @@ mod tests {
                     attachments: Vec::new(),
                     current_delegation: None,
                     author_harness: None,
+                    author_model: None,
                 })
                 .collect(),
             next_before,

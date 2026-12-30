@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { formatInboxWake, optionalNativeCallbacks, parseInboxPointer, type InboxPointer, type Json, type NativeCallbacks } from '../shared/native.ts';
+import { formatInboxWake, modelObservation, observeModels, optionalNativeCallbacks, parseInboxPointer,
+  type InboxPointer, type Json, type ModelBinding, type ModelObservation, type NativeCallbacks } from '../shared/native.ts';
 import { createUsageCollector, type UsageCollector } from '../shared/usage.ts';
 
 const SOURCE = 'pi_extension';
@@ -11,6 +12,7 @@ type Launch = {
   captureFile: string;
   id: string | undefined;
   binding: Promise<void>;
+  revision?: number;
   stopped: boolean;
   prompted: boolean;
   retire?: () => void;
@@ -24,7 +26,8 @@ type Binding = {
   delivery: Promise<void>;
   queued: number;
   delivered: Set<string>;
-  bound: boolean;
+  bound?: ModelBinding;
+  model: ModelObservation | null;
   stopped: boolean;
 };
 
@@ -49,6 +52,9 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
   let disposed = false;
   let usage: UsageCollector | undefined;
   const warn = (ctx: ExtensionContext, message: string): void => ctx.ui.notify(message, 'warning');
+  const observeModel = observeModels(native, () => {
+    if (selected) warn(selected.ctx, 'Bkpr native model publication failed.');
+  });
   const current = (item: Binding): boolean => !disposed && selected === item && !item.abort.signal.aborted &&
     item.ctx.sessionManager.getSessionId() === item.session;
   const retire = (): void => {
@@ -161,21 +167,31 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
       return;
     }
     const item: Binding = { session, ctx, abort: new AbortController(), delivery: Promise.resolve(),
-      queued: 0, delivered: new Set(), bound: false, stopped: false };
+      queued: 0, delivered: new Set(), stopped: false,
+      model: modelObservation('selected', ctx.model?.id, ctx.model?.provider, ctx.model?.name) };
     selected = item;
     // Never cancel and redispatch an ambiguous bind during a transition. session_start is awaited by
     // native Pi before accepting the first prompt; the launch-wide chain survives runtime reloads.
     authority.binding = authority.binding.then(async () => {
       if (authority.stopped || !current(item)) return;
       try {
-        await native.fact('bind', SOURCE, session);
+        const reply = await native.event({ kind: 'bind', source: SOURCE, conversation_id: session,
+          expected_revision: authority.revision });
+        const snapshot = reply.binding as { revision?: unknown; conversation?: ModelBinding } | undefined;
+        const bound = snapshot?.conversation;
+        if (reply.accepted !== true || bound?.id !== session || bound.source !== SOURCE ||
+            !Number.isSafeInteger(bound.generation) || bound.generation < 1 || snapshot?.revision !== bound.generation) {
+          throw new Error('invalid native binding receipt');
+        }
+        authority.revision = bound.generation;
+        item.bound = bound;
       } catch {
         authority.stopped = true;
         if (current(item)) warn(ctx, 'Bkpr native binding outcome is unknown; further binding is disabled for this launch.');
         return;
       }
-      if (!current(item)) return;
-      item.bound = true;
+      if (!current(item) || !item.bound) return;
+      observeModel(item.bound, item.model, item.abort.signal);
       startReceiver(item);
     });
     await authority.binding;
@@ -192,8 +208,13 @@ export function registerPiCapture(pi: ExtensionAPI, native: NativeCallbacks, cap
       if (current(item)) warn(ctx, 'Bkpr prompt observation outcome is unknown; it will not be replayed.');
     }
   });
-  pi.on('model_select', (_event, ctx) => {
-    if (!disposed && ctx.mode === 'tui') usage?.select(ctx.model?.provider);
+  pi.on('model_select', (event, ctx) => {
+    if (disposed || ctx.mode !== 'tui') return;
+    usage?.select(ctx.model?.provider);
+    const item = selected;
+    if (!item || !current(item)) return;
+    item.model = modelObservation('selected', event.model?.id, event.model?.provider, event.model?.name);
+    if (item.bound) observeModel(item.bound, item.model, item.abort.signal);
   });
   pi.on('after_provider_response', (event, ctx) => {
     if (disposed || ctx.mode !== 'tui') return;

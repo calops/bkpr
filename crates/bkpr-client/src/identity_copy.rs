@@ -180,6 +180,7 @@ mod tests {
                 }),
                 error: None,
                 first_prompt_submitted_at_ms: None,
+                model: None,
             }),
         });
         app.views

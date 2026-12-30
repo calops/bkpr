@@ -3175,6 +3175,39 @@ fn conditional_capture_revisions_preserve_zero_and_unbound_snapshots() {
 }
 
 #[test]
+fn native_model_observation_keeps_selector_kind_and_withdrawal() {
+    for model in [
+        Some(HarnessModel {
+            kind: HarnessModelKind::Selected,
+            id: "auto".into(),
+            provider: Some("github-copilot".into()),
+            label: Some("Auto".into()),
+        }),
+        Some(HarnessModel {
+            kind: HarnessModelKind::LastUsed,
+            id: "serving-native-model".into(),
+            provider: None,
+            label: None,
+        }),
+        None,
+    ] {
+        assert_request(Operation::HarnessEvent {
+            launch_id: "launch".into(),
+            token: "secret".into(),
+            event: CaptureEvent::Model {
+                conversation: NativeConversation {
+                    id: "native-root".into(),
+                    source: ConversationSource::OpencodePlugin,
+                    generation: 3,
+                },
+                context_id: "native-root".into(),
+                model,
+            },
+        });
+    }
+}
+
+#[test]
 fn unbind_requires_explicit_revision_in_json_and_native_wire() {
     assert!(
         serde_json::from_value::<CaptureEvent>(serde_json::json!({

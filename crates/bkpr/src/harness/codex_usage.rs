@@ -1,9 +1,10 @@
-//! Observe only the owned TUI's existing account traffic, never issue native usage reads.
+//! Passively observe the owned TUI's existing account and thread-setting traffic.
 use anyhow::{Context, Result, ensure};
 use bkpr_protocol::usage::{
     AccountUsage, UsageAccount, UsageObservation, UsageReport, UsageSelection, UsageUnit,
     UsageWindow,
 };
+use bkpr_protocol::{HarnessModel, HarnessModelKind, NativeConversation};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -32,7 +33,8 @@ enum Event {
     SettingsBytes(u64, Vec<u8>),
     Disconnected(u64),
     Selected(u64, String, Option<String>),
-    Provider(u64, String, String),
+    Settings(u64, String, String, Option<String>),
+    ModelBound(u64, NativeConversation, Option<HarnessModel>),
     Failed,
 }
 
@@ -52,6 +54,7 @@ pub(super) struct Observer {
 /// Keep backend I/O off native forwarding threads; join the owned worker on exit.
 pub(super) fn observe<T>(
     mut publish: impl FnMut(UsageReport) -> Result<()> + Send,
+    mut publish_model: impl FnMut(NativeConversation, Option<HarnessModel>) -> Result<()> + Send,
     run: impl FnOnce(&Observer) -> Result<T>,
 ) -> Result<T> {
     thread::scope(|scope| {
@@ -64,6 +67,8 @@ pub(super) fn observe<T>(
                 ..State::default()
             };
             let mut sequence = 0;
+            let mut last_model = None;
+            let mut usage_active = true;
             while let Ok(event) = receiver.recv() {
                 let mut changed = state.apply(event).unwrap_or_else(|_| {
                     failure.store(true, Ordering::Release);
@@ -77,16 +82,24 @@ pub(super) fn observe<T>(
                 }
                 if failure.load(Ordering::Acquire) {
                     state.unavailable("Passive native usage observation failed");
+                    state.withdraw_model();
                     changed = true;
                 }
-                if changed {
+                if state.model != last_model {
+                    last_model.clone_from(&state.model);
+                    if let Some((root, model)) = last_model.clone() {
+                        // A newer thread may already have rebound while this bounded worker was draining.
+                        let _ = publish_model(root, model);
+                    }
+                }
+                if changed && usage_active {
                     sequence += 1;
                     let report = state.report(sequence);
                     if publish(report).is_err() {
                         eprintln!(
                             "bkpr: passive Codex usage publication failed; collector is inactive"
                         );
-                        break;
+                        usage_active = false;
                     }
                 }
                 if failure.load(Ordering::Acquire) {
@@ -143,6 +156,21 @@ impl Observer {
         ));
     }
 
+    /// Seed the model for the exact root acknowledged by Bkpr.
+    pub(super) fn model_bound(
+        &self,
+        connection: u64,
+        root: NativeConversation,
+        model: Option<&str>,
+        provider: Option<&str>,
+    ) {
+        self.send(Event::ModelBound(
+            connection,
+            root,
+            selected_model(model, provider),
+        ));
+    }
+
     /// Correlate only reads already issued by the TUI; never send native requests.
     pub(super) fn request(
         &self,
@@ -185,11 +213,12 @@ impl Observer {
             if bytes.len() <= MAX_NATIVE_BYTES {
                 self.send(Event::SettingsBytes(connection, bytes.to_vec()));
             } else {
-                match provider_update(bytes) {
-                    Ok((thread, provider)) => self.send(Event::Provider(
+                match settings_update(bytes) {
+                    Ok((thread, provider, model)) => self.send(Event::Settings(
                         connection,
                         thread.into_owned(),
                         provider.into_owned(),
+                        model.map(std::borrow::Cow::into_owned),
                     )),
                     Err(_) => self.fail(),
                 }
@@ -280,7 +309,13 @@ fn native_metadata(bytes: &[u8]) -> Option<Metadata<'_>> {
     })
 }
 
-fn provider_update(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+type SettingsUpdate<'a> = (
+    std::borrow::Cow<'a, str>,
+    std::borrow::Cow<'a, str>,
+    Option<std::borrow::Cow<'a, str>>,
+);
+
+fn settings_update(bytes: &[u8]) -> Result<SettingsUpdate<'_>> {
     use std::borrow::Cow;
     #[derive(Deserialize)]
     struct Envelope<'a> {
@@ -300,6 +335,8 @@ fn provider_update(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, str>, std::borr
     struct Provider<'a> {
         #[serde(borrow)]
         model_provider: Cow<'a, str>,
+        #[serde(borrow)]
+        model: Option<Cow<'a, str>>,
     }
     let update: Envelope<'_> = serde_json::from_slice(bytes)?;
     ensure!(
@@ -310,7 +347,20 @@ fn provider_update(bytes: &[u8]) -> Result<(std::borrow::Cow<'_, str>, std::borr
     Ok((
         update.params.thread_id,
         update.params.thread_settings.model_provider,
+        update.params.thread_settings.model,
     ))
+}
+
+fn selected_model(model: Option<&str>, provider: Option<&str>) -> Option<HarnessModel> {
+    let model = HarnessModel {
+        kind: HarnessModelKind::Selected,
+        id: model?.to_owned(),
+        provider: provider
+            .filter(|provider| valid_text(provider))
+            .map(str::to_owned),
+        label: None,
+    };
+    model.validate().ok().map(|()| model)
 }
 
 fn request_id(id: &Value) -> Option<String> {
@@ -345,10 +395,17 @@ struct State {
     unavailable: Option<&'static str>,
     selected_thread: Option<String>,
     model_provider: Option<String>,
+    model: Option<(NativeConversation, Option<HarnessModel>)>,
     chatgpt: Option<bool>,
 }
 
 impl State {
+    fn withdraw_model(&mut self) {
+        if let Some((_, model)) = &mut self.model {
+            *model = None;
+        }
+    }
+
     fn clear(&mut self) {
         self.pending.clear();
         self.snapshots.clear();
@@ -396,11 +453,12 @@ impl State {
             Event::SettingsBytes(connection, bytes)
                 if self.connected && connection == self.connection =>
             {
-                let (thread, provider) = provider_update(&bytes)?;
-                self.apply(Event::Provider(
+                let (thread, provider, model) = settings_update(&bytes)?;
+                self.apply(Event::Settings(
                     connection,
                     thread.into_owned(),
                     provider.into_owned(),
+                    model.map(std::borrow::Cow::into_owned),
                 ))
             }
             Event::Selected(connection, thread, provider)
@@ -410,13 +468,28 @@ impl State {
                 self.model_provider = provider;
                 Ok(true)
             }
-            Event::Provider(connection, thread, provider)
+            Event::Settings(connection, thread, provider, model)
                 if self.connected
                     && connection == self.connection
                     && self.selected_thread.as_deref() == Some(thread.as_str()) =>
             {
+                if let Some((root, observation)) = &mut self.model
+                    && root.id == thread
+                    && model.is_some()
+                {
+                    *observation = selected_model(model.as_deref(), Some(&provider));
+                }
+                let changed = self.model_provider.as_deref() != Some(&provider);
                 self.model_provider = Some(provider);
-                Ok(true)
+                Ok(changed)
+            }
+            Event::ModelBound(connection, root, model)
+                if self.connected
+                    && connection == self.connection
+                    && self.selected_thread.as_deref() == Some(root.id.as_str()) =>
+            {
+                self.model = Some((root, model));
+                Ok(false)
             }
             Event::Failed => Ok(false),
             Event::Connected(connection) if connection > self.connection => {
@@ -424,6 +497,7 @@ impl State {
                 self.connected = true;
                 self.auth_generation = 0;
                 self.notifications_retired = false;
+                self.withdraw_model();
                 self.selected_thread = None;
                 self.model_provider = None;
                 self.unavailable("Waiting for passive native allowance observation");
@@ -433,6 +507,7 @@ impl State {
                 self.connected = false;
                 self.notifications_retired = true;
                 self.unavailable("Native usage connection closed");
+                self.withdraw_model();
                 self.selected_thread = None;
                 self.model_provider = None;
                 Ok(true)
@@ -903,6 +978,53 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_model_updates_require_the_selected_thread_and_connection() -> Result<()> {
+        let root = NativeConversation {
+            id: "selected".into(),
+            source: bkpr_protocol::ConversationSource::CodexStart,
+            generation: 1,
+        };
+        let mut state = State::default();
+        state.apply(Event::Connected(1))?;
+        state.apply(Event::Selected(1, root.id.clone(), Some("openai".into())))?;
+        state.apply(Event::ModelBound(
+            1,
+            root.clone(),
+            selected_model(Some("initial"), Some("openai")),
+        ))?;
+        let update = |connection, thread: &str, model: &str| {
+            Event::SettingsBytes(
+                connection,
+                serde_json::to_vec(
+                    &serde_json::json!({"params":{"threadId":thread,"threadSettings":{
+                        "model":model, "modelProvider":"openai",
+                        "collaborationMode":{"settings":{"model":"not-the-picker"}}
+                    }}}),
+                )
+                .unwrap(),
+            )
+        };
+        for event in [
+            update(2, "selected", "wrong-connection"),
+            update(1, "other", "wrong-thread"),
+        ] {
+            state.apply(event)?;
+        }
+        assert_eq!(
+            state.model.as_ref().unwrap().1.as_ref().unwrap().id,
+            "initial"
+        );
+        state.apply(update(1, "selected", "new-picker"))?;
+        assert_eq!(
+            state.model.as_ref().unwrap().1.as_ref().unwrap().id,
+            "new-picker"
+        );
+        state.apply(Event::Disconnected(1))?;
+        assert_eq!(state.model, Some((root, None)));
+        Ok(())
+    }
 
     fn response(state: &mut State, id: u64, kind: ReadKind, result: Value) {
         state

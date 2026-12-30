@@ -47,6 +47,59 @@ export interface NativeCallbacks {
   usage(value: Json, signal?: AbortSignal): Promise<Json>;
 }
 
+/** Root identity from an accepted native binding receipt. */
+export type ModelBinding = { id: string; source: string; generation: number };
+/** A native picker selection, or verified model used by the root. */
+export type ModelObservation = { kind: 'selected' | 'last_used'; id: string; provider?: string; label?: string };
+
+function modelText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() && Buffer.byteLength(value) <= 256 &&
+    !/[\u0000-\u001f\u007f-\u009f]/u.test(value) ? value : undefined;
+}
+
+/** Project only bounded, supplied identity fields. */
+export function modelObservation(kind: ModelObservation['kind'], id: unknown, provider?: unknown, label?: unknown): ModelObservation | null {
+  const valid = modelText(id);
+  if (!valid) return null;
+  const name = modelText(label);
+  return { kind, id: valid, provider: modelText(provider), label: name === valid ? undefined : name };
+}
+
+/** Queues the latest model for the exact live native root. */
+export type ModelPublisher = (conversation: ModelBinding, model: ModelObservation | null, signal: AbortSignal) => void;
+
+/** One in-flight model publication and one latest pending observation per native adapter. */
+export function observeModels(native: NativeCallbacks, failed: () => void): ModelPublisher {
+  type Sample = { conversation: ModelBinding; model: ModelObservation | null; signal: AbortSignal };
+  let pending: Sample | undefined;
+  let draining = false;
+  let last: Sample | undefined;
+  async function drain(): Promise<void> {
+    draining = true;
+    try {
+      while (pending) {
+        const sample = pending;
+        pending = undefined;
+        if (sample.signal.aborted) continue;
+        const { conversation, model, signal } = sample;
+        if (last?.conversation.id === conversation.id && last.conversation.generation === conversation.generation &&
+            last.model?.id === model?.id && last.model?.kind === model?.kind &&
+            last.model?.provider === model?.provider && last.model?.label === model?.label) continue;
+        last = sample; // Never replay an observation whose receipt was lost.
+        try {
+          const reply = await native.event({ kind: 'model', conversation, context_id: conversation.id, model }, signal);
+          if (reply.accepted !== true) throw new Error('model observation not accepted');
+        } catch { if (!signal.aborted) failed(); }
+      }
+    } finally { draining = false; }
+  }
+  return (conversation: ModelBinding, model: ModelObservation | null, signal: AbortSignal) => {
+    if (signal.aborted) return;
+    pending = { conversation, model, signal };
+    if (!draining) void drain();
+  };
+}
+
 /** Semantic state supplied by an authenticated native integration. */
 export type NativeStatus = {
   state: 'idle' | 'working' | 'done' | 'blocked' | 'error' | 'clear';

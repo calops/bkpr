@@ -17,6 +17,9 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
   let route: { type: 'home' } | { type: 'session'; sessionID: string } = { type: 'session', sessionID: 'A' };
   let bindGate: { promise: Promise<void>; resolve(): void } | undefined;
   const events: Json[] = [];
+  const models: Json[] = [];
+  const effects: Array<() => void> = [];
+  let selection = { providerID: 'opencode-go', modelID: 'native-model' };
   const usage: Json[] = [];
   const quotaSignals: AbortSignal[] = [];
   const commands: string[][] = [];
@@ -52,9 +55,9 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
   mock.module('solid-js', () => ({
     createRoot: (setup: (dispose: () => void) => unknown) => {
       disposed = false;
-      return setup(() => { disposed = true; });
+      return setup(() => { disposed = true; effects.length = 0; });
     },
-    createEffect: (callback: () => void) => { callback(); },
+    createEffect: (callback: () => void) => { effects.push(callback); callback(); },
   }));
   mock.module('node:child_process', () => ({ spawn: (_program: string, args: string[]) => {
     commands.push(args);
@@ -73,7 +76,11 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
         const request = JSON.parse(input);
         let reply: Json = { conversation: active, binding_revision: generation };
         if (args[1] === 'usage') { usage.push(request); reply = { accepted: true }; }
-        if (args[1] === 'event') {
+        if (args[1] === 'event' && request.kind === 'model') {
+          const accepted = JSON.stringify(request.conversation) === JSON.stringify(active);
+          if (accepted) models.push(request);
+          reply = { accepted };
+        } else if (args[1] === 'event') {
           events.push(request);
           const accepted = request.expected_revision === generation &&
             (request.kind !== 'unbind' || JSON.stringify(request.conversation) === JSON.stringify(active));
@@ -97,7 +104,7 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
     ui: { router: {
       current: () => route,
       navigate(destination: { type: 'home' } | { type: 'session'; sessionID: string }) { navigation.push(destination); route = destination; },
-    }, toast: { show() {} }, model: { current: () => ({ providerID: 'opencode-go', modelID: 'native-model' }) } },
+    }, toast: { show() {} }, model: { current: () => selection } },
     data: {
       listen(handler: (event: { details: Json }) => void) { listener = handler; stopped = false; return () => { stopped = true; }; },
       location: { default: () => ({ directory }) },
@@ -181,6 +188,12 @@ test('native TUI deactivation awaits pending binding and CAS-unbinds only its re
       observation: { windows: [{ id: 'rolling', used: 0.34, limited: true, resets_at_ms: 2000000000000 },
         { id: 'weekly', used: 0.82, limited: false }, { id: 'monthly', used: 0.12 }] },
     });
+    expect(models.at(-1)).toMatchObject({ context_id: 'A', model: { kind: 'selected', id: 'native-model' } });
+    selection = { providerID: 'github-copilot', modelID: 'auto' };
+    effects.forEach(effect => effect());
+    await nextTurn();
+    expect(models.at(-1)).toMatchObject({ context_id: 'A',
+      model: { kind: 'selected', id: 'auto', provider: 'github-copilot', label: 'Auto' } });
     route = { type: 'session', sessionID: 'B' };
     const bindCount = events.filter(event => event.kind === 'bind').length;
     listener!({ details: { type: 'rpc.bkpr-native.challenge', data: { id: 'background-prompt', sessionID: 'A', purpose: 'prompt' },

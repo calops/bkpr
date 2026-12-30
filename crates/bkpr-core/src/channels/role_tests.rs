@@ -880,6 +880,7 @@ fn default_desk_adds_the_coordinator_to_explicit_targets_without_scanning_the_ro
                         actor: third.clone(),
                         launch_id: Some("launch-c".into()),
                         binding_revision: 1,
+                        model: None,
                     });
                     scopes.borrow_mut().push(match scope {
                         RosterScope::Workspace => "workspace".into(),

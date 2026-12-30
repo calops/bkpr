@@ -984,7 +984,19 @@ table CaptureEventNativeContext {
   conversation:NativeConversation (required);
   context_id:string (required);
 }
-union CaptureEvent { CaptureEventBind, CaptureEventError, CaptureEventEnd, CaptureEventPromptSubmitted, CaptureEventStatusEnroll, CaptureEventStatusReport, CaptureEventUnbind, CaptureEventNativeContext }
+enum HarnessModelKind : ubyte { Selected, LastUsed }
+table HarnessModel {
+  kind:HarnessModelKind;
+  id:string (required);
+  provider:string;
+  label:string;
+}
+table CaptureEventModel {
+  conversation:NativeConversation (required);
+  context_id:string (required);
+  model:HarnessModel;
+}
+union CaptureEvent { CaptureEventBind, CaptureEventError, CaptureEventEnd, CaptureEventPromptSubmitted, CaptureEventStatusEnroll, CaptureEventStatusReport, CaptureEventUnbind, CaptureEventNativeContext, CaptureEventModel }
 table AgentRequestWhoami {
   detail:bool;
 }
@@ -1212,6 +1224,7 @@ table ChannelMessage {
   current_delegation:string;
   attachment_spans:[ChannelAttachmentSpan];
   author_harness:HarnessKind = null;
+  author_model:HarnessModel;
 }
 table ChannelResponseListed {
   channels:[ChannelSummary] (required);
@@ -1290,6 +1303,7 @@ table ChannelRosterEntry {
   participant:ChannelParticipant (required);
   binding:ChannelMentionBinding;
   role:RoleAttribution;
+  model:HarnessModel;
 }
 table ChannelResponseUserRoster {
   participants:[ChannelRosterEntry] (required);

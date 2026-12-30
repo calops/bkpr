@@ -1584,6 +1584,17 @@ pub(super) fn write_capture_event(
             );
             g::CaptureEvent::create_capture_event_status_report(builder, offset)
         }
+        CaptureEvent::Model {
+            conversation,
+            context_id,
+            model,
+        } => {
+            let conversation = write_native_conversation(builder, conversation, budget, depth + 1)?;
+            let context_id = write_text(builder, context_id, budget)?;
+            let model = write_model(builder, model.as_ref(), budget, depth + 1)?;
+            let offset = g::CaptureEventModel::create(builder, conversation, context_id, model);
+            g::CaptureEvent::create_capture_event_model(builder, offset)
+        }
         CaptureEvent::Error { message } => {
             let message = {
                 budget.bytes(message.len())?;
@@ -1667,6 +1678,11 @@ pub(super) fn read_capture_event(
                 status,
             }
         }
+        g::CaptureEventRef::CaptureEventModel(value) => CaptureEvent::Model {
+            conversation: read_native_conversation(value.conversation()?, budget, depth + 1)?,
+            context_id: read_text(value.context_id()?, budget)?,
+            model: read_model(value.model()?, budget, depth + 1)?,
+        },
         g::CaptureEventRef::CaptureEventError(value) => CaptureEvent::Error {
             message: {
                 let text = value.message()?;

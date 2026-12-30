@@ -35,6 +35,51 @@ pub(super) fn read_optional_text(
     text.map(|text| read_text(text, budget)).transpose()
 }
 
+pub(super) fn write_model(
+    builder: &mut Builder,
+    model: Option<&HarnessModel>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Option<Offset<g::HarnessModel>>> {
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    budget.node(depth)?;
+    model.validate()?;
+    let kind = match model.kind {
+        HarnessModelKind::Selected => g::HarnessModelKind::Selected,
+        HarnessModelKind::LastUsed => g::HarnessModelKind::LastUsed,
+    };
+    let id = write_text(builder, &model.id, budget)?;
+    let provider = write_optional_text(builder, model.provider.as_deref(), budget)?;
+    let label = write_optional_text(builder, model.label.as_deref(), budget)?;
+    Ok(Some(g::HarnessModel::create(
+        builder, kind, id, provider, label,
+    )))
+}
+
+pub(super) fn read_model(
+    value: Option<g::HarnessModelRef<'_>>,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Option<HarnessModel>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    budget.node(depth)?;
+    let model = HarnessModel {
+        kind: match value.kind()? {
+            g::HarnessModelKind::Selected => HarnessModelKind::Selected,
+            g::HarnessModelKind::LastUsed => HarnessModelKind::LastUsed,
+        },
+        id: read_text(value.id()?, budget)?,
+        provider: read_optional_text(value.provider()?, budget)?,
+        label: read_optional_text(value.label()?, budget)?,
+    };
+    model.validate()?;
+    Ok(Some(model))
+}
+
 pub(super) fn write_optional_usize(
     builder: &mut Builder,
     value: Option<usize>,

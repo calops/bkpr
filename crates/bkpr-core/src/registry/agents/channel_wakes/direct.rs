@@ -119,6 +119,7 @@ impl Registry {
                 actor: self.channel_user(),
                 launch_id: None,
                 binding_revision: 0,
+                model: None,
             }]
         } else {
             Vec::new()
@@ -128,6 +129,7 @@ impl Registry {
             ChannelAuthority {
                 actor: channel_agent(current, agent, &state, pane),
                 author_harness: Some(current.grant.kind),
+                author_model: current.managed.model.clone(),
                 writable: true,
                 workspace_open: true,
                 workspace_name: state
@@ -177,6 +179,7 @@ impl Registry {
             actor: channel_agent(launch, agent, &state, pane),
             launch_id: Some(launch.grant.launch_id.clone()),
             binding_revision: launch.binding_generation,
+            model: launch.managed.model.clone(),
         })
     }
 
@@ -226,6 +229,7 @@ impl Registry {
                     actor: channel_agent(launch, agent, &state, pane),
                     launch_id: Some(launch.grant.launch_id.clone()),
                     binding_revision: launch.binding_generation,
+                    model: launch.managed.model.clone(),
                 })
             });
         Ok(current)

@@ -189,6 +189,101 @@ fn passive_usage_is_launch_authenticated_prebinding_and_retires_without_status()
     );
 }
 #[test]
+fn native_model_is_foreground_root_scoped_and_does_not_survive_rebinding() {
+    let fixture = Fixture::new();
+    let (pane_id, grant, peer) =
+        seed_launch_command(&fixture, HarnessKind::Claude, "IFS= read -r hold");
+    let send = |event| {
+        fixture.registry.request_authenticated(
+            Request::new(Operation::HarnessEvent {
+                launch_id: grant.launch_id.clone(),
+                token: grant.token.clone(),
+                event,
+            }),
+            &peer,
+        )
+    };
+    let bind = |expected_revision| -> NativeConversation {
+        let reply = send(CaptureEvent::Bind {
+            conversation_id: "same-root".into(),
+            source: ConversationSource::ClaudeHook,
+            expected_revision,
+        })
+        .unwrap()
+        .into_json()
+        .unwrap();
+        serde_json::from_value(reply["binding"]["conversation"].clone()).unwrap()
+    };
+    let event = |root: &NativeConversation, context_id: &str, id: &str| CaptureEvent::Model {
+        conversation: root.clone(),
+        context_id: context_id.into(),
+        model: Some(HarnessModel {
+            kind: HarnessModelKind::Selected,
+            id: id.into(),
+            provider: None,
+            label: None,
+        }),
+    };
+    let published = || {
+        fixture
+            .registry
+            .snapshot()
+            .unwrap()
+            .panes
+            .into_iter()
+            .find(|pane| pane.id == pane_id)
+            .unwrap()
+            .harness
+    };
+    let root = bind(None);
+    assert!(send(event(&root, "child", "wrong-context")).is_err());
+    assert!(send(event(&root, &root.id, "bad\ntext")).is_err());
+    send(event(&root, &root.id, "auto")).unwrap();
+    let visible = published().unwrap();
+    let model = visible.managed.as_ref().unwrap().model.as_deref().unwrap();
+    assert_eq!(
+        (model.kind, model.id.as_str()),
+        (HarnessModelKind::Selected, "auto")
+    );
+
+    let pane = fixture.registry.capture_pane(&pane_id).unwrap();
+    fixture
+        .registry
+        .publish_facts(&pane_id, &pane, None, None, None)
+        .unwrap();
+    send(event(&root, &root.id, "new-hidden")).unwrap();
+    assert!(published().is_none());
+    fixture
+        .registry
+        .publish_facts(&pane_id, &pane, None, Some(visible), None)
+        .unwrap();
+    assert_eq!(
+        published()
+            .unwrap()
+            .managed
+            .unwrap()
+            .model
+            .as_ref()
+            .unwrap()
+            .id,
+        "new-hidden"
+    );
+
+    let replacement = bind(Some(root.generation));
+    assert_ne!(root.generation, replacement.generation);
+    assert!(published().unwrap().managed.unwrap().model.is_none());
+    assert!(send(event(&root, &root.id, "delayed")).is_err());
+    send(event(&replacement, &replacement.id, "current")).unwrap();
+    send(CaptureEvent::Model {
+        context_id: replacement.id.clone(),
+        conversation: replacement,
+        model: None,
+    })
+    .unwrap();
+    assert!(published().unwrap().managed.unwrap().model.is_none());
+}
+
+#[test]
 fn native_prompt_fact_is_launch_scoped_and_never_invents_semantic_status() {
     let fixture = Fixture::new();
     let (pane_id, grant, peer) =

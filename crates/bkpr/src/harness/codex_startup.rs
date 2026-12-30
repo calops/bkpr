@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bkpr_protocol::NativeConversation;
 use bkpr_unix::ProcessGroup;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -63,7 +64,7 @@ pub(super) fn supervise(
     native: &mut ProcessGroup,
     cancelled: &AtomicUsize,
     defaults: Option<&ThreadDefaults<'_>>,
-    callbacks: Callbacks<'_, impl FnMut(&str, &str) -> Result<()> + Send>,
+    callbacks: Callbacks<'_, impl FnMut(&str, &str) -> Result<Option<NativeConversation>> + Send>,
 ) -> Result<ExitStatus> {
     let control = Control {
         usage: callbacks.usage,
@@ -128,7 +129,7 @@ fn tap(
     native_socket: &Path,
     control: &Control,
     defaults: Option<&ThreadDefaults<'_>>,
-    selected: impl FnMut(&str, &str) -> Result<()> + Send,
+    selected: impl FnMut(&str, &str) -> Result<Option<NativeConversation>> + Send,
 ) -> Result<()> {
     listener.set_nonblocking(true)?;
     let selections = Mutex::new(Selections::default());
@@ -206,7 +207,7 @@ fn tap_connection(
     connection: u64,
     selections: &Mutex<Selections>,
     defaults: Option<&ThreadDefaults<'_>>,
-    selected: &Mutex<impl FnMut(&str, &str) -> Result<()> + Send>,
+    selected: &Mutex<impl FnMut(&str, &str) -> Result<Option<NativeConversation>> + Send>,
 ) -> Result<()> {
     let server = UnixStream::connect(native_socket).context("connect owned Codex app-server")?;
     control.usage.connected(connection);
@@ -281,14 +282,19 @@ fn tap_connection(
                 let message = serde_json::from_slice(bytes)
                     .context("parse Codex native selection response")?;
                 if let Some((method, thread)) = state.response_on(connection, &message)? {
-                    selected.lock()(method, &thread)?;
-                    control.usage.selected(
-                        connection,
-                        &thread,
-                        message
-                            .pointer("/result/modelProvider")
-                            .and_then(Value::as_str),
-                    );
+                    let binding = selected.lock()(method, &thread)?;
+                    let provider = message
+                        .pointer("/result/modelProvider")
+                        .and_then(Value::as_str);
+                    control.usage.selected(connection, &thread, provider);
+                    if let Some(binding) = binding {
+                        control.usage.model_bound(
+                            connection,
+                            binding,
+                            message.pointer("/result/model").and_then(Value::as_str),
+                            provider,
+                        );
+                    }
                 }
                 Ok(None)
             },
@@ -306,7 +312,7 @@ fn inspect_request(
     selections: &Mutex<Selections>,
     connection: u64,
     message: &RequestMetadata<'_>,
-    selected: &Mutex<impl FnMut(&str, &str) -> Result<()>>,
+    selected: &Mutex<impl FnMut(&str, &str) -> Result<Option<NativeConversation>>>,
     preflight: impl FnOnce() -> Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>> {
     let admitted_start = {
@@ -764,6 +770,7 @@ mod tests {
                 reports.lock().push(report);
                 Ok(())
             },
+            |_, _| Ok(()),
             |usage| {
                 thread::scope(|scope| {
                     let expected_request = &request;
@@ -790,9 +797,10 @@ mod tests {
                         streams: Mutex::new(BTreeMap::new()),
                     };
                     let selections = Mutex::new(Selections::default());
-                    let selected = Mutex::new(|_: &str, _: &str| -> Result<()> {
-                        panic!("no conversation was selected")
-                    });
+                    let selected =
+                        Mutex::new(|_: &str, _: &str| -> Result<Option<NativeConversation>> {
+                            panic!("no conversation was selected")
+                        });
                     tap_connection(
                         client,
                         &native_path,
@@ -1222,6 +1230,7 @@ mod tests {
         let (mut destination, _consumer) = UnixStream::pair()?;
         codex_usage::observe(
             |_| Ok(()),
+            |_, _| Ok(()),
             |usage| {
                 let control = Control {
                     usage,
@@ -1253,8 +1262,9 @@ mod tests {
     #[test]
     fn approval_preflight_requires_the_admitted_user_start_and_rechecks_its_epoch() -> Result<()> {
         let selections = Mutex::new(Selections::default());
-        let selected =
-            Mutex::new(|_: &str, _: &str| -> Result<()> { panic!("no prompts in fixture") });
+        let selected = Mutex::new(|_: &str, _: &str| -> Result<Option<NativeConversation>> {
+            panic!("no prompts in fixture")
+        });
         let start: RequestMetadata<'_> = serde_json::from_slice(
             br#"{"id":1,"method":"thread/start","params":{"threadSource":"user"}}"#,
         )?;
@@ -1415,6 +1425,7 @@ mod tests {
             assert!(
                 codex_usage::observe(
                     |_| Ok(()),
+                    |_, _| Ok(()),
                     |usage| supervise(
                         tui,
                         listener,
@@ -1468,6 +1479,7 @@ mod tests {
             .spawn()?;
         let error = codex_usage::observe(
             |_| Ok(()),
+            |_, _| Ok(()),
             |usage| {
                 supervise(
                     tui,
@@ -1539,6 +1551,7 @@ mod tests {
                     reports.lock().push(report);
                     Ok(())
                 },
+                |_, _| Ok(()),
                 |usage| {
                     usage.connected(1);
                     usage.selected(

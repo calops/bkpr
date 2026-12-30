@@ -220,6 +220,9 @@ pub struct ChannelRosterEntry {
     /// Current verified role in the roster's workspace, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<crate::roles::RoleAttribution>,
+    /// Model observed on this live agent binding, absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<std::sync::Arc<crate::HarnessModel>>,
 }
 
 impl ChannelRosterEntry {
@@ -234,6 +237,10 @@ impl ChannelRosterEntry {
         ensure!(
             self.role.is_none() || self.binding.is_some(),
             "role roster entry requires a live agent binding"
+        );
+        ensure!(
+            self.model.is_none() || self.binding.is_some(),
+            "a roster model requires a live agent binding"
         );
         Ok(())
     }
@@ -922,6 +929,9 @@ pub struct ChannelMessage {
     /// Authenticated agent harness at commit time, absent for other authors and older records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_harness: Option<crate::HarnessKind>,
+    /// Author's selected or last-used model when admitted, not a claim about generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_model: Option<std::sync::Arc<crate::HarnessModel>>,
 }
 
 impl ChannelMessage {
@@ -963,6 +973,11 @@ impl ChannelMessage {
             })
             + self.current_delegation.as_ref().map_or(0, |id| id.0.len())
             + usize::from(self.author_harness.is_some())
+            + self.author_model.as_ref().map_or(0, |model| {
+                1 + model.id.len()
+                    + model.provider.as_ref().map_or(0, String::len)
+                    + model.label.as_ref().map_or(0, String::len)
+            })
             + self
                 .attachment_spans
                 .iter()

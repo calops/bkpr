@@ -161,6 +161,12 @@ impl Registry {
                     .unwrap()
                     .lookup(&launch_id, &token)?;
                 let chain = harness::validate_callback(peer, &launch)?;
+                if let CaptureEvent::Model { conversation, context_id, model } = event {
+                    ensure!(context_id == conversation.id, "native model observation requires the root context");
+                    let lifetime = crate::control_lease::ProcessLifetime::observe(&launch.root)?;
+                    self.publish_model_observation(&launch, &lifetime, &conversation, model)?;
+                    return Ok(Payload::Control(json!({"accepted":true})));
+                }
                 // Process/CWD observation stays outside every registry/agent writer.
                 let descriptor = if let CaptureEvent::Bind {
                     conversation_id, ..
@@ -336,7 +342,7 @@ impl Registry {
                 });
                 let native = launch.managed.conversation.as_ref().map(|c| c.id.as_str());
                 Ok(
-                    json!({"launch_id":launch.grant.launch_id,"harness":launch.grant.kind.as_str(),"active":active,"session_id":native,"pane_id":pane.id,"workspace_id":pane.workspace_id,"window_id":pane.window_id,"workspace_name":workspace.map(|w| w.name.as_str()),"cwd":cwd.as_deref().map(bkpr_protocol::path_wire::WirePath)}),
+                    json!({"launch_id":launch.grant.launch_id,"harness":launch.grant.kind.as_str(),"active":active,"session_id":native,"conversation":launch.managed.conversation,"pane_id":pane.id,"workspace_id":pane.workspace_id,"window_id":pane.window_id,"workspace_name":workspace.map(|w| w.name.as_str()),"cwd":cwd.as_deref().map(bkpr_protocol::path_wire::WirePath)}),
                 )
             }
             operation => return self.request(Request::new(operation)),
@@ -534,6 +540,78 @@ impl Registry {
             return Err(error);
         }
         Ok(serde_json::to_value(grant)?)
+    }
+    fn publish_model_observation(
+        &self,
+        launch: &Launch,
+        lifetime: &crate::control_lease::ProcessLifetime,
+        conversation: &NativeConversation,
+        model: Option<HarnessModel>,
+    ) -> Result<()> {
+        if let Some(model) = &model {
+            model.validate()?;
+            ensure!(
+                !std::iter::once(model.id.as_str())
+                    .chain(model.provider.as_deref())
+                    .chain(model.label.as_deref())
+                    .any(|value| value.contains(&launch.grant.token)),
+                "native model contains private capability"
+            );
+        }
+        let _transaction = self.inner.transaction.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
+        healthy(&state)?;
+        ensure!(
+            !state.closing
+                && !state.closing_panes.contains(&launch.grant.pane_id)
+                && !state.closing_document_panes.contains(&launch.grant.pane_id)
+                && lifetime.is_alive()
+                && state
+                    .live
+                    .get(&launch.grant.pane_id)
+                    .is_some_and(|pane| !pane.shared.finished.load(Ordering::Acquire)),
+            "model reporting launch exited"
+        );
+        let mut captures = self.inner.captures.lock().unwrap();
+        captures.authorize(launch)?;
+        let current = &mut captures
+            .launches
+            .get_mut(&launch.grant.launch_id)
+            .unwrap()
+            .managed;
+        ensure!(
+            current.conversation.as_ref() == Some(conversation),
+            "native model binding generation changed"
+        );
+        if current.model.as_deref() == model.as_ref() {
+            return Ok(());
+        }
+        let registry = &mut state.record.registry;
+        let visible = registry
+            .panes
+            .iter_mut()
+            .find(|pane| pane.id == launch.grant.pane_id && pane.status == PaneStatus::Running)
+            .and_then(|pane| pane.harness.as_mut())
+            .and_then(|harness| harness.managed.as_mut())
+            .filter(|visible| {
+                visible.launch_id == current.launch_id
+                    && visible.conversation.as_ref() == Some(conversation)
+            });
+        let model = model.map(Arc::new);
+        let roster_changed = visible.is_some();
+        if let Some(visible) = visible {
+            registry.revision = next_revision(registry.revision)?;
+            visible.model = model.clone();
+            self.inner.changed.notify_all();
+        }
+        current.model = model;
+        drop(captures);
+        drop(state);
+        drop(_transaction);
+        if roster_changed {
+            self.role_roster_changed();
+        }
+        Ok(())
     }
     fn publish_capture_change(&self, original: &Launch) -> Result<()> {
         let pane = self.capture_pane(&original.grant.pane_id)?;

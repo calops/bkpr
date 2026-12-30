@@ -65,8 +65,9 @@ const STORE_NAME: &str = "channels.sqlite3";
 const MAX_PENDING: usize = 4096;
 const READ_POST: &str = "SELECT summary,body,
     CASE WHEN ?3 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END,
-    h.kind
+    h.kind,m.model
     FROM posts LEFT JOIN post_author_harnesses h ON h.message_id=posts.id
+    LEFT JOIN post_author_models m ON m.message_id=posts.id
     WHERE channel_id=?1 AND id=?2";
 pub(super) const CURRENT_UNREAD_ATTENTION_COUNT_SQL: &str = "(SELECT count(*) FROM posts a WHERE a.channel_id=c.id AND a.attention=1 AND a.sequence>COALESCE(p.through,0))";
 static LIST_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -438,6 +439,10 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS post_author_harnesses (
                 message_id TEXT PRIMARY KEY REFERENCES posts(id) ON DELETE CASCADE,
                 kind TEXT NOT NULL
+             ) WITHOUT ROWID, STRICT;
+             CREATE TABLE IF NOT EXISTS post_author_models (
+                message_id TEXT PRIMARY KEY REFERENCES post_author_harnesses(message_id) ON DELETE CASCADE,
+                model TEXT NOT NULL
              ) WITHOUT ROWID, STRICT;",
         )?;
         if version != 0 {
@@ -722,6 +727,7 @@ impl Store {
                     .into_iter()
                     .map(|entry| ChannelRosterEntry {
                         role: role_threads::roster_role(grant, &entry),
+                        model: entry.model,
                         binding: entry.launch_id.map(|launch_id| ChannelMentionBinding {
                             participant_id: entry.actor.id.clone(),
                             launch_id,
@@ -1960,6 +1966,12 @@ impl Store {
                 "INSERT INTO post_author_harnesses(message_id,kind) VALUES(?1,?2)",
                 params![message.id.as_ref(), serde_json::to_string(&kind)?],
             )?;
+            if let Some(model) = &authority.author_model {
+                tx.execute(
+                    "INSERT INTO post_author_models(message_id,model) VALUES(?1,?2)",
+                    params![message.id.as_ref(), serde_json::to_string(model)?],
+                )?;
+            }
         }
         if !post.attachment_spans.is_empty() {
             tx.execute(
@@ -2440,15 +2452,17 @@ impl Store {
         let sql = if after.is_some() {
             "SELECT summary,body,
                 CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END,
-                h.kind
+                h.kind,m.model
              FROM posts LEFT JOIN post_author_harnesses h ON h.message_id=posts.id
+             LEFT JOIN post_author_models m ON m.message_id=posts.id
              WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence LIMIT ?4"
         } else {
             "SELECT summary,body,
                 CASE WHEN ?5 THEN (SELECT spans FROM post_attachment_spans WHERE message_id=posts.id) END,
-                h.kind
+                h.kind,m.model
              FROM posts LEFT JOIN post_author_harnesses h ON h.message_id=posts.id
+             LEFT JOIN post_author_models m ON m.message_id=posts.id
              WHERE channel_id=?1 AND sequence>?2 AND sequence<=?3
              ORDER BY sequence DESC LIMIT ?4"
         };
@@ -2645,11 +2659,8 @@ impl Store {
             text: row.get(1)?,
             attachments,
             current_delegation,
-            author_harness: if row.get_ref(3)? == rusqlite::types::ValueRef::Null {
-                None
-            } else {
-                Some(json(row, 3)?)
-            },
+            author_harness: optional_json(row, 3)?,
+            author_model: optional_json(row, 4)?,
             attachment_spans: if supports_attachment_spans {
                 read_attachment_spans(row)?
             } else {
@@ -3345,6 +3356,7 @@ fn members_page(
             actor,
             launch_id: None,
             binding_revision: 0,
+            model: None,
         });
     }
     let count = usize::from(limit) + 1;
@@ -3680,6 +3692,14 @@ fn exists(connection: &Connection, sql: &str, id: &ChannelId, target: &str) -> R
     Ok(connection
         .prepare(sql)?
         .query_row(params![id.as_ref(), target], |r| r.get(0))?)
+}
+
+fn optional_json<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<T>> {
+    if row.get_ref(index)? == rusqlite::types::ValueRef::Null {
+        Ok(None)
+    } else {
+        json(row, index).map(Some)
+    }
 }
 
 fn json<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
