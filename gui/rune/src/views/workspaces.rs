@@ -394,32 +394,40 @@ fn pane_row(pane: &PaneEntry, compact: bool, ready: bool, p: &Palette) -> El {
                 })),
         );
     }
-    let mut metadata = row().w_full().h(16.0).gap(6.0).center_y().child(
+    let mut metadata = row().w_full().h(16.0).gap(4.0).center_y();
+    if branch.is_some() {
+        metadata = metadata.child(icon(&icons::GIT_BRANCH, 13.0).color(p.muted));
+    }
+    metadata = metadata.child(
         text(branch.unwrap_or_else(|| pane.window_name.clone()))
+            .key("pane-location")
             .font(mono(12.0, 400.0))
             .color(p.muted)
             .truncate()
             .grow(1.0)
-            .min_w(0.0),
+            .min_w_frac(0.3),
     );
     if let Some(kind) = harness {
-        metadata = metadata.child(
-            row()
-                .min_w(65.0)
-                .gap(4.0)
-                .center_y()
-                .child(icons::harness(kind, 14.0, p.secondary, p.dark))
-                .child(
-                    text(kind.display_name())
-                        .font(mono(12.0, 400.0))
-                        .color(p.secondary),
-                ),
-        );
+        metadata = metadata.child(icons::harness(kind, 14.0, p.secondary, p.dark));
+        if let Some(model) = pane.model.as_deref() {
+            let caption = model.display_name();
+            label.push_str(", ");
+            label.push_str(caption);
+            metadata = metadata.child(
+                text(caption.to_owned())
+                    .key("model")
+                    .font(sans(12.0, 400.0))
+                    .color(p.secondary)
+                    .truncate()
+                    .a11y_hidden(),
+            );
+        }
     }
+    let height = if compact { 49.0 } else { 53.0 };
     let pane_id = pane.pane_id.clone();
     let content = row()
         .w_full()
-        .h(if compact { 49.0 } else { 53.0 })
+        .h(height)
         .radius(theme::CARD_RADIUS)
         .pl(9.0)
         .pr(11.0)

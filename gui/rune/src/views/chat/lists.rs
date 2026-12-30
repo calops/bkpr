@@ -833,9 +833,13 @@ fn channels(chat: &Chat, scale: f32, rows: &mut Rows<'_>) {
 fn members(chat: &Chat, scale: f32, rows: &mut Rows<'_>) {
     let p = rows.p;
     let note = match chat.member_list() {
-        MemberList::Listed(members) => {
+        MemberList::Listed {
+            members,
+            models_current,
+        } => {
+            let editable = chat.editable();
             for member in members {
-                push_member(member, chat.editable(), scale, rows);
+                push_member(member, editable, models_current, scale, rows);
             }
             return;
         }
@@ -854,7 +858,13 @@ fn members(chat: &Chat, scale: f32, rows: &mut Rows<'_>) {
     );
 }
 
-fn push_member(member: &ChannelRosterEntry, editable: bool, scale: f32, rows: &mut Rows<'_>) {
+fn push_member(
+    member: &ChannelRosterEntry,
+    editable: bool,
+    models_current: bool,
+    scale: f32,
+    rows: &mut Rows<'_>,
+) {
     let p = rows.p;
     let person = &member.participant;
     let reachable = mentionable(member);
@@ -872,19 +882,41 @@ fn push_member(member: &ChannelRosterEntry, editable: bool, scale: f32, rows: &m
     let note = role.or(
         (person.kind == ParticipantKind::User && person.display_name != "You").then_some("You"),
     );
-    let content = row()
-        .px(14.0)
+    let identity = row()
+        .w_full()
         .gap(8.0)
         .center_y()
-        .opacity(if reachable { 1.0 } else { 0.55 })
         .child(name)
         .children(note.map(|note| text(note).font(sans(12.0 * scale, 400.0)).color(p.muted)));
     let id = person.id.as_ref();
-    let label = if reachable {
+    let mut label = if reachable {
         format!("Mention {}", person.display_name)
     } else {
         format!("{} can't be mentioned right now", person.display_name)
     };
+    let model = member
+        .model
+        .as_deref()
+        .filter(|_| models_current)
+        .map(|model| {
+            let caption = model.display_name();
+            label.push_str(", ");
+            label.push_str(caption);
+            text(caption.to_owned())
+                .key("member-model")
+                .transition(Transition::none())
+                .w_full()
+                .font(sans(11.0 * scale, 400.0))
+                .color(p.muted)
+                .truncate()
+                .a11y_hidden()
+        });
+    let content = col()
+        .px(14.0)
+        .justify_center()
+        .opacity(if reachable { 1.0 } else { 0.55 })
+        .child(identity)
+        .children(model);
     let picked: ParticipantId = person.id.clone();
     rows.push(
         [&format!("member-{id}"), &label],

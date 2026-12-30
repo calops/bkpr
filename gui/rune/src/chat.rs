@@ -309,8 +309,14 @@ pub enum MemberList<'a> {
     Loading,
     /// They could not be read.
     Failed,
-    /// The user, those with a role, then the others, each group by name.
-    Listed(&'a [ChannelRosterEntry]),
+    /// The current or last successful roster, in display order.
+    Listed {
+        /// The user, those with a role, then the others, each group by name.
+        members: &'a [ChannelRosterEntry],
+        /// Whether the listed models may be displayed. Names and mention bindings stay
+        /// available during a refresh, but a model is hidden once its read is invalidated.
+        models_current: bool,
+    },
 }
 
 /// Whether a post can mention `member` now.
@@ -466,7 +472,10 @@ impl Chat {
     /// What the list of members shows.
     pub fn member_list(&self) -> MemberList<'_> {
         match (&self.members.listed, &self.members.roster) {
-            (Some(members), _) => MemberList::Listed(members),
+            (Some(members), roster) => MemberList::Listed {
+                members,
+                models_current: matches!(roster, Roster::Read { .. }),
+            },
             (None, Roster::Failed { .. }) => MemberList::Failed,
             (None, _) => MemberList::Loading,
         }

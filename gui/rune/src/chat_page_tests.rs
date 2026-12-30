@@ -410,6 +410,7 @@ fn delivery(sequence: u64, kind: ParticipantKind) -> HistoryPage {
         id: ParticipantId(format!("{kind:?}")),
         kind,
         harness: None,
+        model: None,
     });
     page
 }
@@ -654,6 +655,7 @@ fn only_an_event_of_bkpr_is_marked_as_one() {
                 ParticipantKind::Agent
             },
             harness: None,
+            model: None,
         });
     }
     receive(&mut stepper, ChannelUpdate::Snapshot(page));
@@ -688,6 +690,12 @@ fn editorial_chat_groups_only_the_same_author_and_shows_verified_badges() {
     };
     let (mark, body) = (with_key(2, "author-mark"), with_key(2, "block-0"));
     assert_eq!(mark.label.as_deref(), Some("Claude"));
+    assert_eq!(
+        with_key(2, "author-model").text.as_deref(),
+        Some("Sonnet 4.6")
+    );
+    assert_eq!(with_key(4, "author-model").text.as_deref(), Some("gpt-5.4"));
+    assert!(per_post(1).all(|e| e.key.as_deref() != Some("author-model")));
     assert!((mark.rect[0] - body.rect[0]).abs() < 0.5);
     assert!((with_key(3, "block-0").rect[0] - body.rect[0]).abs() < 0.5);
     assert!(per_post(3).all(|e| e.key.as_deref() != Some("author")));
@@ -711,6 +719,7 @@ fn editorial_chat_groups_only_the_same_author_and_shows_verified_badges() {
         id: ParticipantId("different-mira".into()),
         kind: ParticipantKind::Agent,
         harness: None,
+        model: None,
     });
     messages[4].author = "Mira (renamed)".into();
     messages[4]
@@ -757,6 +766,141 @@ fn editorial_chat_groups_only_the_same_author_and_shows_verified_badges() {
 }
 
 #[test]
+fn a_model_change_gives_a_contiguous_post_its_own_author_header() {
+    let mut stepper = scene("chat", PHONE, false, glass(false));
+    record(&mut stepper);
+    stepper.update(|s: &mut AppState, _: &mut Tx| {
+        s.model.chat.as_mut().expect("chat").reader.history = Default::default();
+    });
+    let mut messages = crate::fixtures::editorial_messages();
+    let newer_model = messages[3]
+        .presentation
+        .author_identity
+        .as_ref()
+        .unwrap()
+        .model
+        .clone();
+    messages[2]
+        .presentation
+        .author_identity
+        .as_mut()
+        .unwrap()
+        .model = newer_model;
+    receive(
+        &mut stepper,
+        ChannelUpdate::Snapshot(HistoryPage {
+            messages,
+            next_before: None,
+            next_after: None,
+            cursor: ChannelCursor {
+                channel_id: ChannelId("channel-desk".into()),
+                sequence: 6,
+            },
+        }),
+    );
+    let shown = elements(&stepper);
+    for (post, model) in [("message-2", "Sonnet 4.6"), ("message-3", "gpt-5.4")] {
+        let path = format!("{}/", keyed(&shown, post).path);
+        assert!(shown.iter().any(|e| {
+            !e.exiting && e.path.starts_with(&path) && e.text.as_deref() == Some(model)
+        }));
+    }
+}
+
+fn chat_at_text_scale(width: f32, scale: f32, message: MessageEntry) -> Stepper {
+    let mut stepper = scene("chat", (width, 900.0), true, glass(false));
+    record(&mut stepper);
+    stepper.runtime_mut().set_system_text_scale(scale);
+    stepper.update(|s, _| {
+        s.model.chat.as_mut().unwrap().reader.history = Default::default();
+    });
+    let sequence = message.sequence;
+    receive(
+        &mut stepper,
+        ChannelUpdate::Snapshot(HistoryPage {
+            messages: vec![message],
+            next_before: None,
+            next_after: None,
+            cursor: ChannelCursor {
+                channel_id: ChannelId("channel-desk".into()),
+                sequence,
+            },
+        }),
+    );
+    stepper
+}
+
+#[test]
+fn a_long_chat_model_preserves_the_author_at_narrow_and_large_text_sizes() {
+    let model = crate::fixtures::long_model_id();
+    for scale in [1.0, 2.0] {
+        let mut message = crate::fixtures::editorial_messages().remove(1);
+        message.presentation.author_identity.as_mut().unwrap().model = Some(model.clone());
+        let mut stepper = chat_at_text_scale(300.0, scale, message);
+
+        let shown = elements(&stepper);
+        let author = keyed(&shown, "author");
+        let caption = keyed(&shown, "author-model");
+        assert_eq!(author.text.as_deref(), Some("Mira"));
+        assert!(author.visible[2] > 0.0 && !author.text_cut, "scale {scale}");
+        assert_eq!(caption.text.as_deref(), Some(model.id.as_str()));
+        assert!(
+            caption.visible[2] > 0.0 && caption.text_cut,
+            "scale {scale}"
+        );
+        assert!(caption.rect[0] > author.rect[0] + author.rect[2]);
+        assert!(caption.rect[0] + caption.rect[2] <= 300.0);
+        capture_frame(
+            &mut stepper,
+            "BKPR_RUNE_MODEL_PROOF",
+            &format!("chat-{scale}x"),
+        );
+    }
+}
+
+#[test]
+fn a_coordinator_header_wraps_badge_and_clock_when_the_model_needs_room() {
+    const LONG_NAME: &str = "Sam (Release Coordination for the Mobile App)";
+    let model = crate::fixtures::long_model_id();
+    for (width, scale, name, wraps, proof) in [
+        (286.0, 0.85, LONG_NAME, true, "chat-crossover-long"),
+        (286.0, 0.85, "Sam", false, "chat-crossover-short"),
+        (390.0, 1.0, "Sam", false, "chat-ordinary"),
+        (440.0, 1.0, LONG_NAME, false, "chat-wide-long"),
+    ] {
+        let mut message = crate::fixtures::editorial_messages().remove(4);
+        message.author = name.into();
+        message.presentation.author_identity.as_mut().unwrap().model = Some(model.clone());
+        let mut stepper = chat_at_text_scale(width, scale, message);
+
+        let shown = elements(&stepper);
+        let author = keyed(&shown, "author");
+        let caption = keyed(&shown, "author-model");
+        let badge = keyed(&shown, "coordinator");
+        let clock = keyed(&shown, "time");
+        assert_eq!(author.text.as_deref(), Some(name));
+        assert!(author.visible[2] > 0.0);
+        assert_eq!(caption.text.as_deref(), Some(model.id.as_str()));
+        assert!(
+            caption.text_cut && caption.visible[2] >= 40.0 * scale,
+            "{proof}: {:?}",
+            caption.visible
+        );
+        assert!(caption.rect[0] > author.rect[0] + author.rect[2], "{proof}");
+        for accessory in [badge, clock] {
+            assert!(accessory.visible[2] > 0.0 && accessory.rect[0] + accessory.rect[2] <= width);
+            assert_eq!(
+                accessory.rect[1] >= caption.rect[1] + caption.rect[3],
+                wraps,
+                "{proof}: {:?}",
+                accessory.key
+            );
+        }
+        capture_frame(&mut stepper, "BKPR_RUNE_MODEL_PROOF", proof);
+    }
+}
+
+#[test]
 fn editorial_chat_keeps_the_badge_and_clock_inside_a_narrow_large_text_post() {
     let mut stepper = scene("chat-editorial", (300.0, 900.0), true, glass(false));
     stepper.runtime_mut().set_system_text_scale(2.0);
@@ -771,7 +915,7 @@ fn editorial_chat_keeps_the_badge_and_clock_inside_a_narrow_large_text_post() {
             .unwrap()
     };
     let [x, _, w, _] = post.rect;
-    for key in ["author", "coordinator", "time"] {
+    for key in ["author", "author-model", "coordinator", "time"] {
         let [left, _, width, _] = inside(key).rect;
         assert!(
             width > 0.0 && left >= x && left + width <= x + w + 0.5,
@@ -907,6 +1051,7 @@ fn older_pages_preserve_the_visible_body_across_editorial_boundaries() {
                 id: ParticipantId("archive-author".into()),
                 kind,
                 harness: None,
+                model: None,
             });
             message.presentation.intent = intent;
             message.presentation.posted_at_ms = Some(1_766_160_000_000 + message.sequence * 1_000);

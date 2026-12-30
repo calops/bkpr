@@ -25,6 +25,7 @@ icons! {
     COPY => "../icons/copy.svg",
     DEVICES => "../icons/devices.svg",
     EDIT => "../icons/edit.svg",
+    GIT_BRANCH => "../icons/git-branch.svg",
     KEY => "../icons/key.svg",
     LOCK => "../icons/lock.svg",
     OFFLINE => "../icons/offline.svg",
