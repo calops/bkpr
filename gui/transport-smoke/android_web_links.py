@@ -9,6 +9,7 @@ import ssl
 import subprocess
 import sys
 from threading import Thread
+from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,32 +18,49 @@ from run import require, wait_for
 from android import ACTIVITY, PACKAGE
 from android_chat import COMPOSER
 from android_checks import check_result, run
-from android_glass import chat, onboard_release, sdk_view
+from android_glass import chat, onboard_release, sdk_view, traced
 from android_prompts import DENY_BUTTON, ROLE_HEADING
 from push import (boot_device, close_keyboard, editor, foreground_control, install, native_xml,
-                  node_labelled, tap_native_element, tap_shown)
+                  middle, node_labelled, tap_native_element, tap_shown)
 from push_host import Host
 from runtime import native
 
 RECEIVER = "dev.bkpr.fixture.weblink"
 RECEIVER_ACTIVITY = f"{RECEIVER}/{RECEIVER}.LinkActivity"
 DOMAIN = "bkpr-native.localhost"
+LONG_DOMAIN = "long-address-for-the-webview.middle-name-in-the-committed-origin.fixture-local-page.localhost"
+LINK_LIMIT = 4096
 CLOSE = "Close link"
 DRAFT = "Unsent web link fixture draft"
 CHECKS = ("WebView origin, navigation, Back and focus", "Direct and in-page App Links handoff",
+          "Linked image and repeat tap", "Script mismatch and handoff byte limit",
           "Redirect, popup, unsupported scheme and untrusted TLS", "App consent and exact retained draft")
 
 
+def sized_link(origin, size):
+    prefix = f"{origin}/native/size-{size}?pad="
+    return prefix + "x" * (size - len(prefix))
+
+
 def pages(port):
-    web = f"http://{DOMAIN}:{port}/native/"
+    native_origin = f"http://{DOMAIN}:{port}"
+    web = f"{native_origin}/native/"
     return {
         "/page": '<h1>Local web page</h1><p><a href="/next">Next local page</a></p>',
         "/next": f"""<h1>Second local page</h1>
             <p><a href="{web}tapped">Open native from page</a></p>
+            <p><a href="{web}image"><img src="/icon.svg" width="72" height="48" alt="Open linked image"></a></p>
+            <p><a href="{web}image" onclick="event.preventDefault(); location.href='{web}script';">Follow script link</a></p>
+            <p><a href="{sized_link(native_origin, LINK_LIMIT)}">Open link at limit</a></p>
+            <p><a href="{sized_link(native_origin, LINK_LIMIT + 1)}">Open oversized link</a></p>
             <p><a href="{web}popup" target="_blank">Blocked popup</a></p>
             <p><a href="intent://{DOMAIN}/native/unsafe#Intent;scheme=http;package={RECEIVER};end">Blocked scheme</a></p>
-            <p><a href="/redirect">Follow local redirect</a></p>""",
+            <p><a href="/redirect">Follow local redirect</a></p>
+            <p><a href="http://{LONG_DOMAIN}:{port}/inspect">Inspect long origin</a></p>""",
         "/native/redirect": "<h1>Redirect stayed here</h1>",
+        "/native/script": "<h1>Script stayed here</h1>",
+        f"/native/size-{LINK_LIMIT + 1}": "<h1>Long link stayed here</h1>",
+        "/inspect": "<h1>Origin inspection</h1>",
         "/tls-denied": "<h1>WebView must not trust the fixture certificate</h1>",
     }
 
@@ -51,19 +69,26 @@ class Pages(BaseHTTPRequestHandler):
     def do_GET(self):
         port = self.server.server_port
         self.server.requests.append((self.headers["Host"], self.path))
-        if self.path == "/redirect":
+        path = urlsplit(self.path).path
+        if path == "/redirect":
             self.send_response(302)
             self.send_header("Location", f"http://{DOMAIN}:{port}/native/redirect")
             self.end_headers()
-        elif page := pages(port).get(self.path):
+        elif path == "/icon.svg":
+            body = b'<svg xmlns="http://www.w3.org/2000/svg" width="72" height="48"><rect width="72" height="48" fill="blue"/></svg>'
+            self.send_body("image/svg+xml", body)
+        elif page := pages(port).get(path):
             body = ('<!doctype html><meta name="viewport" content="width=device-width">' + page).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.send_body("text/html; charset=utf-8", body)
         else:
             self.send_error(404)
+
+    def send_body(self, mime, body):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *_):
         pass
@@ -111,10 +136,13 @@ def web_page(lab, origin, headline, screenshot=None, *, failed=False):
     return rows
 
 
-def tap_web(lab, label):
+def tap_web(lab, label, *, hold_ms=0):
     node = wait_for(lambda: web_control(controls(lab, PACKAGE), label), f"Missing web control {label}")
     require(lab.top_resumed_activity() == ACTIVITY, "Refusing to tap outside Bkpr's web surface")
-    tap_native_element(lab, node, f"tap web control {label}")
+    if hold_ms:
+        lab.tap({"label": label, "tap": middle(node)}, hold_ms=hold_ms)
+    else:
+        tap_native_element(lab, node, f"tap web control {label}")
 
 
 def tap_chat(lab, label):
@@ -160,12 +188,16 @@ def check_links(lab, host, plain, secure, proof):
     profile = ("run-as", PACKAGE, "sha256sum", "files/host-profile.json")
     original_profile = lab.shell("hash the private enrolled profile", *profile)
 
-    tap_chat(lab, "Open native app")
-    native_receipt(lab, direct, "00-native-from-chat")
-    preserved_draft(lab)
+    control = foreground_control(lab, "Open local web")
 
-    tap_chat(lab, "Open local web")
-    web_page(lab, origin, "Local web page", "01-webview")
+    def cold_open():
+        lab.tap(control)
+        web_page(lab, origin, "Local web page", "01-webview")
+
+    if lab.receipt["sdk"] == "37":
+        _, proof["cold_open_trace"] = traced(lab, "cold-web-link", "Bkpr ", cold_open)
+    else:
+        cold_open()
     tap_web(lab, "Next local page")
     web_page(lab, origin, "Second local page", "02-webview-next")
     for label in ("Blocked popup", "Blocked scheme"):
@@ -175,12 +207,46 @@ def check_links(lab, host, plain, secure, proof):
     web_page(lab, native_origin, "Redirect stayed here", "03-redirect-stayed")
     lab.key("BACK")
     web_page(lab, origin, "Second local page")
-    tap_web(lab, "Open native from page")
+    tap_web(lab, "Open native from page", hold_ms=100)
     native_receipt(lab, launched, "04-native-from-page")
+    web_page(lab, origin, "Second local page")
+
+    linked_image = f"{native_origin}/native/image"
+    for attempt in (1, 2):
+        tap_web(lab, "Open linked image", hold_ms=100)
+        native_receipt(lab, linked_image, f"04-image-handoff-{attempt}")
+        web_page(lab, origin, "Second local page")
+    tap_web(lab, "Follow script link", hold_ms=100)
+    web_page(lab, native_origin, "Script stayed here", "04-script-stayed")
+    lab.key("BACK")
+    web_page(lab, origin, "Second local page")
+
+    at_limit = sized_link(native_origin, LINK_LIMIT)
+    tap_web(lab, "Open link at limit", hold_ms=100)
+    native_receipt(lab, at_limit, "04-limit-handoff")
+    web_page(lab, origin, "Second local page")
+    tap_web(lab, "Open oversized link", hold_ms=100)
+    web_page(lab, native_origin, "Long link stayed here", "04-oversized-stayed")
+    lab.key("BACK")
+    web_page(lab, origin, "Second local page")
+
+    long_origin = f"http://{LONG_DOMAIN}:{plain.server_port}"
+    tap_web(lab, "Inspect long origin")
+    rows = web_page(lab, long_origin, "Origin inspection")
+    collapsed = web_control(rows, long_origin)["bounds"]
+    tap_web(lab, long_origin)
+    wait_for(lambda: (entry := web_control(controls(lab, PACKAGE), long_origin))
+             and entry["bounds"] != collapsed, "The full committed origin did not expand")
+    lab.save("04-full-origin", lab.screenshot()[0])
+    lab.key("BACK")
     web_page(lab, origin, "Second local page")
     lab.key("BACK")
     web_page(lab, origin, "Local web page")
     lab.key("BACK")
+    preserved_draft(lab)
+
+    tap_chat(lab, "Open native app")
+    native_receipt(lab, direct, "05-native-from-chat")
     preserved_draft(lab)
 
     tap_chat(lab, "Untrusted local TLS")
@@ -206,9 +272,15 @@ def check_links(lab, host, plain, secure, proof):
             and lab.shell("rehash the private enrolled profile", *profile) == original_profile,
             "Web links changed the enrolled key, host profile or running app process")
     require((f"{DOMAIN}:{plain.server_port}", "/native/redirect") in plain.requests
-            and not any(path in ("/native/tapped", "/native/popup", "/native/unsafe") for _, path in plain.requests),
+            and (f"{DOMAIN}:{plain.server_port}", "/native/script") in plain.requests
+            and not any(urlsplit(path).path in ("/native/tapped", "/native/image", "/native/popup", "/native/unsafe",
+                                               f"/native/size-{LINK_LIMIT}") for _, path in plain.requests),
             "An eligible handoff or a blocked navigation was fetched instead")
-    proof.update(web_requests=plain.requests, untrusted_tls_requests=secure.requests, native_links=[direct, launched],
+    oversized = sized_link(native_origin, LINK_LIMIT + 1)
+    require((f"{DOMAIN}:{plain.server_port}", oversized.removeprefix(native_origin)) in plain.requests,
+            "The over-limit activation didn't navigate normally in WebView")
+    proof.update(web_requests=plain.requests, untrusted_tls_requests=secure.requests,
+                 native_links=[direct, launched, linked_image, linked_image, at_limit],
                  coordinator_denied=True, exact_draft_preserved=True, activity_and_enrollment_preserved=True)
     lab.save("07-returned-chat", lab.screenshot()[0])
 

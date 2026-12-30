@@ -47,7 +47,7 @@ final class ActivityBridge {
         this.activity = activity;
         downloads = new AttachmentDownloads(activity, this);
         attachments = new AttachmentPicker(activity, this);
-        chatWebLink = new ChatWebLink(activity, this::chatWebVisibilityChanged);
+        chatWebLink = new ChatWebLink(activity, this::currentChatWebActivity, this::chatWebVisibilityChanged);
     }
 
     /** Let the app's own background show behind transparent system bars. */
@@ -124,7 +124,7 @@ final class ActivityBridge {
     }
 
     void close() {
-        chatWebLink.close();
+        chatWebLink.destroy();
         attachments.close();
         downloads.close();
     }
@@ -137,18 +137,15 @@ final class ActivityBridge {
         return resumed && activity.hasWindowFocus() && !activity.isDestroyed();
     }
 
+    private native boolean currentChatWebActivity();
     private native void chatWebVisibilityChanged(boolean visible);
 
     private void openChatWebLink(String url) {
-        activity.runOnUiThread(() -> {
-            if (interactive()) {
-                chatWebLink.open(url);
-            }
-        });
+        chatWebLink.open(url);
     }
 
     private void closeChatWebLink() {
-        activity.runOnUiThread(chatWebLink::close);
+        chatWebLink.close();
     }
 
     void openDistributorListing() {

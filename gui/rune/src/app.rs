@@ -138,6 +138,8 @@ pub struct AppState {
     bars: BarPresentation,
     #[cfg(target_os = "android")]
     pending_chat_web_link: Option<String>,
+    #[cfg(target_os = "android")]
+    chat_web_request: Option<Occurrence>,
     /// The device that lays it, or `None` where the pages draw it themselves.
     pub(crate) device: Option<Arc<dyn Device>>,
     /// The command executor.
@@ -191,6 +193,8 @@ impl AppState {
             bars: BarPresentation::default(),
             #[cfg(target_os = "android")]
             pending_chat_web_link: None,
+            #[cfg(target_os = "android")]
+            chat_web_request: None,
             device: None,
             backend,
         }
@@ -237,10 +241,11 @@ impl AppState {
         }
     }
 
-    /// Open a validated link without navigating away from chat or discarding its draft.
+    /// Open a validated link without changing the route. An external app still pauses Bkpr
+    /// and retires password-only visits.
     #[cfg(target_os = "android")]
     pub(crate) fn open_chat_web_link(&mut self, url: String, tx: &mut Tx) {
-        if self.model.foreground && self.chat_allows_web_cover() {
+        if self.model.foreground && self.chat_web_scope().is_some() {
             self.change(|model| {
                 if let Some(chat) = &mut model.chat {
                     chat.finish_word();
@@ -255,26 +260,36 @@ impl AppState {
     }
 
     #[cfg(target_os = "android")]
-    fn chat_allows_web_cover(&self) -> bool {
-        self.model.page == Page::Chat && self.back_layer() == Some(BackLayer::Page)
+    fn chat_web_scope(&self) -> Option<Occurrence> {
+        if self.model.page != Page::Chat || self.back_layer() != Some(BackLayer::Page) {
+            return None;
+        }
+        self.model.chat.as_ref().map(|chat| chat.occurrence)
     }
 
     #[cfg(target_os = "android")]
     fn flush_chat_web_link(&mut self) {
-        let link = self.pending_chat_web_link.take();
-        if self.chat_allows_web_cover() {
-            if let Some(url) = link
-                && !self
-                    .device
-                    .as_ref()
-                    .is_some_and(|device| device.open_chat_web_link(&url).is_ok())
+        let scope = self.chat_web_scope();
+        // Cancel not only a visible cover but also an open that Android hasn't delivered yet.
+        if self.chat_web_request.is_some() && self.chat_web_request != scope {
+            self.chat_web_request = None;
+            if let Some(device) = &self.device {
+                device.close_chat_web_link();
+            }
+        }
+        if let Some(url) = self.pending_chat_web_link.take()
+            && let Some(chat) = scope
+            && self.model.foreground
+        {
+            if self
+                .device
+                .as_ref()
+                .is_some_and(|device| device.open_chat_web_link(&url).is_ok())
             {
+                self.chat_web_request = Some(chat);
+            } else {
                 self.model.show_toast("Could not open link");
             }
-        } else if self.model.chat_web_visible
-            && let Some(device) = &self.device
-        {
-            device.close_chat_web_link();
         }
     }
 

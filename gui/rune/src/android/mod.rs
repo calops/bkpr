@@ -88,6 +88,16 @@ fn hardware_keyboard(present: bool) {
     }
 }
 
+/// `ActivityBridge.currentChatWebActivity`: reject queued work from a replaced Activity.
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_bkpr_android_ActivityBridge_currentChatWebActivity<'local>(
+    mut env: EnvUnowned<'local>,
+    source: JObject<'local>,
+) -> jboolean {
+    env.with_env(|env| BRIDGE.get().unwrap().is_current(env, &source))
+        .resolve::<LogErrorAndDefault>()
+}
+
 /// `ActivityBridge.chatWebVisibilityChanged`: only the attached Activity may report its cover.
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_bkpr_android_ActivityBridge_chatWebVisibilityChanged<'local>(
