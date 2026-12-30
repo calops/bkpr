@@ -11,7 +11,7 @@ use crate::motion;
 use crate::theme::{self, Palette};
 use crate::ui::{
     BAR_FADES, Dialog, DialogLook, DialogPlace, action_surface, actions, announced, body, checkbox,
-    form_field, form_heading, form_scroll, in_view_between, modal, mono, panel, pill, sans,
+    cover, form_field, form_heading, form_scroll, in_view_between, modal, mono, panel, pill, sans,
     scaled_pill, scroll_view, section_title, spinner,
 };
 use rune::{El, ElementInfo, Runtime, col, row, text};
@@ -336,6 +336,7 @@ pub fn new_workspace(s: &AppState, p: &Palette, insets: Insets) -> Option<El> {
             .label("New workspace")
             // The session's page shows beside it while Back carries it, and must take no input.
             .modal(false, s.closes(BackLayer::NewWorkspace))
+            .children(cover(p))
             .child(
                 framed(
                     col()

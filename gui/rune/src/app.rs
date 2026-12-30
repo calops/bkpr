@@ -13,7 +13,7 @@ use crate::model::{
 };
 use crate::motion::Travel;
 use crate::theme::{self, Palette};
-use crate::ui::{COMPOSER_HEIGHT, announced, body, spinner, washed};
+use crate::ui::{COMPOSER_HEIGHT, announced, body, cover, spinner, washed};
 use crate::views::chat::table::Tables;
 use crate::views::chat::viewer::ViewerPose;
 use crate::views::chat::{Arrivals, JumpHold};
@@ -943,6 +943,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .paint_order(i16::from(depth(page)))
             .exit_fill(page_paper(page, &p))
+            .children(cover(&p))
     };
     let travel = s.travel(BackLayer::Page);
     let mut route = motion::route_page(

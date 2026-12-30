@@ -2,10 +2,11 @@
 //!
 //! Android can blur regions of the surface that holds the page, but whatever must stay sharp over
 //! that blur has to lie on a second surface above it. The app still lays out and paints one tree:
-//! this module reads Rune's paint list and finds where the topmost glass starts. Everything
-//! painted before that point stays on the page, everything from it on goes to the foreground, and
-//! each glass surface becomes a region for Android to blur.
+//! this module reads Rune's paint list and finds where the glass of the topmost page or sheet
+//! starts. Everything painted before that point stays on the page, everything from it on goes to
+//! the foreground, and each glass surface from there on becomes a region for Android to blur.
 
+use crate::appearance::RANGES;
 use rune::render::{Instance, Kind};
 
 /// One rounded rectangle of the page for Android to blur, in device pixels.
@@ -56,11 +57,17 @@ impl Plan {
     }
 }
 
+/// Standard deviation, in points, of the blur that marks a cover (`ui::cover`). Android never
+/// draws it, and no glass has one as small.
+pub const COVER_SIGMA: f32 = 1.0 / 64.0;
+/// What a blur must stay below to be a cover, clear of rounding.
+const COVER_LIMIT: f32 = 2.0 * COVER_SIGMA;
+const _: () = assert!(COVER_LIMIT < RANGES.blur.minimum);
+
 /// Plans the frame painted as `records`, or `None` if it shows no glass.
 ///
-/// Glass that something in the foreground already lies under starts the foreground anew, since
-/// that something has to be on the page to be blurred. The foreground is therefore one plane
-/// around the topmost glass, never a stack of them.
+/// The foreground starts at the first glass of the topmost cover, and everything painted from
+/// there on lies sharp above the page. A cover keeps all that was painted before it on the page.
 pub fn plan(records: &[Instance]) -> Option<Plan> {
     let mut plan: Option<Plan> = None;
     let mut open: Vec<usize> = Vec::new();
@@ -72,26 +79,30 @@ pub fn plan(records: &[Instance]) -> Option<Plan> {
             }
             Some(Kind::BackdropBlur) => {
                 let fade: f32 = open.iter().map(|&group| records[group].fill[3]).product();
-                let Some(region) = region(record, fade) else {
-                    continue;
-                };
-                match &mut plan {
-                    Some(plan) if !painted_under(&records[plan.split..at], region.bounds) => {
-                        plan.regions.push(region);
+                if is_cover(record) {
+                    if record.fill[3] * fade > 0.0 {
+                        plan = None;
                     }
-                    plan => {
-                        *plan = Some(Plan {
-                            split: at,
-                            groups: open.clone(),
-                            regions: vec![region],
-                        });
-                    }
+                } else if let Some(region) = region(record, fade) {
+                    let plan = plan.get_or_insert_with(|| Plan {
+                        split: at,
+                        groups: open.clone(),
+                        regions: Vec::new(),
+                    });
+                    plan.regions.push(region);
                 }
             }
             _ => {}
         }
     }
     plan
+}
+
+/// Whether a blur record only marks a cover.
+fn is_cover(record: &Instance) -> bool {
+    // Rune multiplies the deviation by the device pixels per point, which it keeps beside it.
+    let [sigma, _, _, pixels] = record.params;
+    sigma < COVER_LIMIT * pixels
 }
 
 /// What a glass record asks Android to blur inside groups that show `fade` of their content, if
@@ -134,18 +145,5 @@ fn region(record: &Instance, fade: f32) -> Option<Region> {
         radii,
         alpha,
         sigma,
-    })
-}
-
-/// Whether any of `records` paints inside `bounds`. Shadows don't count: they are soft edges of
-/// neighbouring glass, and nothing to blur.
-fn painted_under(records: &[Instance], bounds: [f32; 4]) -> bool {
-    records.iter().any(|record| {
-        let paints = !matches!(
-            record.kind(),
-            None | Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Shadow)
-        );
-        let [left, top, right, bottom] = record.layer_bounds();
-        paints && left < bounds[2] && right > bounds[0] && top < bounds[3] && bottom > bounds[1]
     })
 }

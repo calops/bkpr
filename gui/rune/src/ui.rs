@@ -5,7 +5,9 @@
 //! cards. Accessibility keys and labels stay stable for the smoke drivers.
 
 use crate::app::AppState;
+use crate::appearance::GlassBlur;
 use crate::fonts::block_line;
+use crate::glass_plan::COVER_SIGMA;
 use crate::icons;
 use crate::motion;
 use crate::theme::{self, Palette};
@@ -192,6 +194,23 @@ fn material(
             .press_fill(face(p.pressed))
             .press_motion(theme::FEEDBACK, theme::FEEDBACK),
     )
+}
+
+/// Marks where a page, a sheet or a dialog over the whole window begins, or `None` where Android
+/// doesn't draw the glass. As a child of that surface it paints before the others.
+///
+/// All that lies beneath it stays on the page, where glass keeps only its tint. What lies above
+/// it stays there too, unless it has glass of its own to blur what is beneath.
+pub fn cover(p: &Palette) -> Option<El> {
+    (p.glass_on() && p.blur == GlassBlur::System).then(|| {
+        rune::el()
+            .key("cover")
+            .paint_order(-1)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .inert()
+            .a11y_hidden()
+            .backdrop_blur(COVER_SIGMA)
+    })
 }
 
 /// Neighbouring glass surfaces drawn so Rune blurs them together.
@@ -1271,10 +1290,12 @@ pub fn modal<S: 'static>(
         surface = surface.on_background_press(dismiss.clone());
     }
     let scrim = if look.fades_with_scrim {
-        surface = surface.fill(p.scrim());
+        surface = surface.fill(p.scrim()).children(cover(p));
         None
     } else {
-        let scrim = layer(format!("{key}-scrim")).fill(p.scrim());
+        let scrim = layer(format!("{key}-scrim"))
+            .fill(p.scrim())
+            .children(cover(p));
         Some(motion::carried(scrim, motion::fade(), travel))
     };
     let surface = surface

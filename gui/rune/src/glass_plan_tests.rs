@@ -6,6 +6,7 @@ use crate::appearance::GlassBlur;
 use crate::glass_plan::{Plan, plan};
 use crate::views::scenes::SCENES;
 use crate::worker::{BarFrame, Device};
+use bkpr_protocol::channels::ChannelId;
 use rune::render::{Instance, Kind};
 use rune::tooling::headless::{HeadlessStepper, HeadlessStepperConfig};
 use rune::{BackGestureEvent, BackSwipeEdge, Tx};
@@ -50,9 +51,13 @@ fn settled(name: &str, height: f32, blur: GlassBlur) -> (Stepper, Arc<Phone>) {
 
 /// The scene `name` after `frames` frames.
 fn opened(name: &str, height: f32, blur: GlassBlur, frames: usize) -> (Stepper, Arc<Phone>) {
+    sized(name, (390.0, height), blur, frames)
+}
+
+fn sized(name: &str, size: (f32, f32), blur: GlassBlur, frames: usize) -> (Stepper, Arc<Phone>) {
     let mut stepper = app::demo_app()
         .headless_stepper(HeadlessStepperConfig {
-            size: Some((390.0, height)),
+            size: Some(size),
             scale: SCALE,
             dark: true,
             ..HeadlessStepperConfig::default()
@@ -212,6 +217,160 @@ fn a_scrolled_page_leaves_the_foreground_as_it_was() {
     assert_ne!(now.1, page, "the transcript did not move");
     assert_eq!(now.0, regions);
     assert_eq!(now.2, foreground);
+}
+
+/// Whether Android blurs behind the element `key`.
+fn blurred(stepper: &Stepper, plan: &Plan, key: &str) -> bool {
+    let [left, top, width, height] = rect_of(stepper, key).map(|side| side * SCALE);
+    let edges = [left, top, left + width, top + height];
+    plan.regions.iter().any(|region| {
+        let mut sides = region.bounds.iter().zip(edges);
+        sides.all(|(side, edge)| (side - edge).abs() < 3.0)
+    })
+}
+
+#[test]
+fn the_open_channel_menu_takes_no_blur_from_other_glass() {
+    let phone = (390.0, 844.0);
+    let landscape = (844.0, 390.0);
+    for (size, more) in [(phone, 0), (phone, 18), (landscape, 0), (landscape, 18)] {
+        let (mut stepper, _) = sized("chat", size, GlassBlur::System, 60);
+        stepper.update(move |s: &mut AppState, _: &mut Tx| {
+            let chat = s.model.chat.as_mut().expect("chat");
+            // Its status, a note over the composer and a menu as long as the window.
+            chat.reader.selected.as_mut().expect("channel").can_post = false;
+            chat.notify("Sending…");
+            let channels = chat.reader.channels.as_mut().expect("channels");
+            for at in 0..more {
+                let mut channel = channels.first.channels[0].clone();
+                channel.id = ChannelId(format!("channel-{at}"));
+                channels.first.channels.push(channel);
+            }
+        });
+        stepper.step_frames(60).expect("status");
+        let floating = [
+            "back",
+            "channel-rail",
+            "breadcrumb",
+            "chat-status",
+            "post-status",
+            "composer",
+        ];
+        let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
+        assert_eq!(plan.regions.len(), floating.len());
+        stepper.update(|s: &mut AppState, _: &mut Tx| s.show_channels(true));
+        for frame in 0..90 {
+            stepper.step_frame().expect("frame");
+            let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
+            for key in floating {
+                assert!(
+                    blurred(&stepper, &plan, key),
+                    "{key} in frame {frame}, {size:?}"
+                );
+            }
+        }
+        let (plan, ..) = divided(stepper.runtime().instances()).expect("glass");
+        assert!(blurred(&stepper, &plan, "menu-face-channel-team"));
+        assert!(plan.regions.len() >= floating.len() + 2);
+    }
+}
+
+#[test]
+fn usage_details_blur_the_whole_page_below() {
+    let (stepper, _) = settled("usage-details", 844.0, GlassBlur::System);
+    let (plan, page, foreground) = divided(stepper.runtime().instances()).expect("glass");
+    let whole = [0.0, 0.0, 390.0 * SCALE, 844.0 * SCALE];
+    assert_eq!(plan.regions.len(), 1);
+    assert_eq!(plan.regions[0].bounds, whole);
+    // The session's name is the page's own floating glass.
+    let name = rect_of(&stepper, "breadcrumb");
+    assert!(text_inside(&page, name) && !text_inside(&foreground, name));
+}
+
+#[test]
+fn a_dialog_and_all_beneath_it_are_on_the_page() {
+    // A magnifier reads the page wherever there is no glass, so a dialog's text has to be there.
+    for name in ["verify", "password", "replace-profile", "consent"] {
+        let (mut stepper, _) = settled("workspaces", 844.0, GlassBlur::System);
+        assert!(plan(stepper.runtime().instances()).is_some());
+        open(&mut stepper, name);
+        stepper.step_frames(90).expect("open");
+        let records = stepper.runtime().instances();
+        assert!(
+            records.iter().any(|r| r.kind() == Some(Kind::BackdropBlur)),
+            "{name}"
+        );
+        assert!(plan(records).is_none(), "{name}");
+        stepper.update(move |s: &mut AppState, _: &mut Tx| {
+            if name == "consent" {
+                s.model.decision_notice = None;
+            } else {
+                s.model.modal = None;
+            }
+        });
+        stepper.step_frames(90).expect("closed");
+        assert!(plan(stepper.runtime().instances()).is_some(), "{name}");
+    }
+}
+
+#[test]
+fn the_new_workspace_form_keeps_its_content_on_the_page() {
+    let (mut stepper, _) = settled("workspaces", 844.0, GlassBlur::System);
+    stepper.update(|s: &mut AppState, _: &mut Tx| s.act(|model| model.open_new_workspace()));
+    for _ in 0..60 {
+        stepper.step_frame().expect("frame");
+        let (_, _, foreground) = divided(stepper.runtime().instances()).expect("glass");
+        assert!(!text_inside(&foreground, [20.0, 100.0, 350.0, 600.0]));
+    }
+    let (plan, page, _) = divided(stepper.runtime().instances()).expect("glass");
+    assert_eq!(plan.regions.len(), 1, "only its Back button");
+    assert!(text_inside(&page, rect_of(&stepper, "create-workspace")));
+}
+
+/// Checks that the posts of the chat lie on the page while it moves. Between the header and the
+/// composer nothing else has text there.
+fn posts_stay_on_the_page(stepper: &Stepper) -> bool {
+    let middle = [20.0, 300.0, 350.0, 250.0];
+    let Some((_, page, foreground)) = divided(stepper.runtime().instances()) else {
+        return false;
+    };
+    assert!(!text_inside(&foreground, middle));
+    text_inside(&page, middle)
+}
+
+#[test]
+fn a_moving_page_keeps_its_content_on_the_page() {
+    let (mut stepper, _) = settled("workspaces", 844.0, GlassBlur::System);
+    open(&mut stepper, "chat");
+    let mut seen = 0;
+    for _ in 0..60 {
+        stepper.step_frame().expect("frame");
+        seen += usize::from(posts_stay_on_the_page(&stepper));
+    }
+    assert!(seen > 30, "{seen}");
+
+    let (touch_y, edge) = (400.0, BackSwipeEdge::Right);
+    let runtime = stepper.runtime_mut();
+    assert!(runtime.back_gesture(BackGestureEvent::Started { touch_y, edge }));
+    for progress in [0.1, 0.5, 0.9] {
+        let event = BackGestureEvent::Progressed {
+            progress,
+            touch_y,
+            edge,
+        };
+        assert!(stepper.runtime_mut().back_gesture(event));
+        stepper.step_frames(2).expect("held");
+        assert!(posts_stay_on_the_page(&stepper), "{progress}");
+    }
+    assert!(
+        stepper
+            .runtime_mut()
+            .back_gesture(BackGestureEvent::Committed)
+    );
+    for _ in 0..60 {
+        stepper.step_frame().expect("frame");
+        posts_stay_on_the_page(&stepper);
+    }
 }
 
 #[test]

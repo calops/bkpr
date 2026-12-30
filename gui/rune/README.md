@@ -53,8 +53,8 @@ Defects of the Slint app that are not copied: overline drawn as strikethrough, t
 Known limits:
 
 - Kitty graphics aren't drawn in panes. The Slint app didn't request them either, so this isn't a regression.
-- Android 17 and later use Android's blur, not Rune's shader. When you open usage details, Android blurs the whole workspace page once, including its floating controls. Those controls keep their tint and rim without a second blur underneath.
-- While Android has blur turned off, for example to save power, glass is solid and Settings says why.
+- On Android 17 and later, floating controls share one blurred view of the page. A menu blurs the page behind it, not other controls. Opening usage details blurs the whole workspace page once, including its floating controls.
+- While Android has blur turned off, for example to save power, glass is solid and Settings says why. If the phone repeatedly fails to draw the controls over the blur, they stay solid until Android recreates the view. Neither case changes your saved preference.
 - Emulator frame times describe the guest compositor, not how smoothly the app scrolls on a phone.
 
 ## Running it
