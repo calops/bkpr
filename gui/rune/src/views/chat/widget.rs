@@ -548,7 +548,7 @@ fn missing([top, bottom]: [f32; 2], y: f32, height: f32) -> f32 {
 /// Whether the transcript is on top. A press is handled at the next frame, when a request may
 /// cover it, and posts are kept built while something does.
 pub fn uncovered(s: &AppState) -> bool {
-    s.model.foreground && !s.model.chat_web_visible && s.back_layer() == Some(BackLayer::Page)
+    s.model.foreground && s.back_layer() == Some(BackLayer::Page)
 }
 
 /// `element`, whose corners have this `radius`, tells `run` where a mouse is on it. It shows the

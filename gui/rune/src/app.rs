@@ -138,10 +138,6 @@ pub struct AppState {
     /// The terminal already took focus for the hardware keyboard.
     pane_keys: bool,
     bars: BarPresentation,
-    #[cfg(target_os = "android")]
-    pending_chat_web_link: Option<String>,
-    #[cfg(target_os = "android")]
-    chat_web_request: Option<Occurrence>,
     /// The test APK's submitted-frame counter.
     #[cfg(all(target_os = "android", feature = "preview-fps"))]
     pub(crate) fps: crate::android::fps::Counter,
@@ -196,10 +192,6 @@ impl AppState {
             toast_since: None,
             pane_keys: false,
             bars: BarPresentation::default(),
-            #[cfg(target_os = "android")]
-            pending_chat_web_link: None,
-            #[cfg(target_os = "android")]
-            chat_web_request: None,
             #[cfg(all(target_os = "android", feature = "preview-fps"))]
             fps: crate::android::fps::Counter::new(),
             device: None,
@@ -248,55 +240,29 @@ impl AppState {
         }
     }
 
-    /// Open a validated link without changing the route. An external app still pauses Bkpr
-    /// and retires password-only visits.
+    /// Open a validated chat link through Android. Whatever opens pauses Bkpr, which ends
+    /// password-only visits.
     #[cfg(target_os = "android")]
-    pub(crate) fn open_chat_web_link(&mut self, url: String, tx: &mut Tx) {
-        if self.model.foreground && self.chat_web_scope().is_some() {
-            self.change(|model| {
-                if let Some(chat) = &mut model.chat {
-                    chat.finish_word();
-                }
-            });
-            // A consent dialog shown while the web surface closes should restore transcript
-            // focus, not reopen the composer keyboard.
-            tx.focus(views::chat::TRANSCRIPT, false);
-            self.pending_chat_web_link = Some(url);
-            self.flush();
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    fn chat_web_scope(&self) -> Option<Occurrence> {
-        if self.model.page != Page::Chat || self.back_layer() != Some(BackLayer::Page) {
-            return None;
-        }
-        self.model.chat.as_ref().map(|chat| chat.occurrence)
-    }
-
-    #[cfg(target_os = "android")]
-    fn flush_chat_web_link(&mut self) {
-        let scope = self.chat_web_scope();
-        // Cancel not only a visible cover but also an open that Android hasn't delivered yet.
-        if self.chat_web_request.is_some() && self.chat_web_request != scope {
-            self.chat_web_request = None;
-            if let Some(device) = &self.device {
-                device.close_chat_web_link();
-            }
-        }
-        if let Some(url) = self.pending_chat_web_link.take()
-            && let Some(chat) = scope
-            && self.model.foreground
+    pub(crate) fn open_chat_web_link(&mut self, url: &str, tx: &mut Tx) {
+        if !self.model.foreground
+            || self.model.page != Page::Chat
+            || self.back_layer() != Some(BackLayer::Page)
         {
-            if self
-                .device
-                .as_ref()
-                .is_some_and(|device| device.open_chat_web_link(&url).is_ok())
-            {
-                self.chat_web_request = Some(chat);
-            } else {
-                self.model.show_toast("Could not open link");
+            return;
+        }
+        self.act(|model| {
+            if let Some(chat) = &mut model.chat {
+                chat.finish_word();
             }
+        });
+        // Coming back must not reopen the composer's keyboard.
+        tx.focus(views::chat::TRANSCRIPT, false);
+        if self
+            .device
+            .as_ref()
+            .is_none_or(|device| device.open_chat_web_link(url).is_err())
+        {
+            self.model.show_toast("Could not open link");
         }
     }
 
@@ -312,8 +278,6 @@ impl AppState {
                 self.execute(command);
             }
         }
-        #[cfg(target_os = "android")]
-        self.flush_chat_web_link();
         self.settle();
     }
 
@@ -552,10 +516,7 @@ impl AppState {
         let Some(chat) = &self.model.chat else {
             return;
         };
-        let sight = if !self.model.foreground
-            || self.model.page != Page::Chat
-            || self.model.chat_web_visible
-        {
+        let sight = if !self.model.foreground || self.model.page != Page::Chat {
             Sight::None
         } else {
             match self.back_layer() {

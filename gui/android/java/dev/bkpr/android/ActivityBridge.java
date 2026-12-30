@@ -1,6 +1,7 @@
 package dev.bkpr.android;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.RectF;
@@ -8,6 +9,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
@@ -31,7 +33,6 @@ final class ActivityBridge {
     private final java.util.List<Runnable> notificationPermissionCallbacks = new java.util.ArrayList<>();
     private final AttachmentDownloads downloads;
     private final AttachmentPicker attachments;
-    private final ChatWebLink chatWebLink;
     /** Over the status bar and the navigation bar, once the app has a page to match. */
     private BarPaper[] bars;
     private TextView fps;
@@ -55,7 +56,6 @@ final class ActivityBridge {
         this.activity = activity;
         downloads = new AttachmentDownloads(activity, this);
         attachments = new AttachmentPicker(activity, this);
-        chatWebLink = new ChatWebLink(activity, this::currentChatWebActivity, this::chatWebVisibilityChanged);
     }
 
     /** Let the app's own background show behind transparent system bars. */
@@ -173,7 +173,6 @@ final class ActivityBridge {
 
     void setResumed(boolean value) {
         resumed = value;
-        chatWebLink.setResumed(value);
         if (!value && fps != null) {
             main.removeCallbacks(idle);
             idle.run();
@@ -181,7 +180,6 @@ final class ActivityBridge {
     }
 
     void close() {
-        chatWebLink.destroy();
         if (idle != null) main.removeCallbacks(idle);
         attachments.close();
         downloads.close();
@@ -195,15 +193,25 @@ final class ActivityBridge {
         return resumed && activity.hasWindowFocus() && !activity.isDestroyed();
     }
 
-    private native boolean currentChatWebActivity();
-    private native void chatWebVisibilityChanged(boolean visible);
-
+    /**
+     * Let Android choose what opens a validated web link: an app that handles it, or the browser.
+     * The extra asks for a Custom Tab; a browser without them ignores it and opens normally.
+     */
     private void openChatWebLink(String url) {
-        chatWebLink.open(url);
-    }
-
-    private void closeChatWebLink() {
-        chatWebLink.close();
+        activity.runOnUiThread(() -> {
+            if (!interactive()) return;
+            Bundle extras = new Bundle();
+            // The key must be present, but a tab needs no session.
+            extras.putBinder("android.support.customtabs.extra.SESSION", null);
+            // No package and no new task, so that the user's defaults apply and Back returns here.
+            Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addCategory(Intent.CATEGORY_BROWSABLE).putExtras(extras);
+            try {
+                activity.startActivity(view);
+            } catch (ActivityNotFoundException | SecurityException unavailable) {
+                Toast.makeText(activity, "No app can open this link", Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     void openDistributorListing() {
@@ -211,7 +219,7 @@ final class ActivityBridge {
             Uri listing = Uri.parse("https://play.google.com/store/apps/details?id=io.heckel.ntfy");
             try {
                 activity.startActivity(new Intent(Intent.ACTION_VIEW, listing));
-            } catch (android.content.ActivityNotFoundException unavailable) {
+            } catch (ActivityNotFoundException unavailable) {
                 new android.app.AlertDialog.Builder(activity).setTitle("ntfy on Google Play")
                         .setMessage(listing.toString()).setPositiveButton(android.R.string.ok, null).show();
             }
