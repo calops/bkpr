@@ -807,31 +807,36 @@ fn a_model_change_gives_a_contiguous_post_its_own_author_header() {
     }
 }
 
+fn chat_at_text_scale(width: f32, scale: f32, message: MessageEntry) -> Stepper {
+    let mut stepper = scene("chat", (width, 900.0), true, glass(false));
+    record(&mut stepper);
+    stepper.runtime_mut().set_system_text_scale(scale);
+    stepper.update(|s, _| {
+        s.model.chat.as_mut().unwrap().reader.history = Default::default();
+    });
+    let sequence = message.sequence;
+    receive(
+        &mut stepper,
+        ChannelUpdate::Snapshot(HistoryPage {
+            messages: vec![message],
+            next_before: None,
+            next_after: None,
+            cursor: ChannelCursor {
+                channel_id: ChannelId("channel-desk".into()),
+                sequence,
+            },
+        }),
+    );
+    stepper
+}
+
 #[test]
 fn a_long_chat_model_preserves_the_author_at_narrow_and_large_text_sizes() {
     let model = crate::fixtures::long_model_id();
     for scale in [1.0, 2.0] {
-        let mut stepper = scene("chat", (300.0, 900.0), true, glass(false));
-        record(&mut stepper);
-        stepper.runtime_mut().set_system_text_scale(scale);
-        stepper.update(|s, _| {
-            s.model.chat.as_mut().unwrap().reader.history = Default::default();
-        });
-        let mut messages = crate::fixtures::editorial_messages();
-        let mut message = messages.remove(1);
+        let mut message = crate::fixtures::editorial_messages().remove(1);
         message.presentation.author_identity.as_mut().unwrap().model = Some(model.clone());
-        receive(
-            &mut stepper,
-            ChannelUpdate::Snapshot(HistoryPage {
-                messages: vec![message],
-                next_before: None,
-                next_after: None,
-                cursor: ChannelCursor {
-                    channel_id: ChannelId("channel-desk".into()),
-                    sequence: 2,
-                },
-            }),
-        );
+        let mut stepper = chat_at_text_scale(300.0, scale, message);
 
         let shown = elements(&stepper);
         let author = keyed(&shown, "author");
@@ -850,6 +855,48 @@ fn a_long_chat_model_preserves_the_author_at_narrow_and_large_text_sizes() {
             "BKPR_RUNE_MODEL_PROOF",
             &format!("chat-{scale}x"),
         );
+    }
+}
+
+#[test]
+fn a_coordinator_header_wraps_badge_and_clock_when_the_model_needs_room() {
+    const LONG_NAME: &str = "Sam (Release Coordination for the Mobile App)";
+    let model = crate::fixtures::long_model_id();
+    for (width, scale, name, wraps, proof) in [
+        (286.0, 0.85, LONG_NAME, true, "chat-crossover-long"),
+        (286.0, 0.85, "Sam", false, "chat-crossover-short"),
+        (390.0, 1.0, "Sam", false, "chat-ordinary"),
+        (440.0, 1.0, LONG_NAME, false, "chat-wide-long"),
+    ] {
+        let mut message = crate::fixtures::editorial_messages().remove(4);
+        message.author = name.into();
+        message.presentation.author_identity.as_mut().unwrap().model = Some(model.clone());
+        let mut stepper = chat_at_text_scale(width, scale, message);
+
+        let shown = elements(&stepper);
+        let author = keyed(&shown, "author");
+        let caption = keyed(&shown, "author-model");
+        let badge = keyed(&shown, "coordinator");
+        let clock = keyed(&shown, "time");
+        assert_eq!(author.text.as_deref(), Some(name));
+        assert!(author.visible[2] > 0.0);
+        assert_eq!(caption.text.as_deref(), Some(model.id.as_str()));
+        assert!(
+            caption.text_cut && caption.visible[2] >= 40.0 * scale,
+            "{proof}: {:?}",
+            caption.visible
+        );
+        assert!(caption.rect[0] > author.rect[0] + author.rect[2], "{proof}");
+        for accessory in [badge, clock] {
+            assert!(accessory.visible[2] > 0.0 && accessory.rect[0] + accessory.rect[2] <= width);
+            assert_eq!(
+                accessory.rect[1] >= caption.rect[1] + caption.rect[3],
+                wraps,
+                "{proof}: {:?}",
+                accessory.key
+            );
+        }
+        capture_frame(&mut stepper, "BKPR_RUNE_MODEL_PROOF", proof);
     }
 }
 

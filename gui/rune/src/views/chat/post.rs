@@ -394,6 +394,9 @@ impl Context<'_> {
     }
 
     fn header(&self) -> El {
+        const GAP: f32 = 8.0;
+        const MARK: f32 = 17.0;
+
         let (message, p) = (self.row, self.p);
         let author = message.author_identity.as_ref();
         let (ink, mark) = match author.map(|author| (author.kind, author)) {
@@ -401,7 +404,7 @@ impl Context<'_> {
                 let ink = p.chat_user().0;
                 (
                     ink,
-                    Some(icon(&icons::PERSON, 17.0).color(ink).a11y_hidden()),
+                    Some(icon(&icons::PERSON, MARK).color(ink).a11y_hidden()),
                 )
             }
             Some((ParticipantKind::Agent, author)) => {
@@ -409,14 +412,17 @@ impl Context<'_> {
                 (
                     ink,
                     author.harness.map(|harness| {
-                        icons::harness(harness, 17.0, ink, p.dark).label(harness.display_name())
+                        icons::harness(harness, MARK, ink, p.dark).label(harness.display_name())
                     }),
                 )
             }
             _ => (p.ink, None),
         };
-        let font = mono(13.5 * self.text_scale, 700.0);
+        let name_size = 13.5 * self.text_scale;
+        let name_cap = self.width * 0.42;
+        let font = mono(name_size, 700.0);
         let model = author.and_then(|author| author.model.as_deref());
+        let mark_room = mark.as_ref().map_or(0.0, |_| MARK + GAP);
         let mut name = text(message.author.clone())
             .key("author")
             .min_h(block_line(&font))
@@ -426,11 +432,11 @@ impl Context<'_> {
             .shrink()
             .min_w(0.0);
         if model.is_some() {
-            name = name.max_w(self.width * 0.42).shrink_by(0.0);
+            name = name.max_w(name_cap).shrink_by(0.0);
         }
         let identity = row()
             .key("identity")
-            .gap(8.0)
+            .gap(GAP)
             .center_y()
             .grow(1.0)
             .min_w(0.0)
@@ -458,10 +464,23 @@ impl Context<'_> {
                 .child(text("Coordinator").font(font).color(p.ink))
         });
         let clock = timestamp(message, p, self.text_scale);
-        let header = row().w_full().gap(8.0).center_y();
-        let one_line = (if badge.is_some() { 165.0 } else { 107.0 }
+        let header = row().w_full().gap(GAP).center_y();
+        let mut one_line = (if badge.is_some() { 165.0 } else { 107.0 }
             + if model.is_some() { 100.0 } else { 0.0 })
             * self.text_scale;
+        if model.is_some() {
+            // Reserve the protected name and a readable model prefix before keeping the
+            // accessories inline. Bytes conservatively budget fallback glyphs without shaping.
+            let name_room = (message.author.len() as f32 * name_size * 0.61)
+                .ceil()
+                .min(name_cap);
+            let model_room = GAP + 40.0 * self.text_scale;
+            let badge_room = badge
+                .as_ref()
+                .map_or(0.0, |_| GAP + 12.0 + 76.0 * self.text_scale);
+            let clock_room = clock.as_ref().map_or(0.0, |_| GAP + 40.0 * self.text_scale);
+            one_line = one_line.max(mark_room + name_room + model_room + badge_room + clock_room);
+        }
         if self.width < one_line && (badge.is_some() || clock.is_some()) {
             col()
                 .key("header")
@@ -471,7 +490,7 @@ impl Context<'_> {
                 .child(
                     row()
                         .w_full()
-                        .gap(8.0)
+                        .gap(GAP)
                         .center_y()
                         .justify_end()
                         .flex_wrap()
