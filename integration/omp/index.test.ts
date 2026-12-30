@@ -609,7 +609,7 @@ test('rebind and shutdown discard timers, drain the prior child, and cancel ambi
   expect(requests).toHaveLength(2);
 }));
 
-test('a switch settles the previous bind without replay and shutdown cancels the active child and prompt fact', async () => withFixture(async fixture => {
+test.each(['native-one', 'native-two'])('a switch to %s settles the lost receipt before binding the replacement', async replacement => withFixture(async fixture => {
   const { facts, subscribers, timers, warnings, requests } = fixture;
   fixture.holdFact = 'bind';
   const starting = fixture.emit('session_start');
@@ -617,7 +617,7 @@ test('a switch settles the previous bind without replay and shutdown cancels the
   expect(subscribers).toHaveLength(0);
   expect(facts.map(fact => fact.command)).toEqual(['bind']);
   fixture.holdFact = undefined;
-  fixture.session = 'native-two';
+  fixture.session = replacement;
   const switching = fixture.emit('session_switch');
   await settle();
   expect(facts).toHaveLength(1);
@@ -627,11 +627,12 @@ test('a switch settles the previous bind without replay and shutdown cancels the
   expect(requests).toEqual([{ method: 'whoami' }]);
   expect(facts.map(fact => fact.event)).toMatchObject([
     { conversation_id: 'native-one', expected_revision: 0 },
-    { conversation_id: 'native-two', expected_revision: 1 },
+    { conversation_id: replacement, expected_revision: 1 },
   ]);
+  expect(fixture.binding.conversation).toMatchObject({ id: replacement, generation: 2 });
   expect(subscribers).toHaveLength(1);
   expect(fixture.commands.filter(args => args[1] === 'agent-subscribe')).toEqual([
-    ['capture', 'agent-subscribe', 'native-two'],
+    ['capture', 'agent-subscribe', replacement],
   ]);
 
   fixture.holdFact = 'prompt-submitted';

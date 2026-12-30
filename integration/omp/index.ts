@@ -71,7 +71,7 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
   let conversation: Conversation | undefined;
   let turnOwner: (Conversation & OmpToolSelection) | undefined;
   let bindingRevision = 0;
-  let uncertainBinding: OmpBinding | undefined;
+  let uncertainBinding: { selection: Conversation; binding: OmpBinding } | undefined;
   let warnedSessionId: string | undefined;
   let receiver: Receiver | undefined;
   let disposed = false;
@@ -238,15 +238,15 @@ export default async function bkpr(pi: ExtensionAPI): Promise<void> {
       if (!session || Buffer.byteLength(session) > 256 || /[\u0000-\u001f\u007f]/u.test(session)) throw new Error('invalid native conversation ID');
       if (uncertainBinding) {
         const pending = uncertainBinding;
-        await recoverBinding(pending);
+        await recoverBinding(pending.binding);
         if (!current(selection, ctx)) return;
-        if (pending.id === session) { activate(pending); return; }
+        if (pending.selection === selection) { activate(pending.binding); return; }
       }
       for (let attempt = 0; attempt < 2; attempt++) {
         const expected = bindingRevision;
         if (!Number.isSafeInteger(expected + 1)) throw new Error('invalid native conversation binding revision');
         const pending: OmpBinding = { id: session, source: BINDING_SOURCE, generation: expected + 1 };
-        uncertainBinding = pending;
+        uncertainBinding = { selection, binding: pending };
         try {
           // Let this write settle across native switches; only launch shutdown cancels it.
           const reply = await captureEvent({ kind: 'bind', source: BINDING_SOURCE, conversation_id: session,

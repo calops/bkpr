@@ -35,7 +35,7 @@ enum Event {
     QuotaBytes(u64, u64, Vec<u8>),
     Disconnected(u64),
     Selected(u64, String, Option<String>),
-    Settings(u64, SettingsUpdate),
+    Settings(u64, Option<SettingsUpdate>),
     ModelBound(u64, NativeConversation, Option<HarnessModel>),
     Failed,
 }
@@ -224,10 +224,7 @@ impl Observer {
             return;
         };
         if message.method == Some("thread/settings/updated") {
-            match settings_update(bytes) {
-                Ok(update) => self.send(Event::Settings(connection, update)),
-                Err(_) => self.fail(),
-            }
+            self.send(Event::Settings(connection, settings_update(bytes).ok()));
             return;
         }
         let notification = matches!(
@@ -496,17 +493,17 @@ impl State {
                 self.model_provider = provider;
                 Ok(true)
             }
-            Event::Settings(
-                connection,
-                SettingsUpdate {
+            Event::Settings(connection, update)
+                if self.connected && connection == self.connection =>
+            {
+                let SettingsUpdate {
                     thread,
                     provider,
                     model,
-                },
-            ) if self.connected
-                && connection == self.connection
-                && self.selected_thread.as_deref() == Some(thread.as_str()) =>
-            {
+                } = update.context("invalid native thread settings")?;
+                if self.selected_thread.as_deref() != Some(thread.as_str()) {
+                    return Ok(false);
+                }
                 let changed = self.model_provider.as_deref() != Some(&provider);
                 if let Some((root, observation)) = &mut self.model
                     && root.id == thread
@@ -1043,7 +1040,7 @@ mod tests {
         let wire = format!(
             r#"{{"method":"thread/settings/updated","params":{{"threadId":"{thread}","threadSettings":{{"modelProvider":"{provider}"{model},"collaborationMode":{{"settings":{{"model":"not-the-picker"}}}}}}}}}}"#,
         );
-        Event::Settings(connection, settings_update(wire.as_bytes()).unwrap())
+        Event::Settings(connection, Some(settings_update(wire.as_bytes()).unwrap()))
     }
 
     #[test]
@@ -1121,6 +1118,44 @@ mod tests {
         }
         assert!(selected_model("x".repeat(MAX_MODEL_IDENTITY_BYTES + 1).into(), None).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn malformed_settings_withdraw_only_for_the_active_connection() -> Result<()> {
+        const WAIT: Duration = Duration::from_secs(2);
+        const INVALID: &[u8] = br#"{"method":"thread/settings/updated","params":{"threadId":"selected","threadSettings":{"modelProvider":42}}}"#;
+        const VALID: &[u8] = br#"{"method":"thread/settings/updated","params":{"threadId":"selected","threadSettings":{"modelProvider":"openai","model":"still-active"}}}"#;
+        let root = model_root();
+        let (published, models) = channel();
+        observe(
+            |_| Ok(()),
+            |binding, model| {
+                published.send((binding, model.map(|model| model.id)))?;
+                Ok(())
+            },
+            |observer| -> Result<()> {
+                observer.connected(1);
+                observer.disconnected(1);
+                observer.connected(2);
+                observer.selected(2, &root.id, Some("openai"));
+                observer.model_bound(2, root.clone(), Some("picker"), Some("openai"));
+                assert_eq!(
+                    models.recv_timeout(WAIT)?,
+                    (root.clone(), Some("picker".into()))
+                );
+
+                observer.response(1, INVALID);
+                observer.response(2, VALID);
+                assert_eq!(
+                    models.recv_timeout(WAIT)?,
+                    (root.clone(), Some("still-active".into()))
+                );
+
+                observer.response(2, INVALID);
+                assert_eq!(models.recv_timeout(WAIT)?, (root, None));
+                Ok(())
+            },
+        )
     }
 
     #[test]
