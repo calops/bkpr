@@ -127,6 +127,12 @@ pub struct BarSplit {
 
 /// Device features outside what Rune draws.
 pub trait Device: Send + Sync {
+    /// Give a validated chat link to Android's App Links handling or in-app web surface.
+    #[cfg(target_os = "android")]
+    fn open_chat_web_link(&self, url: &str) -> Result<()>;
+    /// Dismiss the web surface so app-owned consent or navigation can take precedence.
+    #[cfg(target_os = "android")]
+    fn close_chat_web_link(&self);
     /// Return to the system Downloads folder, or let the user choose another. The result
     /// arrives as [`Event::DownloadFolder`].
     fn configure_downloads(&self, system: bool);

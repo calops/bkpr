@@ -825,6 +825,9 @@ pub enum Event {
     AlertVerified(Occurrence, Result<AlertVisit, String>),
     /// A usable hardware keyboard was attached or removed.
     HardwareKeyboard(bool),
+    /// The platform web surface started or stopped covering chat.
+    #[cfg(target_os = "android")]
+    ChatWebVisibility(bool),
     /// The pairing poll interval of a remote passed.
     PairingDue {
         /// Remote ID.
@@ -1770,6 +1773,8 @@ pub struct Model {
     pub appearance_stored: bool,
     /// Whether a usable hardware keyboard types straight into the pane, without its composer.
     pub hardware_keyboard: bool,
+    /// Whether Android's own web surface covers the chat.
+    pub(crate) chat_web_visible: bool,
     /// Why the last appearance write failed, or empty.
     pub appearance_status: String,
     /// Whether chat widgets can run here.
@@ -1829,6 +1834,7 @@ impl Model {
             appearance: appearance::defaults(),
             appearance_stored: false,
             hardware_keyboard: false,
+            chat_web_visible: false,
             appearance_status: String::new(),
             widget_support: Support::Unknown,
             approval_watches: BTreeMap::new(),
@@ -4437,6 +4443,8 @@ impl Model {
             Event::NotificationTapped(tap) => self.open_tap(tap),
             Event::AlertVerified(id, result) => self.alert_verified(id, result),
             Event::HardwareKeyboard(present) => self.hardware_keyboard = present,
+            #[cfg(target_os = "android")]
+            Event::ChatWebVisibility(visible) => self.chat_web_visible = visible,
             Event::PairingDue { host, generation } => self.pairing_due(&host, generation),
             Event::Uploaded {
                 at,
