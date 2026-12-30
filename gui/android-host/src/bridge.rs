@@ -160,14 +160,6 @@ impl Bridge {
         })
     }
 
-    /// Dismiss the attached Activity's chat web surface, if shown. Does not wait for UI dispatch.
-    pub fn close_chat_web_link(&self) -> Result<()> {
-        self.with(|env, bridge| {
-            env.call_method(bridge, jni_str!("closeChatWebLink"), jni_sig!("()V"), &[])?
-                .v()
-        })
-    }
-
     /// Read the test app's frame-counter switch at startup.
     pub fn preview_fps_enabled(&self) -> Result<bool> {
         self.with(|env, bridge| {
