@@ -2747,6 +2747,7 @@ mod tests {
             },
             binding: Some(binding("launch", 2)),
             role: None,
+            model: None,
         }];
         assert!(bindings_current(&[binding("launch", 2)], &roster));
         for stale in [binding("launch", 1), binding("relaunched", 2)] {
@@ -3152,6 +3153,7 @@ mod tests {
                 binding_generation: 1,
             }),
             role: None,
+            model: None,
         };
         let (first, last) = (member("agent-1"), member("agent-2"));
         let boundary = first.participant.id.clone();
