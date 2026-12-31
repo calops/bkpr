@@ -48,6 +48,7 @@ mod platform {
         pub mod ime_window;
         mod ime_window_tests;
         pub mod input;
+        pub mod key_order;
         mod input_tests;
         pub mod machine;
         pub mod memory;

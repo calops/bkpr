@@ -1,0 +1,995 @@
+diff --git a/crates/rune/android/src/main/java/dev/rune/RuneView.kt b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+index c8a7666c..df7ab49d 100644
+--- a/crates/rune/android/src/main/java/dev/rune/RuneView.kt
++++ b/crates/rune/android/src/main/java/dev/rune/RuneView.kt
+@@ -878,6 +878,14 @@ open class RuneView @JvmOverloads constructor(
+         imm.updateSelection(this, selStart, selEnd, composingStart, composingEnd)
+     }
+ 
++    /** Sees each hardware key before the keyboard does, which may keep it. Never consumes one. */
++    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
++        if (!detached && event.action == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(keyCode)) {
++            nativeKeyPreIme(keyCode, event.eventTime)
++        }
++        return super.onKeyPreIme(keyCode, event)
++    }
++
+     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+         if (dispatchKeyDown(event)) {
+             return true
+@@ -3309,6 +3317,7 @@ open class RuneView @JvmOverloads constructor(
+         repeat: Boolean,
+         session: Long,
+     ): Boolean
++    private external fun nativeKeyPreIme(keyCode: Int, eventTimeMillis: Long)
+     private external fun nativeKeyDown(
+         keyCode: Int,
+         metaState: Int,
+diff --git a/crates/rune/src/platform/android/host/jni.rs b/crates/rune/src/platform/android/host/jni.rs
+index 81e0fb87..40d15736 100644
+--- a/crates/rune/src/platform/android/host/jni.rs
++++ b/crates/rune/src/platform/android/host/jni.rs
+@@ -182,10 +182,10 @@ pub(crate) fn close_ime(session: i64) {
+     });
+ }
+ 
+-pub(crate) fn query_ime_window<R>(f: impl FnOnce(&ImeWindow) -> R) -> Option<R> {
++pub(crate) fn query_ime_window<R>(f: impl FnOnce(&mut ImeWindow) -> R) -> Option<R> {
+     HOST.with(|slot| {
+-        let borrow = slot.borrow();
+-        let host = borrow.as_ref()?;
++        let mut borrow = slot.borrow_mut();
++        let host = borrow.as_mut()?;
+         if host.state.is_inactive() { return None; }
+         Some(f(host.stack.ime_window()?))
+     })
+diff --git a/crates/rune/src/platform/android/ime_session_tests.rs b/crates/rune/src/platform/android/ime_session_tests.rs
+index ba44abdc..37bdfa4e 100644
+--- a/crates/rune/src/platform/android/ime_session_tests.rs
++++ b/crates/rune/src/platform/android/ime_session_tests.rs
+@@ -7,6 +7,7 @@ use crate::time::Instant;
+ use crate::{Cx, El, Env, Key, KeyEvent, PhysicalKeyCode, Runtime, TextStyle, Tx, col, el, text_input};
+ 
+ use super::editor;
++use super::key_order::KeyPress;
+ use super::ime_window::{ImeEdit, ImeWindow, apply_ime_edit};
+ use super::input::{
+     IME_ACTION_DONE, KEYCODE_ENTER, MappedKey, TextInputAction, apply_key_up, apply_text_input_with_driver, key_arrival,
+@@ -710,6 +711,283 @@ fn text_for_a_selection_replaces_it_after_rune_finishes_the_composition() {
+     }
+ }
+ 
++const DRAFT: &str = "north amber river violet olive cedar";
++const DEL: i32 = 67;
++const A: i32 = 29;
++
++/// The first field with `text`, of which the user selected `dragged` and the keyboard read that.
++fn page_with_selection(text: &str, dragged: std::ops::Range<usize>) -> (Page, i64) {
++    let mut page = Page::new(Form::default());
++    page.focus("a");
++    let session = page.window.open();
++    assert!(page.ime(commit(session, text)));
++    page.frames(2);
++    user_selects(&mut page, dragged);
++    page.frames(2);
++    page.window.keyboard_read();
++    (page, session)
++}
++
++fn user_selects(page: &mut Page, range: std::ops::Range<usize>) {
++    page.rt.core_mut().ime(Ime::Select(range));
++}
++
++/// Android shows the hardware key to Rune, before the keyboard.
++fn offer(page: &mut Page, code: i32, time_ms: i64) -> KeyPress {
++    let press = KeyPress { code, time_ms };
++    page.window.offer_key(press);
++    press
++}
++
++/// The keyboard handed `press` back, and the app selects `range` for it.
++fn selects(page: &mut Page, press: KeyPress, range: std::ops::Range<usize>) {
++    page.window.hand_back_key(press);
++    user_selects(page, range);
++}
++
++/// The ways keyboards delete `start..end` as the selection. Gboard's is the first.
++fn delete_selected(session: i64, start: i32, end: i32) -> [Vec<ImeEdit>; 4] {
++    let around = |before, after, in_code_points| {
++        served(session, ImeEdit::DeleteSurrounding { before, after, in_code_points })
++    };
++    [
++        vec![select(session, end, end), around(end - start, 0, false)],
++        vec![select(session, start, start), around(0, end - start, false)],
++        vec![select(session, start, end), commit(session, "")],
++        vec![select(session, start, end), compose(session, "")],
++    ]
++}
++
++/// Applies `edits`, with a frame before the one at `frame`.
++fn apply(page: &mut Page, edits: &[ImeEdit], frame: usize) {
++    for (n, edit) in edits.iter().enumerate() {
++        if n == frame {
++            page.frame();
++        }
++        page.ime(edit.clone());
++    }
++    page.frames(3);
++}
++
++#[test]
++fn delete_pressed_after_a_newer_selection_deletes_that_one() {
++    for way in 0..4 {
++        // A frame comes before the keyboard's first edit, between its two, or only after both.
++        for frame in 0..3 {
++            // What the user's key selected, and what Delete then leaves.
++            for (newer, left) in [
++                (0..36, ""),
++                (6..36, "north "),
++                (12..32, "north amber edar"),
++                (36..36, "north amber river violet olive ceda"),
++            ] {
++                let case = format!("way {way}, frame {frame}, {newer:?}");
++                let (mut page, session) = page_with_selection(DRAFT, 12..32);
++                // Android can show Rune both keys before the app gets the first.
++                let key = offer(&mut page, A, 10);
++                offer(&mut page, DEL, 11);
++                selects(&mut page, key, newer.clone());
++                apply(&mut page, &delete_selected(session, 12, 32)[way], frame);
++                assert_eq!(page.rt.state.fields[0].text, left, "{case}");
++                assert_eq!(page.rereads, 0, "{case}");
++                // The connection goes on from there.
++                assert!(page.ime(commit(session, "!")), "{case}");
++                page.frames(2);
++                assert_eq!(page.rt.state.fields[0].text.len(), left.len() + 1, "{case}");
++            }
++        }
++    }
++}
++
++#[test]
++fn delete_pressed_before_a_newer_selection_deletes_only_what_it_was_pressed_on() {
++    for way in 0..4 {
++        for frame in 0..3 {
++            for newer in [0..36, 0..5, 36..36] {
++                let case = format!("way {way}, frame {frame}, {newer:?}");
++                let (mut page, session) = page_with_selection(DRAFT, 12..32);
++                offer(&mut page, DEL, 10);
++                let key = offer(&mut page, A, 10);
++                // The app gets the newer key first: the keyboard's edits come through another channel.
++                selects(&mut page, key, newer.clone());
++                // A second Delete is not the one this edit is for.
++                offer(&mut page, DEL, 12);
++                apply(&mut page, &delete_selected(session, 12, 32)[way], frame);
++                assert_eq!(page.rt.state.fields[0].text, "north amber edar", "{case}");
++                assert_eq!(page.rereads, 0, "{case}");
++            }
++        }
++    }
++}
++
++#[test]
++fn the_app_can_get_the_newer_key_between_the_keyboards_two_edits() {
++    // Whichever order the user pressed them in, that decides.
++    for (delete_first, left) in [(true, "north amber edar"), (false, "")] {
++        for way in 0..4 {
++            for frames in 0..2 {
++                let (mut page, session) = page_with_selection(DRAFT, 12..32);
++                let [first, second] = delete_selected(session, 12, 32)[way].clone().try_into().unwrap();
++                if delete_first {
++                    offer(&mut page, DEL, 10);
++                }
++                let key = offer(&mut page, A, 10);
++                if !delete_first {
++                    offer(&mut page, DEL, 10);
++                }
++                assert!(page.ime(first));
++                selects(&mut page, key, 0..36);
++                page.frames(frames);
++                assert!(page.ime(second));
++                page.frames(3);
++                let case = format!("delete first {delete_first}, way {way}, frames {frames}");
++                assert_eq!(page.rt.state.fields[0].text, left, "{case}");
++                assert_eq!(page.rereads, 0, "{case}");
++            }
++        }
++    }
++}
++
++#[test]
++fn a_range_of_its_own_that_the_keyboard_deletes_for_a_key_stays_that_range() {
++    for frames in 0..2 {
++        let (mut page, session) = page_with_selection(DRAFT, 12..32);
++        let key = offer(&mut page, A, 10);
++        offer(&mut page, DEL, 11);
++        assert!(page.ime(select(session, 6, 12)));
++        selects(&mut page, key, 0..36);
++        page.frames(frames);
++        assert!(page.ime(commit(session, "")));
++        page.frames(3);
++        assert_eq!(page.rt.state.fields[0].text, "north river violet olive cedar", "frames {frames}");
++        assert_eq!(page.rereads, 0);
++    }
++}
++
++#[test]
++fn a_touch_after_delete_does_not_change_what_is_deleted() {
++    let (mut page, session) = page_with_selection(DRAFT, 12..32);
++    offer(&mut page, DEL, 10);
++    page.window.other_input();
++    user_selects(&mut page, 0..36);
++    apply(&mut page, &delete_selected(session, 12, 32)[0], 0);
++    assert!(page.holds("a", "north amber edar"));
++}
++
++#[test]
++fn a_range_the_keyboard_chooses_itself_is_never_another_one() {
++    // No hardware Delete, or one that the app got: the keyboard means the range it gives, however
++    // old, and whatever the user has selected since.
++    for handed_back in [false, true] {
++        for newer in [0..36, 36..36, 2..2] {
++            for frame in 0..3 {
++                for way in delete_selected(0, 12, 32).into_iter().chain([
++                    vec![select(0, 12, 32), commit(0, "X")],
++                    vec![select(0, 12, 32), compose(0, "X")],
++                ]) {
++                    let (mut page, session) = page_with_selection(DRAFT, 12..32);
++                    if handed_back {
++                        let key = offer(&mut page, DEL, 9);
++                        page.window.hand_back_key(key);
++                    }
++                    user_selects(&mut page, newer.clone());
++                    page.frames(3);
++                    let edits: Vec<_> = way.iter().map(|edit| {
++                        let ImeEdit::Served { edit, .. } = edit else { unreachable!() };
++                        served(session, (**edit).clone())
++                    }).collect();
++                    let new = if [commit(0, "X"), compose(0, "X")].contains(&way[1]) { "X" } else { "" };
++                    apply(&mut page, &edits, frame);
++                    page.ime(served(session, ImeEdit::FinishComposingText));
++                    page.frames(2);
++                    let case = format!("{newer:?}, frame {frame}, {way:?}");
++                    assert_eq!(page.rt.state.fields[0].text, format!("north amber {new}edar"), "{case}");
++                    assert_eq!(page.rereads, 0, "{case}");
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn a_keyboard_that_read_the_selection_or_deletes_another_range_is_taken_at_its_word() {
++    // Even with a Delete pressed: having read `[0, 36)`, or asking for another range.
++    for (read, [start, end], left) in [
++        (true, [12, 32], "north amber edar"),
++        (true, [0, 36], ""),
++        (false, [0, 36], ""),
++        (false, [0, 6], "amber river violet olive cedar"),
++        (false, [31, 32], "north amber river violet olive edar"),
++    ] {
++        let (mut page, session) = page_with_selection(DRAFT, 12..32);
++        user_selects(&mut page, 0..36);
++        offer(&mut page, DEL, 10);
++        page.frame();
++        if read {
++            page.window.keyboard_read();
++        }
++        apply(&mut page, &delete_selected(session, start, end)[0], 0);
++        assert_eq!(page.rt.state.fields[0].text, left, "read {read}, {start}..{end}");
++        assert_eq!(page.rereads, 0);
++    }
++}
++
++#[test]
++fn delete_counts_in_utf16_and_goes_forward_at_a_caret() {
++    // "né👋" is 4 UTF-16 units and 7 bytes; the keyboard knew "é👋".
++    let (mut page, session) = page_with_selection("né👋 b", 1..7);
++    for newer in [0..7, 0..8, 0..9] {
++        user_selects(&mut page, newer);
++        page.frame();
++    }
++    offer(&mut page, DEL, 10);
++    apply(&mut page, &delete_selected(session, 1, 4)[0], 0);
++    assert!(page.holds("a", ""));
++
++    let (mut page, session) = page_with_selection("né👋 b", 1..7);
++    user_selects(&mut page, 0..0);
++    offer(&mut page, 112, 10);
++    apply(&mut page, &delete_selected(session, 1, 4)[0], 0);
++    assert!(page.holds("a", "é👋 b"));
++}
++
++#[test]
++fn a_marked_word_is_replaced_whatever_selection_the_keyboard_knew() {
++    let (mut page, session) = page_with_selection(DRAFT, 12..32);
++    user_selects(&mut page, 0..36);
++    offer(&mut page, DEL, 10);
++    let mark = served(session, ImeEdit::SetComposingRegion { start: 0, end: 5 });
++    apply(&mut page, &[select(session, 12, 32), mark, commit(session, "")], 0);
++    assert!(page.holds("a", " amber river violet olive cedar"));
++}
++
++#[test]
++fn delete_meant_for_a_selection_goes_nowhere_once_the_text_changed() {
++    let (mut page, session) = page_with_selection(DRAFT, 12..32);
++    offer(&mut page, DEL, 10);
++    let [collapse, delete] = delete_selected(session, 12, 32)[0].clone().try_into().unwrap();
++    assert!(page.ime(collapse));
++    page.rt.core_mut().key(KeyEvent::from(Key::Text("x".into())));
++    assert!(page.ime(delete));
++    page.frames(3);
++    assert!(page.holds("a", "north amber river violet olive cxedar"));
++    assert_eq!(page.rereads, 1);
++}
++
++#[test]
++fn keys_the_keyboard_kept_do_not_pile_up() {
++    let mut order = super::key_order::KeyOrder::default();
++    order.offer(KeyPress { code: DEL, time_ms: 0 });
++    for time_ms in 1..=32 {
++        order.offer(KeyPress { code: A, time_ms });
++    }
++    assert_eq!(order.take_delete(), None);
++    // A key Rune did not see first may be newer than any Delete.
++    order.offer(KeyPress { code: DEL, time_ms: 40 });
++    order.hand_back(KeyPress { code: A, time_ms: 41 });
++    assert_eq!(order.take_delete(), Some((super::key_order::DeleteKey::Backspace, true)));
++}
++
+ #[test]
+ fn text_for_a_selection_that_cannot_be_told_goes_nowhere() {
+     for apart in [false, true] {
+diff --git a/crates/rune/src/platform/android/ime_window.rs b/crates/rune/src/platform/android/ime_window.rs
+index 8fdc768d..6ecaa469 100644
+--- a/crates/rune/src/platform/android/ime_window.rs
++++ b/crates/rune/src/platform/android/ime_window.rs
+@@ -15,6 +15,7 @@ use crate::runtime::input::app_ime::KeyboardTarget;
+ use crate::{Key, KeyEvent};
+ 
+ use super::editor::EditorSnapshot;
++use super::key_order::{DeleteKey, KeyOrder, KeyPress};
+ use super::input::{
+     MappedKey, TextInputAction, apply_text_input, clamp_delete_count,
+     commit_text_event, composing_text_event,
+@@ -142,6 +143,20 @@ fn own_edit(base: &ImeText, range: Range<usize>, new: &str) -> Option<(Range<usi
+     (base.text[range] != *new).then_some((at, new.len()))
+ }
+ 
++/// The selections a keyboard may have had in mind for its `setSelection`, as byte ranges of the field.
++/// Keyboards delete the selection by setting it, or a caret at its edge, and then deleting that range.
++#[derive(Clone, Debug, PartialEq)]
++struct Reselected {
++    known: Vec<Range<usize>>,
++    /// The field's selection as of the last frame, without this one.
++    user: Range<usize>,
++    /// What the keyboard selected.
++    asked: Range<usize>,
++}
++
++/// Superseded selections kept in [`ImeWindow::unread`].
++const UNREAD_SELECTIONS: usize = 8;
++
+ /// Host-side Android IME text-window state machine.
+ ///
+ /// Tracks the focused field's current bounded multi-line window (`ImeText`, up to 4 KiB around
+@@ -168,6 +183,14 @@ pub(crate) struct ImeWindow {
+     /// The host must have the field track its edits (`TextEdit::track_edits`).
+     track: bool,
+     last_reported: Option<SelectionState>,
++    /// Selections, as byte ranges of the field, that a frame replaced since the keyboard last read
++    /// the text. Android delivers `updateSelection` later and never says when, so the keyboard may
++    /// still take any of them for the current one.
++    unread: Vec<Range<usize>>,
++    /// The keyboard's last `setSelection`, until its next edit or read.
++    reselected: Option<Reselected>,
++    /// Hardware keys the keyboard has, to tell the deletions it makes for them.
++    keys: KeyOrder,
+     /// The editor that had the keyboard as of the last frame.
+     editor: Option<KeyboardTarget>,
+     /// Every live connection for `editor`, including predecessors Android can still use.
+@@ -251,6 +274,94 @@ impl ImeWindow {
+         self.reread = false;
+         self.track = false;
+         self.last_reported = None;
++        self.keyboard_read();
++        self.keys.clear();
++    }
++
++    /// Android is about to offer a hardware key to the keyboard (`View.onKeyPreIme`).
++    pub(crate) fn offer_key(&mut self, press: KeyPress) {
++        self.keys.offer(press);
++    }
++
++    /// The keyboard handed a hardware key back (`View.onKeyDown`), and the app is about to handle it.
++    pub(crate) fn hand_back_key(&mut self, press: KeyPress) {
++        self.keys.hand_back(press);
++    }
++
++    /// The app is about to handle input the keyboard does not see, such as a touch.
++    pub(crate) fn other_input(&mut self) {
++        self.keys.overtake();
++    }
++
++    /// The keyboard read the selection, so its next edits are for the one it now knows.
++    pub(crate) fn keyboard_read(&mut self) {
++        self.unread.clear();
++        self.reselected = None;
++    }
++
++    /// Notes that `next` takes the place of the last frame's window.
++    fn supersede(&mut self, next: &ImeText) {
++        let WindowPhase::Committed(base) = &self.phase else { return self.keyboard_read() };
++        if base.start != next.start || base.text != next.text {
++            return self.keyboard_read();
++        }
++        if base.selection == next.selection {
++            return;
++        }
++        let was = base.start + base.selection.start..base.start + base.selection.end;
++        if let Some(reselected) = &mut self.reselected {
++            reselected.user = next.start + next.selection.start..next.start + next.selection.end;
++        }
++        if !was.is_empty() {
++            if self.unread.len() == UNREAD_SELECTIONS {
++                self.unread.remove(0);
++            }
++            self.unread.push(was);
++        }
++    }
++
++    /// Takes the hardware Delete that the keyboard is about to delete for. The window's selection is
++    /// then the one the keyboard set for it, even if the user's took its place since.
++    ///
++    /// Returns the key when it is newer than all the input the app has handled: the user pressed it
++    /// on the selection the field has now. Unless that is what the keyboard means, its own range is
++    /// right, and the actions returned select it in the field again.
++    fn take_delete(&mut self) -> (Option<DeleteKey>, Vec<TextInputAction>) {
++        let Some((key, overtaken)) = self.keys.take_delete() else { return (None, Vec::new()) };
++        let WindowPhase::Committed(base) = &mut self.phase else { return (None, Vec::new()) };
++        let Some(Reselected { asked, .. }) = self.reselected.as_ref().filter(|_| self.region.is_none()) else {
++            return (None, Vec::new());
++        };
++        base.selection = asked.start - base.start..asked.end - base.start;
++        let select = RegionEdit::Select { range: asked.clone(), seen: self.seen.clone() };
++        (Some(key).filter(|_| !overtaken), vec![TextInputAction::Ime(Ime::Region(select))])
++    }
++
++    /// The key and the user's selection, in the window, when the keyboard deletes `range` of it for
++    /// `key`, meaning the selection it knows.
++    fn meant_selection(&self, key: Option<DeleteKey>, range: Range<usize>) -> Option<(DeleteKey, Range<usize>)> {
++        let key = key?;
++        let WindowPhase::Committed(base) = &self.phase else { return None };
++        let Reselected { known, user, .. } = self.reselected.as_ref()?;
++        let range = base.start + range.start..base.start + range.end;
++        known.contains(&range).then(|| (key, user.start - base.start..user.end - base.start))
++    }
++
++    /// Deletes the user's selection `range` for `key`, in place of the one the keyboard set.
++    fn delete_meant(&mut self, key: DeleteKey, range: Range<usize>) -> Vec<TextInputAction> {
++        self.keyboard_read();
++        self.replacing = true;
++        if let WindowPhase::Committed(base) = &mut self.phase {
++            if range.is_empty() {
++                // The field does what the key does there, however far that goes.
++                self.seen.revision = None;
++            }
++            self.seen.edits.extend(own_edit(base, range.clone(), ""));
++            base.text.replace_range(range.clone(), "");
++            base.selection = range.start..range.start;
++        }
++        let forward = key == DeleteKey::Forward;
++        vec![TextInputAction::Ime(Ime::Region(RegionEdit::DeleteTakenOver { forward }))]
+     }
+ 
+     /// Ends the current editor and clears cached offsets.
+@@ -496,6 +607,7 @@ impl ImeWindow {
+ 
+         let origin_changed = match (ime_text, preedit) {
+             (Some(next), _) => {
++                self.supersede(&next);
+                 let changed = prev_start.is_some_and(|prev| prev != next.start);
+                 let window = next.start..next.start + next.text.len();
+                 self.region = self
+@@ -507,6 +619,7 @@ impl ImeWindow {
+                 changed
+             }
+             (None, Some((text, cursor))) => {
++                self.keyboard_read();
+                 self.region = None;
+                 let cur = match cursor {
+                     Some((a, b)) => {
+@@ -543,6 +656,8 @@ impl ImeWindow {
+         };
+ 
+         if host_restarted || origin_changed || reread {
++            self.keyboard_read();
++            self.keys.clear();
+             self.last_reported = Some(sel);
+             return WindowSync {
+                 restart_input: origin_changed || reread,
+@@ -689,6 +804,7 @@ impl ImeWindow {
+ 
+     fn edit_replace_all(&mut self, text: String) -> Vec<TextInputAction> {
+         let Some(target) = self.editor.clone() else { return Vec::new() };
++        self.keyboard_read();
+         self.fold_composing_into_committed();
+         if let WindowPhase::Committed(base) = &mut self.phase {
+             self.region = None;
+@@ -703,9 +819,20 @@ impl ImeWindow {
+ 
+     fn edit_commit_text(&mut self, text: String) -> Vec<TextInputAction> {
+         let marked = self.region.is_some();
++        let mut actions = Vec::new();
++        if text.is_empty() {
++            let (key, reselect) = self.take_delete();
++            actions = reselect;
++            if let WindowPhase::Committed(base) = &self.phase
++                && let Some((key, range)) = self.meant_selection(key, base.selection.clone())
++            {
++                return self.delete_meant(key, range);
++            }
++        }
++        self.keyboard_read();
+         let send = self.aim_at_region();
+-        match std::mem::take(&mut self.phase) {
+-            WindowPhase::Inactive => vec![send(commit_text_event(text))],
++        actions.push(match std::mem::take(&mut self.phase) {
++            WindowPhase::Inactive => send(commit_text_event(text)),
+             WindowPhase::Committed(mut base) | WindowPhase::Composing { mut base, .. } => {
+                 let a = clamp_char_boundary(&base.text, base.selection.start);
+                 let b = clamp_char_boundary(&base.text, base.selection.end).max(a);
+@@ -714,9 +841,10 @@ impl ImeWindow {
+                 let end = a + text.len();
+                 base.selection = end..end;
+                 self.phase = WindowPhase::Committed(base);
+-                vec![if text.is_empty() && !marked { self.clear_empty(a, b) } else { send(commit_text_event(text)) }]
++                if text.is_empty() && !marked { self.clear_empty(a, b) } else { send(commit_text_event(text)) }
+             }
+-        }
++        });
++        actions
+     }
+ 
+     /// Handles empty `commitText("")` or `setComposingText("", _)` with no marked region: deletes
+@@ -738,6 +866,7 @@ impl ImeWindow {
+         if text.is_empty() {
+             return self.edit_commit_text(text);
+         }
++        self.keyboard_read();
+         let send = self.aim_at_region();
+         let pos = if new_cursor_position <= 0 { 0 } else { text.len() };
+         let comp = ActiveComposition { text: text.clone(), cursor: (pos, pos) };
+@@ -796,10 +925,16 @@ impl ImeWindow {
+             return actions;
+         };
+ 
++        let user = base.start + base.selection.start..base.start + base.selection.end;
++        let mut known = std::mem::take(&mut self.unread);
++        known.push(user.clone());
++        known.retain(|range| !range.is_empty());
++
+         let (lo, hi) = normalize_utf16_bounds(&base.text, start_u16, end_u16);
+         let b_start = utf16_to_byte_floor(&base.text, lo);
+         let b_end = if lo == hi { b_start } else { utf16_to_byte_ceil(&base.text, hi) };
+         let field_range = (base.start + b_start)..(base.start + b_end);
++        self.reselected = Some(Reselected { known, user, asked: field_range.clone() });
+         let select = RegionEdit::Select { range: field_range, seen: self.seen.clone() };
+         actions.push(TextInputAction::Ime(Ime::Region(select)));
+ 
+@@ -820,11 +955,12 @@ impl ImeWindow {
+             return Vec::new();
+         }
+ 
++        let (key, mut actions) = self.take_delete();
+         let Some(was_composing) = self.fold_composing_into_committed() else {
+             return vec![TextInputAction::DeleteSurrounding { before, after }];
+         };
+ 
+-        let WindowPhase::Committed(base) = &mut self.phase else { unreachable!() };
++        let WindowPhase::Committed(base) = &self.phase else { unreachable!() };
+         let sel_start = clamp_char_boundary(&base.text, base.selection.start);
+         let sel_end = clamp_char_boundary(&base.text, base.selection.end).max(sel_start);
+         let (del_start, used_before, del_end, used_after) = if in_code_points {
+@@ -846,6 +982,14 @@ impl ImeWindow {
+             if base.start == 0 { 0 } else { before.saturating_sub(used_before) },
+             after.saturating_sub(used_after),
+         );
++        if sel_start == sel_end
++            && extra == (0, 0)
++            && let Some((key, range)) = self.meant_selection(key, del_start..del_end)
++        {
++            return self.delete_meant(key, range);
++        }
++        self.keyboard_read();
++        let WindowPhase::Committed(base) = &mut self.phase else { unreachable!() };
+         let absolute = |a, b| base.start + a..base.start + b;
+         let edit = RegionEdit::DeleteSurrounding {
+             before: absolute(del_start, sel_start),
+@@ -873,7 +1017,6 @@ impl ImeWindow {
+         }
+         base.selection = del_start..del_start + (sel_end - sel_start);
+ 
+-        let mut actions = Vec::with_capacity(usize::from(was_composing) + 1);
+         if was_composing {
+             actions.push(TextInputAction::FinishCompositionFromIme);
+         }
+diff --git a/crates/rune/src/platform/android/input.rs b/crates/rune/src/platform/android/input.rs
+index 5ea13136..8178837c 100644
+--- a/crates/rune/src/platform/android/input.rs
++++ b/crates/rune/src/platform/android/input.rs
+@@ -243,7 +243,8 @@ pub(super) mod jni {
+     };
+ 
+     use super::{MappedKey, TextInputAction, key_arrival, map_editor_action, map_key};
+-    use crate::platform::android::ime_window::ImeEdit;
++    use crate::platform::android::ime_window::{ImeEdit, ImeWindow};
++    use crate::platform::android::key_order::KeyPress;
+     use crate::platform::android::{bridge, host};
+ 
+     fn key_arrival_now(event_time_ms: jlong) -> Option<crate::time::Instant> {
+@@ -367,6 +368,11 @@ pub(super) mod jni {
+                 c"(IJ)Z",
+                 native_editor_action as *const () as *mut c_void,
+             ),
++            bridge::jni_method(
++                c"nativeKeyPreIme",
++                c"(IJ)V",
++                native_key_pre_ime as *const () as *mut c_void,
++            ),
+             bridge::jni_method(
+                 c"nativeKeyDown",
+                 c"(IIIIZJ)Z",
+@@ -488,6 +494,7 @@ pub(super) mod jni {
+         end: jint,
+     ) {
+         bridge::jni_guard((), || {
++            host::query_ime_window(ImeWindow::other_input);
+             let _ = host::deliver_ime_edit(env, ImeEdit::SetSelection { start, end });
+         });
+     }
+@@ -542,7 +549,7 @@ pub(super) mod jni {
+         n: jint,
+     ) -> jstring {
+         bridge::jni_guard(ptr::null_mut(), || {
+-            let text = host::query_ime_window(|w| w.text_before_cursor(n)).flatten();
++            let text = host::query_ime_window(|w| { w.keyboard_read(); w.text_before_cursor(n) }).flatten();
+             // SAFETY: `env` is a valid UI-thread `JNIEnv*`.
+             unsafe { return_opt_jstring(env, text) }
+         })
+@@ -554,7 +561,7 @@ pub(super) mod jni {
+         n: jint,
+     ) -> jstring {
+         bridge::jni_guard(ptr::null_mut(), || {
+-            let text = host::query_ime_window(|w| w.text_after_cursor(n)).flatten();
++            let text = host::query_ime_window(|w| { w.keyboard_read(); w.text_after_cursor(n) }).flatten();
+             // SAFETY: `env` is a valid UI-thread `JNIEnv*`.
+             unsafe { return_opt_jstring(env, text) }
+         })
+@@ -565,7 +572,7 @@ pub(super) mod jni {
+         _this: jobject,
+     ) -> jstring {
+         bridge::jni_guard(ptr::null_mut(), || {
+-            let text = host::query_ime_window(|w| w.selected_text()).flatten();
++            let text = host::query_ime_window(|w| { w.keyboard_read(); w.selected_text() }).flatten();
+             // SAFETY: `env` is a valid UI-thread `JNIEnv*`.
+             unsafe { return_opt_jstring(env, text) }
+         })
+@@ -587,7 +594,7 @@ pub(super) mod jni {
+         _this: jobject,
+     ) -> jintArray {
+         bridge::jni_guard(ptr::null_mut(), || {
+-            let Some(sel) = host::query_ime_window(|w| w.selection_state()).flatten() else {
++            let Some(sel) = host::query_ime_window(|w| { w.keyboard_read(); w.selection_state() }).flatten() else {
+                 return ptr::null_mut();
+             };
+             // SAFETY: `env` is a valid UI-thread `JNIEnv*`.
+@@ -680,6 +687,18 @@ pub(super) mod jni {
+         })
+     }
+ 
++    unsafe extern "system" fn native_key_pre_ime(
++        _env: *mut JNIEnv,
++        _this: jobject,
++        key_code: jint,
++        event_time_ms: jlong,
++    ) {
++        bridge::jni_guard((), || {
++            let press = KeyPress { code: key_code, time_ms: event_time_ms };
++            host::query_ime_window(|w| w.offer_key(press));
++        });
++    }
++
+     unsafe extern "system" fn native_key_down(
+         env: *mut JNIEnv,
+         _this: jobject,
+@@ -691,6 +710,8 @@ pub(super) mod jni {
+         event_time_ms: jlong,
+     ) -> jboolean {
+         bridge::jni_guard(JNI_FALSE, || {
++            let press = KeyPress { code: key_code, time_ms: event_time_ms };
++            host::query_ime_window(|w| w.hand_back_key(press));
+             let Some(mapped) = map_key(key_code, meta_state, unicode_char, unmodified_char) else {
+                 return JNI_FALSE;
+             };
+diff --git b/crates/rune/src/platform/android/key_order.rs b/crates/rune/src/platform/android/key_order.rs
+new file mode 100644
+index 00000000..ce20c8ce
+--- /dev/null
++++ b/crates/rune/src/platform/android/key_order.rs
+@@ -0,0 +1,85 @@
++//! The order of hardware keys around the input method.
++//!
++//! Android shows a view each hardware key before its input method (`View.onKeyPreIme`), in the order
++//! they were pressed. The input method then keeps a key or hands it back (`View.onKeyDown`), and edits
++//! the text through its own channel, so its edits can arrive before or after keys pressed later.
++
++use std::collections::VecDeque;
++
++/// Keys kept while the input method has them. It never says that it kept one.
++const OFFERED_KEYS: usize = 32;
++
++/// One press or repeat of a hardware key.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct KeyPress {
++    pub code: i32,
++    /// `KeyEvent.getEventTime()`.
++    pub time_ms: i64,
++}
++
++/// The key of a deletion that the input method makes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum DeleteKey {
++    Backspace,
++    Forward,
++}
++
++impl DeleteKey {
++    pub(crate) fn from_code(code: i32) -> Option<Self> {
++        match code {
++            67 => Some(Self::Backspace), // KEYCODE_DEL
++            112 => Some(Self::Forward),  // KEYCODE_FORWARD_DEL
++            _ => None,
++        }
++    }
++}
++
++#[derive(Clone, Debug, PartialEq)]
++struct Offered {
++    press: KeyPress,
++    /// The app has handled newer input, so the user may have changed the selection after this key.
++    overtaken: bool,
++}
++
++/// Hardware keys that the input method has, oldest first.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub(crate) struct KeyOrder {
++    offered: VecDeque<Offered>,
++}
++
++impl KeyOrder {
++    /// Android is about to offer `press` to the input method.
++    pub(crate) fn offer(&mut self, press: KeyPress) {
++        if self.offered.len() == OFFERED_KEYS {
++            self.offered.pop_front();
++        }
++        self.offered.push_back(Offered { press, overtaken: false });
++    }
++
++    /// The input method handed `press` back and the app is about to handle it.
++    pub(crate) fn hand_back(&mut self, press: KeyPress) {
++        let at = self.offered.iter().position(|o| o.press == press);
++        let older = at.unwrap_or(self.offered.len());
++        self.offered.iter_mut().take(older).for_each(|o| o.overtaken = true);
++        if let Some(at) = at {
++            self.offered.remove(at);
++        }
++    }
++
++    /// The app is about to handle input that the input method does not see, such as a touch.
++    pub(crate) fn overtake(&mut self) {
++        self.offered.iter_mut().for_each(|o| o.overtaken = true);
++    }
++
++    /// Takes the oldest Delete that the input method has, for a deletion it makes, and whether the app
++    /// has handled newer input since it was pressed.
++    pub(crate) fn take_delete(&mut self) -> Option<(DeleteKey, bool)> {
++        let at = self.offered.iter().position(|o| DeleteKey::from_code(o.press.code).is_some())?;
++        let key = self.offered.remove(at)?;
++        Some((DeleteKey::from_code(key.press.code)?, key.overtaken))
++    }
++
++    pub(crate) fn clear(&mut self) {
++        self.offered.clear();
++    }
++}
+diff --git a/crates/rune/src/platform/android/page.rs b/crates/rune/src/platform/android/page.rs
+index be7b3495..9461617a 100644
+--- a/crates/rune/src/platform/android/page.rs
++++ b/crates/rune/src/platform/android/page.rs
+@@ -155,7 +155,7 @@ pub(super) trait AndroidPage {
+         wake: &Waker,
+     ) -> bool;
+     #[cfg(target_os = "android")]
+-    fn ime_window(&self) -> &ImeWindow;
++    fn ime_window(&mut self) -> &mut ImeWindow;
+     #[cfg(target_os = "android")]
+     fn open_ime(&mut self) -> i64;
+     #[cfg(target_os = "android")]
+@@ -398,6 +398,8 @@ impl AndroidPage for TypedPage {
+ 
+     fn touch(&mut self, touch: super::touch::DecodedAndroidTouch, env: StackEnv, wake: &Waker) {
+         self.note_touch_dispatch(touch.time_ns);
++        #[cfg(target_os = "android")]
++        self.ime_window.other_input();
+         self.ensure_runtime(env, wake);
+         #[cfg(target_os = "android")]
+         let _down = (touch.phase == crate::TouchPhase::Started).then(|| input::contact_scope(touch.time_ns));
+@@ -416,6 +418,8 @@ impl AndroidPage for TypedPage {
+     }
+ 
+     fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker) {
++        #[cfg(target_os = "android")]
++        self.ime_window.other_input();
+         self.ensure_runtime(env, wake);
+         self.state.with_driver(&mut |core, app| {
+             super::touch::apply_android_pointer_move(core, app, x, y, telemetry);
+@@ -433,6 +437,8 @@ impl AndroidPage for TypedPage {
+         wake: &Waker,
+     ) {
+         if pressed { self.note_input_dispatch_now(); }
++        #[cfg(target_os = "android")]
++        self.ime_window.other_input();
+         self.ensure_runtime(env, wake);
+         self.state.with_driver(&mut |core, app| {
+             super::touch::apply_android_mouse_button(core, app, x, y, button, pressed, telemetry);
+@@ -571,8 +577,8 @@ impl AndroidPage for TypedPage {
+     }
+ 
+     #[cfg(target_os = "android")]
+-    fn ime_window(&self) -> &ImeWindow {
+-        &self.ime_window
++    fn ime_window(&mut self) -> &mut ImeWindow {
++        &mut self.ime_window
+     }
+ 
+     #[cfg(target_os = "android")]
+@@ -641,6 +647,7 @@ impl AndroidPage for TypedPage {
+ 
+     #[cfg(target_os = "android")]
+     fn resolve_text_menu(&mut self, picked: Option<&str>) {
++        self.ime_window.other_input();
+         self.state.with_driver(&mut |core, app| {
+             let _ = core.resolve_popup(app, picked);
+         });
+@@ -657,6 +664,7 @@ impl AndroidPage for TypedPage {
+ 
+     #[cfg(target_os = "android")]
+     fn handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool {
++        self.ime_window.other_input();
+         self.state
+             .core_mut()
+             .is_some_and(|core| core.touch_handle_grab(handle, x, y))
+@@ -664,6 +672,7 @@ impl AndroidPage for TypedPage {
+ 
+     #[cfg(target_os = "android")]
+     fn handle_drag(&mut self, x: f32, y: f32) -> bool {
++        self.ime_window.other_input();
+         let mut dragged = false;
+         self.state.with_driver(&mut |core, app| {
+             dragged = core.touch_handle_drag(app, x, y);
+diff --git a/crates/rune/src/platform/android/stack.rs b/crates/rune/src/platform/android/stack.rs
+index 6420f048..e84cf2b8 100644
+--- a/crates/rune/src/platform/android/stack.rs
++++ b/crates/rune/src/platform/android/stack.rs
+@@ -356,8 +356,8 @@ impl PageStack {
+     }
+ 
+     #[cfg(target_os = "android")]
+-    pub(crate) fn ime_window(&self) -> Option<&ImeWindow> {
+-        self.top_page().map(AndroidPage::ime_window)
++    pub(crate) fn ime_window(&mut self) -> Option<&mut ImeWindow> {
++        self.top_page_mut().map(|page| page.ime_window())
+     }
+ 
+     #[cfg(target_os = "android")]
+diff --git a/crates/rune/src/platform/android.rs b/crates/rune/src/platform/android.rs
+index c1a48b2e..3ffc7bd7 100644
+--- a/crates/rune/src/platform/android.rs
++++ b/crates/rune/src/platform/android.rs
+@@ -53,6 +53,7 @@ pub(crate) mod haptics;
+ #[cfg(target_os = "android")]
+ mod host;
+ pub(crate) mod ime_window;
++pub(crate) mod key_order;
+ #[cfg(test)]
+ mod ime_sync_tests;
+ #[cfg(test)]
+diff --git a/crates/rune-edit/src/composing_region.rs b/crates/rune-edit/src/composing_region.rs
+index e6c17e46..cf6e3b11 100644
+--- a/crates/rune-edit/src/composing_region.rs
++++ b/crates/rune-edit/src/composing_region.rs
+@@ -8,7 +8,7 @@ use std::ops::Range;
+ 
+ use crate::display_map::TransformShift;
+ use crate::history::EditKind;
+-use crate::{EditOutcome, Ime, TextEdit};
++use crate::{EditOutcome, Ime, Key, KeyEvent, TextEdit};
+ 
+ /// Edits kept to place a range read from an older revision. A mark from before them is refused.
+ const JOURNAL_EDITS: usize = 64;
+@@ -48,6 +48,10 @@ pub enum RegionEdit {
+     /// Selects a byte range for what follows. When its text cannot be told, nothing changes, and
+     /// further input method edits are refused until [`TextEdit::track_edits`].
+     Select { range: Range<usize>, seen: SeenText },
++    /// Deletes the selection the last [`Self::Select`] took over from, or a newer one: the input
++    /// method meant "the selection", but knew only an older one. At a caret it does what Backspace
++    /// does, or Delete when `forward`. Refused like [`Self::Replace`] when the text changed in between.
++    DeleteTakenOver { forward: bool },
+ }
+ 
+ /// What the host tells its input method of a field's marked text.
+@@ -73,6 +77,8 @@ struct Splice {
+ struct State {
+     range: Option<Range<usize>>,
+     journal: VecDeque<Splice>,
++    /// What the last [`RegionEdit::Select`] selected and the selection before it, until an edit.
++    taken_over: Option<[(usize, usize); 2]>,
+     /// Set by a refused replacement: what follows is based on text the field never took.
+     refusing: bool,
+ }
+@@ -107,6 +113,7 @@ impl ComposingRegion {
+         if let Some(state) = self.state.as_deref_mut() {
+             state.range = None;
+             state.journal.clear();
++            state.taken_over = None;
+         }
+     }
+ 
+@@ -114,7 +121,7 @@ impl ComposingRegion {
+     pub(crate) fn view(&self) -> Self {
+         Self {
+             state: self.state.as_deref().map(|s| {
+-                Box::new(State { range: s.range.clone(), journal: VecDeque::new(), refusing: s.refusing })
++                Box::new(State { range: s.range.clone(), refusing: s.refusing, ..State::default() })
+             }),
+             refused: self.refused,
+         }
+@@ -131,6 +138,7 @@ impl ComposingRegion {
+         }
+         let moved = |range| shift_range(range, shift.at, shift.del, shift.ins);
+         state.range = state.range.take().and_then(moved);
++        state.taken_over = None;
+         if state.journal.len() == JOURNAL_EDITS {
+             state.journal.pop_front();
+         }
+@@ -355,12 +363,30 @@ impl TextEdit {
+                 let placed = self.region.place(range.clone(), seen, self.content_revision());
+                 match placed.filter(|r| !self.is_composing() && self.text.get(r.clone()).is_some()) {
+                     Some(range) => {
++                        let before = self.range();
+                         self.break_history_group();
+                         self.set_selection(range.start, range.end);
++                        self.region.state.get_or_insert_default().taken_over = Some([self.range(), before]);
+                     }
+                     None => self.refuse(true),
+                 }
+             }
++            RegionEdit::DeleteTakenOver { forward } => {
++                let taken_over = self.region.state.as_deref_mut().and_then(|s| s.taken_over.take());
++                let Some([selected, before]) = taken_over.filter(|_| !self.is_composing()) else {
++                    self.refuse(true);
++                    return EditOutcome::default();
++                };
++                if self.range() == selected {
++                    self.set_selection(before.0, before.1);
++                }
++                self.break_history_group();
++                if self.anchor == self.focus {
++                    let key = if *forward { Key::Delete } else { Key::Backspace };
++                    return self.key(&KeyEvent::from(key), None);
++                }
++                self.delete_selection_for_ime();
++            }
+         }
+         EditOutcome::default()
+     }

@@ -31,6 +31,8 @@ Patches, applied in this order:
     SHA-256 7a5d7cf7d5e9a98c7df7298e214b7640b5f1b86a3f9370e3d01d48584e8adeb3
   rune-android-system-blur-1.patch
     SHA-256 9d6d5777c6d4536362b2ba492b8ca99e48c2cb753665af3a7ffd3fd5d9e1682d
+  rune-android-ime-selection-1.patch
+    SHA-256 36384f049dacb5d5ee515194b366c062848894cb32072f889614141a9ea1176d
 
 What changed, on Android:
 - Rune tracks marked text across edits and rejects replacements it can no longer place
@@ -41,6 +43,8 @@ What changed, on Android:
 - When Android closes a keyboard's connection, or Rune restarts input, a word left unfinished
   stays in the text instead of being replaced by the next keyboard's.
 - The keyboard's action button first ends an unfinished word, so it acts on all the text shown.
+- Rune notes hardware keys before the keyboard gets them. When the keyboard deletes an older selection
+  for a hardware Delete, Rune deletes the one that the key was pressed on.
 - Rune places surrounding-text deletions against the edit journal and restarts input
   when it can no longer safely apply the keyboard's offsets.
 - Rune passes on valid Android event times for hardware keys, and stamps on-screen
