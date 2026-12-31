@@ -1,3 +1,19 @@
+## [0.27.0](https://github.com/calops/bkpr/compare/v0.26.0...v0.27.0) (2026-12-30)
+
+### Features
+
+* **android:** open chat links in an in-app WebView ([#418](https://github.com/calops/bkpr/issues/418)) ([77b76c2](https://github.com/calops/bkpr/commit/77b76c2e7767d63cf4c151e88fb2ad5079c1da7d))
+* **android:** open chat links with system Custom Tabs ([#424](https://github.com/calops/bkpr/issues/424)) ([71aae11](https://github.com/calops/bkpr/commit/71aae11d421b2457529f47feb57fe02376c21068))
+* **android:** use system blur for floating controls on Android 17 ([#416](https://github.com/calops/bkpr/issues/416)) ([24cbb79](https://github.com/calops/bkpr/commit/24cbb79175cb68606c5133305dc6572aa4979f25)), closes [#415](https://github.com/calops/bkpr/issues/415)
+* **harness:** report model selection and retain chat attribution ([#420](https://github.com/calops/bkpr/issues/420)) ([db620f7](https://github.com/calops/bkpr/commit/db620f7175d6db3ab123fc5452ee4f14854c33aa))
+* **mobile:** add swipeable channel and member pickers ([#419](https://github.com/calops/bkpr/issues/419)) ([b614470](https://github.com/calops/bkpr/commit/b614470e15a260a416d378f1dc7185d23b83f20d))
+* **mobile:** show models beside harness icons and chat authors ([#422](https://github.com/calops/bkpr/issues/422)) ([876c315](https://github.com/calops/bkpr/commit/876c315d2da3761a2abf52150bb44b429f7a10b7))
+* **tui:** show models in the sidebar, pane details and chat ([#421](https://github.com/calops/bkpr/issues/421)) ([4b2568b](https://github.com/calops/bkpr/commit/4b2568bb2457023630a2d8ba7a5bb753e1612ddd))
+
+### Bug Fixes
+
+* remove unnecessary unsafe Rust and fix process cleanup ([#414](https://github.com/calops/bkpr/issues/414)) ([6fb1479](https://github.com/calops/bkpr/commit/6fb1479b2f548ccac9c9971c5e88a9358f42099f)), closes [#413](https://github.com/calops/bkpr/issues/413)
+
 ## [0.26.0](https://github.com/calops/bkpr/compare/v0.25.0...v0.26.0) (2026-12-29)
 
 ### Features
