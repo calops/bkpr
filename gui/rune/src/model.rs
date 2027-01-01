@@ -1747,6 +1747,8 @@ pub struct Model {
     pub approvals: Vec<Approval>,
     /// The approval whose decision is in flight.
     pub deciding: Option<Approval>,
+    /// The last confirmed decision. Snapshots taken before it can still list its request.
+    pub(crate) decided: Option<Approval>,
     /// Lets the decision in flight be sent.
     pub(crate) decision: Option<ConsentAccess>,
     /// Why approvals or the last decision can't be relied on, until the user closes it.
@@ -1818,6 +1820,7 @@ impl Model {
             parked: BTreeMap::new(),
             approvals: Vec::new(),
             deciding: None,
+            decided: None,
             decision: None,
             decision_notice: None,
             clipboard: Clipboard::default(),
@@ -4388,7 +4391,11 @@ impl Model {
                         session_id: session_id.clone(),
                         dismissed: known
                             .iter()
-                            .any(|known| known.dismissed && known.approval == approval),
+                            .filter(|known| known.dismissed)
+                            .chain(self.decided.iter().filter(|decided| {
+                                decided.remote == remote && decided.session_id == session_id
+                            }))
+                            .any(|known| known.approval == approval),
                         approval,
                     }
                 }));
@@ -4422,13 +4429,20 @@ impl Model {
                 }
             }
             Event::Decided(result) => {
-                self.deciding = None;
+                let decided = self.deciding.take();
                 self.decision = None;
                 if let Err(error) = result {
                     let notice = format!(
                         "Decision unconfirmed: {error}. Reconnect to check the current state."
                     );
                     self.decision_notice = Some(notice.into());
+                } else if let Some(decided) = decided {
+                    for shown in &mut self.approvals {
+                        shown.dismissed |= shown.remote == decided.remote
+                            && shown.session_id == decided.session_id
+                            && shown.approval == decided.approval;
+                    }
+                    self.decided = Some(decided);
                 }
             }
             Event::ClipboardRequested(generation, pending) => {

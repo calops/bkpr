@@ -737,6 +737,27 @@ mod tests {
     }
 
     #[test]
+    fn an_answered_request_is_not_offered_again_from_an_older_snapshot() {
+        for before_receipt in [true, false] {
+            let (mut model, report) = asked(vec![join("a", None)]);
+            let older = report(vec![join("a", None), join("b", None)]);
+            model.answer_prompt(true);
+            if before_receipt {
+                model.apply(older);
+                model.apply(Event::Decided(Ok(())));
+            } else {
+                model.apply(Event::Decided(Ok(())));
+                model.apply(older);
+            }
+            model.answer_prompt(false);
+            assert_eq!(
+                sent(&mut model),
+                [("a".to_owned(), true), ("b".to_owned(), false)]
+            );
+        }
+    }
+
+    #[test]
     fn back_refuses_a_role_request() {
         let mut model = demo::model();
         model.approvals.push(decision(None));
