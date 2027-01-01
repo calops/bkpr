@@ -1453,7 +1453,7 @@ impl Chat {
             let (participant, mut outcome) = join.answer.expect("answered join");
             if join.overlaps_write {
                 // Either of the two could have committed last.
-                outcome = chat_controls::JoinOutcome::Unknown;
+                outcome = chat_controls::JoinOutcome::Unsettled;
             }
             if let Some(form) = self.channel_form(&join.channel) {
                 form.join_finished(&participant, outcome);
@@ -3217,13 +3217,6 @@ impl Chat {
                 match result {
                     Ok(ChannelResponse::Channel { channel }) => {
                         let id = channel.id.clone();
-                        // An editor reopened during this save started from the mode before it.
-                        if let Some(editor) = &mut self.editor
-                            && editor.token != token
-                            && editor.form.channel_id() == Some(&id)
-                        {
-                            editor.form.mode_changed(channel.membership);
-                        }
                         let select = self
                             .editor
                             .as_mut()
@@ -3481,10 +3474,16 @@ pub(super) mod tests {
         chat.start_editor(false);
         reopened_draft(&mut chat);
         assert_eq!(save_members(&mut chat), None);
-        chat.join_finished(joined(), chat_controls::JoinOutcome::Confirmed);
+        chat.join_finished(joined(), chat_controls::JoinOutcome::Unsettled);
+        let form = &mut chat.editor.as_mut().unwrap().form;
+        let member = joined().id;
+        assert!(chat_controls::tests::load_members(
+            form,
+            &["drop", &member.0, "keep"]
+        ));
         assert_eq!(
             save_members(&mut chat),
-            Some(vec![joined().id, ParticipantId("keep".into())])
+            Some(vec![member, ParticipantId("keep".into())])
         );
     }
 
@@ -3508,7 +3507,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn an_editor_reopened_during_a_save_takes_its_mode() {
+    fn an_editor_reopened_during_a_save_takes_the_catalogs_mode() {
         let (mut chat, channel) = open_chat();
         chat.catalog.get_mut(&channel).unwrap().membership = MembershipMode::Explicit;
         chat.start_editor(false);
@@ -3517,9 +3516,10 @@ pub(super) mod tests {
         chat.close_editor();
         chat.start_editor(false);
         reopened_draft(&mut chat);
-        chat.join_finished(joined(), chat_controls::JoinOutcome::Confirmed);
+        chat.join_finished(joined(), chat_controls::JoinOutcome::Unsettled);
         let mut saved = chat.catalog[&channel].clone();
         saved.membership = MembershipMode::WorkspaceWide;
+        chat.upsert(saved.clone());
         chat.complete(
             &write,
             Ok(Completion::Response(ChannelResponse::Channel {
@@ -3534,12 +3534,8 @@ pub(super) mod tests {
 
     #[test]
     fn a_join_that_overlaps_a_save_reloads_the_members_once_both_settle() {
-        for (outcome, join_first, reopen) in [
-            (chat_controls::JoinOutcome::Confirmed, true, false),
-            (chat_controls::JoinOutcome::Confirmed, false, false),
-            (chat_controls::JoinOutcome::Unknown, true, false),
-            (chat_controls::JoinOutcome::Confirmed, true, true),
-        ] {
+        let outcome = chat_controls::JoinOutcome::Unsettled;
+        for (join_first, reopen) in [(true, false), (false, false), (true, true)] {
             let (mut chat, channel) = open_chat();
             chat.catalog.get_mut(&channel).unwrap().membership = MembershipMode::Explicit;
             let mut summary = chat.catalog[&channel].clone();
@@ -3588,7 +3584,7 @@ pub(super) mod tests {
             assert!(save_members(&mut chat).is_some());
             let write = chat.track(editor_write(&chat, Some(&channel)));
             chat.join_started(&channel);
-            chat.join_finished(joined(), chat_controls::JoinOutcome::Confirmed);
+            chat.join_finished(joined(), chat_controls::JoinOutcome::Unsettled);
             let other = if second == "same" {
                 channel.clone()
             } else {

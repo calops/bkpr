@@ -538,9 +538,8 @@ impl App {
                 let unknown = result.as_ref().is_err_and(transport::outcome_unknown);
                 if let Some((Prompt::Join(join), true)) = self.roles.complete_decision(unknown) {
                     let outcome = match result {
-                        Ok(()) => JoinOutcome::Confirmed,
-                        Err(_) if unknown => JoinOutcome::Unknown,
-                        Err(_) => JoinOutcome::Rejected,
+                        Err(_) if !unknown => JoinOutcome::Rejected,
+                        _ => JoinOutcome::Unsettled,
                     };
                     self.chat.join_finished(join.participant, outcome);
                 }
@@ -1048,12 +1047,7 @@ mod tests {
         let unknown = || Err(transport::mark_outcome_unknown(anyhow!("lost receipt")));
         let updated = || Ok(Background::Role(RoleResponse::Updated { grant: None }));
         for (channel, result, held, members) in [
-            (
-                "page-garden",
-                updated(),
-                true,
-                Some(vec!["3febe0d7-requester", "keep"]),
-            ),
+            ("page-garden", updated(), true, None),
             ("page-garden", unknown(), true, None),
             (
                 "page-garden",

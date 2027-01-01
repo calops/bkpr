@@ -58,12 +58,11 @@ pub(super) enum EditorResult<'a> {
 /// How the user's Yes to a join request ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JoinOutcome {
-    /// The backend added the session.
-    Confirmed,
     /// The backend added nobody.
     Rejected,
-    /// The session may be a member by now; only a fresh read can tell.
-    Unknown,
+    /// The backend added the session, or may have. It can be gone again by now, so only a fresh
+    /// read can tell.
+    Unsettled,
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +205,8 @@ pub(super) struct Editor {
     roster_after: Option<ParticipantId>,
     roster_next: Option<ParticipantId>,
     submit: SubmitState,
+    /// The catalog's latest mode since an unanswered membership save.
+    mode_during_save: Option<MembershipMode>,
     joining: bool,
     error: Option<String>,
     nav: Navigation<Field, Row>,
@@ -277,6 +278,7 @@ impl Editor {
             roster_after: None,
             roster_next: None,
             submit: SubmitState::Editable,
+            mode_during_save: None,
             joining: false,
             error: None,
             nav: Navigation::default(),
@@ -455,6 +457,10 @@ impl Editor {
                 self.submit = SubmitState::Unknown("Unexpected channel write receipt".into());
             }
         }
+        // The receipt can be older than the catalog. If it is newer, its own catalog change follows.
+        if let Some(mode) = self.mode_during_save.take() {
+            self.mode_changed(mode);
+        }
         self.rebuild_rows();
     }
 
@@ -463,26 +469,15 @@ impl Editor {
         self.joining = true;
     }
 
-    /// Release the hold. A confirmed member joins the saved list and the draft; an unknown
-    /// outcome blocks membership saves until the saved list has been read again.
+    /// Release the hold. Unless nobody was added, membership saves then wait until the saved list
+    /// has been read again.
     pub(super) fn join_finished(&mut self, participant: &Participant, outcome: JoinOutcome) {
         self.joining = false;
         self.error = None;
-        if outcome != JoinOutcome::Rejected {
+        if outcome == JoinOutcome::Unsettled {
             self.selected_labels
                 .insert(participant.id.clone(), participant.display_name.clone());
-        }
-        match outcome {
-            JoinOutcome::Confirmed => {
-                self.saved.insert(participant.id.clone());
-                self.selected.insert(participant.id.clone());
-                self.incoming.insert(participant.id.clone());
-            }
-            JoinOutcome::Unknown => {
-                self.saved_known = false;
-                self.reload_saved();
-            }
-            JoinOutcome::Rejected => {}
+            self.reload_saved();
         }
         self.rebuild_rows();
     }
@@ -494,12 +489,13 @@ impl Editor {
         self.rebuild_rows();
     }
 
-    /// Follow a membership mode saved elsewhere, unless this editor's own save is unanswered.
+    /// Follow the catalog's membership mode, once this editor's own save is answered.
     pub(super) fn mode_changed(&mut self, mode: MembershipMode) {
-        if self.is_create()
-            || mode == self.saved_mode
-            || matches!(self.submit, SubmitState::Pending(Write::Membership))
-        {
+        if matches!(self.submit, SubmitState::Pending(Write::Membership)) {
+            self.mode_during_save = Some(mode);
+            return;
+        }
+        if self.is_create() || mode == self.saved_mode {
             return;
         }
         if self.membership == self.saved_mode {
@@ -1750,7 +1746,7 @@ pub(super) mod tests {
             display_name: "Joined".into(),
         };
         for (outcome, members) in [
-            (JoinOutcome::Confirmed, vec![id("joined"), id("keep")]),
+            (JoinOutcome::Unsettled, vec![id("joined"), id("keep")]),
             (JoinOutcome::Rejected, vec![id("keep")]),
         ] {
             let mut editor = dirty_editor(&channel);
@@ -1759,7 +1755,29 @@ pub(super) mod tests {
             assert!(editor.error.is_some());
             editor.join_finished(&joined, outcome);
             assert!(editor.error.is_none());
+            if outcome == JoinOutcome::Unsettled {
+                assert_eq!(save_members(&mut editor), None);
+                assert!(load_members(&mut editor, &["drop", "joined", "keep"]));
+            }
             assert_eq!(save_members(&mut editor), Some(members));
+        }
+
+        // The session was removed again before the Yes was confirmed here.
+        for read_first in [true, false] {
+            let mut editor = dirty_editor(&channel);
+            editor.join_started();
+            editor.members_changed();
+            if read_first {
+                assert!(load_members(&mut editor, &["drop", "keep"]));
+            } else {
+                editor.take_observation().unwrap();
+            }
+            editor.join_finished(&joined, JoinOutcome::Unsettled);
+            if !read_first {
+                editor.observe(Ok(saved(&["drop", "joined", "keep"], None)));
+            }
+            assert!(load_members(&mut editor, &["drop", "keep"]));
+            assert_eq!(save_members(&mut editor), Some(vec![id("keep")]));
         }
 
         let full: Vec<_> = (0..MAX_MEMBERS)
@@ -1772,7 +1790,7 @@ pub(super) mod tests {
             id: id("m255"),
             ..joined
         };
-        editor.join_finished(&last, JoinOutcome::Confirmed);
+        editor.join_finished(&last, JoinOutcome::Unsettled);
         while let Some(page) = pages.next() {
             editor.take_observation().unwrap();
             let page: Vec<_> = page.iter().map(String::as_str).collect();
@@ -1806,7 +1824,7 @@ pub(super) mod tests {
             editor.observe(Ok(roster(&["picked"], None)));
             enter(&mut editor, Field::Member(id("picked")));
             editor.join_started();
-            editor.join_finished(&joined, JoinOutcome::Unknown);
+            editor.join_finished(&joined, JoinOutcome::Unsettled);
             assert_eq!(save_members(&mut editor), None);
             let mut read = editor.take_observation();
             for _ in 0..2 {
@@ -1814,7 +1832,7 @@ pub(super) mod tests {
                     read,
                     Some(ChannelRequest::ListExplicitMembers { after: None, .. })
                 ));
-                editor.join_finished(&joined, JoinOutcome::Unknown);
+                editor.join_finished(&joined, JoinOutcome::Unsettled);
                 editor.observe(Ok(saved(&["drop", "stale"], None)));
                 assert_eq!(save_members(&mut editor), None);
                 read = editor.take_observation();
@@ -1853,6 +1871,17 @@ pub(super) mod tests {
         assert!(load_members(&mut editor, &["joined", "keep", "later"]));
         assert!(!editor.membership_dirty());
         assert!(editor.saved.contains(&id("later")));
+    }
+
+    #[test]
+    fn the_catalogs_mode_outlasts_an_older_receipt() {
+        let explicit = summary(MembershipMode::Explicit);
+        let mut editor = dirty_editor(&explicit);
+        assert!(save_members(&mut editor).is_some());
+        editor.mode_changed(MembershipMode::WorkspaceWide);
+        editor.finish(EditorResult::Applied(&explicit));
+        assert_eq!(editor.membership, MembershipMode::WorkspaceWide);
+        assert_eq!(save_members(&mut editor), None);
     }
 
     #[test]
