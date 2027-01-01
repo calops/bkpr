@@ -927,6 +927,9 @@ impl Chat {
             self.picker = None;
             self.invalidate_roster();
         }
+        if let Some(form) = self.channel_form(&summary.id) {
+            form.mode_changed(summary.membership);
+        }
         self.release_archived_draft_files(&summary);
         self.catalog.insert(summary.id.clone(), summary);
         (rebuild && projected, projected)
@@ -1275,6 +1278,9 @@ impl Chat {
     pub(super) fn invalidate_roster(&mut self) {
         self.candidates = Roster::default();
         self.roster_revision = self.roster_revision.wrapping_add(1);
+        if let Some(editor) = &mut self.editor {
+            editor.form.members_changed();
+        }
         if let Some(active) = &mut self.active {
             if let Some(draft) = self.drafts.get_mut(&active.id) {
                 draft.invalidate_completion();
@@ -3211,6 +3217,13 @@ impl Chat {
                 match result {
                     Ok(ChannelResponse::Channel { channel }) => {
                         let id = channel.id.clone();
+                        // An editor reopened during this save started from the mode before it.
+                        if let Some(editor) = &mut self.editor
+                            && editor.token != token
+                            && editor.form.channel_id() == Some(&id)
+                        {
+                            editor.form.mode_changed(channel.membership);
+                        }
                         let select = self
                             .editor
                             .as_mut()
@@ -3473,6 +3486,50 @@ pub(super) mod tests {
             save_members(&mut chat),
             Some(vec![joined().id, ParticipantId("keep".into())])
         );
+    }
+
+    #[test]
+    fn a_roster_change_holds_saves_until_the_members_are_read_again() {
+        let mut chat = managing("harbor");
+        chat.invalidate_roster();
+        assert_eq!(save_members(&mut chat), None);
+        let form = &mut chat.editor.as_mut().unwrap().form;
+        assert!(chat_controls::tests::load_members(
+            form,
+            &["drop", "joined", "keep"]
+        ));
+        assert_eq!(
+            save_members(&mut chat),
+            Some(vec![
+                ParticipantId("joined".into()),
+                ParticipantId("keep".into())
+            ])
+        );
+    }
+
+    #[test]
+    fn an_editor_reopened_during_a_save_takes_its_mode() {
+        let (mut chat, channel) = open_chat();
+        chat.catalog.get_mut(&channel).unwrap().membership = MembershipMode::Explicit;
+        chat.start_editor(false);
+        let write = chat.track(editor_write(&chat, Some(&channel)));
+        chat.join_started(&channel);
+        chat.close_editor();
+        chat.start_editor(false);
+        reopened_draft(&mut chat);
+        chat.join_finished(joined(), chat_controls::JoinOutcome::Confirmed);
+        let mut saved = chat.catalog[&channel].clone();
+        saved.membership = MembershipMode::WorkspaceWide;
+        chat.complete(
+            &write,
+            Ok(Completion::Response(ChannelResponse::Channel {
+                channel: saved,
+            })),
+        );
+        assert_eq!(save_members(&mut chat), None);
+        let form = &mut chat.editor.as_mut().unwrap().form;
+        assert!(!chat_controls::tests::load_members(form, &[]));
+        assert_eq!(save_members(&mut chat), None);
     }
 
     #[test]

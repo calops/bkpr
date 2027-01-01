@@ -194,9 +194,10 @@ pub(super) struct Editor {
     saved_mode: MembershipMode,
     saved: BTreeSet<ParticipantId>,
     selected: BTreeSet<ParticipantId>,
-    /// The draft's own changes, kept while the saved members are read again.
-    added: BTreeSet<ParticipantId>,
-    removed: BTreeSet<ParticipantId>,
+    /// Pages of a saved list that is still being read.
+    incoming: BTreeSet<ParticipantId>,
+    /// Whether the saved list shown was read in full, although it may be read again.
+    saved_known: bool,
     selected_labels: BTreeMap<ParticipantId, String>,
     saved_fetch: Fetch,
     roster_fetch: Fetch,
@@ -266,8 +267,8 @@ impl Editor {
             saved_mode: membership,
             saved: BTreeSet::new(),
             selected: BTreeSet::new(),
-            added: BTreeSet::new(),
-            removed: BTreeSet::new(),
+            incoming: BTreeSet::new(),
+            saved_known: false,
             selected_labels: BTreeMap::new(),
             saved_fetch,
             roster_fetch: Fetch::Queued(None),
@@ -304,7 +305,10 @@ impl Editor {
         if self.in_flight.is_some() {
             return None;
         }
-        if let Some(after) = self.saved_fetch.take() {
+        // A list read during a membership save could show either side of it.
+        if !matches!(self.submit, SubmitState::Pending(Write::Membership))
+            && let Some(after) = self.saved_fetch.take()
+        {
             let channel_id = self
                 .channel_id
                 .clone()
@@ -343,19 +347,22 @@ impl Editor {
                     next_after,
                 }),
             ) if page_advances(members.iter(), after.as_ref(), next_after.as_ref())
-                && self.saved.len()
+                && self.incoming.len()
                     + members
                         .iter()
-                        .filter(|id| !self.saved.contains(*id))
+                        .filter(|id| !self.incoming.contains(*id))
                         .count()
                     <= MAX_MEMBERS =>
             {
-                self.saved.extend(members);
+                self.incoming.extend(members);
                 if let Some(next) = next_after {
                     self.saved_fetch = Fetch::Queued(Some(next));
                 } else {
-                    self.selected = &(&self.saved - &std::mem::take(&mut self.removed))
-                        | &std::mem::take(&mut self.added);
+                    let added = &self.selected - &self.saved;
+                    let removed = &self.saved - &self.selected;
+                    self.saved = std::mem::take(&mut self.incoming);
+                    self.selected = &(&self.saved - &removed) | &added;
+                    self.saved_known = true;
                 }
             }
             (
@@ -436,6 +443,7 @@ impl Editor {
                         self.saved_mode = summary.membership;
                         if summary.membership == MembershipMode::WorkspaceWide {
                             self.selected.clear();
+                            self.saved_fetch = Fetch::Idle;
                         }
                         self.saved.clone_from(&self.selected);
                         self.selected_labels
@@ -468,22 +476,58 @@ impl Editor {
             JoinOutcome::Confirmed => {
                 self.saved.insert(participant.id.clone());
                 self.selected.insert(participant.id.clone());
-                self.removed.remove(&participant.id);
+                self.incoming.insert(participant.id.clone());
             }
-            JoinOutcome::Unknown => self.reload_saved(),
+            JoinOutcome::Unknown => {
+                self.saved_known = false;
+                self.reload_saved();
+            }
             JoinOutcome::Rejected => {}
         }
         self.rebuild_rows();
     }
 
-    /// Read the saved members again from the first page, then reapply the draft's own changes.
-    fn reload_saved(&mut self) {
-        if self.saved_ready() {
-            self.added = &self.selected - &self.saved;
-            self.removed = &self.saved - &self.selected;
+    /// Someone else may have changed the members. Read the saved list again and keep the draft's
+    /// own changes, showing the old list meanwhile.
+    pub(super) fn members_changed(&mut self) {
+        self.reload_saved();
+        self.rebuild_rows();
+    }
+
+    /// Follow a membership mode saved elsewhere, unless this editor's own save is unanswered.
+    pub(super) fn mode_changed(&mut self, mode: MembershipMode) {
+        if self.is_create()
+            || mode == self.saved_mode
+            || matches!(self.submit, SubmitState::Pending(Write::Membership))
+        {
+            return;
         }
-        self.saved.clear();
+        if self.membership == self.saved_mode {
+            self.membership = mode;
+        }
+        self.saved_mode = mode;
+        if mode == MembershipMode::Explicit {
+            self.saved_known = false;
+        } else {
+            self.selected = &self.selected - &self.saved;
+            self.saved.clear();
+            self.saved_fetch = Fetch::Idle;
+            self.outdate_saved_read();
+        }
+        self.members_changed();
+    }
+
+    /// Read the saved members again from the first page.
+    fn reload_saved(&mut self) {
+        if self.is_create() || self.saved_mode != MembershipMode::Explicit {
+            return;
+        }
         self.saved_fetch = Fetch::Queued(None);
+        self.outdate_saved_read();
+    }
+
+    fn outdate_saved_read(&mut self) {
+        self.incoming.clear();
         if let Some((read @ Read::Saved, _)) = &mut self.in_flight {
             *read = Read::Outdated;
         }
@@ -719,6 +763,11 @@ impl Editor {
         matches!(self.saved_fetch, Fetch::Idle) && !matches!(self.in_flight, Some((Read::Saved, _)))
     }
 
+    /// Whether the member list can be shown and edited. Saving also needs [`Self::saved_ready`].
+    fn members_shown(&self) -> bool {
+        self.saved_known || self.saved_ready()
+    }
+
     fn membership_dirty(&self) -> bool {
         self.membership != self.saved_mode
             || (self.membership == MembershipMode::Explicit && self.selected != self.saved)
@@ -783,7 +832,7 @@ impl Editor {
                 self.settings.agent_wake_coordinator = !self.settings.agent_wake_coordinator
             }
             Field::Member(id)
-                if self.membership == MembershipMode::Explicit && self.saved_ready() =>
+                if self.membership == MembershipMode::Explicit && self.members_shown() =>
             {
                 if self.selected.remove(&id) {
                     if !self.saved.contains(&id) {
@@ -887,7 +936,7 @@ impl Editor {
         self.pressed = None;
         self.painted_hits.clear();
         let create = self.is_create();
-        let saved_ready = self.saved_ready();
+        let members_shown = self.members_shown();
         let rows = &mut self.nav.rows;
         rows.clear();
         if create {
@@ -919,7 +968,7 @@ impl Editor {
         if matches!(self.saved_fetch, Fetch::Failed(..)) {
             rows.push(Row::Control(Field::RetrySaved));
         }
-        if self.membership == MembershipMode::Explicit && saved_ready {
+        if self.membership == MembershipMode::Explicit && members_shown {
             let outside = self.saved.union(&self.selected).filter(|id| {
                 self.roster
                     .binary_search_by(|participant| participant.id.cmp(id))
@@ -985,7 +1034,7 @@ impl Editor {
         if let Fetch::Failed(_, error) = &self.saved_fetch {
             return Some((error, Role::Error));
         }
-        if !self.saved_ready() {
+        if !self.members_shown() {
             return Some(("Loading saved membership…", Role::Info));
         }
         if self.membership == MembershipMode::Explicit {
@@ -1778,6 +1827,46 @@ pub(super) mod tests {
             let members = members.into_iter().map(id).collect();
             assert_eq!(save_members(&mut editor), Some(members));
         }
+    }
+
+    #[test]
+    fn a_member_added_elsewhere_survives_an_open_draft() {
+        let channel = summary(MembershipMode::Explicit);
+        let mut editor = dirty_editor(&channel);
+        editor.members_changed();
+        assert_eq!(save_members(&mut editor), None);
+        assert!(load_members(&mut editor, &["drop", "joined", "keep"]));
+        assert_eq!(
+            save_members(&mut editor),
+            Some(vec![id("joined"), id("keep")])
+        );
+
+        editor.members_changed();
+        assert!(!matches!(
+            editor.take_observation(),
+            Some(ChannelRequest::ListExplicitMembers { .. })
+        ));
+        editor.finish(EditorResult::Applied(&channel));
+        if editor.in_flight.is_some() {
+            editor.observe(Ok(roster(&[], None)));
+        }
+        assert!(load_members(&mut editor, &["joined", "keep", "later"]));
+        assert!(!editor.membership_dirty());
+        assert!(editor.saved.contains(&id("later")));
+    }
+
+    #[test]
+    fn an_open_draft_follows_a_mode_saved_elsewhere() {
+        let mut editor = dirty_editor(&summary(MembershipMode::Explicit));
+        editor.mode_changed(MembershipMode::WorkspaceWide);
+        assert_eq!(editor.membership, MembershipMode::WorkspaceWide);
+        assert_eq!(save_members(&mut editor), None);
+
+        editor.mode_changed(MembershipMode::Explicit);
+        assert_eq!(editor.membership, MembershipMode::Explicit);
+        assert_eq!(save_members(&mut editor), None);
+        assert!(load_members(&mut editor, &["keep"]));
+        assert!(!editor.membership_dirty());
     }
 
     #[test]
