@@ -7,7 +7,7 @@
 
 use crate::appearance::{self, GlassPreference, RANGES};
 use crate::chat::{Chat, Place};
-use crate::consent::{Clipboard, ClipboardAnswer, Notice};
+use crate::consent::{Clipboard, ClipboardAnswer, Notice, workspace_line};
 use crate::hosts::{Change, HostEntry};
 use crate::identity::{DeviceKey, KeyError};
 use crate::notifications::Push;
@@ -16,8 +16,7 @@ use bkpr_foreground_transport::{
     AttachmentDescriptor, ChannelEntry, ChannelId, ChannelPage, ChannelRosterEntry, ChannelUpdate,
     ClipboardPending, ConsentAccess, CreationOutcome, Endpoint, HistoryBound, HistoryPage,
     HostProfile, PaneCatalog, PaneInput, PaneInputOutcome, PaneInputSubmitError, PaneScene,
-    PostOutcome, RoleApproval, SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds,
-    UsageView,
+    PostOutcome, SessionEntry, SessionInfo, Size, SshAddress, UsageThresholds, UsageView,
 };
 use bkpr_mobile_core::chat_draft::{Composer, POST_UNKNOWN, PostRequest};
 use bkpr_mobile_core::chat_images::{Cancellation, Key, LoadError, Raster, make_room};
@@ -509,7 +508,7 @@ pub enum Command {
         /// The verified endpoint.
         endpoint: Arc<Endpoint>,
     },
-    /// Observe coordinator role approvals of one attached session.
+    /// Observe Coordinator and channel join requests of one attached session.
     WatchApprovals {
         /// Remote ID.
         remote: String,
@@ -525,15 +524,15 @@ pub enum Command {
         /// Session ID.
         session_id: String,
     },
-    /// Answer one displayed role approval.
+    /// Answer one displayed approval.
     Decide {
         /// Remote ID.
         remote: String,
         /// Session ID.
         session_id: String,
         /// The exact approval shown.
-        approval: Box<RoleApproval>,
-        /// Whether the user assigned the role.
+        approval: Box<bkpr_foreground_transport::Approval>,
+        /// Whether the user granted it.
         approve: bool,
         /// Revoked as soon as the remote or the foreground is lost.
         access: ConsentAccess,
@@ -612,7 +611,7 @@ impl Command {
             Self::StopApprovals { session_id, .. } => format!("stop approvals of {session_id}"),
             Self::Decide {
                 approval, approve, ..
-            } => format!("decide approval {} {approve}", approval.id.0),
+            } => format!("decide approval {} {approve}", approval.id().0),
             Self::StopAll => "stop all".into(),
             Self::SaveAppearance(appearance) => format!(
                 "save appearance (glass {}, blur {}, tint {}%)",
@@ -785,7 +784,7 @@ pub enum Event {
         /// The picked file or a user-presentable failure.
         file: Result<Option<UploadSource>, String>,
     },
-    /// Pending role approvals of one session.
+    /// Pending approvals of one session.
     Approvals {
         /// Remote ID.
         remote: String,
@@ -794,7 +793,7 @@ pub enum Event {
         /// The watch that reported them.
         generation: u64,
         /// Every pending approval.
-        approvals: Vec<RoleApproval>,
+        approvals: Vec<bkpr_foreground_transport::Approval>,
     },
     /// The approval watch of one session ended by itself.
     ApprovalsEnded {
@@ -1675,7 +1674,7 @@ impl Modal {
     }
 }
 
-/// A displayed role approval.
+/// A pending Coordinator or channel join request.
 #[derive(Clone, Debug)]
 pub struct Approval {
     /// Remote ID.
@@ -1685,7 +1684,9 @@ pub struct Approval {
     /// `user@address › session › workspace`.
     pub context: String,
     /// The approval.
-    pub approval: RoleApproval,
+    pub approval: bkpr_foreground_transport::Approval,
+    /// Set aside here without an answer. The backend still waits for one.
+    pub dismissed: bool,
 }
 
 /// The platform's own download destination.
@@ -1742,13 +1743,13 @@ pub struct Model {
     chat_from_home: bool,
     /// Chats of other remotes, kept with their drafts.
     parked: BTreeMap<String, Chat>,
-    /// Pending role approvals.
+    /// Pending approvals.
     pub approvals: Vec<Approval>,
     /// The approval whose decision is in flight.
     pub deciding: Option<Approval>,
     /// Lets the decision in flight be sent.
     pub(crate) decision: Option<ConsentAccess>,
-    /// Why role approvals or the last decision can't be relied on, until the user closes it.
+    /// Why approvals or the last decision can't be relied on, until the user closes it.
     pub decision_notice: Option<Notice>,
     /// Clipboard requests of the presented pane.
     pub clipboard: Clipboard,
@@ -4374,16 +4375,23 @@ impl Model {
                         entry.session_name(&session_id)
                     )
                 });
-                self.approvals.retain(|approval| {
-                    approval.remote != remote || approval.session_id != session_id
-                });
-                self.approvals
-                    .extend(approvals.into_iter().map(|approval| Approval {
-                        context: format!("{context} › {}", approval.workspace_name),
+                let (known, others) = std::mem::take(&mut self.approvals)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|known| {
+                        known.remote == remote && known.session_id == session_id
+                    });
+                self.approvals = others;
+                self.approvals.extend(approvals.into_iter().map(|approval| {
+                    Approval {
+                        context: format!("{context} › {}", workspace_line(&approval)),
                         remote: remote.clone(),
                         session_id: session_id.clone(),
+                        dismissed: known
+                            .iter()
+                            .any(|known| known.dismissed && known.approval == approval),
                         approval,
-                    }));
+                    }
+                }));
             }
             Event::ApprovalsEnded {
                 remote,
@@ -4418,7 +4426,7 @@ impl Model {
                 self.decision = None;
                 if let Err(error) = result {
                     let notice = format!(
-                        "Coordinator decision unconfirmed: {error}. Reconnect to check the current role before retrying."
+                        "Decision unconfirmed: {error}. Reconnect to check the current state."
                     );
                     self.decision_notice = Some(notice.into());
                 }
