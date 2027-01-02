@@ -5,10 +5,11 @@
 
 use crate::hosts::HostEntry;
 use bkpr_foreground_transport::{
-    AttachmentDescriptor, AttachmentId, AuthorIdentity, ChannelEntry, ChannelId,
+    AnsweredQuestion, AttachmentDescriptor, AttachmentId, AuthorIdentity, ChannelEntry, ChannelId,
     ChannelResolvedMentionSpan, ChannelRosterEntry, HostProfile, MessageAttachment, MessageEntry,
     MessagePresentation, MessageRecipient, PaneCatalog, PaneEntry, PaneRepository, PostIntent,
-    SessionEntry, SessionInfo, Size, WorkspaceEntry,
+    Question, QuestionAnswer, QuestionAnswers, QuestionForm, QuestionKind, QuestionOption,
+    QuestionState, SessionEntry, SessionInfo, Size, WorkspaceEntry,
 };
 use bkpr_protocol::channels::{
     AttachmentFile, AttachmentMediaType, ChannelAttachmentSpan, ChannelMentionBinding, MessageId,
@@ -235,6 +236,7 @@ pub fn channels() -> Vec<ChannelEntry> {
             name: "#team".into(),
             direct: false,
             can_post: true,
+            open_questions: None,
         },
         ChannelEntry {
             workspace_id: "workspace-rune".into(),
@@ -242,6 +244,7 @@ pub fn channels() -> Vec<ChannelEntry> {
             name: "#desk".into(),
             direct: false,
             can_post: true,
+            open_questions: None,
         },
     ]
 }
@@ -260,6 +263,8 @@ fn message(sequence: u64, author: &str, text: &str, intent: PostIntent) -> Messa
         attachments: Vec::new(),
         attachment_spans: Vec::new(),
         mention_spans: Vec::new(),
+        question_form: None,
+        question_answer: None,
     }
 }
 
@@ -452,6 +457,218 @@ pub(crate) fn editorial_messages() -> Vec<MessageEntry> {
             entry
         })
         .collect()
+}
+
+/// A question of a fixture form, which takes other words too unless `kind` is text.
+pub(crate) fn question(id: &str, ask: &str, kind: QuestionKind, options: &[&str]) -> Question {
+    Question {
+        id: id.into(),
+        ask: ask.into(),
+        kind,
+        options: (options.iter())
+            .map(|label| QuestionOption {
+                label: (*label).into(),
+                detail: None,
+            })
+            .collect(),
+        other: kind != QuestionKind::Text,
+        optional: false,
+    }
+}
+
+/// An agent's post that asks `questions` after `intro`, as a host delivers it.
+pub(crate) fn asking(
+    sequence: u64,
+    (name, id, harness): (&str, &str, HarnessKind),
+    intro: &str,
+    questions: Vec<Question>,
+) -> MessageEntry {
+    let lead = if intro.is_empty() {
+        String::new()
+    } else {
+        format!("{intro}\n\n")
+    };
+    let asked: Vec<_> = (questions.iter())
+        .map(|question| format!("**{}**", question.ask))
+        .collect();
+    let mut post = message(
+        sequence,
+        name,
+        &format!("{lead}{}", asked.join("\n\n")),
+        PostIntent::Question,
+    );
+    post.presentation.posted_at_ms = Some(QUESTIONS_AT + sequence * 60_000);
+    post.presentation.author_identity = Some(AuthorIdentity {
+        id: ParticipantId(id.into()),
+        kind: ParticipantKind::Agent,
+        harness: Some(harness),
+        model: Some(if harness == HarnessKind::Claude {
+            selected_claude("claude-sonnet-4-6", "Sonnet 4.6")
+        } else {
+            last_used_gpt()
+        }),
+    });
+    post.question_form = Some(Box::new(QuestionForm {
+        questions,
+        fallback_start: lead.len() as u32,
+        state: QuestionState::Open,
+        revision: sequence,
+        author_departed: false,
+    }));
+    post
+}
+
+/// When the posts of the question scenes begin.
+const QUESTIONS_AT: u64 = 1_766_163_660_000;
+/// The agents of the question scenes.
+pub(crate) const MIRA: (&str, &str, HarnessKind) = ("Mira", "agent-5", HarnessKind::Claude);
+const REN: (&str, &str, HarnessKind) = ("Ren", "agent-2", HarnessKind::Codex);
+
+/// The form that the answer of [`settled_questions`] belongs to, still open.
+pub(crate) fn banner_form(sequence: u64) -> MessageEntry {
+    let mut place = question(
+        "place",
+        "Where should it go?",
+        QuestionKind::One,
+        &["Above the composer", "Under the header"],
+    );
+    place.options[0].detail = Some("Stays close to the draft".into());
+    let when = question(
+        "when",
+        "When should it show?",
+        QuestionKind::Many,
+        &["Link dropped", "Delivery unknown", "Slow connection"],
+    );
+    asking(
+        sequence,
+        MIRA,
+        "Two things before I start on the reconnect banner.",
+        vec![place, when],
+    )
+}
+
+/// The user's answer to [`banner_form`].
+pub(crate) fn banner_answers() -> QuestionAnswers {
+    let given = |selected: &[&str], other: Option<&str>| QuestionAnswer {
+        selected: selected.iter().map(|label| (*label).into()).collect(),
+        other: other.map(Into::into),
+        text: None,
+    };
+    QuestionAnswers::from([
+        ("place".into(), given(&["Above the composer"], None)),
+        (
+            "when".into(),
+            given(
+                &["Link dropped", "Delivery unknown"],
+                Some("Host restarting"),
+            ),
+        ),
+    ])
+}
+
+/// The user's post that answers the form of `asked` with `answers`.
+pub(crate) fn answering(
+    sequence: u64,
+    asked: &MessageEntry,
+    answers: QuestionAnswers,
+) -> MessageEntry {
+    let mut post = message(
+        sequence,
+        "You",
+        "**Where should it go?**\n\nAbove the composer",
+        PostIntent::Note,
+    );
+    let question = asked.presentation.id.clone().expect("fixture ID");
+    post.presentation.posted_at_ms = Some(QUESTIONS_AT + sequence * 60_000);
+    post.presentation.author_identity = Some(demo_user());
+    post.presentation.reply_to = Some(question.clone());
+    post.question_answer = Some(Box::new(AnsweredQuestion {
+        question,
+        question_sequence: asked.sequence,
+        asker: Participant {
+            id: asked
+                .presentation
+                .author_identity
+                .as_ref()
+                .expect("author")
+                .id
+                .clone(),
+            kind: ParticipantKind::Agent,
+            display_name: asked.author.clone(),
+        },
+        answers,
+    }));
+    post
+}
+
+/// Forms waiting for the user: choices, words and a yes or no whose agent has left.
+pub(crate) fn open_questions() -> Vec<MessageEntry> {
+    let mut words = question(
+        "note",
+        "What should the release note say?",
+        QuestionKind::Text,
+        &[],
+    );
+    words.optional = true;
+    let mut left = asking(
+        3,
+        MIRA,
+        "",
+        vec![question(
+            "logs",
+            "Keep the debug logs?",
+            QuestionKind::YesNo,
+            &[],
+        )],
+    );
+    left.question_form.as_mut().expect("form").author_departed = true;
+    vec![banner_form(1), asking(2, REN, "", vec![words]), left]
+}
+
+/// Forms in every settled state, the answer to one, and an open one.
+pub(crate) fn settled_questions() -> Vec<MessageEntry> {
+    let yes_no = |sequence, intro, ask| {
+        asking(
+            sequence,
+            REN,
+            intro,
+            vec![question("ask", ask, QuestionKind::YesNo, &[])],
+        )
+    };
+    let settle = |post: &mut MessageEntry, state| {
+        post.question_form.as_mut().expect("form").state = state;
+    };
+    let mut answered = banner_form(1);
+    let answer = answering(2, &answered, banner_answers());
+    settle(
+        &mut answered,
+        QuestionState::Answered {
+            answer_id: MessageId("message-2".into()),
+            at_ms: QUESTIONS_AT + 2 * 60_000,
+            answers: banner_answers(),
+        },
+    );
+    let mut dismissed = yes_no(3, "", "Should I add a sound?");
+    settle(
+        &mut dismissed,
+        QuestionState::Dismissed {
+            at_ms: QUESTIONS_AT + 4 * 60_000,
+        },
+    );
+    let mut withdrawn = yes_no(4, "", "Can I restart the host?");
+    settle(
+        &mut withdrawn,
+        QuestionState::Withdrawn {
+            at_ms: QUESTIONS_AT + 5 * 60_000,
+            reason: Some("It restarted by itself.".into()),
+        },
+    );
+    let open = yes_no(
+        5,
+        "The tests pass on both clients.",
+        "Remove the old banner now?",
+    );
+    vec![answered, answer, dismissed, withdrawn, open]
 }
 
 /// Recipient cases: an addressed event, a regular addressed post, and an event with no targets.

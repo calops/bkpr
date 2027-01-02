@@ -2,6 +2,7 @@
 //! breadcrumb above the current channel and the buttons of its [`lists`], and the footer with the
 //! draft.
 
+pub mod form;
 pub mod lists;
 pub mod post;
 pub(crate) mod table;
@@ -12,7 +13,7 @@ use super::identity::IdentityPill;
 use super::{Bars, Insets};
 use crate::app::{AppState, page_paper};
 use crate::back::BackLayer;
-use crate::chat::{Chat, Scroll, Status};
+use crate::chat::{Chat, Scroll, Status, form_key, post_key};
 use crate::icons;
 #[cfg(target_os = "android")]
 use crate::model::Command;
@@ -28,10 +29,11 @@ use crate::ui::{
 use bkpr_mobile_core::chat_images::{Cancellation, Key as ImageKey};
 use lists::Side;
 use rune::{
-    El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, Runtime, ScrollGlide,
+    Cx, El, FileDialogOptions, GridTrack, IntoPressHandler, Key, KeyEvent, Runtime, ScrollGlide,
     ScrollPos, ScrollSource, ScrollSpec, Span, Transition, Tx, col, icon, row, text,
 };
 use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// Distance from the back button to the channel bar below it.
@@ -71,10 +73,11 @@ pub fn footer_top(s: &AppState, insets: Insets) -> f32 {
 }
 
 /// The chat page, with the system's text scale applied to transcript content.
-pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
+pub fn page(s: &AppState, p: &Palette, insets: Insets, cx: &Cx<AppState>) -> El {
     let Some(chat) = &s.model.chat else {
         return col();
     };
+    let text_scale = cx.system_text_scale();
     lists::lay_out(s, insets);
     let inset = theme::BACK_INSET;
     let bar_top = inset + theme::BACK_SIZE + BAR_GAP;
@@ -180,10 +183,13 @@ pub fn page(s: &AppState, p: &Palette, insets: Insets, text_scale: f32) -> El {
             motion::fade(),
         )));
     }
-    page = page
-        .children(back)
-        .children(faces)
-        .child(footer(s, chat, p, insets));
+    page = page.children(back).children(faces).child(footer(
+        s,
+        chat,
+        p,
+        insets,
+        covers_form(s, chat, insets, cx),
+    ));
     if let Some(side) = s.lists.shown() {
         let list = lists::surface(s, chat, side, close, insets, p);
         page = page.child(if open.is_some() {
@@ -263,8 +269,80 @@ fn channel_bar(s: &AppState, chat: &Chat, width: f32, place: impl Fn(El) -> El, 
 /// Size of the circle that jumps to the latest post, and its distance from the composer.
 const JUMP: f32 = 44.0;
 const JUMP_GAP: f32 = 8.0;
-/// What the circle covers of the chat above the composer.
+/// What the circle covers of the chat above the composer, and the button beside it that jumps to
+/// the oldest question.
 const JUMP_ROOM: f32 = JUMP + JUMP_GAP;
+
+/// Largest text of the button for waiting questions, which is no higher than the circle.
+const MAX_WAITING_SCALE: f32 = 1.6;
+
+/// How many forms the button that jumps to the oldest one counts.
+fn waiting_forms(s: &AppState) -> Option<u32> {
+    let chat = s.model.chat.as_ref()?;
+    chat.open_questions().map(|open| open.count)
+}
+
+/// The room that button takes from the end of the transcript, which it would cover there.
+fn waiting_room(s: &AppState) -> f32 {
+    if waiting_forms(s).is_some() {
+        JUMP_ROOM
+    } else {
+        0.0
+    }
+}
+
+/// Whether the buttons above the composer would cover what sends a form. They make way for it.
+fn covers_form(s: &AppState, chat: &Chat, insets: Insets, cx: &Cx<AppState>) -> bool {
+    let bottom = insets.top + insets.height - footer_top(s, insets);
+    let covers = move |[_, y, _, h]: [f32; 4]| y < bottom && y + h > bottom - JUMP_ROOM;
+    (chat.rows().filter(|row| row.form.is_some()))
+        .flat_map(|row| form::deciding(&row.id))
+        .any(|row| cx.window_layout_with(&row, covers) == Some(true))
+}
+
+/// The button that jumps to the oldest of `count` forms.
+fn waiting(count: u32, enabled: bool, p: &Palette, scale: f32) -> El {
+    let caption = if count == 1 {
+        "1 question".to_owned()
+    } else {
+        format!("{count} questions")
+    };
+    let button = glass_control(JUMP, p, Blur::Plate)
+        .role("button")
+        .label(format!("{caption} waiting. Show the oldest"))
+        .focusable(enabled)
+        .px(16.0)
+        .gap(6.0)
+        .center()
+        .preserve_focus_on_press(true)
+        .on_press(|s: &mut AppState| s.chat(|chat, _| chat.find_open_question()))
+        .child(
+            rune::el()
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(JUMP / 2.0)
+                .border(1.0, p.amber.alpha(0.7))
+                .a11y_hidden(),
+        )
+        .child(
+            icon(&icons::ARROW_LEFT, 15.0 * scale)
+                .color(p.amber)
+                .rotate(std::f32::consts::FRAC_PI_2)
+                .a11y_hidden(),
+        )
+        .child(
+            text(caption)
+                .font(sans(14.0 * scale, 700.0))
+                .color(p.amber)
+                .truncate()
+                .min_w(0.0)
+                .a11y_hidden(),
+        );
+    if enabled {
+        button
+    } else {
+        button.opacity(0.6).aria_disabled(true)
+    }
+}
 
 /// The identity and last sequence of a transcript eligible for live motion.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -361,7 +439,7 @@ pub(crate) fn arrive(s: &mut AppState, before: Tail, tx: &mut Tx) {
 /// The posts, laid out for a viewport that reaches under the system bars.
 fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets, text_scale: f32) -> El {
     let bars = insets.bars;
-    let bottom = insets.height - footer_top(s, insets);
+    let bottom = insets.height - footer_top(s, insets) - waiting_room(s);
     s.chat_band
         .set([HEADER, bottom.max(HEADER)].map(|y| insets.top + y));
     let channel = chat
@@ -376,7 +454,7 @@ fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets, text_scale
         .w_full()
         .px(post::GUTTER)
         .pt(bars.top + HEADER + post::GUTTER)
-        .pb(bars.bottom + footer_top(s, insets) + FOOTER_GAP)
+        .pb(bars.bottom + footer_top(s, insets) + waiting_room(s) + FOOTER_GAP)
         .children(post::transcript(s, chat, insets.width, p, text_scale));
     if chat.reader.history.older.is_some() {
         content = content.min_h(bars.top + insets.height + bars.bottom + OLDER_TRAVEL);
@@ -394,7 +472,10 @@ fn transcript(s: &AppState, chat: &Chat, p: &Palette, insets: Insets, text_scale
         .no_focus_ring()
         .scroll(ScrollSpec::stick_bottom())
         .scroll_anchor()
-        .scroll_margin((bars.top + HEADER).max(bars.bottom + footer_top(s, insets)) + FOOTER_MARGIN)
+        .scroll_margin(
+            (bars.top + HEADER).max(bars.bottom + footer_top(s, insets) + waiting_room(s))
+                + FOOTER_MARGIN,
+        )
         .on_scroll_offset_state(move |s: &mut AppState, at: ScrollPos, tx: &mut Tx| {
             scrolled(s, at, bars, tx);
         })
@@ -536,13 +617,19 @@ pub(crate) fn settle_jump(s: &mut AppState, tx: &mut Tx) -> bool {
     fades
 }
 
+/// Whether buttons may float above the composer. While an answer is typed, little is left above the
+/// keyboard, and they would cover the end of its form.
+fn clear_footer(s: &AppState) -> bool {
+    s.lists.open().is_none() && s.answers.focused().is_none()
+}
+
 /// Whether the circle that jumps to the latest post shows.
-fn offers_jump(s: &AppState) -> bool {
+pub(crate) fn offers_jump(s: &AppState) -> bool {
     let away = |chat: &Chat| {
         let left = !chat.position.follows && !chat.rests_at_end;
         chat.reader.history.newer || (s.chat_overflows && left)
     };
-    s.lists.open().is_none() && s.model.chat.as_ref().is_some_and(away)
+    clear_footer(s) && s.model.chat.as_ref().is_some_and(away)
 }
 
 /// Remember where the transcript is, and read the next page at either end. Returns whether it
@@ -597,15 +684,46 @@ pub fn perform(scroll: Scroll, instant: bool, tx: &mut Tx) {
             tx.release_stick_bottom(TRANSCRIPT);
             tx.scroll_to_instant(TRANSCRIPT, 0.0, offset);
         }
-        Scroll::Reveal(key) => {
-            tx.release_stick_bottom(TRANSCRIPT);
-            if instant {
-                tx.scroll_center_unless_visible_in_instant(TRANSCRIPT, key);
-            } else {
-                tx.scroll_into_view(key);
-            }
+        Scroll::Reveal(key) => reveal(key, instant, tx),
+        Scroll::Form { post, sequence } => {
+            let form = form_key(&post);
+            reveal(form.clone(), instant, tx);
+            // A read asked for by another sees the layout with this post in it.
+            tx.read_layout(TRANSCRIPT, move |_: &mut AppState, _, tx| {
+                show_asker(post_key(sequence), form, instant, tx);
+            });
         }
     }
+}
+
+fn reveal(key: String, instant: bool, tx: &mut Tx) {
+    tx.release_stick_bottom(TRANSCRIPT);
+    if instant {
+        tx.scroll_center_unless_visible_in_instant(TRANSCRIPT, key);
+    } else {
+        tx.scroll_into_view(key);
+    }
+}
+
+/// What a form needs below its top to show its first question and a control, at normal text size.
+const FORM_START: f32 = 110.0;
+
+/// Also show who asked with `form`, unless that would push the start of the form out of view.
+fn show_asker(post: String, form: String, instant: bool, tx: &mut Tx) {
+    let author = post::author_path(&post);
+    let asked = Rc::new(Cell::new(None));
+    let found = Rc::clone(&asked);
+    tx.read_layout(author.clone(), move |_: &mut AppState, at, _| found.set(at));
+    tx.read_layout(form, move |s: &mut AppState, form, tx| {
+        let (Some([_, asker, _, _]), Some([_, y, _, height])) = (asked.get(), form) else {
+            return;
+        };
+        let [top, bottom] = s.chat_band.get();
+        let start = height.min(FORM_START * s.type_scale.get().max(1.0));
+        if y + start - asker <= bottom - top {
+            reveal(author, instant, tx);
+        }
+    });
 }
 
 /// Keep the transcript where it is while the user opens or closes something in it.
@@ -618,7 +736,7 @@ fn hold(s: &mut AppState, tx: &mut Tx) {
 
 /// Scroll the transcript with a hardware key no control took.
 pub fn scroll_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.lists.open().is_some() || s.composer.focused {
+    if s.lists.open().is_some() || s.composer.focused || s.answers.focused().is_some() {
         return false;
     }
     let Some(chat) = &mut s.model.chat else {
@@ -759,7 +877,19 @@ impl FooterGrid {
 
 /// The floating footer: the jump-to-latest circle, the draft's status, its files and the
 /// composer. Every glass surface in it blurs in one batch with the header's.
-fn footer(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
+///
+/// The circle and the button for waiting questions make way where they would `cover` a form.
+fn footer(s: &AppState, chat: &Chat, p: &Palette, insets: Insets, covers: bool) -> El {
+    let clear = |surface: El| {
+        let surface = surface
+            .opacity(if covers { 0.0 } else { 1.0 })
+            .opacity_motion(theme::FEEDBACK);
+        if covers {
+            surface.inert().a11y_hidden()
+        } else {
+            surface
+        }
+    };
     let width = insets.width - 2.0 * FOOTER_MARGIN;
     let margin = footer_margin(insets.height);
     let mut layer = GlassLayer::new(p);
@@ -770,12 +900,37 @@ fn footer(s: &AppState, chat: &Chat, p: &Palette, insets: Insets) -> El {
             22.0,
             |e| {
                 motion::feedback(
-                    e.size(JUMP, JUMP)
-                        .pin(None, None, Some(0.0), Some(s.chat_footer + JUMP_GAP)),
+                    clear(e.size(JUMP, JUMP)).pin(
+                        None,
+                        None,
+                        Some(0.0),
+                        Some(s.chat_footer + JUMP_GAP),
+                    ),
                     motion::fade(),
                 )
             },
             jump(offer, p),
+        );
+    }
+    if let Some(count) = waiting_forms(s).filter(|_| clear_footer(s)) {
+        let circle = jump_offer(s).is_some_and(|offer| s.jump_hold.paints(offer));
+        let beside = if circle { JUMP + JUMP_GAP } else { 0.0 };
+        let scale = s.type_scale.get().min(MAX_WAITING_SCALE);
+        layer.surface(
+            "waiting-questions",
+            JUMP / 2.0,
+            |e| {
+                motion::feedback(
+                    clear(e.h(JUMP).max_w((width - beside).max(0.0))).pin(
+                        None,
+                        None,
+                        Some(beside),
+                        Some(s.chat_footer + JUMP_GAP),
+                    ),
+                    motion::fade(),
+                )
+            },
+            waiting(count, chat.may_find_open_question(), p, scale),
         );
     }
     let mut room = insets.height - margin;

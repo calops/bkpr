@@ -248,6 +248,7 @@ fn channel(name: &str) -> ChannelEntry {
         name: format!("#{name}"),
         direct: false,
         can_post: true,
+        open_questions: None,
     }
 }
 
@@ -338,7 +339,9 @@ fn sought(commands: &[Command], id: &str) -> u64 {
 /// The generation of the only command, which must watch channel `id`.
 fn watched(commands: &[Command], id: &str) -> u64 {
     match commands {
-        [Command::WatchChannel { at, generation }] if at.channel.id.as_ref() == id => *generation,
+        [Command::WatchChannel { at, generation, .. }] if at.channel.id.as_ref() == id => {
+            *generation
+        }
         _ => panic!("expected to watch {id}"),
     }
 }
@@ -714,7 +717,7 @@ fn a_notification_reveals_its_message_or_says_it_is_gone() {
     reading.update(ChannelUpdate::Current);
     assert_eq!(
         reading.chat.status(),
-        warning("Notification message is no longer available.", false)
+        warning("That message is no longer available.", false)
     );
     assert_eq!(reading.chat.scroll, Some(Scroll::Latest));
     assert!(reading.chat.reader.message_target.is_none());
@@ -735,7 +738,7 @@ fn a_notification_missing_from_an_empty_or_earlier_snapshot_checks_exact_history
         );
         assert_eq!(
             reading.chat.status(),
-            warning("Notification message is no longer available.", false)
+            warning("That message is no longer available.", false)
         );
         assert!(reading.chat.reader.message_target.is_none());
     }
@@ -1181,3 +1184,6 @@ fn a_running_widget_outlives_a_reconnect_and_reports_lost_authority() {
     assert!(reading.chat.authority_lost);
     assert!(!reading.chat.widgets.has(request.run));
 }
+
+#[path = "question_tests.rs"]
+mod question_tests;

@@ -57,6 +57,8 @@ mod composer_tests;
 mod long_word_tests;
 #[path = "pane_line_tests.rs"]
 mod pane_line_tests;
+#[path = "question_page_tests.rs"]
+mod question_page_tests;
 
 const PHONE: (f32, f32) = (390.0, 844.0);
 /// A window short enough that every catalog page overflows.

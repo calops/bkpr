@@ -16,7 +16,7 @@ use crate::motion::Travel;
 use crate::theme::{self, Palette};
 use crate::ui::{ListItem, lit_glass, mono, sans};
 use crate::views::Insets;
-use bkpr_foreground_transport::{ChannelEntry, ChannelRosterEntry};
+use bkpr_foreground_transport::{ChannelEntry, ChannelRosterEntry, OpenQuestions};
 use bkpr_protocol::channels::{ParticipantId, ParticipantKind};
 use bkpr_protocol::roles::WorkspaceRole;
 use rune::{Drag, El, Live, Phase, ScrollPos, ScrollSpec, Transition, Tx, col, icon, row, text};
@@ -787,6 +787,31 @@ fn caption(label: &str, scale: f32, lit: bool, p: &Palette) -> El {
         .min_w(0.0)
 }
 
+/// The count of the forms waiting in a channel, which stands out where its policy asks for it.
+fn waiting(open: &OpenQuestions, height: f32, scale: f32, p: &Palette) -> El {
+    let tint = if open.needs_attention {
+        p.amber
+    } else {
+        p.secondary
+    };
+    let size = 20.0 * scale.max(1.0);
+    row()
+        .h(size)
+        .min_w(size)
+        .px(6.0)
+        .radius(size / 2.0)
+        .center()
+        .fill(tint.alpha(0.16))
+        .border(1.0, tint.alpha(0.6))
+        .pin(None, Some((height - size) / 2.0), Some(9.0), None)
+        .child(
+            text(open.count.to_string())
+                .font(sans(12.0 * scale, 700.0))
+                .color(tint),
+        )
+        .a11y_hidden()
+}
+
 fn channels(chat: &Chat, scale: f32, rows: &mut Rows<'_>) {
     let p = rows.p;
     let selected = chat.reader.selected.as_ref().map(|channel| &channel.id);
@@ -801,14 +826,20 @@ fn channels(chat: &Chat, scale: f32, rows: &mut Rows<'_>) {
                 .pin(Some(14.0), Some((rows.pill - 16.0) / 2.0), None, None)
                 .a11y_hidden()
         });
-        let content =
-            row()
-                .px(34.0)
-                .center()
-                .children(check)
-                .child(caption(&channel.name, scale, lit, p));
+        let open = chat.reader.open_questions(channel);
+        let label = match open.map(|open| open.count) {
+            None => channel.name.clone(),
+            Some(1) => format!("{}, 1 question waiting", channel.name),
+            Some(count) => format!("{}, {count} questions waiting", channel.name),
+        };
+        let content = row()
+            .px(34.0)
+            .center()
+            .children(check)
+            .child(caption(&channel.name, scale, lit, p))
+            .children(open.map(|open| waiting(open, rows.pill, scale, p)));
         rows.push(
-            [&format!("menu-{id}"), &channel.name],
+            [&format!("menu-{id}"), &label],
             lit,
             true,
             content,

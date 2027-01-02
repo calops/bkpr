@@ -84,7 +84,8 @@ def send_attention(stream_dir):
     print(json.dumps(reply))
 
 
-def seed_chat(host):
+def second_user_client(host):
+    """Sign in to the session at `host` again over its SSH server, and return what runs channel requests there."""
     root = host.root
     host.owned.command([native("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-f", root / "client"])
     with (root / "authorized_keys").open("ab") as keys:
@@ -100,7 +101,11 @@ def seed_chat(host):
     def commands(label, requests):
         return channel_commands(attempt, label, host.session, requests)
 
-    seed_history(commands, host.pane_state()["workspace_id"])
+    return commands
+
+
+def seed_chat(host):
+    seed_history(second_user_client(host), host.pane_state()["workspace_id"])
 
 
 def run(pair, stream_dir):
